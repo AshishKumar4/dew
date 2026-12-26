@@ -10,6 +10,7 @@ import pytest
 from flax import linen as nn
 from model_support import attending
 
+from dew.batch import Variables
 from dew.checkpoints import Checkpoints
 from dew.data import Loading, Memory
 from dew.data.compile import compile
@@ -65,12 +66,13 @@ def test_an_adapted_run_records_its_base_and_adapter_and_loads_what_it_trained(t
                                   np.asarray(objective.model.apply(state.variables, tokens)))
 
 
-def fitted(model: CausalTransformer, directory: Path, *, steps: int = 1,
-           keep: Keep | None = None) -> TrainState:
-    """`model` fitted to `steps` by plain LM training on token rows, resumed from the run in `directory` where
-    one is there, each step's checkpoint saved there, kept as `keep` keeps them, the steps it no longer keeps
-    deleted by its return (`Checkpoints.close`; `wait` leaves their deletion running)."""
-    objective = LMObjective(model, seq_len=8, ema_decay=None)
+def fitted(model: CausalTransformer, directory: Path, *, steps: int = 1, keep: Keep | None = None,
+           variables: Variables | None = None) -> TrainState:
+    """`model` fitted to `steps` by plain LM training on token rows from `variables`, its own draw by default,
+    resumed from the run in `directory` where one is there, each step's checkpoint saved there, kept as `keep`
+    keeps them, the steps it no longer keeps deleted by its return (`Checkpoints.close`; `wait` leaves their
+    deletion running)."""
+    objective = LMObjective(model, seq_len=8, ema_decay=None, variables=variables)
     rows = [{'text': np.arange(9, dtype=np.int32)} for _ in range(8)]
     data = compile(Pipeline(Memory(grain.MapDataset.source(rows))).repeat().batch(8), read="indexed",
                    loading=Loading(workers=0))
@@ -198,6 +200,139 @@ def test_a_loads_weights_lie_as_the_layer_scan_its_run_or_its_caller_names_reads
         assert (read[looped] is read[looped_apart]) == (saved is not None)
     assert stacked(Server.from_task(task, slots=8, capacity=16).variables)
     assert task.placed is read[whole]
+
+
+def runs_of(params) -> set[str]:
+    """The layers and runs of layers `params`, a task's, hold, by name."""
+    return {name for name in (*params, *params.get("stages", {})) if name.startswith("layers_")}
+
+
+def assert_serves_as_apart(task, apart) -> None:
+    """`task`, a load that stacked its runs, draws what `apart`, the same weights on their layers, does: in a
+    generation, and in a server, which keeps its weights in the runs it opened with, each where it lay, and a
+    cache entry a run, when it is handed weights on their layers."""
+    from dew.inference.serving import Server
+    from dew.nn.projections import unpacked
+
+    prompts = [[1, 2, 3], [4, 5, 6]]
+    with generation.chosen(layer_scan="plain"):
+        want = apart(prompts, 4, key=0).host().tokens
+    np.testing.assert_array_equal(task(prompts, 4, key=0).host().tokens, want)
+    server = Server.from_task(task, slots=8, capacity=16)
+    opened = jax.tree.map(lambda leaf: leaf.sharding, server.variables)
+
+    def drawn() -> list[np.ndarray]:
+        tickets = [server.submit(prompt, 4, key=0) for prompt in prompts]
+        server.run()
+        return [ticket.result().host().tokens for ticket in tickets]
+
+    served = drawn()
+    server.reload(unpacked(apart.model, apart.placed))
+    assert jax.tree.map(lambda leaf: leaf.sharding, server.variables) == opened
+    for again, tokens in zip(drawn(), served, strict=True):
+        np.testing.assert_array_equal(again, tokens)
+    cache = task.model.bind(task.placed).cache_spec(1)
+    assert {name for name in cache if name.startswith("layers_")} == runs_of(task.placed["params"])
+
+
+@attending("xla")
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("trained, saved", [
+    (("layers_1",), None), (("layers_1",), "bfloat16"), (("layers_1", "mlp", "down_proj"), None)],
+    ids=["a layer, saved wider", "a layer, saved as served", "a projection, saved wider"])
+def test_a_partly_frozen_runs_like_layers_stack_where_they_lie_alike(trained, saved, tmp_path):
+    """Four like layers of which a run trained the second alone, whole or a projection of it, loaded under a
+    layout that splits what trains and keeps what is frozen whole (`Layout.frozen_whole`): the last two stack
+    and the first two, which lie apart, stay so, in the store, in each step, in an uncached forward and
+    through a reload, and they draw what every layer apart draws, read onto the devices at once or by way of
+    the host. One run of all four, which their shapes alone make, has no one placement, and the load was
+    refused (row 20398)."""
+    from dew.batch import freeze
+    from dew.inference import TextGeneration
+    from dew.nn.programs import equations
+    from dew.training import Layout, MeshSpec
+
+    model = CausalTransformer(**{**WIDE, 'num_layers': 4})
+    drawn = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32)))
+    fitted(model, tmp_path / 'run', variables=freeze(drawn, lambda path: path[1:1 + len(trained)] == trained))
+
+    def loaded() -> TextGeneration:
+        return TextGeneration.from_run(str(tmp_path / 'run'), ema=False, param_dtype=saved,
+                                       mesh=MeshSpec(fsdp=2),
+                                       layout=Layout(min_shard=1, tolerance=1.0, frozen_whole=True))
+
+    task = loaded()
+    with generation.chosen(layer_scan="plain"):
+        apart = loaded()
+        assert runs_of(apart.placed["params"]) == {f"layers_{index}" for index in range(4)}
+    params = task.placed["params"]
+    assert runs_of(params) == {"layers_0", "layers_1", "layers_2_3"}
+    whole = [all(leaf.sharding.is_fully_replicated for leaf in jax.tree.leaves(tree))
+             for tree in (params["layers_0"], params["layers_1"], params["stages"])]
+    assert whole == [True, False, True]
+    program = jax.make_jaxpr(task.model.apply)(task.placed, jnp.ones((1, 4), jnp.int32))
+    scans = [each for each in equations(program.jaxpr) if each.primitive is jax.lax.scan_p]
+    assert [scan.params["length"] for scan in scans] == [2]
+    assert_serves_as_apart(task, apart)
+
+
+@attending("xla")
+@pytest.mark.mesh(devices=2)
+def test_a_load_held_over_another_model_shares_its_copy_only_where_both_stack_its_layers_alike(tmp_path):
+    """Four like layers of which a run trained the first alone, two a run at most, loaded wider than they
+    decode under a layout that splits what trains: the device copy stacks layers 1 and 2. Over a decoder whose
+    loop ends between those two, which on the host stacks the layers the load's own does, the task places a
+    copy of its own runs and draws what its layers apart do; and tasks of another count of passes, made before
+    either placed it, share that copy."""
+    import dataclasses
+
+    from dew.batch import freeze
+    from dew.inference import TextGeneration
+    from dew.training import Layout, MeshSpec
+
+    model = CausalTransformer(**{**WIDE, 'num_layers': 4, 'bank_layers': 2})
+    drawn = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 8), jnp.int32)))
+    fitted(model, tmp_path / 'run', variables=freeze(drawn, lambda path: path[1] == "layers_0"))
+
+    def looping(steps: int, task: TextGeneration) -> TextGeneration:
+        return dataclasses.replace(task, model=task.model.clone(
+            loop=Loop(steps, layers=(0, 2), step_norm=False)))
+
+    def loaded() -> TextGeneration:
+        return TextGeneration.from_run(str(tmp_path / 'run'), ema=False, mesh=MeshSpec(fsdp=2),
+                                       layout=Layout(min_shard=1, tolerance=1.0, frozen_whole=True))
+
+    task = loaded()
+    assert runs_of(task.placed["params"]) == {"layers_0", "layers_1_2", "layers_3"}
+    twice = looping(2, task)
+    thrice = looping(3, twice)
+    assert thrice.placed is twice.placed
+    assert runs_of(twice.placed["params"]) == {"layers_0", "layers_1", "layers_2_3"}
+    prompts = [[1, 2, 3], [4, 5, 6]]
+    with generation.chosen(layer_scan="plain"):
+        apart = looping(2, loaded())(prompts, 4, key=0).host().tokens
+    np.testing.assert_array_equal(twice(prompts, 4, key=0).host().tokens, apart)
+
+
+@attending("xla")
+@pytest.mark.parametrize("saved", [None, "bfloat16"], ids=["saved wider", "saved as served"])
+def test_a_load_stacks_no_more_layers_in_a_run_than_its_model_bounds(saved, tmp_path):
+    """Four like layers under a model whose runs hold two at most (`CausalTransformer.bank_layers`) load as
+    two runs, in the store, in each step and through a reload, and draw what the layers draw apart; the bound
+    was dropped, and one run held all four (row 20399)."""
+    from dew.inference import TextGeneration
+
+    fitted(CausalTransformer(**{**WIDE, 'num_layers': 4, 'bank_layers': 2}), tmp_path / 'run')
+
+    def loaded() -> TextGeneration:
+        return TextGeneration.from_run(str(tmp_path / 'run'), ema=False, param_dtype=saved)
+
+    task = loaded()
+    with generation.chosen(layer_scan="plain"):
+        apart = loaded()
+        assert runs_of(apart.placed["params"]) == {f"layers_{index}" for index in range(4)}
+    assert runs_of(task.placed["params"]) == {"layers_0_1", "layers_2_3"}
+    assert_serves_as_apart(task, apart)
 
 
 @attending("xla")

@@ -939,18 +939,17 @@ class _Numbering:
 
     def inlined(self, equation, operands: list, leads: list) -> list[tuple] | None:
         """A loop's (`scan`) or a branch's (`cond`) results read through its programs over `operands`: a loop
-        of at most `UNROLLED` steps unrolled, its carry through each step and each step's slice of what it
-        scans; a branch's each program's results, one where they agree, else the branch's choice among
+        transfers its carry through the same body until it repeats or runs out of steps. Each branch's
+        results are one where they agree, else the branch's choice among
         them, row by row of a stack. A loop that scans a stack along its rows' first axis (`lax.map` over
         layers, `batch_size` rows a step where the rows lie over two axes) reads its next rows at each step
-        (`_step_rows`), its stacked results the rows again. None for a longer loop."""
+        (`_step_rows`), its stacked results the rows again."""
         from dew.training.staging import flattened
 
-        def run(closed, values: list, held: list) -> list[tuple] | None:
-            body, returned = flattened(closed.jaxpr, closed.jaxpr.invars, closed.consts)
-            inner = {var: lead for var, lead in zip(closed.jaxpr.invars, held, strict=True)
+        def run(inputs, body, returned, values: list, held: list) -> list[tuple] | None:
+            inner = {var: lead for var, lead in zip(inputs, held, strict=True)
                      if lead is not None}
-            numbers = self.program(body, dict(zip(closed.jaxpr.invars, values, strict=True)), inner)
+            numbers = self.program(body, dict(zip(inputs, values, strict=True)), inner)
             out = [self.read(numbers, value) for value in returned]
             if any(number is None for number in out):
                 return None
@@ -965,25 +964,42 @@ class _Numbering:
             # A stack scanned along its rows' first axis (`lax.map` over layers, `batch_size` rows a step
             # where its rows lie over two axes): each step its next rows, a stack of the rest of its rows'
             # axes or one row, the loop as long as that axis.
-            if length > UNROLLED:
-                return None
+            closed = scan_body(equation)
+            inputs = closed.jaxpr.invars
+            body, returned = flattened(closed.jaxpr, inputs, closed.consts)
             carry = list(zip(operands[consts:consts + carries], leads[consts:consts + carries], strict=True))
-            steps: dict[int, list[tuple]] = {}
+            steps: list[list[tuple]] = []
             order = range(length - 1, -1, -1) if params["reverse"] else range(length)
-            for step in order:
+            seen: dict[tuple, int] = {}
+            for at, step in enumerate(order):
+                # Without a sliced input the carry determines the whole transfer. Once it repeats, the
+                # remaining outputs repeat in the same period, and only the tail can change the carry.
+                if not scanned:
+                    start = seen.setdefault(tuple(carry), at)
+                    if start != at:
+                        cycles, tail = divmod(length - at, at - start)
+                        # The keys are the distinct incoming carries in visit order.
+                        carry = list(tuple(seen)[start + tail])
+                        if steps:
+                            steps.extend(steps[start:] * cycles + steps[start:start + tail])
+                        break
                 sliced = [_step_rows(value, lead, step, length) if isinstance(value, tuple)
                           else (self.number(("scanned", value, step)), None)
                           for value, lead in zip(scanned, along, strict=True)]
                 values = [*operands[:consts], *(number for number, _ in carry),
                           *(number for number, _ in sliced)]
                 held = [*leads[:consts], *(lead for _, lead in carry), *(lead for _, lead in sliced)]
-                out = run(scan_body(equation), values, held)
+                out = run(inputs, body, returned, values, held)
                 if out is None:
                     return None
-                carry, steps[step] = out[:carries], out[carries:]
+                carry = out[:carries]
+                if len(out) > carries:
+                    steps.append(out[carries:])
+            if params["reverse"]:
+                steps.reverse()
             stacked = []
             for index in range(len(equation.outvars) - carries):
-                each = [steps[step][index] for step in sorted(steps)]
+                each = [step[index] for step in steps]
                 if not any(isinstance(value, tuple) for value in scanned):
                     if any(isinstance(number, tuple) for number, _ in each):
                         # A stack a step makes of what it carries, on an axis of steps ahead of its rows'.
@@ -1005,7 +1021,8 @@ class _Numbering:
         index, *given = operands
         if isinstance(index, tuple):
             return None
-        ran = [run(branch, given, leads[1:]) for branch in branches(equation)]
+        ran = [run(branch.jaxpr.invars, *flattened(branch.jaxpr, branch.jaxpr.invars, branch.consts),
+                   given, leads[1:]) for branch in branches(equation)]
         if any(branch is None for branch in ran):
             return None
         chosen = []
@@ -1025,11 +1042,6 @@ class _Numbering:
                 rows = zip(*each, strict=True)
                 chosen.append((tuple(self.number(("branch", index, row)) for row in rows), lead))
         return chosen
-
-
-UNROLLED = 256
-"""The longest loop the stage-local check reads through step by step (`_Numbering.inlined`), its program
-numbered once a step; a longer one keeps every layer whole."""
 
 
 def _keeps_sign(equation, params: Mapping, operands: Sequence,

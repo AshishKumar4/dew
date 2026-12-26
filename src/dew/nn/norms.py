@@ -183,6 +183,14 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                          "scale_after_cast multiplies after one")
     x, total = x if isinstance(x, Squared) else (x, None)
     output, injection = (branch.output, branch.injection) if isinstance(branch, Injected) else (branch, None)
+    if injection is not None:
+        # Match gated_write before choosing the launch. It can widen its inputs on load,
+        # but a wider write must already have rounded to the stream's dtype. Rime takes
+        # the injection as fp32, so keep its rounding through that second conversion.
+        if jnp.result_type(x, output) != x.dtype:
+            output = output.astype(x.dtype)
+        if jnp.result_type(x, injection) != x.dtype:
+            injection = rounded_to(injection, x.dtype).astype(x.dtype)
     chosen = norm_swiglu.rms_kernel(implementation, x, scale, dtype, fp32_statistics, branch=output,
                                     inject=injection, axes=axes, epilogue=activation,
                                     supplied_total=total is not None and branch is None,

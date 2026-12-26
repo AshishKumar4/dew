@@ -23,7 +23,7 @@ from dew.batch import Variables, merge, thaw
 from dew.collective import read_home
 from dew.nn.host_memory import HeldRow
 from dew.nn.protocols import BankedStacks, StagedStacks
-from dew.nn.sharding import drop_leading, leading_row
+from dew.nn.sharding import drop_leading, leading_row, spec_partitions, with_partitions
 
 if TYPE_CHECKING:
     from .decoder_stack import RowStack
@@ -89,6 +89,14 @@ def stacks_run(tree: Mapping) -> bool:
     """Whether `tree`, a collection of a stack's variables, holds a run of its stack stacked by stage, a
     decode's stacked prediction depths (`DEPTHS`) aside, which are no run of it."""
     return any(not name.startswith(DEPTHS) for name in tree.get('stages', ()))
+
+
+def banked_layers(variables: Variables) -> set[int]:
+    """The layers a run's bank holds in some collection of a stack's `variables`, its cache aside: stacked by
+    stage, or under the run's name."""
+    held = [tree for name, tree in variables.items() if name != 'cache' and isinstance(tree, Mapping)]
+    return {index for tree in held for name in (*tree, *tree.get('stages', ()))
+            if len(run := group_layers(name) or ()) > 1 for index in run}
 
 
 def stacks_depths(params: Variables, count: int) -> bool:
@@ -360,6 +368,20 @@ class Stacked:
         return (*self.leading, *(max(sizes) for sizes in zip(*map(np.shape, self.rows), strict=True)))
 
 
+def placements(tree) -> tuple[jax.sharding.Sharding | None, ...]:
+    """Where each leaf of `tree`, a layer's subtree, lies, for the layers that lie alike to stack as one run
+    (`StackView.layer_structures`): a device array's sharding, its spec over every dimension of the leaf, or
+    the one an abstract leaf states; None for a host array and for a leaf traced, which state none."""
+    def placed(leaf) -> jax.sharding.Sharding | None:
+        sharding = getattr(leaf, 'sharding', None)
+        if not isinstance(sharding, jax.sharding.NamedSharding):
+            return sharding
+        entries = spec_partitions(sharding.spec, len(leaf.shape))
+        return jax.sharding.NamedSharding(sharding.mesh, with_partitions(sharding.spec, entries),
+                                          memory_kind=sharding.memory_kind)
+    return tuple(map(placed, jax.tree.leaves(tree)))
+
+
 def scanned_store(model, variables: Variables, *, stack: RowStack = stacked_rows) -> Variables:
     """`variables`, a store held a layer at a time, with every run `model`'s scan on one stage reads stacked
     by stage as that scan reads it in place (`staged_runs` over `StagedStacks.stage_sites` at one stage, its
@@ -452,27 +474,31 @@ def _staged(view, collection: str, stack: RowStack, node):
 def held_at(model, variables: Variables) -> Callable[[tuple[str, ...]], tuple[str, ...]] | None:
     """Where `variables`, a store `scanned_store` stacked on one stage, holds a stored layer's module path
     in `params`: `layers_5/attn` as `stages/layers_4_7/layers_1/attn` (a periodic run's position) or
-    `stages/layers_4_7/attn`, a decoder's below its namespace, a layer no run stacks where it is; the map a
+    `stages/layers_4_7/attn`, a decoder's below its namespace, a layer no run stacks where it is, as some
+    collection's own keys say (`StackView.run_at`: layers that read alike may lie apart, row 20398); the map a
     reader of its layers' paths (a projection group, `dew.nn.projections`) takes back to the store. None for
     a store held a layer at a time or over a pipeline's stages, and for one that holds some of a run's
     layers in another collection on their stored layers, where no one path holds a layer."""
     if not isinstance(model, StagedStacks) or not stacked_by_stage(variables.get('params', {})) or (
             stage_count(variables) != 1):
         return None
-    sites = [site for site in model.stage_sites(variables, 1) if not site.root]
-    for site in sites:
-        for tree in variables.values():
-            node = _below(tree, site.namespace)
-            if isinstance(node, Mapping) and site.view.holds(node) and 'stages' not in node:
-                return None
+    homes = [(site, [node for tree in variables.values()
+                     if isinstance(node := _below(tree, site.namespace), Mapping)])
+             for site in model.stage_sites(variables, 1) if not site.root]
+
+    def run_of(site, nodes: Sequence[Mapping], layer: str) -> tuple[str, ...] | None:
+        return next((at[0] for node in nodes if (at := site.view.run_at(node, layer)) is not None), None)
+
+    if any('stages' not in node and any(run_of(site, nodes, name) is not None for name in node)
+           for site, nodes in homes for node in nodes):
+        return None
 
     def held(path: tuple[str, ...]) -> tuple[str, ...]:
-        for site in sites:
+        for site, nodes in homes:
             depth = len(site.namespace)
-            if path[:depth] == site.namespace and len(path) > depth:
-                keys = site.view.staged_keys(path[depth])
-                if keys is not None:
-                    return (*path[:depth], 'stages', *keys, *path[depth + 1:])
+            if path[:depth] == site.namespace and len(path) > depth and (
+                    run := run_of(site, nodes, path[depth])) is not None:
+                return (*path[:depth], *run, *path[depth + 1:])
         return path
     return held
 

@@ -620,11 +620,10 @@ class SpannedBundle(NamedTuple):
 
 
 class SpannedRecord(NamedTuple):
-    """Typed `(endpoints, sown, saved_steps)` handed back to `spanned_run` during window replay."""
+    """One pass's shared endpoint history and its scans' saved values, handed back on window replay."""
 
     endpoints: jax.Array
-    sown: object
-    saved_steps: object
+    bundles: tuple[SpannedBundle, ...]
 
 
 class SpanCarry(NamedTuple):
@@ -660,7 +659,7 @@ class SpanReads:
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
     capture_bundle: bool = struct.field(pytree_node=False, default=False)
-    replay_record: SpannedRecord | None = None
+    replay_record: tuple[jax.Array, SpannedBundle] | None = None
 
     def rows(self, first: int, count: int):
         assert self.parameters is not None, "a first pass's sub-blocks read nothing"

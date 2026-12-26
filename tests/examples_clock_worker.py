@@ -63,6 +63,7 @@ def examples_clock(args) -> dict:
     from dew.data.pipeline import ObjectiveData, Pipeline
     from dew.objectives.base import Aux, Objective
     from dew.optim import Linear, OptimConfig
+    from dew.state import Count
     from dew.training import Checkpoints, Cooldowns, MeshSpec, Pause, Trainer
 
     expands = args.deal != "order"
@@ -139,7 +140,7 @@ def examples_clock(args) -> dict:
               for record in range(1, RECORDS + 1)}
     cooled = [scalars["cooldown/val/loss"] for scalars in tracker.scalars if "cooldown/val/loss" in scalars]
     # A run whose plan counts its steps ahead keeps no clock (`TrainState.consumed`).
-    consumed = None if state.consumed is None else int(state.consumed)
+    consumed = None if state.consumed is None else Count.host(state.consumed)
     return {"step": int(state.step), "consumed": consumed, "counts": counts, "dealt": dealt,
             "batches": batches, "cooled": cooled,
             "logged": [scalars.get("train/examples_consumed") for scalars in trained]}

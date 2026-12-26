@@ -989,8 +989,8 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
     off_obj = LMObjective(m_off, 7, head_chunks=1, ema_decay=None)
     save_obj = LMObjective(m_save, 7, head_chunks=1, ema_decay=None)
     with generation.assumed("sm103"):
-        off_opts = memory_mod.step_compiler_options(off_obj, 512, frozen=False, devices=8)
-        save_opts = memory_mod.step_compiler_options(save_obj, 512, frozen=False, devices=8)
+        off_opts = memory_mod.step_compiler_options(off_obj, devices=8)
+        save_opts = memory_mod.step_compiler_options(save_obj, devices=8)
     assert off_opts is not None and off_opts.get("xla_gpu_enable_pipelined_host_offloading") is True
     assert "xla_gpu_pipeline_all_gather" not in off_opts
     assert save_opts is None or "xla_gpu_enable_pipelined_host_offloading" not in save_opts

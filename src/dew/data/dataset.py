@@ -1235,7 +1235,7 @@ class FilledBatch(pygrain.MapTransform):
         filled = {**take_batch(element, indices), VALID_ROWS: valid}
         if EXAMPLES_CONSUMED in element:
             # A repeat consumes nothing: its row's examples are the real row's.
-            filled[EXAMPLES_CONSUMED] = np.where(valid, filled[EXAMPLES_CONSUMED], 0).astype(np.int32)
+            filled[EXAMPLES_CONSUMED] = np.where(valid, filled[EXAMPLES_CONSUMED], 0).astype(np.uint64)
         return filled
 
 

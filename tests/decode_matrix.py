@@ -44,11 +44,11 @@ def supported(case: dict[str, str]) -> bool:
     heads, kv_heads, width, dtype = head_shapes(case, HEADS)
     with generation.assumed(case["generation"]), _precision(case):
         if case["layout"] == "dense":
-            query = jnp.zeros((ROWS, 1, heads, width), dtype)
-            key = jnp.zeros((ROWS, CAPACITY, kv_heads, width), dtype)
-            sinks = jnp.zeros((heads,), jnp.float32)
-            called = attention_case(query, key, key_value_seq_lengths=jnp.asarray(LENGTHS, jnp.int32),
-                                    **_hooks(case, sinks))
+            query = jax.ShapeDtypeStruct((ROWS, 1, heads, width), dtype)
+            key = jax.ShapeDtypeStruct((ROWS, CAPACITY, kv_heads, width), dtype)
+            lengths = jax.ShapeDtypeStruct((ROWS,), jnp.int32)
+            sinks = jax.ShapeDtypeStruct((heads,), jnp.float32)
+            called = attention_case(query, key, key_value_seq_lengths=lengths, **_hooks(case, sinks))
             op, called = attention_kernels.DECODE, called if attention_kernels.decodes(called) else None
         else:
             op = PAGED

@@ -574,16 +574,11 @@ class KernelOp(tokamax.Op):
 
     HOOKS: ClassVar[tuple[str, ...]] = ()
     calibration_family: ClassVar[str | None] = None
-    TILE_HOOK: ClassVar[str | None] = None
 
     @property
     def resolved_calibration_family(self) -> str:
         """Canonical cost-model calibration family for this op (explicit class declaration or module stem)."""
         return self.calibration_family or type(self).__module__.rsplit(".", 1)[-1]
-    """Hook whose actual candidate program (not just its lookup fingerprint) determines timing reuse."""
-
-    def candidate_dependent(self) -> bool:
-        return self.TILE_HOOK is not None and getattr(self, self.TILE_HOOK) is not None
 
     CARRIES_DERIVATIVE: ClassVar[bool] = False
     """Whether a call of the op carries its own derivative, launches its config decides: a gradient's product
@@ -632,82 +627,49 @@ class KernelOp(tokamax.Op):
         # call of an op carrying its derivative is its pulled op's (`moded`), keyed and timed so.
         if (moded := self.moded()) is not self:
             return moded(*args, **kwargs)
-        return self.run_bound(self.bind(*args, **kwargs))
+        from dew.nn.kernels.templates import launch_names, report
 
-    def resolve_bound(self, ba: tokamax.BoundArguments) -> tuple:
-        """Select once for a bound launch, retaining its tuning key and admission for observation."""
+        ba = self.bind(*args, **kwargs)
         config = self.config
-        keyed = admission = None
+        collected = _cache.KERNEL_SEEN.value
+        keyed = self.keyed(ba) if config is None and collected is not None else None
         if config is None:
-            keyed = self.keyed(ba) if _cache.KERNEL_SEEN.value is not None else None
-            if keyed is not None and self.candidate_dependent() and tuning_evidence.observing():
-                admission = tuning_evidence.admission(self, _live_bucket(self, keyed), ba)
-            config = self.taken(ba, keyed=keyed, admission=admission)
+            config = self.taken(ba, keyed=keyed)
             if config is None:
                 raise self.exhausted(ba)
         else:
             config = self._checked(ba, self.completed(ba, config))
-        return config, keyed, admission
-
-    def run_bound(self, ba: tokamax.BoundArguments, *, resolved: tuple | None = None):
-        """Execute and observe the selected launch, using its priced resolution where already made."""
-        from dew.nn.kernels.templates import launch_names, report
-
-        config, keyed, admission = self.resolve_bound(ba) if resolved is None else resolved
         # The launch runs on its bound arguments (the facts a template's `bind` states from its operands, as
         # its key reads them); its kernels carry it in their names, so a compile's reports name it
         # (`launch_names.launching`).
         with launch_names.launching(self, ba, config) as hooks:
-            if keyed is not None and (collected := _cache.KERNEL_SEEN.value) is not None:
+            if keyed is not None and collected is not None:
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
                 # name it, which `tune` joins to the calls a run may make.
                 knobs = self.tuning_config(config)
                 collected.found.append(Observed(self, keyed, knobs, shaped(ba), launch_names.launch_digest(),
-                                                Placement.current(), admission))
-            awaiting = report.awaiting(ba)
-            walk = None if awaiting is None else self.certified_walk(ba, config)
-            return self._captured(config, ba.args, ba.kwargs, hooks, walk, awaiting)
-
-    def certified_walk(self, ba: tokamax.BoundArguments, config: Hashable
-                       ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:
-        """The kernels certification captures of a call of `ba` at `config` (`_captured`) and a resource
-        derivation lowers (`lowering`), as a function of the call's arguments and keywords, where they are
-        other than the call's own: a call whose program runs more than the launch it certifies (the attention
-        forward's conditional, its rare scaled op beside the common one) states its walk. None, every other
-        launch's: the call's own output (`_fwd`'s), captured once and run as captured."""
-        del ba, config
-        return None
+                                                Placement.current()))
+            return self._captured(config, ba.args, ba.kwargs, hooks, report.awaiting(ba))
 
     def _captured(self, config: Hashable, args: tuple, kwargs: dict, hooked: bool,
-                  walk: Callable | None, awaiting: tuple | None = None):
-        """Name hooked kernels from the programs their bodies ran, both in the call and when lowered
-        alone. A certification captures the actual call unless the op states a narrower walk."""
+                  awaiting: tuple | None = None):
+        """Name hooked kernels and certify the same program the launch executes."""
         from dew.nn import derivatives
         from dew.nn.kernels.templates import launch_names, report
 
         if awaiting is None and not hooked:
-            return walk(args, kwargs) if walk is not None else self._fwd(*args, config=config, **kwargs)[0]
+            return self._fwd(*args, config=config, **kwargs)[0]
         arrays, fill = programs.holes((args, kwargs), lambda leaf: isinstance(leaf, jax.Array))
 
-        def renamed(only: Callable | None) -> tuple:
-            def call(*xs):
-                args, kwargs = fill(xs)
-                if only is not None:
-                    return only(args, kwargs)
-                return self._fwd(*args, config=config, **kwargs)[0]
+        def call(*xs):
+            args, kwargs = fill(xs)
+            return self._fwd(*args, config=config, **kwargs)[0]
 
-            # Its settled arrays settled again as the trace's fresh tracers (`derivatives.settled_through`).
-            traced = derivatives.settled_through(call, arrays)
-            closed, shapes = jax.make_jaxpr(traced, return_shape=True)(*arrays)
-            return closed.replace(jaxpr=launch_names.kernels_renamed(closed.jaxpr)), shapes
-
-        closed, shapes = renamed(walk)
+        traced = derivatives.settled_through(call, arrays)
+        closed, shapes = jax.make_jaxpr(traced, return_shape=True)(*arrays)
+        closed = closed.replace(jaxpr=launch_names.kernels_renamed(closed.jaxpr))
         if awaiting is not None:
             report.capture(awaiting, closed)
-            if walk is not None:
-                if not hooked:
-                    return self._fwd(*args, config=config, **kwargs)[0]
-                closed, shapes = renamed(None)
         return jax.tree.unflatten(jax.tree.structure(shapes), jax_core.jaxpr_as_fun(closed)(*arrays))
 
     def exhausted(self, ba: tokamax.BoundArguments) -> refusals.Exhausted:
@@ -733,12 +695,11 @@ class KernelOp(tokamax.Op):
         return config, passed
 
     def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
-              admission: tuning_evidence.Admission | None = None,
               certify: bool = True) -> Hashable | None:
         """An explicit pin precedes a measured pick. Only a derivation is certified here; with
         `certify=False` (read-only pricing), walks in-process refusals and persisted verdicts through
         `walk_verdicts` without compiling candidates (row 19126)."""
-        if (selected := self.chosen(ba, keyed=keyed, admission=admission)) is not None:
+        if (selected := self.chosen(ba, keyed=keyed)) is not None:
             return selected
         derived = self.remaining(ba)
         if derived is None:
@@ -748,8 +709,8 @@ class KernelOp(tokamax.Op):
         config, passed = self.walk_verdicts(ba, derived)
         return None if config in passed else config
 
-    def chosen(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
-               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
+    def chosen(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None
+               ) -> Hashable | None:
         """The caller's pin or a measured pick admitted at this call. A cache
         miss leaves the derived tile and competing routes to their usual price."""
         if (pin := self.pinned(ba)) is not None:
@@ -757,7 +718,7 @@ class KernelOp(tokamax.Op):
         if not reads_picks():
             return None
         picks_held(Placement.current().device_kind())
-        return self._measured_pick(ba, _pick(self, self.keyed(ba) if keyed is None else keyed, admission))
+        return self._measured_pick(ba, _pick(self, self.keyed(ba) if keyed is None else keyed))
 
     def _checked(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
         if not self.pinnable(ba, config):
@@ -995,7 +956,7 @@ class KernelOp(tokamax.Op):
         """The launch of `ba` at `config` as a resource derivation lowers it (never run), or with `config`
         None at the config `__call__` takes (derived; where a device certifies launches as it traces,
         `report.certified`, a config whose kernels spill refused for the next): a function of the call's
-        arrays making this launch's kernels alone (its walk where it states one, `certified_walk`) and
+        arrays making this launch's kernels and
         their abstract values, each of its array's weak type and manual axis type in its call's map
         (`programs.manual_spec`), which a certification's map casts it to (`report.lowered_launch`);
         compiled, not interpreted, where the launch takes `interpret`."""
@@ -1003,7 +964,6 @@ class KernelOp(tokamax.Op):
         from dew.nn.kernels.templates import launch_names
 
         dynamic, fill = programs.holes((ba.args, ba.kwargs), traced_operand)
-        walk = None if config is None else self.certified_walk(ba, config)
 
         def fn(*arrays):
             args, kwargs = fill(arrays)
@@ -1014,7 +974,7 @@ class KernelOp(tokamax.Op):
             # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
             # launch's register models (`refusals.Launch.kernels`).
             with launch_names.launching(self, ba, config) as hooks:
-                return self._captured(config, args, kwargs, hooks, walk)
+                return self._captured(config, args, kwargs, hooks)
 
         typed = [jax.typeof(leaf) for leaf in dynamic]
         # Lowered with its settled arrays settled again as the lowering's fresh tracers of them, as the call
@@ -1385,27 +1345,11 @@ def _live_bucket(op: KernelOp, keyed: tokamax.BoundArguments) -> tokamax.BoundAr
     return tokamax.BoundArguments(op, keyed.arguments) if keyed.op is not op else keyed
 
 
-def _pick(op: KernelOp, keyed: tokamax.BoundArguments, admission: tuning_evidence.Admission | None = None
-          ) -> Timings | None:
-    """Look up the persisted key, admitting its pick only in the live call's space at those shapes."""
+def _pick(op: KernelOp, keyed: tokamax.BoundArguments) -> Timings | None:
+    """Reuse a measured winner when the live launch still offers it for this bucket."""
     stored = keyed.cached_autotuning_data
-    if not isinstance(stored, Timings):
-        return None
-    bucket = _live_bucket(op, keyed)
-    if not op.candidate_dependent():
-        return stored if stored.fastest_config in bucket.autotuning_configs else None
-    ordered = sorted(stored.prune_errors().items(), key=lambda timed: timed[1].median_evaluation_time_ms)
-    for config, timing in ordered:
-        digest = timing.metadata.get("program")
-        if digest is None:
-            continue
-        if admission is not None:
-            matches = admission.programs.get(config) == digest
-        else:
-            matches = (config in bucket.autotuning_configs and
-                       digest == tuning_evidence.fingerprint(tuning_evidence.candidate(op, bucket, config)))
-        if matches:
-            return Timings({config: timing})
+    if isinstance(stored, Timings) and stored.fastest_config in _live_bucket(op, keyed).autotuning_configs:
+        return stored
     return None
 
 
@@ -1506,7 +1450,6 @@ class Observed(NamedTuple):
     arguments: tokamax.BoundArguments
     digest: str | None
     placed: Placement
-    admission: tuning_evidence.Admission | None = None
 
     @property
     def launch(self) -> Launch:

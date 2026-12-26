@@ -75,7 +75,7 @@ from dew.objectives.base import Initializer, Metric, Objective, TrainingScalar
 from dew.optim import OptimConfig
 from dew.optim_schedules import reclocked
 from dew.scores import Summary
-from dew.state import Accumulation, Open, TrainState, last_commit, local_count, update_open
+from dew.state import Accumulation, Count, Open, TrainState, last_commit, local_count, update_open
 from dew.telemetry.profile import Profiler, region
 from dew.telemetry.records import EvaluationFailed
 from dew.training.budget import Pause, Plateau, every_step, recorded
@@ -1034,10 +1034,6 @@ class FitRun:
         return next(self.train, None)
 
 
-CLOCK_LIMIT = 2 ** 31 - 1
-"""The most examples a clock counts: the devices hold it as int32 (`TrainState.consumed`)."""
-
-
 def clocked(examples: int | None, steps: int | None, *, custom_progress: bool = False,
             bound_ends: bool = True) -> int | None:
     """The examples bound of a run that no plan counts steps ahead of, which keeps its progress in the
@@ -1047,9 +1043,7 @@ def clocked(examples: int | None, steps: int | None, *, custom_progress: bool = 
     whole run) is refused. A rollout's batch consumes what the batches it read did
     (`dew.training.rollout.carried`), the run reading ahead for its stream's end after the
     rollout's last draw. Its progress reaches its end where its read ends at its bound
-    (`Loader.bound_ends`), so a
-    take or slice after the bound, which would end it first, is refused, as is a bound past what the
-    clock counts."""
+    (`Loader.bound_ends`), so a take or slice after the bound, which would end it first, is refused."""
     if examples is None or steps is not None:
         return None
     if custom_progress:
@@ -1061,9 +1055,6 @@ def clocked(examples: int | None, steps: int | None, *, custom_progress: bool = 
         raise ValueError("a run bounded in examples that no plan counts ahead ends where its bound does, "
                          "which its schedule's end reads; a take or slice after the bound would end it "
                          "first: name the run's length once, by examples= or by the take")
-    if examples > CLOCK_LIMIT:
-        raise ValueError(f"examples={examples} is past the {CLOCK_LIMIT} a run's clock counts on its "
-                         "devices; bound the run in steps or tokens")
     return examples
 
 
@@ -1089,18 +1080,17 @@ def credited(column: jax.Array | np.ndarray, examples: int) -> jax.Array | np.nd
     every process of a pool does the same and no transfer waits on another process; a column on the host
     is one process's whole batch."""
     if not isinstance(column, jax.Array):
-        owed = np.zeros(np.shape(column), np.int32)
-        owed[0] = examples
-        return column + owed
+        held = column.copy()
+        held[0] = Count.words(Count.host(held[0]) + examples)
+        return held
 
     def credit(shard: jax.Shard) -> jax.Array:
         counts = shard.data
         assert isinstance(counts, jax.Array), "an addressable shard holds its rows' counts"
         if shard.index and (shard.index[0].start or 0):
             return counts
-        owed = np.zeros(counts.shape, np.int32)
-        owed[0] = examples
-        return counts + jax.device_put(owed, shard.device)
+        owed = jax.device_put(Count.words(examples), shard.device)
+        return counts.at[0].set(Count.add(counts[0], owed))
 
     return jax.make_array_from_single_device_arrays(column.shape, column.sharding,
                                                     [credit(shard) for shard in column.addressable_shards])
@@ -1131,7 +1121,7 @@ def afresh(initial: TrainState, made: optax.OptState, examples: int | None) -> T
     on that clock too (`dew.state.WindowStart`), and its schedules in the form the run's
     own optimizer makes (`made`, its init's shapes; `dew.optim_schedules.reclocked`), a DiLoCo run's in each
     group's inner state, its outer optimizer's as it is."""
-    consumed = None if examples is None else jnp.zeros((), jnp.int32)
+    consumed = Count.examples(examples)
     if initial.inner is not None:
         return dataclasses.replace(initial, consumed=consumed, inner=regrouped(
             initial.inner, lambda own: dataclasses.replace(
@@ -1151,7 +1141,7 @@ def _rebased(window: Accumulation | None, examples: int | None) -> Accumulation 
         return window
     began = jnp.shape(window.started.step)
     return dataclasses.replace(window, started=dataclasses.replace(
-        window.started, consumed=None if examples is None else jnp.zeros(began, jnp.int32)))
+        window.started, consumed=Count.examples(examples, began)))
 
 
 def validation_read(name: str, suite: EvalSuite, *, read: bool, previewed: bool) -> None:
@@ -1182,15 +1172,16 @@ def consumption_counted(batch: Batch, *, clocked: bool, counting: bool = False,
         raise ValueError("a step after the examples bound dropped the batch's count of the examples it "
                          f"consumes ({EXAMPLES_CONSUMED!r}), which this run's progress reads: a native Grain "
                          "step that rebuilds its records keeps no count")
-    count = ConsumedCount(int(np.sum(batch[EXAMPLES_CONSUMED])))
+    rows = np.asarray(batch[EXAMPLES_CONSUMED], np.uint64)
+    count = ConsumedCount(int(rows.sum()))
     if not clocked:
         return {**{name: value for name, value in batch.items() if name != EXAMPLES_CONSUMED},
                 CONSUMED_COUNT: count}
-    counted_batch = {**batch, CONSUMED_COUNT: count}
+    counted_batch = {**batch, EXAMPLES_CONSUMED: Count.words(rows), CONSUMED_COUNT: count}
     if VALID_ROWS not in batch and marks_rows:
         # A clocked read ends at its bound, in a short batch filled and marked: each of its batches marks
         # its real rows, so every one is the same tree, the run's one program.
-        counted_batch[VALID_ROWS] = np.ones(len(np.asarray(batch[EXAMPLES_CONSUMED])), bool)
+        counted_batch[VALID_ROWS] = np.ones(len(rows), bool)
     return counted_batch
 
 

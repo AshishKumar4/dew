@@ -116,7 +116,7 @@ def test_a_program_calling_a_library_its_runtime_could_not_make_ahead_is_refused
 def test_a_programs_library_calls_are_read_with_the_types_they_read():
     """Read the actual library targets and operand types, including variant spellings."""
     from dew.nn.kernels import generation
-    from dew.runtime_calls import _library_program, program_calls
+    from dew.runtime_calls import _library_program, _probe, program_calls
 
     module = """HloModule calls
 
@@ -143,7 +143,8 @@ ENTRY main {
     square = jax.ShapeDtypeStruct((256, 256), jax.numpy.bfloat16,
                                  sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
     with generation.assumed("sm103"), jax.set_mesh(mesh):
-        probe = _library_program("__cublas$lt$matmul", "bf16", (square, square))
+        function, _, options = _probe("__cublas$lt$matmul", "bf16", mesh.devices.flat[0])
+        probe = _library_program(function, options, (square, square))
         assert program_calls(probe) == {"__cublas$lt$matmul": ("bf16",)}
 
 
@@ -231,6 +232,44 @@ def test_a_probe_calling_any_library_but_the_one_asked_alone_is_never_run(call, 
         assert list(unmade.values()) == [frozenset({call})] and not runs
     # Each probe releases its charge before the next program's admission, including a probe never run.
     assert (charged, after) == ([0] * (4 if unmade else 2), 0)
+
+
+def test_a_held_archive_readies_its_calls_alone_and_only_while_its_run_holds_it():
+    """A file of programs compiled ahead hands its probes and narrows the handles a process readies only while
+    a run holds it (`runtime_calls.handing`): within, the process readies the library calls its programs make
+    alone, asking the file for each GPU's probes; past it, as before any file, every call, asking none (row
+    20332: each file read stayed handed for the process's life, a stale one's calls readied by a later
+    run)."""
+    from dew.runtime_calls import RUNTIME_CALLS, handing, runtime_started
+
+    asked: list[tuple[int, str]] = []
+    consulted: list[int] = []
+
+    class Probe(str):
+        """A probe's program as its module's text, which `program_calls` reads."""
+
+        def __call__(self, *operands):
+            return operands
+
+    def probe(call: str, device, element: str):
+        asked.append((device.id, call))
+        shape = f"({element}[8,4]{{1,0}}, s8[1024]{{0}})"
+        return Probe(f"HloModule probe\n\nENTRY main {{\n  x = {element}[8,16]{{1,0}} parameter(0)\n"
+                     f"  w = {element}[16,4]{{1,0}} parameter(1)\n"
+                     f'  ROOT c = {shape} custom-call(x, w), custom_call_target="{call}"\n}}\n'), ()
+
+    def handed(device):
+        consulted.append(device.id)
+        return {}
+
+    held, after = (SimpleNamespace(platform="gpu", process_index=jax.process_index(), id=next(_ORDINALS),
+                                   compute_capability="7.5", device_kind="Tesla T4") for _ in range(2))
+    with handing(handed, ["__cublas$lt$matmul"]):
+        runtime_started([held], probe=probe)
+    runtime_started([after], probe=probe)
+    assert [call for device, call in asked if device == held.id] == ["__cublas$lt$matmul"], asked
+    assert sorted(call for device, call in asked if device == after.id) == sorted(RUNTIME_CALLS), asked
+    assert consulted == [held.id], consulted
 
 
 # A fresh process holding a sizing: a program solving a triangular system, compiled as Dew compiles it,

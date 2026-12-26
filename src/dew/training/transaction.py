@@ -80,7 +80,7 @@ from dew.objectives.base import (
 )
 from dew.objectives.routing import refuse_fixed_routers
 from dew.optim import clips_qk, pooled_update, post_step_order, stepped, widens
-from dew.state import Accumulation, TokenCount, TrainState, apart, occupancy, started_fields, together
+from dew.state import Accumulation, Count, TrainState, apart, occupancy, started_fields, together
 from dew.training import host_tables
 from dew.training.distributed import microbatch
 from dew.training.inspection import Inspection, Summaries, stacked, summaries
@@ -319,12 +319,12 @@ def outcome_of(step: jax.Array, clock: jax.Array | None, microstep: jax.Array, a
     if aux.record is not None:
         assert "evaluated" in aux.record, "a recording transaction stacks its evaluations (`recorded`)"
         metrics |= recorded_metrics(aux.record)
-    clock = None if clock is None else (clock + consumed).astype(clock.dtype)
     next_step = step + stepped
     if committed is not None and committed.admitted is not None:
         next_step = jnp.where(committed.admitted, next_step, step)
-        clock = None if clock is None else jnp.where(committed.admitted, clock, clock - consumed).astype(
-            clock.dtype)
+        consumed = jnp.where(committed.admitted, consumed, np.uint32(0))
+    if clock is not None:
+        clock = Count.add(clock, consumed)
     finite = jnp.isfinite(loss) if committed is None or committed.finite is None else committed.finite
     return (next_step, clock, loss, metrics, finite, advanced > microstep,
             dataclasses.replace(committed, finite=None) if committed is not None else None)
@@ -1523,7 +1523,7 @@ class Transaction:
         if self.bound is None or current.consumed is None:
             raise ValueError("a schedule over the run's progress reads the examples it consumed, which only "
                              "a run bounded in examples that no plan counts ahead keeps")
-        return jnp.asarray(current.consumed, jnp.float32) / self.bound
+        return Count.fraction(current.consumed, self.bound)
 
     def _placed_gradient(self, gradient: Variables) -> Variables:
         """The window's gradient where the parameters are placed (`placed`), its handed copies' partial sums
@@ -1716,7 +1716,7 @@ class Transaction:
         def retain(acc):
             acc = dataclasses.replace(self._spanned(state, acc, acc, closes=False), fill=occupancy(acc) + 1)
             if acc.tokens is not None:
-                acc = dataclasses.replace(acc, tokens=TokenCount.add(acc.tokens, read))
+                acc = dataclasses.replace(acc, tokens=Count.add(acc.tokens, read))
             if not self.shared:
                 assert acc.attempts is not None, "a replayed window holds its microbatches' attempts"
                 acc = dataclasses.replace(
@@ -1881,7 +1881,7 @@ class Transaction:
         if admitted is not None:
             due = due & admitted
         held = (tokens if previous is None or previous.tokens is None
-                else TokenCount.add(previous.tokens, tokens))
+                else Count.add(previous.tokens, tokens))
         numerical, rest, inspected, native_finite, norm, state_finite, unfinite = self.committed_when(
             None if self.apart else due, numerical, pending, finite, attempted=attempted, holding=holding)
         inspected = {**inspected, **self.watched_summaries(aux, probed)}
@@ -1923,7 +1923,7 @@ class Transaction:
         done = applied & trained
         counted = due & accepted & done
         if state.deferred is not None:
-            held = TokenCount.add(state.deferred, jnp.where(taken, held, 0).astype(jnp.uint32))
+            held = Count.add(state.deferred, jnp.where(taken, held, 0).astype(jnp.uint32))
             waiting = jnp.where(due & accepted & trained & ~done, held, jnp.where(counted, 0, state.deferred))
             advanced = dataclasses.replace(advanced, deferred=waiting.astype(jnp.uint32))
         if self.split == 1:

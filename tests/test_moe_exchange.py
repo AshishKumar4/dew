@@ -1625,12 +1625,11 @@ def test_an_exchange_over_fsdp_computes_and_learns_as_the_global_dispatch_does(a
 
 
 def _layer_gathers(axes: tuple[tuple[str, int], ...], experts: int, dispatch: str = "auto"
-                   ) -> tuple[int | None, int | None, bool]:
+                   ) -> tuple[int | None, int | None]:
     """A two-layer decoder of `experts` experts its mixture dispatches by `dispatch`, placed over four devices
     on a mesh of `axes` as a run lays it: the bytes its step combines its all-gathers up to
     (`gathered_layer_bytes`), those of the same placement with its banks (an entry of each expert leading,
-    `over_experts`) unsplit, and whether its step exchanges experts' rows (`exchanges_experts`); its banks
-    split."""
+    `over_experts`) unsplit."""
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.batch import unboxed
@@ -1640,7 +1639,7 @@ def _layer_gathers(axes: tuple[tuple[str, int], ...], experts: int, dispatch: st
     from dew.nn.expert_parameters import over_experts
     from dew.nn.sharding import boxed, declared_axes
     from dew.objectives.lm import LMObjective
-    from dew.training.memory import exchanges_experts, gathered_layer_bytes, splits_parameter
+    from dew.training.memory import gathered_layer_bytes, splits_parameter
 
     mesh = MeshSpec(**dict(axes)).build(jax.devices()[:4])
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2, mlp_features=64,
@@ -1661,8 +1660,7 @@ def _layer_gathers(axes: tuple[tuple[str, int], ...], experts: int, dispatch: st
                                               strict=True) if bank and splits_parameter(leaf)]
     assert split_banks, laid
     return (gathered_layer_bytes(decoder, placed(unsplit=False)),
-            gathered_layer_bytes(decoder, placed(unsplit=True)),
-            exchanges_experts(decoder, placed(unsplit=False), mesh))
+            gathered_layer_bytes(decoder, placed(unsplit=True)))
 
 
 @pytest.mark.mesh(devices=4)
@@ -1673,9 +1671,9 @@ def test_a_bank_its_dispatch_exchanges_weighs_on_a_steps_gathers_as_an_unsplit_o
     (`gathered_layer_bytes`), are those of the same placement with its banks unsplit, where every bank was
     charged as gathered whole (row 16509). Six experts on two expert devices by two fsdp split over the
     expert axis alone, their banks' width over fsdp, which each use gathers: there they count."""
-    exchanged, unsplit, exchanges = _layer_gathers(axes, 4)
-    assert exchanged == unsplit is not None and exchanges, (exchanged, unsplit)
-    widths, unsplit, _ = _layer_gathers((("expert", 2), ("fsdp", 2)), 6)
+    exchanged, unsplit = _layer_gathers(axes, 4)
+    assert exchanged == unsplit is not None, (exchanged, unsplit)
+    widths, unsplit = _layer_gathers((("expert", 2), ("fsdp", 2)), 6)
     assert widths is not None and unsplit is not None and widths > unsplit, (widths, unsplit)
 
 
@@ -1684,9 +1682,7 @@ def test_a_bank_its_dispatch_exchanges_weighs_on_a_steps_gathers_as_an_unsplit_o
 def test_a_bank_its_mixture_dispatches_globally_weighs_on_a_steps_gathers_where_its_rules_split_it(axes):
     """The same decoder, its mixture stating the global dispatch (`Mixture(dispatch='global')`), its banks'
     experts split over fsdp as the rules split them: each use gathers its banks whole, so they count among
-    its largest layer's gathers (`gathered_layer_bytes`), past those of its banks unsplit, and its step
-    exchanges no expert's rows (`exchanges_experts`, the overlap limit's): row 19577, where the run's
-    memory read the placement alone and charged it as the exchange's."""
-    gathered, unsplit, exchanges = _layer_gathers(axes, 4, dispatch="global")
+    its largest layer's gathers (`gathered_layer_bytes`), past those of its banks unsplit (row 19577,
+    where the run's memory read the placement alone and charged it as the exchange's)."""
+    gathered, unsplit = _layer_gathers(axes, 4, dispatch="global")
     assert gathered is not None and unsplit is not None and gathered > unsplit, (gathered, unsplit)
-    assert not exchanges

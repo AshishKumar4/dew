@@ -51,7 +51,6 @@ from dew.nn.kernels.tuning import (
     _pick,
     _Picks,
     decoded,
-    encoded,
     reading,
     seen,
     shapes,
@@ -624,16 +623,10 @@ def _clock_reader(device, *, nvml=None,
     return read
 
 
-def _timed(op: KernelOp, fill: Callable, config: Hashable, replays: Mapping | None) -> Callable | None:
-    """The program a sweep times `config` of `op`'s launch by, on the arrays `fill` places (`materialized`):
-    the launch as its call runs it, a pulled op's forward and pullback together (`report.reversed_run`, as
-    certification compiles it), or with `replays` (an admitted call's, `tuning_evidence.bound_replays`) its
-    replay of the call's own program, None where it holds none. The one program a config is priced by
-    (`_price`) and measured by (`_measured`)."""
+def _timed(op: KernelOp, fill: Callable, config: Hashable) -> Callable:
+    """The program priced and timed for this config, including reverse mode on a pulled launch."""
     from dew.nn.kernels.templates import report
 
-    if replays is not None:
-        return replays.get(config)
     configured = op.replace(config=config)
 
     def run(*arrays):
@@ -814,7 +807,7 @@ def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
     return total
 
 
-def _priced(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> _Priced | None:
+def _priced(timed: Callable, specs: Sequence[jax.ShapeDtypeStruct]) -> _Priced | None:
     """Analytical price and canonical 23-d residual features (`_Priced`) of `timed` on `specs` for the active
     GPU target: flattens calls and known-platform choices once (`_flattened_live`), quotes every emitted
     native launch via `emission.quote_launches`, adds non-native XLA segment work (`_xla_seconds`), and
@@ -823,8 +816,6 @@ def _priced(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> _P
     from dew.nn.kernels import launches
     from dew.nn.kernels.templates import emission
 
-    if timed is None:
-        return None
     try:
         traced = launches.priced_trace(timed, *specs).jaxpr
         flat = _flattened_live(traced)
@@ -1044,22 +1035,20 @@ def _swept[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[O
 
 def _shortlist(op: KernelOp, ba: tokamax.BoundArguments, space: Sequence[Hashable],
                prices: Mapping[Hashable, _Priced | None], *,
-               admission: tuning_evidence.Admission | None, placed: Placement, kind: str,
+               placed: Placement, kind: str,
                family: str, profile: cost.NodeSiliconProfile | None = None,
                bus_id: str | None = None,
-               timed_by_cfg: Mapping[Hashable, Callable | None] | None = None,
+               timed_by_cfg: Mapping[Hashable, Callable] | None = None,
                specs: Sequence[jax.ShapeDtypeStruct] | None = None,
                oracle_timings: Mapping[Hashable, tuple[int, float, float]] | None = None
                ) -> tuple[list[Hashable], int]:
-    """Rank `space` by calibrated `prices`, keeping the normalized derived baseline (`admission.derived` when
-    admitted, else `op.tuning_config(heuristics_config)` under `placed`) and refining top finalists through
-    `nvgpu-lean` when `NVGPU_LEAN_HOME` is provisioned for an off-GPU target."""
+    """Keep the derived baseline at this placement alongside the cheapest calibrated candidates.
+    Refine the finalists with nvgpu-lean when available for an off-GPU target."""
     from dew.nn.kernels import silicon_cal
 
     with _placed_in(placed):
         target = generation.gpu_target()
-        derived = (admission.derived if admission is not None
-                   else op.tuning_config(_live_bucket(op, ba).heuristics_config))
+        derived = op.tuning_config(_live_bucket(op, ba).heuristics_config)
     launch_counts = {
         cfg: max(1, entry.launch_count)
         for cfg, entry in prices.items()
@@ -1127,23 +1116,20 @@ def _oracle_measured(
     from dew.nn.kernels import silicon_cal
 
     placed = calls[0].placed if calls else Placement.current()
-    admission = calls[0].admission if calls else None
-    replays = tuning_evidence.bound_replays(admission) if admission is not None else None
     with _placed_in(placed):
         target = generation.gpu_target()
         kind, family = target.device_kind, op.resolved_calibration_family
-        derived = (admission.derived if admission is not None
-                   else op.tuning_config(_live_bucket(op, ba).heuristics_config))
+        derived = op.tuning_config(_live_bucket(op, ba).heuristics_config)
         specs, fill = _abstract_specs_and_fill(ba)
         space = _space(op, ba, calls)
-        timed_by_cfg = {cfg: _timed(op, fill, cfg, replays) for cfg in space}
+        timed_by_cfg = {cfg: _timed(op, fill, cfg) for cfg in space}
         prices = {cfg: _priced(timed_by_cfg[cfg], specs) for cfg in space}
     if not silicon_cal.oracle_enabled_for(target):
         return _OracleSelection(Timings({}), None)
     sku, cal = _sku(kind), _calibration(kind)
     policy = cal._policy_for(sku, family)
     ranked, wanted = _shortlist(
-        op, ba, space, prices, admission=admission, placed=placed, kind=kind, family=family,
+        op, ba, space, prices, placed=placed, kind=kind, family=family,
         oracle_timings={},
     )
     shortlist = [cfg for cfg in ranked[:wanted] if prices.get(cfg) is not None]
@@ -1199,11 +1185,7 @@ def _oracle_measured(
         cfg: tokamax.BenchmarkData(
             compile_time_ms=0.0,
             lower_time_ms=0.0,
-            metadata={
-                "oracle": "nvgpu-lean",
-                **({"program": admission.programs[cfg]}
-                   if admission is not None and cfg in admission.programs else {}),
-            },
+            metadata={"oracle": "nvgpu-lean"},
             evaluation_times_ms=(math.exp(fused_by_cfg[cfg].log_mu) * 1e3,),
         )
         for cfg in sim_pool
@@ -1246,8 +1228,6 @@ def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, call
 
 def _timeable_at(call: Observed, config: Hashable) -> bool:
     """`_timeable` of `call`'s keyed launch at its placement."""
-    if call.admission is not None:
-        return tuning_evidence.replay(call.admission.programs[config]) is not None
     with _placed_in(call.placed):
         return _timeable(call.op, _live_bucket(call.op, call.keyed), config)
 
@@ -1315,17 +1295,12 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
 
     arrays, fill = materialized(op, ba)
     flush = eviction()
-    admission = calls[0].admission if calls else None
-    replays = tuning_evidence.bound_replays(admission) if admission is not None else None
     placed = calls[0].placed if calls else Placement.current()
     device = get_default_device()
     kind, family, read_clock = device.device_kind, op.resolved_calibration_family, _clock_reader(device)
 
     def compiled(config):
-        # A pulled op's call timed as reverse mode runs it, as certification compiles it: backward's kernels
-        # beside forward's, since a forward's time alone picks its backward unseen; an admitted call's replay.
-        timed = _timed(op, fill, config, replays)
-        assert timed is not None  # an admitted call's configs certified are those it replays (`_timeable_at`)
+        timed = timed_by_cfg[config]
 
         def launched(arrays):
             return timed(*arrays)
@@ -1355,9 +1330,9 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     specs = [jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays]
     cal, bus_id = _device_calibration(device, kind, read_clock)
     with _placed_in(placed):
-        timed_by_cfg = {config: _timed(op, fill, config, replays) for config in space}
+        timed_by_cfg = {config: _timed(op, fill, config) for config in space}
         prices = {config: _priced(timed_by_cfg[config], specs) for config in space}
-    ranked, wanted = _shortlist(op, ba, space, prices, admission=admission, placed=placed, kind=kind,
+    ranked, wanted = _shortlist(op, ba, space, prices, placed=placed, kind=kind,
                                 family=family, profile=cal.profile, bus_id=bus_id,
                                 timed_by_cfg=timed_by_cfg, specs=specs)
     timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
@@ -1369,8 +1344,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                 if isinstance(built, Exception):
                     raise built
                 executable, lowering, compiled_ms = built
-                # Judge the actual replay executable, not a certification at a different shape or
-                # a queued verdict from the enclosing capture. Never time a spilling candidate.
+                # Check the block resources of the executable that will run.
                 if jax.default_backend() == "gpu":
                     # Its binaries read on a GPU alone: a CPU run or a server settling its picks loads no
                     # binary reader.
@@ -1379,10 +1353,6 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                     binaries = assembled.binaries(executable)
                     if past := past_block(binaries, generation.gpu_target().multiprocessor):
                         timings[config] = ValueError(f"candidate binaries no block launches: {past}")
-                        continue
-                    refused = [b.kernel for b in binaries if b.refused] if admission is not None else []
-                    if refused:
-                        timings[config] = ValueError(f"candidate binaries refused: {refused}")
                         continue
                 runs, after = [], []
                 for _ in range(REPEATS):
@@ -1415,10 +1385,9 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         _log.info("%s's sweep stopped at a held profiler (%s): %d configs read",
                   type(op).__name__, str(error),
                   len(read))
-    evidence = {} if admission is None else admission.programs
     cal_code = _calibration_code(op)
     measured = _benchmarks(
-        read, evidence, prices, clocks, calibration_code=cal_code, profile=cal.profile, kind=kind,
+        read, prices, clocks, calibration_code=cal_code, profile=cal.profile, kind=kind,
     )
     _record_measured_calibration(cal, kind, family, calls, op, ba, measured, clocks)
     return Timings({**timings, **measured})
@@ -1444,7 +1413,7 @@ def _measuring(read: Mapping, timings: dict, timed_on: Callable, timing: Callabl
     return measure
 
 
-def _benchmarks(read: Mapping, programs: Mapping,
+def _benchmarks(read: Mapping,
                 prices: Mapping[Hashable, _Priced | None] | None = None,
                 clocks: Mapping | None = None,
                 *,
@@ -1463,8 +1432,6 @@ def _benchmarks(read: Mapping, programs: Mapping,
     built: dict[Hashable, tokamax.BenchmarkData] = {}
     for config, (runs, lowering, compiled_ms) in read.items():
         metadata: dict[str, JSON] = {"kernels": sorted({kernel.name for run in runs for kernel in run})}
-        if config in programs:
-            metadata["program"] = programs[config]
         if (entry := prices.get(config)) is not None:
             metadata["priced_seconds"] = float(entry.seconds)
             metadata["price_version"] = PRICE_VERSION
@@ -1711,11 +1678,7 @@ def _call_signature(observed: Observed) -> str:
     own, hooks = observed.arguments.arguments, observed.op.HOOKS
     arguments = {name: value if name in hooks or name not in own else shapes(own[name])
                  for name, value in observed.keyed.arguments.items()}
-    signature = _launch_json(tokamax.BoundArguments(observed.keyed.op, arguments))
-    if observed.admission is not None:
-        signature["programs"] = {json.dumps(encoded(c), sort_keys=True): digest
-                                 for c, digest in observed.admission.programs.items()}
-    return json.dumps(signature, sort_keys=True)
+    return json.dumps(_launch_json(tokamax.BoundArguments(observed.keyed.op, arguments)), sort_keys=True)
 
 
 def _placement_facts(placed: Placement) -> str:
@@ -1730,10 +1693,7 @@ def _usable(timings: Timings, calls: Sequence[Observed]) -> Timings | None:
     pruned to it; None where none does: a call that could not take the pick falls back to its own derivation
     (`KernelOp.taken`), its config then differing from its peers'."""
     ran = timings.prune_errors()
-    held = Timings({config: ran[config] for config in _takes(calls, list(ran))
-                    if all(call.admission is None or ran[config].metadata.get("program")
-                           == call.admission.programs[config]
-                           for call in calls)})
+    held = Timings({config: ran[config] for config in _takes(calls, list(ran))})
     return held.prune() if held else None
 
 
@@ -1745,23 +1705,13 @@ def _takes(calls: Sequence[Observed], configs: Sequence[Hashable] | None = None)
     spaces = []
     for call in calls:
         with _placed_in(call.placed):
-            if call.admission is not None:
-                spaces.append(list(call.admission.programs))
-            elif call.op.candidate_dependent():
-                spaces.append([])  # No trace-owned evidence to apply to this observation.
-            else:
-                spaces.append(list(_live_bucket(call.op, call.keyed).autotuning_configs))
-    held = [set(space) for space in spaces]
-    common = [config for config in (spaces[0] if configs is None else configs)
-              if all(config in space for space in held)]
-    return [config for config in common if all(_legal(call, config) for call in calls)
-            and len({call.admission.programs[config] for call in calls if call.admission is not None}) <= 1]
+            spaces.append(dict.fromkeys(_live_bucket(call.op, call.keyed).autotuning_configs))
+    return [config for config in (spaces[0] if configs is None else configs)
+            if all(config in space for space in spaces) and all(_legal(call, config) for call in calls)]
 
 
 def _legal(call: Observed, config: Hashable) -> bool:
     """Whether `call`'s own arguments take `config` at its placement (`KernelOp.pinnable`)."""
-    if call.admission is not None:
-        return config in call.admission.programs
     with _placed_in(call.placed):
         return call.op.pinnable(call.arguments, call.op.completed(call.arguments, config))
 
@@ -1770,12 +1720,7 @@ def _effective(call: Observed) -> Hashable | None:
     """The pick `call` takes at its placement, as `KernelOp.taken` reads one (`_pick`, legal by its own
     arguments); None where it takes its own derivation."""
     with _placed_in(call.placed):
-        if call.op.candidate_dependent():
-            stored = call.keyed.cached_autotuning_data
-            pick = _usable(stored, [call]) if isinstance(stored, Timings) else None
-        else:
-            pick = _pick(call.op, call.keyed)
-        return call.op._measured_pick(call.arguments, pick)
+        return call.op._measured_pick(call.arguments, _pick(call.op, call.keyed))
 
 
 def _is_oracle_timing(reading: tokamax.BenchmarkData | Exception) -> bool:
@@ -1882,7 +1827,7 @@ def _settle_step(reached: Reach, *, measurer: Measurer | None, collective: bool 
                 _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
                 # Stored at the placement they were measured at, its derivation theirs.
                 with _placed_in(timing.placed):
-                    timed[identity, key] = _described(timing.keyed, timing.admission), fresh
+                    timed[identity, key] = _described(timing.keyed), fresh
                 fastest = _usable(timings, group)
             elif fastest is None and timing is None:
                 from dew.nn.kernels import silicon_cal

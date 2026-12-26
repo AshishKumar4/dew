@@ -1202,7 +1202,7 @@ class Objective(ABC, Generic[Loss, Effects]):
     def row_tokens(self, batch: Batch) -> int | None:
         """The tokens each of `batch`'s rows holds, read from its shapes alone, so a placed batch
         answers without a wait: the most a row's `scored_tokens` counts, and what a device steps of
-        it (`dew.training.memory.device_tokens`). None where rows hold no token geometry, an image's,
+        it (`dew.training.memory.step_options`). None where rows hold no token geometry, an image's,
         whose run reads its committed tokens off the devices at each step a count is due."""
         return None
 

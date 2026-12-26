@@ -43,7 +43,7 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
     else:
         if (decoder_stages.scanned(model) and pipeline_stages() == 1 and "streaming" not in storage
                 and not weights_on_host(storage)):
-            layout = decoder_stages.resident_view(model)
+            layout = decoder_stages.resident_view(model, decode=True)
         else:
             layout = StackView.plain(0, model.num_layers)
         if staged:
@@ -57,7 +57,7 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
     entries += [] if model.loop is None else pass_entries(model.loop, model.num_layers, runs)
     periods = dict(zip(runs, layout.periods, strict=True)) if layout.periods else {}
     view = StackView(tuple((stored, count) for stored, _, count in entries),
-                     periods=tuple(periods.get((first, count), 1) for _, first, count in entries))
+                     periods=tuple(periods.get((first, count)) for _, first, count in entries))
     spec = view.scan_form({f'layers_{stored + offset}': held for stored, first, count in entries
                            for offset in range(count) if (held := layers[first + offset])}, stacked_spec)
     if model.position_embedding == 'learned':

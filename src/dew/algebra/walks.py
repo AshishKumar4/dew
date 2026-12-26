@@ -8,7 +8,6 @@ entry."""
 from __future__ import annotations
 
 import collections
-import functools
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple
@@ -256,26 +255,47 @@ def _numerics(declaration: derivation.Reduction) -> dict:
 
 def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation) -> Derived:
     """`declaration`'s monoid forms along its walked axis (the module's account), saturated beside the
-    engine's sets `accurate` admits under `saturation`'s limits, each tile shape's rewrite in the kernel
-    report (`derivations.rewrites`); refused (`Refused`) where a form keeps a reading no rule rewrites."""
+    sets both the declaration and the current run admit under `saturation`'s limits, each tile shape's
+    rewrite in the kernel report (`derivations.rewrites`). A retained read no rule rewrites raises
+    `Refused`."""
     return _binding(declaration, accurate=accurate, saturation=saturation)[0]
 
 
-def _class_of(declaration: derivation.Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
-              accurate: bool, saturation: engine.Saturation, traces: collections.OrderedDict,
-              shapes: Mapping) -> tuple[Hashable, Hashable] | None:
-    """The key `shapes`' class record is held by in a walk (`derive.class_key`) beside its opaque equations'
-    literals; None where the sizes are no class's."""
-    return derivation.class_key(declaration, names, walked_axes, shapes, accurate, saturation,
-                                context=setting.context(), target=setting.target(), traces=traces)
+def _tile_records(declaration: derivation.Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
+                  accurate: bool, saturation: engine.Saturation):
+    """Share a tile's trace, class record and executable forms across calls under the same policy."""
+    traces: collections.OrderedDict = collections.OrderedDict()
+    held: collections.OrderedDict = collections.OrderedDict()
+    classes: collections.OrderedDict[Hashable, Held[dict | None]] = collections.OrderedDict()
 
+    def exact() -> bool:
+        # A recurrence holds its declared walk across runs. Resolve precision when the run
+        # asks for a tile, both for its class record and for its actual derivation.
+        return accurate or setting.accurate()
 
-def _holds(classes: collections.OrderedDict, key: tuple[Hashable, Hashable]) -> bool:
-    """Whether a walk holds the record of the class `key` (`_class_of`'s) names in `classes`: every size of it
-    then takes that record's forms; none where no size of it derived yet, or its canonical sizes' trace
-    refused (each size derives its own)."""
-    held = classes.get(key[0])
-    return held is not None and held[0] is not None
+    def class_of(shapes):
+        return derivation.class_key(declaration, names, walked_axes, shapes, exact(), saturation,
+                                    context=setting.context(), target=setting.target(), traces=traces)
+
+    def derived_at(keyed: tuple, context: tuple, exact_only: bool) -> derivation._Forms:
+        shapes = {name: (shape, dtype) for name, shape, dtype in keyed}
+        made = derivation._derived(declaration, names, walked_axes, shapes, exact_only, saturation,
+                                   context=context, target=setting.target(), classes=classes, traces=traces)
+        derivations.record_rewrite(made.report)
+        return made
+
+    def forms(shapes: Mapping) -> derivation._Forms:
+        # Registration can change which rewrites an already traced tile admits.
+        keyed = tuple((name, tuple(shapes[name][0]), np.dtype(shapes[name][1])) for name in names)
+        context, exact_only = setting.context(), exact()
+        return _cache.holding(held, (context, rules.admitted_key(exact_only), keyed),
+                              lambda: derived_at(keyed, context, exact_only), derivation.FORMS_HELD)
+
+    def holds(key: tuple[Hashable, Hashable]) -> bool:
+        record = classes.get(key[0])
+        return record is not None and record[0] is not None
+
+    return forms, class_of, holds
 
 
 def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation
@@ -287,32 +307,11 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
     runs."""
     names = tuple(declaration.operands)
     walked_axes = declaration.walked_axes
-    traces: collections.OrderedDict = collections.OrderedDict()
     declared = _numerics(declaration)
-    held: collections.OrderedDict = collections.OrderedDict()
-    classes: collections.OrderedDict[Hashable, Held[dict | None]] = collections.OrderedDict()
-
-    def derived_at(keyed: tuple, context: tuple) -> derivation._Forms:
-        shapes = {name: (shape, dtype) for name, shape, dtype in keyed}
-        made = derivation._derived(declaration, names, walked_axes, shapes, accurate, saturation,
-                                   context=context, target=setting.target(), classes=classes, traces=traces)
-        derivations.record_rewrite(made.report)
-        return made
-
-    def forms(shapes: Mapping) -> derivation._Forms:
-        # The engine's sets saturate beside the derivation's own (`_derived`), so a set registered after a
-        # shape's forms were derived derives them afresh, as a program's windows do (`program._deriving`);
-        # held through `_cache.holding`, the latest `derive.FORMS_HELD`.
-        keyed = tuple((name, tuple(shapes[name][0]), np.dtype(shapes[name][1])) for name in names)
-        context = setting.context()
-        return _cache.holding(held, (context, rules.admitted_key(accurate), keyed),
-                              lambda: derived_at(keyed, context), derivation.FORMS_HELD)
+    forms, class_of, holds = _tile_records(declaration, names, walked_axes, accurate, saturation)
 
     def shaped(values):
         return {name: (value.shape, value.dtype) for name, value in values.items()}
-
-    class_of = functools.partial(_class_of, declaration, names, walked_axes, accurate, saturation, traces)
-    holds = functools.partial(_holds, classes)
 
     def init(shapes):
         made = forms(shapes)

@@ -26,7 +26,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple, overload
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -51,6 +51,9 @@ from .sharding import (
     rows_taken,
     sums_first,
 )
+
+if TYPE_CHECKING:
+    from .attention_residuals import SpannedBundle
 
 
 @dataclasses.dataclass(frozen=True)
@@ -352,7 +355,8 @@ class SpanOffsets(NamedTuple):
 
     entered: jax.Array
     endpoints: jax.Array
-    bundle: object | None = None
+    bundles: tuple[SpannedBundle, ...] = ()
+    """During window capture, one set of saved values per scan in execution order."""
 
     def materialize(self) -> jax.Array:
         wide = at_least_fp32(self.endpoints.dtype)

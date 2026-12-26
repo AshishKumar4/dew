@@ -1453,24 +1453,24 @@ def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats():
     assert size(2, "plain") - size(1, "plain") > threes[False] / 4
 
 
-def _reading_hybrid(blocks: int, *, shared: bool, dtype="float32"):
+def _reading_hybrid(blocks: int, *, shared: bool, dtype="float32", bound: int | None = None):
     """A 3:1 hybrid of `blocks` periods past its prelude's one (`HYBRID`), its loop's later passes reading
     their residuals a sub-block of a period at a time (`ResidualReads` of four layers, adapted reads by time
     shifting the anchor), its attention reading its own keys or, `shared`, its prelude's
-    (`kv_shared_layers`)."""
+    (`kv_shared_layers`), a run of its layers holding `bound` at most (`bank_layers`)."""
     reads = ResidualReads(4, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
                           adapter_rank=2)
     layers = 4 * (blocks + 1)
     return tiny(num_layers=layers, dtype=dtype, kinds=DELTA_NETS, layer_types=HYBRID * (blocks + 1),
                 kv_shared_layers=tuple(range(7, layers, 4)) if shared else None,
-                loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
+                bank_layers=bound, loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
 
 
 @attending("reference")
 def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count():
     """A training loop reading its residuals a sub-block at a time (`_reading_hybrid`), its attention reading
     its own keys or its prelude's (row 19370: a publishing decoder traced every sub-block apart), runs each
-    pass's sub-blocks as one scan of the period (`looping._spans`): one more sub-block grows its program by
+    pass's sub-blocks as one scan of the period (`looping._runs`): one more sub-block grows its program by
     less than a tenth of what it grows traced apart, three quarters of the two sub-blocks' program (row
     16551)."""
     for shared in (False, True):
@@ -1480,14 +1480,44 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count():
         assert three - two < 3 * two / 40, (shared, two, three)
 
 
+def _reading_blocks(size: int, *types: str, dtype="float32", bound: int | None = None):
+    """A pass reading its residuals in blocks of `size` layers, one kind per block and at most `bound`
+    layers in any scan."""
+    reads = ResidualReads(size, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
+                          adapter_rank=2)
+    layers = tuple(kind for kind in types for _ in range(size))
+    return tiny(num_layers=len(layers), dtype=dtype, layer_types=layers, bank_layers=bound,
+                kinds={"sliding_attention": {"window": 4}} if "sliding_attention" in types else {},
+                loop=Loop(3, layers=(0, len(layers)), step_norm=False, rule=reads))
+
+
 @attending("reference")
-def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart():
+@pytest.mark.parametrize("stack, bound, spanned", [
+    (functools.partial(_reading_hybrid, 2, shared=True), None, {2}),
+    (functools.partial(_reading_hybrid, 2, shared=True), 2, set()),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), 6, {2}),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), None, {3}),
+    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), 6, {3}),
+    (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), 2, {2})],
+    ids=["one run", "runs of two layers", "runs of two sub-blocks", "a run beside one unlike",
+         "two-layer periods", "one-layer periods"])
+def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(
+        stack, bound, spanned):
     """A residual-read pass's sub-blocks run as one scan of their period (`_reading_hybrid`, its attention
-    reading its prelude's keys): its logits and gradients are its passes' traced apart (check 1; its own
-    keys' are held in tests/test_contracts_loops.py's spans)."""
+    reading its prelude's keys), as scans of as many as a run holds (`spanned`), beside a last sub-block of
+    other layers by itself, or, where a run holds two layers at most, each sub-block's like layers as runs of
+    two: its logits and gradients are its passes' traced apart (check 1; its own keys' are held in
+    tests/test_contracts_loops.py's spans). No scan of a step holds more layers than the bound, which the
+    passes' own scans dropped (row 20399)."""
     from test_residual_reads import moved_reads
 
-    looped = _reading_hybrid(2, shared=True)
+    looped, ids = stack(bound=bound), jnp.zeros((2, 8), jnp.int32)
+    tree = jax.eval_shape(looped.init, jax.random.key(0), ids)
+    program = jax.make_jaxpr(lambda held: looped.apply(held, ids, train=True))(tree)
+    scans = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.scan_p]
+    assert {eqn.params["length"] for eqn in scans if _span_scan(eqn, reverse=False)} == spanned
+    # A sub-block's three like layers, more than a run of two holds.
+    assert bound != 2 or not any(eqn.params["length"] == 3 for eqn in scans)
     given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
 
     def draw(seed):
@@ -1496,7 +1526,7 @@ def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_trac
 
     assert_as_exact(_logits_and_gradients(looped), dew_path(_logits_and_gradients(looped, train=False)), draw,
                     "a residual-read pass's sub-blocks scanned and traced apart", seeds=UNROLLED_SEEDS,
-                    truth_fn=_logits_and_gradients(_reading_hybrid(2, shared=True, dtype=jnp.float64)))
+                    truth_fn=_logits_and_gradients(stack(dtype=jnp.float64)))
 
 
 @pytest.mark.parametrize("rung, shared", [("full", False), ("saving", False), ("offloading", False),
@@ -1539,14 +1569,14 @@ def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once(rung, s
 
 
 def _span_scan(eqn, *, reverse: bool) -> bool:
-    """Whether `eqn` is a span's scan of `_spanned_step`'s two sub-blocks (`spanned.spanned_run`), its
-    forward or its `reverse`: carrying a stream (or its cotangent) and the pass's finished offsets (or
-    theirs), two of the stream's shape (`programs.scan_counts`)."""
+    """Whether `eqn` is a span's scan of sub-blocks (`spanned.spanned_run`), its forward or its `reverse`:
+    carrying a stream (or its cotangent) and the finished offsets of its sub-blocks (or theirs), one of the
+    stream's shape for each it steps through (`programs.scan_counts`)."""
     if eqn.primitive is not jax.lax.scan_p or eqn.params["reverse"] != reverse:
         return False
     consts, carried = scan_counts(eqn)
     shapes = [shape_of(var) for var in eqn.invars[consts:consts + carried]]
-    return len(shapes) >= 2 and shapes[1] == (2, *shapes[0])
+    return len(shapes) >= 2 and shapes[1] == (eqn.params["length"], *shapes[0])
 
 
 def _spanned_step(rung=None, *, reads: bool = True, **loop):
@@ -1653,6 +1683,25 @@ def test_a_recomputed_passs_kernels_price_as_the_step_does():
     assert outside is not None and priced and all(context == outside for context in priced), priced
     with walking_a_loop():
         assert options.price_context() is not None
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_residual_reads_single_layer_period_keeps_its_projection_shard():
+    """A square output matrix splits by the embedding axis in both a flat scan and a sub-block's
+    nested scope. A missing declaration would split its other axis."""
+    from dew.nn.sharding import scanned_run, stored_path
+
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    layout = Layout(rules={"embed": "fsdp", "activation_batch": "fsdp"}, min_shard=1, tolerance=1.)
+    loop = Loop(3, step_norm=False, gathered="sharded", rule=ResidualReads(1, TimeReads(3)))
+    model = tiny(num_layers=2, loop=loop, dtype="float32")
+    variables = jax.eval_shape(model.init, jax.random.key(0), tokens(jax.random.key(1)))
+    matrix = nn.unbox(variables)["params"]["layers_0"]["self_attn"]["o_proj"]["kernel"]
+    with boxed(boxed_axes(variables)), scanned_run(("layers_0_1",), 0):
+        for scope in ((), ("layers_0",)):
+            path = ("params", "layers_0_1", *scope, "self_attn", "o_proj", "kernel")
+            stored = stored_path(tuple(map(jax.tree_util.DictKey, path)))
+            assert layout.leaf_spec(mesh, stored, matrix) == jax.sharding.PartitionSpec(None, "fsdp")
 
 
 def test_a_residual_read_loop_trains_its_boxed_parameters_on_a_mesh_as_unboxed():

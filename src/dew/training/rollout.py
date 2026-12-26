@@ -27,6 +27,7 @@ from dew.batch import (
 from dew.data.dataset import rows_of
 from dew.nn.inputs import local_rows
 from dew.objectives.base import Metric, Shown
+from dew.state import Count
 
 if TYPE_CHECKING:
     from dew.objectives.base import Objective
@@ -369,7 +370,8 @@ class _Consumed:
 
     def add(self, batch: Batch) -> None:
         if self.clocked:
-            self.rows += int(np.sum(local_rows(batch[EXAMPLES_CONSUMED])))
+            if EXAMPLES_CONSUMED in batch:
+                self.rows += Count.host(local_rows(batch[EXAMPLES_CONSUMED]).sum(axis=0, dtype=np.uint64))
             self.count += batch[CONSUMED_COUNT].examples
 
     def reading(self, read: Callable[[], Batch | None]) -> Callable[[], Batch | None]:
@@ -396,7 +398,7 @@ def carried(made: Batch, read: Batch, consumed: _Consumed) -> Batch:
     made = {**made, PHASE: read[PHASE]} if PHASE in read else made
     if not consumed.clocked:
         return made
-    held = np.zeros(rows_of(made), np.int32)
+    held = np.zeros(rows_of(made), np.uint64)
     held[0] = consumed.rows
     clocked = {**made, EXAMPLES_CONSUMED: held, CONSUMED_COUNT: ConsumedCount(consumed.count)}
     if CLOSES_WINDOW in read:

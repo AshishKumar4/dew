@@ -8,6 +8,7 @@ code, the output, and which processes are left alive.
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -440,3 +441,19 @@ def test_dew_and_its_launcher_import_where_the_platform_has_no_posix_only_signal
     done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=300,
                           env={**os.environ, "JAX_PLATFORMS": "cpu"})
     assert done.returncode == 0, (done.stdout + done.stderr)[-3000:]
+
+
+def test_a_local_pools_coordinator_port_is_held_until_its_coordinator_binds_it():
+    """`dew launch` picks its local pool's coordinator port and holds it as long as it runs (`free_port`):
+    another process's bind of that port, at any address, is refused meanwhile, and the coordinator's own bind
+    beside the hold (gRPC's, with SO_REUSEPORT, on `[::]`) takes it (row 20350: the launcher released its
+    pick, another process of the host bound it before rank 0 did, and rank 0 ended by SIGSEGV)."""
+    from dew._cli.launch import free_port
+
+    port = free_port("localhost")
+    with socket.socket() as other, pytest.raises(OSError):
+        other.bind(("0.0.0.0", port))
+    with socket.socket(socket.AF_INET6) as coordinator:
+        coordinator.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        coordinator.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        coordinator.bind(("::", port))

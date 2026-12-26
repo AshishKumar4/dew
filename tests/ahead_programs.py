@@ -5,18 +5,34 @@ arguments it runs them on, declared once for the build, the run and the jitted r
 import jax
 import jax.numpy as jnp
 
+from dew.kernels import use
 from dew.nn.attention import scaled_dot_product_attention
+from dew.nn.kernels import recurrence_selective
+from dew.nn.mixers.mamba import selective_scan
 
 
 def attention(q, k, v):
     return scaled_dot_product_attention(q, k, v, implementation="rime", causal=True)
 
 
+def scanned(x, dt, rates, B, C, skip):
+    """The recurrence template's selective scan through its Mosaic launch, two warpgroups of channels: a
+    launch its compile certifies (`report.certified`), which a run handed the program compiled ahead runs as
+    built, certifying nothing. Its steps positive and its rates negative, as a model's are."""
+    with use(selective_scan="mosaic_gpu"):
+        return recurrence_selective.selective_scan(x, jax.nn.softplus(dt), -jnp.exp(rates), B, C, skip, None,
+                                                   None, portable=selective_scan)[0]
+
+
 def programs(generation: str) -> dict:
-    """Each program's function and argument shapes, by its name, for a GPU of `generation`: the template's
-    forward on Hopper alone, where it is Mosaic GPU's, the route the pilot ran ahead."""
+    """Each program's function and argument shapes, by its name, for a GPU of `generation`: a product, the
+    selective scan's Mosaic launch (`scanned`), and the attention template's forward on Hopper alone, where it
+    is Mosaic GPU's, the route the pilot ran ahead."""
     square = jax.ShapeDtypeStruct((128, 128), jnp.float32)
-    found = {"dot": (lambda x, y: x @ y, [square, square])}
+    rows, states = (jax.ShapeDtypeStruct((1, 64, width), jnp.bfloat16) for width in (256, 16))
+    rates, skip = jax.ShapeDtypeStruct((256, 16), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
+    found = {"dot": (lambda x, y: x @ y, [square, square]),
+             "scan": (scanned, [rows, rows, rates, states, states, skip])}
     if generation == "sm90":
         query = jax.ShapeDtypeStruct((1, 256, 8, 128), jnp.bfloat16)
         key = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)

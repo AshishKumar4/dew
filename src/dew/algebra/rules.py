@@ -1,9 +1,7 @@
 """Dew's algebraic rewrite ruleset registry and check-1 qualification inventory (docs/design/algebra.md §6.4).
 
-The authoritative rule definitions, ASTs, head patterns, and SMT-LIB2 proof obligations live in
-Rust (`rime-algebra::rules`, queried via `_rime.algebra_rulesets_ast()`). This module binds the
-pure-JAX check-1 oracle instances (`Drawn`, `Instance`), runtime-registered test rulesets
-(`register`), and window-head/admissibility selectors (`admitted`, `heads`).
+Rime owns the built-in rule definitions and compiles runtime declarations. Dew supplies their
+JAX accuracy oracles and selects the sets a derivation can use under the current numerics.
 """
 
 from __future__ import annotations
@@ -120,10 +118,6 @@ class Rules:
     dev: bool = False
     aid: bool = False
     compiled: _rime.RimeCompiledRuleset | None = None
-    _rust_depth: int | None = None
-    _rust_roots: frozenset[str] | None = None
-    _rust_patterns: Mapping[str, frozenset[tuple[tuple[str, int], ...]]] | None = None
-    _rust_headless: tuple[str, ...] = ()
 
     @property
     def instances(self) -> Mapping[str, Instance]:
@@ -142,17 +136,8 @@ class Rules:
     ) -> Rules:
         """Compiles a runtime ruleset through Rust `rime_algebra::ast::compile_runtime_ruleset`."""
         egglog_id = f"custom_rs_{next(_CUSTOM_COUNTER)}"
-        rules_ast: list[Mapping[str, object]] = []
-        rule_families: list[str] = []
-        for family in families:
-            rules_ast.extend(family.rules)
-            rule_families.extend([family.name] * len(family.rules))
+        rules_ast = [rule for family in families for rule in family.rules]
         compiled = _rime.algebra_compile_runtime_ruleset(egglog_id, rules_ast)
-        patterns = {
-            str(root): frozenset(tuple((str(sym), int(cnt)) for sym, cnt in pat) for pat in pats)
-            for root, pats in compiled["head_patterns"].items()
-        }
-        headless = tuple(rule_families[int(index)] for index in compiled["headless_rule_indices"])
         return cls(
             name,
             rounding,
@@ -162,10 +147,6 @@ class Rules:
             dev=dev,
             aid=aid,
             compiled=compiled["compiled"],
-            _rust_depth=int(compiled["max_lhs_depth"]),
-            _rust_roots=frozenset(str(root) for root in compiled["root_primitives"]),
-            _rust_patterns=patterns,
-            _rust_headless=headless,
         )
 
 
@@ -444,86 +425,33 @@ _RECEIPTS: Mapping[str, str] = {
     ),
 }
 
-RULES: dict[str, Rules] = {}
-_HEAD_PATTERNS: dict[str, set[tuple[tuple[str, int], ...]]] = {}
-_DEV_PATTERNS: dict[str, dict[str, set[tuple[tuple[str, int], ...]]]] = {}
 
-
-def register(ruleset: Rules) -> None:
-    """Add a Rust-compiled ruleset to `RULES` and index its window head patterns."""
-    if ruleset.name in RULES:
-        raise ValueError(f"a rule set named {ruleset.name!r} is registered already")
-    if not ruleset.families:
-        raise ValueError(f"the rule set {ruleset.name!r} declares no rewrites to qualify it by")
-    if ruleset._rust_roots is None or ruleset._rust_depth is None:
-        raise TypeError(f"the rule set {ruleset.name!r} was not compiled through Rust rime-algebra")
-    if not ruleset.aid and not ruleset.dev and ruleset._rust_headless:
-        raise ValueError(
-            f"the rule set {ruleset.name!r}: the left side of {list(ruleset._rust_headless)} heads at no "
-            "operation of the language, so no window of a program opens for it"
-        )
-    RULES[ruleset.name] = ruleset
-    if ruleset._rust_patterns is not None:
-        patterns = {root: set(pats) for root, pats in ruleset._rust_patterns.items()}
-    else:
-        raw_patterns = _rime.algebra_root_patterns([ruleset.name])
-        patterns = {
-            root: {tuple((str(sym), int(cnt)) for sym, cnt in pat) for pat in pats}
-            for root, pats in raw_patterns.items()
-        }
-    if ruleset.dev:
-        _DEV_PATTERNS[ruleset.name] = patterns
-    elif not ruleset.aid:
-        for root, pats in patterns.items():
-            _HEAD_PATTERNS.setdefault(root, set()).update(pats)
-
-
-def _load_sourced_rulesets() -> Rules:
-    """Hydrates registered program-pass sets and `UNDIFFERENTIATED` directly from Rust `rime-algebra`."""
-    undiff: Rules | None = None
+def _load_sourced_rulesets() -> dict[str, Rules]:
+    """Bind Rime's rule families to their accuracy oracles once."""
+    sourced = {}
     for spec in _rime.algebra_rulesets_ast():
-        name = str(spec["name"])
+        name = spec["name"]
         if name in ("carrying", "carried"):
             continue
-        raw_rounding = spec["rounding"]
-        if raw_rounding == "exact":
-            rounding: Literal["exact", "reorders", "bounded"] = "exact"
-        elif raw_rounding == "reorders":
-            rounding = "reorders"
-        elif raw_rounding == "bounded":
-            rounding = "bounded"
-        else:
-            raise ValueError(f"unexpected rounding class {raw_rounding!r} for ruleset {name!r}")
+        rounding = spec["rounding"]
+        if rounding not in ("exact", "reorders", "bounded"):
+            raise ValueError(f"unexpected rounding class {rounding!r} for ruleset {name!r}")
         families = tuple(
             RuleFamily(
-                str(fam["name"]),
+                fam["name"],
                 tuple(fam["rules"]),
-                _FAMILY_ORACLES[(name, str(fam["name"]))],
+                _FAMILY_ORACLES[(name, fam["name"])],
             )
             for fam in spec["families"]
         )
-        built = Rules(
-            name=name,
-            rounding=rounding,
-            ruleset=str(spec["egglog_id"]),
-            receipt=_RECEIPTS[name],
-            families=families,
-            dev=bool(spec["dev"]),
-            aid=bool(spec["aid"]),
-            _rust_depth=int(spec["max_lhs_depth"]),
-            _rust_roots=frozenset(str(root) for root in spec["root_primitives"]),
-        )
-        if name == "undifferentiated extrema":
-            undiff = built
-        else:
-            register(built)
-    if undiff is None:
-        raise RuntimeError("Rust rime-algebra missing 'undifferentiated extrema' ruleset")
-    return undiff
+        sourced[name] = Rules(name, rounding, spec["egglog_id"], _RECEIPTS[name], families,
+                              dev=spec["dev"], aid=spec["aid"])
+    return sourced
 
 
-UNDIFFERENTIATED = _load_sourced_rulesets()
-_SOURCED: dict[str, Rules] = {**RULES, UNDIFFERENTIATED.name: UNDIFFERENTIATED}
+_SOURCED = _load_sourced_rulesets()
+RULES = _SOURCED.copy()
+UNDIFFERENTIATED = RULES.pop("undifferentiated extrema")
 
 CARRIED = Rules(
     "carried",
@@ -536,43 +464,20 @@ CARRIED = Rules(
 among the engine's sets (`admitted`), which a timing arm may leave out (`leaving_out`)."""
 
 
-def _matches_head(
-    patterns: set[tuple[tuple[str, int], ...]],
-    operands: Sequence[str | None],
-    *,
-    bare: bool = True,
-) -> bool:
-    for needed in patterns:
-        if (needed or bare) and all(operands.count(symbol) >= count for symbol, count in needed):
-            return True
-    return False
-
-
-def heads(
-    primitive: str,
-    operands: Sequence[str | None],
-    *,
-    post_ad: bool = False,
-    held_reciprocal: bool = False,
-) -> bool:
-    """Whether an equation binding `primitive` over `operands` opens an algebra rewrite window."""
-    if (patterns := _HEAD_PATTERNS.get(primitive)) and _matches_head(patterns, operands):
-        return True
-    enabled = ALGEBRA.value.dev if post_ad else ()
-    if not enabled:
-        return False
-    return any(
-        _matches_head(
-            dev_patterns, operands, bare=name != "reuse" or primitive != "div" or held_reciprocal
-        )
-        for name in enabled
-        if (dev_patterns := _DEV_PATTERNS.get(name, {}).get(primitive))
-    )
+def register(ruleset: Rules) -> None:
+    """Add a runtime set compiled by Rime to subsequent derivations."""
+    if ruleset.name in RULES or ruleset.name in (UNDIFFERENTIATED.name, CARRIED.name):
+        raise ValueError(f"a rule set named {ruleset.name!r} is registered already")
+    if not ruleset.families:
+        raise ValueError(f"the rule set {ruleset.name!r} declares no rewrites to qualify it by")
+    if ruleset.compiled is None:
+        raise TypeError(f"declare {ruleset.name!r} with Rules.declared before registering it")
+    RULES[ruleset.name] = ruleset
 
 
 @contextlib.contextmanager
 def enabling_dev(*names: str) -> Iterator[None]:
-    """Enable named cost-qualified dev-time rulesets on the compile point's post-AD program."""
+    """Include named cost-qualified sets in derivations whose numerics admit them."""
     invalid = [
         name
         for name in names
@@ -606,9 +511,10 @@ def leavable() -> frozenset[str]:
                       CARRIED.name})
 
 
-def admitted(accurate: bool, *, dev: bool = False, post_ad: bool = False) -> tuple[Rules, ...]:
-    """The numerics' admitted rule sets, minus sets excluded by `ALGEBRA.value.without`."""
-    enabled = ALGEBRA.value.dev if post_ad else ()
+def admitted(accurate: bool, *, dev: bool = False) -> tuple[Rules, ...]:
+    """The derivation's rule sets. Development extraction judges every candidate's error.
+    A timing arm keeps normal precision requirements even when it opts in to a development set."""
+    enabled = ALGEBRA.value.dev
     return tuple(
         group
         for group in RULES.values()
@@ -622,8 +528,8 @@ def admits(sets: Rules) -> bool:
     return sets.name not in ALGEBRA.value.without
 
 
-def admitted_key(accurate: bool, *, post_ad: bool = False) -> tuple[str | Same, ...]:
-    sets = admitted(accurate, post_ad=post_ad)
+def admitted_key(accurate: bool) -> tuple[str | Same, ...]:
+    sets = admitted(accurate)
     return tuple(group.name for group in sets) if sourced(sets) else tuple(map(Same, sets))
 
 
