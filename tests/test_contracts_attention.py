@@ -177,13 +177,9 @@ def test_a_quantized_attention_holds_its_reverse_orders():
                           truth_fn=plain_causal, plain_fn=plain_causal, without=REVERSE_ONLY)
 
 
-
-
 @pytest.mark.parametrize("dropping", [False, True], ids=["plain", "dropping"])
 def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_launch(dropping):
-    """Compare a gated launch's output and gradients for Q, K, V, the gate and both RMS weights
-    with XLA, or the reference using the same dropout draws. Check the gate and both rotations
-    run in the intended launches, including the separate delta when dropping."""
+    """Check the gated launch and its six gradients, including a separate delta under dropout."""
     from dew.nn.kernels.templates.hooks import Hook, Kind, Side
     from dew.nn.mixers.attention import _gate_of
     from dew.nn.norms import RowNorm
@@ -405,36 +401,41 @@ def _doubled(tile, positions):
     return tile * 2
 
 
-@pytest.mark.parametrize("sites", ["query", "key", "another", "spans", "widths"])
+@pytest.mark.parametrize("sites", ["query", "key", "another", "spans", "widths", "rows"])
 def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_its_launch(sites):
-    """Compare the output and all gradients with XLA for one-sided and independently rotated heads."""
     from dew.nn.kernels.templates.hooks import Hook
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotary_freqs, rotation_prologue
 
-    mixed = sites in ("spans", "widths")
+    mixed = sites in ("spans", "widths", "rows")
     tokens, heads, width = (64, 4, 64) if mixed else (32, 2, 32)
-    cos, sin = rotary_freqs(jnp.arange(tokens), width, 10000.0, dtype=jnp.float32)
-    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False)
-    partial = (cos[..., :16], sin[..., :16], width, tokens)
+    batch = 2 if sites == "rows" else 1
+    positions = jnp.arange(tokens)
+    full = sites not in ("spans", "rows")
+    angles = rotary_freqs(positions, width if full else 32, 10000.0, dtype=jnp.float32)
+    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False) if full else None
+    key_positions = jnp.stack((positions, positions + 1)) if sites == "rows" else positions
+    partial = rotary_freqs(key_positions, 32, 10000.0, dtype=jnp.float32)
 
     def routed(implementation):
         def call(query, key, value, weight):
-            rotated = (rotation_prologue(*partial) if sites == "spans" else
-                       rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight))
+            rotated = rotation_prologue(*angles, width, tokens, norm=norm, weight=weight)
             q, k = {"key": (None, rotated), "another": (Hook(_doubled), None)}.get(sites, (rotated, None))
             if mixed:
-                k = rotation_prologue(*partial, span="trailing" if sites == "spans" else "leading")
+                k = rotation_prologue(*partial, width, tokens,
+                                      span="trailing" if sites == "spans" else "leading")
             return attention.scaled_dot_product_attention(query, key, value, implementation=implementation,
                                                            causal=True, query_prologue=q, key_prologue=k)
         return with_gradients(call)
 
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 5)
-        x = [jax.random.normal(keys[i], (1, tokens, heads, width)).astype(jnp.bfloat16) for i in (0, 1, 2, 4)]
+        shape = (batch, tokens, heads, width)
+        x = [jax.random.normal(keys[i], shape).astype(jnp.bfloat16) for i in (0, 1, 2, 4)]
         return (*x[:3], 1.0 + 0.1 * jax.random.normal(keys[3], (width,)), x[3])
 
-    stated = _composites(jax.make_jaxpr(routed("rime"))(*draw(0)))
+    with generation.assumed("sm90" if mixed else None):
+        stated = _composites(jax.make_jaxpr(routed("rime"))(*draw(0)))
     assert_as_exact(jax.jit(routed("rime")), jax.jit(routed("xla")), draw,
                     f"rime's route, prologues: {sites}", seeds=FEWEST_SEEDS)
     backward, = [each for each in stated if each["direction"] == "backward"]

@@ -122,13 +122,14 @@ class Parts(NamedTuple):
 
     def rotary(self, statics: Statics) -> composites.Rotary | None:
         """Rime's backward has one rotary layout. Keys need it there. A query's last rotation
-        can share it only at the same pairing, span and width. The rest stays in `_query_pulled`."""
+        can share its pairing, span, table rows and width. The rest stays in `_query_pulled`."""
         query, key = self.angles
         prologue = statics.prologue
         if (query is not None and prologue is not None
                 and (not statics.queries_normed or prologue.order == "norm_rope")):
             geometry = (prologue.rope, prologue.span)
-            if key is None or (geometry == statics.key_rope and query[0].shape[-1] == key[0].shape[-1]):
+            # Tables [batch or 1, sequence, pairs] may differ only in sequence length.
+            if key is None or (geometry == statics.key_rope and query[0].shape[::2] == key[0].shape[::2]):
                 return composites.Rotary(query, key, *geometry)
         return None if statics.key_rope is None else composites.Rotary(None, key, *statics.key_rope)
 
