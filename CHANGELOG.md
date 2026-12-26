@@ -13,6 +13,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   decoder, which an 80 GB GPU refused), and compiled its steps again for each larger pool as its rows drew.
   Name `pages` where something else is to use the devices beside it; a served rollout takes them as
   `ServedRollout(pages=...)`.
+- A server of a hybrid decoder lays its prompts end to end in an admitting step, as it does a dense one's: a
+  gated delta net or a Kimi delta attention layer hands each prompt's state from one lane of 64 tokens to the
+  next, where every prompt was padded to the longest one's width and their number to a power of two.
 - A server weighs every number of waiting prompts a step could read, at every width, before it takes one. It
   stopped at the first number that lost more than the one before it and missed a better one past that.
 - A weight push (`NCCLPush`, `SafetensorsReload`) casts each tensor as it sends it, once an adapter is merged.

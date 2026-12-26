@@ -23,7 +23,8 @@ their own width and the decode trip as another, in one program. The prompts
 are the fewest power-of-two rows that hold them (`admission_share`) at a
 `SHAPE_BUCKETS` width capped at the capacity, so a server compiles one
 program per prompt bucket plus the decode-only one. Where every layer reads
-the tokens before it from the cache alone (`Server._lane_refusal`), the
+the tokens before it from the cache, or hands its row's state on from one
+piece of a prompt to the next in a step (`Server._lane_refusal`), the
 prompts lie end to end instead, in lanes of `LEAST_PIECE` tokens, a power of
 two of them a step, one that does not fit going on in the next step: only a
 prompt's last lane is padded, however unlike the prompts are in length.
@@ -185,7 +186,7 @@ from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, ROW_CURSORS, SCALES, TABLE, l
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import Members, pack_projections, packed_layout
-from dew.nn.protocols import BlockDrafting, CrossAttending, ProjectionGroup, StagedStacks
+from dew.nn.protocols import BlockDrafting, CrossAttending, LaneStates, ProjectionGroup, StagedStacks
 from dew.nn.visibility import with_served_blocks
 from dew.sampling.decoding import Finishing, LogitsTransform, StopStrings
 from dew.sampling.guided import Grammar
@@ -344,7 +345,7 @@ class Server:
             prompts in one pass, so the projections read their weights once.
             """
             if self.mixed_refusal is None:
-                self._mix(shapes.decoder.cache)
+                self._mix(shapes.decoder.cache, variables)
             elif isinstance(rows, DenseRows) and rows.chunk is not None and prefill_mesh is None:
                 raise ValueError(f"chunked prefill over a dense cache runs in the mixed admitting step, "
                                  f"which this model cannot take: {self.mixed_refusal}")
@@ -417,34 +418,39 @@ class Server:
             fitting += fits
         self.programs.prepare({size: sizes[size] for size in fitting})
 
-    def _mix(self, cache: Mapping) -> None:
-        """Run each admitting step as one mixed forward over the rows' `cache`, its prompts in lanes where
-        they may lie so (`_lane_refusal`)."""
+    def _mix(self, cache: Mapping, variables: Variables) -> None:
+        """Run each admitting step as one mixed forward of `variables` over the rows' `cache`, its prompts in
+        lanes where they may lie so (`_lane_refusal`)."""
         self.rows.placement = dataclasses.replace(self.rows.placement, mixed=True)
-        if (refused := self._lane_refusal(cache)) is not None:
+        if (refused := self._lane_refusal(cache, variables)) is not None:
             _log.info("an admitting step pads its prompts to one width: %s", refused)
             return
         self.sizes.lane = LEAST_PIECE
         self.rows.placement = dataclasses.replace(self.rows.placement, continuing=True)
 
-    def _lane_refusal(self, cache: Mapping) -> str | None:
+    def _lane_refusal(self, cache: Mapping, variables: Variables) -> str | None:
         """Why an admitting step does not lay its prompts in lanes (`StepSizes.lane`), or None: pieces of one
         prompt share a forward only where each layer reads the tokens before a piece from the keys the forward
-        writes first, its `cache` holding nothing else of a row's, and each query reads them where they lie (a
-        work list of Rime's decode, `KVStore.attends_rows`): another kernel reads a copy of the row's cache a
-        piece. Prediction depths seed their own layers after them, in a call of a row a piece
-        (`_drafting_admitted`), so they read the pieces before from the pool alone, whose pages they name
-        alike; a block drafter keeps states of a prompt's last tokens besides, which no piece hands on."""
+        writes first, or hands its row's state on from one piece to the next (`LaneStates`), its `cache`
+        holding nothing else of a row's, and each query reads its keys where they lie (a work list of Rime's
+        decode, `KVStore.attends_rows`): another kernel reads a copy of the row's cache a piece. Prediction
+        depths seed their own layers after them, in a call of a row a piece (`_drafting_admitted`), so they
+        read the pieces before from the pool alone, whose pages they name alike; a block drafter keeps states
+        of a prompt's last tokens besides, which no piece hands on."""
         leaves, pooled = jax.tree_util.tree_leaves_with_path(cache), pooled_in(cache)
         held = {str(leaf_name(path)): leaf.dtype for path, leaf in leaves}
         keys = {"cached_key", "cached_value", *SCALES}
-        more = held.keys() - {*keys, TABLE, *ROW_CURSORS}
+        states = (self.model.lane_states(variables.get("params", {})) if isinstance(self.model, LaneStates)
+                  else frozenset())
+        more = held.keys() - {*keys, TABLE, *ROW_CURSORS, *states}
         own = any(leaf_name(path) in keys and not pooled(path) for path, _ in leaves)
         reads = target_sm() is not None and forced(Choice.ATTENTION) in (None, "rime") and (
             "cached_key" in held and held["cached_key"].itemsize <= 2)
         refusals = {
             "its caller names the prompts a step takes": not self.sizes.spreads,
             "its rows draft, over keys that lie in no pool": own and self.rows.placement.plan is not None,
+            "its rows draft, beside states of their own": (
+                bool(states & held.keys()) and self.rows.placement.plan is not None),
             "its drafter drafts a block": isinstance(self.model, BlockDrafting) and self.model.drafts_blocks,
             "it computes a prompt whole": not self._splits,
             f"its layers keep a row's {', '.join(sorted(more))}": bool(more),

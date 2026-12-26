@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import functools
 
+import jax.numpy as jnp
+
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.residuals import DELTA_RULE_RESIDUALS, Residual
 
@@ -32,6 +34,17 @@ class GatedDeltaNetMixer(MixerBase):
     # A server's mixed call: its rows' recurrences apart (`dew.nn.kv_cache.AdmittedRows`), its projections
     # on the call's one row.
     mixed_step = True
+
+    def lane_states(self, ctx: MixerContext, dtype: jnp.dtype) -> frozenset[str] | None:
+        """Its conv's history and its memory, where its rule walks lanes (`lanes_walked`); none of a
+        DeltaProduct's, whose chunked op takes no documents that enter memories of their own."""
+        from dew.nn.kernels.recurrence_chunk import lanes_walked
+
+        walked = self.num_householder == 1 and lanes_walked(
+            dtype, (self.linear_num_key_heads, self.linear_key_head_dim),
+            (self.linear_num_value_heads, self.linear_value_head_dim), per_key=False,
+            **self.build(ctx)().declared)
+        return frozenset({"conv_state", "recurrent_state"}) if walked else None
 
     linear_num_key_heads: int = 16
     linear_num_value_heads: int = 32

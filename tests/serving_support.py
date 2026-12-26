@@ -47,6 +47,8 @@ BUDGETS = [5, 9, 3, 12, 7]
 DELTA_NET = {"linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 6,
              "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4}
 """`hybrid_model`'s gated delta net's fields."""
+LAUNCHED_DELTA_NET = {**DELTA_NET, "linear_key_head_dim": 16, "linear_value_head_dim": 16}
+"""A gated delta net whose heads are as wide as the narrowest a GPU's chunked launches take."""
 THIN_DELTA_NET = {"linear_num_key_heads": 1, "linear_num_value_heads": 1, "linear_key_head_dim": 4,
                   "linear_value_head_dim": 4, "linear_conv_kernel_dim": 2}
 """A delta net of one 4-by-4 value head and a two-tap convolution: a row state of 224 bytes, under half
@@ -122,7 +124,9 @@ def flow_task(kind: str) -> TextGeneration:
     plain, looped = decoder().clone(max_seq_len=128, num_layers=2), {"loop": Loop(3, step_norm=False)}
     models = {
         "hybrid": hybrid_model, "thin hybrid": lambda: hybrid_model(delta_net=THIN_DELTA_NET),
-        "hybrid bf16": lambda: hybrid_model().clone(dtype="bfloat16"),
+        "hybrid bf16": lambda: hybrid_model(delta_net=LAUNCHED_DELTA_NET).clone(dtype="bfloat16"),
+        "long hybrid": lambda: hybrid_model(delta_net={
+            **LAUNCHED_DELTA_NET, "linear_conv_kernel_dim": 100}).clone(dtype="bfloat16", max_seq_len=256),
         "depths": lambda: plain.clone(num_nextn_predict_layers=2),
         "hybrid depths": lambda: hybrid_model().clone(num_nextn_predict_layers=1),
         "drafter": lambda: longrope_drafter().clone(rope_scaling=None),
@@ -152,7 +156,7 @@ def flow_task(kind: str) -> TextGeneration:
             "priced": {"block": 6, "price": 0.4}}.get(kind)
     # A draw that hangs on every pair of tokens its row holds, in order, and goes back to those it drew.
     told = {"no_repeat_ngram_size": 2, "frequency_penalty": -4.0} if kind in (
-        "wide", "wide depths") else {}
+        "wide", "wide depths", "hybrid bf16", "long hybrid") else {}
     policy = alternating() if kind == "guided" else Sampling(
         eos_token_ids=5 if kind == "looped hybrid" else None, pad_token_id=0, **told,
         strategy=None if plan is None else Speculative(**{"block": 3, **plan}))

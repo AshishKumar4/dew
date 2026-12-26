@@ -58,6 +58,7 @@ from dew.nn.kv_cache import (
     staged,
     stated,
 )
+from dew.nn.lanes import Lanes
 from dew.nn.protocols import ProjectionGroup
 from dew.nn.residuals import Residual, recurrence_output
 from dew.nn.staged_steps import kept_steps
@@ -547,7 +548,7 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
 
     A call over forks (`coordinates.forks`) runs each document after its chain's conv history and from the
     state its parent leaves, a root from the row's start (`forked_conv`, `forked_scan`), `scan` taking a
-    forked call's table (`forked` its `(loads, stores, held)`, `held` its given memories,
+    forked call's table (`forked` its `Walked`, `held` its given memories,
     `recurrence_chunk.Chunk.loads`) in a state at least fp32 (`state_dtype` widened); a cached one starts
     from the cache and leaves it as it was. The scan's output is named as a remat keeps it
     (`residuals.recurrence_output`) unless `named` is False: a scan whose op names its own output, the
@@ -643,13 +644,80 @@ def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *
     return jnp.moveaxis(out, 0, 1), histories, finals
 
 
+class Walked(NamedTuple):
+    """The documents of a call that enter memories of a table as its chunked op walks them
+    (`recurrence_chunk.Chunk`'s fields of these names): what `forked_scan` and a server's lanes hand a
+    layer's scan as its `forked`."""
+
+    loads: jax.Array
+    stores: jax.Array
+    held: int
+    leaves: bool = False
+    lane: int = 0
+
+
+def _laned_conv(admitted: AdmittedRows, taps, *, bias, parts, dtype) -> Callable:
+    """`held_conv1d` of a mixed call's pieces laid in lanes (`dew.nn.lanes`), for `AdmittedRows.held`'s
+    `pieces`: each lane a row of its own, after the tokens its prompt's lanes before it hold, every one of
+    them whole, and before those the history its prompt's first lane enters with."""
+    def run(x, valid, entering):
+        width = entering.shape[1]
+        places, lanes = jnp.arange(width), Lanes.of(admitted.admitted.slots, admitted.group, admitted.groups)
+
+        def histories(tokens, entering, ranks):
+            """A group's: each entry `back` tokens before its lane, of the call's where its prompt has laid as
+            many (`told`), else of what the prompt entered with, moved along by those."""
+            lane = jnp.arange(ranks.size)
+            back, told = width - places, (ranks * admitted.width)[:, None]
+            laid = tokens.reshape(-1, tokens.shape[-1])[jnp.maximum(lane[:, None] * admitted.width - back, 0)]
+            held = entering[(lane - ranks)[:, None], jnp.minimum(places + told, width - 1)]
+            return jnp.where((back <= told)[..., None], laid, held)
+
+        # Group by group, so no mesh that splits the groups moves one's tokens to another.
+        tokens, held = (leaf.reshape(*lanes.follows.shape, *leaf.shape[1:])
+                        for leaf in (x, entering.astype(x.dtype)))
+        history = jax.vmap(histories)(tokens, held, lanes.ranks).reshape(entering.shape)
+        return held_conv1d(x, taps, valid, history, bias=bias, parts=parts, dtype=dtype)
+    return run
+
+
+def pieces_routed(admitted: AdmittedRows, *operands, **declared) -> bool:
+    """Whether a mixed call's pieces of the delta rule's `operands` take a kernel (`kernel_routed`), by the
+    call that runs them: a prefill's of a row each, or one walk of a group's lanes (`_laned_scan`)."""
+    from .kernels.recurrence_chunk import kernel_routed
+
+    return kernel_routed(*(admitted.apart(x)[1] for x in operands),
+                         groups=admitted.groups if admitted.admitted.laned else None, **declared)
+
+
+def _laned_scan(admitted: AdmittedRows, scan) -> Callable:
+    """A held scan's `scan` of a mixed call's pieces laid in lanes (`dew.nn.lanes`), for `AdmittedRows.held`'s
+    `pieces`: one walk of each group's lanes as the one row they lie in, each prompt from the state its first
+    lane enters with to the one its last leaves (`Walked`)."""
+    def run(operands, valid, entering):
+        lanes = Lanes.of(admitted.admitted.slots, admitted.group, admitted.groups)
+        count = lanes.follows.shape[1]
+        (convolved, sides), real = jax.tree.map(lambda leaf: leaf.reshape(
+            admitted.groups, count * admitted.width, *leaf.shape[2:]), (operands, valid))
+        begins = jnp.zeros((*lanes.follows.shape, admitted.width), bool).at[..., 0].set(~lanes.follows)
+        out, left = scan(
+            convolved, starts=begins.reshape(real.shape), valid=real, sides=sides,
+            held=entering.reshape(admitted.groups, count, *entering.shape[1:]), forked=Walked(
+                lanes.places(~lanes.follows), lanes.places(lanes.last), count, leaves=True,
+                lane=admitted.width))
+        out = jax.tree.map(lambda leaf: leaf.reshape(admitted.pieces, admitted.width, *leaf.shape[2:]), out)
+        return out, left.reshape(entering.shape)
+    return run
+
+
 def _admitted(admitted: AdmittedRows, mixed, taps, bias, scan, valid, spec: Mapping[str, Opened], cache, *,
               state: str, parts, dtypes, sides, between, named: bool, token=None):
     """`held_scan` of a server's mixed call (`admitted`): the conv over the decoding rows and the admitted
     pieces apart, each after the history its row holds or a fresh row's, rounded to its side's dtype
     (`dtypes`, the decoding rows' then the pieces'), then `between` over the call's one row, then the scan
     apart again, each from its row's state or a fresh row's, the cache leaves `cache` (`conv_state`, then
-    `state`) written as `AdmittedRows.held` writes them. Where a token kernel takes a decode token whole
+    `state`) written as `AdmittedRows.held` writes them; pieces laid in lanes a prompt's as one document
+    (`_laned_conv`, `_laned_scan`). Where a token kernel takes a decode token whole
     (`token`), the decoding rows run it as their own decode call does, a staged one's tokens in its one
     launch whose record a commit folds (`FusedSteps`), and the pieces run whole beside them, one of one token
     through that kernel too."""
@@ -660,6 +728,13 @@ def _admitted(admitted: AdmittedRows, mixed, taps, bias, scan, valid, spec: Mapp
             return held_conv1d(x, taps, valid, history.astype(x.dtype), bias=bias, parts=parts, dtype=dtype)
         return run
 
+    def scanned(operands, valid, state):
+        convolved, sides = operands
+        return scan(convolved, starts=None, valid=valid, held=state, sides=sides)
+
+    piecewise = ((_laned_conv(admitted, taps, bias=bias, parts=parts, dtype=dtypes[1]),
+                  _laned_scan(admitted, scan)) if admitted.admitted.laned
+                 else (convolved(dtypes[1]), scanned))
     if token is not None:
         fed, prompted = (jax.tree.map(lambda x, side=side: admitted.apart(x)[side], (mixed, sides, valid))
                          for side in (0, 1))
@@ -674,8 +749,8 @@ def _admitted(admitted: AdmittedRows, mixed, taps, bias, scan, valid, spec: Mapp
             if admitted.width == 1:
                 piece, *entered = token(own, live, None)(x, history, memory)
             else:
-                x, history = convolved(dtypes[1])(x, live, history)
-                piece, memory = scan(between(x, live), starts=None, valid=live, held=memory, sides=own)
+                x, history = piecewise[0](x, live, history)
+                piece, memory = piecewise[1]((between(x, live), own), live, memory)
                 piece, entered = piece.reshape(*piece.shape[:2], -1), (history, memory)
         finals = {name: (leaf, admitted.seated(rows.astype(leaf.value.dtype), pieces))
                   for (name, leaf), rows, pieces in zip(leaves.items(), left, entered, strict=True)}
@@ -688,14 +763,10 @@ def _admitted(admitted: AdmittedRows, mixed, taps, bias, scan, valid, spec: Mapp
         return recurrence_output(out) if named else out
 
     mixed, history = admitted.held(convolved(dtypes[0]), mixed, valid, conv_state.value, spec['conv_state'],
-                                   pieces=convolved(dtypes[1]))
+                                   pieces=piecewise[0])
     kept(conv_state, history, 'conv_state')
-
-    def scanned(operands, valid, state):
-        convolved, sides = operands
-        return scan(convolved, starts=None, valid=valid, held=state, sides=sides)
-
-    out, final = admitted.held(scanned, (between(mixed, valid), sides), valid, held.value, spec[state])
+    out, final = admitted.held(scanned, (between(mixed, valid), sides), valid, held.value, spec[state],
+                               pieces=piecewise[1])
     kept(held, final, state)
     return recurrence_output(out) if named else out
 
@@ -876,7 +947,7 @@ def _forked(mixed, taps, bias, scan, state_shape: tuple[int, ...], *, coordinate
             wide, parts, dtype, named: bool = True, sides=None, between):
     """`held_scan` of a call over forks: its conv (`forked_conv`) and its scan a level of the forks' chains
     in one pass (`forked_scan`), `scan(convolved, *, starts, valid, held, forked)` running each document from
-    its table slot (`forked` its `(loads, stores, held)`, `held` its given memories, `Chunk.loads`); a cached
+    its table slot (`forked` its `Walked`, `held` its given memories, `Chunk.loads`); a cached
     call from the layer's held conv history and state `held`, read and left as they were. Under a sequence
     axis the call runs whole, its documents read across the axis (`sequence_split`); its output named unless
     `named` is False (`held_scan`'s)."""
@@ -890,7 +961,7 @@ def _forked(mixed, taps, bias, scan, state_shape: tuple[int, ...], *, coordinate
     def rule(operands, *, valid, starts, state, loads, stores, held):
         body, side_operands = operands
         return scan(body, starts=starts, valid=valid, held=state, sides=side_operands,
-                    forked=(loads, stores, held))
+                    forked=Walked(loads, stores, held))
 
     return forked_scan((convolved, sides), rule, coordinates,
                        fork_start(held, (mixed.shape[0], *state_shape), wide), named=named)
@@ -1764,11 +1835,11 @@ class GatedDeltaNet(nn.Module):
             else:
                 gates = {'gate': sides['a'].astype(wide), 'log_a': self.A_log.astype(wide),
                          'bias': self.dt_bias.astype(wide), 'beta': sides['b'].astype(wide)}
-            loads, stores, table = (None, None, 0) if forked is None else forked
             return chunk(hooks, Chunk(
                 query, key, value, **gates, state=state, starts=starts,
-                firsts=firsts if forked is None else None, loads=loads, stores=stores, held=table,
-                valid=valid,                **weight, **({'z': sides['z']} if 'z' in sides else {})),
+                firsts=firsts if forked is None else None, valid=valid, **weight,
+                **({} if forked is None else forked._asdict()),
+                **({'z': sides['z']} if 'z' in sides else {})),
                 chunk_size=self.chunk_size, max_segments=max_segments, dtype=normed_dtype)
         # One key head serves `per_v` value heads, the reference's `repeat_interleave`.
         query, key = (repeat_kv_heads(x, self.num_v_heads) for x in (query, key))
@@ -2021,9 +2092,8 @@ class GatedDeltaNet(nn.Module):
             ported = (S > 1 and not steps_tokens
                       and kernel_routed(rows, keys, values, g, beta, **self.declared))
             if admitted is not None:
-                # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
-                ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
-                                       **self.declared)
+                # Its pieces' conv rounds for the kernel that takes them; its rows' as a decode's.
+                ported = pieces_routed(admitted, rows, keys, values, g, beta, **self.declared)
 
         gate = z.reshape(B, S, -1, self.head_v_dim)
         # The chunked op forms the gates from their pre-activations and, where the layer has made its

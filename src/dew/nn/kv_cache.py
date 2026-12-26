@@ -60,6 +60,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
 from dew.nn.kernels.selection import Kernel, Op, Requirement, decided, forced
 from dew.nn.kv_formats import KVDtype, ScalePair, dequantize, format_of, hadamard, quantize, rotated
+from dew.nn.lanes import seats
 from dew.nn.paged_entries import (
     GroupedRows,
     PagedEntries,
@@ -2223,7 +2224,8 @@ def mixed_counts(index: jax.Array, admitted: Admitted, positions: jax.Array) -> 
         furthest = jnp.full_like(counts, -1).at[slots].max(ends, mode="drop")
         return jnp.where(furthest < 0, counts, furthest)
 
-    return layout.slots.apart(reached, index + live, (admitted.cursors + prompt).astype(index.dtype))
+    return GroupedRows(admitted.slots, layout.groups).apart(
+        reached, index + live, (admitted.cursors + prompt).astype(index.dtype))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2274,11 +2276,6 @@ class AdmittedRows:
     def group(self) -> int:
         """The cache rows of a group."""
         return self.rows // self.groups
-
-    @property
-    def slots(self) -> GroupedRows:
-        """The row each piece continues or starts, a padding piece's past its group's."""
-        return GroupedRows(self.admitted.slots, self.groups)
 
     @property
     def owners(self) -> GroupedRows:
@@ -2362,10 +2359,10 @@ class AdmittedRows:
 
     def seated(self, held: jax.Array, pieces: jax.Array, *, each: bool = False) -> jax.Array:
         """A state leaf of the rows `[rows, ...]`, or `each` its values after every token they feed `[fed,
-        rows, ...]`, with each admitted piece's `[A, ...]` at its slot, a padding piece's nowhere."""
+        rows, ...]`, with each admitted piece's `[A, ...]` at its slot (`seats`), a padding one's nowhere."""
         lead = (slice(None),) if each else ()
-        return self.slots.apart(lambda part, within, incoming: part.at[(*lead, within)].set(
-            incoming, mode="drop"), held, pieces.astype(held.dtype), axis=len(lead))
+        return seats(self.admitted, self.group).apart(lambda part, within, incoming: part.at[
+            (*lead, within)].set(incoming, mode="drop"), held, pieces.astype(held.dtype), axis=len(lead))
 
 
 @dataclasses.dataclass(frozen=True)
