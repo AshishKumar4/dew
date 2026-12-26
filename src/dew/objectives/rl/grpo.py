@@ -21,7 +21,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import struct
+from flax import linen as nn, struct
 
 from dew.artifacts import TokenScores
 from dew.batch import SEGMENTS_FIELD, Batch, Variables, loop_passes_given, thaw
@@ -278,7 +278,7 @@ class GRPOObjective(TokenScorer):
     scored_fields = (PROMPT_KEY, LENGTH_KEY)
     """Validation scores the prompts alone, for their perplexity under the policy."""
 
-    def __init__(self, model, seq_len: int, beta: float = 0.0,
+    def __init__(self, model: nn.Module, seq_len: int, beta: float = 0.0,
                  epsilon_low: float = 0.2, epsilon_high: float = 0.2,
                  dual_clip: float = 3.0, *, policy_loss: str = "ppo", aggregation: str = "token-mean",
                  behavior_importance: float | tuple[float, float] | None = None,

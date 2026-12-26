@@ -1341,11 +1341,11 @@ class RolloutScheduler:
         the first reader's rows."""
         home, tally, drawn = entries[0], _Tally(), 1
         acquisition = self.acquisition
-        controlled = (isinstance(acquisition, Asynchronous)
-                      and isinstance(acquisition.weights, VLLMGenerateServer)
-                      and acquisition.weights.switches_passes)
-        if controlled:
+        controlled = False
+        if (isinstance(acquisition, Asynchronous) and isinstance(acquisition.weights, VLLMGenerateServer)
+                and acquisition.weights.switches_passes):
             acquisition.weights.cohort(home.depth or 1, acquisition._finish_ahead)
+            controlled = True
         admitting = acquiring and partition.reader == 0
         # The wait counts a synchronous collection, which opening an entry runs.
         began = time.perf_counter()
