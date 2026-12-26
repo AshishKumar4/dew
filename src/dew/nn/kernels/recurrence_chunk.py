@@ -922,7 +922,8 @@ GATED_DELTA: Op[PortCase] = Op(
         for product in ('forward', 'training')
     } | {
         ('sm90', ('NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), 128, False,
-                  jnp.dtype(jnp.bfloat16), 7, False, 'training')): (FLA_PORT, "FLA 0.5.2, packed GDN on H100")
+                  jnp.dtype(jnp.bfloat16), bound, False, 'training')): (FLA_PORT, "FLA 0.5.2, GDN on H100")
+        for bound in (None, 7)
     })
 """The delta rule's selector: the measured winner on the calls above, otherwise Rime's chunked
 launches where its planner takes the call on the target, else the port on any
