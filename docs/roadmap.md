@@ -12,6 +12,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 14190, 14493, 19611]
 - The kernel challenge's lessons in the templates. [5271]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19914, 19956, 19967, 19980, 20007, 20329, 20386, 20389, 20390, 20391, 20392, 20396]
 - P0 findings. [16706, 20045, 20046, 20063]
 - The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19723, 19724, 19726, 19728, 19729, 20326, 20328, 20348, 20349, 20387, 20393, 20394]
@@ -43,6 +44,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
+- Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
 
 ## Training and parallelism
 
@@ -67,9 +69,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 20331]
 - P0 findings. [16709]
-- Every nn and interop primitive, seam, contract and derivative has one owner. [20334, 5625]
 - RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
