@@ -17,7 +17,7 @@ from reference_error import assert_as_exact, with_gradients
 
 from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation
-from dew.nn.kernels.templates import product, resources
+from dew.nn.kernels.templates import product
 from dew.nn.kernels.templates.gemm import hooks
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -505,15 +505,6 @@ def test_a_products_placement_keeps_a_later_dimensions_other_axes():
 
 
 HIGHEST, DEFAULT = jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT
-
-
-@pytest.mark.parametrize("columns", [1, 3, 5, 6, 8, 16, 64])
-@pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
-def test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_once(columns, grouped):
-    """`resources.band` at Qwen3-30B-A3B's H100 gate forward; a dense snake dividing by a non-power-of-two
-    count spilled a 128 x 256 kernel gradient; a narrower band read a grouped product's rows again."""
-    band = resources.band(132, 256, 128, columns, row_tiles=6, grouped=grouped, cluster=2)
-    assert 1 <= band <= columns and (band == columns if grouped else band & (band - 1) == 0), band
 
 
 @pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [

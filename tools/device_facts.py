@@ -6,8 +6,7 @@ leave the L2, an RTX PRO 6000's fit a fixed time below zero); the same read of a
 holds, warm, and its fit over 4 MiB to half the L2, where a launch's floor no longer
 dominates it (the L2's plateau, the rate a tile's repeated reads meet: rows 12699, 14180); with the least
 kernel's seconds (a launch's floor on the device), and the wall
-seconds a launch adds to a program that runs kernels one after another and a hand-off's between two programs
-of one launch (row 3613's fixed costs of a launch and of the balanced tail's partials).
+seconds a launch adds to a sequence of kernels.
 
     python tools/device_facts.py --out facts.json
 
@@ -19,11 +18,7 @@ cost of a few microseconds, which a peak bandwidth alone prices as free at small
 A chain is one program of N tiny kernels, each reading the last's output and held apart from it by an
 optimization barrier (so XLA fuses none), timed whole by the wall clock (`dew.telemetry.benchmark.samples`,
 as XLA launches it, its command buffers at JAX's default) for N from 1 to 64; the line's slope is a launch's
-seconds in a program, its intercept the call's own. A hand-off is one GPU-scope semaphore signal another
-program waits on, as the balanced tail's partials (`templates.mosaic.RingFamily.fixed_up`): two programs of
-one kernel each signal the other and wait on their own K times, CUPTI timing it for K from 16 to 1024; the
-slope over the K rounds is one hand-off's seconds, measured where the GPU's ring families run the tail (TMA,
-sm90 on).
+seconds in a program, its intercept the call's own.
 """
 
 import argparse
@@ -46,9 +41,6 @@ CHAINS = (1, 2, 4, 8, 16, 32, 64)
 L2_FITTED = 4 * 2 ** 20
 """The least warm read the L2's fit reads: below it a launch's floor holds the read (an RTX PRO 6000's
 reads up to 2 MiB all took about a launch's floor)."""
-
-ROUND_TRIPS = (16, 64, 256, 1024)
-"""The rounds each hand-off kernel's two programs make, each one hand-off."""
 
 
 def timed(fn, args, *, cold: bool = False, warmup: int, repeats: int) -> float:
@@ -80,27 +72,6 @@ def chained(length: int):
             x = jax.lax.optimization_barrier(x + 1.0)
         return x
     return jax.jit(program)
-
-
-def handed_off(count: int):
-    """One kernel of two programs passing a GPU-scope semaphore back and forth `count` times."""
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    def body(_):
-        program = jax.lax.axis_index("x")
-        ready = pl.get_global(plgpu.SemaphoreType.REGULAR((2,)))
-
-        # Each round both programs signal the other's semaphore and wait on their own: one hand-off a round.
-        def round_trip(_, carry):
-            plgpu.semaphore_signal(ready.at[1 - program], memory_scope="gpu")
-            plgpu.semaphore_wait(ready.at[program], memory_scope="gpu")
-            return carry
-
-        jax.lax.fori_loop(0, count, round_trip, 0)
-
-    return jax.jit(plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((2, 128), jnp.float32), grid=(2,),
-                                grid_names=("x",)))
 
 
 def main() -> None:
@@ -138,12 +109,6 @@ def main() -> None:
              "least_kernel_seconds": least, "points": rows,
              "chain": {"launch_seconds": float(slope), "call_seconds": float(intercept),
                        "points": [{"kernels": length, "seconds": seconds} for length, seconds in chains]}}
-    if generation.gpu_target().architecture.tma:
-        trips = [(count, timed(handed_off(count), (), warmup=args.warmup, repeats=args.repeats))
-                 for count in ROUND_TRIPS]
-        hop, _ = np.polyfit([count for count, _ in trips], [seconds for _, seconds in trips], 1)
-        facts["handoff"] = {"seconds": float(hop), "points": [{"round_trips": count, "seconds": seconds}
-                                                              for count, seconds in trips]}
     fixed, plateau = fitted([(row["bytes"], row["read"]["seconds"]) for row in rows])
     facts["read"] = {"fixed_seconds": fixed, "plateau_bytes_per_second": plateau}
     fitting = [(point["bytes"], point["seconds"]) for point in held if point["bytes"] >= L2_FITTED]

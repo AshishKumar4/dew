@@ -1563,24 +1563,20 @@ before."""
 
 def _host_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.ArrayLike],
                  params: Mapping[str, object]) -> TypedNdArray | jax.Array | None:
-    """`scalar_folded` of `operands` as this host's bind takes them, host literals alone (a device array is
-    bound): each canonicalized as the bind canonicalizes it (JAX's own, `dtypes.canonicalize_value`: a NumPy
-    integer wider than the process's width narrowed, a Python integer at that width), admitted at its type
-    (`admitted`), and cast to a stated output dtype first as XLA casts an operand before its operation, the
-    output a literal of the type the primitive's abstract rule gives it (its dtype and weak type), under no
-    mesh as `host_evaluated` binds a constant (its placement none), which a program's next equation binds as
-    the bind's own output. An integer or boolean array is folded too (`_array_folded`). Nothing is
-    traced."""
+    """Fold integer and boolean literals in JAX's canonical types. A stated output dtype
+    applies to the operands before arithmetic. Preserve the result's dtype and weak type from
+    abstract evaluation. Array operands and iotas use the same rules in `_array_folded`.
+    """
     canonical = [dtypes.canonicalize_value(value) for value in operands]
     # Each at the type JAX's canonical aval states, not NumPy's dispatch on the operand as given.
     types = [jax.typeof(value) for value in canonical]
     if primitive is jax.lax.iota_p or any(kind.shape for kind in types):
         return _array_folded(primitive, canonical, types, params)
-    # A host literal alone: a device array's value is no constant this host reads without a transfer.
-    if primitive not in SCALAR_FOLDED or any(isinstance(value, jax.Array) for value in operands):
+    if primitive not in SCALAR_FOLDED or any(
+            not isinstance(value, (int, np.generic, np.ndarray)) or not _integral(kind.dtype)
+            for value, kind in zip(canonical, types, strict=True)):
         return None
-    if (held := admitted(canonical, [kind.dtype for kind in types])) is None:
-        return None
+    held = [_converted(value, kind.dtype) for value, kind in zip(canonical, types, strict=True)]
     with meshless():
         out, _ = primitive.abstract_eval(*types, **params)
     if params.get("out_dtype") is not None:
@@ -1604,7 +1600,7 @@ def _array_folded(primitive: jcore.Primitive, operands: Sequence[jax.typing.Arra
     (`types`, its canonical avals), cast to a stated output dtype first as JAX folds a constant's conversion
     (`_cast`). The output is placed as the bind places it, an uncommitted array on that device, so a program
     reading it reads what the bind gave (an attention mask's constants the algebra's normal form folds, row
-    15369); a kernel's scalar fold keeps its own table (`SCALAR_FOLDED`, `emission`). None for a primitive
+    15369). None for a primitive
     or dtype outside the rules, a weak output, a larger array or an operand of another device, which
     `host_evaluated` binds: decided from the operands' types and the output's before any operand is read,
     so an array the fold refuses is never copied to the host (the 06:00 audit's #14: on a GPU-only host,
@@ -1677,27 +1673,6 @@ def _cast(array: np.ndarray, dtype: jax.typing.DTypeLike) -> np.ndarray:
     return np.asarray(array).astype(np.dtype(dtype))
 
 
-def admitted(values: Sequence, dtypes: Sequence[jax.typing.DTypeLike]) -> list[np.generic] | None:
-    """`values` as the concrete integer and boolean scalars `scalar_folded` computes over, each at its
-    caller's canonical dtype in `dtypes` (a bind's operand's, a kernel's atom's), one held at another dtype
-    converted as JAX folds a constant's conversion (`_converted`); None where one is not such a scalar (a
-    traced value or an array of a device, one with axes, a float, a complex value) or its dtype is neither
-    integer nor boolean. The one admission of a host fold's operands, a bind's (`_host_folded`) and a
-    kernel's emission's (`dew.nn.kernels.templates.emission`)."""
-    if not (all(map(integral_scalar, values)) and all(map(_integral, dtypes))):
-        return None
-    return [_converted(value, dtype) for value, dtype in zip(values, dtypes, strict=True)]
-
-
-def integral_scalar(value) -> bool:
-    """Whether `value` is a concrete integer or boolean scalar on this host: a Python integer or boolean, or
-    a NumPy one of an integer or boolean dtype (JAX's 4-bit integers among them), a scalar or an array of no
-    axes. A float is none, nor is a JAX array, whose value no host holds without a transfer."""
-    if isinstance(value, jax.Array) or not isinstance(value, (int, np.generic, np.ndarray)):
-        return False
-    return np.ndim(value) == 0 and _integral(np.result_type(value))
-
-
 def _converted(value, dtype: jax.typing.DTypeLike) -> np.generic:
     """`value` as `dtype` holds it, a scalar: as it is where it is held at `dtype`, else converted as JAX
     folds a constant's conversion (`convert_element_type`'s constant-folding rule,
@@ -1716,19 +1691,12 @@ def _converted(value, dtype: jax.typing.DTypeLike) -> np.generic:
 
 def scalar_folded(primitive: jcore.Primitive, operands: Sequence[np.generic],
                   params: Mapping[str, object], dtype: jax.typing.DTypeLike) -> np.generic | None:
-    """An elementwise `primitive`'s output, of `dtype`, over its operands, concrete integer and boolean
-    scalars each at its own dtype (`admitted`: a program's own, a kernel's index held at int64 under its
-    body's x64 scope stays int64), as binding it computes it, exactly, in this host's own integers
-    (`_SCALAR`), with no program traced, lowered or compiled: a width's wrap, a quotient truncated and a
-    remainder of its dividend's sign (by zero, and of the least integer by -1, as XLA defines them), a shift
-    past the width at its first operand's width, and the result wrapped to `dtype`, the type its caller's
-    backend gives it: XLA's, a stated output dtype's, its operands cast to it first (`_host_folded`); Mosaic
-    GPU's Lane lowering, its first operand's, reading no stated dtype (`kernel_folds.folded`); a conversion as
-    JAX folds a constant's (`_converted`). A quotient by zero is every bit set and a remainder by zero its
-    dividend, and a signed least integer's quotient by -1 is itself and its remainder 0, as XLA's elemental
-    emitter guards them; a caller lowering otherwise (a Mosaic kernel's native division, which leaves them
-    undefined) refuses them first (`kernel_folds`'). None for a primitive outside the arithmetic folded
-    (`SCALAR_FOLDED`), a parameter it does not read (`_READ`), and a floating or complex output."""
+    """Evaluate concrete scalars at their canonical widths with XLA integer semantics.
+    The quotient truncates toward zero and the remainder has the dividend's sign. A zero divisor
+    produces an all-ones quotient and returns the dividend as remainder. Dividing the least signed
+    integer by -1 yields that integer and zero remainder. Shifts use the first operand's width.
+    Wrap the result at the output width supplied by abstract evaluation.
+    """
     if (primitive not in SCALAR_FOLDED or not _integral(dtype)
             or any(value is not None for name, value in params.items() if name not in _READ)):
         return None
@@ -1822,9 +1790,7 @@ quotient, a remainder and a shift (XLA's own rules by zero, by -1 and past the w
 difference or negation, which NumPy refuses, and a 4-bit width fold entry by entry (`_whole`)."""
 
 SCALAR_FOLDED = frozenset({*_SCALAR, jax.lax.convert_element_type_p})
-"""The elementwise primitives `scalar_folded` computes over concrete integer and boolean scalars: a
-kernel's index arithmetic's and a program's integer constants', a conversion as JAX folds one
-(`_converted`)."""
+"""The integer and boolean operations covered by the host fold."""
 
 _READ = frozenset({"new_dtype", "out_dtype", "weak_type", "sharding", "out_sharding"})
 """The parameters `scalar_folded` folds with: a conversion's target and weak type, a result's stated dtype
@@ -1833,9 +1799,7 @@ other one set is folded by none."""
 
 @functools.cache
 def _integral(dtype) -> bool:
-    """Whether `dtype` is an integer or boolean one (JAX's 4-bit integers among them), each dtype asked once,
-    as a kernel's count asks it of every scalar it folds (`admitted`): keyed as given, a PRNG key's extended
-    dtype among them, which no NumPy dtype is."""
+    """Include JAX's four-bit integers and leave extended dtypes such as PRNG keys to JAX."""
     return jnp.issubdtype(dtype, jnp.integer) or jnp.issubdtype(dtype, jnp.bool_)
 
 

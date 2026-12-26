@@ -241,6 +241,10 @@ def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
     logits_r = jnp.asarray(rng.standard_normal((1, 16)), jnp.float32)
     tbl = jnp.asarray(rng.integers(0, 16, (8, 4)), jnp.int32)
     rw = jnp.asarray(rng.uniform(0.1, 1.0, (8, 4)), jnp.float32)
+    rounded = composites.row_chain(x, reduce="none", pre_ops="bias_const:0.1;cast_round_io",
+                                   post_ops="exp2", out_dtype=jnp.float32)
+    expected = (x.astype(jnp.float32) + jnp.float32(0.1)).astype(x.dtype)
+    np.testing.assert_array_equal(rounded, jnp.exp2(expected.astype(jnp.float32)))
     scan_a = jnp.asarray(rng.uniform(0.5, 0.99, (4, 128)), jnp.float32)
     scan_b = jnp.asarray(rng.standard_normal((4, 128)), jnp.float32)
 
@@ -383,6 +387,31 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
     assert_rows_near(np.asarray(attn_outs[6], np.float32).reshape(1, 8),
                      np.asarray(attn_outs[8], np.float32).reshape(1, 8), "decode_direct_vs_merge_lse",
                      scaled=1e-3)
+
+
+@NATIVE_RIME
+def test_a_quantized_decode_reads_both_cache_scales_before_its_sink():
+    def decode(q, keys, values, k_scale, v_scale, lengths, pages, sinks, *, split=False):
+        cache = composites.DecodeCache(keys, values, table=pages, head_major=True, scales=(k_scale, v_scale))
+        if split:
+            return composites.attention_decode_split(q, cache, lengths, scale=128 ** -0.5, sinks=sinks,
+                                                     splits=2)
+        return composites.attention_decode_direct(q, cache, lengths, scale=128 ** -0.5, sinks=sinks)[0]
+
+    shape = jax.ShapeDtypeStruct
+    pool, scale = shape((4, 2, 16, 128), jnp.int8), shape((4, 2, 16), jnp.float32)
+    args = (shape((1, 1, 16, 128), jnp.bfloat16), pool, pool, scale, scale,
+            shape((1,), jnp.int32), shape((1, 2), jnp.int32), shape((16,), jnp.float32))
+    assert composites.declined("sm_90a", decode, *args) is None
+    # One live value at 1/2 competes with a zero sink at equal logits.
+    values = [jnp.full(x.shape, v, x.dtype)
+              for x, v in zip(args, (0, 1, 1, 1, 0.5, 1, 1, 0), strict=True)]
+    sinks = values.pop()
+    for split in (False, True):
+        step = functools.partial(decode, *values, split=split)
+        out, tangent = jax.jvp(step, (sinks,), (jnp.ones_like(sinks),))
+        np.testing.assert_array_equal(out, jnp.full_like(out, 0.25), strict=True)
+        np.testing.assert_array_equal(tangent, jnp.full_like(out, -0.125), strict=True)
 
 
 def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
@@ -773,81 +802,66 @@ def test_an_epilogue_reading_a_vector_of_its_rows_traces_it_at_its_own_rank_on_r
     assert_rows_near(np.asarray(got, np.float64), want, "an epilogue's vector of its rows", scaled=1e-2)
 
 
-def test_an_element_program_rounds_each_narrow_operation_as_xla_does():
-    """An epilogue computing in bf16 between fp32 values (its accumulator rounded to bf16, squared there, the
-    square widened and subtracted from an fp32 side): Rime's element program rounds the square to bf16 as the
-    hook's program states it, so its value (`hooks.apply`, the composites' decomposition, the kernel's same
-    program) is that arithmetic's bit for bit, each operation rounded to its own type (NumPy's)."""
+def test_an_epilogue_reads_only_live_entries_and_rounds_each_narrow_operation():
+    """Combine a narrow intermediate, an unused side, row weights, column tables and scalar shifts."""
     from dew._rime import hooks
 
-    def epilogue(acc, side):
-        return side - jnp.square(acc.astype(jnp.bfloat16)).astype(jnp.float32) * 3.0
-
-    rows, cols = 64, 96
-    rng = np.random.default_rng(19863)
-    acc = (1.0 + rng.random((rows, cols))).astype(np.float32)
-    side = rng.standard_normal((rows, cols)).astype(np.float32)
-    tile = jax.ShapeDtypeStruct(hooks.TILE, jnp.float32)
-    program = hooks.program(epilogue, 1, [(tile, ("rows", "columns"))], ("rows", "columns"), jnp.float32,
-                            (jnp.float32,)).text
-    (got,) = hooks.apply(program, [jnp.asarray(acc)], [jnp.asarray(side)], rows=jnp.arange(rows)[:, None],
-                         cols=jnp.arange(cols)[None, :])
-    narrow = acc.astype(jnp.bfloat16).astype(np.float32)
-    square = (narrow * narrow).astype(jnp.bfloat16).astype(np.float32)
-    np.testing.assert_array_equal(np.asarray(got), side - square * np.float32(3.0))
-
-
-def test_an_epilogue_reads_each_entry_of_a_side_held_whole_where_it_lies():
-    """An epilogue of sides held whole (`templates.axes.WHOLE_AXIS`, an adapter's packed tables: the three
-    entries of a `[3, columns]` table, of a `[3, rows]` weight and of a `[3]` shift): Rime's element program
-    reads each entry as its own part, or slot, of the side laid flat (`hooks.side_operands`), so its value
-    (`hooks.apply`, the kernel's same program) is the hook's of each entry where it lies (row 19967)."""
-    from dew._rime import hooks
-
-    def epilogue(acc, tables, weights, shifts):
+    def epilogue(acc, unread, bias, side, tables, weights, shifts):
+        del unread
+        rounded = side - jnp.square(acc.astype(jnp.bfloat16)).astype(jnp.float32) * 3.0
         for table, weight, shift in zip(tables, weights, shifts, strict=True):
             acc = acc + weight * table + shift
-        return acc
+        return rounded, acc + bias, jnp.broadcast_to(bias, acc.shape)
 
     rows, cols, count = 64, 96, 3
     rng = np.random.default_rng(19967)
-    acc, tables, weights, shifts = (rng.standard_normal(shape).astype(np.float32)
-                                    for shape in ((rows, cols), (count, cols), (count, rows), (count,)))
-    held = (("whole", "columns"), ("whole", "rows"), ("whole",))
-    entry = (jax.ShapeDtypeStruct((hooks.TILE[1],), jnp.float32),
-             jax.ShapeDtypeStruct((hooks.TILE[0], 1), jnp.float32), jax.ShapeDtypeStruct((), jnp.float32))
-    tiles = [((each,) * count, axes) for each, axes in zip(entry, held, strict=True)]
-    program = hooks.program(epilogue, 1, tiles, ("rows", "columns"), jnp.float32, (jnp.float32,))
-    sides = program.operands([jnp.asarray(each) for each in (tables, weights, shifts)], held)
-    (got,) = hooks.apply(program.text, [jnp.asarray(acc)], sides, rows=jnp.arange(rows)[:, None],
-                         cols=jnp.arange(cols)[None, :])
-    want = acc
-    for table, weight, shift in zip(tables, weights, shifts, strict=True):
-        want = want + weight[:, None] * table[None, :] + shift
-    np.testing.assert_array_equal(np.asarray(got), want)
-
-
-def test_an_element_program_declares_only_the_sides_its_hook_reads():
-    """A hook need not read every side its call holds (a distillation's cotangent whose term folds away at a
-    temperature): its element program declares only the sides it reads (`hooks.Program.operands`), which its
-    launch passes in order, so its value at each element (`hooks.apply`) is the hook's of those."""
-    from dew._rime import hooks
-
-    def epilogue(acc, unread, bias):
-        del unread
-        return acc + bias
-
-    rows, cols = 64, 96
-    rng = np.random.default_rng(19900)
-    acc = rng.standard_normal((rows, cols)).astype(np.float32)
-    bias = rng.standard_normal((cols,)).astype(np.float32)
+    acc = (1.0 + rng.random((2, rows, cols))).astype(np.float32)
+    bias, side, tables, weights, shifts = (rng.standard_normal(shape).astype(np.float32) for shape in (
+        (cols,), (rows, cols), (count, cols), (count, rows), (count,)))
+    axes = ("rows", "columns")
     column = jax.ShapeDtypeStruct((hooks.TILE[1],), jnp.float32)
-    sides = [(column, ("columns",))] * 2
-    program = hooks.program(epilogue, 1, sides, ("rows", "columns"), jnp.float32, (jnp.float32,))
-    operands = program.operands((jnp.zeros_like(bias), jnp.asarray(bias)), (("columns",),) * 2)
-    (got,) = hooks.apply(program.text, [jnp.asarray(acc)], operands, rows=jnp.arange(rows)[:, None],
-                         cols=jnp.arange(cols)[None, :])
-    np.testing.assert_array_equal(np.asarray(got), acc + bias)
+    weight_tile = jax.ShapeDtypeStruct((hooks.TILE[0], 1), jnp.float32)
+    scalar = jax.ShapeDtypeStruct((), jnp.float32)
+    tiles = [(column, ("columns",)), (column, ("columns",)),
+             (jax.ShapeDtypeStruct(hooks.TILE, jnp.float32), axes), ((column,) * count, ("whole", "columns")),
+             ((weight_tile,) * count, ("whole", "rows")), ((scalar,) * count, ("whole",))]
+    program = hooks.program(epilogue, 1, tiles, axes, jnp.float32, (jnp.float32,) * 3)
+    sides = program.operands(tuple(map(jnp.asarray, (bias * 0, bias, side, tables, weights, shifts))),
+                             [placing for _, placing in tiles])
+    assert len(sides) == 2 + 3 * count
+    rounded, got, shared = hooks.apply(program.text, [jnp.asarray(acc)], sides,
+                                       rows=jnp.arange(rows)[:, None], cols=jnp.arange(cols)[None, :])
+    np.testing.assert_array_equal(shared, np.broadcast_to(bias, acc.shape), strict=True)
+    narrow = acc.astype(jnp.bfloat16).astype(np.float32)
+    square = (narrow * narrow).astype(jnp.bfloat16).astype(np.float32)
+    np.testing.assert_array_equal(rounded, side - square * np.float32(3.0), strict=True)
+    for table, weight, shift in zip(tables, weights, shifts, strict=True):
+        acc = acc + weight[:, None] * table[None, :] + shift
+    np.testing.assert_array_equal(got, acc + bias, strict=True)
+
+
+def test_a_grouped_epilogue_scatters_records_and_their_partial_sums():
+    """Scatter full rows and their partial sums in different layouts, including an incomplete last block."""
+    import rime
+
+    builder = rime.HookBuilder(1, [])
+    field = builder.side("f32", group=False, row="*", col="@4.1.2")
+    pair = builder.declare("f32", group=False, row="-", col="+*/2")
+    delta = builder.binary("sub", builder.entry(pair, 1), builder.entry(pair, 0))
+    y = builder.binary("add", builder.binary("mul", builder.lane(0), field), delta)
+    builder.output(y, "f32")
+    builder.output_summed(y, 4)
+    values = jnp.arange(30, dtype=jnp.float32).reshape(3, 10)
+    records = jnp.arange(18, dtype=jnp.float32).reshape(3, 3, 2)
+    parts = jnp.arange(20, dtype=jnp.float32)
+    bank = jnp.broadcast_to(jnp.eye(10, dtype=values.dtype), (2, 10, 10))
+    offsets = jnp.array([0, 1, 3], jnp.int32)
+    made, sums = composites.grouped_gmm(values, bank, offsets, records, parts,
+                                       hook=builder.finish(), scatter=jnp.array([2, 0, 1]))
+    expected = (values * jnp.repeat(records[..., 1], 4, axis=1)[:, :10] + 10)[jnp.array([1, 2, 0])]
+    np.testing.assert_array_equal(made, expected, strict=True)
+    partials = jnp.stack([expected[:, i:i + 4].sum(-1) for i in range(0, 10, 4)])
+    np.testing.assert_array_equal(sums, partials, strict=True)
 
 
 @COMPILES_ON_CPU
@@ -941,18 +955,22 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
 
     reads = 32
 
-    def selected(q, k, v, cotangent, start, end):
-        spans = composites.Spans(start, end)
-        out, lse, tail = composites.attention_surface(q, k, v, spans=spans, reads=reads, **given)
-        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, spans=spans,
-                                                      **given)
-        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, spans=spans,
-                                                           reads=reads, **given)
+    def selected(q, k, v, cotangent, start, end, *, fill=None):
+        bounds = dict(given, spans=composites.Spans(start, end), reads=reads, reached=(reads - 1, 0),
+                      fill=fill)
+        out, lse, tail = composites.attention_surface(q, k, v, **bounds)
+        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail,
+                                                      products=fill is not None, **bounds)
+        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **bounds)
 
     chosen = 2.0 * batch * sum(min(query + 1, reads) for query in range(length))
     hardware = 3 * chosen * (head + head) + chosen * head
-    counted(selected, [*operands, *[((batch, length), jnp.int32)] * 2], three,
-            (3 * chosen * (head + head), hardware, 0, hardware))
+    selected_specs = [*operands, *[((batch, length), jnp.int32)] * 2]
+    counted(selected, selected_specs, three, (3 * chosen * (head + head), hardware, 0, hardware))
+    square = 2.0 * batch * length * length
+    full = square * (head + head)
+    counted(lambda *xs: selected(*xs, fill=0.0), selected_specs, three,
+            (3 * full, 4 * full + square * head, 0, 0))
 
     tokens, columns, groups = 512, 128, 4
     product = 2.0 * tokens * depth * columns
@@ -1666,6 +1684,7 @@ def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
     what it computes, its code and what it closes over (`composites.verdict_key`): a second call alike takes
     the first's verdict, its launch traced once, and a call closing over another static asks afresh."""
     from dew._rime import rows_dispatch
+    from dew.nn import kv_cache, sharding
     from dew.nn.kernels import generation
 
     # The traces' log an object of this test's alone, keyed by its identity: no other call's launch closes
@@ -1680,8 +1699,11 @@ def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
 
     logits = jax.ShapeDtypeStruct((64, 4, 4), jnp.float32)
     with generation.assumed("sm90"):
-        verdicts = [composites.verdict("sm_90a", launch, launch, logits)
-                    for launch in (launch_of(4), launch_of(4), launch_of(8))]
+        first = launch_of(4)
+        verdicts = [composites.verdict("sm_90a", first, first, logits)]
+        with sharding.scanned_run(("layers",), 0), kv_cache.reaching(64), kv_cache.staged(stages=True):
+            verdicts.extend(composites.verdict("sm_90a", launch, launch, logits)
+                            for launch in (launch_of(4), launch_of(8)))
     assert verdicts == [None] * 3 and log.traced == [4, 8], (verdicts, log.traced)
 
 

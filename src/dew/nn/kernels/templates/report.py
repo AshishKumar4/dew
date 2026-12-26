@@ -13,13 +13,11 @@ import functools
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 import jax
-import jax.numpy as jnp
-import numpy as np
 
 from dew import _cache, _facts, _records
 from dew._code import op_provenance, provenance_code
@@ -35,15 +33,12 @@ from dew.nn.kernels.templates.assembled import (
     executable_thunks,
 )
 from dew.nn.kernels.templates.kernel_names import kernel_of
-from dew.nn.kernels.templates.launch_names import _launched, launch_digest
 from dew.nn.kernels.templates.refusals import (
     _ASIDE,
     _CERTIFYING,
     _GUARD,
-    _READING,
     _SETTLING,
     _TARGETED,
-    _TRACING,
     Aside,
     Exhausted,
     Launch,
@@ -55,23 +50,19 @@ from dew.nn.kernels.templates.refusals import (
     _kept_launch,
     _launches,
     _new_miss,
+    _program_calls,
     _proposing,
     _record,
-    _refusal,
     _refused_launch,
     _registry,
     _reported_in,
     _reporting,
-    _reversed,
     _Settlement,
-    _snapshot,
     _withdrawn_captures,
     called,
     names,
-    reading,
     refusals_of,
     spilled,
-    traced,
     unblocked,
 )
 from dew.telemetry import derivations
@@ -79,7 +70,7 @@ from dew.telemetry import derivations
 if TYPE_CHECKING:
     import tokamax
 
-    from dew.nn.kernels.lowered import KernelCall
+    from dew.nn.kernels.options import PriceContext
     from dew.nn.kernels.tuning import KernelOp
 
 _log = logging.getLogger("dew.kernels")
@@ -91,25 +82,11 @@ class Uninspected(RuntimeError):
     miss among them), so a caller weighing whether a program fits reads only its compile's own failures."""
 
 
-def kernel_modules(calls: Iterable["KernelCall"]) -> dict[str, str]:
-    """Each Mosaic GPU call's module (its kernel hash, `KernelCall.config`) by its kernel's name and launch,
-    one kernel a name and launch (`lowered.kernel_bodies`)."""
-    from dew.nn.kernels.lowered import kernel_bodies
-
-    return {name: call.config
-            for name, call in kernel_bodies(call for call in calls if call.kind == "mosaic_gpu").items()}
-
-
 @dataclasses.dataclass(frozen=True)
 class Certification:
-    """A launch's config certified (`certified`): its op's name and config, whether as reverse mode runs it
-    (`pulled`), each Mosaic GPU kernel it compiled alone, by its name and launch (`launch_name`): its module
-    (the kernel hash a lowered call states, `KernelCall.config`, by which the program's compile reuses it,
-    Mosaic compiling a module once a process) and its binary, and whether its verdict was read back from the
-    picks' store (`stored`) rather than compiled here."""
+    """Executable kernel entries for one launch configuration, with the source of its verdict."""
     op: str
     config: Hashable
-    pulled: bool
     kernels: dict[str, tuple[str, "Binary"]]
     stored: bool
     device: Hashable
@@ -129,33 +106,15 @@ _UNCERTIFIED: dict[tuple, str] = {}
 product: why."""
 
 
-_JUDGED_ALIKE: contextvars.ContextVar[dict[tuple, tuple[dict, str | None]] | None] = _cache.untraced(
-    contextvars.ContextVar("judged_alike", default=None))
-"""Within `judged_alike`, each launch's compile alone (`certified`'s), by its key apart from its judge and the
-placement it lowered on (`_certifying_placement`)."""
-
-
-@contextlib.contextmanager
-def judged_alike() -> Iterator[None]:
-    """Within the block, a launch certified in turn under one judge (`judging`) and again under another,
-    on the same placement, is lowered and compiled alone once: each later judge watches no compile
-    (`Judge.compiling` over none, so it binds no dump) and remakes its own copy of that compile's kernels
-    as its build assembles them (`Judge.__call__`), its verdict its own. A launch certified aside
-    (`capture`) compiles as ever."""
-    with _records.scoped(_JUDGED_ALIKE, {}):
-        yield
-
-
 @dataclasses.dataclass(frozen=True)
 class _AsideLaunch:
     """A launch certified aside (`certifying_aside`): what `certified` read of it, each reporting scope it
     was taken in (`_reporting`; its queueing's, then one per scope that took it again, each recording
     its one replay's verdict, row 12007), and its replay's kernels to come once its call was reached
-    (`capture`), from a lowering the block reserved (`owned`) or another caller's it reads."""
+    (`_capture`), from a lowering the block reserved (`owned`) or another caller's it reads."""
     op: "KernelOp"
     arguments: "tokamax.BoundArguments"
     config: Hashable
-    reverse: bool
     device: Hashable
     stored: str | None
     reporting: list[tuple]
@@ -163,9 +122,7 @@ class _AsideLaunch:
     """The GPU it was queued for, its identity's (`_identity`), which its derivation is read for as it
     settles (`_offered_again`), whatever GPU is in effect as the block drains."""
     placement: lowering_workers.Certifying
-    """Where its call was taken (`_certifying_placement`'s): as queued, then as its call took it once a trace
-    called it (`_shipped`), which its worker, a certification of it alone (`_alone`) and its replay
-    (`capture`) each lower it on."""
+    """The placement at certification, shared by the worker and the local replay."""
     kernels: Future | None = None
     owned: bool = False
     shipped: Future | None = None
@@ -207,10 +164,7 @@ def _pool(aside: Aside) -> ThreadPoolExecutor:
 
 
 def settled_aside(aside: Aside, settlement: _Settlement) -> frozenset[tuple]:
-    """`refusals._settled_aside`'s settle of a block that certified launches aside (`aside.pending`): each
-    launch a derivation weighed and no trace called certified alone (`_unreached`), then each kept or
-    refused in order (`_settled_captures`), the keys of those refused."""
-    _unreached(aside)
+    """Keep or refuse the launches submitted beside this trace in their original order."""
     with _GUARD:
         captured = list(aside.pending.items())
     try:
@@ -222,48 +176,12 @@ def settled_aside(aside: Aside, settlement: _Settlement) -> frozenset[tuple]:
         raise
 
 
-def _unreached(aside: Aside) -> None:
-    """Each launch `aside` holds that a derivation weighed and no trace called (a route's eligibility, a
-    prologue's launch alone), certified alone now (`_alone`), beside each other on the block's pool: its
-    verdict, which the block answered pending, decided what the trace took, as a stored one decides at once
-    in a process holding it, so a cold start decides as a warm one does, and a warm one certifies nothing
-    the cold one left (row 6593: a warm rerun compiled two such attention launches on its tracing thread)."""
-    with _GUARD:
-        uncalled = set(aside.awaiting.values())
-        unreached = [(key, each) for key, each in aside.pending.items()
-                     if each.kernels is None and key in uncalled]
-        # A later trace's call of one is no capture: its verdict is under way.
-        aside.awaiting.clear()
-    for key, each in unreached:
-        sent = _shipped(aside, key, each.arguments, each.placement)
-        _submitted(aside, key, functools.partial(_alone, sent))
-
-
-def _shipped(aside: Aside, key: tuple, arguments: "tokamax.BoundArguments",
-             placement: lowering_workers.Certifying) -> _AsideLaunch:
-    """The launch `aside` holds under `key`, sent to a lowering worker (`lowering_workers.shipped`) as this
-    process comes to lower it: of the `arguments` and on the `placement` it is lowered of here, both kept as
-    its own, so its worker and this process lower one launch on one placement. One its block's trace calls is
-    sent as its call (`awaiting`) and not as a derivation certified it, which may weigh stand-ins of its
-    operands outside its call's map (`gemm._abstract`): they state no operand weakly typed or settled by an
-    engine (`bodies.settled`), nor the map's manual axes and check of variance, and its kernels' names read
-    each (`tuning.lowered_once`)."""
-    with _GUARD:
-        each, asked = aside.pending[key], len(aside.pending)
-    sent = lowering_workers.shipped(each.op, arguments, each.config, each.reverse, each.target, placement,
-                                    asked)
-    each = dataclasses.replace(each, arguments=arguments, placement=placement, shipped=sent)
-    with _GUARD:
-        aside.pending[key] = each
-    return each
-
-
 def _alone(each: _AsideLaunch) -> tuple[dict, str | None, bool]:
     """`each`'s launch lowered alone where its call was taken and its kernels assembled (`certified`'s, for a
     launch no trace's call is replayed for), for the GPU it was queued for."""
     with generation.as_target(each.target), lowering_workers.awaited(each.shipped):
         return _assembled_launch(
-            lowered_launch(each.op, each.arguments, each.config, each.placement, each.reverse), each.device)
+            lowered_launch(each.op, each.arguments, each.config, each.placement), each.device)
 
 
 def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], settlement: "_Settlement"
@@ -307,22 +225,22 @@ def _offered_again(identity: str, each: _AsideLaunch) -> bool:
     """Whether `each`'s launch, refused at its config in this context's registry, has its derivation offer
     that config again (`tuning.KernelOp.keeps`), read for the GPU it was queued for; kept where so."""
     with generation.as_target(each.target):
-        offered = each.op.keeps(each.arguments, each.config)
+        offered = each.op.keeps(each.arguments, each.config, identity=identity)
     if offered:
         _kept_launch(identity, each.config)
     return offered
 
 
 def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple[tuple, object] | None:
-    """`op`'s launch of `arguments` at `config` as its certification keys it (`certified`: its identity, the
-    config, the device it is certified on, reverse mode and the judge remaking it, `judging`: a run's
-    verdicts, its build's, no other's) and that device; None where it certifies on none (no device, its
-    kind read as the fact a verdict reads, `certifying_kind`; an interpreted call)."""
+    """Keep certificates separate by program, configuration, device and portable context."""
     device = _certifying_device() if certifying_kind() is not None else None
     if device is None or arguments.arguments.get("interpret"):
         return None
-    return (_identity(op, arguments, generation.gpu_target()), config, device.id, device.device_kind,
-            _reversed(op), _cache.KERNEL_JUDGED.value), device
+    from dew.nn.kernels import options
+
+    context = options.kernel_context()
+    identity = _identity(op, arguments, generation.gpu_target(), context=context)
+    return (identity, config, device.id, device.device_kind, context.portable), device
 
 
 def _stored_certification(op, arguments: "tokamax.BoundArguments", key: tuple, device) -> tuple:
@@ -335,51 +253,15 @@ def _stored_certification(op, arguments: "tokamax.BoundArguments", key: tuple, d
     return stored, None if stored is None else verdict_store.stored_verdict(target, stored)
 
 
-def refused_before(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple["Binary", ...]:
-    """The kernels a certification this process holds, or the store's verdict, refuses at `config` for
-    `op`'s launch of `arguments` (`certified`'s own reading: nothing lowered or compiled, none pending, none
-    kept, `keep_refusal`), none this context refused already nor any within a `reading` narrower than its
-    registry (a launch reading none of its refusals reads none stored): a derivation steps past it at once
-    (`templates.base.Template.fits`), so a warm start derives what its cold one did and compiles none its
-    cold one never certified (row 6593: a warm hybrid step stepped its ladder through two configs compiled
-    alone, reading its stored refusal only as it took the launch)."""
-    if (found := _certifying_key(op, arguments, config)) is None or (found[0][0], config) in _kept():
-        return ()
-    key, device = found
-    with _GUARD:
-        held = _CERTIFIED.get(key)
-        # A reading narrower than the registry, a launch reading none of its refusals, reads no stored one.
-        if (read := _READING.get()) is not None and any(
-                each[0] == key[0] and each not in read.refused for each in _registry().refused):
-            return ()
-    if held is None:
-        _, verdict = _stored_certification(op, arguments, key, device)
-        if verdict is None or not any(binary.refused for _, binary in verdict.values()):
-            return ()
-        refused = _kept_certification(key, op, verdict, (), device, read=True)
-    else:
-        refused = held.refused
-    return () if config in {each for each, _ in refusals_of(key[0])} else refused
-
-
-def read_past(op, arguments: "tokamax.BoundArguments", passed: list) -> contextlib.AbstractContextManager:
-    """A block whose derivations read `passed`, `(config, refused)` pairs `refused_before` found of `op`'s
-    launch of `arguments`, as refused beside this context's own refusals, recording none (`reading`)."""
-    identity = _identity(op, arguments, generation.gpu_target())
-    return reading((*_snapshot(), *((identity, config, _refusal(spilled(refused)))
-                                    for config, refused in passed)))
-
-
-def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple["Binary", ...] | None:
-    """Return the kernels the assembler refused for this config. An empty tuple lets the call
-    proceed, including interpreted calls and launches awaiting the current block's verdict. None
-    leaves a launch XLA could not compile alone to its enclosing program. A lowering failure
-    propagates. The target's stored verdict avoids both tracing and assembly on a warm start. A trial's
-    launch (`_cache.trial`), which no program emits as traced, certifies nothing."""
+def certified(op, arguments: "tokamax.BoundArguments", config: Hashable, *,
+              tracing: bool = False) -> tuple[Binary, ...] | Callable | None:
+    """The binaries the assembler refused, empty on success or pending, None for a launch
+    that must compile in its enclosing program. A caller tracing this config may receive
+    a callback to certify the traced program. A standalone offer ships immediately with
+    the same target, placement and trace state that informed its selection."""
     if _cache.KERNEL_TRIAL.value is not None or (found := _certifying_key(op, arguments, config)) is None:
         return ()
     key, device = found
-    reverse = key[4]
     aside = _ASIDE.get()
     reporting = _reporting()
     with _GUARD:
@@ -398,34 +280,22 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     if verdict is not None:
         return _kept_certification(key, op, verdict, (), device, read=True)
 
-    # A refusal's next rung depends on the previous verdict. A judge also owns the process's PTX
-    # dumps until it has read them. Other launches can compile independently beside the trace.
-    if aside is not None and _cache.KERNEL_JUDGED.value is None and not refusals_of(key[0]):
+    # A refusal's next choice depends on its preceding verdict.
+    if aside is not None and not refusals_of(key[0]):
         placement = _certifying_placement(device)
-        aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting],
-                                          generation.gpu_target(), placement)
-        if _traced_for(device):
-            aside.awaiting[(_launched(key[0], config, reverse), reverse)] = key
-        else:
-            _submitted(aside, key, functools.partial(_alone, _shipped(aside, key, arguments, placement)))
+        target = generation.gpu_target()
+        sent = lowering_workers.shipped(op, arguments, config, target, placement, len(aside.pending) + 1)
+        each = _AsideLaunch(op, arguments, config, device, stored, [reporting], target, placement,
+                            shipped=sent)
+        aside.pending[key] = each
+        if tracing and _traced_for(device):
+            return functools.partial(_capture, aside, key)
+        _submitted(aside, key, functools.partial(_alone, each))
         return ()
 
     def lowered_here() -> tuple[dict, str | None, bool]:
-        # Another judge's compile of it on this placement (`judged_alike`), this one watching none and
-        # remaking its own copy as it keeps it.
-        alike = _JUDGED_ALIKE.get()
-        placement = _certifying_placement(device)
-        alike_key = (key[:-1], placement)
-        if alike is not None and (compiled := alike.get(alike_key)) is not None:
-            judged = _cache.KERNEL_JUDGED.value
-            with contextlib.nullcontext() if judged is None else judged[1].compiling():
-                pass
-            return dict(compiled[0]), compiled[1], False
-        lowered = lowered_launch(op, arguments, config, placement, reverse)
-        kernels, lowered_key, read = _assembled_launch(lowered, device)
-        if alike is not None and not read:
-            alike[alike_key] = (dict(kernels), lowered_key)
-        return kernels, lowered_key, read
+        lowered = lowered_launch(op, arguments, config, _certifying_placement(device))
+        return _assembled_launch(lowered, device)
 
     # Lowered once a process (`lowerings`): another's lowering under way read (a block's capture still queued
     # run here), else this one's, reserved here before any other thread asks.
@@ -465,7 +335,7 @@ def _blocked(name: str, asked: Mapping[str, int], kind: str) -> "Binary":
 def _traced_for(device) -> bool:
     """Whether the trace calling a launch lowers its Mosaic GPU kernels for `device`: the capability its
     kernels lower for (`generation.lowering_capability`, as Mosaic GPU infers it where the trace runs) is the
-    device's, so its call is replayed for `device` (`capture`). A trace lowering for another needs a fresh
+    device's, so its call is replayed for `device` (`_capture`). A trace lowering for another needs a fresh
     trace on the target (`lowered_launch`). Read from the trace's target and placement, never from MLIR's
     insertion point, whose block a lowering's `mlir.lower_fun` holds detached (row 17282: Mosaic GPU's
     `get_arch` raised there, a split decode attention's launches uncompiled)."""
@@ -487,16 +357,9 @@ def _uncertified_launch(key: tuple, op, config: Hashable, error: Exception) -> N
 
 def _kept_certification(key: tuple, op, kernels: dict, stored: tuple[str | None, ...], device, *,
                         read: bool) -> tuple["Binary", ...]:
-    """A launch's certification recorded once a process (`certifications`): its kernels `read` back from the
-    picks' store, else compiled here as the judging build assembles them (`judging`), their verdict stored
-    for the GPU model by each of `stored`'s keys (`_published`), each in its keeper's store before the
-    process reads it. One lowering kept by two (a settle and a certification reading it in turn,
-    `lowerings`) is the first's."""
-    if not read and (judged := _cache.KERNEL_JUDGED.value) is not None:
-        kernels = judged[1](kernels)
+    """Publish a verdict once per process, preserving the first result of concurrent callers."""
     kernels = _published(verdict_target(device), stored, kernels)
-    _, config, _, _, reverse, _ = key
-    found = Certification(type(op).__name__, config, reverse, kernels, read, device)
+    found = Certification(type(op).__name__, key[1], kernels, read, device)
     with _GUARD:
         if found.refused:
             _CERTIFIED[key] = found
@@ -535,45 +398,34 @@ def verdict_target(device) -> str:
 
 
 def _lowered_verdict_key(calls) -> str | None:
-    """What decides a lowered launch's certification on a GPU model, as its stored verdict's key once lowered
-    (`verdict_store.stored_verdict`): each Mosaic GPU and Pallas-Triton kernel it compiles by name, IR digest
-    and config, the installed JAX, jaxlib and CUDA plugins whose compiler assembles them
-    (`dew._builds.installation`), its kernels' kinds' assemblers (`assemblers.named`: another ptxas's spills
-    and serialized products are another verdict) and the environment a kernel's compile reads
-    (`_keyed_environment`); the store's file names the GPU model. Its kernels decide its verdict, not the Dew
-    tree: a tree whose own key (`_verdict_key`) finds none lowers the launch and reads its verdict, compiling
-    nothing. None where the installation has no identity (its kernels' IR read and hashed for none) or an
-    assembler is unknown."""
+    """Key lowered Triton calls by their IR, launch settings and the installed compiler."""
     def stated() -> tuple | None:
         kernels = sorted((call.kind, call.name, hashlib.sha256(call.ir).hexdigest(), call.config)
-                         for call in calls if call.kind in ("mosaic_gpu", "triton"))
-        if (assembling := assemblers.named({kind for kind, *_ in kernels})) is None:
+                         for call in calls if call.kind == "triton")
+        if (assembling := assemblers.triton()) is None:
             return None
-        # Earlier records could collapse indexed Triton binaries or a same-named Mosaic sibling.
-        # Mosaic-only keys are unchanged.
-        indexed = any(kind == "triton" for kind, *_ in kernels)
-        schema = "indexed standalone" if indexed else "lowered standalone"
-        return schema, assembling, _verdict_fields(), kernels
+        return "triton entries", assembling, _verdict_fields(), kernels
 
     return verdict_store.sealed_key(stated)
 
 
-def _verdict_key(identity: str, config: Hashable, reverse: bool, provenance: frozenset[str] | None,
-                 target: str) -> str | None:
+def _verdict_key(identity: str, config: Hashable, context: "PriceContext | None",
+                 provenance: frozenset[str] | None, target: str) -> str | None:
     """What decides a launch's certification for a compile target (`verdict_target`'s `target`,
     `verdict_store.stored_verdict`) before it traces: its code's provenance, as a stored decision's
-    (`stored_key`), what a stored verdict states (`_verdict_fields`), and a CUDA target's assemblers of
-    either kind of kernel its launch may compile (`assemblers.named`); another target's names none, a TPU's
-    read on an install with no Mosaic GPU binding. Each is read only where the installation is sealed; None
-    where it is not or an assembler is unknown."""
+    (`verdict_store.sealed_key`), the verdict fields and the CUDA assemblers its launch uses.
+    A TPU needs no GPU binding. Only a sealed installation with known assemblers shares verdicts."""
     from dew.nn.kernels.tuning import encoded
 
+    if context is None:
+        return None
+
     def stated() -> tuple | None:
-        kinds = ("mosaic_gpu", "triton") if targets.capability(target) else ()
-        if (assembling := assemblers.named(kinds)) is None:
+        assembling = assemblers.triton() if targets.capability(target) else ()
+        if assembling is None:
             return None
         return (provenance_code(__name__, provenance), assembling, _verdict_fields(), identity,
-                encoded(config), reverse)
+                encoded(config))
 
     return verdict_store.sealed_key(stated)
 
@@ -588,28 +440,6 @@ def certifications() -> tuple[Certification, ...]:
     """Each launch certified in this process (`certified`)."""
     with _GUARD:
         return tuple(_CERTIFIED.values())
-
-
-@contextlib.contextmanager
-def judging(build: str, judge: "Judge") -> Iterator[None]:
-    """Within the block, each launch certified here is compiled under `judge`'s watch (`Judge.compiling`) and
-    judged by it, which remakes its kernels' binaries as JAX's CUDA `build` assembles them from the PTX
-    Mosaic printed as it compiled: its verdict that build's, certified apart from every other judge's
-    (`certified`'s key, its identity), and a program traced within traces again (`dew._cache.KERNEL_JUDGED`),
-    its derivations stepping by those verdicts as a GPU running that build steps (row 10766)."""
-    with _cache.KERNEL_JUDGED((build, judge)):
-        yield
-
-
-class Judge(Protocol):
-    """What certification judges its launches' kernels by within `judging`: a compile watched
-    (`compiling`, a launch's alone, failing or not), then its kernels remade (`__call__`, of a compile that
-    held)."""
-
-    def compiling(self) -> contextlib.AbstractContextManager[None]: ...
-
-    def __call__(self, kernels: dict[str, tuple[str | None, "Binary"]]
-                 ) -> dict[str, tuple[str | None, "Binary"]]: ...
 
 
 def uncertified() -> dict[tuple, str]:
@@ -668,11 +498,8 @@ def _certifying_device():
 
 
 def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
-                   placement: lowering_workers.Certifying, reverse: bool,
-                   lowering: contextlib.AbstractContextManager | None = None) -> jax.stages.Lowered:
-    """Lower the launch alone at the caller's placement, including its pullback in reverse mode, its lowering
-    (its trace's past) within `lowering` where given (a lowering worker's process facts, which no trace
-    reads)."""
+                   placement: lowering_workers.Certifying) -> jax.stages.Lowered:
+    """Lower the launch alone at the caller's placement."""
     from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.options import owned_program
@@ -682,10 +509,9 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     mesh, manual, concrete, checked = placement
     # A program of its own (`meshless`) on its call's mesh (`_certifying_placement`, JAX's concrete one where
     # the call's was), operands whole on each device: the launch as its call runs it on a device's own values
-    # (`reversed_run`), in its call's map, each of its type there (`typed_map`), as `replay.replayed` too.
+    # in its call's map, each of its type there (`typed_map`), as in `replay.replayed`.
     with meshless(mesh if concrete else None):
-        launch, shapes = op.lowering(arguments, config)
-        run = reversed_run(launch) if reverse else launch
+        run, shapes = op.lowering(arguments, config)
         # Whole on its call's concrete mesh; where its call's trace held none, on no axis of its device: the
         # kernels its workers lower keyed on that device as its call's, and no reshape a kernel's body
         # transposes stating a placement on it (JAX drops one on an empty mesh), which Mosaic GPU refuses.
@@ -704,94 +530,30 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
         with (contextlib.nullcontext() if mapped is None
               else within_map(mapped.mesh, manual, check_vma=mapped.checked)):
             identity = _identity(op, arguments, generation.gpu_target())
-        certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config,
-                                                                          reverse)
+        certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config)
         # Of no block (`unblocked`): its trace drains none of the block's captures while its caller holds
         # its lowering (`lowerings`), which one of them may read.
         with unblocked():
             traced = owned_program(certified).trace(*specs)
             # On no concrete mesh, lowered for the device its placement names.
-            with (contextlib.nullcontext() if lowering is None else lowering,
-                  contextlib.nullcontext() if concrete else jax.default_device(mesh.devices.flat[0])):
+            with contextlib.nullcontext() if concrete else jax.default_device(mesh.devices.flat[0]):
                 return traced.lower()
 
 
-def reversed_run(launch: Callable) -> Callable:
-    """`launch` as reverse mode runs it, the one construction certification compiles (`lowered_launch`,
-    `replay.replayed`: on a device's own values, in its call's typed map) and the tuner times
-    (`tuning_run._measured`) a launch whose call carries its derivative by: its forward and its pullback at
-    unit cotangents typed as its outputs, differentiated along its inexact operands alone, the others closed
-    over. Its outputs too, as a step reads them: dropped, their kernels would be dead code to XLA,
-    uncertified."""
-    def run(*operands):
-        inexact = [jnp.issubdtype(jnp.result_type(operand), jnp.inexact) for operand in operands]
-
-        def along(*varied):
-            given = iter(varied)
-            return launch(*(next(given) if moves else operand
-                            for operand, moves in zip(operands, inexact, strict=True)))
-
-        out, pullback = jax.vjp(along, *(operand for operand, moves in zip(operands, inexact, strict=True)
-                                         if moves))
-        return out, pullback(jax.tree.map(_unit_cotangent, out))
-
-    return run
-
-
-_ASSEMBLING = _cache.untraced(contextvars.ContextVar("assembling_mosaic", default=False))
-
-
 def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | None, bool]:
-    """Read the lowered kernels' verdict, or assemble them under the active judge. A replay and a
-    standalone trace share the same IR key even when their enclosing programs differ."""
+    """Key and require the same live inventory across all branches. XLA can erase zero-trip loops."""
     from dew.nn.kernels import verdict_store
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import reached_calls
 
-    calls = kernel_calls(lowered, unrun=True)
+    calls = reached_calls(lowered)
     key = _lowered_verdict_key(calls)
     if key is not None and (verdict := verdict_store.stored_verdict(verdict_target(device), key)) is not None:
         return verdict, key, True
-    modules = kernel_modules(calls)
     triton = {call.name for call in calls if call.kind == "triton"}
-    judged = _cache.KERNEL_JUDGED.value
-    def assemble():
-        with contextlib.nullcontext() if judged is None else judged[1].compiling():
-            return _launch_binaries(lowered, modules, triton), key, False
-
-    # Different shape keys can lower to the very same Mosaic modules. Share only
-    # their assembly, leaving each caller to publish and reconcile its own verdict.
-    # A judge owns its dumps. Nested compiles cannot wait on their own worker.
-    if key is None or not modules or triton or judged is not None or _ASSEMBLING.get():
-        return assemble()
-    devices = compiling.devices_of(lowered)
-    if devices is None:
-        return assemble()
-    slot = ("mosaic assembly", device, tuple(devices), key)
-    pending, owner = lowerings.reserved(slot)
-    if owner:
-        with _records.scoped(_ASSEMBLING, value=True):
-            lowerings.finished(slot, pending, assemble)
-        lowerings.withdrawn(slot, pending.future)
-    kernels, _, _ = pending.future.result()
-    return dict(kernels), key, False
+    return _launch_binaries(lowered, triton), key, False
 
 
-def awaiting(arguments: "tokamax.BoundArguments") -> tuple | None:
-    """The `pending` key of the launch tracing here (`launching`), called of `arguments`, where the block it
-    traces in certifies it aside and no trace has called it yet (`certified`), taken: it is sent to a lowering
-    worker as this call (`_shipped`), which is captured (`tuning.KernelOp.__call__`, `capture`). None for
-    every other call, which runs as it is."""
-    aside, pending, digest = _ASIDE.get(), _TRACING.get(), launch_digest()
-    if aside is None or pending is None or digest is None:
-        return None
-    with _GUARD:
-        key = aside.awaiting.pop((digest, pending.reverse), None)
-    if key is not None:
-        _shipped(aside, key, arguments, _certifying_placement(aside.pending[key].device))
-    return key
-
-
-def capture(key: tuple, closed) -> None:
+def _capture(aside: Aside, key: tuple, closed) -> None:
     """The launch certified aside under `key` (`certified`), its call as its block's trace made it
     (`closed`, its `ClosedJaxpr`: at the operands' own abstract values, a shard's inside a shard_map),
     replayed and compiled on the block's pool (`replay.replayed`) on the mesh it was traced on
@@ -800,8 +562,6 @@ def capture(key: tuple, closed) -> None:
     of two shapes certifies by its program's compile (`settled`)."""
     from dew.nn.kernels.templates.replay import replay_mesh, replayed
 
-    aside = _ASIDE.get()
-    assert aside is not None, "a capture is of a block's trace"
     with _GUARD:
         each = aside.pending.get(key)
     if each is None or each.kernels is not None:
@@ -812,10 +572,10 @@ def capture(key: tuple, closed) -> None:
             aside.pending.pop(key, None)
             _UNCERTIFIED[key] = "its trace placed its operands on meshes of two shapes"
         return
-    name = _certification_name(type(each.op).__name__, key[0], each.config, each.reverse)
+    name = _certification_name(type(each.op).__name__, key[0], each.config)
     def replayed_here() -> tuple[dict, str | None, bool]:
         with lowering_workers.awaited(each.shipped):
-            return _assembled_launch(replayed(closed, each.placement._replace(mesh=mesh), each.reverse, name),
+            return _assembled_launch(replayed(closed, each.placement._replace(mesh=mesh), name),
                                      each.device)
 
     _submitted(aside, key, replayed_here)
@@ -840,20 +600,12 @@ def compiling_alone(compile_alone: Callable) -> Iterator[None]:
             _COMPILING_ALONE.remove(compile_alone)
 
 
-def _add_entry(entries: dict, modules: dict, binary: Binary) -> None:
-    """Keep Mosaic body hashes and distinct Triton entries in one certification.
-
-    Triton has no Mosaic module. Standalone clones can even share the same unsuffixed name,
-    since XLA assigns its indices only within a single executable.
-    """
-    if binary.kind == "triton":
-        entries[f"triton:{len(entries)}:{binary.entry}"] = ("", binary)
-    else:
-        entries[binary.traced] = (modules.get(binary.traced, ""), binary)
+def _add_entry(entries: dict, binary: Binary) -> None:
+    """Keep distinct executable entries even when XLA compiled the same symbol twice."""
+    entries[f"{binary.kind}:{len(entries)}:{binary.entry}"] = ("", binary)
 
 
-def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str]
-                     ) -> dict[str, tuple[str, "Binary"]]:
+def _launch_binaries(lowered: jax.stages.Lowered, triton: set[str]) -> dict[str, tuple[str, "Binary"]]:
     """A launch `lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
     and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more of a
     block than its GPU's (shared bytes, or a Blackwell's tensor memory columns past its 512: XLA names
@@ -861,7 +613,7 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str
     (`Binary.blocked`), so its derivation steps down as from a spill before its program's compile, which
     would refuse the whole program (row 19543: Qwen3.5-27B's dqkwg at 32-wide value blocks asked 960
     columns)."""
-    if not modules and not triton:
+    if not triton:
         return {}
     entries = {}
     # Compiled to be read, never run (`kernels_read`): states its kernels' binaries; a prepare for untuned
@@ -878,13 +630,15 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str
     except jax.errors.JaxRuntimeError as error:
         if not (asked := compiling.resources_asked(error.payloads)):
             raise
-        for kind, names in (("mosaic_gpu", modules), ("triton", sorted(triton))):
-            for name in names:
-                _add_entry(entries, modules, _blocked(name, asked, kind))
+        for name in sorted(triton):
+            _add_entry(entries, _blocked(name, asked, "triton"))
         return entries
-    for binary in decoded_entries(carried_entries(thunks), decoded=False, spills=True):
-        if binary.traced in (triton if binary.kind == "triton" else modules):
-            _add_entry(entries, modules, binary.with_model(traced))
+    emitted = carried_entries(thunks, named=triton)
+    for binary in decoded_entries(emitted, decoded=False, spills=True):
+        if binary.kind == "triton" and binary.traced in triton:
+            _add_entry(entries, binary)
+    if missing := triton - {binary.traced for _, binary in entries.values()}:
+        raise Uninspected(f"no executable binary for {sorted(missing)}")
     return entries
 
 
@@ -915,23 +669,14 @@ def _certifying_placement(device) -> lowering_workers.Certifying:
                                        checked=False)
 
 
-def _unit_cotangent(out: jax.Array) -> jax.Array | np.ndarray:
-    """Ones for `out`, varying as it does (`sharding.varying_like`), float0's zeros for an integer output."""
-    from dew.nn.sharding import varying_like
-
-    if jnp.issubdtype(out.dtype, jnp.inexact):
-        return varying_like(jnp.ones_like(out), out)
-    return np.zeros(out.shape, jax.dtypes.float0)
-
-
 def _agreed_refusals(
     refusals: list[tuple[tuple[str, Hashable], Refused]],
     program: jax.stages.Lowered,
     pool_gather: Callable[[_records.JSON], list] | None,
 ) -> list[tuple[tuple[str, Hashable], Refused]]:
     """Agree certification spill refusals across a pooled compile before any rank enters collective retuning
-    (row 19211): exchanges `(identity, config, kernel, spilled_in)` quadruples as JSON, each config as Dew's
-    JSON for it (`tuning.encoded`, which a stored verdict keys it by), and resolves each to the launch the
+    (row 19211). Exchange the launch sites, portable identity, kernel and roles, with each config in
+    the form a stored verdict uses (`tuning.encoded`). Resolve each to the launch the
     pool-identical lowered `program` makes at it, in the pool's order, so asymmetric local `_kept()` state
     never splits the pool and one launch signature's tiles stay apart; where any rank resolves one to no
     launch of its program, the pool agrees so and every rank refuses the vote before any retunes."""
@@ -939,18 +684,29 @@ def _agreed_refusals(
 
     if pool_gather is None or jax.process_count() <= 1:
         return refusals
-    launches = {json.dumps([identity, encoded(config)], sort_keys=True): (identity, config)
-                for identity, config in _launches(program)}
+    # A context variable on just one rank makes that rank's name local. Match the complete set of
+    # sites taking each launch, so two calls sharing a choice cannot be retuned separately on a peer.
+    sites: dict[tuple[str, Hashable], list] = {}
+    portable = set()
+    for index, call, launch in _program_calls(program):
+        key = launch.identity, launch.config
+        sites.setdefault(key, []).append((index, launch.op, call.signature))
+        if launch.context is not None:
+            portable.add(key)
+    by_key = {key: json.dumps([locations, encoded(key[1])], sort_keys=True)
+              for key, locations in sites.items()}
+    launches = {site: key for key, site in by_key.items()}
     merged: dict[tuple[tuple[str, Hashable], Refused], None] = {}
     unresolved: list[_records.JSON] = []
-    wire: list[_records.JSON] = [[identity, encoded(config), kernel, None if roles is None else [*roles]]
-                                 for (identity, config), (kernel, roles) in refusals]
+    wire: list[_records.JSON] = [[by_key.get(key), key[0] if key in portable else None, kernel,
+                                 None if roles is None else [*roles]] for key, (kernel, roles) in refusals]
     for rank_items in pool_gather(wire):
-        for identity, config, kernel, roles in rank_items:
-            if (launch := launches.get(json.dumps([identity, config], sort_keys=True))) is None:
-                unresolved.append([identity, config])
+        for site, identity, kernel, roles in rank_items:
+            local = launches.get(site)
+            if local is None or (local in portable and identity is not None and identity != local[0]):
+                unresolved.append([site, identity])
             else:
-                merged.setdefault((launch, (kernel, None if roles is None else tuple(roles))), None)
+                merged.setdefault((local, (kernel, None if roles is None else tuple(roles))), None)
     if any(pool_gather(bool(unresolved))):
         raise RuntimeError(f"a pooled spill vote names launches some process's program makes at no such "
                            f"config ({unresolved[:3]} here): the pool compiled apart, and none retunes")
@@ -1035,8 +791,8 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
         for refusal, kernel in [*refusals, *((refusal, (report.kernel, report.spilled_in))
                                              for refusal, report, _ in alone)]:
             _record(refusal, frozenset({kernel}))
-        _held(found, compiled_from)
-        _held(alone, program)
+        _held(found)
+        _held(alone)
         _recorded([*found, *alone], stepped=True)
         executable, found, compiled_from = replacement, _misses_of(spilling), program
     # The kept program's own spills are misses alone: refused, they would have every process seeded with
@@ -1044,6 +800,9 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     _recorded(found, stepped=False)
     if kept_from is not None:
         kept_from.append(compiled_from)
+    from dew.nn.kernels.options import compiled_contexts
+
+    compiled_contexts(lowered, executable)
     return executable
 
 
@@ -1075,8 +834,7 @@ def _stepped_alone(
         if not stop:
             assert alone is not None
             held = _registry().refused
-            refused = _shared(program, [binary for each in alone.values() for binary in each.binaries
-                                        if binary.refused])
+            refused = [binary for each in alone.values() for binary in each.binaries if binary.refused]
             found = [(refusal, report, launch) for refusal, report, launch in _misses_of(refused)
                      if refusal is not None and report.kernel not in names(held.get(refusal, ()))]
         local_items = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found]
@@ -1097,31 +855,23 @@ def _stepped_alone(
             missed += found
 
 
-def _held(found: list, program: jax.stages.Lowered) -> None:
-    """Each config `found` refuses (`program`'s compile's kernel misses, `_misses_of`'s form, each the
-    launch its call ran, `called`) stored as that launch's certification verdict (`_verdict_key`, in the
-    mode it traced in), whatever other config a kernel of one body shares its name with (`named`): the
-    program's compile is the authority, its kernels the bodies that run, so its refusal replaces an alone
-    compile's acceptance, which no later process compiles again to write back (`certified` reads a stored
-    verdict first). A later process's derivation refuses the config at trace, no program compiled and
-    relowered to learn it again."""
+def _held(found: list) -> None:
+    """Keep the executable's refusal under the same identity used by standalone certification."""
     from dew.nn.kernels import verdict_store
-    from dew.nn.kernels.lowered import kernel_calls
 
     device = _certifying_device()
     if device is None:
         return
-    modules = kernel_modules(kernel_calls(program, unrun=True))
-    verdicts: dict[tuple[str, Hashable, bool, frozenset[str] | None], dict[str, tuple[str, Binary]]] = {}
+    verdicts: dict[tuple, dict[str, tuple[str, Binary]]] = {}
     for refusal, binary, launch in found:
         if refusal is None or launch is None:
             continue
         identity, config = refusal
-        entries = verdicts.setdefault((identity, config, launch.reverse, launch.provenance), {})
-        _add_entry(entries, modules, binary)
+        entries = verdicts.setdefault((identity, config, launch.context, launch.provenance), {})
+        _add_entry(entries, binary)
     target = verdict_target(device)
-    for (identity, config, reverse, provenance), kernels in verdicts.items():
-        if (key := _verdict_key(identity, config, reverse, provenance, target)) is not None:
+    for (identity, config, context, provenance), kernels in verdicts.items():
+        if (key := _verdict_key(identity, config, context, provenance, target)) is not None:
             verdict_store.store_verdict(target, key, kernels)
 
 
@@ -1136,29 +886,6 @@ def _untaken(program: jax.stages.Lowered, refusals: list[tuple[tuple[str, Hashab
         _log.warning("kernel %s's refusal at %s did not take: the program relowered under it launches it "
                      "again, its launch's derivation not reading it", kernel, config)
     return untaken
-
-
-def _shared(program: jax.stages.Lowered, refused: list["Binary"]) -> list["Binary"]:
-    """Attribute a refusal to each launch of the body in this program. The executable carries
-    the kernel name, while the lowered calls carry the launch digests. A standalone compile also
-    identifies the call it cloned, restricting the refusal to that call's module."""
-    from dew.nn.kernels.lowered import kernel_bodies, kernel_callers, kernel_calls
-
-    names = {(binary.kernel, binary.launch) for binary in refused if binary.kind == "mosaic_gpu"}
-    if not names:
-        return refused
-    calls = [call for call in kernel_calls(program, unrun=True) if call.kind == "mosaic_gpu"
-             and call.caller is not None and (call.name, call.launch) in names]
-    # Without a caller in the binary, the name must identify a single body.
-    if any(binary.caller is None for binary in refused if binary.kind == "mosaic_gpu"):
-        kernel_bodies(calls)
-    callers = kernel_callers(calls)
-    found: list[Binary] = []
-    for binary in refused:
-        owners = callers.get(binary.traced, {}) if binary.kind == "mosaic_gpu" else {}
-        found.extend([dataclasses.replace(binary, caller=caller) for caller in sorted(owners)
-                      if binary.caller is None or owners[caller] == owners.get(binary.caller)] or [binary])
-    return found
 
 
 def _misses_of(refused: list["Binary"]
@@ -1179,12 +906,11 @@ def _recorded(found: list, *, stepped: bool) -> None:
         miss = Miss(report.kernel, None if launch is None else launch.op,
                     None if launch is None else launch.config, report.registers, report.spills,
                     stepped and launch is not None, blocked=report.blocked,
-                    serialized=tuple(note.code for note in report.notes if note.code in SERIALIZED),
-                    modelled=report.with_model(traced).modelled)
+                    serialized=tuple(note.code for note in report.notes if note.code in SERIALIZED))
         if _new_miss(miss):
-            _log.warning("kernel %s %s (roles %s, allocated %s, consumer estimate %s, drop %s, raise %s) "
+            _log.warning("kernel %s %s (roles %s, allocated %s, drop %s, raise %s) "
                          "(%s at %s); %s", report.traced, miss.reason, report.spilled_in, miss.registers,
-                         miss.modelled, report.decreased, report.raised, miss.op, miss.config,
+                         report.decreased, report.raised, miss.op, miss.config,
                          "its launch steps down" if miss.stepped else "no step-down")
 
 
@@ -1192,10 +918,11 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
                       read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None) -> list["Binary"]:
     """The kernels of `executable`, `lowered` compiled, its assembler refuses (`Binary.refused`), read by
     `read` (`binaries` where None), where it runs a template's (`reads_binaries`)."""
-    if not compiling.reads_binaries(lowered):
+    named = compiling.triton_names(lowered)
+    if not named:
         return []
     try:
-        read_binaries = binaries(executable, spills=True) if read is None else read(executable)
+        read_binaries = binaries(executable, spills=True, named=named) if read is None else read(executable)
     except Exception as error:
         raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
-    return _shared(lowered, [found for found in read_binaries if found.refused])
+    return [found for found in read_binaries if found.refused]

@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from algebra_support import shaped, walked
+from algebra_support import recurrence_tiles, shaped, walked
 from reference_error import assert_as_exact, assert_within_roundings
 
 from dew.algebra import SATURATION, derive, rules, walks
@@ -141,7 +141,7 @@ def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_functio
 
 def test_a_cached_recurrence_tile_obeys_the_runs_precision_in_both_orders():
     """A recurrence keeps one tile declaration while its caller changes numerical policy."""
-    from dew.nn.kernels import generation, recurrence_algebra
+    from dew.nn.kernels import generation
     from dew.nn.numerics import Numerics
 
     tile = jnp.ones((32, 32), jnp.float32)
@@ -149,10 +149,12 @@ def test_a_cached_recurrence_tile_obeys_the_runs_precision_in_both_orders():
     fast = Numerics(forms="fast")
     accurate = Numerics(forms="accurate")
     with rules.enabling_dev("reuse"):
-        for apart, order in ((1, (fast, accurate)), (2, (accurate, fast))):
+        for apart, order in ((1, (fast, accurate)), (3, (accurate, fast))):
+            declaration = recurrence_tiles(apart=apart)["scores"]
+            walk = walks.derive(declaration, accurate=False, saturation=SATURATION)
             for policy in order:
                 with generation.run_precision(policy), refusals.scope():
-                    result = recurrence_algebra.scores_tile(tile, tile, scales, apart=apart)
+                    result = walk.mapped({"products": tile, "decays": tile, "scales": scales})
                     reports = derivations.rewrites()
                 assert reports and all(("reuse" in r.admitted) == (policy == fast) for r in reports)
                 rows = np.arange(32) // apart

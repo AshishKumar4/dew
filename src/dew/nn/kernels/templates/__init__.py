@@ -1,1 +1,1 @@
-"""Algorithm templates: tokamax Ops in Pallas whose hooks absorb Dew's hand kernels (`base`)."""
+"""Pallas compilation, kernel certification, and shared operand and hook types."""

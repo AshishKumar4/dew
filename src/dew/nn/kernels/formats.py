@@ -14,6 +14,7 @@ from typing import ClassVar, Literal, NamedTuple, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 from jax.typing import DTypeLike
 
 from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields
@@ -569,6 +570,78 @@ def mxfp8_normalized(blocks: jax.Array, axis: int, dtype) -> tuple[jax.Array, ja
     return blocks.astype(dtype) * exact_power2(-exponent, dtype), stored
 
 
+class ScaleTile(NamedTuple):
+    rows: int
+    columns: int
+    lanes: int
+    order: tuple[int, ...]
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.lanes, self.rows * self.columns // self.lanes
+
+
+@functools.cache
+def scale_tile() -> ScaleTile:
+    """Read the shared block-scale layout when a quantizer or product first needs it."""
+    return ScaleTile(*_rime.block_scale_layout())
+
+
+def scale_tiles(rows: int, scales: int) -> tuple[int, int, int, int]:
+    """The shared-memory shape of tiled scales for a block-scaled product."""
+    tile = scale_tile()
+    return (rows // tile.rows, scales // tile.columns, *tile.shape)
+
+
+def scales_tileable(shape: tuple[int, ...]) -> bool:
+    """Whether block scales [..., rows, scales] fill whole tiles."""
+    *_, rows, columns = shape
+    tile = scale_tile()
+    return rows % tile.rows == 0 and columns % tile.columns == 0
+
+
+def _in_tile_order(split: jax.Array, lead: int) -> jax.Array:
+    """Permute the five tile axes following the batch axes."""
+    return jnp.transpose(split, (*range(lead), *(lead + axis for axis in scale_tile().order)))
+
+
+def scales_tiled(scales: jax.Array, placed: jax.sharding.NamedSharding | None = None) -> jax.Array:
+    """Block scales `[..., rows, scales]` laid out in their tiles (`scale_tiles`): row `i`'s scale `j` at
+    `[i // 128, j // 4, i % 32, (i // 32) % 4 * 4 + j % 4]` (`scale_tiles`), as
+    `async_copy_scales_to_tmem` documents their preparation. `placed`, the scales' Explicit placement
+    (`sharding.explicit_spec`) where an axis splits them, each device's share whole tiles: its rows' split
+    the tiles' rows', its scales' the tiles' columns'."""
+    *lead, rows, columns = scales.shape
+    tile = scale_tile()
+    *lead_p, rows_p, columns_p = (None,) * scales.ndim if placed is None else placed.spec
+    split = scales.reshape(*lead, rows // tile.rows, tile.rows // tile.lanes, tile.lanes,
+                           columns // tile.columns, tile.columns,
+                           out_sharding=_placed(placed, *lead_p, rows_p, None, None, columns_p, None))
+    return _in_tile_order(split, len(lead)).reshape(
+        *lead, *scale_tiles(rows, columns),
+        out_sharding=_placed(placed, *lead_p, rows_p, columns_p, None, None))
+
+
+def scales_untiled(tiled: jax.Array, placed: jax.sharding.NamedSharding | None = None) -> jax.Array:
+    """Block scales laid out in their tiles (`scales_tiled`'s `[..., rows // 128, scales // 4, 32, 16]`)
+    back in their rows, `[..., rows, scales]`: the same order undone. `placed`, the tiles' Explicit
+    placement where an axis splits them (`scales_tiled`'s)."""
+    *lead, row_tiles, column_tiles, lanes, _ = tiled.shape
+    *lead_p, rows_p, columns_p, _, _ = (None,) * tiled.ndim if placed is None else placed.spec
+    tile = scale_tile()
+    split = tiled.reshape(*lead, row_tiles, column_tiles, lanes, tile.rows // lanes, tile.columns,
+                          out_sharding=_placed(placed, *lead_p, rows_p, columns_p, None, None, None))
+    rows = _in_tile_order(split, len(lead))
+    return rows.reshape(*lead, row_tiles * tile.rows, column_tiles * tile.columns,
+                        out_sharding=_placed(placed, *lead_p, rows_p, columns_p))
+
+
+def _placed(placed: jax.sharding.NamedSharding | None, *partitions) -> jax.sharding.NamedSharding | None:
+    """`partitions` on `placed`'s mesh, None where nothing is placed."""
+    return None if placed is None else jax.sharding.NamedSharding(placed.mesh,
+                                                                  jax.sharding.PartitionSpec(*partitions))
+
+
 def _tiles_field():
     """A block-scaled operand's `tiled` field (`MxFp8.tiled`, `NvFp4Block.tiled`): static, the layout of its
     scales a fact of its type's tree structure, read concrete wherever a program reads the operand."""
@@ -581,32 +654,29 @@ def scales_in_tiles(scales: jax.Array) -> jax.Array: ...
 def scales_in_tiles(scales: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
 def scales_in_tiles(scales):
     """Block scales `[..., rows, scales]`, an array or its spec, in their block-scale tiles as Rime's
-    block-scaled products read them (`mosaic_sm100.scales_tiled`; a spec, `scale_tiles`' shape): rows and
+    block-scaled products read them (`scales_tiled`; a spec, `scale_tiles`' shape): rows and
     scales a row padded to whole tiles (`_tiled_extents`) with unit scales, which multiply the codes the
     products read past the operand's own (zeros: their launch's padding, a bounded load's fill), so a
     projection of any whole blocks (SmolLM2's 576, eighteen scales a row) takes the block-scaled products. An
     Explicit axis splitting them splits them into each device's whole tiles (`tiled_on_devices`), padding
     none of a split dimension."""
-    from dew.nn.kernels.templates import mosaic_sm100
     from dew.nn.sharding import explicit_spec
 
     *lead, rows, columns = scales.shape
     padded = _tiled_extents(rows, columns)
     if isinstance(scales, jax.ShapeDtypeStruct):
-        return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(*padded)), scales.dtype)
+        return jax.ShapeDtypeStruct((*lead, *scale_tiles(*padded)), scales.dtype)
     if padded != (rows, columns):
         grown = [(0, 0)] * len(lead) + [(0, padded[0] - rows), (0, padded[1] - columns)]
         scales = jnp.pad(scales, grown, constant_values=jnp.ones((), scales.dtype))
-    return mosaic_sm100.scales_tiled(scales, explicit_spec(scales))
+    return scales_tiled(scales, explicit_spec(scales))
 
 
 def tiled_on_devices(scales: jax.Array) -> bool:
     """Whether block scales `[..., rows, scales]` lay out in their tiles where they lie (`scales_in_tiles`):
     no Explicit axis splitting their rows or their scales, or each device's share of them whole tiles
-    (`mosaic_sm100.SCALE_ROWS` rows, `SCALES_A_ROW` scales a row), which is then its own tiles; a share
-    of a part of a tile lays out in rows, as the block-scaled products read them too."""
+    from the same layout. A partial tile stays in row order."""
     from dew.mesh import mesh_axes
-    from dew.nn.kernels.templates import mosaic_sm100
     from dew.nn.sharding import explicit_spec
 
     placed = explicit_spec(scales)
@@ -618,17 +688,15 @@ def tiled_on_devices(scales: jax.Array) -> bool:
     def devices(entry) -> int:
         return math.prod(placed.mesh.shape[axis] for axis in mesh_axes(entry))
 
-    return (rows_p is None or rows % (mosaic_sm100.SCALE_ROWS * devices(rows_p)) == 0) and (
-        columns_p is None or columns % (mosaic_sm100.SCALES_A_ROW * devices(columns_p)) == 0)
+    tile = scale_tile()
+    return (rows_p is None or rows % (tile.rows * devices(rows_p)) == 0) and (
+        columns_p is None or columns % (tile.columns * devices(columns_p)) == 0)
 
 
 def _tiled_extents(rows: int, scales: int) -> tuple[int, int]:
-    """Block scales' rows and scales a row as their tiles hold them (`scales_in_tiles`): whole 128s of rows
-    (`mosaic_sm100.SCALE_ROWS`) and fours of scales a row (`SCALES_A_ROW`)."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    return (-(-rows // mosaic_sm100.SCALE_ROWS) * mosaic_sm100.SCALE_ROWS,
-            -(-scales // mosaic_sm100.SCALES_A_ROW) * mosaic_sm100.SCALES_A_ROW)
+    """Round both logical axes up to whole block-scale tiles."""
+    tile = scale_tile()
+    return (-(-rows // tile.rows) * tile.rows, -(-scales // tile.columns) * tile.columns)
 
 
 @overload
@@ -637,16 +705,15 @@ def scales_in_rows(scales: jax.Array, extents: tuple[int, int]) -> jax.Array: ..
 def scales_in_rows(scales: jax.ShapeDtypeStruct, extents: tuple[int, int]) -> jax.ShapeDtypeStruct: ...
 def scales_in_rows(scales, extents):
     """Block scales in their tiles (`scales_in_tiles`'), an array or its spec, back in rows `[..., rows,
-    scales]` (`mosaic_sm100.scales_untiled`, each device's tiles its own rows where an Explicit axis splits
+    scales]` (`scales_untiled`, each device's tiles its own rows where an Explicit axis splits
     them), the operand's own `extents` (its rows and scales a row: its codes'), their tiles' padding
     dropped: what reads a row's scales reads, a decode or a gather."""
-    from dew.nn.kernels.templates import mosaic_sm100
     from dew.nn.sharding import explicit_spec
 
     rows, columns = extents
     if isinstance(scales, jax.ShapeDtypeStruct):
         return jax.ShapeDtypeStruct((*scales.shape[:-4], rows, columns), scales.dtype)
-    return mosaic_sm100.scales_untiled(scales, explicit_spec(scales))[..., :rows, :columns]
+    return scales_untiled(scales, explicit_spec(scales))[..., :rows, :columns]
 
 
 def scale_extents(operand) -> tuple[int, int]:
@@ -664,13 +731,12 @@ def _row_scales(operand) -> jax.Array:
 
 def whole_scale_tiles(x, block: int, *, transpose: bool, copies: int = 1) -> bool:
     """Whether a quantization of `x` (blocks of `block` along its last axis, along its rows where
-    `transpose`) lays its scales in whole tiles (`mosaic_sm100.scales_tileable`), which its launch stores as
+    `transpose`) lays its scales in whole tiles (`scales_tileable`), which its launch stores as
     it quantizes them (`rime.block_quantize`'s `tiled_scales`); else they are padded to tiles after it
     (`laid_scales`)."""
-    from dew.nn.kernels.templates import mosaic_sm100
 
     rows, depth = (x.shape[-1], x.shape[-2]) if transpose else x.shape[-2:]
-    return mosaic_sm100.scales_tileable(jax.ShapeDtypeStruct((rows, depth // block * copies), jnp.uint8))
+    return scales_tileable((rows, depth // block * copies))
 
 
 def laid(scales, tiled: bool, whole: bool = False) -> tuple[jax.Array, bool]:
@@ -697,7 +763,7 @@ class MxFp8:
     `codes` float8_e4m3fn `[..., depth]`, the depth K-major (last), and `scales` float8_e8m0fnu
     `[..., depth / 32]`, each value its code times its block's scale. Rows `[rows, depth]` or a grouped
     product's matrices `[groups, width, depth]`, as Blackwell's block-scaled tensor cores read both. `tiled`:
-    its scales laid in their block-scale tiles (`mosaic_sm100.scales_tiled`'s `[..., rows / 128, depth / 128,
+    its scales laid in their block-scale tiles (`scales_tiled`'s `[..., rows / 128, depth / 128,
     32, 16]`), as the template's products read them, written so by the quantization that formed them."""
 
     codes: jax.Array

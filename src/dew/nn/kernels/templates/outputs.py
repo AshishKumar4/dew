@@ -12,11 +12,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
-import weakref
 from collections.abc import Sequence
 
 import jax
-from jax._src import core as jax_core
 
 from dew.nn.kernels.templates.axes import whole
 
@@ -26,13 +24,6 @@ output (in the call's order of its stated outputs), an entry a dimension, each t
 is the product of, the operands in the call's order: empty for a constant size, "rows" for the rows of the
 call the value serves, which scale with the step's (a gather through a slot table its program generates,
 whose rows no operand carries), null for an output stated with none (its dimensions unknown)."""
-
-OPERAND_DIMS = "operand_dims"
-"""The frontend attribute a kernel's custom call states the dimensions of the buffers it takes in place by
-(`declared`): JSON, an entry an operand, each a buffer's dimensions as `OUTPUT_DIMS` states an output's (an
-entry a dimension, null for one stated opaque, `opaque`), null for an operand stated with none: a buffer a
-launch fills and adds into (`dew.nn.kernels.launches.filled`), whose own provenance is a constant's, read
-where an output aliases it (`dew.training.live_buffers`)."""
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -149,15 +140,8 @@ def structs[Stated](out_type: Stated) -> Stated:
 
 
 def declared(out_type, operands: Sequence[jax.Array]) -> dict[str, str]:
-    """The frontend attributes a kernel called with `operands` whose outputs are `out_type` declares its
-    outputs' dimensions by (`OUTPUT_DIMS`, `stated`), where it states any as its operands' axes, and those of
-    the buffers among its operands a launch fills (`OPERAND_DIMS`, `fill_stated`), where it takes any."""
-    held = {OUTPUT_DIMS: stated(out_type, operands)} if dimensioned(out_type) else {}
-    fills = [_fill_of(operand) for operand in operands]
-    if any(fill is not None for fill in fills):
-        held[OPERAND_DIMS] = json.dumps([None if fill is None else _dims(fill, operands, given=False)
-                                         for fill in fills], separators=(",", ":"))
-    return held
+    """State the dimensions that the native call's outputs inherit from its operands."""
+    return {OUTPUT_DIMS: stated(out_type, operands)} if dimensioned(out_type) else {}
 
 
 def stated(out_type, operands: Sequence[jax.Array]) -> str:
@@ -169,43 +153,14 @@ def stated(out_type, operands: Sequence[jax.Array]) -> str:
                       separators=(",", ":"))
 
 
-def _dims(leaf: Output, operands: Sequence[jax.Array], *, given: bool = True) -> list:
-    """`leaf`'s dimensions as `OUTPUT_DIMS` states them: each the `[operand, axis]` pairs it is the product
-    of, an operand by its place among `operands`, empty for a constant size, None for an opaque one
-    (`opaque`). An operand a dimension names that the call is not given is refused where `given` (an
-    output's: its place would be another's); else that dimension is opaque to the call (a fill another of
-    the launches taking it is anchored to)."""
-    def place(operand: jax.Array) -> int | None:
-        found = [index for index, held in enumerate(operands) if held is operand]
-        if not found and given:
+def _dims(leaf: Output, operands: Sequence[jax.Array]) -> list:
+    """Each dimension as a product of input axes. Opaque dimensions have no known origin."""
+    indices = {id(operand): i for i, operand in reversed(list(enumerate(operands)))}
+
+    def source(operand, axis):
+        if (index := indices.get(id(operand))) is None:
             raise ValueError("an output dimension names an operand the kernel is not called with")
-        return found[0] if found else None
+        return [index, axis]
 
-    def pairs(dim: Dim) -> list | None:
-        placed = [(place(operand), index) for operand, index in dim.axes]
-        return None if any(at is None for at, _ in placed) else [[at, index] for at, index in placed]
-
-    return [[] if isinstance(dim, int) else None if dim.opaque else pairs(dim) for dim in leaf.dims]
-
-
-_FILLS: dict[int, tuple[weakref.ref, Output]] = {}
-"""Each buffer a launch fills (`fill_stated`), by its identity, while it lives: its weak reference and what it
-is of its operands' axes."""
-
-
-def fill_stated(buffer, stated: Output) -> None:
-    """Hold `stated` as what `buffer`, a buffer a launch fills and takes in place (an accumulator's zeros), is
-    of its operands' axes, until `buffer` is gone, for the launch it is passed to to declare (`declared`'s
-    `OPERAND_DIMS`): its own provenance a constant's broadcast, which no operand axis states. A concrete
-    buffer (made eagerly) is no operand of a traced launch, whose trace takes it as a value of its own: it
-    states nothing."""
-    if not isinstance(buffer, jax_core.Tracer):
-        return
-    key = id(buffer)
-    _FILLS[key] = (weakref.ref(buffer, lambda _, key=key: _FILLS.pop(key, None)), stated)
-
-
-def _fill_of(operand) -> Output | None:
-    """What `operand` was stated of its kernel's operands' axes as a fill (`fill_stated`); None for none."""
-    held = _FILLS.get(id(operand))
-    return held[1] if held is not None and held[0]() is operand else None
+    return [[] if isinstance(dim, int) else None if dim.opaque else [source(*pair) for pair in dim.axes]
+            for dim in leaf.dims]

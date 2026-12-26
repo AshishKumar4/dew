@@ -926,7 +926,7 @@ class _SurfaceWork:
     def __call__(self, decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *, direction: str,
                  mask: str, layout: str, heads: int, window_size: int = 0, value_dim: int | None = None,
                  grads: str = "all", spans: bool = False, delta_form: str | None = None,
-                 dropout: float | None = None, **unread: AttrInput) -> Work:
+                 dropout: float | None = None, fill: float | None = None, **unread: AttrInput) -> Work:
         from dew.telemetry.instrumentation import attention_work
 
         del decomposition, unread
@@ -935,15 +935,18 @@ class _SurfaceWork:
             return Work(0.0, 0.0, bounded=False)
         q, k = operands[0], operands[1]
         batch, query_heads, queries = _stats_shape(q, layout, heads)
-        # The keys left of its own a query reaches (-1 unbounded) and right of it (`_visible`).
-        window = (window_size - 1 if mask == "sliding_window" else -1, -1 if mask == "full" else 0)
-        if self.reached is not None:
-            window = (_narrower(window[0], self.reached[0]), _narrower(window[1], self.reached[1]))
+        # A finite fill weighs even keys outside the mask and spans. Every tile participates.
+        window = (-1, -1)
+        if fill is None:
+            window = (window_size - 1 if mask == "sliding_window" else -1, -1 if mask == "full" else 0)
+            if self.reached is not None:
+                window = (_narrower(window[0], self.reached[0]), _narrower(window[1], self.reached[1]))
         model, hardware = attention_work(
-            queries, k.shape[1], window, first=0, reads=self.reads, rows=batch * query_heads,
+            queries, k.shape[1], window, first=0, reads=self.reads if fill is None else None,
+            rows=batch * query_heads,
             width=q.shape[-1], value=operands[2].shape[-1] if value_dim is None else value_dim,
             backward=direction == "backward", keys_too=grads != "dq")
-        return Work(0.0 if direction == "delta" else model, hardware, bounded=spans)
+        return Work(0.0 if direction == "delta" else model, hardware, bounded=spans and fill is None)
 
 
 def _surface_attributes(q: jax.Array, *, layout: str, heads: int, mask: str, scale: float, window_size: int,
@@ -1002,11 +1005,8 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
     its keys arrive prologued), and its `gate` multiplies the output (`Gate`); a call keeping its residuals
     returns the softmax's ungated output (`keeps_ungated`) and then the prologued queries
     (`keeps_prologued`) after the rest. Its products at `precision`: TF32's at the default, an fp32 call's,
-    IEEE fp32's accuracy at the highest (its fp32 operands split into TF32 parts). `reads` the most keys each
-    query's spans let it see where given (a selection's budget, QSA's), which the work its launch states holds
-    to (`_SurfaceWork`). `reads` the most keys each query's spans let it see where given (a selection's
-    budget, QSA's), and `reached` the keys left and right of its own each reaches beside `mask` (its call's
-    static causality and window over spans), which the work its launch states holds to (`_SurfaceWork`)."""
+    IEEE fp32's accuracy at the highest (its fp32 operands split into TF32 parts). Without a fill, `reads`
+    bounds the keys per query and `reached` bounds the keys on either side of it (`_SurfaceWork`)."""
     if (v is None) != (value_dim is not None):
         raise ValueError("values from the keys' leading columns take their width (`value_dim`), and V none")
     if sinks is not None and carried is not None:
@@ -1294,13 +1294,12 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
         taken = Spans(start, end, query_ids, key_ids, words)
     kv_lens, at = operands[at], at + 1
     (table, rows), at = _take_optional(operands, at, page_size > 0, sources)
-    (sink,), at = _take_optional(operands, at, sinks is not None)
+    (k_scale, v_scale, sink), at = _take_optional(
+        operands, at, kv_scales is not None, kv_scales is not None and not in_key, sinks is not None)
     carried = None
     if initial is not None:
         acc = operands[at + 2] if initial == "carried_values" else None
         carried, at = Carried(operands[at], operands[at + 1], acc), at + (3 if acc is not None else 2)
-    (k_scale, v_scale), at = _take_optional(operands, at, kv_scales is not None,
-                                            kv_scales is not None and not in_key)
     del codes
     cache = DecodeCache(k, v, rows, table, kv_head_major_pages, None, value_dim)
     keys = cache.rows(k, k_scale)
@@ -1329,10 +1328,9 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
 def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans: Spans | None,
                      sinks: jax.Array | None, carried: Carried | None) -> list[jax.Array]:
     """A direct or split decode's operands in `rime.attention_decode_*`'s order: the query, the cache's keys
-    and values, the spans, the lengths, the table or sources, the sinks, the carried state, the scales."""
-    return [q, *cache.operands(), *_taken(spans), kv_lens, *cache.reads(),
-            *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried)),
-            *(cache.scales or ())]
+    and values, the spans, the lengths, the table or sources, the scales, sinks and carried state."""
+    return [q, *cache.operands(), *_taken(spans), kv_lens, *cache.reads(), *(cache.scales or ()),
+            *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried))]
 
 
 def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
@@ -1393,15 +1391,15 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
     # The attributes the composite states, its unset ones left at the decomposition's defaults.
     whole = {name: value for name, value in _decode_attributes(cache, sinks=sinks, **given).items()
              if value is not None}
-    # The sinks' place among the whole walk's operands: after the reads, before the cache's scales.
-    at = len(_decode_operands(q, kv_lens, cache, spans, None, None)) - len(cache.scales or ())
-    sunk = 0 if sinks is None else 1
+    inputs = _decode_operands(q, kv_lens, cache, spans, None, None)
+    count = len(inputs)
     rows, queries, heads, _ = q.shape
 
     def launched(*operands: jax.Array) -> jax.Array:
-        partials, sums = _split_kv((*operands[:at], *operands[at + sunk:]), splits, split_attrs)
+        partials, sums = _split_kv(operands[:count], splits, split_attrs)
         merged, _ = attention_decode_merge(partials, sums, out_dtype=q.dtype,
-                                           sinks=operands[at] if sunk else None, accurate=accurate,
+                                           sinks=operands[count] if len(operands) > count else None,
+                                           accurate=accurate,
                                            uses_pdl=uses_pdl)
         return jnp.swapaxes(merged.reshape(rows, heads, queries, -1), 1, 2)
 
@@ -1414,7 +1412,7 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
 
     declared = contracted("test_the_paged_decode_kernel_holds_every_order")(
         declared_tangent(KernelGlue(), launched, tangent))
-    return declared(*_decode_operands(q, kv_lens, cache, spans, sinks, None))
+    return declared(*inputs, *_present((sinks,)))
 
 
 def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array, *rest: jax.Array,

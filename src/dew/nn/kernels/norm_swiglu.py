@@ -37,7 +37,7 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 
 from .. import programs
-from ..precision import EXACT_FLOAT32
+from ..precision import exact_float32
 from ..sharding import (
     automatic_axes,
     excess_axes,
@@ -927,7 +927,7 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
         # The matrix's and the rates' cotangents, sums over the features in fp32: each lane's cotangent
         # against every lane, and against the total less its mixed lanes, subtracted before the sum (a
         # difference of the two sums cancels).
-        wide = functools.partial(jnp.einsum, precision=EXACT_FLOAT32,
+        wide = functools.partial(jnp.einsum, precision=exact_float32(None),
                                  preferred_element_type=jnp.float32)
         matrices = flat_mixing.reshape(-1, size, size).astype(jnp.float32)
         dmixing = (1 - flat_rate.astype(jnp.float32))[..., None] * wide('itd,jtd->tij', flat, flat_lanes)

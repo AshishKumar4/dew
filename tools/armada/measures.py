@@ -19,8 +19,10 @@ fragmentation, which can leave a share its own size short of a block it needs.""
 
 def measured(recorded: dict | None) -> TypeGuard[dict]:
     """Whether `recorded`, a run's record, measured what its file held on the GPU: a run that followed every
-    process it started and left its report."""
-    return recorded is not None and recorded.get("depends") is not None and recorded.get("peak") is not None
+    process it started and left its report, its pools told as one GPU held them (`gpu_pools`, `gpu_arena`); an
+    older one's `pools` and `arena` were summed over its GPUs."""
+    return recorded is not None and all(recorded.get(each) is not None
+                                        for each in ("depends", "peak", "gpu_pools"))
 
 
 def carried_needs() -> dict[str, tuple[float, float]]:
@@ -53,26 +55,28 @@ def gpu_needs(recorded: dict | None, budget: float, least: float = 0.0) -> tuple
     factor, slack = GPU_HEADROOM
     # BFC can have enough free bytes in aggregate but no region large enough for its next allocation.
     # Never shrink below an arena which actually held a successful run to size it from live tensors alone.
-    share = min(max(recorded["peak"] * factor + slack, recorded.get("arena") or 0, least), budget)
-    return share, min(share * (1 + recorded.get("shares", 0)) + recorded.get("pools", 0), budget)
+    share = min(max(recorded["peak"] * factor + slack, recorded.get("gpu_arena") or 0, least), budget)
+    return share, min(share * (1 + recorded.get("shares", 0)) + recorded["gpu_pools"], budget)
 
 
 def largest(keys: Iterable[str], read: Callable[[str], dict | None],
             measures: Callable[[str], Hashable | None]) -> dict:
     """Of the records at `keys` (`read`: one's record, None where there is none), for each thing a record
     `measures` (None: nothing asked for), the most those whose runs measured it held (`measured`), as one
-    record `gpu_needs` reads: the largest peak, the most children that took its fraction, and the largest
-    pools its children named, each of whichever run, so its process is given no less than any run's and holds
-    no less with its children (one record chosen by what it held gave a process the 6 GiB of a run with a
-    child over the 11 GiB of a run without). A thing no such record measures is absent."""
+    record `gpu_needs` reads: the largest peak, the largest arena, the most children that took its
+    fraction, and the largest pools its children named, each of whichever run, so its process is given no
+    less than any run's and holds no less with its children (one record chosen by what it held gave a
+    process the 6 GiB of a run with a child over the 11 GiB of a run without). A thing no such record
+    measures is absent."""
     asked = [(key, of) for key in keys if (of := measures(key)) is not None]
     most: dict = {}
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
         for (_, of), found in zip(asked, pool.map(read, [key for key, _ in asked]), strict=True):
             if measured(found):
-                held = most.setdefault(of, {"depends": [], "peak": 0, "shares": 0, "pools": 0})
-                for each in ("peak", "shares", "pools"):
-                    held[each] = max(held[each], found.get(each, 0))
+                held = most.setdefault(of, {"depends": [], "peak": 0, "gpu_arena": 0, "shares": 0,
+                                            "gpu_pools": 0})
+                for each in ("peak", "gpu_arena", "shares", "gpu_pools"):
+                    held[each] = max(held[each], found.get(each) or 0)
     return most
 
 

@@ -658,18 +658,10 @@ its 450 bodies again before each compile-cache hit)."""
 
 @dataclasses.dataclass(frozen=True)
 class Passes:
-    """The algebra's derivation settings: the GPU whose facts it prices for (a `GpuTarget` name; None for
-    the process's own), whether each template
-    derivation's greedy extraction is held to the exact optimum (`checked`, the test suite's oracle,
-    `dew.algebra.extract.cheapest`), the rule sets it leaves out (`without`, by name: a receipt's arm,
-    docs/design/algebra.md §1.6 and §6.4), any
-    cost-qualified dev-time rule sets enabled in scope (`dev`, `dew.algebra.rules.enabling_dev`), and the
-    options HiGHS solves the oracle's programs under (`oracle`, `dew.algebra.extract.oracle`): the exact
-    optimum (zero relative and absolute gap), MIP feasibility tolerance `1e-8` (strictly below `FEASIBLE`
-    so continuous level bounds cannot undercut directed-downward lower bounds past the slack), and no
-    presolve, whose tightened rows refused a feasible program (a level held within its slack over pieces a
-    millionth of its unit, a decode merge's priced by issue)."""
-
+    """Algebra settings for a trace. The target supplies device facts. Checked extraction
+    compares Rime's greedy solution with the exact HiGHS oracle. Rime owns the feasibility
+    tolerances and slack. The run can select development rules or leave named rule sets out.
+    """
     target: str | None = None
     checked: bool = False
     without: frozenset[str] = frozenset()
@@ -953,11 +945,6 @@ device's launches traces again for another's. No price or kernel's name states i
 price context's own (`dew.nn.kernels.options._lowering_mode`), the same for a GPU's own unassumed lowering
 and an assumption of that GPU, which a lowering worker lowering its parent's launch makes."""
 
-KERNEL_JUDGED = _context(None)
-"""The CUDA build and the judge certification remakes its launches' kernels by in this thread
-(`dew.nn.kernels.templates.report.judging`), keyed on as `KERNEL_TUNES` is, so a program traced under one
-build's verdicts traces again under another's."""
-
 KERNEL_TRIAL = _context(None, priced=False)
 """`trial` within a trace no program emits as traced (`trial`), else None."""
 
@@ -1097,7 +1084,7 @@ class Carried:
 
     def traced(self, *apart) -> "Carried":
         """These states a program's trace reads (`_traced_names`): those JAX keys its traces on and Dew's
-        contexts but the judge's certification (`KERNEL_JUDGED`) and a library's sentinel (`UNPORTABLE`),
+        contexts except for a library's sentinel (`UNPORTABLE`),
         its process's own: what a program's
         key holds of them (a linear map's, `dew.nn.kernels.generation.linear_map`), plain data every
         process states alike, no cache's location or logging setting; nor the contexts `apart`."""
@@ -1111,7 +1098,7 @@ def _traced_names(*apart) -> frozenset[str]:
 
     return frozenset({*config.trace_context_names(),
                       *(f"{CONTEXT_LABEL}{at}" for at, context in enumerate(_CONTEXTS)
-                        if context not in RECORDING and context is not KERNEL_JUDGED
+                        if context not in RECORDING
                         and context not in UNPORTABLE and context not in apart)})
 
 
@@ -1127,8 +1114,7 @@ def carried() -> Carried:
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
 OUTSIDE_LAUNCH: set[contextvars.ContextVar] = set()
-"""Outer trace state that neither a kernel's portable price (`OUTSIDE_PRICING`) nor its in-process held
-trace (`options.launch_context`) reads (such as parameter storage and serving `kv_cache` reach/staging)."""
+"""Outer trace state outside a kernel's price and, for OUTSIDE_LAUNCH, its Rime plan."""
 
 
 def outside_pricing[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
@@ -1139,8 +1125,7 @@ def outside_pricing[Variable: contextvars.ContextVar](variable: Variable) -> Var
 
 
 def outside_launch[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
-    """Outer trace state read by neither a kernel's price (`outside_pricing`) nor a launch's held trace
-    (`options.launch_context`)."""
+    """State outside both the portable price and a Rime launch verdict (`composites.verdict_key`)."""
     OUTSIDE_LAUNCH.add(variable)
     return outside_pricing(variable)
 

@@ -51,7 +51,7 @@ import json
 import jax.numpy as jnp
 
 from dew._code import code_digest
-from dew.nn.kernels.templates import base, emission, launch_names
+from dew.nn.kernels.templates import launch_names
 from dew.nn.kernels.witnessed import Witnessed
 
 op = Witnessed()
@@ -59,21 +59,11 @@ bound = op.bind(jnp.ones((8, 8), jnp.float32))
 with launch_names.launching(op, bound, 1):
     named = launch_names.named("witnessed")
 
-
-def derive():
-    return 1
-
-
-keys = {"derivation": base._derivation_key(derive, op, bound, ("witnessed", None, (), False), ()),
-        "count": emission._kept_key(None, (named, "kernel", (), (), (1,), (), 128, None, "gpu", None, False,
-                                           None)),
-        "lowering": launch_names.kernel_identity(named)}
+keys = {"lowering": launch_names.kernel_identity(named)}
 assert None not in keys.values(), keys
 print(json.dumps({**keys, "certification": code_digest("dew.nn.kernels.templates.report")}))
 """
-"""A launch of Dew's own code (`WITNESSED`) named and keyed as a template's is: its stored derivation's key
-(`base._derivation_key`), its kernel's stored count's (`emission._kept_key`) and its kernel's identity, which
-keys its kept lowerings (`launch_names.kernel_identity`), beside certification's own code."""
+"""Identity of a held native lowering beside the certification digest."""
 WITNESSED = """from dew.nn.kernels import tuning
 
 
@@ -187,7 +177,7 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
         assert (now["stored"] == kept["stored"]) == read, parts
         assert not read or now["reader"] != kept["reader"], parts
         kept = now
-    now = digests(package / "nn" / "kernels" / "templates" / "mosaic_sm90.py")
+    now = digests(package / "nn" / "kernels" / "templates" / "assembled.py")
     assert now["certification"] != kept["certification"] and now["derivation"] == kept["derivation"]
     assert digests(package / "nn" / "precision.py")["stored"] == now["stored"]
     kernels = package / "nn" / "kernels"
@@ -198,9 +188,7 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     assert certified.pop("certification") != stores.pop("certification")
     assert certified == stores
     launched = _edited_run(STORES, tree, tmp_path, (kernels / "tuning.py",))
-    assert launched["derivation"] != stores["derivation"] and launched["lowering"] != stores["lowering"]
-    counted = _edited_run(STORES, tree, tmp_path, (kernels / "templates" / "emission.py",))
-    assert counted["count"] != launched["count"]
+    assert launched["lowering"] != stores["lowering"]
 
 
 READ = """
@@ -282,7 +270,7 @@ def test_every_kernel_modules_code_is_keyed_by_its_closure_no_import_site_unrevi
     by the whole package (train 1159's review F6: the recurrence family's closures reached the codec's and the
     checkpoint parts' sites, unreviewed, through short_conv's linear layer)."""
     found = fresh(KERNELS, platforms="cpu")
-    assert len(found) > 100 and {module: sites for module, sites in found.items() if sites} == {}
+    assert found and not any(found.values()), {module: sites for module, sites in found.items() if sites}
 
 
 KEPT = """

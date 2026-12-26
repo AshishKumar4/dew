@@ -1,6 +1,6 @@
 """The identity each kernel's name states in this process (`launch_names.named`): what the body a launch
 traced under that name is traced from, which keys the lowerings and counts a run keeps of it
-(`launch_names.kernel_identity`, `launch_names.named_here`), and the pricing traces whose names yield to a
+(`launch_names.kernel_identity`), and the pricing traces whose names yield to a
 run's (`pricing`)."""
 
 import contextlib
@@ -22,17 +22,11 @@ LAUNCH_SUFFIX = re.compile(r"__l([0-9a-f]{10})(?:__(\d+))?$")
 there, its launch's digest where the launch states no kernel's part (`tuning.KernelOp.emitted`)."""
 INDEX_SUFFIX = re.compile(r"__(\d+)$")
 """An XLA uniquification suffix on a kernel name carrying no launch digest (`__<digits>`)."""
-KERNEL_FUNCTION = re.compile(r"(?P<kernel>.*)_mosaic_gpu_kernel")
-"""A Mosaic GPU kernel's function in its binary: its kernel's name, the host function's `_mosaic_gpu`
-(jax/experimental/mosaic/gpu/core.py) and GPU outlining's `_kernel`."""
 
 
 def kernel_of(name: str) -> tuple[str, str | None, str | None]:
-    """`(kernel, identity, index)` of a kernel's `name` as it traced (`named`), its function in its binary
-    or its PTX entry (`KERNEL_FUNCTION`) or its call's location: its name less its suffix, the suffix's
-    digest (`LAUNCH_SUFFIX`), and any XLA uniquification index (`__<digits>`), None where absent."""
-    function = KERNEL_FUNCTION.fullmatch(name)
-    kernel = function.group("kernel") if function else name
+    """Separate a launch digest and XLA's optional uniquification suffix from its kernel name."""
+    kernel = name
     if (launch := LAUNCH_SUFFIX.search(kernel)):
         return kernel[:launch.start()], launch.group(1), launch.group(2)
     if (index := INDEX_SUFFIX.search(kernel)):
@@ -48,9 +42,6 @@ def launch_name(kernel: str, launch: str | None, index: str | None = None) -> st
     return named if index is None else f"{named}__{index}"
 
 
-
-MOSAIC_TARGET = b"mosaic_gpu_v2"
-"""The custom call target of a Mosaic GPU kernel, which a lowered module and its thunk name (`assembled`)."""
 
 _STATED: dict[str, tuple[str, frozenset[str] | None] | None] = {}
 """Each kernel name `launch_names.named` gave in this process, by that name: the full digest of all its body

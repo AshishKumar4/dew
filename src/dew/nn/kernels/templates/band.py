@@ -1,6 +1,4 @@
-"""A band of keys about each query (kernel-templates.md row 58): its geometry, the columns a query's band
-holds and the key each one's column 0 is, and its tiles as a launch reads them, a `Kind.BAND` side
-operand's (`attention.Kind`) and an input-conditioned relative bias's (`dew.nn.attention.BandBias`)."""
+"""Key bands and query-relative origins for `dew.nn.attention.BandBias`."""
 
 import jax
 import jax.numpy as jnp

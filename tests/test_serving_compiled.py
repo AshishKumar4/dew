@@ -3,8 +3,8 @@ weights, and which stored picks and refusals they take."""
 
 import collections
 import contextlib
+import contextvars
 import dataclasses
-import itertools
 import math
 
 import jax
@@ -16,7 +16,7 @@ from kernel_compile import compiling_for
 from model_support import allocated_cache, initialized
 from serving_support import MESHES, placed
 
-from dew import _cache
+from dew import _cache, _records
 from dew._rime import composites
 from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
@@ -585,23 +585,61 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     state = next(launch for launch in traced(64) if isinstance(launch.op, mamba_ssd.ChunkState))
     other = picked(state)
 
-    def twice(*given):
-        own = step()(*given)
-        with tuning.pinned({mamba_ssd.ChunkState: other}):
-            return own, step()(*given)
+    opaque = contextvars.ContextVar("serving_client")
 
-    lowered = lowered_for(twice, _shapes(64), "sm80")
-    spilled = next(first for first, second in itertools.permutations(refusals._launches(lowered), 2)
-                   if first[0] == second[0])
-    vote = [spilled[0], tuning.encoded(spilled[1]), "kernel", ["consumer"]]
+    def lowered_spill(*, split=False):
+        def twice(*given):
+            own = step()(*given)
+            with tuning.pinned({mamba_ssd.ChunkState: other}):
+                first = step()(*given)
+                with _records.scoped(opaque, object()) if split else contextlib.nullcontext():
+                    return own, first, step()(-given[0], *given[1:])
+
+        program = lowered_for(twice, _shapes(64), "sm80")
+        launches = refusals._launches(program)
+        identities = {key for key, config in launches if config != other}
+        return program, next((key, cfg) for key, cfg in launches if cfg == other and key in identities)
+
+    with jax.default_matmul_precision("default"):
+        lowered, spilled = lowered_spill()
+    with jax.default_matmul_precision("highest"):
+        changed, different = lowered_spill()
+    assert different[0] != spilled[0]
+
+    # A caller's opaque context may differ on every rank. Exchange its launch by site in
+    # the common program, resolving the refusal to the matching config of the local launch.
+    with _records.scoped(opaque, object()):
+        first, sending = lowered_spill()
+        separated, partial = lowered_spill(split=True)
+    with _records.scoped(opaque, object()):
+        second, receiving = lowered_spill()
+    assert sending[0] != receiving[0]
 
     def beside(peer, lost=False):
         """A pool of this process and one that votes `peer`, and says whether it `lost` a launch."""
         return lambda ours: [ours, peer if isinstance(ours, list) else lost]
 
     monkeypatch.setattr(jax, "process_count", lambda: 2)
-    assert report._agreed_refusals([], lowered, beside([vote])) == [(spilled, ("kernel", ("consumer",)))]
+    refusal = ("kernel", ("consumer",))
+
+    def sent(program, key):
+        votes = []
+
+        def gathered(ours):
+            if isinstance(ours, list):
+                votes.extend(ours)
+            return [ours]
+
+        assert report._agreed_refusals([(key, refusal)], program, gathered) == [(key, refusal)]
+        return votes
+
+    portable, local = sent(lowered, spilled), sent(first, sending)
     assert report._agreed_refusals([], lowered, None) == []
-    for pool in (beside([["another launch", *vote[1:]]]), beside([vote], lost=True)):
+    for program, key, votes in ((lowered, spilled, portable), (second, receiving, local),
+                                (lowered, spilled, local), (first, sending, portable)):
+        assert report._agreed_refusals([], program, beside(votes)) == [(key, refusal)]
+    split_vote = sent(separated, partial)
+    for program, pool in ((changed, beside(portable)), (lowered, beside(portable, lost=True)),
+                          (first, beside(split_vote)), (separated, beside(local))):
         with pytest.raises(RuntimeError):
-            report._agreed_refusals([], lowered, pool)
+            report._agreed_refusals([], program, pool)

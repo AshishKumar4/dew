@@ -15,9 +15,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from algebra_support import recurrence_tiles
 
 from dew.algebra import SATURATION, derive, walks
-from dew.nn.kernels import recurrence_algebra
 
 ROWS, KEYS = (16, 32, 48, 64, 128, 256), (16, 32, 64, 96, 128, 160, 192, 224, 256)
 
@@ -31,10 +31,6 @@ def _tiles(declaration, dtype=jnp.float32):
                 for name, axes in declaration.operands.items()}
 
     return declaration, shapes
-
-
-def _recurrence(name: str):
-    return _tiles(recurrence_algebra.tile_declaration(name))
 
 
 def _pattern(tile: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
@@ -99,9 +95,9 @@ def _certify_every_structure(declaration, shapes, tiles, walked: tuple[int, ...]
             laws.certified(declaration, shapes(*tile), made)
 
 
-@pytest.mark.parametrize("name", list(recurrence_algebra.TILES))
+@pytest.mark.parametrize("name", list(recurrence_tiles()))
 def test_every_structure_of_the_recurrence_s_tiles_is_certified(name):
-    declaration, shapes = _recurrence(name)
+    declaration, shapes = _tiles(recurrence_tiles()[name])
     chunks = (16, 32, 64)
     _certify_every_structure(declaration, shapes, tuple((rows, columns, 0) for rows, columns in
                                                         itertools.product(chunks, chunks)))

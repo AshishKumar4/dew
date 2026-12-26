@@ -22,7 +22,6 @@ import tokamax
 from lane_environment import DETERMINISTIC_OPS
 from process_support import READ_ONLY, fresh, keeping_picks
 
-from dew.nn import sharding
 from dew.nn.kernels import generation, mamba_ssd, pick_store, tuning, tuning_run, verdict_store
 from dew.nn.kernels.templates import assembled, refusals
 from dew.telemetry.benchmark import CuptiHeld
@@ -379,57 +378,16 @@ def _rtx_4080_placements() -> tuple[tuning.Placement, tuning.Placement]:
     return placed[0], placed[1]
 
 
-@pytest.mark.parametrize("viewed", [False, True], ids=["list", "read-only view of a dict"])
-def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(viewed):
-    """A hook reading a mutable default (a list, a read-only dict view) changed after the launch's first call
-    computes with it as it is then: `holdable` refuses to hold what may change, where a held trace computed
-    the first call's value."""
-    scales = {0: 2.0} if viewed else [2.0]
-    default = MappingProxyType(scales) if viewed else scales
+def test_only_immutable_mask_defaults_can_share_a_splash_trace():
+    """Changing a list or the backing dictionary of a read-only view changes the mask."""
+    def mask(default):
+        def causal(q, k, *, offset=default):
+            return q + offset[0] >= k
+        return causal
 
-    def hook(x, *, by=default):
-        return x * by[0]
-
-    @tuning.lowered_once(("hook",))
-    def launch(x, *, hook):
-        return hook(x)
-
-    x = jnp.arange(4.0)
-    assert jnp.array_equal(launch(x, hook=hook), 2 * x)
-    scales[0] = 3.0
-    assert jnp.array_equal(launch(x, hook=hook), 3 * x)
-
-
-def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside_it():
-    """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced in a decoder's scanned
-    run (`sharding.scanned_run`), across serving cache reach/staged/held contexts (`kv_cache.reaching`,
-    `kv_cache.staged`, `kv_cache.holding`), or outside any of them (`_cache.OUTSIDE_LAUNCH`), and
-    within a checkpoint's read of padded tables (`HeldRows.reading`)."""
-    from dew.distributed.held_rows import HeldRows
-    from dew.nn import kv_cache
-
-    traced = []
-
-    @tuning.lowered_once(("scale",))
-    def launch(x, *, scale):
-        traced.append(scale)
-        return x * scale
-
-    x = jax.ShapeDtypeStruct((4,), jnp.float32)
-    contexts = (
-        contextlib.nullcontext(),
-        sharding.scanned_run(("layers",), 0),
-        kv_cache.reaching(64),
-        kv_cache.reaching(128),
-        kv_cache.staged(stages=True),
-        kv_cache.holding(jnp.zeros((2,), jnp.bool_)),
-        HeldRows(((("embedding",), 0, 6, 8),)).reading(),
-    )
-    for ctx in contexts:
-        with ctx:
-            jitted = jax.jit(lambda x: launch(x, scale=2.0))
-            assert jnp.array_equal(jitted.trace(x).lower().compile()(jnp.arange(4.0)), 2 * jnp.arange(4.0))
-    assert traced == [2.0]
+    assert tuning.holdable(mask((1,)))
+    assert not tuning.holdable(mask([1]))
+    assert not tuning.holdable(mask(MappingProxyType({0: 1})))
 
 
 def _certified(spilled: int) -> dict:

@@ -268,3 +268,10 @@ def run(installed=lambda: None) -> None:
     module, *arguments = sys.argv[1:]
     sys.argv = [module, *arguments]
     runpy.run_module(module, run_name="__main__", alter_sys=True)
+
+
+# CPython 3.12 keeps its frames in chunks of 16 KiB and unmaps one as its first frame returns, so a call made
+# where a chunk ends maps and unmaps memory each time: 5% of the suite's CPU (python/cpython#142183, fixed in
+# 3.13 and 3.14 alone). A frame this large takes a chunk of 2 MiB, whose rest holds those of all it calls: a
+# thousand, the most Python nests, of 1 KiB each.
+run.__code__ = run.__code__.replace(co_stacksize=1 << 17)

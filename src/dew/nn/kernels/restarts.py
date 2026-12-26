@@ -382,7 +382,7 @@ def _context() -> list:
 
     _, mesh, placement, variables, *rest = trace_context()
     settings = {name: value for name, value in jax.config.values.items() if name not in _APART}
-    return [settings, _cache.carried().traced(_cache.KERNEL_TUNES), _cache.KERNEL_JUDGED.value, mesh,
+    return [settings, _cache.carried().traced(_cache.KERNEL_TUNES), mesh,
             placement, [(variable.name, held) for variable, held in variables], rest]
 
 

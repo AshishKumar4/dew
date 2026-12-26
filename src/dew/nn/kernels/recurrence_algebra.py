@@ -17,24 +17,20 @@ buffers it stages that product's operands in; the portable math's issuer is XLA'
 own dot."""
 
 import functools
-import inspect
 import itertools
 import math
 import operator
 from collections.abc import Callable
-from typing import NamedTuple, Protocol
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from dew._devices import on_cuda
 from dew.nn import derivatives
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import linear_map
-from dew.nn.kernels.options import program
-from dew.nn.kernels.templates.product import Exact, Support, Transposed
 from dew.nn.precision import (
     EXACT_FLOAT32,
     accurate_exp,
@@ -46,17 +42,13 @@ from dew.nn.precision import (
     float32_einsum,
     float64_summed,
     power2,
-    renormalized_add,
-    rounding_alone,
     softplus,
-    two_product,
     two_sum,
-    uncontracted,
 )
 from dew.nn.precision_values import effective_precision
 from dew.nn.sharding import unbroadcast
 
-Issue = Callable[[str, "Operand", "Operand"], jax.Array]
+Issue = Callable[[str, jax.Array, jax.Array], jax.Array]
 """A mainloop's product: `issue(name, left, right)` is `left @ right` over the last two axes, in the
 mainloop's own dot, `name` the product its launch's issuer stages it as."""
 
@@ -94,7 +86,7 @@ backward kernels take theirs."""
 def portable(name: str, left, right):
     """XLA's product, the portable math's issuer: `left @ right` at `state_precision`, a CPU's float32
     products summed in float64 and rounded once in every process (`float64_summed`); the portable math takes
-    its operands in at least float32 (`recurrence_mainloop.xla_mainloop`), a `Transposed` one transposed.
+    its operands in at least float32 (`recurrence_mainloop.xla_mainloop`).
     Summed in XLA:CPU's float32 order, its state and readout contractions put the delta rule's final memory
     under aligned keys past check 1's bound from the token recurrence's error on an AVX2 CPU, where no
     blocked or tree order of float32 sums held it (row 15976). Every accelerator takes the one product. A
@@ -102,9 +94,6 @@ def portable(name: str, left, right):
     rest: through the run's TF32, the readouts and the inverse's merges put the delta rule's gradient under
     aligned keys past fla's port's distance from float64 on an H100, whose XLA takes the run's TF32 exactly
     where cuBLAS had given these narrow products fp32 (row 20312)."""
-    left, right = (jnp.swapaxes(x.value, -1, -2) if isinstance(x, Transposed) else
-                   x.value if isinstance(x, Exact) else x for x in (left, right))
-
     def product(left, right):
         return float64_summed(functools.partial(jnp.matmul, precision=state_precision()), left, right)
 
@@ -156,33 +145,6 @@ LOG2_E = math.log2(math.e)
 """log2(e) to double precision, the prefix's base-2 scale (fla's RCP_LN2 is 1.93e-8 short of it)."""
 
 
-@program
-def prefix(g):
-    """The decay's prefix within each chunk, compensated, in base 2: `g` `[..., C, H]` (natural log) to `(hi,
-    lo)`, each token's `g log2(e)` an exact pair (its product with log2(e)'s fp32 rounding error-free,
-    `precision.two_product`, plus its product with the rounding's remainder) summed compensated
-    (`precision.renormalized_add` over the terms fenced once), so a difference of two positions is as precise
-    as its own range. One variadic reduce-window over each position's chunk so far, which XLA fuses into the
-    launches' layout of the pair, where an associative scan's log-depth levels are XLA launches of their own,
-    the pair as precise either way. One program JAX traces once for `g`'s type, not its exact sums traced
-    afresh at each layer's forward, kept forward and gradient (row 3142)."""
-    scale = np.float32(LOG2_E)
-    scaled, error = two_product(g, jnp.full_like(g, scale), bit_split=True)
-    error = error + g * float(np.float32(LOG2_E - float(scale)))
-    axis, size = g.ndim - 2, g.shape[g.ndim - 2]
-    window = tuple(size if dim == axis else 1 for dim in range(g.ndim))
-    padding = tuple((size - 1, 0) if dim == axis else (0, 0) for dim in range(g.ndim))
-    zero = jnp.zeros((), g.dtype)
-    # As the one compensated pair reduction sums (`precision.summed_pairs`): each term's hi read as one value
-    # where it is made (`uncontracted`), the window's additions marked to round alone, and the pairs combined
-    # by `renormalized_add`, where a combine fencing its operands at every step (`compensated_add`) was a
-    # second way of the same sum (row 10722).
-    with rounding_alone():
-        (scaled,) = uncontracted(scaled)
-        return jax.lax.reduce_window((scaled, error), (zero, zero), renormalized_add, window,
-                                     (1,) * g.ndim, padding)
-
-
 def raised(whole, part: jax.Array | float = 0.0):
     """`exp2(whole + part)` of a compensated base-2 exponent (`part` zero where it is one fp32: a decay a key
     dimension's rounded prefix, `intra._prefix`) to fp32's resolution at any size: its integer
@@ -208,20 +170,6 @@ def _floor(x):
     truncated = x.astype(jnp.int32).astype(x.dtype)
     floor = jnp.where(truncated > x, truncated - 1.0, truncated)
     return jnp.where(jnp.abs(x) < 2.0 ** 23, floor, x)
-
-
-def decayed(rows: tuple, columns: tuple, *, plain: bool = False):
-    """`exp2(rows - columns)` `[R, C]` of a decay a head's prefix at the tile's rows and columns, each its
-    limbs' vectors (a compensated pair's `(hi, lo)`, a rounded call's one sum `(hi,)`,
-    `fla_gdn.prefix_limbs`): where `plain` (the run's fast forms), each pair's one fp32
-    exponent (`plain_decay`), fla's and mamba_ssm's `exp(g_s - g_t)`; else each side separated (`separated`,
-    `between`): the tile takes the wholes' difference, exact, the fractions', and one exp2 scaled by a power
-    of two."""
-    if plain:
-        return plain_decay(tuple(limb[:, None] for limb in rows), tuple(limb[None, :] for limb in columns))
-    (row_whole, row_fraction), (column_whole, column_fraction) = separated(*rows), separated(*columns)
-    return between((row_whole[:, None], row_fraction[:, None]),
-                   (column_whole[None, :], column_fraction[None, :]))
 
 
 def prefix_difference(later: tuple, earlier: tuple) -> tuple:
@@ -264,19 +212,6 @@ def between(later, earlier):
     template's ranges (`range_decay`) and a decay from the prefix's start are `raised`'s."""
     (whole, fraction), (other, its_fraction) = later, earlier
     return exp2(fraction - its_fraction) * exact_power2(jnp.clip(whole - other, -127.0, PAIR_CEILING))
-
-
-def decay(later, earlier, *, plain: bool = False):
-    """`between` of a `later` exponent at most `earlier` (a decay, its exponent at most zero: a log decay at
-    most zero a token, the chunked forms' contract), held below alone: no ceiling a decay never reaches. The
-    intra walk's factored pairs and own bands and their gradients' (`key_block_pairs`, `key_diagonal_bands`,
-    `key_decayed_pairs_back`, `key_diagonal_pairs_back`), where the exponent's two clips and a zero's select
-    would issue on every pair. Where `plain`, each side its limbs (`decay_form`) and the decay their one fp32
-    exponent (`plain_decay`), fla_kda's `exp2(g_i - g_j)`."""
-    if plain:
-        return plain_decay(later, earlier)
-    (whole, fraction), (other, its_fraction) = later, earlier
-    return exp2(fraction - its_fraction) * exact_power2(jnp.maximum(whole - other, -127.0))
 
 
 def first_decays(dg, entered, d_entered, first, memory, takes, live, passed=None):
@@ -416,42 +351,8 @@ not a tile's: fla's BC, whose substitution order the template's and the portable
 GPU and every family, so check 1 pairs their numbers with the port's and the mainloops with each other (a
 family's product rows set its tiles, not this: wgmma takes 64 rows, mma.sync 16)."""
 
-class Staged(Protocol):
-    """A tile staged once in shared memory (`key_block_pairs`' and `key_decayed_pairs_back`' `staged`), a
-    block of whose rows a product reads at a time."""
-
-    def rows(self, start, count: int) -> "Tile": ...
-
-
-class Tile(Protocol):
-    """A tile a mainloop holds in memory: an operand its products take as it is, transposed or read in
-    another dtype, whose registers `value()` loads where the algebra needs them elementwise."""
-
-    @property
-    def shape(self) -> tuple: ...
-
-    @property
-    def T(self) -> "Tile": ...
-
-    def astype(self, dtype) -> "Tile": ...
-
-    def value(self) -> jax.Array: ...
-
-
-Load = Callable[..., jax.Array] | Callable[..., Tile]
-"""A tile read where it is used: `load(i, c)` sub-chunk `i`'s column block `c`, or `load(c)` a chunk's; the
-backward's loads a `Tile`."""
-
-
-Operand = jax.Array | Tile | Transposed | Exact
-"""A product's operand (`Issue`'s): registers, a tile in memory, or registers taken transposed."""
-
-
-def apart(rows, rows_lo, columns, columns_lo):
-    """A compensated prefix's difference between positions, `rows - columns` `[R, C]` from each side's `(hi,
-    lo)` halves (`recurrence.cumulated`, its 'compensated' form): the his' difference and the los', so the
-    exponent is as precise as its own range."""
-    return (rows[:, None] - columns[None, :]) + (rows_lo[:, None] - columns_lo[None, :])
+Load = Callable[..., jax.Array]
+"""A tile read at its point of use by the caller's implementation."""
 
 
 def _lags(shape) -> jax.Array:
@@ -503,23 +404,6 @@ def system(keys: Load, decay: Callable[[int, int], jax.Array], betas, count: int
     return {(i, j): block(i, j) for i in range(count) for j in range(i + 1)}
 
 
-def keyed(product, prefix: tuple, beta, laid: tuple, *, plain: bool = False):
-    """One chunk's `A = tril(beta_s (k_s . k_t) exp2(g_s - g_t), -1)` `[C, C]`, a decay a head, from its keys'
-    products `product` (`k k^T`), its prefix's limbs and write gates as a row's vectors (`prefix`, `beta`)
-    and the limbs as a column's (`laid`), where a mainloop's layouts keep the two apart. The decays are the
-    prefix's (`decayed`, a representation the template keeps; `plain`, its one fp32 exponent a pair); the
-    tile's algebra over them is its declaration's derived forms (`derived_tile`, `pairs_of`)."""
-    decays = decayed(prefix, laid, plain=plain)
-    return derived_tile("pairs").mapped({"products": product, "decays": decays, "scales": beta})
-
-
-def pairs_of(products, decays, scales):
-    """A chunk's strictly lower pairs `tril(products decays scales_s, -1)` `[C, C]` (theme A's tile
-    declaration of the delta rule's system, `derived_tile`): each pair's product times its decay, its row's
-    token's scale (its write gate), zero on and above the diagonal."""
-    return jnp.where(_lags(products.shape) > 0, products * decays * scales[:, None], 0.0)
-
-
 def score_products(products, decays, kept, scales=None):
     """Apply decay, then a column's write gate, then the causal mask before storage."""
     weighted = products * decays
@@ -528,132 +412,20 @@ def score_products(products, decays, kept, scales=None):
     return jnp.where(kept, weighted, 0.0)
 
 
-def scores_of(products, decays, scales, apart: int = 0, behind: int = 0):
-    """A chunk's own pairs' scores `tril(products decays scales_t)` `[R, C]` (theme A's tile declaration of
-    the readout's scores, `derived_tile`): each pair's product times its decay and its column's token's scale
-    (the keys' side's write gate, or 1), zero above the diagonal, the tile's rows `behind` rows past its
-    columns' first (a block of a chunk's pairs: zero on the diagonal block, the whole
-    tile kept below it); a readout `apart` from its group's writes (`chunk_scores`') keeps the pairs of later
-    groups of `apart` tokens alone (`_later_groups`)."""
-    kept = _later_groups(products.shape, apart) if apart else _lags(products.shape) + behind >= 0
-    return score_products(products, decays, kept, scales)
+def doubled(a, issue: Issue):
+    """Invert a unit lower triangular system by doubling the solved block width.
 
-
-def gated(word, strength):
-    """One rounded product on arrays or a native kernel's emitted words."""
-    return word * strength
-
-
-def band_term(row, key, pair):
-    """A row and key can have opposite exponents. Apply the decay to their product."""
-    return gated(gated(row, key), pair)
-
-
-TILES = {"pairs": pairs_of, "scores": scores_of, "key": gated, "band": band_term}
-"""Pair and score tiles for scalar decays, gate and band tiles for per-key decays."""
-
-
-def _later_groups(shape, group: int, *, columns_later: bool = False) -> jax.Array:
-    """Whether each row of a tile `[R, C]` is in a later group of `group` consecutive tokens than its column
-    (its column in a later one than its row where `columns_later`, the transposed tile's, formed as it is,
-    no tile transposed): the pairs a readout apart from its token's own writes keeps
-    (`recurrence.Hooks.reads` 'apart', a token's ranks `group` tokens, mamba_ssm's Mamba-3 MIMO `i // R > j
-    // R`, `mamba3_mimo_fwd.py`; strictly lower at one). `group` a power of two (the template's, dividing
-    its role's rows, `template.Mosaic.eligible`): each index's group its bits past the group's, shifted, no
-    division."""
-    shift = group.bit_length() - 1
-    if group != 1 << shift:
-        raise ValueError(f"a group of {group} tokens is no power of two")
-    rows, cols = (index >> shift for index in tile_indices(shape))
-    return cols > rows if columns_later else rows > cols
-
-
-def tile_declaration(name: str, apart: int = 0, behind: int = 0):
-    """The axes of a recurrence tile, shared by the mainloop and the algebra laws."""
-    from dew.algebra import derive
-
-    declared = TILES[name]
-    if name in ("band", "key"):
-        axes: dict[str, tuple[str, ...]] = dict.fromkeys(inspect.signature(declared).parameters,
-                                                         ("rows", "columns"))
-    else:
-        axes = {"products": ("rows", "columns"), "decays": ("rows", "columns"),
-                "scales": ("rows",) if name == "pairs" else ("columns",)}
-    if apart:
-        if "apart" not in inspect.signature(declared).parameters:
-            raise ValueError(f"the {name} tile declares no readout apart from its group's writes")
-        declared = functools.partial(declared, apart=apart)
-    if behind:
-        declared = functools.partial(declared, behind=behind)
-    return derive.Reduction(declared, axes, walked="columns")
-
-
-@functools.cache
-def derived_tile(name: str, apart: int = 0, behind: int = 0):
-    """Derive the map once. Each launch owns its compensated exponents and contraction order."""
-    from dew.algebra import SATURATION, walks
-
-    return walks.derive(tile_declaration(name, apart, behind), accurate=False, saturation=SATURATION)
-
-
-Supported = Callable[[str, "Operand", "Operand", Support], jax.Array]
-"""A product of a `Support`'s terms alone (`operands.Issuer.supported`): `doubled`'s merges, whose terms lie
-in its blocks."""
-
-
-def doubled_level(a, inverse, rows, cols, level, issue: Issue, *, supported: Supported | None = None):
-    """Join the width-`s` blocks of `X_s` at `s = 2**level`: `X_2s = X_s + (M_s * (X_s A)) X_s`.
-
-    `M_s` takes each odd block's rows over the preceding block's columns: `factor`'s `X2 A21 X1` there,
-    zero elsewhere. The two `"merge"` products use the cached supports when `supported`: `X_s` block
-    diagonal, `A` strictly lower, and joins inside their blocks.
-    """
-    row_block, col_block = rows >> level, cols >> level
-    lower = ((row_block & 1) == 1) & (col_block == row_block - 1)
-    if supported is None:
-        return inverse + issue("merge", jnp.where(lower, issue("merge", inverse, a), 0.0), inverse)
-    joining, joined = _merges_support(a.shape[-1], 1 << level)
-    joins = jnp.where(lower, supported("merge", inverse, a, joining), 0.0)
-    return inverse + supported("merge", joins, inverse, joined)
-
-
-def doubled(a, issue: Issue, *, supported: Supported | None = None):
-    """`factor`'s whole-tile inverse `(I - A)^-1` of a strictly lower `A`, starting at two-wide blocks and
-    calling `doubled_level` until they span the tile. A mainloop stages `A` once. A Mosaic warpgroup's 64
-    rows hold no block of their own; elementwise steps take 32 entries a thread, so the 16 steps of
-    forward substitution within each 16-row block cost more than the three product levels that replace
-    those steps. Each level uses `factor`'s same terms.
+    At width `s`, each adjacent pair of solved diagonal blocks receives the cross term
+    `X₂ A₂₁ X₁`. The two products use the caller's contraction order.
     """
     rows, cols = tile_indices(a.shape)
     inverse = jnp.where(rows == cols, 1.0, 0.0) + jnp.where((rows % 2 == 1) & (cols == rows - 1), a, 0.0)
     for level in range(1, (a.shape[-1] - 1).bit_length()):
-        inverse = doubled_level(a, inverse, rows, cols, level, issue, supported=supported)
+        row_block, col_block = rows >> level, cols >> level
+        lower = ((row_block & 1) == 1) & (col_block == row_block - 1)
+        joins = jnp.where(lower, issue("merge", inverse, a), 0.0)
+        inverse = inverse + issue("merge", joins, inverse)
     return inverse
-
-
-@functools.cache
-def _merges_support(size: int, width: int) -> tuple[Support, Support]:
-    """`doubled`'s two merges' supports at blocks of `width` (`Support`): the inverse `X_s` lower-triangular
-    in its `width`-blocks, `A` strictly lower, the joins `M_s * (X_s A)` read in each odd block's rows over
-    the block before's columns; then those joins against the inverse, every output read (the sum's). Formed
-    once a size and width, so every trace and part of a merge reads one support and its tiles
-    (`Support.tiles`)."""
-    rows, cols = np.indices((size, size))
-    held = (rows // width == cols // width) & (rows >= cols)
-    joins = ((rows // width) % 2 == 1) & (cols // width == rows // width - 1)
-    masks = (held, rows > cols, joins, np.ones((size, size), bool))
-    for mask in masks:
-        mask.setflags(write=False)
-    held, lower, joins, every = masks
-    return Support(held, lower, joins), Support(joins, held, every)
-
-
-def solved(system, issue: Issue, *, supported: Supported | None = None):
-    """`(I + A)^-1 - I` `[C, C]` of a chunk's strictly lower system `A`: `doubled`'s inverse of `-A`, its unit
-    diagonal taken off after the last level, as `weighted` takes it (it adds the diagonal outside its
-    product), its merges of their supports alone where `supported` (`doubled`'s)."""
-    rows, cols = tile_indices(system.shape)
-    return doubled(-system, issue, supported=supported) - jnp.where(rows == cols, 1.0, 0.0)
 
 
 def inverted(blocks: dict, issue: Issue, *, neighbours_first: bool = False) -> dict:
@@ -676,19 +448,6 @@ def inverted(blocks: dict, issue: Issue, *, neighbours_first: bool = False) -> d
                                                for m in range(j, i)))
             inverse[i, j] = -issue("merge", inverse[i, i], inner)
     return inverse
-
-
-def weighted(name: str, lower, tile, beta, issue: Issue, decay=None):
-    """`(I + L) (tile beta [decay])` of the inverse's strictly lower part `lower` (`L`, the inverse less its
-    unit diagonal), the scaled operand rounded to `tile`'s dtype for the product and kept fp32 on the
-    diagonal: 'apply_u' on the values, 'apply_w' on the keys under their decay `exp2(g)` (`[C, 1]` a head's,
-    `[C, BK]` a key dimension's). The diagonal outside the product leaves it the off-diagonal terms alone,
-    where a tensor core's truncating sum (mma.sync's) loses no more than their last bit. Without the delta
-    rule (`lower` None) nothing is corrected and there is no product: the gated tile, fp32 (`apply`'s)."""
-    scaled = write_gated(tile, beta) if decay is None else write_gated(tile, beta) * decay
-    if lower is None:
-        return scaled.astype(jnp.float32)
-    return scaled.astype(jnp.float32) + issue(name, lower, scaled.astype(tile.dtype))
 
 
 def corrected(values, weights: Load | None, state, dtype, issue: Issue, *, state_scale=None):
@@ -744,37 +503,6 @@ def plain_decay(later: tuple, earlier: tuple = ()):
     return jnp.exp2(functools.reduce(operator.add, differences))
 
 
-def chunk_scores(queries: Load, keys: Load, columns: int, prefix: tuple, dtype, issue: Issue, *,
-                 laid: tuple | None = None, column_scale=None, apart: int = 0, behind: int = 0,
-                 plain: bool = False):
-    """A chunk's own pairs' scores `[C, C]` under a decay a head, `tril((q k^T) exp2(g_s - g_t))`, the key
-    column blocks `queries(c)` and `keys(c)` summed into fp32 ('scores'), in `dtype` for `chunk_output`'s
-    'local', which every value block of the chunk takes. `prefix` is its prefix's limbs as a row's vectors
-    (`fla_gdn.prefix_limbs`), `laid` the limbs as a column's where a mainloop's layouts keep them
-    apart from a row's (`system`'s). The pairs' decays
-    come before the products, their exponents' working tiles done before the products' sum is live.
-    `column_scale` `[C]`, where given, scales each key token's column before the scores are rounded (the
-    write gate on the keys' side, mamba_ssm's `CB exp(dA_i - dA_j) dt_j`, `_chunk_scan_fwd`). A readout
-    `apart` from its token's own writes (`recurrence.Hooks.reads` 'apart', its token's ranks `apart`
-    consecutive tokens) keeps the pairs of later tokens alone (`_later_groups`). A block of a chunk's pairs
-    takes its rows' prefix and its columns' (`laid`), its rows `behind` rows past its
-    columns' first (`scores_of`). `plain`, the pairs' decays `plain_decay`'s (`decayed`)."""
-    laid = prefix if laid is None else laid
-    decay = decayed(prefix, laid, plain=plain)
-    scores = jnp.zeros((prefix[0].shape[0], laid[0].shape[0]), jnp.float32)
-    for c in range(columns):
-        scores += issue("scores", queries(c), keys(c).T)
-    scales = jnp.ones((laid[0].shape[0],), jnp.float32) if column_scale is None else column_scale
-    return scores_tile(scores, decay, scales, apart, behind).astype(dtype)
-
-
-def scores_tile(products, decays, scales, apart: int = 0, behind: int = 0) -> jax.Array:
-    """The scores tile's algebra over a chunk's products, their decays and the key columns' scales, its
-    declaration's derived forms (`derived_tile("scores", apart)`, `scores_of`)."""
-    return derived_tile("scores", apart, behind).mapped({"products": products, "decays": decays,
-                                                        "scales": scales})
-
-
 def chunk_output(queries: Load, entered: Load, columns: int, decays, local: Callable,
                  issue: Issue, *, memory_scale=None):
     """Read the entering state in key slices and decay the sum once, then add the local read.
@@ -790,31 +518,6 @@ def chunk_output(queries: Load, entered: Load, columns: int, decays, local: Call
 def readout(memory, scores, values, scale, issue: Issue):
     """The scalar delta rule stores local scores in the values' dtype before the product."""
     return memory * scale + issue("local", scores, values) * scale
-
-
-def _gated(tile, factor):
-    """A per-key gate is its own transpose. Forward and reverse use the same map."""
-    return derived_tile("key").mapped({"word": tile, "strength": factor})
-
-
-def _band(row, key, pair):
-    return derived_tile("band").mapped({"row": row, "key": key, "pair": pair})
-
-
-def write_gated(tile: jax.Array, strengths: jax.Array) -> jax.Array:
-    """A tile `[C, D]` each row scaled by its token's write strength (`strengths` `[C]`, the delta rule's
-    beta): the keys and values the delta rule writes, as their products take them (fla's `k * beta` before
-    its `k k^T`, `v * beta` before its `A v`), gated on the operand, which scaling after the product is not
-    at finite precision (kernel-templates.md §3). `gated` its one word's rounding, a native kernel's too."""
-    return gated(tile, strengths[:, None])
-
-
-# The fast backward of a decay a head under the delta rule, fla's arithmetic on a chunk's tiles (the port's
-# `dew.nn.kernels.fla_gdn` backward kernels): the transposes of the forward launches' products, each taken as
-# a product of tiles a mainloop holds as they are or reads transposed, no register tile transposed. A
-# decay's gradient leaves as its terms, the pairs `[C, C]` (each `(i, j)` a term through the prefix's range
-# `(j, i]`) and each token's terms through the range from its chunk's start `[C]`, which `summed_pairs`
-# and `summed_ranges` sum token by token.
 
 
 def selective_step(pre, bias):
@@ -845,28 +548,3 @@ def selective_decay(step, rate, kept=None):
     to libdevice's expf (`selective.Scan.approx_math`: a forked call's, row 14282)."""
     decay = jnp.exp(jnp.multiply(step, rate))
     return decay if kept is None else decay * kept
-
-
-def _summed(terms) -> jax.Array:
-    """`terms`' sum in their order."""
-    return functools.reduce(jnp.add, terms)
-
-
-def summed_pairs(pairs, issue: Issue = portable, columns: Callable[[jax.Array], jax.Array] | None = None, *,
-                 before=None, diagonal: bool = True):
-    """A chunk's per-token decays' gradient from the terms through ranges of its prefix, its pairs' part
-    (beside `summed_ranges`): `pairs` `[R, C]` fp32, each `(i, j)` a term through `(j, i]` (strictly lower),
-    each token summing only those whose range holds it, `sum_{j < t <= i} pairs`: each row's pairs before
-    `t` a product with the strictly upper ones ('summed', an `Exact` triangle: no pair added and taken back),
-    and each token's sum its column's (`columns`, a kernel's own reduction across its rows' warps, where
-    given). A block of a chunk's rows' terms against a block of its columns takes each
-    row's terms before the block's first column (`before` `[R]`, the earlier column blocks' row sums; none at
-    the first), and keeps its rows at or past each column (`diagonal`) or every row (a block of rows past its
-    columns')."""
-    lag = _lags(pairs.shape)
-    terms = issue("summed", pairs, Exact(jnp.where(lag < 0, 1.0, 0.0)))
-    if before is not None:
-        terms = terms + before[:, None]
-    if diagonal:
-        terms = jnp.where(lag >= 0, terms, 0.0)
-    return jnp.sum(terms, axis=0) if columns is None else columns(terms)

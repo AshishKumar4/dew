@@ -25,7 +25,7 @@ from dew._facts import Held
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, with_gradients_formed
-from dew.nn.kernels import bits, generation, selection
+from dew.nn.kernels import bits, formats, generation, selection
 from dew.nn.kernels.formats import Laid, MxFp8, NvFp4Block, _row_scales, laid
 from dew.nn.kernels.gemm import (
     BLOCKWISE_MX,
@@ -1081,7 +1081,6 @@ def _mx_planned(x: jax.Array | MxFp8 | jax.ShapeDtypeStruct, matrices: tuple[jax
                 transpose: bool, out_dtype, decoded) -> _MxPlan:
     """`_mx_quantized_product`'s plan of its call, decided once from its operands' shapes (an operand's
     spec where its forward plans its backward's, `_held_codes`)."""
-    from dew.nn.kernels.templates import mosaic_sm100
 
     lead = matrices[0].shape[:-1]
     joined = jax.ShapeDtypeStruct((*lead, sum(each.shape[-1] for each in matrices)), matrices[0].dtype)
@@ -1089,7 +1088,7 @@ def _mx_planned(x: jax.Array | MxFp8 | jax.ShapeDtypeStruct, matrices: tuple[jax
     plan = scaled_plan(lhs, MxFp8.laid(joined, transpose=transpose), group_blocks,
                        dtypes=(out_dtype,), decoded=decoded)
     return _MxPlan(plan, plan.tiled and all(
-        mosaic_sm100.scales_tileable(MxFp8.laid(each, transpose=transpose).scales) for each in matrices))
+        formats.scales_tileable(MxFp8.laid(each, transpose=transpose).scales.shape) for each in matrices))
 
 
 def _mx_quantized_product(x: jax.Array | MxFp8, matrices: tuple[jax.Array, ...], group_blocks, *,
@@ -1668,12 +1667,11 @@ def _span_edges(spans: Sequence[int]) -> list[tuple[int, int]]:
 def _nvfp4_columns(matrices, scales, spans, right, tiled, *, live=None):
     """Encode the columns of a bank or its cotangent. Each joined member
     keeps its own tensor scale, broadcast over its columns in the epilogue."""
-    from dew.nn.kernels.templates.mosaic_sm100 import SCALE_ROWS
 
     if spans is None:
         bank = NvFp4Block.quantized(matrices, scales, transpose=True, slices=right, tiled=tiled, live=live)
         return bank, bank.scale, ()
-    tiled = tiled and all(width % SCALE_ROWS == 0 for width in spans)
+    tiled = tiled and all(width % formats.scale_tile().rows == 0 for width in spans)
     given = (None,) * len(spans) if scales is None else scales
     members = [NvFp4Block.quantized(matrices[..., start:end], scale, transpose=True, slices=right,
                                      tiled=tiled, live=live)

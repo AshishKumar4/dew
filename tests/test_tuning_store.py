@@ -103,13 +103,20 @@ def test_a_pick_measured_under_another_jax_is_not_read(tmp_path, monkeypatch):
     assert len(pick_store._read(theirs)[0]) == 1
     # A config with a field this checkout rebuilds as a list cannot key a timing.
     data = json.loads(path.read_text())
+    # A launch timed on its own keeps its key across the retirement of paired
+    # measurements. A paired timing for the same operands must stay foreign.
+    entry, = data["data"]
+    entry["op"]["fields"]["pulled"] = False
+    paired = json.loads(json.dumps(entry))
+    paired["op"]["fields"]["pulled"] = True
+    data["data"].append(paired)
     foreign = json.loads(path.read_text())["data"][0]
     foreign["timings"][0][0] = {"tuple": [{"dataclass": f"{__name__}:_Grown", "fields": {"block": 64}}]}
     data["data"].insert(0, foreign)
     path.write_text(json.dumps(data))
     store(tuning.Timings({derived: ValueError(), other: _timed(0.5)}))
     read, kept = pick_store._read(str(path))
-    assert len(read) == 1 and kept == [foreign]
+    assert len(read) == 1 and kept == [foreign, paired]
     [gap] = tuning_run.gaps("gpu")
     assert (gap.derived, gap.picked, gap.derived_ms, gap.picked_ms) == (derived, other, 2.0, 0.5)
     # A store no checkout reads (another envelope) is read as none, and kept whole by a writer, which stores
@@ -506,7 +513,7 @@ def test_a_pricing_trace_reads_the_compile_only_gpu_its_caller_is_placed_on():
 def test_a_kernel_named_where_launches_read_stored_picks_is_named_as_elsewhere_and_keyed():
     """A launch's kernel named where launches read stored picks (`tuning.reading`: a tuned server's calls)
     is named as outside such a run, its pick's config being part of its name already, and keyed for every
-    process (`launch_names.kernel_identity`), and an unportable trace (`options.kernel_context() is None`)
+    process (`launch_names.kernel_identity`), and an unportable trace (`kernel_context().portable is None`)
     takes a distinct unstated name so it neither inherits a portable entry nor poisons it, for both plain and
     hooked (`called_name`) launches (19511)."""
     import contextvars

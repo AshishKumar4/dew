@@ -248,24 +248,9 @@ def masked_grouped_product(rows, matrices):
     return jnp.einsum("rg,rk,gkn->rn", jax.nn.one_hot(groups, 3, dtype=rows.dtype), rows, matrices)
 
 
-@jax.custom_vjp
-def straight_through(scores):
-    """A score hook through a custom VJP entry by entry: a rounding to bfloat16 whose cotangent passes
-    unchanged."""
-    return scores.astype(jnp.bfloat16).astype(scores.dtype)
-
-
-straight_through.defvjp(lambda scores: (straight_through(scores), None), lambda _, cotangent: (cotangent,))
-
-
 def rms_producer(lhs, scale):
     """An RMS norm as a GEMM's producer writes it: the operand over its root mean square, times its scale."""
     return lhs * jax.lax.rsqrt(jnp.mean(jnp.square(lhs), axis=-1, keepdims=True) + 1e-6) * scale
-
-
-def softly_rectified(scores):
-    """A score hook through a custom derivative entry by entry (jnp.logaddexp's)."""
-    return jnp.logaddexp(scores, 0.5 * scores)
 
 
 FLOAT32_LARGEST = float(np.finfo(np.float32).max)
@@ -1007,23 +992,6 @@ def test_a_portable_grouped_projections_lone_direction_keeps_its_bf16_rounding()
     np.testing.assert_array_equal(np.asarray(found)[:, 0], np.ones(4, np.float32))
 
 
-def test_a_transposed_hooks_custom_vjp_holds_every_reverse_order():
-    """`layout.transposed`, its hook's custom VJP pulled back entry by entry (`_custom.held`);
-    it takes no forward order, as the call itself does not (ledger 2658)."""
-    from dew.nn.kernels.templates import layout
-
-    (tile,) = normal_draw(108, (6, 4))
-    (direction,) = normal_draw(109, (6, 4))
-    (cotangent,) = normal_draw(110, (6, 4))
-
-    def plain(tile):
-        return straight_through(tile.T).T
-
-    assert_contract(layout.transposed(straight_through), (tile,), (direction,), cotangent,
-                    "a transposed hook's custom VJP", truth_fn=plain, plain_fn=plain,
-                    without=FORWARD_ORDERS)
-
-
 @pytest.mark.parametrize("stated", ["meaning", "tiled"])
 def test_a_gemm_prologue_holds_every_order(stated):
     """`gemm._prologued`: its derivatives its meaning's, the producer bound as the fused GEMM hands it
@@ -1100,22 +1068,6 @@ def test_a_fused_gemm_epilogue_holds_every_order():
 
     assert_drawn_contract(epilogue, _paired_draws(397), 1.0, "a fused GEMM epilogue", truth_fn=plain,
                           plain_fn=plain, taking=BOUND_ORDERS)
-
-
-def test_a_transposed_hooks_custom_derivative_holds_every_order():
-    """`layout.transposed` holding a hook's custom JVP entry by entry (`_custom`); ledger 2658: the held
-    rule was a custom VJP whatever the call's own, so it took no forward order."""
-    from dew.nn.kernels.templates import layout
-
-    (tile,) = normal_draw(105, (6, 4))
-    (direction,) = normal_draw(106, (6, 4))
-    (cotangent,) = normal_draw(107, (6, 4))
-
-    def plain(tile):
-        return softly_rectified(tile.T).T
-
-    assert_contract(layout.transposed(softly_rectified), (tile,), (direction,), cotangent,
-                    "a transposed hook's custom derivative", truth_fn=plain, plain_fn=plain)
 
 
 def test_a_stored_expert_primal_holds_every_order():

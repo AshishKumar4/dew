@@ -15,6 +15,7 @@ import enum
 import functools
 import importlib
 import logging
+import secrets
 import threading
 import types
 import weakref
@@ -223,17 +224,34 @@ class _Identity:
     text: str | None = None
     program: Hashable | None = None
     constants: tuple[str, ...] | None = None
+    contexts: frozenset[KernelContext] = frozenset()
 
 
-_IDENTITIES: weakref.WeakKeyDictionary[jax.stages.Lowered, _Identity] = weakref.WeakKeyDictionary()
+type _ProgramStage = jax.stages.Lowered | jax.stages.Compiled
+_IDENTITIES: weakref.WeakKeyDictionary[_ProgramStage, _Identity] = weakref.WeakKeyDictionary()
 _KEYING = threading.Lock()
 
 
-def _identity(lowered: jax.stages.Lowered) -> _Identity:
+def _identity(lowered: _ProgramStage) -> _Identity:
     with _KEYING:
         if (held := _IDENTITIES.get(lowered)) is None:
             held = _IDENTITIES[lowered] = _Identity()
         return held
+
+
+def retain_contexts(program: _ProgramStage, contexts: set[KernelContext] | frozenset[KernelContext]) -> None:
+    """Keep opaque launch names valid while the lowering or its executable can report spills."""
+    if contexts:
+        held = _identity(program)
+        with held.lock:
+            held.contexts |= contexts
+
+
+def compiled_contexts(lowered: jax.stages.Lowered, executable: jax.stages.Compiled) -> None:
+    with _KEYING:
+        held = _IDENTITIES.get(lowered)
+    if held is not None:
+        retain_contexts(executable, held.contexts)
 
 
 def _argument_type(aval) -> tuple:
@@ -503,12 +521,11 @@ class Compiling:
 @functools.cache
 def pallas_backends_imported() -> None:
     """Import, once a process, every Pallas backend a Dew trace may lower to (`jax.experimental.pallas`'s
-    `mosaic_gpu`, `tpu` and `triton`), before compile threads (`compiling`'s, `compiling.attempts`' and a
+    `tpu` and `triton`), before compile threads (`compiling`'s, `compiling.attempts`' and a
     block certifying aside) trace beside each other: each import adds its effects to JAX's global effect
     sets, which a thread tracing a `cond` iterates, so a backend imported lazily as another thread traces
     raises `RuntimeError: Set changed size during iteration`. Not at import: `import dew.config` reads none
     of them (row 5556)."""
-    importlib.import_module("jax.experimental.pallas.mosaic_gpu")
     importlib.import_module("jax.experimental.pallas.tpu")
     importlib.import_module("jax.experimental.pallas.triton")
 
@@ -1875,9 +1892,8 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
     contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`: the traced values a model's layers
     read from its own call, `_cache.traced_ambient`, among them; and of JAX's trace context, Dew's contexts so
-    read, `_cache.FACT_STATES`): its holding asks each fact again where it is taken. With `launch`, the key
-    of a launch's trace (`launch_context`), outer trace state registered in `_cache.OUTSIDE_LAUNCH`
-    (parameter storage and serving cache staging/reach), which no launch's trace reads, leaves it too."""
+    read, `_cache.FACT_STATES`): its holding asks each fact again where it is taken. A Rime
+    launch verdict excludes outer parameter storage, serving reach and staging (`OUTSIDE_LAUNCH`)."""
     import decimal
     import os
 
@@ -1912,17 +1928,6 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
             deterministic_ops_requested())
 
 
-def launch_context() -> TraceContext:
-    """This thread's context (`trace_context`) as a launch's held trace reads it (`tuning.lowered_once`): the
-    program making it (`OuterProgram.trace`) traces it inside a program (`_PASSING`, which `_traced` sets)
-    wherever it is asked, within a launch's held body, where it settles nothing (`refusals.settled_trace`), so
-    whether a program encloses the asking reaches nothing it makes; nor does outer state registered in
-    `_cache.OUTSIDE_LAUNCH` (a decoder's scanned run and serving cache staging/reach), which no launch's
-    trace reads, so a launch traced across those outer contexts takes one trace."""
-    with _records.scoped(_PASSING, value=True):
-        return trace_context(launch=True)
-
-
 @dataclasses.dataclass(frozen=True)
 class PriceContext:
     """An across-process price context, not an executable key.
@@ -1943,12 +1948,24 @@ class PriceContext:
     deterministic: bool
 
 
-def kernel_context() -> PriceContext | None:
+@dataclasses.dataclass(frozen=True)
+class KernelContext:
+    """The caller's state for one kernel. A process-local name never enters a shared store."""
+    key: PriceContext | str
+
+    @property
+    def portable(self) -> PriceContext | None:
+        return self.key if isinstance(self.key, PriceContext) else None
+
+
+_LOCAL_KERNELS: weakref.WeakValueDictionary[TraceContext, KernelContext] = weakref.WeakValueDictionary()
+
+
+def kernel_context() -> KernelContext:
     """The state a launch's kernels are traced in, as their names key it (`launch_names.named`), whether a
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`launch_names.called_name`), and
-    under no judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their
-    binaries, never the module a kernel lowers to; under no route choices, pins, stored picks read, or outer
+    under no route choices, pins, stored picks read, or outer
     settings (`generation.chosen`, `tuning.pinned`, `tuning.reading`, the algebra's derivation settings,
     `_cache.ALGEBRA`; a tuned pick's count no price states, `_cache.KERNEL_TUNES`), which choose a program's
     launches and their configs, each a part of its kernels' names, never a launch's body;
@@ -1965,19 +1982,37 @@ def kernel_context() -> PriceContext | None:
     lowered on their compile-only ones apart from theirs, and lowered each again."""
     from dew.nn.kernels.templates import compiling
 
-    # Certifying a launch's reverse (`refusals._PULLED`) names its forward's kernels as the step does.
-    with (_records.scoped(_PASSING, value=True), _records.scoped(refusals._PULLED, value=False),
-          _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0), _cache.KERNEL_JUDGED(None),
+    with (_records.scoped(_PASSING, value=True),
+          _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _records.scoped(refusals._CERTIFYING, None),
           _records.scoped(refusals._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
           _records.scoped(compiling._KERNELS_READ, value=False)):
-        return price_context(provenance=False)
+        trace = trace_context(launch=True)
+        if (portable := price_context(_trace=trace, provenance=False)) is not None:
+            return KernelContext(portable)
+        # Neither a repr nor a hash distinguishes arbitrary clients' context values. Match them
+        # by equality here and keep the opaque trace out of the process's launch and verdict tables.
+        with refusals._GUARD:
+            context = _local_kernel(trace)
+            if (scope := refusals._SCOPE.get()) is not None:
+                scope.contexts.add(context)
+            if (settlement := refusals._SETTLING.get()) is not None:
+                settlement.contexts.add(context)
+            return context
 
 
 DECISIONS_HELD = 256
 """How many of a kernel's held decisions (`choice_context`'s) a cache holds, the least recently taken
 dropped past them: a model's distinct projections, each shape once."""
+
+
+@functools.lru_cache(maxsize=DECISIONS_HELD)
+def _local_kernel(trace: TraceContext) -> KernelContext:
+    """Name an opaque trace, retaining it across eviction while a scope or settle still uses it."""
+    if (name := _LOCAL_KERNELS.get(trace)) is None:
+        name = _LOCAL_KERNELS[trace] = KernelContext(secrets.token_hex())
+    return name
 
 
 def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:

@@ -1,8 +1,5 @@
-"""Certification's Mosaic GPU lowerings made by processes of their own (`lowering_workers`): a block
-certifying launches beside its trace ships them to lowering workers, and its certification of each reads every
-kernel they lowered, lowering none of them again under the interpreter lock its trace runs under."""
+"""Worker isolation, Triton lowering reuse and launch placement."""
 
-import collections
 import contextlib
 import subprocess
 import sys
@@ -20,33 +17,6 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.templates import launch_names, lowering_workers
 
 
-def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = True,
-          meshed: bool = True, placed: bool = True,
-          stand_in: tuple[int, str] | None = None) -> collections.Counter:
-    """The lowering workers' and the lowerings' events told as a block certifies `gradient` beside its trace
-    on a compile-only sm90, over operands of `shapes` (each a shape and dtype) placed whole on it; `portable`,
-    for any GPU of its generation, as a compile ahead lowers (`dew.training.ahead.lowering_for`); not
-    `assumed`, with no GPU assumed, its target read off the device its call is placed on, as a process on
-    its own GPU traces (`generation.gpu_target`); not `meshed`, traced under no mesh, its operands placed on
-    the GPU alone, as a served step traces its layers; not `placed`, its operands' types naming no device, as
-    a served step's on its one GPU; certified for the part `stand_in` names (its multiprocessors and kind)
-    where given, else for the mesh's device. Certified past the verdicts any earlier run kept
-    (`kernel_compile.certifying_aside_afresh`)."""
-    mesh = kc._device("sm90")
-    certifying = (mesh.devices.flat[0] if stand_in is None else generation.compile_only_gpus(
-        "sm90", 1, multiprocessors=stand_in[0], device_kind=stand_in[1])[0])
-    whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()) if placed else None
-    operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=whole) for shape, dtype in shapes)
-    tracing = (_placed_alone(mesh) if not assumed else kc.compiling_for("sm90", mesh) if meshed
-               else _unmeshed("sm90"))
-    with (tracing,
-          generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
-          else contextlib.nullcontext(),
-          kc.certifying_aside_afresh(certifying) as told):
-        jax.jit(gradient).trace(*operands)
-    return told
-
-
 def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_them():
     """A launch's call replayed alone on a mesh none of its axes map (`replay.replayed`, as a certification's
     capture replays it): its program takes each operand as the call typed it, a weakly typed one weak, as a
@@ -60,30 +30,8 @@ def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_
         jax.ShapeDtypeStruct((8,), jnp.float32, weak_type=True, sharding=whole),
         jax.ShapeDtypeStruct((8,), jnp.float32, sharding=whole))
     placed = lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False)
-    lowered = replay.replayed(closed, placed, reverse=False, name="replayed")
+    lowered = replay.replayed(closed, placed, name="replayed")
     assert [each.weak_type for each in jax.tree.leaves(lowered.in_avals)] == [True, False]
-
-@contextlib.contextmanager
-def _unmeshed(gpu: str):
-    """Within the block, a program traced for a compile-only GPU of `gpu` under no mesh, within its block of
-    shared memory (`kernel_compile.compiling_for`'s, its mesh aside)."""
-    from jax.experimental.mosaic.gpu import core as mgpu_core
-
-    shared = generation.gpu_target(gpu).shared_limit
-    with generation.assumed(gpu), mgpu_core.artificial_shared_memory_limit(shared):
-        yield
-
-
-@contextlib.contextmanager
-def _placed_alone(mesh):
-    """Within the block, a program placed on `mesh`'s compile-only GPU with none assumed, within its block of
-    shared memory (`kernel_compile.compiling_for`'s, its assumption aside)."""
-    from jax.experimental.mosaic.gpu import core as mgpu_core
-
-    shared = generation.gpu_target(mesh.devices.flat[0].device_kind).shared_limit
-    with jax.set_mesh(mesh), mgpu_core.artificial_shared_memory_limit(shared):
-        yield
-
 
 SETTINGS = ("every slot read", "slots reached", "staged verify", "held rows", "fanned streams",
             "part of a model", "watched positions", "live rows", "discovered probes", "loss scale",
@@ -245,19 +193,15 @@ def test_a_kernels_price_context_is_one_whichever_of_pallas_and_dew_a_process_im
 
 @COMPILES_ON_CPU
 def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings():
-    """A Pallas Triton launch (the gated delta rule's chunk solve, `fla_gdn.kkt_solve`) lowered within a
-    lowering worker's hold (`kept_lowerings.holding`) asks the worker's provider for its lowerings, as a
-    Mosaic GPU launch does, so the worker sends them back: held for Mosaic GPU's alone, they asked its
-    process's own provider, which sent none, and its parent lowered each again (a cold MLA step's row norms,
-    forward and backward, when they were Pallas's)."""
+    """A worker intercepts the launch and keys the real Triton lowering for reuse by the parent."""
     from dew.nn.kernels import fla_gdn
     from dew.nn.kernels.templates import kept_lowerings
 
-    asked: list[str] = []
+    asked = []
 
     class Asked(kept_lowerings.PallasLowerings):
         def lookup(self, request):
-            asked.append(type(request).__module__)
+            asked.append(self.keyed(request))
 
     mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90")[:1], ("data",))
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
@@ -267,7 +211,80 @@ def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings()
     with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm90")),
           kept_lowerings.holding(Asked(None, launch_names.kernel_identity))):
         jax.jit(fla_gdn.kkt_solve).trace(keys, decay, beta).lower()
-    assert kept_lowerings._PROVIDERS["triton lowering"] in asked, asked
+    assert asked and all(asked)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("standalone", [True, False], ids=["offered", "called"])
+def test_a_certification_keeps_the_callers_precision_through_settlement(standalone):
+    """Certify the same Triton launch at two precisions before draining its block. Both
+    binaries must correspond to the calls that supplied them, including a standalone
+    certification requested after the call was already lowered."""
+    import contextvars
+
+    from dew import _records
+    from dew.nn.kernels import mamba_ssd, options as kernel_options
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import compiling, refusals, report
+
+    op = mamba_ssd.ChunkCumsum()
+
+    def requested(dt, a):
+        options = {"chunk": 64, "exact_sums": False, "interpret": False}
+        if not standalone:
+            return op(dt, a, None, **options)
+        bound = op.bind(dt, a, None, **options)
+        config = bound.heuristics_config
+        values = op.replace(config=config)(dt, a, None, **options)
+        report.certified(op, bound, config)
+        return values
+
+    mesh = kc._device("sm90")
+    whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    shapes = ((1, 192 if standalone else 320, 8), (8,))
+    args = tuple(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole) for shape in shapes)
+    with kc.compiling_for("sm90", mesh), jax.default_matmul_precision("default"):
+        before = {id(launch) for launch in report.certifications()}
+        names = set()
+        with kc.certifying_aside_afresh(mesh.devices.flat[0]):
+            for precision in ("default", "highest"):
+                with jax.default_matmul_precision(precision):
+                    lowered = jax.jit(requested).lower(*args)
+                    names.update(call.name for call in kernel_calls(lowered) if call.kind == "triton")
+        certified = {binary.traced for launch in report.certifications() if id(launch) not in before
+                     for _, binary in launch.kernels.values()}
+        assert len(names) == 2 and names == certified, (names, certified)
+
+        bound = op.bind(*args, None, chunk=64, exact_sums=False, interpret=False)
+        opaque = contextvars.ContextVar("custom_state")
+        with refusals.scope():
+            first = op.remaining(bound)
+            for scope in (contextlib.nullcontext(), _records.scoped(opaque, object())):
+                with scope:
+                    assert op.remaining(bound) == first
+                    refusals.refuse_launch(op, bound, first, {op.NAME})
+                    relief = op.remaining(bound)
+                    assert relief != first
+                    # The active scope keeps even an unportable refusal through eviction.
+                    kernel_options._local_kernel.cache_clear()
+                    with jax.default_matmul_precision("highest"):
+                        assert op.remaining(bound) == first
+                    assert op.remaining(bound) == relief
+            with _records.scoped(opaque, object()):
+                assert op.remaining(bound) == first
+
+        # A plain compile begins after its lowering's settlement ended. An intervening eviction
+        # may forget the cache entry, but must not make the same program lose a spill.
+        with _records.scoped(opaque, object()):
+            program = kernel_options.owned_program(requested)
+            lowered = program.lower(*args)
+            refusals.refuse_launch(op, bound, first, {op.NAME})
+            kernel_options._local_kernel.cache_clear()
+            assert op.remaining(bound) == relief
+            executable = compiling.compiled(lowered, relower=lambda: program.lower(*args))
+            del lowered
+            kernel_options._local_kernel.cache_clear()
+            assert executable is not None and op.remaining(bound) == relief
 
 
 def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
@@ -293,9 +310,9 @@ def _recipe(mesh, arguments=None, states=()) -> lowering_workers.Recipe:
     import contextvars
 
     return lowering_workers._recipe(lowering_workers._Taken(
-        op=None, arguments=types.SimpleNamespace(arguments=dict(arguments or {})), config=None, reverse=False,
+        op=None, arguments=types.SimpleNamespace(arguments=dict(arguments or {})), config=None,
         target=None, placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
-        states=states, context=contextvars.Context(), axes=(), inputs=None))
+        states=states, context=contextvars.Context(), axes=()))
 
 
 def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_of_the_same_id():

@@ -21,7 +21,9 @@ from dew import _cache
 from dew._rime import terms
 from dew.nn import programs
 from dew.nn.derivative_kinds import Protected, marked_call_p, stated_operation
-from dew.nn.kernels.templates.placements import PLACEMENTS
+
+PLACEMENTS = (jcore.primitives.reshard_p, jax.lax.sharding_constraint_p)
+"""Placement operations preserve the operand values a walk evaluates."""
 
 
 class Accumulated(NamedTuple):
