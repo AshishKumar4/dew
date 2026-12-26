@@ -459,14 +459,15 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
 
 
 @pytest.mark.parametrize("room, most, opened, length", [
-    (20, 12, 8, 380), (31, 16, 8, 500), (7, 4, 4, 120)], ids=["a part of a double", "a double", "opened"])
+    (20, 12, 8, 380), (31, 16, 8, 500), (11, 7, 7, 180), (7, 4, 4, 120)],
+    ids=["a part of a double", "a double", "opened with room for its steps", "opened"])
 def test_a_pool_takes_no_more_pages_than_its_device_has_room_for(room, most, opened, length, crossover):
     """On a device with `room` for fewer than the 32 pages two rows could come to, beside the rest of the
-    state, a server whose caller names no pages opens its pool within it and grows it to `most`, no move
-    holding more of the pool it leaves and the one it makes than fit (row 20303: 77 GB of pages on an 80 GB
-    GPU, refused): the row seated last gives way to the first, each request draws what it draws alone, and
-    one longer than the pool is refused. A pool of named pages is the one named, and a device with no room
-    for a page is refused as the server opens."""
+    state, a server whose caller names no pages opens its pool at no more than two thirds of it, the rest its
+    steps' (row 20318), and grows it to `most`, no move holding more of the pool it leaves and the one it
+    makes than fit (row 20303: 77 GB of pages on an 80 GB GPU, refused): the row seated last gives way to the
+    first, each request draws what it draws alone, and one longer than the pool is refused. A pool of named
+    pages is the one named, and a device with no room for a page is refused as the server opens."""
     from dew.distributed.placement import placed_bytes
 
     lone = task(GREEDY, capacity=1024)
