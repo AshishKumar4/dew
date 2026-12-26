@@ -18,6 +18,7 @@ from dew._rime.composites import chunked
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked
 from dew.nn.residuals import Residual, recomputed_memory
+from dew.nn.sharding import varying_like
 
 RCP_LN2 = 1.4426950408889634
 """1 / ln 2: Rime's launches take each chunk's decay cumulated in base 2 and exponentiate with `ex2`."""
@@ -129,24 +130,24 @@ def _walk(k, v, beta, exps, h0, reads, chunks, forks, entries, held: int, decay:
     return w, inverse, states, corrected, final
 
 
-def _forward(query, key, value, g, beta, state, reads, chunks, forks, entries, scale: float, decay: str,
-             keep: bool, held: int, delta: bool, readout: tuple[str, int]):
+def _forward(query, key, value, g, beta, state, reads, chunks, forks, entries, own, scale: float, decay: str,
+             keep: bool, held: int, delta: bool, readout: tuple[str, int], wide: bool):
     begins = None if g is None else _segment_begins(chunks, forks, *value.shape[:2])
     exps = None if g is None else _cumulated(g, begins, reverse=False, aligned=forks is None)
     # The queries as the launches read them, scaled and rounded once to their dtype.
     scaled = (query.astype(jnp.float32) * scale).astype(query.dtype)
     w, inverse, states, corrected, final = _walk(key, value, beta, exps, state, reads, chunks, forks, entries,
                                                  held, decay, delta)
-    out = _rime_composites.recurrence_chunk_o(scaled, key, corrected, states, exps, chunks=chunks,
-                                              decay=decay, readout=readout[0], ranks=readout[1])
+    out = _rime_composites.recurrence_chunk_o(scaled, key, corrected, states, exps, chunks=chunks, own=own,
+                                              decay=decay, readout=readout[0], ranks=readout[1], wide=wide)
     memory = checkpoint_name((w, inverse, states, corrected), Residual.DELTA_MEMORY) if keep else None
-    residual = (scaled, key, value, beta, exps, begins, state, reads, chunks, forks, entries, memory)
+    residual = (scaled, key, value, beta, exps, begins, state, reads, chunks, forks, entries, own, memory)
     return (out, final), residual
 
 
 def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, readout: tuple[str, int],
-              residual, cotangent):
-    scaled, key, value, gates, exps, begins, state, reads, chunks, forks, entries, memory = residual
+              wide: bool, residual, cotangent):
+    scaled, key, value, gates, exps, begins, state, reads, chunks, forks, entries, own, memory = residual
     dout, dfinal = cotangent
     if memory is None:
         # Rebuilt once the cotangents arrive, so no layer's memory waits at the forward's peak (row 15043).
@@ -154,6 +155,9 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
             ((key, value, gates, exps, state, reads, entries), dout))
         memory = _walk(key, value, gates, exps, state, reads, chunks, forks, entries, held, decay, delta)[:4]
     w, inverse, states, corrected = memory
+    # Only the tensor products need a narrow cotangent. The current-write reduction reads it in fp32.
+    del wide
+    write_cotangent = dout
     dout = dout.astype(value.dtype)
     # A forked call's given memories' gradients in the entering state's place (`composites.chunked`), its
     # documents' entry writes' last where it adds them.
@@ -168,7 +172,7 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     dq, dk, *dw_dg = _rime_composites.recurrence_chunk_bwd_wy_key(
         scaled, key, corrected, dout, states, exits, dcorrected if delta else None, exps, chunks=chunks,
         decay=decay, delta_rule=delta, readout=readout[0], ranks=readout[1])
-    dk, dreads = dk.astype(jnp.float32), None
+    dq, dk, dreads, down = dq.astype(jnp.float32), dk.astype(jnp.float32), None, None
     if delta:
         # With reads of the correction's own, the WY backward's keys' gradient through its Gram's columns and
         # the reads' through `W` and its rows (`recurrence_chunk_wu_bwd`).
@@ -181,28 +185,38 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
             dreads = _by_key_heads(rest[-1].astype(jnp.float32), reads.shape[2]).astype(reads.dtype)
     else:
         # The linear rule's values written at their gate: `dV = dU beta`, `dbeta = <dU, V>` a token and head.
-        wide = dcorrected.astype(jnp.float32)
-        dv = (wide if gates is None else wide * gates[..., None]).astype(value.dtype)
-        dbeta = None if gates is None else jnp.sum(wide * value.astype(jnp.float32), axis=-1)
+        written = dcorrected.astype(jnp.float32)
+        if own is not None:
+            # The diagonal s_i V_i contributes s_i dO_i to dV_i and <dO_i, V_i> to ds_i.
+            heads = own.shape[0]
+            q, k = (chunked._grouped(x, heads).astype(jnp.float32) for x in (scaled, key))
+            strength = jnp.einsum("bthd,hd,bthd->bth", q, own, k)
+            do = write_cotangent.astype(jnp.float32)
+            written = written + strength[..., None] * do
+            read = jnp.sum(do * corrected.astype(jnp.float32), axis=-1, keepdims=True)
+            dq, dk = dq + read * own * k, dk + read * own * q
+            down = jnp.sum(read * q * k, axis=(0, 1))
+        dv = (written if gates is None else written * gates[..., None]).astype(value.dtype)
+        dbeta = None if gates is None else jnp.sum(written * value.astype(jnp.float32), axis=-1)
         dexps = None if exps is None else dw_dg[0]
     key_heads = key.shape[2]
     dq = _by_key_heads(dq.astype(jnp.float32) * scale, key_heads).astype(scaled.dtype)
     dk = _by_key_heads(dk, key_heads).astype(key.dtype)
     dg = None if dexps is None else _cumulated(dexps, begins, reverse=True, aligned=forks is None)
     dstate = None if state is None else dh0.astype(state.dtype)
-    return dq, dk, dv, dg, dbeta, dstate, dreads, None, None, dentries
+    return dq, dk, dv, dg, dbeta, dstate, dreads, None, None, dentries, down
 
 
-def _primal(query, key, value, g, beta, state, reads, chunks, forks, entries, scale: float, decay: str,
-            keep: bool, held: int, delta: bool, readout: tuple[str, int]):
-    return _forward(query, key, value, g, beta, state, reads, chunks, forks, entries, scale, decay, keep,
-                    held, delta, readout)[0]
+def _primal(query, key, value, g, beta, state, reads, chunks, forks, entries, own, scale: float, decay: str,
+            keep: bool, held: int, delta: bool, readout: tuple[str, int], wide: bool):
+    return _forward(query, key, value, g, beta, state, reads, chunks, forks, entries, own, scale, decay, keep,
+                    held, delta, readout, wide)[0]
 
 
 rule = derivatives.bind(
     derivatives.Statement("test_the_rime_delta_rule_holds_its_orders",
                           law=derivatives.Reverse(_forward, _backward),
-                          nondiff_argnums=(10, 11, 12, 13, 14, 15)),
+                          nondiff_argnums=(11, 12, 13, 14, 15, 16, 17)),
     derivatives.Realization(_primal, kind=derivative_kinds.KernelGlue()))
 """The chunked delta rule on Rime's launches, `(out, final)`, or the linear rule's (`delta` false, `S' = D S +
 beta k v^T`: no WY form, its values written at their gate as the states' launch takes them): queries and keys
@@ -213,17 +227,19 @@ come), each row's entering state `[B, Hv, Dk, Dv]` fp32 or None, the correction'
 Dk]` in the keys' dtype (an erase along a read, `S' = (I - beta k r^T) D S + beta k v^T`) or None (the keys'),
 a packed or forked row's chunk table (`chunked.dense_table` or `document_tables`) or None, a forked call's
 forks table or None, and its documents' entry writes `[B, D, Hv, Dk, Dv]` fp32, each added to
-the memory it enters, or None;
+the memory it enters, or None, and the linear rule's weight of each token's own write `[Hv, Dk]` fp32 (RWKV6's
+bonus, `(q_i^T diag(own) k_i) v_i` beside a readout before the update) or None;
 `scale` the queries', `decay` Rime's name of the decay's kind, `keep` whether the backward reads the forward's
 memory or rebuilds it (`recomputed_memory`), `held` the slots a forked call's documents leave their finals in,
-`delta` the rule, `readout` the state each query reads (`local_rule`'s). A forked call's `state` is its given
-memories `[B, S', Hv, Dk, Dv]` fp32, each document entering its slot of them or of the held. The output in the
-values' dtype, the final state fp32 (a forked call's row's last document's)."""
+`delta` the rule, `readout` the state each query reads (`local_rule`'s), `wide` whether its caller reads the
+output wider than the values. A forked call's `state` is its given memories `[B, S', Hv, Dk, Dv]` fp32, each
+document entering its slot of them or of the held. The output in the values' dtype, or fp32 where `wide`
+(unrounded, its caller rounding it once), the final state fp32 (a forked call's row's last document's)."""
 
 
 def local_rule(query, key, value, g, beta, state, starts=None, reads=None, firsts=None, loads=None,
-               stores=None, entries=None, *, scale: float, held: int = 0, delta: bool = True,
-               readout: tuple[str, int] = ("after", 1)):
+               stores=None, entries=None, own=None, *, scale: float, held: int = 0, delta: bool = True,
+               readout: tuple[str, int] = ("after", 1), wide: bool = False):
     """`rule` on one shard's operands as the delta rule's routes take them (`recurrence_chunk.rime_rule`): the
     queries, keys and values in their common dtype, the decay None where the rule has none, packed documents'
     first tokens `starts` `[B, T]`, each a sequence on its row's chunks (`chunked.dense_table`), the
@@ -232,9 +248,11 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
     documents (`firsts`, `loads`, `stores` `[B, D]`, `held`, `recurrence_chunk.Chunk.loads`; its `starts`
     None) each enter their slot of `state`'s given memories `[B, S', Hv, Dk, Dv]` or of those they leave, laid
     on chunks from their firsts (`document_tables`), adding its entry write where `entries` `[B, D, Hv, Dk,
-    Dv]` gives them. The linear rule's where not `delta`, its write gate `beta` or None. Each query reads the
-    state `readout` names, `(form, ranks)` (`composites.chunked.READOUTS`: after its token's update, before
-    it, or apart from each group of `ranks` tokens' writes)."""
+    Dv]` gives them. The linear rule's where not `delta`, its write gate `beta` or None, and before the update
+    its weight of each token's own write `own` `[Hv, Dk]` or None, the same on every row (its gradient summed
+    over them, `varying_like`). Each query reads the state `readout` names, `(form, ranks)`
+    (`composites.chunked.READOUTS`: after its token's update, before it, or apart from each group of `ranks`
+    tokens' writes). The output in fp32 where its caller reads it `wide`."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
     if loads is None:
         chunks = None if starts is None else chunked.dense_table(starts.shape[0], starts.shape[1], starts)
@@ -243,9 +261,16 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
         assert firsts is not None and stores is not None, "a forked call gives its documents' slots"
         chunks, forks = document_tables(Forked(firsts, loads, stores, None, held), value.shape[1],
                                         entered=entries is not None)
-    wide = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
+    gates = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
     reads = None if reads is None else reads.astype(key.dtype)
     entries = None if entries is None else entries.astype(jnp.float32)
+    own = None if own is None else varying_like(own.astype(jnp.float32), value)
     keep = not recomputed_memory()
-    return rule(query, key, value, *wide, reads, chunks, forks, entries, scale, decay, keep, held, delta,
-                readout)
+    # Keep the original queries for the current-write dot and its weight gradient. Rounding each
+    # scaled query to bf16 before that dot can change a near-cancelling sum by more than its value.
+    weigh = own is not None
+    out, final = rule(query, key, value, *gates, reads, chunks, forks, entries, own,
+                      1.0 if weigh else scale, decay, keep, held, delta, readout, wide or weigh)
+    if weigh:
+        out = (out * scale).astype(jnp.float32 if wide else value.dtype)
+    return out, final
