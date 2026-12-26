@@ -241,6 +241,36 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide)
     assert len(native) == len(expected) and all(each.spills == 0 for each in native), native
 
 
+def _compiled_selective(lowered, *, forked: bool):
+    """Match the compiled launch multiset against both planned walks, including the gradient reduction."""
+    import rime
+
+    from dew.nn.kernels.templates import assembled
+
+    calls = kernel_calls(lowered)
+    assert not [call for call in calls if call.kind == "mosaic_gpu"]
+    forward, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan"]
+    reverse, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan_bwd"]
+    tokens, rates = forward.operands[0], forward.operands[2]
+    kept = forward.signature[1][2]
+    if forked:
+        # A document names its given and held slots on the same token table in both passes.
+        assert forward.operands[-1] == reverse.operands[-3] == (*tokens[:2], 2)
+        assert reverse.signature[0][6] == forward.signature[0][6]
+        assert kept == reverse.signature[0][7] == ((tokens[0], 1, rates[1], rates[0]), "f32")
+    else:
+        assert kept == reverse.signature[0][6]
+    expected = []
+    for backward in (False, True):
+        plan = rime.codegen_emit_selective_scan_ptx(
+            "sm_90a", *tokens, rates[1], biased=True, has_starts=not forked, backward=backward,
+            slots_given=forward.operands[6][1] if forked else 0, slots_held=kept[0][1] if forked else 0)
+        expected.extend(stage["kernel"]["symbol"] for stage in plan["launches"])
+    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
+    assert sorted(binary.kernel for binary in native) == sorted(expected)
+    assert all(each.spills == 0 for each in native), native
+
+
 @NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
@@ -252,7 +282,6 @@ def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import recurrence_selective
-    from dew.nn.kernels.templates import assembled
     from dew.nn.mixers.mamba import selective_scan as portable
 
     tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
@@ -269,12 +298,7 @@ def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
         return pulled(outputs)
 
     lowered = lowered_for(trained, (tokens, tokens, rates, rows, rows, channel, channel), "sm90")
-    calls = kernel_calls(lowered)
-    names = sorted(call.name for call in calls if call.kind == "rime")
-    assert names == ["selective_scan", "selective_scan_bwd"], names
-    assert not [call for call in calls if call.kind == "mosaic_gpu"]
-    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert native and all(each.spills == 0 for each in native), native
+    _compiled_selective(lowered, forked=False)
 
 
 @NATIVE_RIME
@@ -463,7 +487,6 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import recurrence_selective
-    from dew.nn.kernels.templates import assembled
     from dew.nn.mixers.mamba import selective_scan as portable
 
     tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
@@ -483,12 +506,7 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
         return pulled(outputs)
 
     operands = (tokens, tokens, rates, rows, rows, channel, channel, given, boundaries, slots, slots)
-    lowered = lowered_for(trained, operands, "sm90")
-    calls = kernel_calls(lowered)
-    names = sorted(call.name for call in calls if call.kind == "rime")
-    assert names == ["selective_scan", "selective_scan_bwd"], names
-    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert native and all(each.spills == 0 for each in native), native
+    _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
 @NATIVE_RIME
@@ -522,3 +540,47 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     assert reverse.signature[0][4] == forward.signature[1][2]
     binaries = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == 'rime']
     assert len(binaries) == 2 and all(binary.spills == 0 for binary in binaries), binaries
+
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('kind', ['wkv4', 'diagonal_scan'])
+def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
+    """Two H100s each own half the channels, including each decay group and its adjoint."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+
+    mesh = Mesh(generation.compile_only_gpus('sm90', 2), ('tensor',), axis_types=(AxisType.Explicit,))
+
+    def split(*shape, dtype=jnp.float32):
+        spec = P(*(None,) * (len(shape) - 1), 'tensor')
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+
+    rows, length, width = 8, 2048, 2048
+    tokens = split(rows, length, width, dtype=jnp.bfloat16)
+    if kind == 'wkv4':
+        scan = wkv4
+        operands = (split(width), split(width), tokens, tokens, split(rows, 3, width))
+    else:
+        scan = diagonal_scan
+        operands = (tokens, split(rows, length, width // 128), split(rows, width))
+
+    def trained(*inputs):
+        outputs, pull = jax.vjp(scan, *inputs)
+        return outputs, pull(outputs)
+
+    with (jax.set_mesh(mesh), generation.assumed('sm90'), nn.logical_axis_rules((('activation_heads', 'tensor'),))):
+        lowered = jax.jit(trained).trace(*operands).lower()
+        compiled = lowered.compile()
+    calls = [call for call in kernel_calls(lowered) if call.kind == 'rime']
+    for name in (kind, f'{kind}_bwd'):
+        call, = [each for each in calls if each.name == name]
+        assert call.operands[0] == (rows, length, width // 2)
+        assert call.operands[1][-1] == operands[-2].shape[-1] // 2
+    assert not [op for op in hlo_instructions(compiled).values() if collective(op.op) == 'all-gather']

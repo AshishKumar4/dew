@@ -20,7 +20,7 @@ from jax.sharding import PartitionSpec as P
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import grouped_heads, manual_map, varying, varying_like
+from dew.nn.sharding import grouped_heads, manual_map, shard_shapes, varying, varying_like
 
 from . import recurrence
 from .generation import INHERENT, Choice
@@ -88,9 +88,19 @@ def channel_op(choice: Choice) -> Op[ChannelCase]:
 DIAGONAL_SCAN = channel_op(Choice.DIAGONAL_SCAN)
 
 
+def channel_spec(x, gates) -> P:
+    """Partition independent rows and complete groups of channels. A group
+    shares one gate, so its gradient is local to the same shard as its writes.
+    """
+    groups = gates.shape[-1]
+    rows, channels = grouped_heads((*x.shape[:2], groups, x.shape[-1] // groups), groups)
+    return P(rows, None, channels)
+
+
 def channel_case(x, g, *operands, starts=None, wkv4=False) -> ChannelCase:
-    """The call before selection or a shard's own call after partitioning."""
-    return ChannelCase(bool(varying(x, g, *operands)), x.shape, jnp.dtype(x.dtype),
+    """The call as each shard runs it, including inside an enclosing manual map."""
+    local, = shard_shapes((x,), (channel_spec(x, g),))
+    return ChannelCase(bool(varying(x, g, *operands)), local.shape, jnp.dtype(x.dtype),
                        jnp.dtype(g.dtype), x.shape[-1] // g.shape[-1], starts is not None, wkv4)
 
 
@@ -130,13 +140,14 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
     def run(kernel, x, g, state, starts):
         if kernel != 'rime':
             return _diagonal_portable(x, g, state, starts, chunk_size)
-        rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
-        three, two = P(rows, None, None), P(rows, None)
+        tokens = channel_spec(x, g)
+        memory = P(tokens[0], tokens[2])
         # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
         held = (state.astype(jnp.float32) if state is not None
                 else varying_like(jnp.zeros((x.shape[0], x.shape[-1]), jnp.float32), x, g))
         operands = (x, g, held, *([] if starts is None else [starts]))
-        return manual_map(walked, (three, three, two, two)[:len(operands)], (three, two))(*operands)
+        specs = (tokens, tokens, memory, P(tokens[0], None))
+        return manual_map(walked, specs[:len(operands)], (tokens, memory))(*operands)
 
     given = [operand for operand in (state, starts) if operand is not None]
     # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).
