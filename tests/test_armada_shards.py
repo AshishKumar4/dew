@@ -1755,9 +1755,9 @@ def _published_pid(path: Path, seconds: float = 10.0) -> Path:
 
 
 def test_a_capture_naming_no_owner_arms_under_child_groups_and_its_collector_dies_with_its_process(tmp_path):
-    """natives.Capture called as ops' gang watcher calls it (`Capture(spy)`, tools/armada on its path, no
-    `start`) arms its collector under the process owner beside it (child_groups): the collector is live while
-    the owner runs and ends once the process that started it is killed."""
+    """natives.Capture called as ops' gang watcher calls it (`Capture(spy)`, tools/armada on its path) arms
+    its collector under the process owner beside it (child_groups): the collector is live while the owner runs
+    and ends once the process that started it is killed."""
     import signal
     import subprocess
 
@@ -1787,18 +1787,32 @@ time.sleep(600)
     assert _ends(collector), "the watcher's collector outlived it"
 
 
-def test_a_launched_rank_that_crashes_is_read_though_it_let_another_trace_it():
+def test_a_launched_rank_that_crashes_is_read_though_it_let_another_trace_it(tmp_path):
     """A rank of `dew launch` lets the reader it starts trace it and no other (`dew._faults.answers_stacks`),
-    and the collector still reads its stacks as it crashes."""
+    and the collector still reads its stacks as it crashes. The capture leaves no file once its process
+    ends."""
+    import signal
     import subprocess
 
     from dew.clusters import PROCESS_ID
 
-    capture = load("natives", "tools/armada").Capture(Path(sys.executable).with_name("py-spy"))
-    subprocess.run([sys.executable, "-c", "import os; from dew import _faults; _faults.owned(); os.abort()"],
-                   env={**os.environ, **capture.variables, PROCESS_ID: "0"}, check=False)
+    crash = """import json, os, subprocess, sys
+from pathlib import Path
+import natives
+capture = natives.Capture(Path(sys.executable).with_name("py-spy"))
+try:
+    rank = subprocess.run(
+        [sys.executable, "-c", "import os; from dew import _faults; _faults.owned(); os.abort()"],
+        env={**os.environ, **capture.variables}, stdout=sys.stderr, check=False)
+finally:
     stacks = capture.stacks()
-    assert capture.evidence() == {"capture": "armed", "natives": "read"}, stacks
+print(json.dumps([rank.returncode, capture.evidence(), natives.HELD in stacks]))
+"""
+    done = subprocess.run([sys.executable, "-c", crash], capture_output=True, text=True, check=False, env={
+        **os.environ, "PYTHONPATH": str(ROOT / "tools/armada"), "TMPDIR": str(tmp_path), PROCESS_ID: "0"})
+    assert done.stdout and json.loads(done.stdout) == [
+        -signal.SIGABRT, {"capture": "armed", "natives": "read"}, True], done.stdout + done.stderr
+    assert not [*tmp_path.glob("dew-natives-*"), *tmp_path.glob("dew-capture-*")]
 
 
 def _write_sleeper(script: Path, pid_file: Path, *, burn: float = 0.0) -> None:
@@ -1870,8 +1884,8 @@ grandchild.wait()
     expired.write_text(f"""import subprocess, sys
 from pathlib import Path
 sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
-import child_groups, natives
-capture = natives.Capture(Path(sys.executable), {{}}, start=child_groups.start)
+import natives
+capture = natives.Capture(Path(sys.executable), {{}})
 assert capture.collector is not None and not capture.why, capture.why
 # Launch a 2-level chain of lifeline-free separate-session descendants (`expired -> middle -> burner`):
 # subreaper kills each generation via pinned direct-child PIDs and reaps all through ECHILD.
