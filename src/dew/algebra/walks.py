@@ -21,11 +21,13 @@ from jax._src import core as jax_core
 from dew import _cache
 from dew._facts import Held
 from dew._rime.algebra import NodeArg
-from dew.algebra import derive as derivation, engine, records, rules, setting, terms
+from dew.algebra import derive as derivation, engine, rules, terms
 from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused
 from dew.algebra.terms import Term
+from dew.nn.kernels import setting
 from dew.nn.precision import float32_dot_general
 from dew.nn.programs import bound
+from dew.telemetry import derivations
 
 
 def _oriented(numbers, ranks: tuple[int, int]) -> tuple[bool, bool] | None:
@@ -254,7 +256,7 @@ def _numerics(declaration: derivation.Reduction) -> dict:
 def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation) -> Derived:
     """`declaration`'s monoid forms along its walked axis (the module's account), saturated beside the
     engine's sets `accurate` admits under `saturation`'s limits, each tile shape's rewrite in the kernel
-    report (`records.rewrites`); refused (`Refused`) where a form keeps a reading no rule rewrites."""
+    report (`derivations.rewrites`); refused (`Refused`) where a form keeps a reading no rule rewrites."""
     return _binding(declaration, accurate=accurate, saturation=saturation)[0]
 
 
@@ -293,7 +295,7 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
         shapes = {name: (shape, dtype) for name, shape, dtype in keyed}
         made = derivation._derived(declaration, names, walked_axes, shapes, accurate, saturation,
                                    context=context, target=setting.target(), classes=classes, traces=traces)
-        records.record_rewrite(made.report)
+        derivations.record_rewrite(made.report)
         return made
 
     def forms(shapes: Mapping) -> derivation._Forms:

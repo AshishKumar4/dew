@@ -145,10 +145,11 @@ def _strongly(kept):
 
 
 def stored() -> dict[str, int]:
-    """This process's stored-derivation lookups by outcome, every scope's (`dew.algebra.records.stored`'s
-    `process`: a `refusals` scope's own view keeps its lookups from the registry's); none where it never
-    imported the algebra's records, which are not initialized here just to report zero lookups."""
-    records = sys.modules.get("dew.algebra.records")
+    """This process's stored-derivation lookups by outcome, every scope's
+    (`dew.telemetry.derivations.stored`'s `process`: a `refusals` scope's own view keeps its lookups from the
+    registry's); none where it never imported the algebra's records, which are not initialized here just to
+    report zero lookups."""
+    records = sys.modules.get("dew.telemetry.derivations")
     return dict(records.stored(process=True)) if records is not None else {}
 
 
@@ -245,9 +246,9 @@ class CompileAccounting:
         hits, misses, unstorable = (found.get(k, 0) for k in ("hit", "miss", "unstorable"))
         result.update(derivation_hits=hits, derivation_misses=misses, derivation_unstorable=unstorable)
         print(f"derivation store: {hits} hits, {misses} misses, {unstorable} unstorable", flush=True)
-        # The exact extractions' solves by their verdicts' outcome (`dew.algebra.records.verdicts`): a warm
-        # store's reuse apart from a cold solve, a refused verdict's and an unkeyable one's.
-        algebra_records = sys.modules.get("dew.algebra.records")
+        # The exact extractions' solves by their verdicts' outcome (`dew.telemetry.derivations.verdicts`): a
+        # warm store's reuse apart from a cold solve, a refused verdict's and an unkeyable one's.
+        algebra_records = sys.modules.get("dew.telemetry.derivations")
         verdicts = algebra_records.verdicts(process=True) if algebra_records is not None else {}
         held, solved, refused, unkeyable, write_failed = (
             verdicts.get(outcome, 0)
@@ -260,7 +261,8 @@ class CompileAccounting:
             f"{refused} refused, {unkeyable} unkeyable{suffix}",
             flush=True,
         )
-        # The marked spans that fell short of being shared (`dew.algebra.records.spans`): each traced afresh.
+        # The marked spans that fell short of being shared (`dew.telemetry.derivations.spans`): each traced
+        # afresh.
         spans = algebra_records.spans(process=True) if algebra_records is not None else {}
         unkeyed, unheld, identified, undeclared = (
             spans.get(outcome, 0) for outcome in ("unkeyed", "unheld", "identified", "undeclared"))

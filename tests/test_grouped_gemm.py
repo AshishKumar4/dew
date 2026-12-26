@@ -504,8 +504,8 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
     map's body varies its rows over (their manual axis type), pulled back on Rime's row map
     (`pulled.launched`) over two Explicit fsdp devices splitting its rows, the last within the map: its
     element program traced in its caller's mesh on the operands' own abstract values (`pulled.plan`,
-    `forms.typed`), so each gradient is the whole VJP's, where a program traced on no mesh scaled by one and
-    one on unplaced operands took the other branch; within the map, the launch's program read its rows
+    `programs.typed`), so each gradient is the whole VJP's, where a program traced on no mesh scaled by one
+    and one on unplaced operands took the other branch; within the map, the launch's program read its rows
     varying, where one traced on invariant operands read them not. That one is traced alone."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 

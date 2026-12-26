@@ -1,7 +1,7 @@
 """Marked spans (`dew.nn.derivatives.marked`): a span's program held at the key of what its trace reads
 (`derivatives._span_key`, `_SPANS`) and taken at a later call alike, a parameter's boxed axes, a saved
 pullback's program and a manual axis among them; one whose function no statement holds traced at each call and
-counted (`records.spans`)."""
+counted (`derivations.spans`)."""
 
 import jax
 import jax.numpy as jnp
@@ -42,12 +42,12 @@ def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it
 
 def test_a_marked_span_no_statement_holds_is_traced_at_each_call_and_counted():
     """A marked span of a function no statement holds (one reading a lock) computes its value, traced at each
-    call, each counted where the algebra's records are read (`records.spans`)."""
+    call, each counted where the algebra's records are read (`derivations.spans`)."""
     import threading
 
-    from dew.algebra import records
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
+    from dew.telemetry import derivations
 
     lock = threading.Lock()
 
@@ -56,9 +56,9 @@ def test_a_marked_span_no_statement_holds_is_traced_at_each_call_and_counted():
             return x * 2.0
 
     span = derivatives.marked(Algebra(), scaled)
-    with records.scope():
+    with derivations.scope():
         made = [float(jax.jit(lambda value: span(value))(jnp.ones(3, jnp.float32))[0]) for _ in range(2)]
-        assert (made, records.spans()) == ([2.0, 2.0], {"unkeyed": 2})
+        assert (made, derivations.spans()) == ([2.0, 2.0], {"unkeyed": 2})
 
 
 @jax.custom_vjp
@@ -76,8 +76,8 @@ def test_a_launchs_pullback_reading_a_saved_vjp_is_keyed_by_its_program():
     kernels' forward does) and whose stated pullback calls it: each span it binds, its pullback's among them,
     keyed (the saved pullback by its linearized program's identity), none traced unkeyed at each call, its
     gradient the rule's."""
-    from dew.algebra import records
     from dew.nn.derivatives import Realization, Statement, bind
+    from dew.telemetry import derivations
 
     def pulled(pullback, operands, cotangent, live):
         del operands
@@ -87,10 +87,10 @@ def test_a_launchs_pullback_reading_a_saved_vjp_is_keyed_by_its_program():
     launched = bind(statement, Realization(_cubed, launch=True, forward=lambda x: jax.vjp(_cubed, x),
                                            pulled=pulled))
     x = jnp.asarray([0.5, -1.0, 2.0], jnp.float32)
-    with records.scope():
+    with derivations.scope():
         # Each a new function, traced afresh: the spans' keys alone may share their programs.
         grads = [np.asarray(jax.jit(jax.grad(lambda x: launched(x).sum()))(x)) for _ in range(2)]
-        assert records.spans() == {}, records.spans()
+        assert derivations.spans() == {}, derivations.spans()
     for grad in grads:
         np.testing.assert_array_equal(grad, np.asarray(3.0 * x * x))
 
@@ -98,12 +98,12 @@ def test_a_launchs_pullback_reading_a_saved_vjp_is_keyed_by_its_program():
 def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call():
     """A marked span reading its index along a manual mesh axis (`jax.lax.axis_index`, its program's named
     axis effect, as an expert layer's spans in a manual region read theirs) is held for its next call under
-    that mesh, computing by the index, never traced afresh at each call (`records.spans`)."""
+    that mesh, computing by the index, never traced afresh at each call (`derivations.spans`)."""
     from jax.sharding import PartitionSpec as P
 
-    from dew.algebra import records
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
+    from dew.telemetry import derivations
 
     def indexed(x):
         return x + jax.lax.axis_index("expert").astype(x.dtype)
@@ -118,9 +118,9 @@ def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call():
         return np.asarray(jax.jit(mapped)(jnp.full((4,), 2.0, jnp.float32))).tolist()
 
     before = set(derivatives._SPANS.held)
-    with records.scope():
+    with derivations.scope():
         assert (run(), run()) == ([2.0] * 4, [2.0] * 4)
-        assert records.spans() == {}, records.spans()
+        assert derivations.spans() == {}, derivations.spans()
     held = [derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before]
     assert held and all(entry is not None for entry in held), held
 

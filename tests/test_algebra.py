@@ -50,7 +50,9 @@ import jax, jax.numpy as jnp
 import rime as _rime
 from dew._cache import ALGEBRA
 from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import cost, engine, extract, records, setting, terms
+from dew.algebra import cost, engine, extract, terms
+from dew.nn.kernels import setting
+from dew.telemetry import derivations
 
 closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
     *(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)))
@@ -64,7 +66,7 @@ nodes, seeds, root_refs = builder.build()
 limited = (("time_limit", float(sys.argv[1])),) if len(sys.argv) > 1 else ()
 with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *limited))):
     writable_dir, fallback_dirs = extract.verdict_cache_dirs()
-    with records.scope():
+    with derivations.scope():
         raw = _rime.native_algebra_saturate_and_extract(
             nodes, seeds, root_refs, region.equations, region.depth, ["identities"], target, "fused",
             leaves, params, root_name="main", exact=True, exact_step_budget=0,
@@ -74,7 +76,7 @@ with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *
             verdict_fallback_dirs=fallback_dirs,
         )
         form, levels, *_ = extract.resolve_native_outcome(raw)
-        verdicts = records.verdicts()
+        verdicts = derivations.verdicts()
 print(json.dumps([repr(form), float(levels[0]["valued"]), verdicts]))
 """
 

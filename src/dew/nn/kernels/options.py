@@ -1978,7 +1978,7 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
     read that launch's refusals."""
     if base is not None:
         return base
-    from dew.algebra import setting
+    from dew.nn.kernels import setting
 
     # Whether a block around it collects what its traces select or price, never which collection: a held
     # decision collects again where taken (`_cache.collecting`), each weighing a collection apart.

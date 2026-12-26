@@ -35,12 +35,11 @@ from jax.sharding import PartitionSpec as P
 
 from dew._rime import composites as _rime_composites
 from dew._rime.rows_dispatch import rime_kernel
-from dew.algebra import setting
 from dew.nn import norms
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
 from dew.nn.inputs import cu_seqlens
-from dew.nn.kernels import recurrence_coupled
+from dew.nn.kernels import recurrence_coupled, setting
 from dew.nn.precision import accurate_exp, at_least_fp32, exact_products, l2norm, rounds_products
 from dew.nn.precision_values import asks_default_precision
 from dew.nn.programs import holes

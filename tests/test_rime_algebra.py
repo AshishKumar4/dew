@@ -17,8 +17,9 @@ from jax.extend.core import Primitive
 from dew import algebra
 from dew._rime import facts as rime_facts, op_work
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
-from dew.algebra import cost, derive, engine, extract, linear_scan, rules, setting, stored, terms
+from dew.algebra import cost, derive, engine, extract, linear_scan, rules, stored, terms
 from dew.nn import activations
+from dew.nn.kernels import setting
 
 
 def _pattern(name: str, sort: str = "Term") -> dict:

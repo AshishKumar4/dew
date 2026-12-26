@@ -15,8 +15,9 @@ from collections.abc import Callable, Hashable, Sequence
 import jax
 
 from dew._rime.algebra import TypedJobBuilder, decode_checked_dag
-from dew.algebra import cost, engine, extract, factored, rules, setting, terms, walks
+from dew.algebra import cost, engine, extract, factored, rules, terms, walks
 from dew.nn import programs
+from dew.nn.kernels import setting
 from tools.algebra import printed
 
 _log = logging.getLogger(__name__)

@@ -1,6 +1,7 @@
 """Dew's algebra (docs/design/algebra.md): a jaxpr held as an e-graph of terms (`terms`), rules applied in
 named sets (`rules`), and each value's cheapest form under a device's prices (`cost`); each rewrite joins the
-one kernel report (`dew.algebra.records.rewrites`). Its saturation stops at `SATURATION`'s limits (§6.6).
+one kernel report (`dew.telemetry.derivations.rewrites`). Its saturation stops at `SATURATION`'s limits
+(§6.6).
 
 Its derivation of a template's walk forms from its declaration (`derive`: a `Reduction` to its forms as
 terms; `walks.derive`: those forms as the `Derived` init, step, merge, finish and mapped outputs a template

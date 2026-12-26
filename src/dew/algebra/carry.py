@@ -18,10 +18,12 @@ import rime as _rime
 from dew._cache import ALGEBRA
 from dew._rime import facts
 from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import cost, engine, extract, forms, records, rules, setting, terms, walks
+from dew.algebra import cost, engine, extract, forms, rules, terms, walks
 from dew.algebra.extract import Level
 from dew.algebra.forms import Refused
 from dew.algebra.terms import Term
+from dew.nn.kernels import setting
+from dew.telemetry import derivations
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -135,7 +137,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     emit_forms = engine.extract_bundle_forms(emit_bundle)
     carried_price = Priced(cost.Seconds(seq_work, schedule), cost.Seconds(par_work, schedule))
     after = carried_price.sequential.value + carried_price.parallel.value
-    records.record_rewrite(engine.report_from_rust(extracted_multi["report"], began, after=after))
+    derivations.record_rewrite(engine.report_from_rust(extracted_multi["report"], began, after=after))
 
     return _build_split_callables(region, list(closed.consts), first, reading, carry_forms, emit_forms)
 

@@ -66,8 +66,9 @@ from jax.extend import core as jcore
 from dew._cache import ALGEBRA
 from dew._rime import op_work as _rime_op_work
 from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag
-from dew.algebra import cost, engine, extract, records, terms
+from dew.algebra import cost, engine, extract, terms
 from dew.algebra.forms import Program, Refused, aval
+from dew.telemetry import derivations
 
 _MINUS_ONE = Token.scalar(Token.literal(-1.0))
 
@@ -190,7 +191,7 @@ def _extracted(
         iter_depth=saturation.depth,
     )
     report = engine.report_from_rust(raw["report"], began)
-    records.record_rewrite(report)
+    derivations.record_rewrite(report)
     stopped = (f" (its saturation stopped at its limits, {report.limits[0]} nodes and "
                f"{report.limits[1]} iterations, short of its fixpoint)" if report.limited else "")
     dags = raw["dags"]
@@ -637,7 +638,7 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
     parts = terms.args_of(extracted, Chunk.pair)
     outputs, state = parts if parts is not None else (extracted.outputs(), extracted.state())
     price = cost.Seconds(critical_work, schedule)
-    records.record_rewrite(engine.report_from_rust(raw["report"], began, after=price.value))
+    derivations.record_rewrite(engine.report_from_rust(raw["report"], began, after=price.value))
     return Form(outputs, state, price, extents.apart, extents.across, extents.before, extents.erased,
                 extents.readout_stride)
 

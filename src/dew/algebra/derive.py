@@ -49,10 +49,11 @@ from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, recording, replay
 from dew._rime.algebra import TypedJobBuilder, func_id, iter_subterms, rel_id
 from dew._rime.algebra_proofs import dtype_name_and_bytes
-from dew.algebra import cost, derive_moments, engine, extract, records, rules, stored, terms
+from dew.algebra import cost, derive_moments, engine, extract, rules, stored, terms
 from dew.algebra.forms import Refused, inlined
 from dew.algebra.terms import Term
 from dew.nn.kernels.targets import GpuTarget
+from dew.telemetry import derivations
 
 if TYPE_CHECKING:
     from rime._rime import NativeDerivationPlanDict
@@ -362,7 +363,7 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
         return read
     made = _derived_afresh(tile, admitted)
     if name is None:
-        records.record_stored("unstorable")
+        derivations.record_stored("unstorable")
         return made, None
     return made, stored.stored(name, made.region, *tile.traced, _encoded(made))
 
@@ -828,7 +829,7 @@ def _class_record(tile: _Tile, admitted: tuple[rules.Rules, ...], parts: Hashabl
     if there is tile:
         own.append(made)
     else:
-        records.record_rewrite(made.report)
+        derivations.record_rewrite(made.report)
     if record is not None:
         return record
     try:

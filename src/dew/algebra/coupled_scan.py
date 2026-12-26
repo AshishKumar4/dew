@@ -53,7 +53,7 @@ from jax import lax
 from jax.custom_batching import custom_vmap
 from typing_extensions import TypeIs
 
-from dew.algebra import engine, linear_scan, scaled, setting, terms
+from dew.algebra import engine, linear_scan, scaled, terms
 from dew.algebra.forms import Derived, Refused, scalar_case_batch
 from dew.algebra.scan import (
     _back,
@@ -68,6 +68,7 @@ from dew.algebra.scan import (
     token_terms,
 )
 from dew.nn.float_bits import exact_power2
+from dew.nn.kernels import setting
 from dew.nn.precision import at_least_fp32, power2
 from dew.nn.sharding import varying_like
 

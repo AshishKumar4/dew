@@ -112,7 +112,8 @@ assert any(Path(jax.config.jax_compilation_cache_dir).glob("dew-program-*")), "n
 import rime as _rime
 from dew._rime.algebra import TypedJobBuilder
 from dew.algebra import cost as _alg_cost, engine as _alg_engine, extract as _alg_extract
-from dew.algebra import setting as _alg_setting, terms as _alg_terms
+from dew.algebra import terms as _alg_terms
+from dew.nn.kernels import setting as _alg_setting
 _closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
     *(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)))
 _region = _alg_terms.region(_closed)

@@ -126,7 +126,7 @@ class RowProgram[Function: Callable](FieldHook):
     axes: tuple
     unit: int
     placed: tuple = ()
-    """The operands' own abstract values (`forms.typed`: their placements, an Explicit split's, the axes a
+    """The operands' own abstract values (`programs.typed`: their placements, an Explicit split's, the axes a
     map's body varies them over, their weak types), which the whole program is traced on so its branches read
     them as its caller's do (`whole`); `inputs` where none."""
 

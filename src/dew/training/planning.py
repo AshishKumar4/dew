@@ -29,7 +29,6 @@ from dew import communicators, newton_schulz
 from dew._coordination import from_every_process
 from dew._devices import device_memory, is_gpu
 from dew._records import JSON
-from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.placement import Layout, device_bytes, parameter_axes
@@ -42,6 +41,7 @@ from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart
+from dew.telemetry.derivations import Recorded, recording
 from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers
 from dew.telemetry.room import placeable, placed_beside
 from dew.training import keeping

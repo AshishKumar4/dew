@@ -15,7 +15,8 @@ from dew._cache import ALGEBRA
 from dew._rime import algebra as _rime_algebra
 from dew._rime.algebra import ArenaValue, Chunk
 from dew._rime.facts import Work
-from dew.algebra import records, stored
+from dew.algebra import stored
+from dew.telemetry import derivations
 
 if TYPE_CHECKING:
     from rime._rime import CostLevelDict, NativeExtractedRegionDict, NativeScanChunkDict, VerdictTelemetryDict
@@ -93,13 +94,14 @@ def verdict_cache_dirs() -> tuple[str | None, list[str]]:
 
 
 def record_verdict_telemetry(telemetry: VerdictTelemetryDict | Mapping[str, int] | None) -> None:
-    """Replays Rust's per-outcome MILP verdict counters into `records.record_verdict`."""
+    """Replays Rust's per-outcome MILP verdict counters into `derivations.record_verdict`."""
     if not telemetry:
         return
-    outcomes: tuple[records.VerdictOutcome, ...] = ("held", "solved", "refused", "unkeyable", "write_failed")
+    outcomes: tuple[derivations.VerdictOutcome, ...] = (
+        "held", "solved", "refused", "unkeyable", "write_failed")
     for kind in outcomes:
         for _ in range(int(telemetry.get(kind, 0))):
-            records.record_verdict(kind)
+            derivations.record_verdict(kind)
 
 
 def resolve_native_outcome(

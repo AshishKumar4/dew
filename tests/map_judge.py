@@ -152,8 +152,9 @@ def record_units(label: str, payload: Callable[[int, int], object], upto: int | 
 
 def _stored() -> tuple[int, int]:
     """The algebra's stored derivations this process read and derived afresh so far
-    (`dew.algebra.records.stored`'s hits and misses); none where it looked up none (the algebra unloaded)."""
-    algebra = sys.modules.get("dew.algebra.records")
+    (`dew.telemetry.derivations.stored`'s hits and misses); none where it looked up none (the algebra
+    unloaded)."""
+    algebra = sys.modules.get("dew.telemetry.derivations")
     counted = algebra.stored() if algebra is not None else {}
     return counted.get("hit", 0), counted.get("miss", 0)
 

@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 
 from dew._rime import composites, hooks, rows_dispatch
+from dew.nn import programs
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT
 from dew.nn.kernels.grouped_rows import routed_rows
@@ -105,18 +106,16 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
 def plan(meaning, dtype, floating, group_sizes, packed: jax.Array | None = None) -> tuple:
     """The selector case and the launch's placement: the pullback's element program over the cotangent, each
     operand (each part of `packed` where given) and a grouped call's row mask (`_row_mask`, a byte a row),
-    read as `PulledPrologue` reads them, traced at the call's own operands (`forms.typed`: their shapes,
+    read as `PulledPrologue` reads them, traced at the call's own operands (`programs.typed`: their shapes,
     placements and the axes a map's body varies them over), so a value the pullback derives from them (its
     rows' count, its mesh's extent) is the whole call's in every element's program."""
-    from dew.algebra import forms
-
     whole = launched_whole(*floating, *(() if group_sizes is None else (group_sizes,)))
     spec = None if whole else _shared_spec(floating)
     parts = len(floating) - 1
     hook = PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=group_sizes is not None,
                           emit_operand=False)
-    typed = [forms.typed(each, weak=True) for each in floating]
-    masks = [] if group_sizes is None else [forms.typed(_row_mask_type(group_sizes, floating[0].shape[0]))]
+    typed = [programs.typed(each.aval, weak=True) for each in floating]
+    masks = [] if group_sizes is None else [programs.typed(_row_mask_type(group_sizes, floating[0].shape[0]))]
     sides = [(typed[0], ("rows", "columns")),
              *(((each, ("rows", "columns")) for each in typed[1:]) if packed is None
                else ((each, hooks.Parted(part, parts)) for part, each in enumerate(typed[1:]))),
