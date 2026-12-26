@@ -12,7 +12,7 @@ import json
 import logging
 import os
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
 import filelock
 import tokamax
@@ -34,9 +34,6 @@ from dew.nn.kernels.tuning import (
     decoded,
     encoded,
 )
-
-if TYPE_CHECKING:
-    from dew.nn.kernels import tuning_evidence
 
 _log = logging.getLogger(__name__)
 
@@ -133,13 +130,8 @@ def _entry(description: dict[str, JSON], timings: Timings) -> dict[str, JSON]:
     return {**description, "timings": _timings_json(timings)}
 
 
-def _described(ba: tokamax.BoundArguments, admission: tuning_evidence.Admission | None = None
-               ) -> dict[str, JSON]:
-    """A launch as its stored entry states it, its timings aside: the launch and its derived config, its
-    `admission`'s where its candidates were admitted (`Observed.admission`), else read at the placement its
-    caller holds (`_placed_in`)."""
-    if admission is not None:
-        return {**_launch_json(ba), "derived": encoded(admission.derived)}
+def _described(ba: tokamax.BoundArguments) -> dict[str, JSON]:
+    """Record the launch and its derived configuration at the caller's placement."""
     config = ba.heuristics_config
     knobs = ba.op.tuning_config(config) if isinstance(ba.op, KernelOp) else config
     return {**_launch_json(ba), "derived": encoded(knobs)}
