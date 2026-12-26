@@ -1778,37 +1778,37 @@ null,
 "tests/test_armada_emulated.py::test_a_lane_records_each_unit_on_the_inputs_it_ran_before_the_next_one_runs": [
 0.327,
 null,
-223227904,
+291995648,
 "task"
 ],
 "tests/test_armada_emulated.py::test_a_lane_that_cannot_start_rows_every_planned_test_stale_or_its_fixtures_as_the_machines_fault": [
 0.049,
 null,
-223227904,
+291995648,
 "task"
 ],
 "tests/test_armada_emulated.py::test_a_lanes_units_run_in_turn_within_its_tasks_deadline_and_one_left_none_is_stale": [
 0.862,
 null,
-223227904,
+291995648,
 "task"
 ],
 "tests/test_armada_emulated.py::test_a_listed_file_runs_on_emulated_gpus_alone_as_a_task_of_its_own": [
 1.386,
 null,
-223227904,
+291995648,
 "task"
 ],
 "tests/test_armada_emulated.py::test_a_red_unit_revokes_its_greens_though_no_verdict_of_it_can_be_written": [
 0.072,
 null,
-223227904,
+291995648,
 "task"
 ],
 "tests/test_armada_emulated.py::test_an_emulated_task_is_priced_by_emulated_runs_alone_and_carries_the_wall_its_parts_may_take": [
 0.573,
 null,
-223227904,
+291995648,
 "task"
 ],
 "tests/test_armada_file_store.py::test_a_baseline_listing_never_returns_the_readable_part_of_an_unreadable_prefix": [
@@ -2414,79 +2414,79 @@ null,
 "tests/test_armada_shared_key.py::test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one": [
 0.039,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_a_cuda_lock_rekeys_a_gpu_lanes_files_and_no_cpu_tasks": [
 0.057,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_a_digest_table_of_another_commit_leaves_every_key_part_as_digesting_afresh_makes_it": [
 0.079,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_a_new_fixture_epoch_rebuilds_the_image_and_rekeys_no_row_where_another_key_file_does": [
 0.043,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_a_pin_rekeys_the_rows_that_imported_its_distribution_and_a_shared_pin_runs_cold": [
 0.109,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_a_plan_change_rekeys_no_row_and_a_test_moved_between_groups_rekeys_those_two": [
 0.047,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_a_reading_is_seeded_from_its_commits_digest_table_else_its_mainlines": [
 0.05,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_a_reading_reads_each_input_once_and_a_slow_read_holds_up_no_other_input": [
 0.043,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_a_record_names_the_distributions_owning_each_module_its_run_imported": [
 0.04,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_only_executable_changes_to_shared_python_inputs_rekey_every_row_and_plan_cold[tools/armada/followed.py]": [
 0.192,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_only_executable_changes_to_shared_python_inputs_rekey_every_row_and_plan_cold[tools/armada/invocation.py]": [
 0.073,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_only_executable_changes_to_shared_python_inputs_rekey_every_row_and_plan_cold[tools/fetched_fixtures.py]": [
 0.071,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_armada_shared_key.py::test_pyproject_rekeys_every_row_by_what_a_test_process_runs_under_alone": [
 0.086,
 null,
-199032832,
+443973632,
 "task"
 ],
 "tests/test_array_records.py::test_a_read_past_the_bound_never_waits_on_another_source_opening_a_shard": [
@@ -22925,55 +22925,55 @@ null,
 "tests/test_gha_venv_workflow.py::test_a_bundles_verdicts_are_out_before_its_programs_are_packed_whatever_became_of_either[green]": [
 0.297,
 null,
-239288320,
+536375296,
 "task"
 ],
 "tests/test_gha_venv_workflow.py::test_a_bundles_verdicts_are_out_before_its_programs_are_packed_whatever_became_of_either[red]": [
 0.306,
 null,
-239288320,
+536375296,
 "task"
 ],
 "tests/test_gha_venv_workflow.py::test_a_lint_shard_holds_what_each_commit_changed_before_its_gates_begin": [
 0.25,
 null,
-239288320,
+536375296,
 "task"
 ],
 "tests/test_gha_venv_workflow.py::test_a_lint_shards_gates_run_beside_each_other_and_each_answers": [
 0.295,
 null,
-239288320,
+536375296,
 "task"
 ],
 "tests/test_gha_venv_workflow.py::test_an_environment_mounted_from_its_image_is_the_one_it_was_made_of": [
 0.099,
 null,
-239288320,
+536375296,
 "task"
 ],
 "tests/test_gha_venv_workflow.py::test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_none": [
 0.06,
 null,
-239288320,
+536375296,
 "task"
 ],
 "tests/test_gha_venv_workflow.py::test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_landings": [
 3.415,
 null,
-239288320,
+536375296,
 "task"
 ],
 "tests/test_gha_venv_workflow.py::test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next": [
 1.593,
 null,
-239288320,
+536375296,
 "task"
 ],
 "tests/test_gha_venv_workflow.py::test_train_gha_prebuilt_venv_cache_install": [
 0.517,
 null,
-239288320,
+536375296,
 "task"
 ],
 "tests/test_gpu_attention.py::test_the_decode_matrix_holds_on_this_gpu": [
@@ -40017,61 +40017,61 @@ null,
 "tests/test_nvgpu_lean_run.py::test_a_bundle_another_machine_published_first_is_kept_and_the_task_runs": [
 0.26,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_carried_cudnn_written_over_in_place_is_hashed_again_and_refused": [
 0.373,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cuda12_plugin_beside_a_cuda13_cudnn_is_given_its_own": [
 0.259,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cuda13_environment_runs_on_its_own_cudnn_first_on_both_paths": [
 0.16,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cudnn_another_wheel_overwrote_is_not_the_plugins": [
 0.251,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cudnn_whose_engines_another_wheel_overwrote_is_not_the_plugins": [
 0.289,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cudnn_whose_linked_engines_are_another_wheels_is_not_the_plugins": [
 0.29,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_hosts_regular_nvidia_package_cannot_put_its_cudnn_under_the_plugins_preload": [
 0.259,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_launch_over_an_unchanged_cudnn_reads_none_of_its_libraries": [
 0.062,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_the_cuda12_locks_cudnn_is_installed_once_a_machine_first_on_the_library_path_and_anew_for_a_new_pin": [
 0.494,
 null,
-807616512,
+497922048,
 "task"
 ],
 "tests/test_objectives.py::test_a_decision_objective_is_built_computing_nothing": [
