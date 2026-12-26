@@ -66,16 +66,10 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
 def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(key_heads, per_key):
     """Trace the same training call on Ampere and Hopper. Only the A10 shape takes the port by
     measurement. An explicit choice takes precedence on the same operands."""
-    key = jax.ShapeDtypeStruct((1, 4096, key_heads, 128), jnp.bfloat16)
-    value = jax.ShapeDtypeStruct((1, 4096, 32, 128), jnp.bfloat16)
-    decay = jax.ShapeDtypeStruct(value.shape if per_key else value.shape[:-1], jnp.float32)
-    args = (key, key, value, decay, jax.ShapeDtypeStruct(value.shape[:-1], jnp.bfloat16))
-
-    def trained(*inputs):
-        return jax.grad(lambda *x: _gated_delta(*x).astype(jnp.float32).sum(), argnums=(0, 1, 2))(*inputs)
+    args = _delta_operands(key_heads, 32, per_key)
 
     def choices(device):
-        return set(_measured_routes(Choice.GATED_DELTA_RULE, device, trained, *args))
+        return set(_measured_routes(Choice.GATED_DELTA_RULE, device, _delta_gradients, *args))
 
     assert choices("sm86") == {("fla", True)}
     assert choices("sm90") == {("rime", False)}
@@ -89,28 +83,29 @@ def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tens
     any config whose kernel asks more of the B200's 512 columns of tensor memory than it holds (960 at 32-wide
     value blocks; row 19543, where row 16783's port refused the gradient whole)."""
 
-    shapes = [jax.ShapeDtypeStruct((1, 4096, heads, 128), jnp.bfloat16) for heads in (16, 16, 48)]
-    gates = (jax.ShapeDtypeStruct((1, 4096, 48), jnp.float32),
-             jax.ShapeDtypeStruct((1, 4096, 48), jnp.bfloat16))
-
-    def forward(*operands):
-        with generation.chosen(gated_delta_rule='fla'):
-            return recurrence_chunk.chunk_gated_delta_rule(*operands)[0]
-
-    def trained(*operands):
-        return jax.grad(lambda *o: forward(*o).astype(jnp.float32).sum(), argnums=(0, 1, 2))(*operands)
-
-    for fn in (forward, trained):
-        found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, 'sm100', fn, *shapes, *gates)
-        assert {kernel for kernel, _ in found} == {'fla'}, (fn.__name__, found)
+    with generation.chosen(gated_delta_rule="fla"):
+        for run in (_gated_delta, _delta_gradients):
+            found = _measured_routes(Choice.GATED_DELTA_RULE, "sm100", run, *_delta_operands(16, 48, False))
+            assert {kernel for kernel, _ in found} == {"fla"}, (run.__name__, found)
 
 
 S, BF, F32 = jax.ShapeDtypeStruct, jnp.bfloat16, jnp.float32
 ROWS = P("data")
 
 
+def _delta_operands(key_heads, value_heads, per_key):
+    key = S((1, 4096, key_heads, 128), BF)
+    value = S((1, 4096, value_heads, 128), BF)
+    decay = S(value.shape if per_key else value.shape[:-1], F32)
+    return key, key, value, decay, S(value.shape[:-1], BF)
+
+
 def _gated_delta(query, key, value, g, beta):
     return recurrence_chunk.chunk_gated_delta_rule(query, key, value, g, beta)[0]
+
+
+def _delta_gradients(*operands):
+    return jax.grad(lambda *x: _gated_delta(*x).astype(F32).sum(), argnums=(0, 1, 2))(*operands)
 
 
 def _rated(x, dt, rate, b, c, skip):
