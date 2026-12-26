@@ -17,7 +17,7 @@ from jax.extend.core import Primitive
 from dew import algebra
 from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
-from dew.algebra import derive, extract, linear_scan, rules, stored
+from dew.algebra import derive, engine, extract, linear_scan, rules, stored
 from dew.nn import activations
 from dew.nn.kernels import setting
 
@@ -110,7 +110,7 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert work_chk == greedy["total_work"]
 
 
-def test_native_algebra_product_work_sums_rules_and_scan_schedule():
+def test_native_algebra_product_work_sums_rules_and_scan_schedule(monkeypatch):
     """Native product work (incl. 1-byte/4-bit dtypes), sums planning, runtime rules, and scan schedule."""
     target_h100 = setting.target("sm90")
     target_a100 = setting.target("sm80")
@@ -133,17 +133,23 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     )
     # Behavioral witness for runtime-compiled rules: double negation splices when enabled,
     # and stays untouched when omitted.
+    def double_neg(x):
+        return jax.lax.neg(jax.lax.neg(x))
+
     x_var, p_var = _pattern("x"), _pattern("p", "i64")
     runtime_rs = rules.Rules.declared(
         "test_runtime_compile",
         "exact",
         (rules.RuleFamily("double neg", (_rewrite(_negated(_negated(x_var, p_var), p_var), x_var),),
-                          rules.Drawn(((4,),))),),
+                          (double_neg, lambda x: x, rules.Drawn(((4,),)))),),
         "test",
     )
-    assert runtime_rs.compiled is not None
+    with monkeypatch.context() as scope:
+        scope.setattr(rules, "RULES", rules.RULES.copy())
+        rules.register(runtime_rs)
+        _, runtime = engine.split_native_rulesets(rules.admitted(accurate=True))
     neg_region, _, neg_leaves, neg_params, neg_lits, neg_exp, nn, ns, nr = _pack_traced_region(
-        lambda x: jax.lax.neg(jax.lax.neg(x)),
+        double_neg,
         (jax.ShapeDtypeStruct((16,), jnp.float32),),
         target_h100,
     )
@@ -154,7 +160,7 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     with_rt = _rime.native_algebra_saturate_and_extract(
         nn, ns, nr, neg_region.equations, neg_region.depth, [], target_h100, "fused",
         neg_leaves, neg_params, root_name="main", literals=neg_lits, expected_roots=neg_exp,
-        extra_rulesets=[("double_neg", runtime_rs.compiled)],
+        extra_rulesets=runtime,
     )
     assert decode_checked_dag(without_rt["dag"]) != Term.bundle((Term.leaf(0),))
     assert decode_checked_dag(with_rt["dag"]) == Term.bundle((Term.leaf(0),))

@@ -681,15 +681,27 @@ class _Table:
 def test_a_value_is_stated_as_its_class_stands_then():
     """What states a value is read of its class at each statement: a dataclass is stated by its fields until
     it is registered as a mapping, and by its entries from then on, though its fields stated it before."""
+    import jax
+
     from dew._stated import stated
 
-    def told(read: int) -> object:
-        return stated(_Table((("a", 1), ("b", 2)), read), "a table")
+    table = _Table((("a", 1), ("b", 2)))
+    # A partial's callable is metadata of the JAX tree. Its bound receiver must be
+    # restated even when the pytree leaves and their structure are unchanged.
+    tree = jax.tree.structure((None, [0], {"rows": jax.tree_util.Partial(table.items)}))
+
+    def told(read: int):
+        table.read = read
+        return stated(table, "a table"), stated(tree, "a tree reading the table")
 
     fields = told(0)
-    assert fields == told(0) != told(1)
+    assert fields == told(0)
+    changed = told(1)
     abc.ABCMeta.register(Mapping, _Table)
-    assert fields != told(0) == told(1)
+    entries = told(0)
+    assert entries == told(1)
+    for initial, updated, registered in zip(fields, changed, entries, strict=True):
+        assert initial != updated and initial != registered
 
 
 def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a_part():

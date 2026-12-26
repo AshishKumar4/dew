@@ -500,6 +500,11 @@ class Forked:
     held: int = dataclasses.field(metadata={'static': True})
     adds: jax.Array | None = None
     turning: tuple | None = None
+    leaves: bool = dataclasses.field(default=False, metadata={'static': True})
+    """Whether the call returns the memories its documents leave (`recurrence_chunk.Chunk.leaves`)."""
+    lane: int = dataclasses.field(default=0, metadata={'static': True})
+    """The tokens each document's first slot is a multiple of (`recurrence_chunk.Chunk.lane`), 0 where it may
+    be any."""
 
     @classmethod
     def of(cls, operands, starts, firsts, work) -> "Forked":
@@ -516,7 +521,8 @@ class Forked:
             entry = tuple(jnp.asarray(t, work) for t in
                           (operands.entry_key, operands.entry_value, operands.entry_weight))
         adds = None if operands.adds is None else jnp.asarray(operands.adds, jnp.int32)
-        return cls(begins, loads, jnp.asarray(operands.stores, jnp.int32), entry, operands.held, adds)
+        return cls(begins, loads, jnp.asarray(operands.stores, jnp.int32), entry, operands.held, adds,
+                   leaves=operands.leaves, lane=operands.lane)
 
     @property
     def walked(self) -> tuple:
@@ -623,7 +629,8 @@ class AlignedDocuments:
     document's tokens moved past the tokens before it to the next multiple of the chunk, the slots between
     tokens zero (leaving the memory as it was), so a walk takes up each document's memory at its first
     chunk's edge and leaves its final at its last chunk's. At most `chunk - 1` slots a document, against a
-    row of the call's length were each document laid out apart."""
+    row of the call's length were each document laid out apart, and none where every document begins at a
+    chunk's edge (`Forked.lane`): the call's own chunks."""
 
     slots: jax.Array
     """Each token's slot on the aligned grid `[B, S]`."""
@@ -660,7 +667,7 @@ class AlignedDocuments:
         chunk_ends = jnp.cumsum(chunks, axis=1)
         chunk_starts = chunk_ends - chunks
         opened = chunk_starts * chunk
-        total = -(-length // chunk) + documents
+        total = -(-length // chunk) + (0 if forked.lane and forked.lane % chunk == 0 else documents)
         positions = jnp.arange(length, dtype=jnp.int32)
         # Each slot's document: the last whose first slot is at or before it, its row's firsts sorted.
         found = jax.vmap(lambda row: jnp.searchsorted(row, positions, side="right"))(firsts)

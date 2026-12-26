@@ -563,14 +563,37 @@ def names_loopback(host: str) -> bool:
         return False
 
 
+_HELD: list[socket.socket] = []
+"""The coordinator ports this process holds (`coordinator_port`), each for as long as it lives."""
+
+
+def coordinator_port() -> int:
+    """A port for a pool's coordinator (JAX's coordination service, a gRPC server that binds with
+    SO_REUSEPORT) on this host, held by a socket of this process's bound with SO_REUSEPORT too, not
+    listening, for the rest of its life: the coordinator binds it beside the hold, and no other bind of the
+    host is handed it meanwhile, as one released at once may be (row 20350: a launcher's pick, released, was
+    taken by another process before its pool's rank 0 bound it, and rank 0 ended by SIGSEGV). Held on every
+    address of both families (`[::]`, dual-stack), where the coordinator binds: a hold on 127.0.0.1 alone
+    left the port to another process's bind of any other address, which the coordinator's bind of `[::]`
+    then met. A host with no IPv6 holds it on every IPv4 address."""
+    try:
+        held = socket.socket(socket.AF_INET6)
+        held.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        address: tuple = ("::", 0)
+    except OSError:
+        held, address = socket.socket(), ("0.0.0.0", 0)
+    held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    held.bind(address)
+    _HELD.append(held)
+    return held.getsockname()[1]
+
+
 def free_port(host: str) -> int:
-    """A TCP port nothing listens on at `host` now: port 0 bound there, which
-    has the kernel pick one, and released. Another host is asked over ssh,
-    with the python3 its shell finds."""
+    """A TCP port for a pool's coordinator at `host`: on this machine, one it holds while it runs
+    (`coordinator_port`); another host is asked over ssh, with the python3 its shell finds, for one nothing
+    listens on there now, which it releases (name one with --port where another process may take it)."""
     if host in LOCAL_HOSTS:
-        with socket.socket() as probe:
-            probe.bind(("", 0))
-            return probe.getsockname()[1]
+        return coordinator_port()
     probe = "import socket; s = socket.socket(); s.bind(('', 0)); print(s.getsockname()[1])"
     found = subprocess.run(("ssh", "-o", "BatchMode=yes", host, f"python3 -c {shlex.quote(probe)}"),
                            capture_output=True, text=True, timeout=60)

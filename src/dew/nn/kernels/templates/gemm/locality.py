@@ -634,10 +634,8 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     def bind(name, rows, columns, dtype, accumulators, unit):
         hook = getattr(hooks, name)
         restored, named = getattr(hooks, name + '_broadcast'), getattr(hooks, name + '_axes')
-        # A declared hook is bound as it is only where its sides reach it at their own shapes: a side the
-        # launch gives back its dimensions of one across the tile's extent (`hooks._unsqueezed`) reaches it
-        # at another, so its whole program is restricted (row 15229: `a + b.sum(0)` of a `[1, width]` side
-        # summed each tile row's copy).
+        # Restrict the whole program with the side's own singleton dimensions. Spreading it
+        # across rows before the call changes both shape-dependent branches and reductions.
         if (hook is None or _program(hook) is not None
                 or (_declared_local(hook) and not any(restored or ()))):
             return hook

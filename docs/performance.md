@@ -1891,7 +1891,7 @@ FlashInfer's kernels were not installed, so its attention ran without them.
 Both ran on one GPU in one session. Medians of four repeats for Dew
 (`640f1e77`) and three for vLLM:
 
-| requests | | tokens a second | first token p50 / p99 (ms) | token gap p50 (ms) |
+| slots | | tokens a second | first token p50 / p99 (ms) | token gap p50 (ms) |
 |---:|---|---:|---:|---:|
 | 8 | Dew | 992 | 71 / 103 | 7.6 |
 |  | vLLM | 1118 | 48 / 51 | 6.8 |
@@ -1904,7 +1904,7 @@ Both ran on one GPU in one session. Medians of four repeats for Dew
 | 256 | Dew | 7820 | 545 / 2199 | 28.2 |
 |  | vLLM | 10037 | 267 / 1737 | 22.7 |
 
-Dew serves 0.89 to 0.91 of vLLM's tokens a second up to 64 requests at once,
+Dew serves 0.89 to 0.91 of vLLM's tokens a second up to 64 slots,
 and 0.80 and 0.78 at 128 and 256. Reading prompts is the larger part of what is
 left: at 256 slots the first 65,536 prompt tokens take Dew 2.2 s and vLLM 1.7,
 and a run reads as many twice, about half of Dew's 8.4 s. Of the 31

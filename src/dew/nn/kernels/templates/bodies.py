@@ -2,14 +2,12 @@
 Pallas's interpreter or natively (`interpreted`; `launches.interpreting` while its body traces, which every
 family's products read), a dependent launch waiting for the one before it where the GPU has grid dependency
 control (`waits`, `dependent`), with its L2 prefetches issued before that wait (`prefetched`), and the
-operands an engine states no launch writes (`settled`), which a launch's producer may read before it."""
+settled inputs a producer may read before it (`derivatives.settled`)."""
 
 from __future__ import annotations
 
-import contextlib
 import contextvars
-import functools
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -33,63 +31,6 @@ def waits(interpret) -> bool:
     """Whether a launch runs as a dependent launch, waiting for the one before it (`dependent`): natively, on
     a GPU with grid dependency control (`targets.Architecture.dependent_launch`, sm_90 on)."""
     return not interpreted(interpret) and generation.gpu_target().architecture.dependent_launch
-
-
-_SETTLED: contextvars.ContextVar[tuple] = _cache.untraced(
-    contextvars.ContextVar("settled", default=()))
-"""The values stated settled (`settled`), by identity; no trace's key reads them (a launch's own static
-does, `is_settled`)."""
-
-
-@contextlib.contextmanager
-def settled(*values) -> Iterator[None]:
-    """Within it, `values` (the arrays an engine's step trace holds) are settled (`is_settled`): no launch of
-    the program they are traced into, nor of the executable before it, writes them, so a dependent launch may
-    read them before its wait (`dependent`'s `roles`). An engine states its own weight allocations alone,
-    unchanged and ready: a reload's upload finished before it states the new ones, none donated, written in
-    place or aliased by an output. A value derived in the program (a cast, a reshape, a dequantization, a
-    shard_map's local view) is another object, never settled, but for a launch's reading of a settled matrix
-    as it lies, its same bytes (`settled_view`: a dense matrix as its one group, which
-    `compiling.settled_reads` holds to the entry parameter, a copy refused), and a retrace's fresh tracers of
-    settled values (`settled_through`). A frozen page is not settled for being an entry operand."""
-    with scoped(_SETTLED, (*_SETTLED.get(), *values)):
-        yield
-
-
-def is_settled(value) -> bool:
-    """Whether `value` is one an enclosing `settled` states, by identity: what a launch reads of its operand
-    as it traces, its own static (a held launch keyed by it, `tuning.lowered_once`)."""
-    return any(value is held for held in _SETTLED.get())
-
-
-def settled_through(function: Callable, operands) -> Callable:
-    """`function` as a trace of `operands` calls it with fresh tracers of them (a platform's branch, a
-    batching rule's body, a launch's capture or lowering), those at the places of `operands`' settled leaves
-    (`derivatives.settled_places`) settled again within it (`derivatives.settled_again`): a retraced value is
-    another object, which no enclosing `settled` names (row 17550: a step's settled weights reached their
-    launches unsettled through such traces)."""
-    from dew.nn import derivatives
-
-    places = derivatives.settled_places(jax.tree.leaves(operands))
-    if not places:
-        return function
-
-    @functools.wraps(function)
-    def again(*args, **kwargs):
-        with derivatives.settled_again(jax.tree.leaves((args, kwargs)), places):
-            return function(*args, **kwargs)
-
-    return again
-
-
-def settled_view(view, source):
-    """`view`, a launch's reading of `source` as it lies (a dense matrix as its one group, `gemm.as_groups`),
-    settled within the enclosing `settled` where `source` is (`is_settled`): the same bytes, whose compiled
-    step's check holds them to the entry parameter they read (`compiling.settled_reads`, a copy writing them
-    refused)."""
-    if is_settled(source) and not is_settled(view):
-        _SETTLED.set((*_SETTLED.get(), view))
-    return view
 
 
 _ROLES: contextvars.ContextVar[bool] = _cache.untraced(

@@ -290,6 +290,9 @@ def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100(tmp_path):
     batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
     ahead = compile_ahead(trainer, batch)
     assert ahead.starts and ahead.pretrace_key is not None
+    # Its programs call no cuDNN, so a run handed it readies no cuDNN handle and it carries no cuDNN probe,
+    # whose convolution a compile with no GPU would leave to run time (rows 20332, 20333).
+    assert ahead.calls is not None and "__cudnn$conv" not in ahead.calls, ahead.calls
 
     # `Objective.untraced` (such as a non-serializable processor closure) must not break `rung_key`.
     from dew.nn.inputs import ModelInputs
@@ -360,9 +363,9 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for, step_batch
     from dew.training.distributed import trainer_scope
 
-    assert ahead.pretrace_loaded(None, devices=list(mesh.devices.flat), has_sampled=False) is None
+    assert not ahead.pretrace_admits(None, devices=list(mesh.devices.flat), has_sampled=False)
     mismatched = {**ahead.pretrace_key, "xla_flags": "--xla_gpu_force_compilation_parallelism=99"}
-    assert ahead.pretrace_loaded(mismatched, devices=list(mesh.devices.flat), has_sampled=False) is None
+    assert not ahead.pretrace_admits(mismatched, devices=list(mesh.devices.flat), has_sampled=False)
     assert ahead.target is not None
 
     # A live run handed the canonical `compile_ahead` (`portable=True`) artifact reaches its load with nothing

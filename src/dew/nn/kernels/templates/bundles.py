@@ -39,7 +39,7 @@ class MmaFed(mosaic_sm80.MmaIssuer, fed.ConsumerFed):
     2 x 128 x 255 of 64K), and neither its issuer nor its rings bound them, the first consumer issuing every
     load (`fed.Feed`). A config whose kernels spill is refused by certification (`report.certified`)."""
 
-    name = "mma.sync.fed"
+    name = targets.MMA_FED
     consumers = 2
     HELD_ON: ClassVar[Mapping[str, int]] = types.MappingProxyType({"sm100": 65, "sm120": 60})
     """Its held registers by device, ptxas's least register cap less the model at mma.sync's bare 40 over
@@ -69,7 +69,7 @@ class MmaProduced(mosaic_sm80.MmaIssuer, ring_family.RingFamily):
     rows prefer mma.sync's 16 (`layouts`), would otherwise leave its own issuer's walk for this one on a
     Hopper or a B200 unmeasured, its fp32 parts past its model."""
 
-    name = "mma.sync.produced"
+    name = targets.MMA_PRODUCED
     consumers = 1
 
 
@@ -112,13 +112,8 @@ COMPOSITIONS: dict[str, tuple[Composition, ...]] = {
                                           lambda launch: launch.scoped and not launch.stated),
                               Composition(lambda dtype: placed.ROWS,
                                           lambda launch: launch.scoped and not launch.stated)),
-    # wgmma: TMA rings a producer fills, then rings its consumers fill.
-    mosaic_sm90.WGMMA.name: (Composition(lambda dtype: mosaic_sm90.WGMMA),
-                             Composition(lambda dtype: mosaic_sm90.FED)),
-    # mma.sync, which every NVIDIA GPU from sm80 issues: TMA rings its consumer fills, then rings a producer
-    # fills, where the device moves blocks by TMA, cp.async where it does not (`legal`).
-    mosaic_sm80.Mma.name: (Composition(MmaFed), Composition(MmaProduced, lambda launch: launch.produced),
-                           Composition(mosaic_sm80.Mma)),
+    targets.WGMMA: (Composition(lambda dtype: mosaic_sm90.WGMMA), Composition(lambda dtype: mosaic_sm90.FED)),
+    targets.MMA: (Composition(MmaFed), Composition(MmaProduced), Composition(mosaic_sm80.Mma)),
     # A TPU core's MXU, for a launch written wholly against the family's seams.
     "tpu": (Composition(lambda dtype: _mxu(), lambda launch: launch.tpu),),
 }
@@ -155,11 +150,18 @@ def _groups(generation_name: str, dtype: jnp.dtype, stated: bool, scoped: bool, 
     if architecture is None or (architecture.family != "tpu"
                                 and targets.capability(generation_name) is None):
         return ()
-    found = (tuple(family.for_generation(generation_name)
-                   for family in (composition.build(dtype)
-                                  for composition in COMPOSITIONS[issuer] if composition.takes(launch))
-                   if legal(family, architecture))
-             for issuer in architecture.issuers)
+    def issued(issuer: str):
+        if issuer in (targets.MMA, targets.WGMMA):
+            for name in targets.register_bundles(architecture, issuer, produced=produced):
+                yield _named(name, dtype, generation_name)
+        else:
+            for composition in COMPOSITIONS[issuer]:
+                if composition.takes(launch):
+                    family = composition.build(dtype)
+                    if legal(family, architecture):
+                        yield family.for_generation(generation_name)
+
+    found = (tuple(issued(issuer)) for issuer in architecture.issuers)
     return tuple(group for group in found if group)
 
 

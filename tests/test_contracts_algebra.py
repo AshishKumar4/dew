@@ -315,21 +315,20 @@ CALLED = ("traced", "differentiated forward", "differentiated reverse", "by name
 @pytest.mark.parametrize("called", CALLED)
 def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(called):
     """A launch bound through the binder (`bind`: its custom rule, its marked span, each traced on fresh
-    tracers) reads the operand an engine states settled where its step is traced (`templates.bodies.settled`,
+    tracers) reads the operand an engine states settled where its step is traced (`derivatives.settled`,
     a server's weights) as settled within its launch, which reads it ahead of its wait, and the operand it
     states nothing of as not: called plainly, differentiated forward (`jax.jvp`: the rule's tangent) or in
     reverse (`jax.vjp`), and a declared reverse's (`declared_derivative`) called with its operands by name,
     with a keyword past a default it omits, plainly and in reverse, or in reverse by place with its defaults
     omitted; its span held by that pattern, a step
     stating the other operand settled tracing it again."""
-    from dew.nn import derivative_kinds
+    from dew.nn import derivative_kinds, derivatives
     from dew.nn.derivatives import Realization, Statement, bind, declared_derivative
-    from dew.nn.kernels.templates import bodies
 
     seen = []
 
     def launched(x, w):
-        seen.append((bodies.is_settled(x), bodies.is_settled(w)))
+        seen.append((derivatives.is_settled(x), derivatives.is_settled(w)))
         return x * w
 
     product = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w),
@@ -372,7 +371,7 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(ca
         seen.clear()
 
         def step(*values):
-            with bodies.settled(values[settled]):
+            with derivatives.settled(values[settled]):
                 return calls[called](*values)
 
         jax.jit(step).lower(*operands)
@@ -384,12 +383,11 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(ca
 def test_a_declared_tangents_statics_named_out_of_order_read_their_own_settled_places():
     """A declared tangent (`declared_tangent`) naming its static arguments out of order
     (`nondiff_argnums=(2, 0)`), the first an array an engine states settled where its step is traced
-    (`templates.bodies.settled`) and the last None: differentiated forward (`jax.jvp`) and through its
+    (`derivatives.settled`) and the last None: differentiated forward (`jax.jvp`) and through its
     registered tangent as JAX calls it (`.jvp`), its tangent reads each static at its own place, the array
     as settled, both statics in their places' order."""
-    from dew.nn import derivative_kinds
+    from dew.nn import derivative_kinds, derivatives
     from dew.nn.derivatives import declared_tangent
-    from dew.nn.kernels.templates import bodies
 
     seen = []
 
@@ -397,7 +395,7 @@ def test_a_declared_tangents_statics_named_out_of_order_read_their_own_settled_p
         return w * x
 
     def tangent(w, unused, primals, tangents):
-        seen.append((bodies.is_settled(w), unused))
+        seen.append((derivatives.is_settled(w), unused))
         (x,), (dx,) = primals, tangents
         return w * x, w * dx
 
@@ -405,7 +403,7 @@ def test_a_declared_tangents_statics_named_out_of_order_read_their_own_settled_p
     w, x = jnp.full(4, 2.0, jnp.float32), jnp.ones(4, jnp.float32)
 
     def step(w, x):
-        with bodies.settled(w):
+        with derivatives.settled(w):
             moved = jax.jvp(lambda x: rule(w, x, None), (x,), (x,))[1]
             _, called = rule.jvp(w, None, (x,), (x,))
         return moved + called

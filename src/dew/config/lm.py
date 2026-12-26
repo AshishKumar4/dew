@@ -56,13 +56,16 @@ class ServedRollout:
     updates. A `max_lag` above 0 trains on stale rollouts, which the objective's behavior importance
     weights (the objective's `behavior_importance`). With `page_size` the server pages its cache and shares
     prompt pages, so a group's samples of one prompt prefill it once; 'whole' keeps each row's cache whole;
-    None pages it for the prompts a group's samples repeat, as a server's `PagedKV(shared=True)` does."""
+    None pages it for the prompts a group's samples repeat, as a server's `PagedKV(shared=True)` does. The
+    pool holds `pages`, by default as many as its rows could come to or two thirds of the room the devices
+    have beside the run's state; name them where the run's steps need more of that room."""
 
     slots: int = 8
     ahead: int = 1
     max_lag: int = 1
     sync_every: int = 1
     page_size: int | Literal["whole"] | None = None
+    pages: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -178,7 +181,7 @@ class PromptRollout:
             return RolloutScheduler.sampled(objective, reward, **settings)
         return RolloutScheduler.served(objective, reward, tasks=tasks, slots=served.slots, ahead=served.ahead,
                                        max_lag=served.max_lag, sync_every=served.sync_every,
-                                       page_size=served.page_size, **settings)
+                                       page_size=served.page_size, pages=served.pages, **settings)
 
 
 @dataclasses.dataclass(frozen=True)

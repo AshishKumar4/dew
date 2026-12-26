@@ -3,21 +3,15 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
 import jax
-import jax.extend.core as jax_core
 import jax.numpy as jnp
 import numpy as np
-from jax import lax
 from jax.ad_checkpoint import checkpoint_name
-from jax.core import ShapedArray
 
 from dew import _keys
-from dew.nn.kernels import targets
-from dew.nn.kernels.templates.hooks import lowers
-from dew.nn.programs import branches, called, flattened, held_bytes, live, pruned
 
 
 @dataclasses.dataclass(frozen=True)
@@ -46,8 +40,7 @@ class Hooks:
     else `(divisor, transposed)`: one value a row each `divisor` columns, stored `[columns // divisor, rows]`
     where transposed (`stores.Output`; a next product's 1 x `divisor` scales, its rows contiguous, as a
     blockwise FP8 product reads them; row 8547). Its epilogue returns such an output broadcast across each
-    of its blocks' columns, so a block's row maximum is its value (`quantized.BlockRows`); a summed form's
-    (`quantized.Form.summed`) its own values, each block's row sum stored (`quantized.BlockRows`)."""
+    of its blocks' columns. A summed form stores the row sum of each block (`quantized.stored`)."""
     ranges: int = 1
     """The column ranges side by side the launch's rows hold (a `Parted` prologue's): its rows' first `[rows,
     depth]` the product's, read where they lie, each further one its next side operand's (the rows again,
@@ -94,28 +87,17 @@ class Hooks:
         `jax.ShapeDtypeStruct`s."""
         from dew.nn.kernels.templates import axes
 
-        def tile(stored: tuple, held: tuple, dtype):
+        positions = getattr(self, name + '_broadcast')
+
+        def tile(stored: tuple, held: tuple, dtype, where):
             by_axis = {**axes.run_columns(extents, stored), **axes.whole_extents(stored)}
-            shape = tuple(by_axis['columns' if axes.run_of(axis) is not None else axis] for axis in held)
-            return axes.entries(jax.ShapeDtypeStruct(shape, dtype), held)
+            shape = [by_axis['columns' if axes.run_of(axis) is not None else axis] for axis in held]
+            for axis in where:
+                shape.insert(axis, 1)
+            return axes.entries(jax.ShapeDtypeStruct(tuple(shape), dtype), held)
 
-        return tuple(tile(stored, held, dtype) for stored, held, dtype in zip(
-            getattr(self, name + '_axes'), self.side_axes(name), dtypes, strict=True))
-
-    def before(self):
-        """The prologue as a kernel traces it: on the squeezed side tiles."""
-        return _unsqueezing(self.prologue, self.prologue_broadcast)
-
-    def after(self):
-        """The epilogue as a kernel traces it: on the squeezed side tiles."""
-        return _unsqueezing(self.epilogue, self.epilogue_broadcast, self.accumulators)
-
-    def kernel_options(self) -> dict:
-        return {'prologue': self.before(), 'prologue_axes': self.prologue_axes, 'epilogue': self.after(),
-                'epilogue_axes': self.epilogue_axes, 'out_dtypes': self.out_dtypes,
-                **({'out_forms': self.out_forms} if self.out_forms else {}),
-                **({'formation': self.formation} if self.formation else {}),
-                **({'ranges': self.ranges} if self.ranges > 1 else {})}
+        return tuple(tile(*args) for args in zip(getattr(self, name + '_axes'), self.side_axes(name),
+                                                 dtypes, positions or ((),) * len(dtypes), strict=True))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -149,16 +131,6 @@ def launch_parts(prologue, rows, sides: tuple, axes_of: tuple) -> tuple:
     further = prologue.parts - 1
     return (prologue.fn, ((rows,) * further) + tuple(sides), (('rows', 'depth'),) * further + tuple(axes_of),
             prologue.parts)
-
-
-def held_tiles(fn, operands: tuple) -> int:
-    """The most values of its tile's shape `fn`'s program (traced on `operands`, its tile then its side
-    tiles) holds at once (`programs.held_bytes`, each such value one): its side tiles from their first use,
-    its tile from the start, each to its last use: what a launch's registers hold of a prologue's tiles."""
-    closed = jax.make_jaxpr(fn)(*operands)
-    jaxpr, shape = closed.jaxpr, operands[0].shape
-    return held_bytes(jaxpr, jaxpr.eqns, delayed=jaxpr.invars[1:],
-                      weight=lambda var: int(getattr(var.aval, 'shape', None) == shape))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -314,72 +286,7 @@ def held_outputs(out, named: tuple, several: bool, residuals: int = 0) -> tuple:
     return (tuple(outs[residuals:]) if several else outs[0]), saved
 
 
-def _unsqueezing(hook: Callable | None, positions: tuple, tiles: int = 1) -> Callable | None:
-    """`hook` given its side tiles' dimensions of one back at `positions` (one tuple per side operand), its
-    first `tiles` arguments the launch's tiles."""
-    if hook is None or not any(positions):
-        return hook
-    return functools.partial(_unsqueezed, hook, positions, tiles)
-
-
-def _unsqueezed(hook, positions: tuple, tiles: int, *arguments):
-    """`hook` on its first `tiles` arguments and the side tiles after them with their dimensions of one
-    back at `positions`, broadcast across its first tile's extent there (aligned to its trailing axes, as
-    the hook's own arithmetic broadcasts them): Mosaic's layout inference lays out a broadcast of a held
-    vector to a tile, as a side by group's (`axes.by_rows`), and no dimension of one."""
-    shape = arguments[0].shape
-
-    def restored(side, where):
-        if not where:
-            return side
-        rank = side.ndim + len(where)
-        offset = len(shape) - rank
-        if offset < 0:
-            raise ValueError(f"a side tile of {rank} dimensions given back beside a tile of {len(shape)}")
-        kept = [axis for axis in range(rank) if axis not in where]
-        target = [0] * rank
-        for axis in where:
-            target[axis] = shape[offset + axis]
-        for place, axis in enumerate(kept):
-            target[axis] = side.shape[place]
-        return jax.lax.broadcast_in_dim(side, tuple(target), tuple(kept))
-
-    sides = (restored(side, where) for side, where in zip(arguments[tiles:], positions, strict=True))
-    return hook(*arguments[:tiles], *sides)
-
-
 NO_HOOKS = Hooks()
-
-
-def hook_forms(family) -> Mapping | None:
-    """The special functions' forms a GEMM launch on `family` compiles its hooks in: those of the compiler
-    parameters it compiles with (`mosaic.Transport.compiled_with`, its special functions in their accurate
-    forms, `operation_work.ACCURATE_FORMS`), read as a kernel equation's are (`emission.forms_of`): its
-    count's and its admission's (`_lowers`, `grouped_matmul.special_forms`)."""
-    from dew.nn.kernels.templates import emission
-
-    return emission.forms_of(family.compiled_with(approx_math=False))
-
-
-def _hook_bundle(dtype, target):
-    """The bundle a launch on `target` of operands of `dtype` issues its hooks on: its most capable
-    (`bundles.of`); None on a TPU core."""
-    from dew.nn.kernels.templates import bundles
-
-    return None if targets.tpu(target) else bundles.of(target.generation, dtype, stated=True)
-
-
-def _lowers(hook, tiles: tuple, sides, target, dtype, *, epilogue: bool) -> bool:
-    """`hooks.lowers` of `hook` on its `tiles` and its side tiles for a launch on `target` of operands of
-    `dtype` (its issuing bundle, `_hook_bundle`, resolved once): an `epilogue`'s accumulator in the bundle's
-    register layout where it budgets registers (`quantized.epilogue_layout`; a TPU core's none, row 12038), a
-    prologue's in none, its special functions in the forms the launch compiles them in (`hook_forms`)."""
-    from dew.nn.kernels.templates.gemm import quantized
-
-    family = _hook_bundle(dtype, target)
-    layout = family.layout if epilogue and family is not None and family.budgets_registers else None
-    with quantized.epilogue_layout(layout):
-        return lowers(hook, (*tiles, *sides), target, None if family is None else hook_forms(family))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -439,7 +346,7 @@ def local_unit(hook) -> int | None:
     bound so where its whole program's restriction proves it, `locality.proven`), None where it is not
     local, as a launch holds it: through the form every launch takes it in (`tuning.Prepared`'s source; the
     algebra's rewrite computes its function) and its side tiles' dimensions of one given back
-    (`_unsqueezed`, across whatever columns its tile has). A launch's read-out reads it a chunk of whole units
+    with their logical singleton dimensions. A launch's read-out reads it a chunk of whole units
     at a time (`read_out`, `pricing.hook_stagings`)."""
     from dew.nn.kernels import tuning
 
@@ -448,8 +355,6 @@ def local_unit(hook) -> int | None:
     while not isinstance(hook, ColumnLocal):
         if isinstance(hook, tuning.Prepared):
             hook = hook.source
-        elif isinstance(hook, functools.partial) and hook.func is _unsqueezed:
-            hook = hook.args[0]
         elif isinstance(hook, QuantizedRows):
             # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its
             # activation is none, declared so, or its restriction proves it of any slice (`locality.proven`).
@@ -466,84 +371,3 @@ def column_local(hook) -> bool:
     """Whether `hook` computes any slice of its tile's columns on its own (`local_unit` of one: declared, or
     proven at one column), as every site but a launch's read-out reads its locality."""
     return local_unit(hook) == 1
-
-
-def hook_lowers(hook, tiles: tuple, target) -> bool:
-    """Whether `target`'s Mosaic launches take `hook` on `tiles` (`_lowers`, `hooks.lowers`): a caller's
-    hook asked before it is bound to a launch (`dew.nn.gated_mlp`'s gated product)."""
-    dtype = tiles[0].dtype if tiles else jnp.bfloat16
-    return _lowers(hook, tiles, (), target, dtype, epilogue=True)
-
-
-def tile_values(values, tile):
-    rows, columns = tile
-    return {v for v in values if not isinstance(v, jax_core.Literal)
-            and isinstance(v.aval, ShapedArray) and v.aval.ndim == 2 and v.aval.shape[0] == rows
-            and (columns is None or v.aval.shape[1] == columns)}
-
-
-def tile_lifetimes(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], late: Iterable = ()):
-    """A live equation, its tile operands still needed before it runs, its unrelated tiles that survive it,
-    and the tiles held as its result is made. Walk backwards so last uses need no separate index. An input
-    in `late` (a prologue's parameter its consumer loads where the program first reads it) is held from
-    that first read, not from the program's start."""
-    eqns = live(jaxpr.eqns, jaxpr.outvars)
-    late = set(late)
-    first = {}
-    for index, eqn in enumerate(eqns):
-        for v in eqn.invars:
-            if isinstance(v, jax_core.Var) and v in late:
-                first.setdefault(v, index)
-    needed = tile_values(jaxpr.outvars, tile)
-    for index in reversed(range(len(eqns))):
-        eqn = eqns[index]
-        made = tile_values(eqn.outvars, tile)
-        across = needed - made
-        needed = across | tile_values(eqn.invars, tile)
-        yield eqn, needed, across, needed | made
-        needed = needed - {v for v, at in first.items() if at == index}
-
-
-def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chunk: int | None = None,
-                    late: tuple[int, ...] = (), in_place: bool = False):
-    """The heaviest simultaneous two-dimensional values: output-hook tiles at their replayed chunk
-    width, or query prologue tiles of the candidate's rows and each value's own width; the inputs at the
-    positions `late` held from where the program first reads them (`tile_lifetimes`)."""
-    best = ()
-    peak_bits = 0
-
-    def take(values):
-        nonlocal best, peak_bits
-        tiles = tuple((tile[0], chunk or v.aval.shape[1], v.aval.dtype) for v in values)
-        bits = sum(rows * width * jax.dtypes.itemsize_bits(dtype) for rows, width, dtype in tiles)
-        if bits > peak_bits:
-            best, peak_bits = tiles, bits
-
-    def opened(eq):
-        if eq.primitive is lax.cond_p and isinstance(eq.invars[0], jax_core.Literal):
-            # on_tile runs the selected branch of a literal index, not the more expensive alternative.
-            branch = branches(eq)[int(np.asarray(eq.invars[0].val))]
-            return branch, tuple(branch.consts), eq.invars[1:], None
-        body = called(eq)
-        return None if body is None else (body, tuple(body.consts), eq.invars, None)
-
-    def visit(body, held, aliases, loaded=()):
-        def together(values):
-            return held | {outer for v in values if isinstance(outer := aliases.get(v, v), jax_core.Var)}
-        body, _, _ = flattened(body, opened)
-        # A conditional may return several values of which its caller reads just one. Let JAX prune
-        # the unused branch results and their producers before pricing the surviving program.
-        body = pruned(body)
-        take(together(tile_values(body.outvars, tile)))
-        for eq, before, across, during in tile_lifetimes(body, tile, [body.invars[i] for i in loaded]):
-            if eq.primitive is lax.cond_p:
-                take(together(before))
-                for branch in branches(eq):
-                    mapped = {v: aliases.get(arg, arg) if isinstance(arg, jax_core.Var) else arg
-                              for v, arg in zip(branch.invars, eq.invars[1:], strict=True)}
-                    visit(branch, together(across), mapped)
-            else:
-                take(together(before if in_place else during))
-
-    visit(jaxpr, set(), {}, late)
-    return best

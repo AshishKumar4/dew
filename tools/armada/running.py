@@ -423,7 +423,7 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
     task's artifacts, named `name`, a stall's record, or a red run's whole output with the native stacks where
     a signal ended it or a process of it (a worker its test started), as one record (`stalls.kept`)."""
     spy = Path(f".venv-{python}/bin/py-spy")
-    capture = ci.natives.Capture(spy, dict(environment), start=ci.child_groups.start)
+    capture = ci.natives.Capture(spy, dict(environment))
     try:
         returncode, output, expired, dump, opened, wrote = ci.ran_pytest(
             command, {**environment, **capture.variables}, deadline, grace, pid, spy)

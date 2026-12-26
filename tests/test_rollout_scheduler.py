@@ -145,20 +145,29 @@ def test_a_served_rollout_named_whole_keeps_each_rows_cache_whole(tmp_path):
     """A served rollout whose run names its page size 'whole' (`--rollout.served.page-size whole`,
     `ServedRollout.page_size`) serves over each row's whole cache, no prompt page shared, where one naming
     none pages wherever pages serve the policy (`Server.from_task`, row 5375); the run records the
-    choice and loads with it."""
+    choice and loads with it. A pool of the pages a run names is laid, its pages of a size it names or shared,
+    where unnamed ones would not pay (`PagedKV.shared`); rows held whole take none."""
     import rl_support
     from model_support import serving_task
+    from serving_support import paged_rows
 
     from dew.config.lm import LMRunConfig
 
     config = rl_support.recorded_grpo_config(tmp_path, "--trainer.name", "whole", "--rollout.served.slots",
                                              "8", "--rollout.served.page-size", "whole")
+    with pytest.raises(ValueError):
+        named_cache("whole", 4)
     assert config.rollout is not None
     served = config.rollout.served
     assert served is not None and served.page_size == "whole"
     task = serving_task(capacity=64)
     assert not Server.from_task(task, slots=4, capacity=64,
                                 cache=named_cache(served.page_size)).reuses_prefixes
+    assert not Server.from_task(task, slots=4, capacity=64, cache=named_cache(None)).reuses_prefixes
+    for size, held in ((None, 64), (8, 8)):
+        pooled = Server.from_task(task, slots=4, capacity=64, cache=named_cache(size, 9))
+        assert pooled.reuses_prefixes
+        assert [(pool.count, pool.size) for pool in paged_rows(pooled).pages] == [(9, held)]
     # A model that declares pages of its own is served whole all the same.
     paged = dataclasses.replace(task, model=task.model.with_kv_cache(KVCache(page_size=8)))
     assert Server.from_task(paged, slots=4, capacity=64, cache=PagedKV(shared=True)).reuses_prefixes

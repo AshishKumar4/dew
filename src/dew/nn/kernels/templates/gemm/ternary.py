@@ -36,7 +36,7 @@ def _ternary_read(*, grouped: bool) -> str:
 
     del grouped
     return rime_hooks.program(ternary_code_value, 1, [], ('rows', 'depth'), jnp.float32, (jnp.bfloat16,),
-                              unsigned=(0,))
+                              unsigned=(0,)).text
 
 
 TERNARY_READ = gemm_words.RimeRead(TERNARY_PACKING, _ternary_read)

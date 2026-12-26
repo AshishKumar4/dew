@@ -123,7 +123,7 @@ def _chunked(x, dt, A, B, C, D, held=None, chunk_size: int = CHUNK_SIZE, starts=
     """`chunk_ssd` with its state `[B, H, N, P]`, keys by values, as the recurrence holds it
     (`recurrence.Step`'s): the layer's own, which its decode cache holds so (`Mamba2`), the output in `dtype`
     (`at_least_fp32` of the operands' where None). A forked call's documents from its table (`forked` its
-    `(loads, stores, held)`, `held` its given states `[B, S', H, N, P]`, `recurrence_chunk.Chunk.loads`).
+    `Walked`, `held` its given states `[B, S', H, N, P]`, `recurrence_chunk.Chunk.loads`).
     With `normed`, the output leaves through the gated norm over `gate` `[B, S, H, P]` and `weight` `[H, P]`
     (`recurrence.Hooks.output`): in the template's output launch where it runs the scan
     (`Mamba2._in_scan`)."""
@@ -132,11 +132,10 @@ def _chunked(x, dt, A, B, C, D, held=None, chunk_size: int = CHUNK_SIZE, starts=
     x, B, C = (jnp.asarray(t, operand) for t in (x, B, C))
     dt, A, D = (jnp.asarray(t, work) for t in (dt, A, D))
     held = None if held is None else jnp.asarray(held, work)
-    loads, stores, table = (None, None, 0) if forked is None else forked
     hooks = SSD if normed is None else dataclasses.replace(SSD, output=normed)
-    return chunk(hooks, Chunk(C, B, x, beta=dt, rate=A, skip=D, state=held, starts=starts, loads=loads,
-                              stores=stores, held=table, z=gate, weight=weight), chunk_size=chunk_size,
-                 dtype=work if dtype is None else dtype)
+    return chunk(hooks, Chunk(C, B, x, beta=dt, rate=A, skip=D, state=held, starts=starts, z=gate,
+                              weight=weight, **({} if forked is None else forked._asdict())),
+                 chunk_size=chunk_size, dtype=work if dtype is None else dtype)
 
 
 SSD = Hooks(decay='scalar', rated=True, delta=False, skip=True)

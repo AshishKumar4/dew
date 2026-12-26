@@ -25,7 +25,6 @@ from pool_records import served_image
 from process_support import (
     ProcessGroup,
     Worker,
-    coordinator_port,
     output,
     pool_outputs,
     report_of,
@@ -42,6 +41,7 @@ from process_support import (
 from test_whole_validation import POOLED
 from token_support import Corpus, write_token_corpus
 
+from dew._cli.launch import coordinator_port
 from dew._position import ENVELOPE
 from dew.checkpoints import FROZEN_STORE
 

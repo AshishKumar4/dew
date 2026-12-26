@@ -14,6 +14,7 @@ lives until it is read. Nothing runs in the faulting process that could need a l
 allocation, no unwinding in it). The library is built with the container's C compiler once a process; where
 none builds it, or no collector runs, the task says so and runs as before."""
 
+import atexit
 import functools
 import importlib.util
 import os
@@ -41,11 +42,10 @@ SHIM = r"""
 #ifndef PR_SET_PTRACER
 #define PR_SET_PTRACER 0x59616d61
 #endif
-#define PR_ANY ((unsigned long)-1)
 
 static const int SIGNALS[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE};
 static char pipe_path[4096], done_dir[4096];
-static int armed_waits, reporting;  /* the id of the process whose thread reports */
+static int armed_waits, collector, reporting;  /* the id of the process whose thread reports */
 
 static size_t digits(char *out, long value) {
     char reversed[24];
@@ -104,9 +104,10 @@ static void caught(int signum) {
     marked(seen, "/seen.");
     int mark = open(seen, O_CREAT | O_WRONLY, 0644);
     if (mark >= 0) close(mark);
-    /* Where Yama limits tracing, the last tracer a process named is its only one, and a rank of `dew launch`
-       names its own reader once it runs (dew/_faults.py), as pytest names its task (executed.py). */
-    prctl(PR_SET_PTRACER, PR_ANY, 0, 0, 0);
+    /* Where Yama limits tracing, the last tracer a process named, and its children, are its only ones: the
+       collector here, in place of the reader a rank of `dew launch` named (dew/_faults.py) or pytest's task
+       (executed.py). */
+    prctl(PR_SET_PTRACER, (unsigned long)collector, 0, 0, 0);
     int fd = open(pipe_path, O_WRONLY | O_NONBLOCK);
     if (fd >= 0) {
         char line[64], done[4200];
@@ -127,14 +128,15 @@ static void caught(int signum) {
 
 __attribute__((constructor)) static void armed(void) {
     const char *pipe_given = getenv("DEW_NATIVE_PIPE"), *done_given = getenv("DEW_NATIVE_DONE");
-    if (pipe_given == NULL || done_given == NULL || strlen(pipe_given) >= sizeof pipe_path
-            || strlen(done_given) >= sizeof done_dir - 32)
+    const char *collected_by = getenv("DEW_NATIVE_COLLECTOR");
+    if (pipe_given == NULL || done_given == NULL || collected_by == NULL
+            || strlen(pipe_given) >= sizeof pipe_path || strlen(done_given) >= sizeof done_dir - 32)
         return;
     strcpy(pipe_path, pipe_given);
     strcpy(done_dir, done_given);
     const char *seconds = getenv("DEW_NATIVE_SECONDS");
     armed_waits = 10 * (seconds != NULL ? atoi(seconds) : 60);
-    prctl(PR_SET_PTRACER, PR_ANY, 0, 0, 0);
+    collector = atoi(collected_by);
     for (size_t index = 0; index < sizeof SIGNALS / sizeof SIGNALS[0]; index++) {
         struct sigaction action;
         memset(&action, 0, sizeof action);
@@ -152,11 +154,13 @@ COLLECT_SECONDS = 60
 
 @functools.cache
 def built() -> tuple[Path | None, str]:
-    """The library (`SHIM`) built once a process with the container's C compiler, or None and why not."""
+    """The library (`SHIM`) built once a process with the container's C compiler, kept until the process ends,
+    or None and why not."""
     compiler = shutil.which("cc") or shutil.which("gcc")
     if compiler is None:
         return None, "no C compiler in the container"
     where = Path(tempfile.mkdtemp(prefix="dew-natives-"))
+    atexit.register(shutil.rmtree, where, ignore_errors=True)
     source = where / "natives.c"
     source.write_text(SHIM)
     library = where / "natives.so"
@@ -169,9 +173,8 @@ def built() -> tuple[Path | None, str]:
 
 @functools.cache
 def _child_groups():
-    """child_groups.py beside this file, loaded by its path, for a caller that names no process owner of its
-    own (ops' gang watcher, natives' own check): whichever loaded it, a process has one lifeline table
-    (`child_groups._cleanup`)."""
+    """child_groups.py beside this file, loaded by its path: whichever loaded it, a process has one lifeline
+    table (`child_groups._cleanup`)."""
     beside = Path(__file__).with_name("child_groups.py")
     spec = importlib.util.spec_from_file_location("armada_child_groups", beside)
     assert spec is not None and spec.loader is not None
@@ -185,8 +188,7 @@ class Capture:
     variables that arm the run's processes (`variables`; none, and `why`, where it cannot be armed). Its
     stacks are read after the run (`stacks`)."""
 
-    def __init__(self, spy: Path, environment: dict[str, str] | None = None, *,
-                 start: Callable[..., subprocess.Popen] | None = None) -> None:
+    def __init__(self, spy: Path, environment: dict[str, str] | None = None) -> None:
         self.where = Path(tempfile.mkdtemp(prefix="dew-capture-")).resolve()
         self.pipe, self.done = self.where / "pipe", self.where / "done"
         self.stacks_file = self.where / "stacks.txt"
@@ -202,12 +204,10 @@ class Capture:
             return
         os.mkfifo(self.pipe)
         self.done.mkdir()
-        # Started by the task's process owner (`start`: child_groups.start, the one beside this file where
-        # the caller names none, as ops' gang watcher, `Capture(spy)`, does), its group's lifeline killing it
-        # once the task is gone however it went, and holding none of the task's output: a collector of a
-        # session of its own on the task's stderr outlived a shard task's kill and held the shard on its
-        # output (row 17591).
-        self.collector = collector = (start or _child_groups().start)(
+        # A process group of its own (child_groups.start), whose lifeline kills it once the task is gone
+        # however it went, and holding none of the task's output: a collector of a session of its own on the
+        # task's stderr outlived a shard task's kill and held the shard on its output (row 17591).
+        self.collector = collector = _child_groups().start(
             [sys.executable, str(Path(__file__).resolve()), "collect", str(self.pipe), str(self.done),
              str(self.stacks_file), str(spy)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -223,16 +223,13 @@ class Capture:
         given = (environment or os.environ).get("LD_PRELOAD", "")
         self.variables = {"LD_PRELOAD": " ".join(part for part in (given, str(library)) if part),
                           "DEW_NATIVE_PIPE": str(self.pipe), "DEW_NATIVE_DONE": str(self.done),
+                          "DEW_NATIVE_COLLECTOR": str(collector.pid),
                           "DEW_NATIVE_SECONDS": str(COLLECT_SECONDS)}
 
     def stacks(self) -> str:
         """The collector ended, and what it read: every signalled process's native stacks, or why none."""
         if self.collector is not None:
-            self.collector.terminate()
-            try:
-                self.collector.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.collector.kill()
+            _child_groups().stop([self.collector])
         read = self.stacks_file.read_text(errors="replace") if self.stacks_file.is_file() else (
             f"no native stacks were captured: {self.why}\n" if self.why else "")
         # Each process a signal ended, read or not: its handler marks it first (`SHIM`); and the collector's

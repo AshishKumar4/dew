@@ -9,7 +9,7 @@ import itertools
 import threading
 import time
 import types
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 
 import jax
@@ -162,22 +162,6 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
 
 
 @pytest.mark.distributed
-def test_a_larger_pool_is_compiled_for_the_prompts_that_wait_on_any_process(tmp_path):
-    """A pool of pages that grows as the first process's row fills it, while the last's, whose own row holds a
-    page, has a wide prompt waiting: every process compiles the larger pool's step for that prompt behind the
-    steps, before the pool grows. A process said what waits on it only where its own rows ran short, so the
-    prompt's step compiled in front of the ones that drew (row 20210)."""
-    pool = run_pool("growing_server", tmp_path, 2, timeout=150, script=WORKER, devices=1)
-    first, last = (report["behind"] for report in pool)
-    assert first == last and [1, 128] in first[0], pool
-    lone = serving_task(capacity=192)
-    lone = lone.bind(initialized(lone.model, key=3))
-    for key, (prompt, budget) in enumerate((("123", 6), ("1234567" * 14, 4))):
-        alone = lone([prompt], budget, key=key).host()
-        assert pool[1]["drawn"][key][-budget:] == alone.tokens[0].tolist()[-budget:], prompt
-
-
-@pytest.mark.distributed
 @pytest.mark.parametrize("prefill", [False, True])
 def test_a_step_one_process_of_a_pool_has_no_room_for_is_refused_on_every_one(tmp_path, prefill):
     """A server over two processes, the second's devices alone refusing each program that takes two prompts a
@@ -265,7 +249,7 @@ def test_a_server_prepares_a_prompt_alike_whatever_prompts_its_pages_hold(monkey
     assert asked[0] == asked[1]
 
 
-# --- a pool that grows, and what compiles behind the steps --------------------------------------------------
+# --- the pool's size, and what compiles behind the steps ----------------------------------------------------
 
 @pytest.fixture
 def crossover(monkeypatch) -> int:
@@ -388,37 +372,24 @@ def test_a_copy_back_waits_for_the_copy_out_that_fills_its_slot_and_no_other(pro
     assert (waited, written) == ([4, 3], [4.0] * 3)
 
 
-@pytest.mark.parametrize("rounds, sizes, prepared, repeatable", [
-    ([(300, 300), (800, 800)], (16, 32), True, False), ([(300, 800)], (32,), True, False),
-    ([(300, 300), (800, 800)], (16, 32), False, False),
-    ([(200, 200), (800, 800), (200, 200), (800, 800)], (8, 32, 8, 32), True, True)],
-    ids=["a-size-at-a-time", "past-a-size", "compiled-behind", "repeatable"])
-def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared, repeatable, crossover):
-    """A server whose caller names no cache, over rows past the crossover, pages them itself: its pool of two
-    rows begins at eight pages and grows to 16 and then to 32 as its rounds' prompts lengthen, or to 32 at
-    once where one round needs it, its rows' state moved from the size it held: each request draws what it
-    draws alone. Prepared for its prompts, no step compiles at any size, the ones that grow the pool among
-    them (row 19337), nor over fewer rows as they end among a repeatable server's (row 19702); prepared for
-    none, each next size compiles behind the steps in turn. A repeatable server runs each round's requests
-    again by the same steps over the same pools to the same likelihoods, after a round that grew the pool and
-    left its prefixes, and after a release (rows 19700 and 19701), its requests reading each other's prefixes
+@pytest.mark.parametrize("repeatable", [False, True])
+def test_a_server_pages_long_rows_itself_and_a_repeatable_ones_batches_run_alike(repeatable, crossover):
+    """A server whose caller names no cache, over rows past the crossover, pages them itself, its pool every
+    page its two rows could come to: each request draws what it draws alone, and prepared for its prompts no
+    step compiles, nor over fewer rows as they end among a repeatable server's (row 19702). A repeatable
+    server runs each round's requests again by the same steps to the same likelihoods, after a round that
+    left its prefixes and after a release (rows 19700 and 19701), its requests reading each other's prefixes
     within a `Server.batch` alone. A stack of recurrent mixers alone, which keeps no keys to page, holds its
     rows whole."""
-    lone = task(GREEDY, capacity=1024)
+    lone, rounds = task(GREEDY, capacity=1024), [(200, 200), (800, 800)] * (2 if repeatable else 1)
     server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1,
                               cache=PagedKV(prefix_cache=True) if repeatable else None, repeatable=repeatable)
-    (pool,) = paged_rows(server).pages
-    assert (pool.count, paged_rows(server).most) == (8, 32)
-    if repeatable:
-        # Its pool grown as it prepares: a batch begins at the size it opened with all the same.
-        served(server, [("3" * 600, 4)])
-        assert pool.count > 8
-    if prepared:
-        server.prepare({length for lengths in rounds for length in lengths})
-    grown, steps, drew, ran = [], [], [], server.programs.run
+    assert paged_rows(server).count == 32
+    server.prepare({length for lengths in rounds for length in lengths})
+    steps, drew, ran = [], [], server.programs.run
 
     def watched(call, variables, resident, carried):
-        steps[-1].append((call.placement, call.size, pool.count))
+        steps[-1].append((call.placement, call.size))
         return ran(call, variables, resident, carried)
 
     server.programs.run = watched
@@ -429,19 +400,10 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
                 server.reload(lone.variables)
             steps.append([])
             requests = [(str(key + 1) * length, 24) for key, length in enumerate(lengths)]
-            tickets = submitted(server, requests)
-            # The first row seated and drawing, the size compiling behind it, if any, waited for: the second
-            # row then takes its pages of the larger pool.
-            server.step()
-            server.step()
-            if server.programs.ahead is not None:
-                server.programs.ahead[1].exception()
-            server.run()
-            grown.append(pool.count)
+            tickets = served(server, requests)
             drew.append([np.asarray(ticket.result().raw_log_probs) for ticket in tickets])
             assert_drawn_alone(tickets, lone, requests)
-    assert tuple(grown) == sizes and not server.preempted
-    assert not prepared or not compiled, compiled
+    assert not server.preempted and not compiled, compiled
     for again in range(2, len(rounds)):
         assert steps[again] == steps[again - 2]
         jax.tree.map(np.testing.assert_array_equal, drew[again], drew[again - 2])
@@ -462,19 +424,16 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
     assert server.prefix_hits
 
 
-@pytest.mark.parametrize("room, most, opened, length, states", [
-    (20, 11, 8, 300, 0), (31, 16, 8, 500, 0), (11, 7, 7, 180, 0), (7, 4, 4, 120, 0), (20, 11, 8, 300, 24)],
-    ids=["a part of a double", "a double", "opened with room for its steps", "opened",
-         "beside its prefixes' states"])
-def test_a_pool_takes_no_more_pages_than_its_device_has_room_for(
-        room, most, opened, length, states, crossover):
+@pytest.mark.parametrize("room, count, length, states", [
+    (20, 13, 380, 0), (7, 4, 120, 0), (20, 13, 380, 24)],
+    ids=["a part of what its rows could take", "a few pages", "beside its prefixes' states"])
+def test_a_pool_takes_no_more_pages_than_its_device_has_room_for(room, count, length, states, crossover):
     """On a device with `room` for fewer than the 32 pages two rows could come to, beside the rest of the
-    state, a server whose caller names no pages opens its pool at no more than two thirds of it, the rest its
-    steps' (row 20318), and grows it to `most`, no move holding more of the pool it leaves and the one it
-    makes than fit (row 20303: 77 GB of pages on an 80 GB GPU, refused): the row seated last gives way to the
-    first, each request draws what it draws alone, and one longer than the pool is refused. A pool of named
-    pages is the one named, and a device with no room for a page, or for the state beside the pool, is
-    refused as the server opens. A stack of recurrent and attention layers keeps `states` of its prompts'
+    state, a server whose caller names no pages opens its pool at two thirds of them, the rest its steps'
+    (rows 20303 and 20318: 77 GB of pages on an 80 GB GPU, refused), and keeps it: the row seated last gives
+    way to the first, each request draws what it draws alone, and one longer than the pool is refused. A pool
+    of named pages is the one named, and a device with no room for a page, or for the state beside the pool,
+    is refused as the server opens. A stack of recurrent and attention layers keeps `states` of its prompts'
     prefixes beside its rows' own, which the pool leaves room for, and a prompt that goes on from one reads
     it (row 20331); where the pool lies in the host's memory they lie on the device still, and one with no
     room for them is refused."""
@@ -496,54 +455,92 @@ def test_a_pool_takes_no_more_pages_than_its_device_has_room_for(
     limit = held(roomy) + page * (room - pool.count)
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
         server, named = opening(), opening(cache=PagedKV(pages=32))
-    (pool,), requests = paged_rows(server).pages, [("1" * length, 40), ("2" * length, 40)]
-    assert (pool.count, paged_rows(server).most) == (opened, most)
-    left = page * pool.pool if most > opened else 0
+    requests = [("1" * length, 40), ("2" * length, 40)]
+    assert (pool.count, paged_rows(server).count, paged_rows(named).count) == (32, count, 32)
+    # What the steps place beside the state has the rest of the room.
+    assert held(server) + page * (room - count) <= limit
     server.prepare([length])
     assert_drawn_alone(served(server, requests), lone, requests)
-    assert pool.count == most and server.preempted
-    # The move onto its last pool held the one it left as well.
-    assert held(server) + left <= limit
+    assert server.preempted
     if states:
         onward = [(requests[1][0] + "34", 8)]
         assert_drawn_alone(served(server, onward), lone, onward)
         assert server.prefix_hits
     with pytest.raises(ValueError):
-        server.submit("3" * 64 * most, 40, key=0)
-    assert paged_rows(named).pages[0].count == 32
-    with stand_in_gpus(jax.devices()[:1], limit - page * room, share=1.0):
-        with pytest.raises(ValueError):
-            opening()
-        with pytest.raises(ValueError):
-            pages_held(jax.devices()[:1], opened, most, page=page, beside=limit)
+        server.submit("3" * 64 * count, 40, key=0)
+    with stand_in_gpus(jax.devices()[:1], limit - page * room, share=1.0), pytest.raises(ValueError):
+        opening()
     if states:
         offloaded = PagedKV(layout=KVCache(page_size=64, offloaded=True), prefix_cache=True,
                             prefix_states=states)
-        assert opening(cache=offloaded)
+        with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+            assert paged_rows(opening(cache=offloaded)).count == 32
         with (stand_in_gpus(jax.devices()[:1], limit - page * (room + 2), share=1.0),
               pytest.raises(ValueError)):
             opening(cache=offloaded)
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatch):
+    """Of pages a sixth each of what this process may take of its host's memory, a pool on a device that
+    states none (a CPU's, whose arrays lie in the host's), one offloaded to the host's and one of both take
+    two thirds of what their null page leaves of the device's part: three, one where two devices share the
+    host, two beside a quarter of it that another leaf takes, and none, which is refused, beside most. A
+    server that two processes of one host span takes half of it for each, though neither recorded its share of
+    the host (a pool that JAX's own initialization joined)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.distributed.placement import placed_bytes
+
+    here, host, most = NamedSharding(Mesh(np.asarray(jax.devices()[:1]), ("rows",)), PartitionSpec()), 6000, 8
+
+    def held(devices: int, near: int, far: int, beside: int = 0) -> int:
+        """The pages of a pool whose page is `near` bytes on the device and `far` in the host's memory."""
+        pool = [jax.ShapeDtypeStruct((most + 1, size), jnp.uint8, sharding=lies)
+                for size, lies in ((near, here), (far, here.with_memory_kind("pinned_host")))]
+        other = jax.ShapeDtypeStruct((beside,), jnp.uint8, sharding=pool[1].sharding)
+        return pages_held(jax.devices()[:devices], most, host=host, pool=pool, state=(pool, other))
+
+    for near, far in ((1000, 0), (0, 1000), (500, 500)):
+        assert (held(1, near, far), held(2, near, far), held(1, near, far, 1500)) == (3, 1, 2)
+        with pytest.raises(ValueError):
+            held(1, near, far, 4500)
+
+    server = Server.from_task(task(GREEDY, capacity=64), slots=2, capacity=64, cache=PagedKV(page_size=8))
+    programs, rows, (pool,) = server.programs, paged_rows(server), paged_rows(server).pages
+    state, whole, pooled = placed_bytes(programs.over.state), rows.count, pooled_in(server.cache)
+    page = sum(leaf.nbytes for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache) if pooled(path)
+               ) // pool.pool
+    available = state * 6 // 5
+    monkeypatch.setattr("psutil.virtual_memory", lambda: types.SimpleNamespace(available=available))
+    taken = []
+    for processes in (1, 2):
+        # Each says of itself what this one does.
+        programs.agreed = lambda phase, operation, said, processes=processes: (
+            (outcome := operation()), [said(outcome)] * processes)
+        rows.held_to(whole)
+        programs.fitted(server.model, server.variables)
+        taken.append(rows.count * page)
+    alone, shared = taken
+    assert 3 * 2 * shared <= 2 * available < 3 * 2 * alone
+
+
 @pytest.mark.usefixtures("unshared")
-def test_a_server_stops_its_rows_and_frees_its_weights_while_a_larger_pool_compiles(crossover):
-    """A server whose pool's next size still compiles behind its steps, its layout chosen and the step that
-    admits over it lowered and not done: rows withdrawn stop at the next step, which waits for no step's
-    compile, though the program that stops them is the larger pool's too; `Server.release` frees the server's
-    copy of its weights, a compile taking their shapes alone; and the server, handed weights again, serves
-    on."""
+def test_a_server_stops_its_rows_and_frees_its_weights_while_a_step_compiles_behind_it(crossover):
+    """A server whose smaller step still compiles behind the others: rows withdrawn stop at the next step,
+    which waits for no step's compile; `Server.release` frees the server's copy of its weights, a compile
+    taking their shapes alone; and the server, handed weights again, serves on."""
     import gc
     import weakref
 
     compiling, released = threading.Event(), threading.Event()
     lone, server, requests = long_rows(2, crossover)
-    behind = itertools.count(1)
+    narrowing(server)
 
     def held(event: str, seconds: float, **named: object) -> None:
-        """Keeps the thread that compiled a step of the larger pool until the release, but for the first,
-        whose compile chooses the pool's layout."""
+        """Keeps the thread that compiled a step behind the others until the release."""
         if (event == "/jax/core/compile/backend_compile_duration" and "_stepped" in str(named.get("fun_name"))
-                and threading.current_thread() is not threading.main_thread() and next(behind) > 1):
+                and threading.current_thread() is not threading.main_thread()):
             compiling.set()
             released.wait()
 
@@ -555,9 +552,9 @@ def test_a_server_stops_its_rows_and_frees_its_weights_while_a_larger_pool_compi
     overdue.start()
     try:
         tickets = submitted(server, requests)
-        while server.programs.ahead is None:
+        while server.programs.behind is None:
             server.step()
-        _, larger = server.programs.ahead
+        _, smaller = server.programs.behind
         assert compiling.wait(300)
         for ticket in tickets:
             server.cancel(ticket)
@@ -571,109 +568,10 @@ def test_a_server_stops_its_rows_and_frees_its_weights_while_a_larger_pool_compi
         overdue.cancel()
         released.set()
         jax.monitoring.unregister_event_duration_listener(held)
-    larger.result()
+    smaller.result()
     assert not alive, alive
     server.reload(lone.variables)
     assert_drawn_alone(served(server, requests[:1]), lone, requests[:1])
-
-
-def test_a_growing_pools_next_size_compiles_behind_the_steps_and_a_row_alone_waits_for_it(crossover):
-    """A server prepared for nothing compiles its pool's next size on a thread of its own once its rows hold
-    half the pool, and the steps after take it as it is ready: the stepping thread compiles nothing more, the
-    pool grown and every request drawing what it draws alone, one that waited for a slot with a prompt of a
-    length no step had admitted among them (row 19418). A request whose prompt alone outgrows the first pool,
-    with no row to run beside it, waits for the size that holds it; and `Server.prepare` as the next size
-    compiles waits for that compile and takes it (row 19433), a prompt that grows the pool to it compiling no
-    step."""
-    lone, server, requests = long_rows(2, crossover)
-    requests.append(("3" * 100, 8))
-    (pool,) = paged_rows(server).pages
-    begun = pool.count
-    tickets = submitted(server, requests)
-    # Both rows seated, one a step: the pool is held whole.
-    server.step()
-    server.step()
-    assert server.programs.ahead is not None
-    larger = server.programs.ahead[1].result()
-    # What the rows drew by, and what the request that waits comes to.
-    assert {size.piece.width for size in larger.admits} == {128, 256}
-    with compiled_on_this_thread() as compiled:
-        server.run()
-    assert begun < pool.count and not server.preempted
-    assert not [name for name in compiled if "step" in name or "grown" in name], compiled
-    assert_drawn_alone(tickets, lone, requests)
-
-    lone, server, _ = long_rows(1, crossover)
-    outgrowing = [("12" * (crossover // 2 + 32), 4)]
-    assert_drawn_alone(served(server, outgrowing), lone, outgrowing)
-
-    lone, server, requests = long_rows(2, crossover)
-    server.programs.compile_ahead(2 * begun)
-    assert server.programs.ahead is not None
-    ahead = server.programs.ahead[1]
-    server.prepare([len(prompt) for prompt, _ in requests])
-    assert server.programs.ahead is None and server.programs.ready[2 * begun] is ahead.result()
-    with compiled_while(Server, "step") as compiled:
-        tickets = served(server, requests)
-    assert not compiled, compiled
-    assert_drawn_alone(tickets, lone, requests)
-
-
-def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had(crossover):
-    """Two prompts a step on devices that state their memory, over a pool that grows as they serve: the larger
-    pool's programs are compiled behind the steps with the sizes the smaller one judged, so prompts that come
-    together after it grew, and one alone, compile no step where they are served."""
-    short = ("3" * 40, 4)
-    with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
-        lone = task(GREEDY, capacity=2 * crossover)
-        server = Server.from_task(lone, slots=2, capacity=2 * crossover, decode_steps=4)
-        (pool,) = paged_rows(server).pages
-        opened = pool.count
-        served(server, [(str(key + 1) * 40, 4) for key in range(2)])
-        submitted(server, [(str(key + 1) * (crossover - 8), 24) for key in range(2)])
-        # Both rows seated, which hold the pool whole: its next size compiles behind the steps.
-        while server.programs.ahead is None:
-            server.step()
-        server.programs.ahead[1].result()
-        server.run()
-        assert pool.count > opened
-        with compiled_on_this_thread() as compiled:
-            tickets = served(server, [short] * 2) + served(server, [short], first=2)
-    assert not [name for name in compiled if "step" in name], compiled
-    assert_drawn_alone(tickets, lone, [short] * 3)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_larger_pool_holds_the_step_a_waiting_prompt_takes_in_whichever_group_seats_it(crossover):
-    """Two groups of a row each: a prompt waits whose first pages the first group's row keeps and the second's
-    does not, as the pool's next size compiles behind their steps. The second's row ends first, so the prompt
-    is admitted there whole, not from those pages on, by a step the larger pool holds (row 19873), and every
-    request draws what it draws alone."""
-    lone, requests = task(GREEDY, capacity=4 * crossover), [
-        ("1" * 100, 120), ("2" * 8, 60), ("1" * 100 + "3" * 200, 4)]
-    server, asked = Server.from_task(placed(lone, MESHES["groups"]()), slots=2, capacity=4 * crossover,
-                                     decode_steps=4, cache=PagedKV(prefix_cache=True)), []
-    # A draw takes as long as a thousand tokens of a prompt, so no step cuts one.
-    clocked(server, drawing=1000, prompt=1)
-    compile_ahead = server.programs.compile_ahead
-
-    def watched(part, sizes=()):
-        asked.extend(sizes)
-        compile_ahead(part, sizes)
-
-    server.programs.compile_ahead = watched
-    tickets = submitted(server, requests)
-    while server.programs.ahead is None:
-        server.step()
-    assert not any(ticket.done() for ticket in tickets)
-    server.programs.ahead[1].result()
-    server.programs.calls.clear()
-    with compiled_on_this_thread() as compiled:
-        server.run()
-    widths = {size.piece.width for size in sizes_run(server)}
-    assert widths and min(widths) >= 300 and widths <= {size.piece.width for size in asked}, (widths, asked)
-    assert not [name for name in compiled if "step" in name], compiled
-    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_a_step_is_timed_no_shorter_than_it_ran():
@@ -990,7 +888,7 @@ def test_a_server_reads_its_prompts_as_loses_them_the_least():
         each.prepare([3])
         assert {size.rows for size in each.programs.over.admits} == compiled
 
-    def drew(drawing: float, prompt: float, server: Server = server) -> list[int]:
+    def drew(drawing: float, prompt: float | Mapping[int, float], server: Server = server) -> list[int]:
         """How many of the eight requests, come together, have drawn, each time more have."""
         tickets, drawn = submitted(clocked(server, drawing, prompt), requests), []
         while server.busy:
@@ -1005,12 +903,9 @@ def test_a_server_reads_its_prompts_as_loses_them_the_least():
     assert drew(10_000, 1) == [4, 8]
     server.programs.drained()
     assert drew(10_000, 1) == [8]
-    # A larger pool, compiled behind the steps for what waits, holds the steps those prompts take.
-    growing = Server.from_task(lone, slots=8, capacity=128)
-    tickets = submitted(growing, requests)
-    assert {size.rows for size in growing._sizes_said([growing._waiting_sizes()], counted=False)} == {1, 4}
-    growing.run()
-    assert_drawn_alone(tickets, lone, requests)
+    # Three prompts lose 39 s one a step, 43 two and 40.5 at once: the least lies past a worse count.
+    requests = requests[:3]
+    assert drew(1, {64: 2, 128: 5, 256: 6.25}) == [1, 2, 3]
 
     # The pieces of a long prompt come back for each next step, and hold no short one to wait for them all.
     requests = [("1234567" * 12, 4), ("89", 4)]
@@ -1342,47 +1237,10 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
 
 
 @pytest.mark.usefixtures("unshared")
-def test_a_larger_pools_compile_of_a_refused_step_leaves_the_pool_held_to_wait_for_its_room(
-        monkeypatch, crossover):
-    """A step of two prompts refused for the devices' memory, asked for again as they have more to give, no
-    two prompts there to take it, while a larger pool compiles the same step and is refused it too. The room
-    gone again, the pool the server holds asks its compiler for that step no more, in room it was refused in:
-    the larger's compile had taken the pending request for its own."""
-    lone, two, asked = task(GREEDY, capacity=2 * crossover), [(str(digit) * 40, 4) for digit in (1, 2)], [0]
-
-    def refuses(lowered):
-        asked[-1] += (refused := admits(lowered, 2))
-        return refused
-
-    refused_for_memory(monkeypatch, refuses)
-    on = functools.partial(stand_in_gpus, jax.devices()[:1], share=1.0)
-    with on(1 << 40):
-        server = narrowing(Server.from_task(lone, slots=2, capacity=2 * crossover, admission=2,
-                                            decode_steps=4))
-        (pool,) = paged_rows(server).pages
-        assert_drawn_alone(served(server, two), lone, two)
-        server.programs.drained()
-        refused = set(server.programs.over.refused)
-    with on((1 << 40) + (1 << 30)):
-        assert_drawn_alone(served(server, two[:1]), lone, two[:1])
-        assert refused and refused.isdisjoint(server.programs.over.refused)
-        asked.append(0)
-        server.programs.compile_ahead(2 * pool.count, sorted(refused))
-        assert server.programs.ahead is not None
-        assert refused <= set(server.programs.ahead[1].result().refused) and asked[-1]
-    asked.append(0)
-    with on(1 << 40):
-        assert_drawn_alone(served(server, two), lone, two)
-        server.programs.drained()
-    assert asked[-1] == 0, asked
-
-
-@pytest.mark.usefixtures("unshared")
-def test_a_step_refused_among_several_leaves_the_others_to_serve(monkeypatch, crossover):
+def test_a_step_refused_among_several_leaves_the_others_to_serve(monkeypatch):
     """Devices whose compiler refuses every step of several prompts for their memory, where several compile
     together: a server prepares for prompts of two widths, one that has compiled nothing takes two prompts in
-    pieces of two widths, and a pool grows behind the steps of one whose next two prompts wait, each with the
-    steps that take one prompt."""
+    pieces of two widths, each with the steps that take one prompt."""
     widths = (64, 128, 256)
     refused_for_memory(monkeypatch, lambda lowered: any(
         admits(lowered, rows, width) for rows in (2, 4) for width in widths))
@@ -1395,20 +1253,6 @@ def test_a_step_refused_among_several_leaves_the_others_to_serve(monkeypatch, cr
         cold = Server.from_task(lone, slots=4, capacity=192, chunk=128)
         pieces = [(str(digit) * 140, 4) for digit in (1, 2)]
         assert_drawn_alone(served(cold, pieces), lone, pieces)
-
-        lone = task(GREEDY, capacity=2 * crossover)
-        server = Server.from_task(lone, slots=2, capacity=2 * crossover, decode_steps=4)
-        (pool,) = paged_rows(server).pages
-        opened = pool.count
-        requests = [*((str(digit) * (crossover - 8), 24) for digit in (1, 2)),
-                    *((str(digit) * 100, 4) for digit in (3, 4))]
-        tickets = submitted(server, requests)
-        while server.programs.ahead is None:
-            server.step()
-        assert {size.rows for size in server.programs.ahead[1].result().admits} == {1}
-        server.run()
-        assert pool.count > opened
-    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_a_server_that_has_served_prepares_a_step_of_one_row_and_of_every_one():

@@ -102,34 +102,36 @@ def _written(v, beta):
     return v if beta is None else (v.astype(jnp.float32) * beta[..., None]).astype(v.dtype)
 
 
-def _walk(k, v, beta, exps, h0, reads, chunks, forks, entries, held: int, decay: str, delta: bool):
+def _walk(k, v, beta, exps, h0, reads, chunks, forks, entries, held: int, decay: str, delta: bool,
+          leaves: bool = False):
     """The WY form and the state walk: `(W, inverse, H_c, V_new, final)`, a forked call's documents each from
     its slot of `h0`'s given memories and the `held` its documents leave, plus its entry write where `entries`
-    gives them; the linear rule's (`delta` false) its gated values in `V_new`'s place, no WY form."""
+    gives them, `final` those left `[B, held, Hv, Dk, Dv]` where it `leaves` them; the linear rule's (`delta`
+    false) its gated values in `V_new`'s place, no WY form."""
     if not delta:
         # The states' launch scales its decayed keys by the gate in fp32, its values as they come (one
         # rounding fewer); the output launch and the gradients read the values written at their gate.
-        states, final, *_ = _rime_composites.recurrence_chunk_h(
+        states, final, *left = _rime_composites.recurrence_chunk_h(
             k, None, v, exps, h0, chunks=chunks, forks=forks, entries=entries, beta=beta, held=held,
             decay=decay, has_state_out=True)
-        return None, None, states, _written(v, beta), final
+        return None, None, states, _written(v, beta), left[0] if leaves else final
     w, u, inverse = _rime_composites.recurrence_chunk_wu(k, v, beta, exps, reads=reads, chunks=chunks,
                                                          decay=decay)
-    states, corrected, final, *_ = _rime_composites.recurrence_chunk_h(
+    states, corrected, final, *left = _rime_composites.recurrence_chunk_h(
         k, w, u, exps, h0, chunks=chunks, forks=forks, entries=entries, held=held, decay=decay,
         has_state_out=True)
-    return w, inverse, states, corrected, final
+    return w, inverse, states, corrected, left[0] if leaves else final
 
 
 def _forward(query, key, value, g, beta, state, reads, chunks, forks, entries, scale: float, decay: str,
-             keep: bool, held: int, delta: bool, readout: tuple[str, int]):
+             keep: bool, held: int, delta: bool, readout: tuple[str, int], leaves: bool = False):
     begins = _segment_begins(chunked.dense_table(*value.shape[:2]) if chunks is None else chunks,
                              value.shape[1])
     exps = None if g is None else _cumulated(g, begins)
     # The queries as the launches read them, scaled and rounded once to their dtype.
     scaled = (query.astype(jnp.float32) * scale).astype(query.dtype)
     w, inverse, states, corrected, final = _walk(key, value, beta, exps, state, reads, chunks, forks, entries,
-                                                 held, decay, delta)
+                                                 held, decay, delta, leaves)
     out = _rime_composites.recurrence_chunk_o(scaled, key, corrected, states, exps, chunks=chunks,
                                               decay=decay, readout=readout[0], ranks=readout[1])
     memory = checkpoint_name((w, inverse, states, corrected), Residual.DELTA_MEMORY) if keep else None
@@ -216,7 +218,7 @@ values' dtype, the final state fp32 (a forked call's row's last document's)."""
 
 def local_rule(query, key, value, g, beta, state, starts=None, reads=None, firsts=None, loads=None,
                stores=None, entries=None, *, scale: float, held: int = 0, delta: bool = True,
-               readout: tuple[str, int] = ("after", 1)):
+               readout: tuple[str, int] = ("after", 1), leaves: bool = False, lane: int = 0):
     """`rule` on one shard's operands as the delta rule's routes take them (`recurrence_chunk.rime_rule`): the
     queries, keys and values in their common dtype, the decay None where the rule has none, packed documents'
     first tokens `starts` `[B, T]`, each a sequence of its own on its row's own chunks (`chunk_table`), the
@@ -225,7 +227,9 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
     documents (`firsts`, `loads`, `stores` `[B, D]`, `held`, `recurrence_chunk.Chunk.loads`; its `starts`
     None) each enter their slot of `state`'s given memories `[B, S', Hv, Dk, Dv]` or of those they leave, laid
     on chunks from their firsts (`document_tables`), adding its entry write where `entries` `[B, D, Hv, Dk,
-    Dv]` gives them. The linear rule's where not `delta`, its write gate `beta` or None. Each query reads the
+    Dv]` gives them, their firsts multiples of `lane` where given; one that `leaves` returns the memories they
+    leave `[B, held, Hv, Dk, Dv]` as its final, on the launches alone, with no gradient's rule (a server's
+    call). The linear rule's where not `delta`, its write gate `beta` or None. Each query reads the
     state `readout` names, `(form, ranks)` (`composites.chunked.READOUTS`: after its token's update, before
     it, or apart from each group of `ranks` tokens' writes)."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
@@ -233,11 +237,14 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
         chunks, forks = (None if starts is None else chunk_table(starts)), None
     else:
         assert firsts is not None and stores is not None, "a forked call gives its documents' slots"
-        chunks, forks = document_tables(Forked(firsts, loads, stores, None, held), value.shape[1],
+        chunks, forks = document_tables(Forked(firsts, loads, stores, None, held, lane=lane), value.shape[1],
                                         entered=entries is not None)
-    wide = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
+    g, beta, state = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
     reads = None if reads is None else reads.astype(key.dtype)
     entries = None if entries is None else entries.astype(jnp.float32)
+    if leaves:
+        return _forward(query, key, value, g, beta, state, reads, chunks, forks, entries, scale, decay,
+                        keep=False, held=held, delta=delta, readout=readout, leaves=leaves)[0]
     keep = not recomputed_memory()
-    return rule(query, key, value, *wide, reads, chunks, forks, entries, scale, decay, keep, held, delta,
-                readout)
+    return rule(query, key, value, g, beta, state, reads, chunks, forks, entries, scale, decay, keep, held,
+                delta, readout)

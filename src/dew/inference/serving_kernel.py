@@ -36,6 +36,7 @@ from dew.inference.tasks import merge_sized
 from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
 from dew.mesh import logical_spec
+from dew.nn import derivatives
 from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE
 from dew.nn.backbones.layer_names import DEPTHS, group_layers, layer_index
 from dew.nn.block_draft import CheckedPasses
@@ -52,7 +53,7 @@ from dew.nn.kernels.options import (
     compiler_options,
     compiling_together,
 )
-from dew.nn.kernels.templates import bodies, compiling
+from dew.nn.kernels.templates import compiling
 from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.kv_cache import (
     LAYERS_ALIKE,
@@ -75,6 +76,7 @@ from dew.nn.kv_cache import (
     staged,
     with_rounding_keys,
 )
+from dew.nn.lanes import Lanes
 from dew.nn.moe import inference_exchanges
 from dew.nn.paged_entries import GroupedRows, grouped
 from dew.nn.progress import END, Progress, progressed
@@ -795,7 +797,7 @@ def _prefilled_apart(model: nn.Module, params: Variables, pad_id: int, placement
     prompts over a fresh cache, as a dense admission's are (`rows_prefilled`), and pieces going on from what
     the decoding mesh `lent` of their rows (`lent_rows`, `placement.continuing`; none, each starts). Over
     pages, the rows' own make the pool the pieces read and write, and of it only those they wrote go back."""
-    with bodies.settled(*(jax.tree.leaves(params) if settled else ())):
+    with derivatives.settled(*(jax.tree.leaves(params) if settled else ())):
         if isinstance(placement, Dense):
             if lent is None:
                 left, real = rows_prefilled(model, params, pad_id, admission, placement.plan, placement.prng,
@@ -1042,6 +1044,7 @@ def _mixed_forward(model: nn.Module, params: Variables, pad_id: int, placement: 
     admitted = Admitted(slots=admission.slots, cursors=admission.cursors,
                         tables=admission.tables if isinstance(placement, Paged) else None,
                         continuing=placement.continuing, fed=fed, groups=placement.groups,
+                        laned=admission.places is not None,
                         keys=rounding_keys(jax.random.wrap_key_data(admission.keys, impl=placement.prng)))
     layout = AdmittedRows(admitted, rows, prompts.shape[1])
     flat = layout.joined(jnp.where(live, tokens, pad_id), jnp.where(valid, prompts, pad_id))
@@ -1092,10 +1095,8 @@ class _Lanes(NamedTuple):
     @classmethod
     def of(cls, slots: jax.Array, group: int, groups: int) -> _Lanes:
         """Those of an admission of pieces at `slots`, over `groups` groups of `group` rows each."""
-        each, none = grouped(slots, 0, groups), jnp.zeros((groups, 1), bool)
-        follows = (each[:, 1:] == each[:, :-1]) & (each[:, 1:] < group)
-        last = jnp.where(jnp.concatenate([follows, none], axis=1), group, each)
-        return cls(jnp.concatenate([none, follows], axis=1).reshape(-1), last.reshape(-1), groups)
+        lanes = Lanes.of(slots, group, groups)
+        return cls(lanes.follows.reshape(-1), jnp.where(lanes.last.reshape(-1), slots, group), groups)
 
     def chained(self, left: jax.Array, held: jax.Array) -> jax.Array:
         """What stands before each piece: what the one before it `left` where it follows that, else what its
@@ -1359,14 +1360,14 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     as JAX raises the last of several (`checkify.check_error`), so the host
     reads the earliest failure.
 
-    With `settled` the step states its weights settled (`bodies.settled`): no launch of it or of the
+    With `settled` the step states its weights settled (`derivatives.settled`): no launch of it or of the
     step before it writes them, so a dependent launch reads its matrix ahead of its wait
     (`settled_executable`), a static argument by its place (a jit placing its inputs takes none by name).
     Every read of the cache takes each row's first `placement.reach` slots (`reaching`), the bucket of the
     slots its rows hold once it runs. A placement that admits `alone` runs no iteration and draws None. One
     that runs `placement.rows` of each group draws those rows' alone, `[steps, groups * rows, emitted]`.
     """
-    with bodies.settled(*(jax.tree.leaves(params) if settled else ())), reaching(placement.reach):
+    with derivatives.settled(*(jax.tree.leaves(params) if settled else ())), reaching(placement.reach):
 
         def advanced(state: Slots, admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, Draws]]:
             def iterated(state: Slots, admission: Admission | None) -> tuple[Slots, Draws]:
@@ -1642,7 +1643,7 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
                        settling: Settling | None = None) -> tuple[jax.stages.Compiled, bool]:
     """The executable `compiled_by` compiles of a server's step (`OuterProgram.executable`, `compiled`) at
     `arguments` (`_stepped`'s), stating its weights settled
-    (`bodies.settled`: each kernel reading one as its matrix copies its first stages before its launch's
+    (`derivatives.settled`: each kernel reading one as its matrix copies its first stages before its launch's
     wait, the step's projections' weight streams beside the launch before them, row 17550) where its compile
     writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
     weight); else, the refusal logged, its executable stating none, as does each of its kind the server
@@ -1948,35 +1949,6 @@ def history_program(formats: Formats, rows: NamedSharding | None, groups: int) -
                          out_shardings=(resident, carried))
 
 
-def _regrown(model: nn.Module, params: Variables, pad_id: int, slots: int, capacity: int,
-             plan: Speculative | None, impl: str, types: StateTypes, groups: int, resident: Slots,
-             carried: Slots) -> tuple[Slots, Slots]:
-    """A server's state over a pool of fewer pages, over the pool `model`'s layout states: each group's part
-    of every pooled leaf (`pooled_in`) its own pages first, as the tables name them (a table names a page
-    within its group's part), the rest of its part as a fresh pool holds it (`opened`); every other leaf as
-    it is."""
-    held = joined(resident, carried)
-    fresh = opened(model, params, pad_id, slots, capacity, plan, impl, types)
-    pooled = pooled_in(held.decoder.cache)
-
-    def kept(path: tuple[jax.tree_util.KeyEntry, ...], new: jax.Array, old: jax.Array) -> jax.Array:
-        if not pooled(path):
-            return old
-        axis = _pages_axis(path)
-        part = (*(slice(None),) * (axis + 1), slice(0, old.shape[axis] // groups))
-        return grouped(new, axis, groups).at[part].set(grouped(old, axis, groups)).reshape(new.shape)
-
-    cache = jax.tree_util.tree_map_with_path(kept, fresh.decoder.cache, held.decoder.cache)
-    return split_donated(dataclasses.replace(held, decoder=dataclasses.replace(held.decoder, cache=cache)))
-
-
-def grown_program(formats: Formats) -> OuterProgram:
-    """The program that moves a server's state onto a larger pool (`_regrown`), allocated in `formats`, the
-    old state donated."""
-    return outer_program(_regrown, static_argnums=(0, 2, 3, 4, 5, 6, 7, 8), donate_argnums=(9, 10),
-                         out_shardings=split_donated(formats))
-
-
 def _host_moves(read: Callable, write: Callable, placed: tuple[Placements, ...], out: Placements,
                 rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The pair of programs that move a device store's places, placed as `placed` (its arguments before the
@@ -2179,13 +2151,13 @@ class Shortage(NamedTuple):
 
 
 class PoolPrograms(NamedTuple):
-    """What a server runs over its cache at one size of its pool (`Programs.made`)."""
+    """What a server runs over its cache (`Programs.made`)."""
 
     model: nn.Module
     """The model over the pool."""
     weights: Variables
     """The served weights' shapes, which each of its programs compiles for: the weights themselves are the
-    server's to free (`Server.release`) while a larger pool's compile behind its steps."""
+    server's to free (`Server.release`)."""
     formats: Formats
     state: tuple[Slots, Slots]
     """The state's shapes in `formats`, as a step takes it (`state_shapes`)."""
@@ -2199,9 +2171,7 @@ class PoolPrograms(NamedTuple):
     """The steps that compile one executable a placement and an admission's size (`Dispatched`)."""
     movers: dict[str, Callable]
     """The programs that move the state's pages, tables and row states (`Programs._mover_programs`), where
-    they are compiled ahead of the pool."""
-    grown: dict[int, Callable]
-    """The program that moves a smaller pool's state onto this one, by a group's pages of it."""
+    they are compiled before a step runs one."""
     decodes: set[Held]
     """The decoding steps compiled beside `chosen`, by what each reads and runs."""
     admits: dict[AdmittedSize, set[Held]]
@@ -2216,13 +2186,12 @@ class PoolPrograms(NamedTuple):
     left. Each with the room there was, which says when it is asked for again (`Programs.refuses`)."""
     asked: dict[str, Shortage]
     """The admitting steps asked for again here (`Programs.asked_again`), none compiled since, by the names
-    every process agreed: the room each was refused in, which its compile finds more than, or waits for. Each
-    pool's own: one that compiles behind the steps takes no turn of the pool they run over."""
+    every process agreed: the room each was refused in, which its compile finds more than, or waits for."""
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the
     server prefills on one."""
     halted: Callable[[Slots, jax.Array], Slots]
-    """The program that stops rows (`halt_program`), compiled as the pool's are made: a row cancelled or
+    """The program that stops rows (`halt_program`), compiled as the rest are made: a row cancelled or
     preempted stops at the next step, whatever compiles behind it."""
 
     def taken(self, placement: Placement, admission: Admission | None) -> Step:

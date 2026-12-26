@@ -20,7 +20,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import attending, decoder, initialized
-from process_support import compiled_on_this_thread
 from serving_support import assert_same_draws, assert_same_generation, paged_rows
 
 from dew import kernels
@@ -257,13 +256,10 @@ def longer(task: TextGeneration, capacity: int) -> TextGeneration:
 @attending("reference")
 @pytest.mark.parametrize("kind, read", [("attention", 15), ("attention", 12), ("parallel", 12)],
                          ids=["whole", "a page damaged", "a state partway"])
-def test_a_request_whose_prefix_is_stored_is_seated_over_a_grown_pool_by_a_step_compiled_behind(
-        kind, read, tmp_path):
-    """A pool's next size compiles behind the steps before the store looks for a waiting request's prefix.
-    The request is seated over the larger pool by a step compiled there, wherever its prefix's read ends: at
+def test_a_request_goes_on_from_wherever_the_read_of_its_stored_prefix_ends(kind, read, tmp_path):
+    """A request that waits for its seat as the store reads its prefix goes on from where that read ends: at
     its last page, at a page before one that proves damaged (row 19582), or, its pages all stored, at the
-    deepest row state an earlier prompt left. The thread that serves compiles none."""
-    # A pool that grows begins at 2048 slots of pages a row: eight pages, then the row's sixteen.
+    deepest row state an earlier prompt left."""
     task, size = longer(served(kind), 4096), 256
     opening = functools.partial(opened, task, tmp_path, slots=1, capacity=4096, page_size=size)
     prompt, beside = ([1 + step * place % 12 for place in range(length)] for step, length in (
@@ -285,59 +281,11 @@ def test_a_request_whose_prefix_is_stored_is_seated_over_a_grown_pool_by_a_step_
         prompt = prompt[:14 * size + 1]
 
     server = opening(pages=None)
-    pool, = paged_rows(server).pages
-    begun = pool.count
     server.submit(beside, BUDGET, key=0)
     waiting = server.submit(prompt, BUDGET, key=1)
-    while server.programs.ahead is None:
-        server.step()
-    server.programs.ahead[1].result()
-    with compiled_on_this_thread() as compiled:
-        server.run()
-    assert not [name for name in compiled if "step" in name or "grown" in name], compiled
-    assert begun < pool.count and server.prefix_hits == read * size
-    assert_same_draws(waiting.result(), task([prompt], BUDGET, key=1))
-
-
-@attending("reference")
-def test_a_pool_compiled_ahead_counts_the_pages_a_waiting_request_still_reads(tmp_path):
-    """A larger pool is compiled for a waiting prompt whose stored pages are still being read, by all it may
-    have left once the read ends: its last token, or its tokens from any page's end where one proves gone."""
-    task, size = longer(served("attention"), 4096), 256
-    opening = functools.partial(opened, task, tmp_path, slots=2, capacity=4096, page_size=size)
-    prompt, beside = ([1 + step * place % 12 for place in range(length)] for step, length in (
-        (7, 15 * size + 1), (5, 2100)))
-    earlier = opening()
-    drawn(earlier, prompt)
-    drawn(earlier, prompt)
-    written(earlier)
-    server = opening(pages=None)
-    with unread(tmp_path):
-        for key, each in enumerate((beside, prompt)):
-            server.submit(each, BUDGET, key=key)
-        while server.programs.ahead is None:
-            server.step()
-        larger = server.programs.ahead[1].result()
-        assert server.occupancy == 1 and server.queued == 1
-    assert {each.piece.width for each in larger.admits} == {64, 512, 1024, 2048, 4096}
     server.run()
-
-
-@attending("reference")
-def test_a_pool_compiled_ahead_counts_the_pages_a_row_beside_still_writes():
-    """A larger pool is compiled for a waiting prompt whose first pages a row seated before it is to write in
-    a later step: its 1900 tokens now, its last 204 once they are written."""
-    first, second = ([place % 11 + start for place in range(1700)] for start in (1, 2))
-    # Two such rows hold more than half the pages the pool begins at, 2048 slots of them a row.
-    server = Server.from_task(longer(served("attention"), 4096), slots=3, capacity=4096, admission=1,
-                              cache=PagedKV(page_size=32, prefix_cache=True))
-    for prompt in (first, second, [*second, *first[:200]]):
-        server.submit(prompt, BUDGET, key=0)
-    while server.programs.ahead is None:
-        server.step()
-    assert server.occupancy == 2 and server.queued == 1
-    larger = server.programs.ahead[1].result()
-    assert {size.piece.width for size in larger.admits} == {2048, 256}
+    assert server.prefix_hits == read * size
+    assert_same_draws(waiting.result(), task([prompt], BUDGET, key=1))
 
 
 @attending("reference")

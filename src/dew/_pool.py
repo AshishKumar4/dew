@@ -374,6 +374,13 @@ _SHARED: list[bool] = []
 """Whether this process has recorded its share of its host (`share_host`), once a process."""
 
 
+def share_among(mine: Mapping, every: Sequence[Mapping]) -> HostShare:
+    """This process's share of its host as its pool recorded it (`share_host`), or, where none has, among the
+    processes whose `sharing_key`s are `every`, its own `mine` among them (`shared_by`): those a server spans,
+    in a pool JAX's own initialization joined that Dew has not readied."""
+    return SHARE if _SHARED else shared_by(mine, every)
+
+
 def share_host(gathered: Callable[[dict], list[dict]]) -> HostShare:
     """Record this process's share of its host (`SHARE`, `shared_by`), from every process's `sharing_key`,
     which `gathered` takes from every process of the pool in one round

@@ -472,6 +472,59 @@ def test_a_run_compiled_ahead_for_this_gpu_compiles_nothing_on_it_and_is_refused
                    env=computing_otherwise(environment), check=True)
 
 
+CONFIGURED = """
+import json
+import sys
+from pathlib import Path
+
+from run_kinds import lm
+
+from dew.config.lm import LMRunConfig
+from dew.telemetry.compiles import Compiles
+from dew.training.ahead import CompiledAhead
+from dew.training.targets import AheadTarget
+
+arm, root, step = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+stated = ["--trainer.name", "run", "--trainer.checkpoint-dir", str(root / "runs"), "--trainer.steps", "2"]
+if arm == "build":
+    run = LMRunConfig.cli(stated, default=lm(root, drawn=False))
+    try:
+        run.lower(AheadTarget(generation=sys.argv[4], devices=1, path=step, topology=sys.argv[5]))
+    except CompiledAhead as ended:
+        assert ended.code == 0
+else:
+    run = LMRunConfig.cli([*stated, "--trainer.ahead", step], default=lm(root, drawn=False))
+    with Compiles(None) as compiles:
+        run.run()
+    print(json.dumps([[program.name, program.where] for program in compiles.programs if program.built]))
+"""
+"""A tiny decoder's configured language-model run (`run_kinds.lm`) under argv[2]: `build` compiles its step
+ahead to argv[3] for the GPU generation argv[4] over the topology at argv[5], where no GPU is visible; `run`
+trains it handed that step (`--trainer.ahead`) through its public path (`RunConfig.run`) and prints each
+program it compiled."""
+
+
+@pytest.mark.compiles_at_run(reason=AT_RUN)
+def test_a_configured_run_handed_its_step_compiles_nothing_on_this_gpu_as_its_process_readies(tmp_path):
+    """A configured run (`RunConfig.run`, the path `dew train` takes) handed its step compiled ahead over this
+    GPU's own topology where no GPU is visible trains in a fresh process over an empty cache compiling
+    nothing on the GPU: it reads its step before its process readies, so the runtime's probes built with it
+    are taken as the process makes its handles (row 20332: the process readied first, compiling each probe
+    on its GPU, and read its step after)."""
+    (tmp_path / "configured.py").write_text(CONFIGURED)
+    environment = environment_of(tmp_path)
+    topology, step = tmp_path / "topology.bin", str(tmp_path / "step.dew-aot")
+    topology.write_bytes(topologies.get_attached_topology("cuda").serialize())
+    generation = BuildTarget.of(jax.devices()[:1]).generation
+    subprocess.run([sys.executable, str(tmp_path / "configured.py"), "build", str(tmp_path / "build"), step,
+                    generation, str(topology)],
+                   env={**environment, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"}, check=True)
+    run = [sys.executable, str(tmp_path / "configured.py"), "run", str(tmp_path / "run"), step]
+    ran = subprocess.run(run, env=cold(environment, tmp_path / "run-cache"), check=True, capture_output=True,
+                         text=True)
+    assert json.loads(ran.stdout.strip().splitlines()[-1]) == []
+
+
 @pytest.mark.compiles_at_run(reason=AT_RUN)
 def test_a_sampled_run_compiled_ahead_for_this_gpu_compiles_none_of_its_counts_on_it(tmp_path):
     """A run that draws its looped model's pass count per microbatch (`SampledPasses`), handed its step
@@ -635,79 +688,6 @@ def test_a_fresh_state_placed_on_a_gpu_draws_the_bits_of_jaxs_default_lowering()
         with drawing():
             rolled = jax.jit(bits)(key)
         assert np.array_equal(np.asarray(rolled), np.asarray(jax.jit(lambda key: bits(key))(key)))
-
-
-CERTIFIED = """
-import json
-import sys
-
-import jax
-import jax.numpy as jnp
-
-from dew.kernels import use
-from dew.nn.kernels import recurrence_selective
-from dew.nn.kernels.generation import compile_only_gpus, device_generation
-from dew.nn.kernels.templates import compiling, refusals, report
-from dew.nn.mixers.mamba import selective_scan
-
-stated = []
-compile_ = jax.stages.Lowered.compile
-
-
-def recorded(lowered, compiler_options=None, *args, **kwargs):
-    # A certification's own program (`launch_names.named`'s `certified_` name), the options JAX compiles it
-    # under.
-    if "certified_" in lowered._lowering.stablehlo().operation.attributes["sym_name"].value:
-        stated.append(compiler_options)
-    return compile_(lowered, compiler_options, *args, **kwargs)
-
-
-jax.stages.Lowered.compile = recorded
-device = jax.devices("gpu")[0] if sys.argv[1] == "here" else compile_only_gpus(device_generation())[0]
-placed = jax.sharding.NamedSharding(jax.sharding.Mesh([device], ("x",)), jax.sharding.PartitionSpec())
-rows = jax.ShapeDtypeStruct((1, 64, 256), jnp.bfloat16, sharding=placed)
-rates = jax.ShapeDtypeStruct((256, 16), jnp.float32, sharding=placed)
-states = jax.ShapeDtypeStruct((1, 64, 16), jnp.bfloat16, sharding=placed)
-skip = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=placed)
-
-
-def scanned(x, dt, A, B, C, D):
-    return recurrence_selective.selective_scan(x, dt, A, B, C, D, None, None, portable=selective_scan)[0]
-
-
-# A Mosaic launch's certification: the recurrence template's selective scan, two warpgroups of channels.
-with refusals.certifying(device), use(selective_scan="mosaic_gpu"):
-    jax.jit(scanned).lower(rows, rows, rates, states, states, skip)
-# Each distinct set of options a certification compiled under.
-print(json.dumps(sorted({json.dumps(each, sort_keys=True) for each in stated})))
-"""
-
-
-@pytest.mark.compiles_at_run(reason=AT_RUN)
-def test_a_certification_compiles_alike_on_this_gpu_and_a_compile_only_one_of_its_generation(tmp_path):
-    """A launch's certification, its kernels compiled alone to be read and run nowhere (`report.certified`),
-    compiles under the same options on this GPU as on a compile-only GPU of its generation, so a run reads a
-    deviceless build's certifications from the cache they share: the run's took a CUB sort's choice off
-    its key (`xla_gpu_deviceless_cub_mode`) and the build's did not, and a GH200 run of a step built on a
-    compile-only H100 compiled its certifications again (row 8372). Each side certifies
-    in a process of its own: in one, the second reads the first's certification, keyed by its generation
-    alone, and compiles none (row 9608). Each reads and writes a compilation cache of its own too, beside
-    which its verdicts are stored (`verdict_store.store_verdict`, by generation, `report.verdict_target`): in
-    one they share, the second reads the first's verdict and compiles nothing to compare (row 10104). The
-    launch is the recurrence template's selective scan, the last Mosaic launch Dew certifies since the row
-    norm's went (#8531): once the recurrence templates go, no Mosaic launch certifies, and this test goes
-    with report's Mosaic certification."""
-    (tmp_path / "certified.py").write_text(CERTIFIED)
-    environment = environment_of(tmp_path)
-
-    def options(where: str) -> set[str]:
-        ran = subprocess.run([sys.executable, str(tmp_path / "certified.py"), where],
-                             env={**environment, "JAX_COMPILATION_CACHE_DIR": str(tmp_path / where)},
-                             check=True, capture_output=True, text=True)
-        return set(json.loads(ran.stdout.strip().splitlines()[-1]))
-
-    here = options("here")
-    assert here and here == options("compile-only"), here
 
 
 @pytest.mark.compiles_at_run(reason=AT_RUN)

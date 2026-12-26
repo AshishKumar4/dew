@@ -154,7 +154,7 @@ class Placement:
 class _Array:
     """An array operand of a launch as its recipe carries it, by its shape, its dtype's name, its manual
     axis type in its call's map (the axes it varies over, reduced or unreduced along), whether its type is
-    `weak` and whether an engine states it `settled` (`bodies.settled`): a lowering reads no traced operand's
+    `weak` and whether it is settled (`derivatives.settled`): a lowering reads no traced operand's
     values (`tuning.KernelOp.lowering`), but a kernel's name reads each of these (`tuning.lowered_once`)."""
 
     shape: tuple[int, ...]
@@ -650,7 +650,8 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
     import tokamax
     from flax import linen as nn
 
-    from dew.nn.kernels.templates import bodies, launch_names, report
+    from dew.nn import derivatives
+    from dew.nn.kernels.templates import launch_names, report
 
     placed = recipe.placement.certifying()
     mesh = placed.mesh
@@ -685,7 +686,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
             restored = generation.assumption()
             stack.enter_context(generation.assumed(recipe.target) if restored is None
                                 else generation.as_target(recipe.target))
-            stack.enter_context(bodies.settled(*settled))
+            stack.enter_context(derivatives.settled(*settled))
             report.lowered_launch(recipe.op, arguments, recipe.config, placed, recipe.reverse,
                                   _facts(recipe.inputs, mesh))
 

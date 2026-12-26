@@ -206,21 +206,26 @@ class Padding:
         past, drawing, most = functools.cache(reading.past), reading.drawing, max(map(sum, left))
         coming, each = self._coming(prompts + beside, groups)
 
+        @functools.cache
+        def pieces(padded: int) -> list[list[tuple[int, int]]]:
+            """The steps each prompt goes on for past its first at the width, and that of its last piece."""
+            return [[(whole := (tokens - 1) // padded,
+                      min(padded, shape_bucket(tokens - whole * padded, LEAST_PIECE)))
+                     for tokens in waiting] for waiting in left]
+
         def lost(rows: int, padded: int) -> float:
             # The step each of a group's prompts begins in, the first of its rows free, and ends in; of each
             # such step, how many end and the widest of their last pieces.
             spans: list[tuple[list[int], list[int]]] = []
             ends: dict[int, tuple[int, int]] = {}
-            for waiting in left:
+            for waiting in pieces(padded):
                 free, begun, ended = [0] * rows, [], []
-                for tokens in waiting:
-                    whole = (tokens - 1) // padded
+                for whole, last in waiting:
                     begun.append(free[0])
                     ended.append(free[0] + whole)
                     heapq.heapreplace(free, ended[-1] + 1)
                     count, widest = ends.get(ended[-1], (0, 0))
-                    ends[ended[-1]] = count + 1, max(widest, min(
-                        padded, shape_bucket(tokens - whole * padded, LEAST_PIECE)))
+                    ends[ended[-1]] = count + 1, max(widest, last)
                 spans.append((begun, sorted(ended)))
             clock = behind = spent = 0.0
             before, opening = 0, None
@@ -519,14 +524,14 @@ class StepSizes:
     def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, bool]]], most: int
                  ) -> dict[AdmittedSize, set[Held]]:
         """The admitting steps the prompts of `rows`, each with its pieces, run in where at most `most` of
-        them are seated together, by what each reads and feeds a row: the one plan `Server.prepare` and a pool
-        compiled behind the steps (`Programs.compile_ahead`) read. A repeatable server's is every one they
-        come to: each number of them a step seats (`admission_counts`), at each reach from the prompts' own
-        on (`reached`), which rows drawing beside them take, and each width of a block. Any other's is each
-        number over the `whole` rows, of which it compiles one prompt's and the most its devices have room
-        for: those take every number between padded until its own step pays for its compile (`Padding`). With
-        the group fields each carries and those all do together, at rows' own counts of a loop's passes where
-        one gives one, and those that end no prompt alone where they may run so (`Dense.alone`)."""
+        them are seated together, by what each reads and feeds a row, as `Server.prepare` compiles them. A
+        repeatable server's is every one they come to: each number of them a step seats
+        (`admission_counts`), at each reach from the prompts' own on (`reached`), which rows drawing beside
+        them take, and each width of a block. Any other's is each number over the `whole` rows, of which it
+        compiles one prompt's and the most its devices have room for: those take every number between padded
+        until its own step pays for its compile (`Padding`). With the group fields each carries and those all
+        do together, at rows' own counts of a loop's passes where one gives one, and those that end no prompt
+        alone where they may run so (`Dense.alone`)."""
         share = self.share
         every = tuple(sorted({name for row, _ in rows for name in row.groups}))
         any_counted = any(row.passes is not None for row, _ in rows)

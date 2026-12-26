@@ -5,8 +5,7 @@ its function (`Hook.fn`, static) and its side operands (`Side`: an array and eac
 launch name, `templates/axes.py`'s vocabulary). A hook is a pytree: a launch flattens it, its leaves the side
 operands it loads tiles of, its structure the static hook its kernel traces. What a template's site gives a
 hook (the tile, its indices, the side tiles laid as `laid` lays them) is the template's; what a hook computes
-is its traced program (`tuning.program`), which keys every launch that takes it, and whether
-a launch's kernel takes it is whether its lowering has a rule for each of its primitives (`lowers`)."""
+is its traced program. The planner admits the launch with its hook and its side operands together."""
 
 import dataclasses
 import enum
@@ -17,10 +16,7 @@ from typing import Any, Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 
-from dew.nn.derivative_kinds import marked_call_p
-from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import band
-from dew.nn.programs import equations
 
 
 @jax.tree_util.register_dataclass
@@ -103,42 +99,6 @@ def laid(tile: Sequence[str], axes: Sequence[str | None], extents: Mapping[str, 
     if not set(tile) & set(axes):
         return ()
     return tuple(extents[axis] if axis in axes else 1 for axis in tile)
-
-
-def lowering_rules(target) -> dict:
-    """The rules a hook's operations need on `target`'s Mosaic launches: a TPU core's TensorCore rules; a
-    GPU's at warpgroup semantics. Their lowering modules imported here, where a launch reads them: a model
-    importing attention loads neither (about 0.3 s an interpreter)."""
-    if targets.tpu(target):
-        from jax._src.pallas.mosaic import core as tpu_core, lowering as mosaic_tpu_lowering
-
-        return mosaic_tpu_lowering.lowering_rules[tpu_core.CoreType.TC]
-    from dew.nn.kernels import launches
-
-    return launches.mosaic_gpu_rules()
-
-
-def lowers(fn: Callable | None, arguments: Sequence[jax.ShapeDtypeStruct], target,
-           forms: Mapping | None) -> bool:
-    """Whether `target`'s Pallas lowering (`lowering_rules`) holds a rule for every primitive of `fn` on its
-    site's `arguments` (its tiles, then its side tiles), traced as a launch's body for `target` traces it
-    (`launches.tracing_body`, `generation.assumed`: a platform's branch its own): Mosaic GPU's, at warpgroup
-    semantics, have none for a transpose, which Triton's lowering takes. A marked span
-    (`derivative_kinds.marked_call_p`) lowers as its body, whose primitives are read. And whether the count a
-    launch states its cost by prices each of them for `target` in the special functions' `forms` its launch
-    compiles them in (`emission.priced`, `emission.forms_of` its family's parameters: a GEMM's accurate ones
-    state no `sin`), so a launch admits no operation its count refuses or leaves unpriced. No hook lowers
-    anywhere."""
-    from dew.nn.kernels import launches
-    from dew.nn.kernels.templates import emission
-
-    if fn is None:
-        return True
-    rules = lowering_rules(target)
-    with generation.assumed(target), launches.tracing_body(interpret=False):
-        traced = jax.make_jaxpr(fn)(*arguments)
-        return all(equation.primitive in rules or equation.primitive is marked_call_p
-                   for equation in equations(traced.jaxpr)) and emission.priced(traced.jaxpr, forms)
 
 
 class Kind(tuple, enum.Enum):

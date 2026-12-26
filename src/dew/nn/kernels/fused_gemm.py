@@ -55,14 +55,13 @@ from jax.extend.core import primitives
 
 from dew import _cache
 from dew._rime import cost as algebra_cost, facts as cost, op_work, pricing
-from dew.nn import programs
+from dew.nn import derivatives, programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import bits, gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.grouped_rows import gather_rows, rows_permuted
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
-from dew.nn.kernels.templates import bodies, emission, swizzling
 from dew.nn.kernels.templates.gemm import locality, quantized
 from dew.nn.kernels.templates.gemm.hooks import (
     ColumnLocal,
@@ -120,7 +119,7 @@ def product(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None
         out = xla_products.placed_ragged_dot(values, matrices, group_sizes, precision=precision,
                                              preferred_element_type=declared[1])
         return gemm.scattered(out, scatter)
-    settled_rhs = bodies.is_settled(rhs)
+    settled_rhs = derivatives.is_settled(rhs)
     fusible = fuser.fusible(output_fusion_prefix=True)(
         functools.partial(_product, transpose_rhs, interpret_on_cpu, group_sizes is None,
                           gather is not None, scatter is not None, declared, settled_rhs))
@@ -156,7 +155,7 @@ def _discover(region, inputs):
 def _fuse(region, inputs):
     fusing = _FUSING.set(True)
     try:
-        return fuser.fuse(bodies.settled_through(region, inputs))(*inputs)
+        return fuser.fuse(derivatives.settled_through(region, inputs))(*inputs)
     finally:
         _FUSING.reset(fusing)
 
@@ -347,10 +346,11 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
         return max(xla(work), 0.0 if target.copy_latency is None else target.copy_latency[0])
 
     def counted(body: jax_core.Jaxpr | None) -> cost.Work:
-        # A program's work counted as a kernel's body is (`emission.emitted`): each operation of the CUDA
-        # cores, of the special-function units (one MUFU an element) and each conversion an element of its
-        # result, each reduction an element of its input.
-        return cost.Work() if body is None else emission.emitted(body, 1, None).fixed
+        # The enclosing launch accounts for traffic and launch count. Only the operations of
+        # this stage execute inside it, with the same pricing as the standalone computation.
+        if body is None:
+            return cost.Work()
+        return pricing.priced(body, target).work.replace(device_bytes=0, device_reads=(), kernels=0)
 
     # The operand's base, the rows a prologue forms the operand from (its bytes the operand's).
     formed, base = region.formed, region.rows * region.depth * jnp.dtype(region.operands).itemsize
@@ -367,7 +367,8 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
             side = pricing.priced(formed.sides, target)
             sides, fused_work = _written(side, formed.side_bytes, xla), side.work
     # Each arm's launch is the product's kernel (`product_work`'s), its epilogue and prologue within it.
-    launch_fused = product + counted(region.consumers) + prologue + cost.Work(
+    consumers = counted(region.consumers)
+    launch_fused = product + consumers + prologue + cost.Work(
         device_bytes=operands + region.captured_bytes + region.output_bytes)
     launch_unfused = product + cost.Work(device_bytes=operands + written)
     fused_seconds = sides + cost.seconds(launch_fused, target)
@@ -404,7 +405,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
             unfused_seconds += cost.seconds(work, target)
             unfused_work += work
     elif region.consumers is not None:
-        chain = counted(region.consumers) + cost.Work(
+        chain = consumers + cost.Work(
             device_bytes=written + region.captured_bytes + region.output_bytes, kernels=1.0)
         unfused_seconds += materialized(chain)
         unfused_work += chain
@@ -434,7 +435,7 @@ def _indexed_rows(sides: tuple[Side, ...], table: jax.Array) -> tuple[Side, ...]
 
 
 def _settled_gemm(settled: bool, lhs, rhs, *args, **kwargs):
-    with bodies.settled(rhs) if settled else contextlib.nullcontext():
+    with derivatives.settled(rhs) if settled else contextlib.nullcontext():
         return gemm.gemm(lhs, rhs, *args, **kwargs)
 
 
@@ -635,10 +636,8 @@ class LastStage:
         raise NotImplementedError
 
 
-SUMMED = quantized.Form(swizzling.swizzle_columns(jnp.float32, swizzling.SWIZZLE_BYTES),
-                        transposed=True, summed=True)
-"""A summing consumer's row sums (`Summing`), one per fp32 swizzle. Both a
-narrow WGMMA tile and each tcgen05 read-out hold complete blocks."""
+SUMMED = quantized.Form(targets.Multiprocessor().warp_threads, transposed=True, summed=True)
+"""`Summing` stores one partial per warp. Each lane contributes one fp32 value."""
 
 
 @dataclasses.dataclass(frozen=True)

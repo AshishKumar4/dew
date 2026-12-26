@@ -10,7 +10,7 @@ import pytest
 from algebra_support import shaped, walked
 from reference_error import assert_as_exact, assert_within_roundings
 
-from dew.algebra import SATURATION, derive, walks
+from dew.algebra import SATURATION, derive, rules, walks
 from dew.algebra.forms import Derived
 from dew.nn import precision
 from dew.nn.kernels.templates import refusals
@@ -121,14 +121,44 @@ def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_functio
     """A linear rewrite inside the derived attention walk fires and
     holds check 1 against the written whole-operand function (docs/design/algebra.md §6.9)."""
 
-    derived = walks.derive(declared(row_scaled_attention), accurate=False, saturation=SATURATION)
+    declaration = declared(row_scaled_attention)
+    derived = walks.derive(declaration, accurate=False, saturation=SATURATION)
     q, k, v = draw(0)
-    with refusals.scope():
-        jax.make_jaxpr(walked_whole(derived))(q, k, v)
-        fired = [made.fired for made in derivations.rewrites()]
-    assert any(counts.get("linear", 0) > 0 for counts in fired), fired
+
+    def traced(walk):
+        with refusals.scope():
+            jax.make_jaxpr(walked_whole(walk))(q, k, v)
+            return derivations.rewrites()
+
+    ordinary = traced(derived)
+    assert any(made.fired.get("linear", 0) > 0 for made in ordinary), ordinary
+    assert all("reuse" not in made.admitted for made in ordinary)
+    with rules.enabling_dev("reuse"):
+        assert any("reuse" in made.admitted for made in traced(derived))
+        accurate = traced(walks.derive(declaration, accurate=True, saturation=SATURATION))
+        assert accurate and all("reuse" not in made.admitted for made in accurate)
     assert_as_exact(jax.jit(walked_whole(derived)), jax.jit(whole(row_scaled_attention)), draw,
                     "row-scaled contraction rewritten", seeds=8)
+
+
+def test_a_cached_recurrence_tile_obeys_the_runs_precision_in_both_orders():
+    """A recurrence keeps one tile declaration while its caller changes numerical policy."""
+    from dew.nn.kernels import generation, recurrence_algebra
+    from dew.nn.numerics import Numerics
+
+    tile = jnp.ones((32, 32), jnp.float32)
+    scales = jnp.ones((32,), jnp.float32)
+    fast = Numerics(forms="fast")
+    accurate = Numerics(forms="accurate")
+    with rules.enabling_dev("reuse"):
+        for apart, order in ((1, (fast, accurate)), (2, (accurate, fast))):
+            for policy in order:
+                with generation.run_precision(policy), refusals.scope():
+                    result = recurrence_algebra.scores_tile(tile, tile, scales, apart=apart)
+                    reports = derivations.rewrites()
+                assert reports and all(("reuse" in r.admitted) == (policy == fast) for r in reports)
+                rows = np.arange(32) // apart
+                np.testing.assert_array_equal(result, rows[:, None] > rows[None, :])
 
 
 def test_a_lagging_maximums_walk_computes_the_declared_function():

@@ -11,6 +11,7 @@ has no program: `Untranslatable` names what it read, and its call keeps XLA's ro
 route is chosen."""
 
 import dataclasses
+import math
 from collections.abc import Callable, Sequence
 
 import jax
@@ -39,8 +40,6 @@ _SHAPING = frozenset({"broadcast_in_dim", "reshape", "squeeze", "expand_dims", "
                       "copy_p", "reduce_precision_none", "pvary"})
 """The primitives an element's value passes through unchanged: a shape's, a copy's, a map body's cast of an
 invariant value to one varying over its axes (`pvary`)."""
-_INLINED = frozenset({"jit", "pjit", "closed_call", "custom_jvp_call", "custom_vjp_call",
-                      "custom_vjp_call_jaxpr", "remat", "checkpoint", "marked_call"})
 _TAGS = {jnp.dtype(jnp.float32): "f32", jnp.dtype(jnp.bfloat16): "bf16", jnp.dtype(jnp.float16): "f16",
          jnp.dtype(jnp.float8_e4m3fn): "f8e4m3", jnp.dtype(jnp.float8_e5m2): "f8e5m2",
          jnp.dtype(jnp.bool_): "pred", jnp.dtype(jnp.uint8): "u8", jnp.dtype(jnp.uint32): "u32"}
@@ -128,21 +127,39 @@ def _entries(tile, axes: Placing, tile_axes: tuple[str, str]) -> list[tuple]:
     return [(each, place(entry)) for entry, each in enumerate(tile)]
 
 
-def side_operands(sides: Sequence[jax.Array], axes_of: Sequence[Sequence[str | None]]) -> tuple:
+def side_operands(sides: Sequence, axes_of: Sequence[Sequence[str | None]]) -> tuple:
     """A hook's side operands as its program reads them (`program`'s sides, `_entries`): each as it lies, but
     a side held whole, laid flat (`[entries * extent]`, a free reshape of its leading axis) once for each of
     its entries, each entry its part of it."""
-    operands: list[jax.Array] = []
+    operands: list = []
     for side, axes in zip(sides, axes_of, strict=True):
         at = _whole(axes)
-        operands.extend([side] if at is None else [side.reshape(-1)] * side.shape[at])
+        if at is None:
+            operands.append(side)
+        else:
+            flat = (jax.ShapeDtypeStruct((math.prod(side.shape),), side.dtype)
+                    if isinstance(side, jax.ShapeDtypeStruct) else side.reshape(-1))
+            operands.extend([flat] * side.shape[at])
     return tuple(operands)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Program:
+    """One translation of a hook. Each live side entry corresponds to one operand of the emitted program."""
+
+    text: str
+    read: tuple[bool, ...]
+
+    def operands(self, sides: Sequence, axes_of: Sequence[Sequence[str | None]]) -> tuple:
+        """The entries the launch passes in the same order as the builder declared them."""
+        entries = side_operands(sides, axes_of)
+        return tuple(side for side, live in zip(entries, self.read, strict=True) if live)
 
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Placing]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
-            unsigned: Sequence[int] = (), tile: tuple[int, int] = TILE) -> str:
-    """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` (each `TILE`; those
+            unsigned: Sequence[int] = (), tile: tuple[int, int] = TILE) -> Program:
+    """The program and live sides of `fn` over `lanes` tiles of `tile_dtype` (each `TILE`; those
     `unsigned` names uint32, a packed operand's codes of each stream, `Packing`'s) and of each side's
     tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of one and
     blocks of the depth one value wide, and the launch axes the side lies on, which say where each element
@@ -164,35 +181,24 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
         raise Untranslatable(f"a hook Rime's element programs do not state: {refused}") from refused
 
 
-def _built(traced, lanes: int, unsigned: Sequence[int], entries: list, out_dtypes: Sequence) -> str:
+def _built(traced, lanes: int, unsigned: Sequence[int], entries: list, out_dtypes: Sequence) -> Program:
     """`program`'s canonical text of `traced` (its lanes, then each entry of its sides, `_entries`), built by
     Rime's builder."""
     builder = _rime.HookBuilder(lanes, list(unsigned))
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
         env[var] = builder.lane(lane)
-    # An entry `fn` does not read is no operand of the program (`sides_read`), its launch passing it none.
-    read = _read_vars(traced.jaxpr)
-    for (tile, place), var in zip(entries, traced.jaxpr.invars[lanes:], strict=True):
-        if var in read:
+    variables = traced.jaxpr.invars[lanes:]
+    read = _side_reads(traced.jaxpr, lanes, entries)
+    for (tile, place), var, live in zip(entries, variables, read, strict=True):
+        if live:
             env[var] = builder.side(tag(tile.dtype), *place)
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
     for var, dtype in zip(traced.jaxpr.outvars, out_dtypes, strict=True):
         builder.output(_read(builder, env, var), tag(dtype))
-    return builder.finish()
-
-
-def sides_read(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Placing]],
-               tile_dtype, *, unsigned: Sequence[int] = ()) -> tuple[bool, ...]:
-    """Whether `fn` reads each of `sides` (`program`'s arguments), each entry of a side held whole its own
-    (`_entries`, as `side_operands` lays them): a hook need not read every side its call holds (a cotangent's
-    term a constant folds away), and its element program declares only those it reads, so a launch passes
-    only those, in order."""
-    jaxpr = _traced(fn, lanes, sides, tile_dtype, unsigned).jaxpr
-    read = _read_vars(jaxpr)
-    return tuple(var in read for var in jaxpr.invars[lanes:])
+    return Program(builder.finish(), read)
 
 
 def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Placing]],
@@ -204,13 +210,73 @@ def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
 
     tiles = [jax.ShapeDtypeStruct(tile, jnp.uint32 if lane in unsigned else tile_dtype)
              for lane in range(lanes)]
-    return programs.pruned(jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides)))
+    traced = jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides))
+    flat, _, _ = programs.flattened(traced)
+    return programs.pruned(flat)
 
 
-def _read_vars(jaxpr) -> set:
-    """The variables `jaxpr`'s equations or outputs read."""
-    return {var for eqn in jaxpr.eqns for var in eqn.invars if isinstance(var, jax_core.Var)} | {
-        var for var in jaxpr.outvars if isinstance(var, jax_core.Var)}
+def _side_reads(body, lanes: int, entries: list) -> tuple[bool, ...]:
+    """Follow each result's row and column back to its live inputs. An element program ignores
+    views, so each operand must be read at the same coordinate its launch supplies. Singleton
+    axes have no coordinate and may be freely inserted or removed."""
+    from dew.nn import programs
+
+    positions = {}
+
+    def require(var, axes):
+        if isinstance(var, jax_core.Var) and positions.setdefault(var, axes) != axes:
+            raise Untranslatable("a hook reads a value at different coordinates")
+
+    for var in body.outvars:
+        require(var, tuple(i for i, size in enumerate(var.aval.shape) if size != 1))
+    for eqn in reversed(body.eqns):
+        if len(eqn.outvars) != 1:
+            raise Untranslatable(f"an element operation with {len(eqn.outvars)} results")
+        output, = eqn.outvars
+        axes = positions.get(output, ())
+        out = programs.shape_of(output)
+        if eqn.primitive is jax.lax.reshape_p:
+            if not programs.ordered_reshape(eqn):
+                order = eqn.params["dimensions"]
+                moving = [i for i in order if eqn.invars[0].aval.shape[i] != 1]
+                if moving != sorted(moving):
+                    raise Untranslatable("a reshape permutes a hook's elements")
+            require(eqn.invars[0], axes)
+            continue
+        for var in eqn.invars:
+            if not isinstance(var, jax_core.Var):
+                continue
+            shape = programs.shape_of(var)
+            if shape == out or eqn.primitive is jax.lax.squeeze_p:
+                require(var, axes)
+                continue
+            if math.prod(shape) == 1:
+                require(var, ())
+                continue
+            # A broadcast names the result dimensions each input axis follows. An entrywise
+            # operation broadcasting a singleton aligns its operands on their trailing axes.
+            dims = eqn.params["broadcast_dimensions"] if eqn.primitive is jax.lax.broadcast_in_dim_p else (
+                range(len(out) - len(shape), len(out)))
+            if len(shape) > len(out) or any(n not in (1, out[i]) for i, n in zip(dims, shape, strict=True)):
+                raise Untranslatable(f"a hook operation mixing {shape} into {out}")
+            active = [i for i, size in enumerate(out) if size != 1]
+            if len(active) != len(axes):
+                raise Untranslatable("a broadcast across a reshaped hook axis")
+            source = tuple(axes[active.index(i)] for i, n in zip(dims, shape, strict=True) if n != 1)
+            require(var, source)
+
+    for var in body.invars[:lanes]:
+        whole = tuple(i for i, n in enumerate(var.aval.shape) if n != 1)
+        if var in positions and positions[var] != whole:
+            raise Untranslatable("a hook moves a lane across its tile")
+    for var, (_, (group, row, col)) in zip(body.invars[lanes:], entries, strict=True):
+        if var not in positions:
+            continue
+        varying = (group or (row != "-" and not row.startswith("#")), col != "-")
+        expected = tuple(i for i, used in enumerate(varying) if used)
+        if len(positions[var]) == len(expected) and positions[var] != expected:
+            raise Untranslatable("a hook moves a side across its tile")
+    return tuple(var in positions for var in body.invars[lanes:])
 
 
 def _constant(builder, value) -> int:
@@ -238,19 +304,6 @@ def _walk(builder, jaxpr, env: dict) -> None:
     for eqn in jaxpr.eqns:
         name = eqn.primitive.name
         args = [_read(builder, env, var) for var in eqn.invars]
-        if name in _INLINED:
-            keys = ("jaxpr", "call_jaxpr", "fun_jaxpr")
-            inner = next((eqn.params[key] for key in keys if key in eqn.params), None)
-            if inner is None:
-                raise Untranslatable(f"a call {name} whose body the program cannot read")
-            # A Jaxpr carries its own constants on JAX 0.12 (ClosedJaxpr is its alias).
-            scope = dict(zip(inner.invars, args, strict=True))
-            scope.update({var: _constant(builder, value)
-                          for var, value in zip(inner.constvars, inner.consts, strict=True)})
-            _walk(builder, inner, scope)
-            for out, var in zip(eqn.outvars, inner.outvars, strict=True):
-                env[out] = _read(builder, scope, var)
-            continue
         made = _made(builder, eqn, name, args)
         if name not in _SHAPING and name != "convert_element_type":
             # Each result in its own type, as XLA's program rounds an operation of narrow floats: a bf16

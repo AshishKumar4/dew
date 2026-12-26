@@ -47,7 +47,7 @@ def _window_read(*, grouped: bool) -> str:
     axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(LAYOUT.group))
     tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.uint32)
     return rime_hooks.program(read, 2, [(tile, axes)] * 3, ('rows', 'depth'), jnp.float32, (jnp.bfloat16,),
-                              unsigned=(0, 1))
+                              unsigned=(0, 1)).text
 
 
 WINDOW_READ = gemm_words.RimeRead(WINDOW_PACKING, _window_read, _window_sides)

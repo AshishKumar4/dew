@@ -15,9 +15,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 from lane_environment import outside_any_cluster
-from process_support import coordinator_port, device_flags, raised
+from process_support import device_flags, raised
 from reference_error import as_given, assert_as_exact
 
+from dew._cli.launch import coordinator_port
 from dew.distributed.placement import parameter_axes
 from dew.parity import FEWEST_SEEDS
 from dew.parity_stages import staged_units

@@ -20,7 +20,6 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels import launches
 from dew.nn.kernels.templates.gemm import quantized
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 
@@ -67,19 +66,6 @@ def deinterleaved(wide: jax.Array, ways: int = 2) -> tuple[jax.Array, ...]:
     return tuple(runs[..., way, :].reshape(apart) for way in range(ways))
 
 
-def split(acc: jax.Array, ways: int = 2) -> tuple[jax.Array, ...]:
-    """An accumulator tile of a wide product of `ways` matrices (`[rows, columns]`, whole `UNIT`s) as each
-    one's columns (`[rows, columns / ways]` each; a gated MLP's gate and up): in a compiled GPU epilogue the
-    registers holding each run selected where they lie (`inline_forms.split_groups`), elsewhere
-    (interpreted, XLA's form of the product) its runs' view."""
-    from dew.nn.kernels.templates import inline_forms
-
-    layout = quantized.epilogue_register_layout() if launches.interpreting() is False else None
-    if layout is not None:
-        return inline_forms.split_groups(acc, run_columns(ways), layout, ways)
-    return deinterleaved(acc, ways)
-
-
 @dataclasses.dataclass(frozen=True)
 class Gated:
     """The epilogue of a wide product (`gated_product`): its accumulator rounded to `dtype`, as the paired
@@ -108,7 +94,7 @@ class Gated:
 
     def __call__(self, acc: jax.Array, *sides: jax.Array) -> tuple[jax.Array, ...]:
         rounded = (acc if self.added is None else self.added(acc, *sides)).astype(self.dtype)
-        hidden = self.hook(*split(rounded)).astype(self.dtype)
+        hidden = self.hook(*deinterleaved(rounded)).astype(self.dtype)
         return (rounded, hidden) if self.saved else (hidden,)
 
     @property
@@ -160,7 +146,7 @@ class Narrowed:
 
     def __call__(self, acc: jax.Array, *sides: jax.Array) -> jax.Array | tuple[jax.Array, jax.Array]:
         parts = acc if self.rounded is None else acc.astype(self.rounded)
-        narrowed = self.combine(*split(parts, self.ways), *sides).astype(self.dtype)
+        narrowed = self.combine(*deinterleaved(parts, self.ways), *sides).astype(self.dtype)
         return (parts, narrowed) if self.saved else narrowed
 
     @property
@@ -196,7 +182,7 @@ def gated_product(rows: jax.Array, wide: jax.Array, hook: Callable, *, out_dtype
     matrix; an inference's launch stores the gated product alone. Unsaved, the reverse pass forms the
     product again.
     Its route is the dense product's (`grouped_matmul.GROUPED`): the template's launch where it stores the
-    narrowed output (`quantized.forms_refusal`), XLA's otherwise, the same function of the product. `bias`,
+    narrowed output (`quantized.Form.narrowed`), XLA's otherwise, the same function of the product. `bias`,
     the gate's and up's biases as the epilogue adds them before its rounding (`Gated`'s `added`, its function;
     its side `[2 * hidden]` on `('columns',)`, interleaved as the matrix is), its side's gradient the
     epilogue's (`gemm.gemm`'s); `NO_HOOK`, none."""

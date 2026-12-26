@@ -1807,7 +1807,7 @@ class Mma(MmaIssuer, CpAsync):
     """mma.sync's bundle: its issuer and register home (`MmaIssuer`) on its walk's cp.async policy
     (`CpAsync`)."""
 
-    name = "mma.sync"
+    name = targets.MMA
 
     # One consumer warpgroup a program where a derivation picks its own (`consumers`, what every derivation
     # reads): two hung on an A100 at the attention forward and spilled where the forward derived them. A

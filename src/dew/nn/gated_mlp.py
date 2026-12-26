@@ -39,7 +39,7 @@ from dew.nn.kernels.generation import INHERENT, Choice, Route, chosen, gpu_targe
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget, pricing_key
 from dew.nn.kernels.templates.gemm import sides as hook_sides, wide
-from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
+from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import declared
 from dew.nn.norms import RmsRead
@@ -174,9 +174,6 @@ class GatedCase:
                         return refused
             except KernelRefused as error:
                 return error.first
-        tile = jax.ShapeDtypeStruct((128, 128), self.dtype)
-        if not hook_lowers(self.hook, (tile, tile), gpu_target()):
-            return Refusal('wide_launched', "the gated product's hook lowers on no launch of this target")
         return None
 
 

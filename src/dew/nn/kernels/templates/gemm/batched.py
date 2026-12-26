@@ -130,11 +130,11 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
     (`_unfolded_vmap`)."""
     def called(*args):
         # Imported where it is read: a dense layer's import loads no launch body (Mosaic GPU's among them).
-        from dew.nn.kernels.templates import bodies
+        from dew.nn import derivatives
 
-        # Its body traced with the call's settled arrays settled again (`bodies.settled_through`):
+        # Its body traced with the call's settled arrays settled again (`derivatives.settled_through`):
         # `custom_vmap` traces it with fresh tracers of them.
-        settled = bodies.settled_through(dispatch_fn, args)
+        settled = derivatives.settled_through(dispatch_fn, args)
         return _with_committed(_vmapped_gemm(settled, run_gemm, portable_fn, dense=dense, hooks=hooks,
                                              named=named, required=required), *args)
 

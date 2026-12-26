@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 from dew._devices import device_memory
+from dew.distributed.placement import placed_bytes
 from dew.inference.pages import laid
 from dew.inference.serving_kernel import AdmittedSize, Piece
 from dew.telemetry.instrumentation import compiled_memory
@@ -47,30 +48,36 @@ def least_spare(devices: Sequence[Device]) -> int:
     return min(available(held, unclaimed(device, held)) for device, held in zip(devices, memory, strict=True))
 
 
-def pages_held(devices: Sequence[Device], opened: int, most: int, *, page: int, beside: int) -> int:
-    """The pages of `page` bytes that a pool on each of `devices` holds at most, one that opens at `opened`
-    and doubles to the `most` its rows could come to (`PagedRows.wanted`), `beside` bytes of other state
-    landing with it, its null page among them: all of them where a device states no memory, or where the pool
-    lies on none (`page` 0, in the host's memory) and the rest of the state fits. A move onto a larger pool
-    holds the one it leaves as well, all it lays (`laid`), so each of its sizes fits beside the one before,
-    whose room the steps' temporaries then take. It opens at no more than two thirds of the room, which
-    leaves them half its size as a move does (row 20318); devices with no such room for one page, or none
-    for the state beside it, are refused."""
-    if not stated([device_memory(device) for device in devices]):
-        return most
-    spare = least_spare(devices) - beside
-    if not page and spare >= 0:
-        return most
-    room = spare // max(page, 1)
-    if opened > (held := 2 * room // 3):
-        if held < 1:
+def pages_held(devices: Sequence[Device], most: int, *, host: int, pool, state) -> int:
+    """The pages a pool on each of `devices` holds for as long as its server lives: the `most` its rows could
+    come to, or as many as fit where that is fewer. `pool` is the pool laid at the most (`laid`), and `state`
+    all a server places beside its weights, the pool among it: trees of arrays or of placed shapes. The pool
+    takes two thirds at most of the room that the rest of the state and its null page leave, the last third
+    the steps' (row 20318). A device's room is what its allocator has to give; its host's, the device's part
+    of the `host` bytes this process may take of it, in which everything lies for a device that states no
+    memory (a CPU's). Devices with no such room for one page, or none for the state beside it, are
+    refused."""
+    def lying(tree) -> tuple[int, int]:
+        """The bytes of `tree` on a device and in its host's memory."""
+        near = placed_bytes(tree, memory="device")
+        return near, placed_bytes(tree) - near
+
+    host //= len(devices)
+    pages, every = lying(pool), lying(state)
+    if stated([device_memory(device) for device in devices]):
+        rooms = [(least_spare(devices), pages[0], every[0]), (host, pages[1], every[1])]
+    else:
+        rooms = [(host, sum(pages), sum(every))]
+    held = most
+    for room, whole, taken in rooms:
+        page = whole // laid(most)
+        left = room - (taken - page * most)
+        if page:
+            held = min(held, 2 * left // (3 * page))
+        if left < 0 or held < 1:
             raise ValueError(f"a server's pool has no room for a page of {page} bytes and the steps over it: "
-                             f"its devices have {spare + beside} bytes beside the weights, and the rest of "
-                             f"its state takes {beside}")
-        return held
-    while (grown := min(2 * opened, most, room - laid(opened))) > opened:
-        opened = grown
-    return opened
+                             f"of {room} bytes beside the weights, the rest of its state leaves {left}")
+    return held
 
 
 def placed_after(executable: jax.stages.Compiled | None, sent: int) -> Terms:

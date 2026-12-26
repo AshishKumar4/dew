@@ -14,11 +14,13 @@ import jax.extend.core as jcore
 
 from dew._records import JSON
 from dew.batch import Batch
-from dew.distributed.placement import Placement
+from dew.distributed.placement import Placement, placed_bytes
 from dew.nn.kernels.options import program_key
 from dew.nn.kernels.templates import compiling, refusals
+from dew.nn.protocols import GATHERED_COPY
 from dew.state import Accumulation, TrainState, kept_window
 from dew.telemetry.compiles import Costs, called_name, owning
+from dew.training.narrow import dict_keys
 
 if TYPE_CHECKING:
     from dew.newton_schulz import JoinedSet
@@ -171,6 +173,22 @@ class Candidate:
         """Only a fresh or empty, incompatible window needs the planned allocation."""
         pending = self.prepared.window
         return pending if pending is not None and not kept_window(state.window, pending, read=True) else None
+
+    @property
+    def freed(self) -> int:
+        """What releasing its narrow copies frees beside its batch's preparation (`FitSearch.banked`): their
+        own bytes, less what a looped block's gathered copy, cast with them, grows by back at each matrix's
+        own master's dtype (`narrow.forward_variables`; none where it grows by more): no copies, none."""
+        compute = dict(self.prepared.compute or {}) if self.copies else {}
+        gathered = compute.pop(GATHERED_COPY, None)
+        if gathered is None:
+            return placed_bytes(compute, memory="device")
+        masters = {dict_keys(path): leaf.dtype
+                   for path, leaf in jax.tree_util.tree_leaves_with_path(self.prepared.variables["params"])}
+        widened = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.ShapeDtypeStruct(
+            leaf.shape, masters[dict_keys(path)], sharding=leaf.sharding), gathered)
+        growth = placed_bytes(widened, memory="device") - placed_bytes(gathered, memory="device")
+        return max(0, placed_bytes(compute, memory="device") - growth)
 
     @property
     def lowered(self) -> jax.stages.Lowered:
