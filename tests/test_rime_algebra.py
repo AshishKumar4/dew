@@ -4,6 +4,7 @@ calls it refuses, its verdict files) Rime's own suite holds (`AshishKumar4/rime`
 
 from __future__ import annotations
 
+import functools
 import sys
 
 import jax
@@ -34,15 +35,108 @@ def _rewrite(left: dict, right: dict) -> dict:
     return {"kind": "rewrite", "lhs": left, "rhs": right, "when": []}
 
 
-def test_a_stored_derivation_reads_back_under_its_own_name_alone():
-    """A derivation's record, framed for its name, reads back whole; under another name, or with a bit
-    changed, it is torn."""
+def test_a_stored_derivation_reads_back_under_its_own_name_alone(tmp_path):
+    """The catalogue owns verified derivations and its manifest entries. Foreign files block publication."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    from tool_support import run_from
+
+    from dew import _files
+
     name, record = "a" * 40, {"format": stored.FORMAT, "ok": True}
     framed = stored._framed(name, record)
     assert stored._record(name, framed) == record
     for held, raw in (("b" * 40, framed), (name, framed[:-1] + bytes([framed[-1] ^ 1]))):
         with pytest.raises(stored.Torn):
             stored._record(held, raw)
+
+    directory = tmp_path / "derived"
+    directory.mkdir()
+    current, old = Path(f"{name}.json"), Path("b" * 40 + ".json")
+    (directory / current).write_bytes(framed)
+    body = json.dumps({"format": 1, "forms": []})
+    digest = hashlib.blake2b(f"{old.stem}\n{body}".encode(), digest_size=20).hexdigest()
+    (directory / old).write_text(f"{digest}\n{body}")
+    with run_from("derived_catalogue") as catalogue:
+        held = {current: "file", old: "file"}
+        assert not catalogue._foreign({}, held, directory)
+        (directory / old).write_bytes(framed)
+        assert catalogue._foreign({}, held, directory) == {old}
+        manifest = Path(catalogue.CATALOGUE_MANIFEST)
+        (directory / manifest).write_text(json.dumps(
+            {"owner": catalogue.CATALOGUE_OWNER, "format": 1, "entries": [old.name]}))
+        held[manifest] = "file"
+        assert not catalogue._foreign({}, held, directory)
+        notes = Path("notes.txt")
+        (directory / notes).write_text("user file")
+        assert catalogue._foreign({}, {**held, notes: "file"}, directory) == {notes}
+        with pytest.raises(FileExistsError), _files.swapped(directory, catalogue._foreign):
+            pass
+        assert (directory / notes).read_text() == "user file"
+
+
+def _extraction(region, target, admitted, *, schedule="fused"):
+    """One typed job, including its price tables and root contracts, under each solver being compared."""
+    builder = TypedJobBuilder()
+    _, roots = pricing.emit_bundle(builder, region)
+    literals, expected = cost.region_contract(region, roots=roots)
+    return functools.partial(
+        _rime.native_algebra_saturate_and_extract, *builder.build(), region.equations, region.depth,
+        admitted, target, schedule, *cost.region_payload(region, target), root_name="main",
+        literals=literals, expected_roots=expected)
+
+
+def _exact_sum(*options):
+    from dew._cache import ALGEBRA
+    from dew.telemetry import derivations
+
+    value = ShapedArray((16,), jnp.float32)
+    closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(value, value, value, value)
+    solve = _extraction(terms.region(closed), setting.target("sm90"), ["identities"])
+    writable, shipped = extract.verdict_cache_dirs()
+    with derivations.scope():
+        raw = solve(exact=True, exact_step_budget=0, oracle_options=[*ALGEBRA.value.oracle, *options],
+                    verdict_writable_dir=writable, verdict_fallback_dirs=shipped)
+        form, levels, *_ = extract.resolve_native_outcome(raw)
+        return [repr(form), float(levels[0]["valued"]), derivations.verdicts()]
+
+
+def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_same(tmp_path, monkeypatch):
+    """A verdict replays across hash seeds, including after repair. Changing the oracle or store requires
+    a solve, and a writable path naming the shipped directory never writes to it."""
+    from process_support import fresh
+
+    def in_process(seed):
+        return fresh("import json; from test_rime_algebra import _exact_sum; print(json.dumps(_exact_sum()))",
+                     platforms="cpu", variables={"PYTHONHASHSEED": str(seed)})
+
+    store = tmp_path / "shared"
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(store))
+    form, price, cold = in_process(1)
+    records = list((store / "verdicts").glob("*.bin"))
+    assert records and cold == {"solved": len(records)}
+    replay = [form, price, {"held": len(records)}]
+    assert in_process(2) == replay
+    assert _exact_sum(("time_limit", 1e6)) == [form, price, cold]
+
+    with monkeypatch.context() as other:
+        other.setenv("DEW_DERIVED_DIR", str(tmp_path / "elsewhere"))
+        assert _exact_sum() == [form, price, cold]
+        readonly = tmp_path / "shipped"
+        readonly.mkdir()
+        other.setenv("DEW_DERIVED_DIR", str(readonly))
+        other.setenv("DEW_DERIVATIONS", str(readonly))
+        assert _exact_sum() == [form, price, cold]
+        assert not (readonly / "verdicts").exists()
+        other.setenv("DEW_DERIVATIONS", str(store))
+        assert _exact_sum() == replay
+
+    for record in records:
+        record.write_bytes(b"torn")
+    assert _exact_sum() == [form, price, {"refused": len(records)}]
+    assert in_process(3) == replay
 
 
 def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
@@ -58,45 +152,13 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
         *(jax.ShapeDtypeStruct((32, 32), jnp.float32) for _ in range(3))
     )
     region = terms.region(closed, {0: 4.0, 1: 4.0, 2: 4.0})
-    target_h100 = setting.target("sm90")
-    builder = TypedJobBuilder()
-    _, roots = pricing.emit_bundle(builder, region, root_name="main")
-    leaves, params = cost.region_payload(region, target_h100)
-    literals, expected = cost.region_contract(region, roots=roots)
-    nodes, seeds, root_refs = builder.build()
-
-    unchecked = _rime.native_algebra_saturate_and_extract(
-        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
-        target_h100, "fused", leaves, params, root_name="main",
-        exact=False, checked=False, exact_step_budget=50_000,
-        literals=literals, expected_roots=expected,
-    )
-    assert unchecked["certified_global"] is False
-    assert unchecked["solver_within_tol"] is False
-    greedy = _rime.native_algebra_saturate_and_extract(
-        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
-        target_h100, "fused", leaves, params, root_name="main",
-        exact=False, checked=True, exact_step_budget=50_000,
-        literals=literals, expected_roots=expected,
-    )
-    bnb = _rime.native_algebra_saturate_and_extract(
-        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
-        target_h100, "fused", leaves, params, root_name="main",
-        exact=True, exact_step_budget=50_000,
-        literals=literals, expected_roots=expected,
-    )
-    milp = _rime.native_algebra_saturate_and_extract(
-        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
-        target_h100, "fused", leaves, params, root_name="main",
-        exact=True, exact_step_budget=0,
-        literals=literals, expected_roots=expected,
-    )
-    checked_milp = _rime.native_algebra_saturate_and_extract(
-        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
-        target_h100, "fused", leaves, params, root_name="main",
-        exact=False, checked=True, exact_step_budget=0,
-        literals=literals, expected_roots=expected,
-    )
+    solve = _extraction(region, setting.target("sm90"), ["identities", "linear"])
+    unchecked = solve(exact=False, checked=False, exact_step_budget=50_000)
+    assert unchecked["certified_global"] is False and unchecked["solver_within_tol"] is False
+    greedy = solve(exact=False, checked=True, exact_step_budget=50_000)
+    bnb = solve(exact=True, exact_step_budget=50_000)
+    milp = solve(exact=True, exact_step_budget=0)
+    checked_milp = solve(exact=False, checked=True, exact_step_budget=0)
     assert bnb["certified_global"] is True and milp["certified_global"] is True
     assert milp["verdict_telemetry"]["solved"] >= 1
     assert checked_milp["verdict_telemetry"]["solved"] >= 1
@@ -148,289 +210,162 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule(monkeypatch):
         scope.setattr(rules, "RULES", rules.RULES.copy())
         rules.register(runtime_rs)
         _, runtime = engine.split_native_rulesets(rules.admitted(accurate=True))
-    neg_region, _, neg_leaves, neg_params, neg_lits, neg_exp, nn, ns, nr = _pack_traced_region(
-        double_neg,
-        (jax.ShapeDtypeStruct((16,), jnp.float32),),
-        target_h100,
-    )
-    without_rt = _rime.native_algebra_saturate_and_extract(
-        nn, ns, nr, neg_region.equations, neg_region.depth, [], target_h100, "fused",
-        neg_leaves, neg_params, root_name="main", literals=neg_lits, expected_roots=neg_exp,
-    )
-    with_rt = _rime.native_algebra_saturate_and_extract(
-        nn, ns, nr, neg_region.equations, neg_region.depth, [], target_h100, "fused",
-        neg_leaves, neg_params, root_name="main", literals=neg_lits, expected_roots=neg_exp,
-        extra_rulesets=runtime,
-    )
+    closed = jax.make_jaxpr(double_neg)(ShapedArray((16,), jnp.float32))
+    solve = _extraction(terms.region(closed), target_h100, [])
+    without_rt, with_rt = solve(), solve(extra_rulesets=runtime)
     assert decode_checked_dag(without_rt["dag"]) != Term.bundle((Term.leaf(0),))
     assert decode_checked_dag(with_rt["dag"]) == Term.bundle((Term.leaf(0),))
 
-    # `linear_scan.derive` uses `schedule.facts` (never ambient target) and rejects unknown Schedule types.
-    extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
-    form_h100 = linear_scan.derive(
-        extents, corrects=True, schedule=rime_facts.Fused(target_h100), precision=None,
-        saturation=algebra.SATURATION, checked=True,
-    )
-    form_a100 = linear_scan.derive(
-        extents, corrects=True, schedule=rime_facts.Fused(target_a100), precision=None,
-        saturation=algebra.SATURATION, checked=True,
-    )
-    assert form_h100.price.value > 0.0 and np.isfinite(form_h100.price.value)
-    assert form_h100.price.value != form_a100.price.value
+    # Invalid argument sorts and an unbound RHS are separate failures of a runtime rule.
+    integer = _pattern("x", "i64")
+    for name, bad in (("bad_sort", _rewrite(_negated(integer, _pattern("p")), integer)),
+                      ("unbound", _rewrite(_pattern("a"), _pattern("y")))):
+        family = rules.RuleFamily(name, (bad,), rules.Drawn(((4,),)))
+        with pytest.raises(ValueError):
+            rules.Rules.declared(name, "exact", (family,), "test")
+
+    # A scan's schedule supplies its target, regardless of the ambient device.
+    def price(target):
+        return linear_scan.derive(
+            linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1), corrects=True,
+            schedule=rime_facts.Fused(target), precision=None, saturation=algebra.SATURATION, checked=True,
+        ).price.value
+
+    h100, a100 = price(target_h100), price(target_a100)
+    assert 0 < h100 < np.inf and 0 < a100 < np.inf and h100 != a100
     with pytest.raises(TypeError):
         cost.schedule_name(object())
 
 
-def _pack_traced_region(fn, avals, target):
-    closed = jax.make_jaxpr(fn)(*avals)
-    reg = terms.region(closed)
-    tb = TypedJobBuilder()
-    _, roots = pricing.emit_bundle(tb, reg, root_name="main")
-    leaves, params = cost.region_payload(reg, target)
-    lits, exp = cost.region_contract(reg, roots=roots)
-    nodes, seeds, root_bindings = tb.build()
-    return reg, roots, leaves, params, lits, exp, nodes, seeds, root_bindings
+def _rms_region():
+    def rms(x, w):
+        return x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + 1e-6) * w
+
+    return terms.region(jax.make_jaxpr(rms)(ShapedArray((16, 64), jnp.float32),
+                                            ShapedArray((64,), jnp.float32)))
 
 
-_LINUX_GIL_FIFO_CHILD = """
-import fcntl
-import os
-import pickle
-import sys
-import threading
+def _extract_through_pipe(path):
+    """The solver's log exceeds the pipe's capacity. The reader must run during the native call."""
+    import fcntl
+    import os
+    from concurrent.futures import ThreadPoolExecutor
 
-import rime as _rime
+    admitted = [rs.name for rs in rules.admitted(accurate=False)]
+    solve = _extraction(_rms_region(), setting.target("sm90"), admitted, schedule="carry")
+    os.mkfifo(path)
+    with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as reader:
+        os.set_blocking(reader.fileno(), True)
+        capacity = fcntl.fcntl(reader, fcntl.F_SETPIPE_SZ, 4096)
+        pin = os.open(path, os.O_WRONLY)
 
-from dew._rime.algebra import decode_checked_dag
-from dew.nn.kernels import targets
+        def write():
+            try:
+                return solve(exact=True, exact_step_budget=0, also_extract_stable=True,
+                             oracle_options=[("output_flag", True), ("log_file", path)])
+            finally:
+                os.close(pin)
 
-with open(sys.argv[1], "rb") as fh:
-    (
-        nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp,
-        admitted, target_gen, device_kind, fifo_path,
-    ) = pickle.load(fh)
-
-target = targets.sku_target(device_kind) or targets.TARGETS[target_gen]
-os.mkfifo(fifo_path)
-read_chunk = 256
-fd_r = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
-fd_pin: int | None = os.open(fifo_path, os.O_WRONLY)
-f_setpipe_sz = getattr(fcntl, "F_SETPIPE_SZ", 1031)
-f_getpipe_sz = getattr(fcntl, "F_GETPIPE_SZ", 1032)
-fcntl.fcntl(fd_r, f_setpipe_sz, 4096)
-pipe_cap = int(fcntl.fcntl(fd_r, f_getpipe_sz))
-os.set_blocking(fd_r, True)
-
-done = threading.Event()
-worker_out: list[dict[str, object]] = []
-worker_errors: list[BaseException] = []
-
-
-def _bg_exact_extract() -> None:
-    global fd_pin
-    try:
-        worker_out.append(
-            _rime.native_algebra_saturate_and_extract(
-                nodes, seeds, root_bindings, eqs, depth, admitted, target, "carry",
-                leaves, params, root_name="main", exact=True, exact_step_budget=0,
-                also_extract_stable=True, literals=lits, expected_roots=exp,
-                oracle_options=[("output_flag", True), ("log_file", fifo_path)],
-            )
-        )
-    except BaseException as exc:
-        worker_errors.append(exc)
-    finally:
-        done.set()
-        if fd_pin is not None:
-            os.close(fd_pin)
-            fd_pin = None
-
-
-worker = threading.Thread(target=_bg_exact_extract)
-total_bytes = 0
-mid_call_bytes = 0
-try:
-    worker.start()
-    while True:
-        chunk = os.read(fd_r, read_chunk)
-        if not chunk:
-            break
-        total_bytes += len(chunk)
-        if not done.is_set():
-            mid_call_bytes += len(chunk)
-finally:
-    os.close(fd_r)
-
-worker.join()
-assert not worker_errors, worker_errors
-assert len(worker_out) == 1
-assert decode_checked_dag(worker_out[0]["dag"]) is not None
-assert total_bytes > pipe_cap + read_chunk and mid_call_bytes > 0, (
-    f"FIFO backpressure did not exceed pipe capacity ({pipe_cap}+{read_chunk}): "
-    f"total={total_bytes}, mid_call={mid_call_bytes}"
-)
-"""
-
-
-def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
-    """Supervises the Linux 4096-byte FIFO kernel backpressure GIL-detach witness in a terminable
-    child with a hard parent deadline so any GIL deadlock or pre-write stall fails boundedly."""
-    import pickle
-    import subprocess
-
-    nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp = job
-    fifo_path = tmp_path / "highs_gil_handshake.fifo"
-    payload_path = tmp_path / "gil_handshake_payload.pkl"
-    payload_path.write_bytes(
-        pickle.dumps((
-            nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp,
-            admitted, target.generation, target.device_kind, str(fifo_path),
-        ))
-    )
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _LINUX_GIL_FIFO_CHILD, str(payload_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=15.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        out, err = proc.communicate()
-        pytest.fail(
-            "bounded GIL-detach child exceeded 15s parent deadline "
-            f"(GIL held across native HiGHS FIFO backpressure or worker stalled):\n{out}\n{err}"
-        )
-    assert proc.returncode == 0, (
-        f"GIL-detach child failed (rc={proc.returncode}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(write)
+            total = overlap = 0
+            while chunk := reader.read(256):
+                total += len(chunk)
+                if not worker.done():
+                    overlap += len(chunk)
+            assert decode_checked_dag(worker.result()["dag"]) is not None
+        assert total > capacity + 256 and overlap > 0, (capacity, total, overlap)
 
 
 def test_proofs_nan_guard_norm_track_and_primitive_identity():
-    """Unsound NaN guards and name-colliding foreign primitives stay opaque; deep `jax.jit` and
-    sound `jax.lax` transfers propagate cleanly in Rust."""
-    def _nan_guard(op):
-        def _guarded(x):
+    """Prove facts through nested calls, keeping invalid roots and foreign primitives opaque."""
+    def proof(fn, shape=(2,), dtype=jnp.float32):
+        graph = jax.make_jaxpr(fn)(ShapedArray(shape, dtype)).jaxpr
+        _, facts = terms.proven(graph, deep=True)
+        return facts.get(graph.outvars[0])
+
+    def guarded(op):
+        def select(x):
             t = op(x)
-            d = t - jnp.float32(1.0)
+            d = t - jnp.float32(1)
             return jax.lax.select_n(d != d, jnp.ones_like(t), t)
+        return select
 
-        return _guarded
+    def normalized(x):
+        return x * jax.lax.rsqrt(jnp.sum(x * x, axis=-1, keepdims=True) + jnp.float32(1))
 
-    # Exact counterexample from review: `t = sqrt(x), d = t - 1, select_n(d != d, 1, t)` returns NaN at x=-1.
-    unsound_guard = _nan_guard(jnp.sqrt)
+    # A subtraction with NaN on its left cannot establish a number, even through normalization.
+    for op, shape in ((jnp.sqrt, (2,)), (lambda x: normalized(jnp.sqrt(x)), (1, 2))):
+        fn = guarded(op)
+        out = fn(jnp.asarray([-1., 4.], jnp.float32).reshape(shape))
+        assert np.isnan(np.asarray(out).flat[0])
+        facts = proof(fn, shape)
+        assert not facts.number and not facts.finite and not facts.unit_norm
 
-    bad_out = unsound_guard(jnp.asarray([-1.0, 4.0], jnp.float32))
-    assert bool(np.isnan(np.asarray(bad_out)[0]))
-    closed_bad = jax.make_jaxpr(unsound_guard)(jax.ShapeDtypeStruct((2,), jnp.float32))
-    _, apart_bad = terms.proven(closed_bad.jaxpr, deep=True)
-    out_apart = apart_bad[closed_bad.jaxpr.outvars[0]]
-    assert not out_apart.number
-    assert not out_apart.finite
+    # The other side of the same guard is finite for exp. A widening normalization stays bounded
+    # through deeper calls than the former inliner would visit.
+    good = proof(guarded(jnp.exp))
+    assert good.number and good.finite
 
-    # Composed counterexample: `t = sqrt(x); y = t * rsqrt(sum(t^2) + 1); select(d != d, 1, y)`.
-    # Produces NaN at negative x, so `NormTrack` MUST NOT manufacture finiteness/unit_norm on `y`
-    # and downstream `nan_guard_apart` MUST NOT trust `y` as a proven number!
-    def composed_sqrt_norm_guard(x):
-        t = jnp.sqrt(x)
-        y = t * jax.lax.rsqrt(jnp.sum(t * t, axis=-1, keepdims=True) + jnp.float32(1.0))
-        d = y - jnp.float32(1.0)
-        return jax.lax.select_n(d != d, jnp.ones_like(y), y)
-
-    bad_norm_out = composed_sqrt_norm_guard(jnp.asarray([[-1.0, 4.0]], jnp.float32))
-    assert bool(np.isnan(np.asarray(bad_norm_out)[0, 0]))
-    closed_comp = jax.make_jaxpr(composed_sqrt_norm_guard)(jax.ShapeDtypeStruct((1, 2), jnp.float32))
-    _, apart_comp = terms.proven(closed_comp.jaxpr, deep=True)
-    comp_apart = apart_comp[closed_comp.jaxpr.outvars[0]]
-    assert not comp_apart.unit_norm and not comp_apart.finite and not comp_apart.number
-
-    # Positive control + depth-8 nested `jax.jit` propagation (no silent depth-6 cutoff!) +
-    # widening `bf16 -> f32` L2 normalization still proves `unit_norm` & `finite`.
-    def unit_norm_inner(x):
+    def normalize(x):
         wide = x.astype(jnp.float32)
         denom = jax.lax.rsqrt(jnp.sum(wide * wide, axis=-1, keepdims=True) + jnp.float32(1e-6))
         return (wide * denom).astype(x.dtype)
 
-    nested_fn = unit_norm_inner
+    nested = normalize
     for _ in range(8):
-        nested_fn = jax.jit(nested_fn)
-    closed_deep = jax.make_jaxpr(nested_fn)(jax.ShapeDtypeStruct((2, 4), jnp.bfloat16))
-    _, apart_deep = terms.proven(closed_deep.jaxpr, deep=True)
-    deep_apart = apart_deep[closed_deep.jaxpr.outvars[0]]
-    assert deep_apart.unit_norm and deep_apart.finite and deep_apart.number
+        nested = jax.jit(nested)
+    deep = proof(nested, (2, 4), jnp.bfloat16)
+    assert deep.unit_norm and deep.finite and deep.number
 
-    # Positive witness: when BOTH operands of `u - v` are proven numbers and one is finite, transfer refines
-    # `select_n(d != d, 1, exp(x))` from non-finite `exp(x)` to `finite=True` because `d` is provably non-NaN.
-    sound_guard = _nan_guard(jnp.exp)
+    # Only JAX's slice transfers tanh's facts. Another primitive of the same name can produce NaNs.
+    foreign = Primitive("slice")
+    foreign.def_impl(jnp.sqrt)
+    foreign.def_abstract_eval(lambda x: ShapedArray(x.shape, x.dtype))
 
-    closed_good = jax.make_jaxpr(sound_guard)(jax.ShapeDtypeStruct((2,), jnp.float32))
-    _, apart_good = terms.proven(closed_good.jaxpr, deep=True)
-    good_apart = apart_good[closed_good.jaxpr.outvars[0]]
-    assert good_apart.number and good_apart.finite
+    def sliced(x):
+        return foreign.bind(jnp.tanh(x))
 
-    # Foreign primitive with a colliding name ("slice") computing `sqrt` MUST stay opaque (never
-    # inherit finiteness from `jax.lax.slice_p` by string name!), while real `jax.lax.slice` does.
-    foreign_slice_p = Primitive("slice")
-    foreign_slice_p.def_impl(lambda x: jnp.sqrt(x))
-    foreign_slice_p.def_abstract_eval(lambda x: ShapedArray(x.shape, x.dtype))
-
-    def uses_foreign_slice(x):
-        return foreign_slice_p.bind(jnp.tanh(x))
-
-    assert bool(np.isnan(np.asarray(uses_foreign_slice(jnp.asarray([-1.0, 4.0], jnp.float32)))[0]))
-    closed_foreign = jax.make_jaxpr(uses_foreign_slice)(jax.ShapeDtypeStruct((2,), jnp.float32))
-    _, apart_foreign = terms.proven(closed_foreign.jaxpr, deep=True)
-    foreign_var = closed_foreign.jaxpr.outvars[0]
-    assert foreign_var not in apart_foreign
-    foreign_out = apart_foreign.get(foreign_var, _rime.ALGEBRA_NOWHERE)
-    assert not foreign_out.finite and not foreign_out.number
-
-    closed_real_slice = jax.make_jaxpr(lambda x: jax.lax.slice(jnp.tanh(x), (0,), (2,)))(
-        jax.ShapeDtypeStruct((4,), jnp.float32)
-    )
-    _, apart_real_slice = terms.proven(closed_real_slice.jaxpr, deep=True)
-    real_slice_out = apart_real_slice[closed_real_slice.jaxpr.outvars[0]]
-    assert real_slice_out.finite and real_slice_out.number
+    assert np.isnan(np.asarray(sliced(jnp.asarray([-1., 4.], jnp.float32)))[0])
+    assert proof(sliced) is None
+    real = proof(lambda x: jax.lax.slice(jnp.tanh(x), (0,), (2,)), (4,))
+    assert real.finite and real.number
 
 
 def test_typed_prng_key_and_float0_cotangent_boundaries():
-    """Typed PRNG keys (`jax.random.key`) and symbolic `float0` cotangents flow cleanly with
-    exact physical byte widths and `NOWHERE` proofs."""
-    # Typed PRNG key (`jax.random.key`) flows cleanly through `region`, `region_payload`, and `priced`.
+    """Pricing reads a PRNG key's bytes and a symbolic zero's absence of bytes. Mixed integer powers
+    trace and FP6 inputs widen to real sums under Dew's rewrites."""
+    import dew
+
+    reduce = dew.jit(lambda x: jnp.sum(x.astype(jnp.float32), axis=-1))
+    for dtype in (jnp.float6_e2m3fn, jnp.float6_e3m2fn):
+        out = reduce(jnp.ones((4, 8), dtype=dtype))
+        assert out.dtype == jnp.float32
+        np.testing.assert_array_equal(out, np.full((4,), 8.0, dtype=np.float32))
+
+    def priced(fn, *avals):
+        target = setting.target("sm90")
+        closed = jax.make_jaxpr(fn)(*avals)
+        assert np.isfinite(pricing.priced(closed, target).value)
+        return cost.region_payload(terms.region(closed), target)[0]
+
     def stochastic(key, x):
-        noise = jax.random.normal(key, x.shape, dtype=jnp.float32)
-        return (x * jnp.float32(2.0)) + noise
+        return x * jnp.float32(2) + jax.random.normal(key, x.shape, dtype=jnp.float32)
 
-    key0 = jax.random.key(0)
-    x0 = jnp.ones((8, 8), jnp.float32)
-    closed_rng = jax.make_jaxpr(stochastic)(key0, x0)
-    region_rng = terms.region(closed_rng)
-    target = setting.target("sm90")
-    leaves_rng, _ = cost.region_payload(region_rng, target)
-    assert leaves_rng[0]["dtype"].startswith("prng_key:")
-    assert leaves_rng[0]["itemsize"] == 8
-    priced_rng = pricing.priced(closed_rng, target)
-    assert np.isfinite(priced_rng.value)
+    keys = priced(stochastic, jax.eval_shape(jax.random.key, 0), ShapedArray((8, 8), jnp.float32))
+    assert keys[0]["dtype"].startswith("prng_key:") and keys[0]["itemsize"] == 8
+    priced(jax.lax.pow, ShapedArray((4, 8), jnp.float32), ShapedArray((4, 8), jnp.int32))
 
-    # Symbolic `float0` input leaf & mixed-integer VJP cotangent flow cleanly with 0 bytes and `NOWHERE`.
-    closed_f0_in = jax.make_jaxpr(lambda a, z: a + jnp.float32(1.0))(
-        jax.ShapeDtypeStruct((4,), jnp.float32), jax.ShapeDtypeStruct((4,), jax.dtypes.float0)
-    )
-    region_f0 = terms.region(closed_f0_in)
-    leaves_f0, _ = cost.region_payload(region_f0, target)
-    assert leaves_f0[1]["dtype"] == "float0" and leaves_f0[1]["itemsize"] == 0
-    priced_f0 = pricing.priced(closed_f0_in, target)
-    assert np.isfinite(priced_f0.value)
+    vector = ShapedArray((4,), jnp.float32)
+    leaves = priced(lambda a, z: a + jnp.float32(1), vector, ShapedArray((4,), jax.dtypes.float0))
+    assert leaves[1]["dtype"] == "float0" and leaves[1]["itemsize"] == 0
     assert terms.input_proof(1.0, jax.dtypes.float0) == (None, _rime.ALGEBRA_NOWHERE)
 
     def mixed_vjp_cotangent(x, indices, ct_out):
         _, vjp_fn = jax.vjp(lambda a, i: a + i.astype(jnp.float32), x, indices)
         return vjp_fn(ct_out)
 
-    closed_vjp = jax.make_jaxpr(mixed_vjp_cotangent)(
-        jnp.ones((4,), jnp.float32), jnp.arange(4, dtype=jnp.int32), jnp.ones((4,), jnp.float32)
-    )
+    closed_vjp = jax.make_jaxpr(mixed_vjp_cotangent)(vector, ShapedArray((4,), jnp.int32), vector)
     out_aval = closed_vjp.jaxpr.outvars[1].aval
     assert isinstance(out_aval, ShapedArray) and out_aval.dtype == jax.dtypes.float0
     assert terms.analyze(closed_vjp) is not None
@@ -457,77 +392,10 @@ def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
     dy_np = np.asarray(dy)
     assert np.all(np.isfinite(y_np)), y_np
     assert np.all(np.isfinite(dy_np)), dy_np
-    assert float(dy_np[0]) == 1.0
-    assert float(dy_np[1]) == 0.0
-    assert float(dy_np[2]) == 0.5
+    np.testing.assert_array_equal(dy_np[:3], [1.0, 0.0, 0.5])
 
 
-def test_a_float_raised_to_an_integer_prices():
-    """`jax.lax.pow` of a float by an integer, whose operands' dtypes differ, prices as it is traced."""
-    closed = jax.make_jaxpr(jax.lax.pow)(ShapedArray((4, 8), jnp.float32), ShapedArray((4, 8), jnp.int32))
-    assert np.isfinite(pricing.priced(closed, setting.target("sm90")).value)
-
-
-def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_path):
-    """Covers FP6 (`float6_e2m3fn`/`float6_e3m2fn`) proof/lowering, runtime rule schema checking,
-    and catalogue ownership decoupling from legacy framed-JSON entries."""
-    import hashlib
-    import json
-    import sys
-    from pathlib import Path
-
-    import dew
-    from dew import _files
-
-    # 1. FP6 dtypes lower cleanly through public `dew.jit` widened FP32 reductions without proof refusal.
-    for dt in (jnp.float6_e2m3fn, jnp.float6_e3m2fn):
-        fn = dew.jit(lambda x: jnp.sum(x.astype(jnp.float32), axis=-1))
-        xs = jnp.ones((4, 8), dtype=dt)
-        out = fn(xs)
-        assert out.shape == (4,) and out.dtype == jnp.float32
-        assert np.array_equal(np.asarray(out), np.full((4,), 8.0, dtype=np.float32))
-
-    # 2. Runtime rule compiler checks its variables' declared sorts and rejects unbound RHS vars.
-    x_int, y_term, p_term = _pattern("x", "i64"), _pattern("y"), _pattern("p")
-    with pytest.raises(ValueError):
-        rules.Rules.declared(
-            "bad_sort_rule", "exact",
-            (rules.RuleFamily("bad sort", (_rewrite(_negated(x_int, p_term), x_int),),
-                              rules.Drawn(((4,),))),),
-            "test",
-        )
-    with pytest.raises(ValueError):
-        rules.Rules.declared(
-            "bad_unbound_rule", "exact",
-            (rules.RuleFamily("unbound", (_rewrite(_pattern("a"), y_term),),
-                              rules.Drawn(((4,),))),),
-            "test",
-        )
-
-    # 3. `derived_catalogue._foreign` accepts legacy BLAKE2b framed JSON and manifest-owned entries,
-    #    while still refusing foreign files.
-    tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    import derived_catalogue
-
-    cat_dir = tmp_path / "derived"
-    cat_dir.mkdir()
-    key = "a" * 40
-    body = json.dumps({"format": 1, "forms": []}, sort_keys=True)
-    digest = hashlib.blake2b(f"{key}\n{body}".encode(), digest_size=20).hexdigest()
-    (cat_dir / f"{key}.json").write_text(f"{digest}\n{body}", encoding="utf-8")
-    held = {Path(f"{key}.json"): "file"}
-    assert derived_catalogue._foreign({}, held, cat_dir) == set()
-
-    (cat_dir / "notes.txt").write_text("user file", encoding="utf-8")
-    held_with_foreign = {**held, Path("notes.txt"): "file"}
-    assert derived_catalogue._foreign({}, held_with_foreign, cat_dir) == {Path("notes.txt")}
-    with pytest.raises(FileExistsError), _files.swapped(cat_dir, derived_catalogue._foreign):
-        pass
-
-
-def _assert_native_scan_and_session(target) -> None:
+def _assert_native_scan(target) -> None:
     from dew.nn.precision_values import dtype_lossless_in
 
     # Scan token affine recognition via `TypedJobBuilder.bind_form_of` (FormOf excluded from CheckedDag).
@@ -579,96 +447,54 @@ def _assert_native_scan_and_session(target) -> None:
     for src_dt, dst_dt, expected in lossless_cases:
         assert dtype_lossless_in(src_dt, dst_dt) is expected
 
-    # Interactive `RimeNativeSession` delta ingestion and O(1) queries.
-    with _rime.RimeNativeSession() as sess:
-        tb_s = TypedJobBuilder()
-        x = Term.leaf(0)
-        x_id = tb_s.bind(x)
-        tb_s.emit_set("walked", (x,), 1)
-        tb_s.emit_relation("local", x)
-        dn, ds, dr = tb_s.take_delta()
-        sess.ingest_delta(dn, ds, dr)
-        assert sess.check_rel(rel_id("local"), [x_id]) is True
-        assert sess.has_func(func_id("walked"), [x_id]) is True
-        assert sess.lookup_i64(func_id("walked"), [x_id]) == 1
-        assert sess.node_count() > 0
-
 
 def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
-    """End-to-end behavioral verification of native `TypedJobBuilder`, `RimeNativeSession`,
-    `decode_checked_dag`, scan token/chunk derivation, unified lossless-cast table, and GIL detach."""
+    """The three traced workloads keep their root contracts and pay at most their unrevised price.
+    An exact RMS extraction leaves other threads free to run while the solver writes its log."""
     target = setting.target("sm90")
     admitted = [rs.name for rs in rules.admitted(accurate=False)]
 
-    # 1. Real traced JAX regions: logsumexp stability + dot distributivity + RMSNorm-style reduce.
-    workloads = [
-        (
-            "logsumexp",
-            lambda x: jnp.log(jnp.sum(jnp.exp(x), axis=-1)),
-            (ShapedArray((16, 64), jnp.float32),),
-        ),
-        (
-            "dot_distrib",
-            lambda a, b, c: (a @ c) + (b @ c),
-            (
-                ShapedArray((32, 64), jnp.bfloat16),
-                ShapedArray((32, 64), jnp.bfloat16),
-                ShapedArray((64, 32), jnp.bfloat16),
-            ),
-        ),
-        (
-            "rmsnorm",
-            lambda x, w: x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + 1e-6) * w,
-            (ShapedArray((16, 64), jnp.float32), ShapedArray((64,), jnp.float32)),
-        ),
-    ]
-    built_jobs = []
-    for _label, fn, avals in workloads:
-        reg, roots, leaves, params, lits, exp, n_nodes, n_seeds, n_roots = _pack_traced_region(
-            fn, avals, target
-        )
-        out = _rime.native_algebra_saturate_and_extract(
-            n_nodes, n_seeds, n_roots, reg.equations, reg.depth, admitted, target,
-            "fused", leaves, params, root_name="main", compute_before=True,
-            also_extract_stable=True, per_root_variants=4, literals=lits, expected_roots=exp,
-        )
-        assert decode_checked_dag(out["dag"]) is not None
-        assert out["total_cost"][0]["valued"] > 0.0
-        assert out["before_cost"] is not None
-        assert out["total_cost"][0]["valued"] <= out["before_cost"][0]["valued"]
-        assert len(out["per_root_variants"]) == len(roots)
-        p_nat = _rime.native_algebra_price_traced_region(
-            n_nodes, n_seeds, n_roots, target, "fused", leaves, params, root_name="main",
-            literals=lits, expected_roots=exp,
-        )
-        assert p_nat["cost"][0]["valued"] == out["before_cost"][0]["valued"]
-        built_jobs.append((n_nodes, n_seeds, n_roots, reg.equations, reg.depth, leaves, params, lits, exp))
-
-    # 2. Equivalence checking (bounded distributivity `a*c + b*c == (a+b)*c`, vs distinct `a`).
-    closed_eq = jax.make_jaxpr(lambda a, b, c: ((a * c) + (b * c), (a + b) * c, a))(
-        ShapedArray((16, 32), jnp.float32),
-        ShapedArray((16, 32), jnp.float32),
-        ShapedArray((16, 32), jnp.float32),
+    x, matrix = ShapedArray((16, 64), jnp.float32), ShapedArray((32, 64), jnp.bfloat16)
+    regions = (
+        terms.region(jax.make_jaxpr(lambda x: jnp.log(jnp.sum(jnp.exp(x), axis=-1)))(x)),
+        terms.region(jax.make_jaxpr(lambda a, b, c: (a @ c) + (b @ c))(
+            matrix, matrix, ShapedArray((64, 32), jnp.bfloat16))),
+        _rms_region(),
     )
+    for region in regions:
+        out = _extraction(region, target, admitted)(
+            compute_before=True, also_extract_stable=True, per_root_variants=4)
+        assert decode_checked_dag(out["dag"]) is not None
+        assert out["before_cost"] is not None
+        assert 0 < out["total_cost"][0]["valued"] <= out["before_cost"][0]["valued"]
+        assert len(out["per_root_variants"]) == len(region.roots())
+        assert pricing.price_fused_unsaturated(region, target).value == out["before_cost"][0]["valued"]
+
+    # Distributivity joins the first two roots and keeps the third distinct.
+    value = ShapedArray((16, 32), jnp.float32)
+    closed_eq = jax.make_jaxpr(lambda a, b, c: ((a * c) + (b * c), (a + b) * c, a))(value, value, value)
     reg_eq = terms.region(closed_eq, {0: 4.0, 1: 4.0, 2: 4.0})
     tb_eq = TypedJobBuilder()
     pricing.emit_region(tb_eq, reg_eq, include_summed=True)
-    r0, r1, r2 = reg_eq.outputs[0], reg_eq.outputs[1], reg_eq.outputs[2]
-    assert r0 is not None and r1 is not None and r2 is not None
-    tb_eq.emit_root("lhs", r0)
-    tb_eq.emit_root("rhs", r1)
-    tb_eq.emit_root("other", r2)
-    eq_nodes, eq_seeds, eq_roots = tb_eq.build()
-    eq_leaves, eq_params = cost.region_payload(reg_eq)
-    eq_lits, _ = cost.region_contract(reg_eq)
+    for name, root in zip(("lhs", "rhs", "other"), reg_eq.outputs, strict=True):
+        assert root is not None
+        tb_eq.emit_root(name, root)
     assert _rime.native_algebra_check_equivalences(
-        eq_nodes, eq_seeds, eq_roots, reg_eq.equations, reg_eq.depth, admitted,
-        [("lhs", "rhs"), ("lhs", "other")], eq_leaves, eq_params, literals=eq_lits,
+        *tb_eq.build(), reg_eq.equations, reg_eq.depth, admitted, [("lhs", "rhs"), ("lhs", "other")],
+        *cost.region_payload(reg_eq), literals=cost.region_contract(reg_eq)[0],
     ) == ["reorders", "not_equal"]
 
-    _assert_native_scan_and_session(target)
+    _assert_native_scan(target)
     if sys.platform == "linux":
-        _assert_gil_detach_overlap(built_jobs[2], admitted, target, tmp_path)
+        import subprocess
+
+        from process_support import fresh_environment
+
+        # If the solver holds the GIL while blocked writing to the FIFO, terminate the deadlocked pair.
+        child = ("import sys; from test_rime_algebra import _extract_through_pipe; "
+                 "_extract_through_pipe(sys.argv[1])")
+        subprocess.run([sys.executable, "-c", child, str(tmp_path / "log")],
+                       env=fresh_environment(platforms="cpu"), check=True, timeout=15)
 
 
 def test_the_store_command_verifies_a_batch_of_verdicts_without_jax(tmp_path):
@@ -751,7 +577,7 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
         tb.bind(Term("TermBundle", ((0, 1),)))
     with pytest.raises(TypeError):
         tb.emit_set("shape", (leaf,), (0, "bad"))
-    nodes, seeds, _ = tb.build()
+    nodes, seeds, _ = tb.take_delta()
     assert (node_tags["IntVec"], [16, 32]) in nodes, nodes
     emitted_node_tags = {entry[0] for entry in nodes}
     assert {node_tags["Int"], node_tags["Str"], node_tags["IntVec"], node_tags["TermVec"],
@@ -762,7 +588,14 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
         sess.ingest_delta(nodes, seeds, [])
         assert sess.node_count() > 0
         assert sess.check_rel(rel_id("local"), [tb.handle_of(red)]) is True
+        assert sess.has_func(func_id("walked"), [tb.handle_of(red)])
         assert sess.lookup_i64(func_id("walked"), [tb.handle_of(red)]) == 1
+        tb.emit_set("walked", (leaf,), 1)
+        tb.emit_relation("local", leaf)
+        sess.ingest_delta(*tb.take_delta())
+        assert sess.check_rel(rel_id("local"), [tb.handle_of(leaf)])
+        assert sess.has_func(func_id("walked"), [tb.handle_of(leaf)])
+        assert sess.lookup_i64(func_id("walked"), [tb.handle_of(leaf)]) == 1
         assert sess.lookup_i64_vec(func_id("shape"), [tb.handle_of(leaf)]) == [16, 32]
 
 
