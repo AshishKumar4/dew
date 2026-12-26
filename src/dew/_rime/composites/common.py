@@ -33,7 +33,6 @@ _log = logging.getLogger(__name__)
 COMPOSITE_VERSION: int = 1
 DEFAULT_SCAN_THREADS: int = 256
 SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
-DEFAULT_NORM_BWD_GROUPS: int = 128
 
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
 

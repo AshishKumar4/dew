@@ -487,9 +487,11 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     """Each buffer a Rime launch makes (`__rime$kernel`, a composite Rime's lowering takes) scales with the
     step's rows as its kernel's contract states its outputs' dimensions (Rime's output dims, which `_emit`
     states on the launch): a SwiGLU's output with them; a weighted RMSNorm backward's input gradient with
-    them, its weight's partial sums, 128 groups of rows at most however many rows it reads, not, as a finer
-    split keeps them. The composite alone states them, no operation of its decomposition. Lowered for a CPU,
-    which inlines the decomposition, no op states the composite's dimensions."""
+    them, its weight's partial sums, bounded by the target's persistent CTA count however many rows it reads,
+    not, as a finer split keeps them. The composite alone states them, no operation of its decomposition.
+    Lowered for a CPU, which inlines the decomposition, no op states the composite's dimensions."""
+    import rime as _rime
+
     from dew._rime import composites
 
     rows_spec = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
@@ -507,7 +509,11 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     specs = (rows_spec, rows_spec, jax.ShapeDtypeStruct((1024,), jnp.float32),
              jax.ShapeDtypeStruct((512,), jnp.bfloat16))
     found = dict(_launched(normed, specs, frozenset({(0, 0), (1, 0), (2, 0)})))
-    assert found[(1024, 512)] is True and found[(128, 512)] is not True, found
+    expected_groups = _rime.codegen_plan_row_launch(
+        "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024, weight_period=1,
+    )["persistent_ctas"]
+    assert isinstance(expected_groups, int) and expected_groups > 128, expected_groups
+    assert found[(1024, 512)] is True and found[(expected_groups, 512)] is not True, found
     # The composite states them, and no operation of the decomposition beside it.
     from jax.extend.mlir import ir
     from kernel_compile import lowered_for

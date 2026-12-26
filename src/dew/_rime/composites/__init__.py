@@ -41,7 +41,6 @@ from .chunked import (
 )
 from .common import (
     COMPOSITE_VERSION,
-    DEFAULT_NORM_BWD_GROUPS,
     DEFAULT_SCAN_THREADS,
     SCAN_TILE_ELEMS,
     CompositeDeclined,
@@ -98,7 +97,6 @@ from .walks import diagonal_scan, diagonal_scan_bwd
 
 __all__ = [
     "COMPOSITE_VERSION",
-    "DEFAULT_NORM_BWD_GROUPS",
     "DEFAULT_SCAN_THREADS",
     "GATES",
     "SCAN_TILE_ELEMS",
