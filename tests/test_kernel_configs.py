@@ -326,20 +326,32 @@ def test_splash_compiles_for_a_v5e_with_libtpu():
     gate = jax.ShapeDtypeStruct((2, 1, length, 1), bool)
     runs = jax.ShapeDtypeStruct((2, length, 1, 2), jnp.int32)
     with generation.assumed(generation.gpu_target("v5e").replace(memory=16 << 30)):
-        for given in ({"mask": mask}, {"key_valid": valid}, {"key_valid": valid, "mask": gate}):
+        columns = jax.ShapeDtypeStruct((1, 2, 1, length), bool)
+        for given in ({"mask": mask}, {"key_valid": valid}, {"key_valid": valid, "mask": gate},
+                      {"mask": columns}):
             assert route(**given) == "tpu"
             assert route(query_slots=slots, **given) == "blockwise"
             assert route(key_runs=runs, **given) == "blockwise"
 
+        # Each score plane fits alone, all eight together need 32 GiB of booleans.
+        length = 65536
+        query = jax.ShapeDtypeStruct((1, length, 8, 64), jnp.bfloat16)
+        columns = jax.ShapeDtypeStruct((1, 8, 1, length), bool)
+        assert route(mask=columns) == "tpu"
+        slots = jax.ShapeDtypeStruct(query.shape[:2], jnp.int32)
+        assert route(mask=columns, query_slots=slots) == "blockwise"
+
     def call(masked=False):
-        def step(query, key, value, valid=None):
+        def step(query, key, value, valid=None, columns=None):
             def loss(q, k, v):
-                return jnp.sum(scaled_dot_product_attention(q, k, v, implementation="tpu", causal=True,
-                                                            key_valid=valid).astype(jnp.float32))
+                result = scaled_dot_product_attention(q, k, v, implementation="tpu", causal=True,
+                                                      key_valid=valid, mask=columns)
+                return result.astype(jnp.float32).sum()
             return jax.grad(loss, argnums=(0, 1, 2))(query, key, value)
 
         shape = jax.ShapeDtypeStruct((2 if masked else 1, 2048, 4, 128), jnp.float32)
-        keys = (jax.ShapeDtypeStruct(shape.shape[:2], bool),) if masked else ()
+        keys = (jax.ShapeDtypeStruct(shape.shape[:2], bool),
+                jax.ShapeDtypeStruct((1, 4, 1, 2048), bool)) if masked else ()
         return step, (shape, shape, shape, *keys)
 
     found = compile_tpu_kernels([support.KernelCase("splash fp32", call),

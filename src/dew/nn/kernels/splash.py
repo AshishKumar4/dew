@@ -83,7 +83,7 @@ class SegmentIds(NamedTuple):
     static mask is and-ed with them, so no row of their product may be all false."""
 
     q: jax.Array  # [q_seq_len]
-    kv: jax.Array  # [kv_seq_len]
+    kv: jax.Array  # [kv_seq_len] or [q_heads, kv_seq_len]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -367,11 +367,18 @@ def _shared_operands(
     kernel's): the specs of the first three, the arrays of the first three, and the last's spec and array."""
     def seq_operand(array: jax.Array | np.ndarray, seq_len: int, block: int, index_map: Callable,
                     in_lanes: bool):
-        if in_lanes:
-            return (pl.BlockSpec((block, NUM_LANES), index_map),
-                    jax.lax.broadcast_in_dim(array, (seq_len, NUM_LANES), (0,)))
-        return (pl.BlockSpec((NUM_SUBLANES, block), index_map),
-                jax.lax.broadcast_in_dim(array, (NUM_SUBLANES, seq_len), (1,)))
+        shape = (block, NUM_LANES) if in_lanes else (NUM_SUBLANES, block)
+        size = (seq_len, NUM_LANES) if in_lanes else (NUM_SUBLANES, seq_len)
+        if array.ndim == 1:
+            tiled = jax.lax.broadcast_in_dim(array, size, (0 if in_lanes else 1,))
+            return pl.BlockSpec(shape, index_map), tiled
+
+        def by_query_head(*indices):
+            # Forward and dQ walk (head, query, key), dK/dV walks (key, head, query).
+            return (indices[0 if keys_in_lanes else 1], *index_map(*indices))
+
+        spec = pl.BlockSpec((None, *shape), by_query_head)
+        return spec, jax.lax.broadcast_in_dim(array, (heads, *size), (0, 1 if in_lanes else 2))
 
     if segment_ids is None:
         segment_specs, segments = [None, None], [None, None]
@@ -592,10 +599,8 @@ def _forward(
         raise ValueError(f"{bkv_compute=} must be a multiple of {NUM_LANES}.")
     if segment_ids is not None and segment_ids.q.shape != (q_seq_len,):
         raise ValueError(f"Invalid shape for q segment_ids: {segment_ids.q.shape}. Expected: {(q_seq_len,)}")
-    if segment_ids is not None and segment_ids.kv.shape != (kv_seq_len,):
-        raise ValueError(
-            f"Invalid shape for kv segment_ids: {segment_ids.kv.shape}. Expected: {(kv_seq_len,)}"
-        )
+    if segment_ids is not None and segment_ids.kv.shape not in ((kv_seq_len,), (heads, kv_seq_len)):
+        raise ValueError(f"Expected key ids per key or per query head and key, got {segment_ids.kv.shape}.")
     maps = _query_grid(groups)
     specs, arrays, (mask_spec, q_sequence_spec, mask_blocks, q_sequence) = _shared_operands(
         maps,
@@ -1265,8 +1270,8 @@ def _splash_mask(
         )
         entry = computed[None] if entry is None else (entry & computed[None])
     if segment_ids is not None:
-        seg = segment_ids.q[:, None] == segment_ids.kv[None, :]
-        entry = seg[None] if entry is None else (entry & seg[None])
+        seg = segment_ids.q[:, None] == jnp.atleast_2d(segment_ids.kv)[:, None, :]
+        entry = seg if entry is None else (entry & seg)
     return visited, entry
 
 

@@ -63,6 +63,7 @@ from .attention_masks import (
 from .attention_parallel import (
     check_rows,
     four_dimensional,
+    key_axes,
     launched,
     on_attention_shards,
     pad_rows,
@@ -641,7 +642,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                       segment_ids=(segment_ids, ("activation_batch", None)), lengths=(lengths, rows),
                       starts=(starts, rows), block_groups=(block_groups, ("activation_batch", None)),
                       image_groups=(image_groups, ("activation_batch", None)),
-                      key_valid=(key_valid, ("activation_batch", None)),
+                      key_valid=(key_valid, key_axes(key_valid)),
                       key_runs=(key_runs, ("activation_batch", None, None, None)),
                       places=(places, ("activation_batch", None)),
                       query_slots=(query_slots, ("activation_batch", None)), seed=(dropout_seed, (None,)),

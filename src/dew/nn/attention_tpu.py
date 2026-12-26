@@ -19,7 +19,7 @@ from .attention_masks import (
     visibility_mask,
     visibility_rows,
 )
-from .attention_parallel import four_dimensional, on_attention_shards
+from .attention_parallel import four_dimensional, key_axes, on_attention_shards
 from .documents import CrossDocuments, document_ids
 from .precision import at_precision
 from .precision_values import asks_default_precision
@@ -46,7 +46,9 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
             "bias, a query's own sinks, a mask splash cannot describe or a length that is not a multiple of "
             f"{SPLASH_LANES}. Use dew.kernels.use(attention='xla').")
 
-    def local(query, key, value, bias=None, mask=None, sinks=None, segment_ids=None):
+    def local(query, key, value, bias=None, mask=None, sinks=None, **ids):
+        segment_ids = (CrossDocuments(ids["segment_ids"], ids["key_ids"])
+                       if "key_ids" in ids else ids.get("segment_ids"))
         if descriptor is None:
             return pallas_flash_attention(query, key, value, bias, mask, causal,
                                           sliding_window, segment_ids, sinks)
@@ -57,12 +59,15 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
         held = descriptor if isinstance(descriptor, jax.Array) else None
         if descriptor is None and mask is not None:
             held = four_dimensional(mask)
+        separate = isinstance(segment_ids, CrossDocuments)
+        ids = segment_ids.key if separate else None
         return on_attention_shards(local, query, key, value,
                           bias=(None if bias is None else four_dimensional(bias), SCORES),
                           mask=(held, SCORES),
                           sinks=(sinks, ("activation_heads",) if sinks is None or sinks.ndim == 1
                                  else ("activation_batch", "activation_length", "activation_heads")),
-                          segment_ids=(segment_ids, ("activation_batch", None)))
+                          segment_ids=(segment_ids.query if separate else segment_ids,
+                                       ("activation_batch", None)), key_ids=(ids, key_axes(ids)))
 
     if descriptor is None:
         # Mosaic multiplies 16-bit operands at the default precision only; Splash holds its precision inside
@@ -135,16 +140,21 @@ def tpu_visibility(mask, key_valid, key_runs, *, filled, abstract=False):
     if keys == 1 and not filled:
         gate = None if abstract else jnp.swapaxes(four_dimensional(jnp.asarray(mask, bool)), 1, 2)
         return None, key_valid, key_runs, gate
-    if heads != 1 or queries != 1:
+    if queries != 1:
         return mask, key_valid, key_runs, None
     if isinstance(key_runs, KeyBits) and key_runs.bounded:
         # These columns were not part of the original clipping.
         key_runs = dataclasses.replace(key_runs, bounded=False)
     if abstract:
         also = () if key_valid is None else np.shape(key_valid)
-        valid = jax.ShapeDtypeStruct(np.broadcast_shapes((batch, keys), also), bool)
+        rows, length = np.broadcast_shapes((batch, keys), also)
+        valid = jax.ShapeDtypeStruct((rows, length) if heads == 1 else (rows, heads, length), bool)
     else:
-        columns = four_dimensional(jnp.asarray(mask, bool))[:, 0, 0]
+        columns = four_dimensional(jnp.asarray(mask, bool))[:, :, 0]
+        if heads == 1:
+            columns = columns[:, 0]
+        elif key_valid is not None:
+            key_valid = jnp.expand_dims(key_valid, -2)
         valid = columns if key_valid is None else jnp.logical_and(key_valid, columns)
     return None, valid, key_runs, None
 
@@ -172,6 +182,9 @@ def splash_grid(heads: int, causal: bool, sliding_window: int | None, mask, segm
     rows = visibility_rows(segment_ids=segment_ids, key_valid=key_valid,
                            key_value_seq_lengths=key_value_seq_lengths,
                            key_value_seq_starts=key_value_seq_starts, **visibility)
+    # A dynamic row predicate combined with per-head key columns needs a mask per head.
+    if key_valid is not None and jnp.ndim(key_valid) == 3:
+        count = key_valid.shape[1]
     return max(rows, math.prod(batch)), count
 
 
@@ -188,9 +201,12 @@ def splash_inputs(batch, q_len, kv_len, heads, causal, sliding_window, mask, seg
                                **bounds, **visibility), None
     if any(x is not None for x in bounds.values()):
         # The same bounds as the spans reader, evaluated once per key instead of once per pair.
-        columns = visibility_mask(1, kv_len, causal=False, sliding_window=None, **bounds)[:, 0, 0]
+        columns = visibility_mask(1, kv_len, causal=False, sliding_window=None, **bounds)[:, :, 0]
+        if columns.shape[1] == 1:
+            columns = columns[:, 0]
         ids = (None, None) if segment_ids is None else document_ids(segment_ids)
-        queries, keys = valid_ids(*ids, jnp.broadcast_to(columns, (batch, kv_len)), batch, q_len)
+        columns = jnp.broadcast_to(columns, (batch, *columns.shape[1:]))
+        queries, keys = valid_ids(*ids, columns, batch, q_len)
         segment_ids = CrossDocuments(jnp.broadcast_to(queries, (batch, q_len)), keys)
     descriptor = splash_mask_descriptor(q_len, kv_len, heads, causal, sliding_window, mask, **visibility)
     return descriptor, segment_ids
