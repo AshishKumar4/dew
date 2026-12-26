@@ -77,6 +77,28 @@ def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(ke
         assert choices("sm86") == {("rime", False)}
 
 
+def test_packed_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
+    """Packing applies to the local shard. The same geometry without resets retains its own route."""
+    tokens = jax.ShapeDtypeStruct((2, 1024, 16, 128), jnp.bfloat16)
+    decay = jax.ShapeDtypeStruct(tokens.shape[:-1], jnp.float32)
+    starts = jax.ShapeDtypeStruct(tokens.shape[:2], jnp.bool_)
+
+    def train(q, k, v, g, beta, marks):
+        def loss(q):
+            y, _ = recurrence_chunk.chunk_gated_delta_rule(q, k, v, g, beta, starts=marks)
+            return jnp.sum(y.astype(jnp.float32))
+        return jax.grad(loss)(q)
+
+    def routes(marks):
+        return set(_measured_routes(Choice.GATED_DELTA_RULE, "NVIDIA H100 80GB HBM3", train,
+                                    tokens, tokens, tokens, decay, decay, marks))
+
+    assert routes(starts) == {("fla", True)}
+    assert routes(None) == {("rime", False)}
+    with generation.chosen(gated_delta_rule="rime"):
+        assert routes(starts) == {("rime", False)}
+
+
 def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tensor_memory():
     """Qwen3.5-27B's bf16 gated delta net on a B200 with the port of fla's kernels named: its forward and its
     gradient both take the port, the gradient's dq/dk/dw/dg launch (`fla_gdn.ChunkBwdDqkwg`) stepping past
