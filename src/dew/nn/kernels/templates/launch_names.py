@@ -48,6 +48,15 @@ class _Pending:
         return self.describe(self.caller)
 
     @functools.cached_property
+    def shared_identity(self) -> str:
+        """The selector identity compared both at compilation and at spill settlement."""
+        from dew.nn.kernels.options import KernelContext
+
+        if self.context is not None and self.caller.emitted is None:
+            return self.identity
+        return self.describe(KernelContext(self.caller.emitted or ""))
+
+    @functools.cached_property
     def signature(self) -> str:
         """One identity for the launch, its kernels and the context they are traced in."""
         return f"{self.identity}|{self.config!r}"
@@ -180,11 +189,9 @@ def named(name: str | None) -> str | None:
 def emitted_name(name: str) -> str:
     """A rank-independent Triton symbol. The local name still identifies a spill and its config."""
     pending = _TRACING.get()
-    if pending is None or (pending.context is not None and pending.caller.emitted is None):
+    if pending is None or pending.shared_identity == pending.identity:
         return name
-    from dew.nn.kernels.options import KernelContext
-
-    identity = pending.describe(KernelContext(pending.caller.emitted or ""))
+    identity = pending.shared_identity
     kernel, _, index = kernel_of(name)
     return launch_name(kernel, _digest(f"{identity}|{pending.config!r}"), index)
 
@@ -235,7 +242,7 @@ def launch_digest() -> str | None:
     if pending.digest is None:
         digest = _digest(pending.signature)
         launch = Launch(pending.identity, pending.op, pending.config, pending.padded(),
-                        context=pending.context, provenance=pending.provenance)
+                        context=pending.context, provenance=pending.provenance, shared=pending.shared_identity)
         with _GUARD:
             _LAUNCHES.setdefault(digest, launch)
         pending.digest = digest

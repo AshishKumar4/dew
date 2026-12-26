@@ -2014,7 +2014,7 @@ dropped past them: a model's distinct projections, each shape once."""
 
 
 def _symbol_context(trace: TraceContext) -> PriceContext | None:
-    return _price_context_from(trace, tuple(jax_config.trace_context_names()), False, symbol=True)
+    return _price_context_from(trace, tuple(jax_config.trace_context_names()), provenance=False, symbol=True)
 
 
 @functools.lru_cache(maxsize=DECISIONS_HELD)

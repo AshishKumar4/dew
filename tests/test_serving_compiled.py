@@ -586,6 +586,7 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     other = picked(state)
 
     opaque = contextvars.ContextVar("serving_client")
+    client = jax.make_user_context()
 
     def lowered_spill(*, split=False):
         def twice(*given):
@@ -600,18 +601,20 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
         identities = {key for key, config in launches if config != other}
         return program, next((key, cfg) for key, cfg in launches if cfg == other and key in identities)
 
-    with jax.default_matmul_precision("default"):
+    with jax.default_matmul_precision("default"), client(1):
         lowered, spilled = lowered_spill()
-    with jax.default_matmul_precision("highest"):
+    with jax.default_matmul_precision("default"), client(2):
+        peer, peer_spill = lowered_spill()
+    with jax.default_matmul_precision("highest"), client(1):
         changed, different = lowered_spill()
     assert different[0] != spilled[0]
 
     # A caller's opaque context may differ on every rank. Exchange its launch by site in
     # the common program, resolving the refusal to the matching config of the local launch.
-    with _records.scoped(opaque, object()):
+    with jax.default_matmul_precision("default"), _records.scoped(opaque, object()):
         first, sending = lowered_spill()
         separated, partial = lowered_spill(split=True)
-    with _records.scoped(opaque, object()):
+    with jax.default_matmul_precision("default"), _records.scoped(opaque, object()):
         second, receiving = lowered_spill()
     assert sending[0] != receiving[0]
 
@@ -635,7 +638,8 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
 
     portable, local = sent(lowered, spilled), sent(first, sending)
     assert report._agreed_refusals([], lowered, None) == []
-    for program, key, votes in ((lowered, spilled, portable), (second, receiving, local),
+    for program, key, votes in ((lowered, spilled, portable), (peer, peer_spill, portable),
+                                (second, receiving, local),
                                 (lowered, spilled, local), (first, sending, portable)):
         assert report._agreed_refusals([], program, beside(votes)) == [(key, refusal)]
     split_vote = sent(separated, partial)
