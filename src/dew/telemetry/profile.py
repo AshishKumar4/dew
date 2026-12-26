@@ -42,6 +42,10 @@ class _Converter(Protocol):
     ) -> tuple[bytes | str | None, str]: ...
 
 
+class ProfileRunning(RuntimeError):
+    """A Dew profile capture is already running in this process (`Profiler.start`)."""
+
+
 _active: Profiler | None = None
 _lifecycle = threading.Lock()
 _logger = logging.getLogger(__name__)
@@ -401,7 +405,7 @@ class Profiler:
         global _active
         with _lifecycle:
             if _active is not None:
-                raise jax.profiler.ProfilerBusyError("A Dew profile is already running in this process")
+                raise ProfileRunning("A Dew profile is already running in this process")
             _active = self
             self._phase = "starting"
         session: jax.profiler.ProfileSession | None = None
@@ -603,4 +607,4 @@ def region(name: str) -> AbstractContextManager[None]:
     return jax.profiler.TraceAnnotation(name)
 
 
-__all__ = ["Profiler", "region"]
+__all__ = ["ProfileRunning", "Profiler", "region"]

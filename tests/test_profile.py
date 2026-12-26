@@ -72,7 +72,7 @@ def test_a_capture_another_owner_stopped_leaves_that_owners_next_trace_running(t
     runs on and keeps what it traced (row 3455: Dew stopped the process's trace, whichever it was)."""
     profiler = dew.Profiler(tmp_path / "dew")
     profiler.start()
-    with pytest.raises(jax.profiler.ProfilerBusyError):
+    with pytest.raises(profile.ProfileRunning):
         dew.Profiler(tmp_path / "second").start()
     jax.profiler.stop_trace()
     native = jax.profiler.start_trace(tmp_path / "native")
