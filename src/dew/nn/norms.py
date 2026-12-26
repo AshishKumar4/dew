@@ -82,6 +82,11 @@ def normalized_in_fp32(normalize, static_argnums: tuple[int, ...] = ()):
                           static_argnums=static_argnums)
 
 
+def rms_gain(scale: jax.Array | None, offset: bool) -> jax.Array | None:
+    """Apply the offset to a stored scale in its own dtype. A weightless norm has no offset."""
+    return 1.0 + scale if offset and scale is not None else scale
+
+
 def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
               fp32_statistics: bool, activation=None, weight_first: bool = False,
               rounding: Callable = rounded_to, *, inverse=None):
@@ -98,9 +103,7 @@ def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_c
     on the result before its last cast to `dtype`, as `GroupNorm`'s does.
     """
     activated = (lambda y: y) if activation is None else activation
-    # A pure normalization has no learned weight, as Gemma 4 norms its values
-    # (modeling_gemma4.py, Gemma4RMSNorm with_scale=False).
-    weight = None if scale is None else (1.0 + scale) if scale_offset else scale
+    weight = rms_gain(scale, scale_offset)
     if fp32_statistics:
         x = x.astype(at_least_fp32(x.dtype))
         if inverse is None:
@@ -785,10 +788,8 @@ class LayerNorm(nn.remat(_Shifted, policy=jax.checkpoint_policies.save_only_thes
 def _gain_of(norm: nn.Module, *, offset: bool) -> jax.Array:
     """The largest of `norm`'s weight's gains, |w| or |1 + w| where it stores its offset, one without a
     weight (`NormBounds.gain`)."""
-    scale = norm.variables.get("params", {}).get("scale")
-    if scale is None:
-        return jnp.ones((), jnp.float32)
-    return jnp.max(jnp.abs(jnp.asarray(scale, jnp.float32) + (1 if offset else 0)))
+    gain = rms_gain(norm.variables.get("params", {}).get("scale"), offset)
+    return jnp.float32(1.0) if gain is None else jnp.max(jnp.abs(jnp.asarray(gain, jnp.float32)))
 
 
 class OffsetLayerNorm(nn.Module):
