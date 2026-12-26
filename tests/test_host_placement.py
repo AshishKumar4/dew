@@ -433,8 +433,11 @@ def test_synthetic_banks_keep_namespace_values_across_bank_sizes(kind):
               unpack(resident, sites, source.shapes()))
 
 
-@pytest.mark.parametrize("mode", ["plain", "holding", "scaled"])
-def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_branch(mode):
+@pytest.mark.parametrize(("holding", "skip", "scaled"), [
+    (False, None, False), (True, None, False), (True, optax.skip_not_finite, False),
+    (False, None, True), (True, optax.skip_not_finite, True),
+], ids=["plain", "holding", "skipping", "scaled", "scaled-skipping"])
+def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_branch(holding, skip, scaled):
     """A causal decoder's step of four microbatches an update, its Adam state on the host, compiled ahead for
     one compile-only H100, plain, held back two updates at a time (`optax.MultiSteps`, taken whole or not on
     its new state finite) or under a dynamic loss scale (its committed state's first leaf not finite read):
@@ -442,6 +445,7 @@ def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_br
     conditional that commits, none in the program a microbatch that commits nothing runs (row 15785:
     every microstep fetched and stored the whole optimizer state)."""
     import collections
+    import itertools
 
     from test_compile_ahead import gpus
 
@@ -454,21 +458,45 @@ def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_br
     seq, rows, vocab = 256, 8, 4096
     model = CausalTransformer(vocab_size=vocab, emb_features=256, num_heads=4, mlp_features=1024,
                               num_layers=2, max_seq_len=seq)
-    optimizer = (optax.MultiSteps(optax.adam(1e-3), 2).gradient_transformation() if mode == "holding"
-                 else optax.adam(1e-3))
+    optimizer = optax.adam(1e-3)
+    if holding:
+        optimizer = optax.MultiSteps(optimizer, 2, should_skip_update_fn=skip).gradient_transformation()
     trainer = Trainer(LMObjective(model, seq_len=seq), optimizer, key=jax.random.key(0), split=4,
                       mesh=MeshSpec().build(gpus("sm90", 1)),
-                      advanced=TrainerAdvanced(layout=HOST, dynamic_scale=mode == "scaled"))
+                      advanced=TrainerAdvanced(layout=HOST, dynamic_scale=scaled))
     compile_ahead(trainer, {"text": (np.arange(rows * (seq + 1)).reshape(rows, seq + 1) * 7 % vocab
                                      ).astype(np.int32)})
     module = hlo.walk(trainer.executable.runtime_executable().hlo_modules()[0])
-    # A predicated conditional calls its true branch first.
-    committing = {instruction.called_computation_ids[0] for computation in module.computations
-                  for instruction in computation.instructions if instruction.opcode == "conditional"}
-    moved = collections.Counter(computation.id for computation in module.computations
-                                for instruction in computation.instructions
-                                if instruction.opcode == "copy-start")
-    assert moved and set(moved) <= committing, (moved, committing)
+    # A held optimizer can choose between updating and skipping *inside* a commit. Check the
+    # complete call tree of a noncommitting microbatch, including its conditional's false branch.
+    moving = set()
+    for computation in module.computations:
+        for instruction in computation.instructions:
+            calls = instruction.called_computation_ids
+            if computation.id == module.entry_computation_id and instruction.opcode == "conditional":
+                calls = calls[1:]
+            if instruction.opcode == "copy-start" or moving.intersection(calls):
+                moving.add(computation.id)
+    assert moving and module.entry_computation_id not in moving
+    if holding or scaled:
+        # The transaction must not keep the whole optimizer on device until it can decide
+        # whether to accept the candidate, even under both loss scaling and a skip condition.
+        from dew.telemetry.instrumentation import array_bytes
+        from dew.training.live_buffers import live_intervals
+
+        buffers = live_intervals(trainer.executable)
+        assert buffers is not None
+        copied = {op.name for op in hlo.instructions(module) if op.opcode == "copy-start"
+                  and op.proto.shape.tuple_shapes[1].layout.memory_space}
+        changes = collections.Counter()
+        for item in buffers:
+            if item.kind == "temporary" and item.instruction in copied and item.charged:
+                changes[item.timeline, item.start] += item.bytes
+                changes[item.timeline, item.end] -= item.bytes
+        peak = max(itertools.accumulate(changes[point] for point in sorted(changes)))
+        pinned = sum(array_bytes(op.proto.shape) for op in hlo.instructions(module)
+                     if op.entry and op.opcode == "parameter" and op.proto.shape.layout.memory_space)
+        assert 0 < peak < pinned
 
 
 def test_a_held_back_update_with_an_infinite_injected_bound_on_the_host_trains_as_on_the_device():
@@ -480,12 +508,37 @@ def test_a_held_back_update_with_an_infinite_injected_bound_on_the_host_trains_a
 
     def optimizer():
         return optax.MultiSteps(optax.chain(optax.inject_hyperparams(optax.clip)(max_delta=math.inf),
-                                            optax.adam(0.1)), 2).gradient_transformation()
+                                            optax.adam(0.1)), 2)
 
-    on_host, on_device = (trained(layout, 0, 4, optimizer=optimizer()) for layout in (HOST, DEVICE))
+    on_host, on_device = (trained(layout, 0, 4, optimizer=optimizer().gradient_transformation())
+                          for layout in (HOST, DEVICE))
     # Four steps, every second applying the update held back.
     assert int(on_host.updates) == int(on_device.updates) == 2, (on_host.updates, on_device.updates)
     assert identical(on_host.variables, on_device.variables)
+
+    # Reject one nonfinite candidate moment after the finite first hold. The old moments,
+    # held gradients, clocks and EMA must all survive the failed second input.
+    multi = optimizer()
+
+    def broken(gradient, state, params=None):
+        updates, new = multi.update(gradient, state, params)
+        leaves, tree = jax.tree.flatten(new.acc_grads)
+        leaves[-1] = jnp.where(new.gradient_step > 0, jnp.nan, leaves[-1])
+        return updates, new._replace(acc_grads=tree.unflatten(leaves))
+
+    batch = next(Counting())
+    for layout, scaled in ((HOST, False), (HOST, True), (DEVICE, True)):
+        run = Trainer(Features(), optax.GradientTransformation(multi.init, broken), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=layout, dynamic_scale=scaled), split=1)
+        current = run.place()[0]
+        step = run.compile(current, batch)
+        current, _, _, finite, *_ = step(current, batch)
+        assert bool(finite)
+        saved = current.opt_state, current.variables, current.ema, current.updates
+        before = jax.tree.map(lambda x: jax.device_put(x, x.sharding, may_alias=False), saved)
+        after, _, _, finite, *_ = step(current, batch)
+        assert not bool(finite)
+        assert identical(before, (after.opt_state, after.variables, after.ema, after.updates))
 
 
 TABLES = {"engram": {}, "per-layer embedding": {"ple_conv_kernel_size": 2, "table_parts": 2},

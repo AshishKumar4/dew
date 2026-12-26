@@ -14,6 +14,7 @@ with optimization barriers between the chunks: the same arithmetic in another sc
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 from collections.abc import Callable, Sequence
 
@@ -47,6 +48,11 @@ def _purely_run(equation: jcore.JaxprEqn) -> tuple | None:
     if programs.is_rime_composite(equation):
         closed = equation.params["call_jaxpr"]
         return closed, tuple(closed.consts), list(equation.invars), None
+    if equation.primitive is jax.lax.cond_p:
+        index, *operands = equation.invars
+        if isinstance(index, jcore.Literal) and programs.integral_scalar(index.val):
+            branch = programs.branches(equation)[int(index.val)]
+            return branch, tuple(branch.consts), operands, None
     body = called(equation)
     placing = any(isinstance(sharding, jax.sharding.Sharding) for key in ("in_shardings", "out_shardings")
                   for sharding in equation.params.get(key, ()))
@@ -173,6 +179,50 @@ def staged(fn: Callable, resting, shardings, arguments: tuple, after) -> tuple:
     variables = program.invars[:len(fields)]
     sizes = [math.prod(placement.shard_shape(field.shape)) * field.dtype.itemsize
              for field, placement in zip(fields, resting_shardings, strict=True)]
+    inputs = dict(zip(program.invars[len(fields):], operands, strict=True))
+    inputs.update({var: jax.device_put(fields[i], onto_device[i])
+                   for i, var in enumerate(variables) if not fields[i].ndim})
+    schedule = functools.partial(_scheduled, inputs, variables, fields, sizes, resting_shardings,
+                                 onto_device, after)
+    # MultiSteps can decide whether to run its optimizer before reading any host array.
+    # Open this outer choice once. Local choices inside a branch stay in its schedule,
+    # so independent predicates never multiply the continuation.
+    arrays = set(variables) - inputs.keys()
+    first = next((i for i, eq in enumerate(equations)
+                  if any(computed(value) and value in arrays for value in eq.invars)), None)
+    if (first is not None and (choice := equations[first]).primitive is jax.lax.cond_p
+            and computed(choice.invars[0]) and choice.invars[0] not in arrays
+            and len({v for v in choice.invars if computed(v) and v in arrays}) > 1):
+        _run(equations[:first], inputs)
+        index = choice.invars[0]
+
+        def select(number):
+            selected = choice.replace(invars=[jcore.Literal(number, index.aval), *choice.invars[1:]])
+            body = program.replace(eqns=[selected, *equations[first + 1:]], outvars=returned)
+            flat, _, _ = programs.flattened(body, _purely_run)
+            return schedule(flat.eqns, flat.outvars)
+
+        paths = tuple(functools.partial(select, i) for i in range(len(programs.branches(choice))))
+        stored, others = jax.lax.switch(inputs[index], paths)
+    else:
+        stored, others = schedule(equations, returned)
+    return structure.unflatten(stored), jax.tree.unflatten(jax.tree.structure(others_shape), others)
+
+
+def _read(value, values):
+    return value.val if isinstance(value, jcore.Literal) else values[value]
+
+
+def _run(equations, values):
+    for equation in equations:
+        args = [_read(value, values) for value in equation.invars]
+        values.update(zip(equation.outvars, programs.bound(equation, args), strict=True))
+
+
+def _scheduled(inputs, variables, fields, sizes, resting_shardings, onto_device, after, equations, returned):
+    """Evaluate a candidate in chunk order with one environment for this branch alone."""
+    values = inputs.copy()
+
     cut, taking, reads = chunks(equations, variables, sizes)
     chunk_of = {index: number for number, members in enumerate(cut) for index in members}
     position = {variable: index for index, variable in enumerate(variables)}
@@ -181,46 +231,44 @@ def staged(fn: Callable, resting, shardings, arguments: tuple, after) -> tuple:
         # An equation runs once the last chunk it reads is on the device (a scalar of each, `chunks`).
         return max(chunk_of[index] for index in read) if read else -1
 
+    made = {value: phase(taken) for value, taken in reads.items()}
+
     def made_in(value) -> int:
-        return phase(reads.get(value, frozenset())) if computed(value) else -1
+        return made.get(value, -1) if computed(value) else -1
 
     phases: dict[int, list[jcore.JaxprEqn]] = {}
+    finished: dict[int, dict[jcore.Var, None]] = {}
     for equation, taken in zip(equations, taking, strict=True):
-        phases.setdefault(phase(taken), []).append(equation)
-    values = dict(zip(program.invars[len(fields):], operands, strict=True))
-    values.update({variable: jax.device_put(fields[index], onto_device[index])
-                   for index, variable in enumerate(variables) if index not in chunk_of})
-
-    def read(value):
-        return value.val if isinstance(value, jcore.Literal) else values[value]
-
-    def run(number: int) -> None:
-        for equation in phases.get(number, []):
-            values.update(zip(equation.outvars, programs.bound(equation, list(map(read, equation.invars))),
-                              strict=True))
+        number = phase(taken)
+        phases.setdefault(number, []).append(equation)
+        # A skip can return the old host fields unchanged. Its only device work may be the
+        # scalar summaries the final verdict reads. Complete these before fetching another
+        # chunk, or all the reads can stay live until the final reduction.
+        for value in equation.invars:
+            if 0 <= (source := made_in(value)) < number:
+                finished.setdefault(source, {})[value] = None
 
     kept, others = returned[:len(fields)], returned[len(fields):]
     # A kept leaf that is a field's own leaf as it rests stays where it rests, never fetched.
     stored = [fields[position[value]] if computed(value) and value in position else None for value in kept]
 
     writes: dict[int, list[int]] = {}
-    finished: dict[int, list] = {}
     for index, value in enumerate(kept):
         if stored[index] is None:
             writes.setdefault(made_in(value), []).append(index)
     for value in returned:
         if computed(value) and value not in position:
-            finished.setdefault(made_in(value), []).append(value)
+            finished.setdefault(made_in(value), {})[value] = None
 
     def store(number: int) -> list:
         indices = writes.get(number, [])
-        moved = jax.device_put([read(kept[index]) for index in indices],
+        moved = jax.device_put([_read(kept[index], values) for index in indices],
                                [resting_shardings[index] for index in indices])
         for index, leaf in zip(indices, moved, strict=True):
             stored[index] = leaf
         return moved
 
-    run(-1)
+    _run(phases.get(-1, ()), values)
     store(-1)
     previous, writing = after, []
     for number, members in enumerate(cut):
@@ -231,8 +279,7 @@ def staged(fn: Callable, resting, shardings, arguments: tuple, after) -> tuple:
         if writing:
             _, fetched = jax.lax.optimization_barrier((writing, fetched))
         values.update(zip((variables[index] for index in members), fetched, strict=True))
-        run(number)
-        previous = [read(value) for value in finished.get(number, ())] or fetched
+        _run(phases.get(number, ()), values)
+        previous = [_read(value, values) for value in finished.get(number, ())] or fetched
         writing = store(number)
-    return structure.unflatten(stored), jax.tree.unflatten(jax.tree.structure(others_shape),
-                                                          [read(value) for value in others])
+    return stored, [_read(value, values) for value in others]

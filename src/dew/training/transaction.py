@@ -148,11 +148,9 @@ class Committed:
     and how many are not (`dew.training.interval.checked_finite` stops the run on one); None where the step
     is not scaled."""
     finite: jax.Array | None = None
-    """Whether an attempt with no loss scale was finite, its gradient and forward as well as its loss, which
-    the step reports (`outcome`) and a run's streak of steps that are not reads (`dew.training.interval`): a
-    finite loss over a gradient that is not trains nothing. None under a loss scale, whose overflow its
-    scale backs off from, the step reporting its loss's finiteness, and past the step, whose own finiteness
-    the whole of its parts states (`whole_step`)."""
+    """The verdict a run's nonfinite streak reads (`outcome`): without loss scaling, the attempt's
+    finiteness through its gradient. With scaling, gradient overflows adjust the scale, while a rejected
+    nonfinite optimizer state still counts as a failure. None to read the loss alone or past the step."""
     admitted: jax.Array | None = None
     """Post-`DeviceStep` learner admission verdict (`Objective.admit_device`, row 18804): scalar bool `True`
     when every microbatch of the step passed admission, `False` when rejected before transaction effects,
@@ -1543,11 +1541,8 @@ class Transaction:
         recorded magnitudes (`amax`) roll into the delayed-scaling NVFP4 projections' histories as the
         update commits, as its effects apply, no optimizer reading them (row 12721).
 
-        The norm is reduced beside optimizer.update, in the same compiled
-        transaction, and leaves it with the loss and auxiliary report. No
-        gradient tree crosses to the host or is reconstructed for logging.
-        Admission is decided by finish_attempt after checking the updated
-        parameters and optimizer state as well.
+        Reduce the norm alongside the update. Only that scalar leaves for logging.
+        `finish_attempt` also checks the candidate parameters and optimizer state.
         """
         self._refuse_unheld(current)
         native = jax.tree.map(functools.partial(_handed, widening=widens(self.optimizer)),
@@ -1646,15 +1641,15 @@ class Transaction:
             return dataclasses.replace(current, variables=params, opt_state=opt_state, ema=averaged,
                                        updates=updates), inspected
 
-        if current.scale is None:
-            committed, inspected = apply(current)
-            return committed, inspected, native_finite, norm
-
-        if self.size == 1:
-            applied, inspected = apply(current)
-            return _chosen(native_finite, applied, current), inspected, native_finite, norm
-        unapplied = self._empty_summaries(apply, current)
-        return *_only_when(native_finite, apply, lambda x: (x, unapplied), current), native_finite, norm
+        # A staged commit already runs inside the window's commit branch. Keep selection
+        # local to each leaf so a second conditional cannot tie every host field together.
+        if current.scale is not None and self.size > 1 and not self.resting:
+            unapplied = self._empty_summaries(apply, current)
+            return *_only_when(native_finite, apply, lambda x: (x, unapplied), current), native_finite, norm
+        committed, inspected = apply(current)
+        if current.scale is not None:
+            committed = _chosen(native_finite, committed, current)
+        return committed, inspected, native_finite, norm
 
     def _empty_summaries(self, update, operand):
         """Only an inspected step needs to trace the optimizer to shape a skipped update's summaries."""
@@ -1746,7 +1741,7 @@ class Transaction:
         return gated, taken_as_formed, pending.local_finite & all_finite(read)
 
     def committed_resting(self, current: TrainState, resting: Mapping[str, object], pending: PendingAttempt,
-                          attempted: jax.Array | None, admitted: jax.Array, holding: bool) -> tuple:
+                          attempted: jax.Array | None, holding: bool) -> tuple:
         """Fetch host fields in chunks, check the committed state on device, and return the host fields.
         An optimizer that holds back updates accepts or rejects all fields together."""
         def finished(fields: Mapping[str, object], held: TrainState) -> tuple:
@@ -1756,22 +1751,25 @@ class Transaction:
             assert isinstance(committed, TrainState)
             new = {field: getattr(committed, field) for field in fields}
             # Read where fields rest alone: a resident state's are read off the advanced state, as before.
-            kept = checked(committed) if fields else {}
-            state_finite, unfinite = all_finite(kept), unfinite_state(kept) if kept else jnp.asarray(
-                [-1, 0], jnp.int32)
-            if holding and fields:
-                taken = admitted & native_finite & state_finite
-                new = {field: _chosen(taken, value, fields[field]) for field, value in new.items()}
+            state_finite = all_finite(checked(committed)) if fields and holding else jnp.asarray(a=True)
+            unfinite = (unfinite_state(checked(committed)) if fields and current.scale is not None
+                        and not holding else jnp.asarray([-1, 0], jnp.int32))
             return new, (dataclasses.replace(committed, **dict.fromkeys(fields)), inspected, native_finite,
                          norm, state_finite, unfinite)
 
         if not resting:
             return ({}, *finished({}, current)[1])
         kept, outputs = staged(finished, resting, self.resting, (current,), pending.gradient)
+        if holding:
+            # Reaching the commit already requires a finite, admitted input. Select the complete
+            # candidate at rest. Broadcasting its verdict inside the update would join every
+            # chunk to every other chunk through the finiteness reduction.
+            _, _, native_finite, _, state_finite, _ = outputs
+            kept = _only_when(native_finite & state_finite, lambda x: x, lambda _: resting, kept)
         return (kept, *outputs)
 
     def committed_when(self, due: jax.Array | None, state: TrainState, pending: PendingAttempt,
-                       admitted: jax.Array, *, attempted: jax.Array | None = None, holding: bool = False
+                       *, attempted: jax.Array | None = None, holding: bool = False
                        ) -> tuple:
         """Commit supported windows. A pooling program leaves the decision to its separate commit.
         Host fields travel only through the commit branch, and the accumulation goes around it so a
@@ -1780,7 +1778,7 @@ class Transaction:
         numerical = dataclasses.replace(state, **dict.fromkeys(rest))
 
         def commit(current, resting):
-            return self.committed_resting(current, resting, pending, attempted, admitted, holding)
+            return self.committed_resting(current, resting, pending, attempted, holding)
 
         if due is not None and self.size == 1 and not rest:
             # The one-part step updates without a conditional and casts copies after the choice.
@@ -1829,8 +1827,7 @@ class Transaction:
         pending: PendingAttempt = PendingAttempt(
             occupancy(previous), due, active, value, finite_val, jnp.asarray(a=False), pooled,
             previous.effects, previous.qk_stats, previous, previous.gradient, amax=previous.amax)
-        numerical, rest, inspected, native_finite, norm, *_ = self.committed_when(
-            due, state, pending, finite_val)
+        numerical, rest, inspected, native_finite, norm, *_ = self.committed_when(due, state, pending)
         reset_acc = _chosen(filled, _reset(previous), previous)
         advanced = dataclasses.replace(numerical, **rest, accumulation=reset_acc)
         done = update_applied(state.opt_state, advanced.opt_state)
@@ -1867,15 +1864,17 @@ class Transaction:
         held = (tokens if previous is None or previous.tokens is None
                 else Count.add(previous.tokens, tokens))
         numerical, rest, inspected, native_finite, norm, state_finite, unfinite = self.committed_when(
-            None if self.apart else due, numerical, pending, finite, attempted=attempted, holding=holding)
+            None if self.apart else due, numerical, pending, attempted=attempted, holding=holding)
         inspected = {**inspected, **self.watched_summaries(aux, probed)}
         finite = finite & native_finite
         if gated:
             numerical = _collections_kept(finite, numerical, state, aux.variables)
-        if holding or scale is not None:
-            # Taken whole or not: holding updates back (`optax.MultiSteps`), on its whole new state finite; a
-            # scaled step on its loss and gradient alone, as GradScaler's `found_inf`, in place (row 6748).
-            accepted = finite & state_finite & all_finite(checked(numerical)) if holding else finite
+        if holding:
+            if not rest:
+                state_finite = all_finite(checked(numerical))
+            accepted = finite & state_finite
+        elif scale is not None:
+            accepted = finite
         if previous is not None:
             numerical = dataclasses.replace(
                 numerical, accumulation=self._retained_window(state, batch, pending, attempt, tokens))
@@ -1922,10 +1921,15 @@ class Transaction:
             # clocks) and latch the verdict on `Committed` for the existing interval boundary (row 18804).
             advanced = _chosen(admitted, advanced, state)
             counted = counted & admitted
+        reported = accepted if holding else finite
+        if scale is not None:
+            # Loss scaling recovers a gradient overflow. It cannot repair an optimizer that
+            # keeps producing a nonfinite candidate from finite inputs.
+            reported = jnp.isfinite(loss) & (~due | state_finite) if holding else None
         return advanced, loss, aux, Committed.counted(
             counted, norm, held, inspected,
             own=pending.own if self.split > 1 else None,
-            finite=(accepted if holding else finite) if scale is None else None,
+            finite=reported,
             unfinite_layer=None if pending.applied is None else pending.applied.unfinite_layer,
             unfinite_state=None if scale is None or holding else unfinite if rest else unfinite_state(
                 checked(advanced)),

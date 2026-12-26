@@ -49,9 +49,27 @@ def test_a_commit_reading_its_states_finite_flags_brings_each_parameters_moments
     one of its own, and join no leaves. Read as joining them, a host-resident state came to the device in one
     chunk, its moments whole, and a spilled step held more temporaries than the same step with its moments on
     the device."""
-    plain = cut_of(optax.adam(1e-3), flagged=False)
-    assert len(plain) == len(SHAPES)
-    assert cut_of(optax.adam(1e-3), flagged=True) == plain
+    adam = optax.adam(1e-3)
+    for optimizer in (adam, optax.MultiSteps(adam, 2).gradient_transformation()):
+        plain = cut_of(optimizer, flagged=False)
+        assert len(plain) == len(SHAPES)
+        assert cut_of(optimizer, flagged=True) == plain
+
+    # A callback and the conditional around it both return no values. The callback
+    # must run once on its update and never on the other.
+    seen = []
+    device = jax.devices()[0]
+    host = make_single_device_sharding(device, memory_kind="pinned_host")
+    initial = jax.device_put(np.arange(4, dtype=np.float32), host)
+
+    def report(moment, due):
+        jax.lax.cond(due, lambda x: jax.debug.callback(seen.append, x.sum()), lambda _: None, moment)
+        return moment + 1, ()
+
+    update = jax.jit(lambda x, due: staged(report, x, host, (due,), due)[0])
+    jax.block_until_ready(update(update(initial, due=False), due=True))
+    jax.effects_barrier()
+    assert list(map(float, seen)) == [10.0]
 
 
 def _commit(params, state, shardings):
