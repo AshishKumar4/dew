@@ -1800,8 +1800,8 @@ def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
     """Vmapped plain `[B, M, K] @ [B, N, K]^T` dispatches to `rime.batched_gemm`, while vmapped GEMM with
     unbatched or mapped column bias sides folds into a single Rime GEMM launch without dropping to XLA."""
     from dew.nn.kernels import gemm, generation
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
     from dew.nn.kernels.hooks import Hook, Side
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
     batch, rows, depth, width = 4, 64, 128, 128
     rng = np.random.default_rng(20386)
