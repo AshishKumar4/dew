@@ -113,8 +113,11 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     return held
 
 
+type RoutedName = Callable[[str], tuple[str, str]]
+
+
 def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
-                     quantization: SourceQuantization, dtype: DTypeLike) -> None:
+                     quantization: SourceQuantization, dtype: DTypeLike, *, route: RoutedName | None = None) -> None:
     """Refuse a load serving any of its `tensors()`' weights packed (`packed_banks`: those its format
     reads as packed banks, `SourceQuantization.as_packed`) that computes in another `dtype` than bfloat16:
     every packed product reads its rows in bfloat16 (`dew.nn.dense.Dense._packed`, its experts' products
@@ -125,7 +128,7 @@ def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
     no headers (PyTorch pickles alone) read."""
     if np.dtype(dtype) == np.dtype(jnp.bfloat16) or (held := tensors()) is None:
         return
-    if any(not isinstance(weight, str) for weight in _packing(held, quantization).values()):
+    if any(not isinstance(weight, str) for weight in _packing(held, quantization, route).values()):
         raise ValueError(f"a packed load's products read their rows in bfloat16, and this load computes in "
                          f"{np.dtype(dtype)}: load it at dtype='bfloat16', or without packed_weights")
 
@@ -133,7 +136,8 @@ def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
 _EXPERT_STACK = re.compile(r"(.+)\.experts\.\d+\.(.+)")
 
 
-def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization) -> dict[str, PackedWeight | str]:
+def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization,
+             route: RoutedName | None) -> dict[str, PackedWeight | str]:
     """Choose all members of a stack together before reading any packed planes.
 
     A dense expert either has no scale in the source or has scales that cannot be represented
@@ -141,10 +145,15 @@ def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization) -> 
     experts are independent.
     """
     weights = {name: codec.as_packed(source, name) for name in codec.names(source)}
-    stacks: dict[tuple[str, str], list[str]] = {}
+    stacks: dict[tuple[str, str, str], list[str]] = {}
     for name in source:
-        if match := _EXPERT_STACK.fullmatch(name):
-            stacks.setdefault((match[1], match[2]), []).append(name)
+        if ".experts." not in name:
+            continue
+        # A wrapper may spell two experts of the same stack differently.
+        # Use the same component and local name as its alias check.
+        component, local = ("", name) if route is None else route(name)
+        if match := _EXPERT_STACK.fullmatch(local):
+            stacks.setdefault((component, match[1], match[2]), []).append(name)
     for members in stacks.values():
         if any(name not in weights or isinstance(weights[name], str) for name in members):
             for name in members:
@@ -153,7 +162,8 @@ def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization) -> 
     return weights
 
 
-def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization
+def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization, *,
+                  route: RoutedName | None = None
                   ) -> tuple[dict[str, unread.Stored], dict[str, PackedBank], dict[str, unread.Compared]]:
     """`tensors` with each weight a load serves packed (`Pretrained.load`'s `packed_weights`) taken out of the
     source's decoding, and those weights by their source names as packed banks built on the host, exactly the
@@ -170,7 +180,7 @@ def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuant
     (`quantized_weights.source_aliases`): its stored tensors and decoded rows (`unread.Sliced`, never decoded
     whole), or of a load reading no values its unread leaf."""
     source, tensors, banks, compared = tensors, dict(tensors), {}, {}
-    for name, packed in _packing(source, quantization).items():
+    for name, packed in _packing(source, quantization, route).items():
         if isinstance(packed, str):
             _log.warning("packed_weights: %s stays dense: %s", name, packed)
             continue

@@ -473,6 +473,7 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
     float32, exactly the values the source decodes to. An attention projection, and an expert under a scale
     that is no power of two, stay dense, as a load of shapes alone tells of the first."""
     from dew.interop.codecs import fp8_blocks
+    from dew.interop.hf_decoders import wrapper_route
     from dew.interop.quantized_loads import packed_banks, with_banks
     from dew.interop.streaming import WeightLayout
     from dew.interop.unread import Unread
@@ -523,6 +524,14 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
         assert not banks and not compared
         for name, tensor in uneven.items():
             np.testing.assert_array_equal(rest[name], tensor)
+    # Wrapper spellings still refer to one decoder projection. One dense
+    # member leaves the mixed stack whole in both the headers and the load.
+    route = wrapper_route({"model_type": "qwen3_5_moe", "tower": None, "projector": None})
+    wrapped = {("model." if experts[0] in name else "") + "language_model." + name: tensor
+               for name, tensor in uneven.items()}
+    for source in (wrapped, {name: Unread(x.shape, x.dtype) for name, x in wrapped.items()}):
+        rest, banks, compared = packed_banks(source, codec, route=route)
+        assert not banks and not compared and rest.keys() == source.keys()
     zero_codes = np.array(codes[experts[0]], copy=True)
     zero_codes[0, :32] = jnp.float8_e4m3fn(0.0)
     zero_scales = exponents[experts[0]].view(jnp.float8_e8m0fnu).astype(np.float32).copy()
