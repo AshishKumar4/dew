@@ -1888,24 +1888,32 @@ prompts, 128 greedy output tokens and twice as many requests as slots, 64 at
 least, closed loop, over Dew's paged cache in pages of 64 tokens. vLLM is
 0.35.0 with its own settings, 2,048 prompt tokens a step among them.
 FlashInfer's kernels were not installed, so its attention ran without them.
-Both ran on one GPU in one session. Medians of four repeats for Dew
-(`640f1e77`) and three for vLLM:
+Both ran on one GPU in one session. SGLang is 0.5.20 with its own settings, and
+ran in a later session on another machine with the same GPU. Medians of four
+repeats for Dew (`640f1e77`) and three for vLLM and for SGLang:
 
 | slots | | tokens a second | first token p50 / p99 (ms) | token gap p50 (ms) |
 |---:|---|---:|---:|---:|
 | 8 | Dew | 992 | 71 / 103 | 7.6 |
 |  | vLLM | 1118 | 48 / 51 | 6.8 |
+|  | SGLang | 1132 | 51 / 51 | 6.7 |
 | 32 | Dew | 3244 | 151 / 314 | 8.6 |
 |  | vLLM | 3665 | 120 / 195 | 7.8 |
+|  | SGLang | 3645 | 190 / 194 | 7.3 |
 | 64 | Dew | 5311 | 255 / 533 | 10.0 |
 |  | vLLM | 5839 | 144 / 401 | 9.6 |
+|  | SGLang | 5788 | 288 / 379 | 8.9 |
 | 128 | Dew | 6650 | 273 / 1190 | 16.6 |
 |  | vLLM | 8324 | 197 / 813 | 13.7 |
+|  | SGLang | 8161 | 428 / 766 | 12.4 |
 | 256 | Dew | 7820 | 545 / 2199 | 28.2 |
 |  | vLLM | 10037 | 267 / 1737 | 22.7 |
+|  | SGLang | 9986 | 771 / 1522 | 19.7 |
 
 Dew serves 0.89 to 0.91 of vLLM's tokens a second up to 64 slots,
-and 0.80 and 0.78 at 128 and 256. Reading prompts is the larger part of what is
+and 0.80 and 0.78 at 128 and 256. SGLang's are within 2% of vLLM's at every
+size. Half of Dew's requests have their first token sooner than SGLang's from
+32 slots on, and its slowest later. Reading prompts is the larger part of what is
 left: at 256 slots the first 65,536 prompt tokens take Dew 2.2 s and vLLM 1.7,
 and a run reads as many twice, about half of Dew's 8.4 s. Of the 31
 microseconds a prompt token costs there, about 23 are the four matrix products
