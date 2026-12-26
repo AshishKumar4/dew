@@ -274,6 +274,10 @@ def test_a_marked_span_holds_a_program_for_each_answer_of_a_context_it_reads_as_
         with sharding.tied_at_layer():
             assert run() == ([2.0, 3.0, 3.0], {})
     assert run() == ([2.0, 1.0, 5.0], {})
+    with decoder_stages.walking_a_loop():
+        assert run() == ([2.0, 1.0, 3.0], {})
+    with sharding.tied_at_layer():
+        assert run() == ([2.0, 3.0, 5.0], {})
 
 
 @pytest.mark.mesh(devices=2)
