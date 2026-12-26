@@ -354,6 +354,25 @@ def computations_held(module: NativeModule | Module | bytes) -> tuple[Computatio
     return tuple(held)
 
 
+def custom_calls(module: NativeModule) -> Iterator[tuple[str, str, bytes]]:
+    """Custom-call target, first input's XLA element type and backend config in every computation.
+
+    The bindings expose the opcode and operands directly. Only the custom calls themselves
+    need decoding, one instruction at a time even when the executable exceeds 2 GiB.
+    """
+    native: Any = module
+    custom = importlib.import_module("jaxlib._hlo").HloOpcode.kCustomCall
+    decode = message_class("xla.HloInstructionProto").FromString
+    for computation in native.computations():
+        for instruction in computation.instructions():
+            if instruction.opcode != custom:
+                continue
+            proto: Any = decode(instruction.as_serialized_proto())
+            operands = instruction.operands()
+            dtype = operands[0].shape.xla_element_type().name.lower() if operands else ""
+            yield proto.custom_call_target, dtype, proto.backend_config
+
+
 def states(module: NativeModule | Module | bytes, name: str) -> bool:
     """Whether an instruction of `module` holds the text `name` (a frontend attribute's), read off each one's
     serialization and none decoded."""
