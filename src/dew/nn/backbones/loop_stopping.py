@@ -1166,16 +1166,16 @@ def eval_avals(fn: Callable, *args):
     return jax.tree.unflatten(jax.tree.structure(out_shape), structs)
 
 
-def traced_once(stepped: Callable, *, exit_stop: bool, exits: bool) -> Callable:
+def traced_once(stepped: Callable, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:
     """A loop's later pass (`stepped`, its scan's body: `looping._Passes.stepped`) as a Flax module function
     `(module, carry, theta, operands, step)`, each call of which runs one nested program (`dew.nn.nested`, a
     jit within the step's trace) traced once for every call of the same form, as Flax's lifted jit runs a
     module's function: the module's collections, the carry, θ, the operands every pass reads (the block's
     per-layer inputs, the prelude's publications, its injected input) and its step (its routers' rows,
     `Loop.router_weights`) its arguments, so the program holds no value of the trace around it and each
-    pass's call reuses the first's trace. Its exit stopped where `exit_stop` says, statically; it enters
-    unstopped, a cut's entry its caller's to stop before the call (`_Passes.once`), so a reverse pass prunes
-    what a static stop cuts off. A pass draws no randomness here
+    pass's call reuses the first's trace. Its exit and its entry stopped where `exit_stop` and `enter_stop`
+    say, statically, so a reverse pass prunes what the stops cut off (`_Passes.once`: a cut's, row 2696). A
+    pass draws no randomness here
     (`_Passes.fixed`: a step whose block draws from any stream keeps the scan, one rounding its quantized
     gradients stochastically traces its passes apart), so the program takes no PRNG."""
     held: dict[str, Callable] = {}
@@ -1193,7 +1193,7 @@ def traced_once(stepped: Callable, *, exit_stop: bool, exits: bool) -> Callable:
     traced = nested(program, inline=True)
 
     def one_pass(module, carry, theta, operands, step):
-        return stepped(module, carry, theta, step=step, exit_stop=exit_stop, enter_stop=False,
+        return stepped(module, carry, theta, step=step, exit_stop=exit_stop, enter_stop=enter_stop,
                        operands=operands, exits=exits)[:2]
 
     def transform(each_pass, scope, carry, theta, operands, step):

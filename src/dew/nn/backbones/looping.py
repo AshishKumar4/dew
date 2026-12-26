@@ -2106,23 +2106,21 @@ class _Passes:
 
     def once(self, x, bank, steps: range, *, cut: int | None):
         """Trace one later pass and reuse it without stacking the backward residuals: one program a form of
-        exit (`exits_before`, `traced_once`), the cut's stops static (`fixed`'s: a pass at or before the cut
-        exits without passing its gradient back, the program its exit stops; the pass at it enters stopped,
-        its carry stopped before the call), so a reverse pass prunes every pass before the cut, its residuals
-        and its backward, as it prunes an unrolled one's (row 2696). Each call appends its own router and
-        diagnostic output in pass order."""
+        the pass (`once_program`: whether the pass before exits, `exits_before`, and the cut's stops, static,
+        `fixed`'s: a pass at or before the cut exits without passing its gradient back, the pass at it enters
+        stopped), so a reverse pass prunes every pass before the cut, its residuals and its backward, as it
+        prunes an unrolled one's (row 2696). Each call appends its own router and diagnostic output in pass
+        order."""
         model, loop = self.model, self.loop
         rows = _theta(model, loop, steps, rows=True)
-        programs: dict[tuple[bool, bool], Callable] = {}
+        programs: dict[tuple[bool, bool, bool], Callable] = {}
         passed = []
         for index, step in enumerate(steps):
-            exits = self.exits_before(step)
-            program = self.once_program(programs, exits, exit_stop=cut is not None and step <= cut)
+            program = self.once_program(programs, self.exits_before(step),
+                                        exit_stop=cut is not None and step <= cut, enter_stop=step == cut)
             theta = (_theta(model, loop, steps) if rows is None
                      else jax.tree.map(lambda row, index=index: row[index], rows))
-            # The pass at the cut enters stopped: its state and bank, all its entry reads of the pass before
-            # (`_entered`; its exit, read from the same state, at or before the cut stopped too).
-            (x, bank), exited = self.once_pass(program, _stopped((x, bank), step == cut), step, theta)
+            (x, bank), exited = self.once_pass(program, (x, bank), step, theta)
             passed.append(exited)
             self.remember(bank, step)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
@@ -2133,14 +2131,14 @@ class _Passes:
                 self.sown(model, output, gated, leaving)
         return x, bank
 
-    def once_program(self, programs: dict[tuple[bool, bool], Callable], exits: bool, *,
-                     exit_stop: bool = False) -> Callable:
-        """The later passes' program whose pass before exits or not (`exits`, `exits_before`), its exit
-        stopped where `exit_stop` says (a stop no pass reads where none exits), traced once for every pass a
-        walk calls it on (`traced_once`, held in `programs`)."""
-        form = (exits, exits and exit_stop)
+    def once_program(self, programs: dict[tuple[bool, bool, bool], Callable], exits: bool, *,
+                     exit_stop: bool = False, enter_stop: bool = False) -> Callable:
+        """The later passes' program whose pass before exits or not (`exits`, `exits_before`), its exit and
+        its entry stopped where `exit_stop` and `enter_stop` say (an exit's stop none reads where no pass
+        exits), traced once for every pass of that form a walk calls it on (`traced_once`, in `programs`)."""
+        form = (exits, exits and exit_stop, enter_stop)
         if form not in programs:
-            programs[form] = traced_once(self.stepped, exit_stop=form[1], exits=exits)
+            programs[form] = traced_once(self.stepped, exit_stop=form[1], enter_stop=enter_stop, exits=exits)
         return programs[form]
 
     def once_pass(self, program, carry, step: int, theta):
