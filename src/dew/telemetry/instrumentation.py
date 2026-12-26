@@ -196,7 +196,7 @@ PALLAS = ("triton", "mosaic_gpu", "mosaic_tpu")
 
 def kernel_launch(target: str) -> bool:
     """Whether `target` is a kernel launch's (a Pallas kernel's or Rime's, `custom_call_kind`): the custom
-    calls whose frontend attributes state their own outputs (`templates.outputs.OUTPUT_DIMS`). A library
+    calls whose frontend attributes state their own outputs (`outputs.OUTPUT_DIMS`). A library
     call XLA makes of a composite's decomposition it inlines (a cuBLAS GEMM) carries the composite's
     attributes too, which state the composite's outputs, none of its own."""
     return custom_call_kind(target) in (*PALLAS, "rime")

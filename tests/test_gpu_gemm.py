@@ -77,7 +77,7 @@ def _fused_projection_training():
 def a_fused_projection_trains_its_producer_and_epilogue():
     # At the default precision, as a run's products are: Rime's grouped GEMM runs the fused producer and
     # epilogue and every product of the step (row 19989), and the step holds against the plain program.
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
 
     native, reference, draw = _fused_projection_training()
     with jax.default_matmul_precision("default"), generation.routes() as taken:

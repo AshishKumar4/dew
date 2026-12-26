@@ -538,7 +538,7 @@ two."""
 
 @functools.cache
 def nvdisasm() -> Path | None:
-    """NVIDIA's nvdisasm, which the SASS rules (`dew.nn.kernels.templates.sass`) and Rime's qualification
+    """NVIDIA's nvdisasm, which the SASS rules (`dew.nn.kernels.sass`) and Rime's qualification
     read a kernel's machine code through, found without JAX: the newest release among the NVIDIA wheels'
     (`nvidia/*/bin`: the cu13 wheel's, `nvidia-cuda-nvdisasm`'s under cuda12, which the `ci` extra installs
     in every lock the suite runs on), a CUDA toolkit's the environment names (`CUDA_ROOTS`), Bazel's

@@ -118,7 +118,7 @@ class RelativeTerms:
     @property
     def shape(self) -> tuple[int, ...]:
         """Its band's shape, `[B, H, Q, band_width(extent)]`, as the band would hold it (`BandBias.shape`)."""
-        from .kernels.templates import band
+        from dew.nn.kernels import band
 
         batch, queries, heads, _ = self.states.shape
         return batch, heads, queries, band.band_width(self.bank.shape[-1])
@@ -149,8 +149,9 @@ def relative_band(states: jax.Array, bank: jax.Array, slots: jax.Array):
     query's products beside the band they are read into (an Inkling 2 prefill's 32768 queries' would hold
     3.2 GiB a layer beside it). A caller whose places are not its keys' indices in turn (counted places,
     `attention_key_positions`) takes `relative_logits`."""
+    from dew.nn.kernels import band
+
     from .attention import BandBias
-    from .kernels.templates import band
 
     batch, queries, heads, _ = states.shape
     extent, group = bank.shape[-1], band.BAND_GROUP

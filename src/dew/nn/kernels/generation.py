@@ -974,7 +974,7 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     import jax
 
     from dew import _cache
-    from dew.nn.kernels.templates import refusals
+    from dew.nn.kernels import refusals
 
     # The output's type as `apply` traces it, its sharding included: a shape and dtype alone
     # (`jax.eval_shape`'s) drop an explicit axis's, and reverse mode would hand the pullback its cotangent

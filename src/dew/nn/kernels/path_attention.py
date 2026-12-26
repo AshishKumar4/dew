@@ -21,8 +21,8 @@ from jax.scipy.linalg import solve_triangular
 from dew.algebra import scan
 from dew.nn.documents import within_documents
 from dew.nn.kernels import generation
+from dew.nn.kernels.axes import whole
 from dew.nn.kernels.deltaformer import causal_masks, masked_softmax
-from dew.nn.kernels.templates.axes import whole
 from dew.nn.precision import at_least_fp32, compensated_difference
 from dew.nn.sharding import rows_like
 

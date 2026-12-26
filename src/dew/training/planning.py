@@ -34,8 +34,8 @@ from dew.data.dataset import rows_of
 from dew.distributed.placement import Layout, device_bytes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
+from dew.nn.kernels import assembled, compiling, refusals
 from dew.nn.kernels.options import compiler_options
-from dew.nn.kernels.templates import assembled, compiling, refusals
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective

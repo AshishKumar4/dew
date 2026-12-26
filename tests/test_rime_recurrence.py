@@ -167,8 +167,7 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
     walks) compiles to Rime's native kernel, none spilling."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels import rime_delta
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled, rime_delta
 
     length, key_heads, heads, width = 150, 1, 2, 64
     keys = jax.ShapeDtypeStruct((1, length, key_heads, width), jnp.bfloat16)
@@ -216,7 +215,7 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide)
     template launch beside them."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
     from dew.nn.mixers.mamba2 import _chunked
 
     tokens = jax.ShapeDtypeStruct((1, 256, 4, 64), jnp.bfloat16)
@@ -245,8 +244,8 @@ def _compiled_selective(lowered, *, forked: bool):
     """Match the compiled launch multiset against both planned walks, including the gradient reduction."""
     import rime
 
+    from dew.nn.kernels import assembled
     from dew.nn.kernels.lowered import reached_operations, rime_launch
-    from dew.nn.kernels.templates import assembled
 
     calls = kernel_calls(lowered)
     assert not [call for call in calls if call.kind == "mosaic_gpu"]
@@ -320,8 +319,7 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
     launch (rows 19786, 19792)."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels import recurrence
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled, recurrence
 
     def staged(calls) -> list:
         return [call.signature for call in calls
@@ -399,7 +397,7 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
     queries and keys beside bf16 values."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
     from dew.nn.linear import STEP, decode_step
 
     rows, heads, width = 2, 2, 128
@@ -521,8 +519,8 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     including the last partial turn, and train directly from those checkpoints."""
     from kernel_compile import lowered_for
 
+    from dew.nn.kernels import assembled
     from dew.nn.kernels.rwkv4 import wkv4
-    from dew.nn.kernels.templates import assembled
 
     channels, length = 128, 301
     channel = jax.ShapeDtypeStruct((channels,), jnp.float32)

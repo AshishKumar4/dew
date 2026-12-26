@@ -137,7 +137,7 @@ A Rime kernel takes another route. Dew writes the operation as a `rime.*` Stable
 
 The other kernel paths are shorter. A Pallas-Triton kernel goes through XLA's Triton to a cubin inside the PJRT plugin; Dew routes to it where it measures faster. FlashAttention 2 and 3 and CUTLASS's grouped GEMMs are compiled ahead of time into Dew-built wheels and called through `jax.ffi.ffi_call`. cuBLAS and cuDNN are reached through XLA and JAX.
 
-*Where it lives: `templates/mosaic.py` (`kernel`, `compiler_params`), `templates/report.py` (`compiled`, `binaries`), `pyproject.toml` and `constraints.txt` (the pins), the fork's release branch (its fixes); in the fork, `jaxlib/mosaic/gpu/custom_call.cc` and `target.cc`, and `jax_plugins/cuda/BUILD.bazel`.*
+*Where it lives: `templates/mosaic.py` (`kernel`, `compiler_params`), `report.py` (`compiled`, `binaries`), `pyproject.toml` and `constraints.txt` (the pins), the fork's release branch (its fixes); in the fork, `jaxlib/mosaic/gpu/custom_call.cc` and `target.cc`, and `jax_plugins/cuda/BUILD.bazel`.*
 
 ## Runtime
 

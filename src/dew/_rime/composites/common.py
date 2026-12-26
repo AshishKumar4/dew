@@ -343,7 +343,7 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
     from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
-    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+    from dew.nn.kernels.outputs import OUTPUT_DIMS
 
     clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
     planning = _PLANNING.get()

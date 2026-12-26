@@ -438,9 +438,8 @@ def test_a_runs_evaluation_makes_no_communicator_its_training_step_does_not(mesh
     from dew.data.dataset import Loader, replayed
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import Mixture
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, refusals
     from dew.nn.kernels.options import collecting
-    from dew.nn.kernels.templates import refusals
     from dew.objectives.lm import LMObjective, Perplexity
     from dew.training import MeshSpec, Trainer, ahead
     from dew.training.distributed import trainer_scope

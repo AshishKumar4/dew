@@ -44,10 +44,9 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
 from dew.nn import derivative_kinds, derivatives
-from dew.nn.kernels import recurrence_algebra as algebra, tuning
+from dew.nn.kernels import axes, recurrence_algebra as algebra, tuning
 from dew.nn.kernels.chunked_launch import read_rows, relieving, triton_call, write_rows
 from dew.nn.kernels.fla_gdn import _dot, _issue
-from dew.nn.kernels.templates import axes
 from dew.nn.precision import compensated_add, compensated_difference, compensated_sum, fp32_sum, two_sum
 
 

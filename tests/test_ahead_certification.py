@@ -1,5 +1,5 @@
 """A step built ahead for compile-only GPUs certifies and lowers its programs as the run on those GPUs does
-(`dew.training.ahead`, `dew.nn.kernels.templates.report`), so the run compiles none of them again."""
+(`dew.training.ahead`, `dew.nn.kernels.report`), so the run compiles none of them again."""
 
 import os
 

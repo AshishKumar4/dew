@@ -30,7 +30,7 @@ from dew.distributed.host import released
 from dew.distributed.placement import Validation, allocation, placed_shapes
 from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.backbones.loop_gathering import stream_axes
-from dew.nn.kernels import restarts
+from dew.nn.kernels import compiling, restarts
 from dew.nn.kernels.generation import assumed, device_target, gpu_mesh, gpu_target
 from dew.nn.kernels.options import (
     OuterProgram,
@@ -42,7 +42,6 @@ from dew.nn.kernels.options import (
     trace_context,
 )
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective

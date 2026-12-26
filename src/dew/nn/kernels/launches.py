@@ -14,8 +14,7 @@ from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _records
 from dew.nn import programs
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import kernel_names, outputs
+from dew.nn.kernels import generation, kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
 
 _REGISTERING = threading.Lock()
@@ -54,7 +53,7 @@ def _lower_local(ctx, *operands, compiler_params: _LocalTriton, jaxpr, name, **p
     """Give JAX the common symbol for both the custom call and the embedded Triton function."""
     from jax._src.pallas import pallas_call as pallas
 
-    from dew.nn.kernels.templates import kept_lowerings
+    from dew.nn.kernels import kept_lowerings
 
     symbol = compiler_params.symbol
     _, digest, _ = kernel_names.kernel_of(name)
@@ -74,7 +73,7 @@ def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
     carries and `tuning._reached` reads its launch back by; its body traced as a launch's (`_traced`), its
     outputs typed as its operands make them (`_typed`); an `out_shape` gives its shapes as its operands'
     axes (`outputs.Output`), its call declaring their dimensions (`outputs.declared`)."""
-    from dew.nn.kernels.templates import launch_names
+    from dew.nn.kernels import launch_names
 
     name = launch_names.named(name)
     _register_triton()

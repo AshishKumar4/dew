@@ -45,8 +45,8 @@ from dew._devices import RIME_PLATFORMS, deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._rime import facts as _rime_facts
 from dew._stated import Unestablished
+from dew.nn.kernels import refusals
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
-from dew.nn.kernels.templates import refusals
 from dew.nn.nested import staged
 from dew.nn.programs import pruned, traced_as
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
@@ -56,8 +56,8 @@ if TYPE_CHECKING:
     from _typeshed import DataclassInstance
     from jaxlib._jax import Device
 
+    from dew.nn.kernels.refusals import ReadingRefused
     from dew.nn.kernels.restarts import Restart
-    from dew.nn.kernels.templates.refusals import ReadingRefused
 
 
 type Option = bool | int | str
@@ -344,7 +344,7 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     holds a node no process names or the program calls a host callback (`host_callbacks`), which its text
     names by place alone: no file holds it, and each reader takes it as absent (`taken`) or, where it must
     keep it, refuses it naming why."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     if called := host_callbacks(lowered):
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
@@ -446,7 +446,7 @@ def placed(digest: str, devices: Sequence[int] | None) -> str:
 
 def lowered_devices(lowered: jax.stages.Lowered) -> tuple[int, ...] | None:
     """The ids of the devices `lowered` compiles for, in their order; None where it states none."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     devices = compiling.devices_of(lowered)
     return None if devices is None else tuple(device.id for device in devices)
@@ -537,7 +537,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     saying so (`dew._coordination.finish_at_exit`), so a run refused or stopped before taking it exits once
     the compile ends, never through a compile XLA's exit tears down under it. A program a block hands
     compiled (`taking`: a file of programs compiled ahead) is that executable, its thread none."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     pallas_backends_imported()
     # Dew's program's trace beside the launches refused as it traced and the facts it read, by which its
@@ -825,7 +825,7 @@ def compiled_together() -> Iterator[None]:
 def _batched(publishing: Callable) -> Iterator[None]:
     """Keep all owned reservations pending until compilation, loads and any pool vote succeed.
     Foreign reservations stay with their owners, and are only read once our own are published."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     lowerings: _Batch = {}
 
@@ -973,7 +973,7 @@ def _committed_to(lowered: jax.stages.Lowered) -> Device | None:
     unsaid and a later program staged over its results reads. JAX commits a program's results where an
     argument is committed, and those of any that calls an exported one (`restarts`), as it lists the memory
     each lies in (`pxla.jaxpr_transfer_mem_kinds`). None where it commits none, or a mesh places them."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     args, devices = lowered._lowering.compile_args, compiling.devices_of(lowered)
     mesh, placed = args["context_mesh"], [*args["in_shardings"], *args["intermediate_shardings"]]
@@ -1040,7 +1040,7 @@ def release() -> None:
 
 class OuterProgram:
     """`function` jitted (`jax.jit`, under `arguments`), every compile read through the kernel templates'
-    reports (`dew.nn.kernels.templates.compiling.compiled`): where a launch's kernel spills, its config is
+    reports (`dew.nn.kernels.compiling.compiled`): where a launch's kernel spills, its config is
     refused and the function traced afresh (a new jit of a new callable, past JAX's trace cache) and
     compiled again, the launch's derivation taking the next config. Called as its jit is, it runs the
     executable `CACHED` latest compiled under what jit keys its own on (`key_of`: static arguments, the
@@ -1257,7 +1257,7 @@ class OuterProgram:
         # The launches refused, read once a call: the executable it runs is found holding under one snapshot.
         snapshot = refusals._snapshot()
         if (collected := _COLLECTED.get()) is not None:
-            from dew.nn.kernels.templates import compiling
+            from dew.nn.kernels import compiling
 
             shapes = _Shapes(self.abstract_of(args, kwargs), collected=True)
             # Compiled once over these shapes: a later pass over them takes the one kept where its trace's
@@ -1419,7 +1419,7 @@ class OuterProgram:
     def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation, and one
         that waits on it waits on the work behind the steps that owns it (`compiling.Behind`)."""
-        from dew.nn.kernels.templates import compiling
+        from dew.nn.kernels import compiling
 
         while True:
             with self._compiling:
@@ -1652,7 +1652,7 @@ class OuterProgram:
         pool_gather: Callable[[_records.JSON], list] | None = None,
     ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
-        from dew.nn.kernels.templates import compiling
+        from dew.nn.kernels import compiling
 
         relowered: Relowered = []
         restart: Restart | None = None
@@ -1982,7 +1982,7 @@ def kernel_context() -> KernelContext:
     by where they run (`_price_device`'s `provenance`): a kernel's body is one lowered for an attached GPU
     and for a compile-only one of its kind, where a parent on its own GPUs named every kernel its workers
     lowered on their compile-only ones apart from theirs, and lowered each again."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     with (_records.scoped(_PASSING, value=True),
           _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0),
@@ -2072,8 +2072,7 @@ class _TracedSelector:
 def _selector_schema() -> tuple[contextvars.ContextVar | _TracedSelector, ...]:
     """Single ordered selector schema: stable label, value source (`ContextVar` or traced `_cache` context),
     and normalization rule, preserving exact `price_context` and `kernel_context` entries."""
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, generation
 
     return (
         _COMPILED_WITH, _PASSING, generation.LOWERED_FOR,

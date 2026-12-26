@@ -243,7 +243,7 @@ def test_compiled_once_shares_no_program_another_structure_or_its_constants_tell
     JAX hoists as arguments its executable keeps and its text does not state: each computes its own
     constant, as compiled alone (the first's executable would compute with the first's). Two closing over
     one array share their executable."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     # Constants past the size JAX prints in a program's text, which it hoists as arguments instead.
     x = jnp.arange(4096, dtype=jnp.float32)
@@ -271,7 +271,7 @@ def test_compiled_once_compiles_a_program_two_workers_ask_for_at_once_once():
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     holder, compiled, asked, done = compiling.CompiledOnce(), [], threading.Event(), object()
 

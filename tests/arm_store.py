@@ -188,7 +188,7 @@ def _compile_arms(store: CompiledTruths, arms: Mapping[str, tuple[Callable, bool
             by_role[role] = (set(arm_programs), set(arm_held))
     compiled = _arm_compile(compile, as_written(store.device().platform) if written else None)
     if programs:
-        from dew.nn.kernels.templates import compiling
+        from dew.nn.kernels import compiling
 
         with summed_as_run():
             at_run = None
@@ -541,8 +541,8 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
 
         # The kernels' options and report read where a site prepares, never at load: a test of the gate
         # imports no kernel (the test cache keys a row on every module it loads).
+        from dew.nn.kernels import compiling
         from dew.nn.kernels.options import RIME_REWRITER_PASS, compiled_with, without_pass
-        from dew.nn.kernels.templates import compiling
 
         programs, held = {}, {}
         with (jax.enable_x64(new_val=True), compiled_with(without_pass(None, RIME_REWRITER_PASS)),

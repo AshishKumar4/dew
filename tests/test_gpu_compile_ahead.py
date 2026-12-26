@@ -19,8 +19,8 @@ from ahead_programs import arguments
 from jax.experimental import topologies
 
 from dew._devices import pool_share
+from dew.nn.kernels import refusals
 from dew.nn.kernels.generation import assumed
-from dew.nn.kernels.templates import refusals
 from dew.telemetry.compiles import compiled_in, dumps
 from dew.training.ahead import BuildTarget
 
@@ -58,7 +58,7 @@ UNTUNED = 3
 BUILD = f"""
 import sys
 
-from dew.nn.kernels.templates import compiling
+from dew.nn.kernels import compiling
 from dew.training.ahead import compile_programs
 from ahead_programs import programs
 
@@ -551,7 +551,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.kernels.options import RIME_REWRITER_PASS, without_pass
-from dew.nn.kernels.templates import compiling
+from dew.nn.kernels import compiling
 
 lowered = jax.jit(jnp.matmul).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
                                       for shape in ((1004, 1020), (1020, 1036))))
@@ -707,8 +707,7 @@ def test_a_program_compiled_ahead_for_compile_only_gpus_of_no_stated_memory_comp
     from reference_error import with_gradients
     from truths_ahead import named
 
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, generation
     from dew.training.ahead import Executable
 
     hooks = stability.PORTABLE_SITES["scalar delta"]

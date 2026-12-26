@@ -333,7 +333,7 @@ def host_resources(root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERS
     its pool, `SHARE`): the CPUs it is allowed, each over the processes allowed it; each quota and each limit
     over the processes it bounds; the host's memory over the processes on it; at least one CPU. What a host's
     loading workers (`dew.data.dataset.Host.current`) and its lowering workers
-    (`dew.nn.kernels.templates.lowering_workers`) are sized by."""
+    (`dew.nn.kernels.lowering_workers`) are sized by."""
     import psutil
 
     share = SHARE if share is None else share

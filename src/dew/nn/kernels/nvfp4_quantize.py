@@ -17,8 +17,8 @@ import jax.numpy as jnp
 from dew.nn.kernels import bits, formats, generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.mx_quantize import QuantizeCase, e4m3, launched, rime_quantized, supports, takes_launch
+from dew.nn.kernels.product import NVFP4
 from dew.nn.kernels.selection import Kernel, Op
-from dew.nn.kernels.templates.product import NVFP4
 
 QUANTIZE: Op[QuantizeCase] = Op(
     Choice.NVFP4_QUANTIZE,

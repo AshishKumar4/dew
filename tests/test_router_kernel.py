@@ -154,8 +154,8 @@ def test_a_moe_step_reads_its_routers_counts_and_counts_no_slots_again(tokens, c
     """Count once. Only a capped dispatch must search for fresh run boundaries after dropping slots."""
     from kernel_compile import lowered_for
 
+    from dew.nn.kernels import assembled
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import assembled
     from dew.nn.moe import SparseMLP
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import element_type

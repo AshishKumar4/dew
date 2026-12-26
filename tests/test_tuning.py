@@ -22,8 +22,16 @@ import tokamax
 from lane_environment import DETERMINISTIC_OPS
 from process_support import READ_ONLY, fresh, keeping_picks
 
-from dew.nn.kernels import generation, mamba_ssd, pick_store, tuning, tuning_run, verdict_store
-from dew.nn.kernels.templates import assembled, refusals
+from dew.nn.kernels import (
+    assembled,
+    generation,
+    mamba_ssd,
+    pick_store,
+    refusals,
+    tuning,
+    tuning_run,
+    verdict_store,
+)
 from dew.telemetry.benchmark import CuptiHeld
 
 CHUNK = 64
@@ -235,7 +243,7 @@ def test_only_competing_compiles_need_the_host_slot_count(capacity):
     from concurrent.futures import ThreadPoolExecutor
 
     from dew.inference.engine import compiled_behind
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     asked = threading.Event()
     def slots():
@@ -346,7 +354,7 @@ def test_a_process_allowed_three_cpus_compiles_one_at_a_time_reading_no_quota(tm
     """A process allowed three CPUs or fewer (`_cgroups.allowed_cpus`) compiles one program at a time
     (`compiling.compile_threads`) and reads no quota, which can only lower it; one allowed eight under a
     quota of four compiles two at a time."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     unread, limited = tmp_path / "unread", tmp_path / "limited"
     for group, quota in ((unread, "unreadable"), (limited, "400000 100000")):

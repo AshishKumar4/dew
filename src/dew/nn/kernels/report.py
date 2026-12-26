@@ -21,9 +21,16 @@ import jax
 
 from dew import _cache, _facts, _records
 from dew._code import op_provenance, provenance_code
-from dew.nn.kernels import generation, targets, verdict_store
-from dew.nn.kernels.templates import assemblers, compiling, lowering_workers, lowerings
-from dew.nn.kernels.templates.assembled import (
+from dew.nn.kernels import (
+    assemblers,
+    compiling,
+    generation,
+    lowering_workers,
+    lowerings,
+    targets,
+    verdict_store,
+)
+from dew.nn.kernels.assembled import (
     SERIALIZED,
     Binary,
     BlockNeed,
@@ -32,8 +39,8 @@ from dew.nn.kernels.templates.assembled import (
     decoded_entries,
     executable_thunks,
 )
-from dew.nn.kernels.templates.kernel_names import callers, kernel_of
-from dew.nn.kernels.templates.refusals import (
+from dew.nn.kernels.kernel_names import callers, kernel_of
+from dew.nn.kernels.refusals import (
     _ASIDE,
     _CERTIFYING,
     _GUARD,
@@ -503,7 +510,7 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.options import owned_program
-    from dew.nn.kernels.templates.replay import typed_map
+    from dew.nn.kernels.replay import typed_map
     from dew.nn.programs import meshless, within_map
 
     mesh, manual, concrete, checked = placement
@@ -560,7 +567,7 @@ def _capture(aside: Aside, key: tuple, closed) -> None:
     (`replay.replay_mesh`): no kernel body traced a second time, and its kernels lowered as its program
     lowers them, which the lowering cache then holds once. A launch whose operands are placed on meshes
     of two shapes certifies by its program's compile (`settled`)."""
-    from dew.nn.kernels.templates.replay import replay_mesh, replayed
+    from dew.nn.kernels.replay import replay_mesh, replayed
 
     with _GUARD:
         each = aside.pending.get(key)

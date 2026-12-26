@@ -500,8 +500,7 @@ def _dense_peak(case: AttentionCase) -> int | None:
 def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int, width: int, dtype: str,
                    causal: bool, placed, mesh, assumed) -> int | None:
     del mesh, assumed
-    from dew.nn.kernels import options
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, options
     from dew.telemetry.instrumentation import compiled_memory
 
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), dtype, sharding=placed)

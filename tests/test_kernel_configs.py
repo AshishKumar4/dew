@@ -21,8 +21,7 @@ from generation_support import COMPILES_FOR_TPU, generations
 from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures, lowered_for
 
 from dew import _facts
-from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, targets
-from dew.nn.kernels.templates import compiling, report
+from dew.nn.kernels import chunked_launch, compiling, fla_gdn, fla_kda, generation, report, targets
 
 
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])

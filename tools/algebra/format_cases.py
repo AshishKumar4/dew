@@ -13,8 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn import derivatives, precision
-from dew.nn.kernels import bits, formats
-from dew.nn.kernels.templates import product
+from dew.nn.kernels import bits, formats, product
 from dew.nn.kernels.templates.gemm import quantized
 from tools.algebra.generate import (
     Cases,

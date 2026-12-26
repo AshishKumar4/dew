@@ -72,7 +72,7 @@ def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serializat
     before; and its computations, roots, entry, schedule and the parameters its outputs alias read as its
     whole serialization states them, each instruction after its operands and each computation after those
     it calls."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
     from dew.telemetry.instrumentation import hlo_instructions
 
     def step(state, rows):
