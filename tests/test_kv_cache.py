@@ -309,13 +309,10 @@ def test_a_pool_goes_to_rimes_decode_where_its_kernels_read_what_the_pool_holds(
     assert route(32) == "rime" and (route(8) == "rime") == (quantized is None), (quantized, route(8))
 
 
-@pytest.mark.parametrize("quantized, sinks, listed", [("int8", True, False), ("int8", False, True),
-                                                      (None, True, True)])
-def test_a_work_list_runs_where_rimes_plan_takes_it_with_the_layers_sinks(quantized, sinks, listed):
-    """A mixed serving step's attention is one launch of Rime's decode where its plan takes that launch, the
-    layer's attention sinks among what it is asked: over int8 pages it takes one without sinks and none with
-    them, which ran as XLA's arithmetic in the launch's place, every row's pages read whole (row 20180). Its
-    drawing rows then decode in a launch of a query each, which the plan takes, apart from its prompts."""
+@pytest.mark.parametrize("quantized, sinks", [("int8", True), ("int8", False), (None, True)])
+def test_a_work_list_runs_where_rimes_plan_takes_it_with_the_layers_sinks(quantized, sinks):
+    """A mixed serving step uses the full work list on Rime for both native and quantized
+    caches. Its cache scales precede the optional attention sinks in the launch operands."""
     rows, width = 4, 6
     model = CausalTransformer(vocab_size=50, attention_sinks=sinks, **{
         **TINY_DECODER, "num_layers": 1, "num_kv_heads": 2, "head_dim": 64, "max_seq_len": 128,
@@ -336,7 +333,7 @@ def test_a_work_list_runs_where_rimes_plan_takes_it_with_the_layers_sinks(quanti
     queries = {equation.invars[0].aval.shape[1] for equation in equations(traced)
                if equation.primitive.name == "composite"
                and equation.params["name"] == "rime.attention_decode_direct"}
-    assert queries == {width if listed else 1}
+    assert queries == {width}
 
 
 @pytest.mark.usefixtures("scanned_stacks")

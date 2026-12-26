@@ -1676,7 +1676,7 @@ def _nvfp4_columns(matrices, scales, spans, right, tiled, *, live=None):
     if spans is None:
         bank = NvFp4Block.quantized(matrices, scales, transpose=True, slices=right, tiled=tiled, live=live)
         return bank, bank.scale, ()
-    tiled = tiled and all(width % formats.SCALE_ROWS == 0 for width in spans)
+    tiled = tiled and all(width % formats.scale_tile().rows == 0 for width in spans)
     given = (None,) * len(spans) if scales is None else scales
     members = [NvFp4Block.quantized(matrices[..., start:end], scale, transpose=True, slices=right,
                                      tiled=tiled, live=live)
