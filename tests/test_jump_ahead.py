@@ -120,23 +120,29 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release
     first: the search asks its options (XLA's defaults) with the copies, then the release, last, before it
     refuses (a cold 4B decision run on an H100 compiled the twin and the twin at XLA's defaults first, each
     0.72 GiB short to the start's 0.70; row 20352: a release the schedule prices at nothing is deferred,
-    never ruled out)."""
+    never ruled out). An fp32 decoder's step holds no copies: its copy-free form is its own program, which no
+    jump nor climb asks again (row 14129)."""
     from dew.training.planning import PlanRefused
 
-    def stated(limit: int) -> Trainer:
+    def stated(limit: int, dtype: str) -> Trainer:
         model = CausalTransformer(vocab_size=256, emb_features=64, num_layers=2, num_heads=2,
-                                  mlp_features=128, max_seq_len=SEQ, dtype="bfloat16")
+                                  mlp_features=128, max_seq_len=SEQ, dtype=dtype)
         return Trainer(Untiled(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                        mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1, remat="full")
 
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
-    whole = need_ahead(stated(ROOMY), HEAVY_TEXT)
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
-    with pytest.raises(PlanRefused) as refused:
-        planned(stated(whole * 3 // 4), HEAVY_TEXT)
-    asked = [(probe.fits, probe.rung["narrow"], probe.rung["xla_defaults"]) for probe in refused.value.probes]
-    assert asked[0] == (False, True, False) and asked[-1][1] is False, asked
-    assert (False, True, True) in asked[1:-1] and all(narrow for _, narrow, _ in asked[:-1]), asked
+    def asked(dtype: str) -> list[tuple[bool, bool, bool]]:
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"needs-{dtype}"))
+        whole = need_ahead(stated(ROOMY, dtype), HEAVY_TEXT)
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"plan-{dtype}"))
+        with pytest.raises(PlanRefused) as refused:
+            planned(stated(whole * 3 // 4, dtype), HEAVY_TEXT)
+        return [(probe.fits, probe.rung["narrow"], probe.rung["xla_defaults"])
+                for probe in refused.value.probes]
+
+    copied, whole = asked("bfloat16"), asked("float32")
+    assert copied[0] == (False, True, False) and copied[-1][1] is False, copied
+    assert (False, True, True) in copied[1:-1] and all(narrow for _, narrow, _ in copied[:-1]), copied
+    assert whole[0] == (False, True, False) and all(narrow for _, narrow, _ in whole), whole
 
 
 WIDE = 8192

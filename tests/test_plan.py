@@ -106,9 +106,10 @@ def test_a_release_its_miss_priced_at_nothing_is_deferred_only_where_its_step_re
     model = lm(policy="auto").objective.model
     start = Rung((model,), None, fused=False, xla_defaults=False, narrow=True)
     for copies, measured, deferred in ((True, True, True), (False, True, False), (True, False, False)):
-        bank = SimpleNamespace(copies={("w",): "bfloat16"} if copies else {})
-        search = SimpleNamespace(lowered={(1, "start"): bank}, unproven=[],
+        lowered = SimpleNamespace(copies={("w",): "bfloat16"} if copies else {})
+        search = SimpleNamespace(copies=True, lowered={(1, "start"): lowered}, unproven=[],
                                  copies_measured=lambda begun, read=measured: read)
+        search.bank = functools.partial(FitSearch.bank, search)
         assert FitSearch.deferred_release(search, start, "start") is deferred, (copies, measured)
         assert search.unproven == ([dataclasses.replace(start, narrow=False)] if deferred else []), search
 

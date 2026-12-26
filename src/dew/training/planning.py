@@ -2012,23 +2012,23 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         gpu = is_gpu(self.mesh.devices.flat[0].platform)
         return all(self.gather(gpu and bool(found) and not any(freed for freed, _ in found)))
 
+    def bank(self, begun: str) -> bool:
+        """Whether the step at `begun` holds a bank of narrow copies (its lowerings' `Candidate.copies`)."""
+        return self.copies and any(each.copies for (_, rung), each in self.lowered.items() if rung == begun)
+
     def deferred_release(self, start: Rung, begun: str) -> bool:
-        """Whether the release of `start`'s narrow copies, a bank its step at `begun` holds (its lowerings'
-        `Candidate.copies`), which its miss there priced at nothing (`copies_measured`), is asked last."""
-        held = any(candidate.copies for (_, rung), candidate in self.lowered.items() if rung == begun)
-        deferred = start.narrow and held and self.copies_measured(begun)
+        """Whether the release of `start`'s narrow copies, a bank its step at `begun` holds (`bank`), which
+        its miss there priced at nothing (`copies_measured`), is asked last (`unproven`)."""
+        deferred = start.narrow and self.bank(begun) and self.copies_measured(begun)
         if deferred and (release := dataclasses.replace(start, narrow=False)) not in self.unproven:
             self.unproven.append(release)
         return deferred
 
     def unproven_asked(self, ask: Ask, parted: Parted) -> int | None:
         """The split the first release deferred (`unproven`) fits at, each asked last, once (row 20352)."""
-        for release in self.unproven:
-            if release not in self.asked and (split := ask(
-                    release, "no other rung fits the devices; compiling it again without its narrow copies, "
-                    "which its miss priced at nothing (%s)") or parted(release)) is not None:
-                return split
-        return None
+        return next((split for release in self.unproven if release not in self.asked and (split := ask(
+            release, "no other rung fits the devices; compiling it again without its narrow copies (%s)")
+            or parted(release)) is not None), None)
 
     def without_copies(self, start: Rung, named: list[str], ask: Callable[[Rung, str], int | None],
                        parted: Parted) -> tuple[int | None, bool]:
@@ -2257,7 +2257,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         missed = {"missed": self.jump} if self.jump is not None and self.jump.get("jumped") else {}
         ladder = self.ladder(start, narrow, ns_group, remat_set=self.remat_set, defaults=self.own_defaults())
         # Each place once (`placed`, row 14129); a copy-free twin priced at nothing last (`deferred_release`).
-        places = placed(start, [rung for rungs in ladder for rung in rungs], self.copies,
+        places = placed(start, [rung for rungs in ladder for rung in rungs], self.bank(begun),
                         released=not self.deferred_release(start, begun))
         profiles = {split: live.profile for (rung, split), live in self.live.items()
                     if rung == begun and live.profile is not None}
