@@ -258,8 +258,16 @@ def _served(out: Path) -> tuple:
 def _attended(out: Path) -> tuple:
     """Each implementation's forward and backward time, then each one's measured peak."""
     rows = {row["implementation"]: row for row in json.loads(out.read_text())}
-    arms = [rows.get(name, {}) for name in ATTENTION]
-    return (*(arm.get("forward_backward_ms") for arm in arms), *(peak(arm) for arm in arms))
+    rime = rows.pop("rime")
+    vendor, = rows.values()
+    why = vendor.get("reason") or vendor.get("backward_reason")
+    absent = {"unavailable": why or vendor["implementation"]}
+    values = []
+    for read in (lambda entry: entry.get("forward_backward_ms"), peak):
+        values.append(read(rime))
+        values.extend(read(vendor) if name == vendor["implementation"] and not why else absent
+                      for name in ATTENTION[1:])
+    return tuple(values)
 
 
 def _qwen35_comparison(out: Path) -> tuple:
@@ -449,7 +457,7 @@ def measure(tree: Path, python: Path, args: argparse.Namespace, newer: Path, is_
                 # A peak the tree's tool did not measure (`peak`) is unmeasured, its row's sample None,
                 # beside the rows it did measure.
                 sample.update({row.name: {**value, "exit_code": done.returncode} if external
-                               else None if value is None else float(value)
+                               else value if value is None or isinstance(value, dict) else float(value)
                                for row, value in zip(probe.rows, values, strict=True)})
                 # A step whose window stalled in one part, said beside its rows (`stalled`).
                 if probe.rows[0].name.startswith("step ") and out.is_file() and (stall := stalled(out)):
@@ -816,6 +824,12 @@ def verdict(row: Row, base: list, head: list, alone: list) -> tuple[str, dict]:
     if row.hardware and any(isinstance(x, str) and x.startswith("not measured on this hardware")
                             for x in [*base, *head, *alone]):
         return "not measured on this hardware", {}
+    if row.tool == "benchmark_attention.py" and not row.gated:
+        diagnostics = {arm: [x["unavailable"] for x in taken if isinstance(x, dict) and "unavailable" in x]
+                       for arm, taken in zip(ARMS, (base, head, alone), strict=True)}
+        if any(diagnostics.values()) and all(
+                measured(x) or isinstance(x, dict) and "unavailable" in x for x in (*base, *head, *alone)):
+            return "not compared", {"unavailable": diagnostics}
     if not any(measured(x) for x in base) and not any(measured(x) for x in head):
         return "incomplete", {}
     if not any(measured(x) for x in base):
@@ -879,9 +893,9 @@ def report(args: argparse.Namespace) -> int:
         verdicts[row.name] = {"state": state, "unit": row.unit, "gated": row.gated, **numbers,
                               **({"plans": selected} if any(selected.values()) else {}),
                               **({"parts": spent} if any(spent.values()) else {})}
-        if row.gated and (state in (*UNQUALIFIED, "broken", "failed", "base failed", "regressed")
-                          or (claiming and claimed(row) and state in
-                              ("not measured on this hardware", "not compared"))):
+        if (state in (*UNQUALIFIED, "broken", "failed", "base failed") or (state == "regressed" and row.gated)
+                or (claiming and claimed(row) and state in
+                    ("not measured on this hardware", "not compared"))):
             failed.append(f"{row.name} ({state})")
         if not row.gated:
             state = f"{state}, not gated"

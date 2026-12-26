@@ -12,7 +12,6 @@ Usage:
 
 import contextlib
 import dataclasses
-import functools
 import itertools
 import json
 import os
@@ -35,7 +34,7 @@ from dew.nn.kernels.options import program
 from dew.nn.kernels.selection import KernelRefused, Unlowerable
 from dew.nn.kernels.targets import capability
 from dew.nn.visibility import window_sides
-from dew.telemetry.benchmark import largest_difference, samples
+from dew.telemetry.benchmark import _program_of, largest_difference, samples
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import peak_memory
@@ -112,7 +111,7 @@ def decision_runs(batch: int, seq: int, options: int):
 
 def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sinks=None, dtype=None,
                  block_groups=None, runs=None):
-    from dew.nn.attention import attention_implementation, scaled_dot_product_attention
+    from dew.nn.attention import attention_implementation, scaled_dot_product_attention, widen_value_heads
     from dew.nn.local_attention import local_attention
     window, softcap = config.sliding_window, config.softcap
     local = None if window is None else window_sides(causal, window)
@@ -125,8 +124,16 @@ def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sin
             raise NotImplementedError("jax_cudnn takes no softcap")
         if local is not None and local[1]:
             raise NotImplementedError("jax_cudnn takes only a left window")
-        return lambda q, k, v: jax.nn.dot_product_attention(q, k, v, is_causal=causal,
-                                                            local_window_size=local, implementation='cudnn')
+
+        def upstream(q, k, v):
+            if v.shape[-1] > q.shape[-1]:
+                raise NotImplementedError("jax_cudnn cannot represent values wider than the query")
+            padded = widen_value_heads(q, v) if v.shape[-1] < q.shape[-1] else v
+            y = jax.nn.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
+                                             implementation="cudnn")
+            return y[..., :v.shape[-1]]
+
+        return upstream
     if implementation == 'tokamax_triton':
         return lambda q, k, v: tokamax.dot_product_attention(
             q, k, v, is_causal=causal, local_window_size=local,
@@ -176,17 +183,15 @@ def _vendor(query, key, value, config, causal, sinks, groups, runs):
     raise NotImplementedError("; ".join(reasons))
 
 
-def _selected(call, implementation):
-    """Time a named production kernel only when the dispatch actually selected it."""
-    if implementation in UPSTREAM:
-        return jax.block_until_ready(call())
+def _selected(implementation, kernel, *operands):
+    """Bind the executable while observing the route, then run and time that very invocation."""
     with generation.routes() as routes:
-        output = jax.block_until_ready(call())
+        _, call = _program_of(program(kernel), operands)
     for route in routes:
         if (route.choice in (generation.Choice.ATTENTION, generation.Choice.DECODE)
                 and route.kernel != implementation):
             raise NotImplementedError(f"{implementation} handed off to {route.kernel}: {route.refusal}")
-    return output
+    return call, jax.block_until_ready(call())
 
 
 def _prepare(case: dict, config: BenchmarkConfig) -> tuple[dict, dict]:
@@ -226,8 +231,13 @@ def _prepare(case: dict, config: BenchmarkConfig) -> tuple[dict, dict]:
                     q, k, v, config, causal, sinks, block_groups, runs)
             kernel = attention_fn(row["implementation"], config, causal, sinks, block_groups=block_groups,
                                   runs=runs)
-            forward = functools.partial(program(kernel), q, k, v)
-            out = _selected(forward, row["implementation"])
+            if row["implementation"] == "jax_cudnn":
+                facts = attention_case(q, k, value=v, causal=causal, sliding_window=config.sliding_window,
+                                       planned=False, named="cudnn")
+                reason = ATTENTION.kernel("cudnn").refused(facts, forced=True)
+                if reason is not None:
+                    raise NotImplementedError(str(reason))
+            forward, out = _selected(row["implementation"], kernel, q, k, v)
         except errors as error:
             return {**row, "served": False, "reason": f"{type(error).__name__}: {error}"}, calls
         row["served"] = True
@@ -238,9 +248,9 @@ def _prepare(case: dict, config: BenchmarkConfig) -> tuple[dict, dict]:
 
         grads = None
         if not config.forward_only:
-            train = functools.partial(program(jax.grad(loss, argnums=(0, 1, 2))), q, k, v, cotangent)
             try:
-                grads = _selected(train, row["implementation"])
+                train, grads = _selected(row["implementation"], jax.grad(loss, argnums=(0, 1, 2)),
+                                         q, k, v, cotangent)
             except errors as error:
                 row["backward_reason"] = f"{type(error).__name__}: {error}"
             else:
@@ -269,14 +279,12 @@ def measure(group: list[dict], config: BenchmarkConfig) -> list[dict]:
         live = [(row, calls[phase]) for row, calls in prepared if phase in calls]
         key = f"{phase}_samples_ms"
         for row, call in live:
-            with lowering_target(row["implementation"], config):
-                samples(call, warmup=config.warmup, repeats=0)
+            samples(call, warmup=config.warmup, repeats=0)
             row[key] = []
         for _ in range(config.steps):
             for index in rng.permutation(len(live)):
                 row, call = live[index]
-                with lowering_target(row["implementation"], config):
-                    seconds, = samples(call, warmup=0, repeats=1)
+                seconds, = samples(call, warmup=0, repeats=1)
                 row[key].append(seconds * 1e3)
         for row, _ in live:
             ms = statistics.median(row[key])

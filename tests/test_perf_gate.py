@@ -81,8 +81,9 @@ def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path
                                     "peak_device_bytes": gate.GIB}, row]))
         train, flash, cudnn, _, flash_peak, cudnn_peak = gate._attended(out)
         assert train > 0 and train == row["forward_backward_ms"]
-        assert (flash, cudnn, flash_peak, cudnn_peak) == ((3, None, 1, None) if arm == "flash"
-                                                         else (None, 3, None, 1))
+        absent = {"unavailable": arm}
+        expected = (3, absent, 1, absent) if arm == "flash" else (absent, 3, absent, 1)
+        assert (flash, cudnn, flash_peak, cudnn_peak) == expected
     assert row["model_flops"] == 2 * 2 * 16 * 32**2
     assert row["forward_backward_tflops"] > 0 and len(row["forward_backward_samples_ms"]) == config.steps
 
@@ -119,32 +120,45 @@ def test_bidirectional_timing_keeps_future_keys_and_the_target(monkeypatch):
                                   implementations=("tokamax_triton",), causal=(False,), sliding_window=3,
                                   triton_device_kind="NVIDIA GeForce RTX 4090", steps=2)
 
+    traces = []
+
     def call(q, k, v, *, local_window_size, **options):
+        traces.append(jax.sharding.get_abstract_mesh().abstract_device)
         left, right = local_window_size
         return v[:, right:right + 1] - v[:, :1] + q + k * left
 
-    def samples(fn, *, warmup, repeats):
-        device = jax.sharding.get_abstract_mesh().abstract_device
-        assert device is not None and device.device_kind == config.triton_device_kind
-        return [0.25] * repeats
-
     monkeypatch.setattr(tool.tokamax, "dot_product_attention", call)
-    monkeypatch.setattr(tool, "samples", samples)
     q = jnp.zeros((1, 8, 1, 8))
     y = tool.attention_fn("tokamax_triton", config, causal=False)(q, q, q.at[:, 2].set(1))
     assert jnp.all(y == 1)
+    traces.clear()
     row, = tool.measure(tool.cases(config), config)
-    assert row["forward_backward_ms"] == 250
+    assert row["forward_backward_ms"] > 0 and traces
+    assert all(device is not None and device.device_kind == config.triton_device_kind for device in traces)
+
+    def cudnn(q, k, v, **options):
+        return jnp.mean(v.reshape(q.shape), axis=1, keepdims=True) + q
+
+    monkeypatch.setattr(jax.nn, "dot_product_attention", cudnn)
+    value = jnp.ones((1, 8, 1, 4))
+    y = tool.attention_fn("jax_cudnn", config, causal=True)(q, q, value)
+    assert y.shape == value.shape and jnp.all(y == 1)
 
 
 def test_ungated_reference_unavailability_does_not_change_the_exit_status(gate, tmp_path):
     from types import SimpleNamespace
 
     report = tmp_path / "samples.json"
-    row = gate.Row("optional", "ms", "benchmark_attention.py", gated=False)
-    samples = {"base": [{"optional": 1.0}] * 8, "head": [{}] * 8, "alone": [{"optional": 1.0}] * 8}
-    report.write_text(json.dumps({"rows": [vars(row)], "base": "base", "head": "head", "samples": samples}))
-    assert gate.report(SimpleNamespace(results=report, table=None)) == 0
+
+    def status(row, head):
+        samples = {arm: [{row.name: head if arm == "head" else 1.0}] * 8 for arm in gate.ARMS}
+        report.write_text(json.dumps({"rows": [vars(row)], "base": "a", "head": "b", "samples": samples}))
+        return gate.report(SimpleNamespace(results=report, table=None))
+
+    vendor = next(r for r in gate.BATTERY if r.tool == "benchmark_attention.py" and not r.gated)
+    median = next(r for r in gate.BATTERY if r.tool == "benchmark_lm_serving.py" and not r.gated)
+    assert status(vendor, {"unavailable": "cudnn"}) == 0
+    assert status(vendor, "failed: exit 1") == status(median, "failed: exit 1") == 1
 
 
 TINY = {"architecture": "causal_transformer", "dtype": "bfloat16", "batch_size": 1, "seq_len": 1024,
