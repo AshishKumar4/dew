@@ -1072,8 +1072,8 @@ class Trainer(Generic[Loss, Effects]):
             run.startup.warm.start(functools.partial(
                 self._evaluator().warmed, run, plan, rung, evaluated, shardings,
                 self._compiler.links(self.device_mesh), batches))
-        run.other += (blocked := time.perf_counter() - began)
-        interval.compiling += blocked
+            run.other += (blocked := time.perf_counter() - began)
+            interval.compiling += blocked
 
     def _planned_afresh(self) -> None:
         """The step planned afresh, as where a phase of other passes begins at an update's end
