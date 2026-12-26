@@ -23,16 +23,6 @@ from dew.algebra.extract import Level
 from dew.algebra.forms import Refused
 from dew.algebra.terms import Term
 
-CARRIED = rules.Rules(
-    "carried",
-    "reorders",
-    "rs_carried",
-    receipt="docs/design/algebra.md §6.9; tests/test_algebra_scan.py; measured on the recurrence flows' "
-    "train and decode programs with it and without (GH200 and A100): every cell within its A/A",
-)
-"""The split's rules, owned by Rust `rime-algebra` (`carry_rulesets`), never among the engine's sets
-(`rules.admitted`), which a receipt's arm may leave out (`program.ARMS`)."""
-
 
 @dataclasses.dataclass(frozen=True, order=True)
 class Priced:
@@ -102,7 +92,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     leaves_payload, params_payload = cost.region_payload(region, target)
     literals_contract, carry_expected = cost.region_contract(region, roots=carry_roots)
     _, emit_expected = cost.region_contract(region, roots=emit_roots)
-    step_rulesets = ["carried"] if rules.admits(CARRIED) else []
+    step_rulesets = [rules.CARRIED.name] if rules.admits(rules.CARRIED) else []
     writable_dir, fallback_dirs = extract.verdict_cache_dirs()
     extracted_multi = _rime.native_algebra_saturate_and_extract_multi(
         nodes,

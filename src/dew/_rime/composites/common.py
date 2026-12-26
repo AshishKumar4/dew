@@ -152,36 +152,45 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
     its fields), each array in it by its type (a tracer's, its placement among it), each scalar and abstract
     value as it is, a function by what it computes (its code, its defaults and what it closes over, each
     keyed so: a launch a call builds anew, closing over its statics, keyed alike for every call alike), a
-    partial by its function and arguments, and any other leaf by its identity; the objects keyed by identity
-    returned apart."""
+    partial by its function and arguments, a dataclass by its fields' keys, and any other leaf by its
+    identity; the objects keyed by identity returned apart."""
     from dew.nn.kernels import options, tuning
 
     held: list = []
-    functions: dict[int, Hashable] = {}
+    parted: dict[int, Hashable | None] = {}
 
-    def function(leaf: types.FunctionType | functools.partial) -> Hashable:
+    def by_parts(leaf) -> Hashable:
+        # A function, a partial or a dataclass (a call's static facts, built anew at each call: a mixed read's
+        # `_Read`) by what it is (its code, a partial's function, a dataclass's type) and its parts' structure
+        # (a dict's keys among it) beside each part's key; one reaching itself (a recursive closure) keyed
+        # there by its identity.
         at = id(leaf)
-        if at in functions:
-            return functions[at]
-        # A function reaching itself (a recursive closure) is keyed there by its identity.
-        functions[at] = "callable", leaf
+        if at in parted:
+            if (found := parted[at]) is None:
+                held.append(leaf)
+                return "held", at
+            return found
+        parted[at] = None
         if isinstance(leaf, functools.partial):
             named, parts = abstract(leaf.func), (leaf.args, leaf.keywords)
-        else:
+        elif isinstance(leaf, types.FunctionType):
             cells = tuple(cell.cell_contents for cell in leaf.__closure__ or ())
             named, parts = leaf.__code__, (leaf.__defaults__, leaf.__kwdefaults__, cells)
-        # Its parts' structure (a dict's keys among it) beside each leaf's key.
+        else:
+            named, parts = type(leaf), tuple(getattr(leaf, field.name) for field in dataclasses.fields(leaf))
         leaves, shape = jax.tree.flatten(parts)
-        functions[at] = "function", named, shape, tuple(abstract(each) for each in leaves)
-        return functions[at]
+        found = parted[at] = named, shape, tuple(abstract(each) for each in leaves)
+        return found
 
     def abstract(leaf):
         if isinstance(leaf, _ARRAYS):
             return jax.typeof(leaf)
         if isinstance(leaf, (types.FunctionType, functools.partial)):
-            return function(leaf)
+            return by_parts(leaf)
         if isinstance(leaf, _PLAIN) or callable(leaf):
             return leaf
+        if dataclasses.is_dataclass(leaf) and not isinstance(leaf, type):
+            return by_parts(leaf)
         held.append(leaf)
         return "held", id(leaf)
 

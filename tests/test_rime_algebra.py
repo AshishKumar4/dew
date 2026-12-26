@@ -17,7 +17,7 @@ from jax.extend.core import Primitive
 from dew import algebra
 from dew._rime import facts as rime_facts, op_work
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
-from dew.algebra import carry, cost, derive, engine, extract, linear_scan, rules, setting, stored, terms
+from dew.algebra import cost, derive, engine, extract, linear_scan, rules, setting, stored, terms
 from dew.nn import activations
 
 
@@ -172,7 +172,6 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     assert form_h100.price.value != form_a100.price.value
     with pytest.raises(TypeError):
         cost.schedule_name(object())
-    assert isinstance(carry.CARRIED.ruleset, str)
 
 
 def _pack_traced_region(fn, avals, target):

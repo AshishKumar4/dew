@@ -173,6 +173,9 @@ class Choice(enum.StrEnum):
     (`dew.nn.memory.InContextMemory`): "derived", the default, on its mini-batched form where the memory is
     one (`dew.nn.kernels.recurrence_inner`) and on its general path otherwise; "form" on its form, refusing a
     call the form cannot take; "general" on its general path."""
+    MIXED_SOURCES = 'mixed_sources'
+    """A depth read's sources scored and weighed in one pass over them: Rime's launch or XLA's arithmetic
+    (`dew.nn.kernels.mixed_sources.MIXED_SOURCES`)."""
     MX_QUANTIZE = 'mx_quantize'
     MXFP8 = 'mxfp8'
     NARROW_COPIES = 'narrow_copies'
