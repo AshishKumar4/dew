@@ -30,9 +30,7 @@ version = "0"
 
 
 def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(gate, tmp_path):
-    """Built for real by each tree's own installer: a tree's process imports the wheel version its
-    lock names and Dew from its own src, also where two trees whose locks agree share one
-    environment, which is built once and then reused."""
+    """Check each installed wheel and its source tree, including a shared environment."""
     trees = {}
     for name, version in (("main", "1.0"), ("head", "2.0")):
         tree = trees[name] = tmp_path / name
@@ -68,6 +66,22 @@ def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(ga
     assert imported(trees["head"], shared) == ("1.0", trees["head"] / "src" / "dew" / "__init__.py")
 
 
+def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path):
+    tool = load("benchmark_attention")
+    config = tool.BenchmarkConfig(implementations=("rime",), batch_size=1, heads=2, kv_groups=2,
+                                  sequence_lengths=(32,), head_dims=(16,), causal=(True,), steps=2)
+    row, = tool.measure(tool.cases(config), config)
+    out = tmp_path / "attention.json"
+    for vendor in ({"implementation": "flash", "forward_backward_ms": 3, "peak_device_bytes": gate.GIB},
+                   {"implementation": "vendor", "served": False}):
+        out.write_text(json.dumps([vendor, row]))
+        train, other, _, peak = gate._attended(out)
+        assert train > 0 and train == row["forward_backward_ms"]
+        assert (other, peak) == ((3, 1) if vendor.get("served", True) else (None, None))
+    assert row["model_flops"] == 2 * 2 * 16 * 32**2
+    assert row["forward_backward_tflops"] > 0 and len(row["forward_backward_samples_ms"]) == config.steps
+
+
 TINY = {"architecture": "causal_transformer", "dtype": "bfloat16", "batch_size": 1, "seq_len": 1024,
         "config": {"vocab_size": 96, "emb_features": 128, "num_layers": 1, "num_heads": 2,
                    "mlp_features": 128, "max_seq_len": 1024}}
@@ -76,11 +90,7 @@ are, which a GPU routes to FlashAttention."""
 
 
 def test_a_step_compiled_ahead_for_an_absent_gpu_is_a_sample_of_its_planners_seconds(gate, tmp_path):
-    """The compile ahead's own process (`COMPILED`), run as `compile` runs it, outside the suite's settings as
-    a node's prepare runs it: a decoder's step planned and compiled for one compile-only sm90 GPU of a stated
-    memory, here with no GPU attached, with the gate's XLA attention (`AHEAD_ATTENTION`, which lowers here:
-    ledger 4616): its planner's seconds are its sample, and every selected field of its plan keeps its own
-    value."""
+    """Use the planner's seconds on a compile-only GPU and preserve every selected plan field."""
     import os
 
     from lane_environment import outside_suite
