@@ -552,7 +552,7 @@ def witnessed_on(ran: TaskRun, settings: type, root: Path,
     base, task = saved_with(run, root, "unset", settings, {})
     before = held(task)
     exports = (saved_task is not None and issubclass(saved_task, ReleasedTask)
-               and exported(root, "unset"))
+               and exported(root, "unset", task))
     every = {option.name: option for option in options_of(run, ran.objective, settings, base)}
     options = {name: option for name, option in every.items()
                if name not in elsewhere and (ran.options is None or name in ran.options)}
@@ -591,7 +591,7 @@ def witnessed_on(ran: TaskRun, settings: type, root: Path,
             why = dict.fromkeys(names, str(error))
         else:
             asked = {"": Asked.of(task)}
-            if exports and exported(root, label):
+            if exports and exported(root, label, task):
                 asked["its export: "] = Asked.of(dew.pipeline(str(root / "exported" / label)))
             for name, value in values.items():
                 option = reaches[name].made(value)
@@ -615,28 +615,41 @@ def witnessed_on(ran: TaskRun, settings: type, root: Path,
                 attempt([name])
 
     while waiting := [name for name, values in left.items() if values]:
-        together = waiting[:1]
-        if waiting[0] not in BESIDE:
+        first = waiting[0]
+        together = [first]
+        if first not in BESIDE:
+            # Keep the option under test distinguishable from every other change. Two budgets
+            # can share a training run by taking distinct cuts, and mutually exclusive options
+            # get separate runs before a CLI call has to discover the conflict.
+            combined = replaced(base, first, reaches[first].made(left[first][0]))
             for name in waiting[1:]:
-                if name not in BESIDE and not any(same(left[name][0], left[other][0]) for other in together):
+                if name in BESIDE:
+                    continue
+                for index, candidate in enumerate(left[name]):
+                    if any(same(candidate, left[other][0]) for other in together):
+                        continue
+                    try:
+                        combined = replaced(combined, name, reaches[name].made(candidate))
+                    except (TypeError, ValueError):
+                        continue
+                    left[name].insert(0, left[name].pop(index))
                     together.append(name)
+                    break
         attempt(together)
     failures |= {name: f"no alternative witnesses it: {why or 'none to set'}"
                  for name, why in refused.items()}
     return Witnessed(options, failures, exports, frozenset(every))
 
 
-def exported(root: Path, name: str) -> bool:
+def exported(root: Path, name: str, task) -> bool:
     """Whether `dew export` writes the run `name` under `root`, False where it refuses a model whose format
     holds no cross-attention layer its context reads through; any other failure is the export's own."""
-    from dew.interop.layouts import CROSSING_UNWRITTEN
+    from dew.decision.task import Decide
+    from dew.interop.layouts import CROSSING_UNWRITTEN, unwritten_extension
 
-    try:
-        return main(["export", str(root / "runs" / name), str(root / "exported" / name)]) == 0
-    except ValueError as error:
-        if CROSSING_UNWRITTEN not in str(error):
-            raise
+    if isinstance(task, Decide) and unwritten_extension(task.model.backbone) == CROSSING_UNWRITTEN:
         return False
+    return main(["export", str(root / "runs" / name), str(root / "exported" / name)]) == 0
 
 
 class Asked(typing.NamedTuple):

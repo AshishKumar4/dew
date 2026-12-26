@@ -103,7 +103,7 @@ from dew.registry import Unrecordable
 from dew.scores import Summary
 from dew.state import MODEL_STATE, Count, TrainState, drawn_in, occupied, update_open
 from dew.telemetry.instrumentation import StepFlops
-from dew.telemetry.profile import region
+from dew.telemetry.profile import active_profile, region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
 from dew.training import _cooling as cooling, compiler as _compiler, restoring as _restoring, streaming
 from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
@@ -143,7 +143,7 @@ from dew.training._fit import (
     validation_read,
     waited_read,
 )
-from dew.training._written import read_taken, reported_outcome, saved_checkpoint, warmed_programs
+from dew.training._written import read_taken, reported_outcome, saved_checkpoint, saved_programs
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
@@ -165,7 +165,7 @@ from dew.training.distributed import (
     step_reads,
     transferred_copy,
 )
-from dew.training.evaluation import EvalSuite, Evaluator, episodic
+from dew.training.evaluation import EvalSuite, Evaluator, admitting, episodic
 from dew.training.guided import Trials
 from dew.training.inspection import Inspection
 from dew.training.interval import Interval, TokenClock, committed_tokens, copied, leaf_paths
@@ -1056,23 +1056,20 @@ class Trainer(Generic[Loss, Effects]):
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
                 interval: Interval) -> None:
-        """Once a rung, as its first step ends, the programs the run first runs past its first steps: its
-        results' and state's here, on the loop (`warmed_programs`), time outside its steps as a save's is,
-        no step's compile; its validation's beside training where it may, reading the autotuner's picks the
-        run's own compiles made and measuring none (`Evaluator.warmed`); where it may not (a pool's, a
-        profiled or tuned run's), or with no shapes, each evaluation compiles where it first runs."""
+        """Warm checkpoint programs once per rung. A background evaluation warmup uses only
+        existing autotuner picks (`Evaluator.warmed`). Other evaluations compile on first use."""
         if (rung := self._compiler.current()) == run.warmed:
             return
-        from dew.telemetry.profile import active_profile
-
-        run.warmed, began = rung, time.perf_counter()
-        warmed_programs(self, interval, state)
-        run.other, began = run.other + time.perf_counter() - began, time.perf_counter()
+        run.warmed = rung
+        if self.checkpoints is not None:
+            began = time.perf_counter()
+            admitting(self.device_mesh, "checkpoint programs", lambda: saved_programs(self, shapes_of(state)))
+            run.other += time.perf_counter() - began
         background = (jax.process_count() == 1 and self.rollout is None
                       and active_profile() is None and not self.phase_passes.phased
                       and not self.tune_kernels and not pgle_runs() and self.profile is None)
-        # No warm the loop would wait out (a pool's, a profile's): an evaluation compiles where it first runs.
         if background and plan.evaluates_midway and (batches := run.validation_shapes) is not None:
+            began = time.perf_counter()
             evaluated = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                                       compute=None, inner=None))
             run.startup.warm.start(functools.partial(
