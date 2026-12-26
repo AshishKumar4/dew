@@ -238,7 +238,7 @@ class Heard(LocalTracker):
     # evaluation; the start's and the evaluation warm-up's times.
     def log(self, scalars, step):
         super().log(scalars, step)
-        heard.append((step, [program.thread for program in compiles.programs if program.built]))
+        heard.append((step, [program.thread for program in compiles.programs if program.kind == "compiled"]))
         timed.update({name: float(value) for name, value in scalars.items()
                       if name in ("startup/result_seconds", "warm/begin_s")})
 

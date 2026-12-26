@@ -74,6 +74,7 @@ from dew.runtime_calls import hand_probes, probes_compiled
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
+from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON, boolean, record, scoped
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
@@ -1365,8 +1366,8 @@ def probes_built(device) -> dict[str, Executable] | None:
     call's, as a process readies), compiled over their operands' shapes on that compile-only GPU and run
     nowhere, by their fingerprints: what a run of programs compiled ahead takes in place of compiling each
     as it readies and admits them (`probes_handed`). None for a device the runtime probes none of
-    (`runtime_started`: XLA's GPUs alone)."""
-    if device.platform != "gpu":
+    (`runtime_started`: XLA's GPUs alone, a compile-only one's platform its topology's, `cuda`)."""
+    if device.platform not in XLA_GPU_PLATFORMS:
         return None
     with collecting() as collected:
         probes_compiled(device)
