@@ -56,7 +56,7 @@ from jax._src.lax import lax as lax_internal
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray, Tracer
 
-from dew import _cache, _facts
+from dew import _cache, _facts, _records
 from dew.batch import FROZEN
 from dew.mesh import (
     SEQUENCE_AXIS,
@@ -177,11 +177,8 @@ def pipeline_microbatches(count: int | None) -> Iterator[Schedule]:
     a pipeline runs. The schedule yielded says, once the step has traced,
     whether a pipeline ran."""
     schedule = Schedule(count)
-    token = _SCHEDULE.set(schedule)
-    try:
+    with _records.scoped(_SCHEDULE, schedule):
         yield schedule
-    finally:
-        _SCHEDULE.reset(token)
 
 
 def microbatches() -> int:
@@ -203,11 +200,8 @@ def pipeline_stage(stack: tuple[str, ...], view: StackView) -> Iterator[None]:
     """Trace one stage's body inside a pipeline over the stage axis, whose vmap places the stage axis
     (`dew.nn.backbones.decoder_stack.run_pipeline`): the stage of the stack at module path `stack`,
     whose layers `view` stacks."""
-    token = _STAGED.set((stack, view))
-    try:
+    with _records.scoped(_STAGED, (stack, view)):
         yield
-    finally:
-        _STAGED.reset(token)
 
 
 def in_pipeline_stage() -> bool:
@@ -240,11 +234,8 @@ _STAGE_SITES: contextvars.ContextVar[tuple[DecoderBank, ...]] = contextvars.Cont
 def held_by_stage(sites: Sequence[DecoderBank]) -> Iterator[None]:
     """Trace over a state that holds `sites`' runs stacked by stage (`StackView.stage_form`), for the
     rules that read a leaf as the stored layers it stacks (`stacked_layers`)."""
-    token = _STAGE_SITES.set(tuple(sites))
-    try:
+    with _records.scoped(_STAGE_SITES, tuple(sites)):
         yield
-    finally:
-        _STAGE_SITES.reset(token)
 
 
 def stage_sites() -> tuple[DecoderBank, ...]:
@@ -346,11 +337,8 @@ def layered_parts(value: jax.Array, count: int) -> jax.Array:
 def measured_links(links: Mapping[str, Link]) -> Iterator[Mapping[str, Link]]:
     """Trace with `links`, each mesh axis's measured interconnect by axis name, for the projections that
     decide from them; each link yielded says, once the step traced, whether a projection spread over it."""
-    token = _LINKS.set(links)
-    try:
+    with _records.scoped(_LINKS, links):
         yield links
-    finally:
-        _LINKS.reset(token)
 
 
 class ParameterLayout(Protocol):
@@ -2371,11 +2359,8 @@ def stored_at(*names: str) -> Iterator[None]:
     """Within the block, a module applied apart from the tree it is stored in (a decision model's backbone
     over its `backbone` subtree) is stored at `names` under its collections, past where an enclosing
     block's is: where a parameter it reads by its own scope's path is stored (`stored_path`)."""
-    token = _STORED_AT.set((*_STORED_AT.get(), *names))
-    try:
+    with _records.scoped(_STORED_AT, (*_STORED_AT.get(), *names)):
         yield
-    finally:
-        _STORED_AT.reset(token)
 
 
 @contextlib.contextmanager
@@ -2385,11 +2370,8 @@ def scanned_run(path: Suffix, first: int, period: int) -> Iterator[None]:
     the stored layers from `first`: a parameter read under it is stored at that layer
     (`stored_path`). Bound by the decoder where it creates the run's scope, so no other module's name is
     read as one."""
-    token = _SCANNED_RUNS.set((*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period)))
-    try:
+    with _records.scoped(_SCANNED_RUNS, (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period))):
         yield
-    finally:
-        _SCANNED_RUNS.reset(token)
 
 
 @_facts.traced_fact
