@@ -73,6 +73,7 @@ def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serializat
     whole serialization states them, each instruction after its operands and each computation after those
     it calls."""
     from dew.nn.kernels import compiling
+    from dew.runtime_calls import libraries
     from dew.telemetry.instrumentation import hlo_instructions
 
     def step(state, rows):
@@ -109,7 +110,7 @@ def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serializat
     assert live and peak_live(compiled) == live
     assert hlo_instructions(compiled) == described
     compiling.settled_reads(compiled)
-    assert not compiling.left_at_run(compiled)
+    assert not libraries(compiled).at_run
     monkeypatch.undo()
 
     (module,) = hlo.compiled_modules(compiled)
