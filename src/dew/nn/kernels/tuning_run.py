@@ -1302,7 +1302,8 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         # slots, a step's launch waiting on its measurement, under the options its target takes (`targeted`).
         middle = time.perf_counter()
         executable = compiling.xla_compiled(lowered, None)
-        return executable, (middle - start) * 1e3, (time.perf_counter() - middle) * 1e3
+        return executable, (middle - start) * 1e3, (time.perf_counter() - middle) * 1e3, (
+            compiling.triton_names(lowered))
 
     def attempted(config):
         try:
@@ -1329,14 +1330,14 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
             try:
                 if isinstance(built, Exception):
                     raise built
-                executable, lowering, compiled_ms = built
+                executable, lowering, compiled_ms, names = built
                 # Check the block resources of the executable that will run.
                 if jax.default_backend() == "gpu":
                     # Its binaries read on a GPU alone: a CPU run or a server settling its picks loads no
                     # binary reader.
                     from dew.nn.kernels.templates import assembled
 
-                    binaries = assembled.binaries(executable)
+                    binaries = assembled.binaries(executable, named=names)
                     if past := past_block(binaries, generation.gpu_target().multiprocessor):
                         timings[config] = ValueError(f"candidate binaries no block launches: {past}")
                         continue

@@ -268,7 +268,7 @@ def triton_resources(thunks: list[tuple[str, bytes]], calls: Mapping[str, int]) 
     """Each Triton kernel a program `calls` (by name), its registers and its stack frame's bytes a thread
     (spills and locals) as its executable's binary states them (`assembled.carried_entries` of its
     `thunks`): what its launch holds, beside the shared bytes its launch asks (`triton_evidence`)."""
-    return {binary.kernel: (binary.registers, binary.frame)
+    return {binary.entry: (binary.registers, binary.frame)
             for binary, _ in assembled.carried_entries(thunks, named=tuple(calls)) if binary.kind == "triton"}
 
 

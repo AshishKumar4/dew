@@ -404,7 +404,7 @@ def _lowered_verdict_key(calls) -> str | None:
                          for call in calls if call.kind == "triton")
         if (assembling := assemblers.triton()) is None:
             return None
-        return "indexed standalone", assembling, _verdict_fields(), kernels
+        return "triton entries", assembling, _verdict_fields(), kernels
 
     return verdict_store.sealed_key(stated)
 
@@ -634,9 +634,12 @@ def _launch_binaries(lowered: jax.stages.Lowered, triton: set[str]) -> dict[str,
         for name in sorted(triton):
             _add_entry(entries, _blocked(name, asked, "triton"))
         return entries
-    for binary in decoded_entries(carried_entries(thunks), decoded=False, spills=True):
+    emitted = carried_entries(thunks, named=triton)
+    for binary in decoded_entries(emitted, decoded=False, spills=True):
         if binary.kind == "triton" and binary.traced in triton:
             _add_entry(entries, binary)
+    if missing := triton - {binary.traced for _, binary in entries.values()}:
+        raise Uninspected(f"no executable binary for {sorted(missing)}")
     return entries
 
 
@@ -916,10 +919,11 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
                       read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None) -> list["Binary"]:
     """The kernels of `executable`, `lowered` compiled, its assembler refuses (`Binary.refused`), read by
     `read` (`binaries` where None), where it runs a template's (`reads_binaries`)."""
-    if not compiling.reads_binaries(lowered):
+    named = compiling.triton_names(lowered)
+    if not named:
         return []
     try:
-        read_binaries = binaries(executable, spills=True) if read is None else read(executable)
+        read_binaries = binaries(executable, spills=True, named=named) if read is None else read(executable)
     except Exception as error:
         raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
     return [found for found in read_binaries if found.refused]

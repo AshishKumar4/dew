@@ -558,6 +558,6 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
         except jax.errors.JaxRuntimeError as error:
             return Alone(error=error)
         return Alone(tuple(dataclasses.replace(binary, caller=bodies[name].caller)
-                           for binary in assembled.carried(executable, spills=True)))
+                           for binary in assembled.carried(executable, bodies[name].name, spills=True)))
 
     return dict(zip(modules, compiling.independent(tuple(modules), compile_one), strict=True))
