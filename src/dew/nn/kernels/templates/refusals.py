@@ -60,6 +60,8 @@ class Launch:
     """The portable context under which the call traced its kernels."""
     provenance: frozenset[str] | None = dataclasses.field(default=None, compare=False)
     """The modules of Dew's whose code its records key on (`_provenance`), None for the whole package's."""
+    shared: str | None = None
+    """Identity as emitted across ranks, present for a traced launch."""
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(

@@ -32,7 +32,7 @@ from dew.nn.kernels.templates.assembled import (
     decoded_entries,
     executable_thunks,
 )
-from dew.nn.kernels.templates.kernel_names import kernel_of
+from dew.nn.kernels.templates.kernel_names import callers, kernel_of
 from dew.nn.kernels.templates.refusals import (
     _ASIDE,
     _CERTIFYING,
@@ -687,23 +687,22 @@ def _agreed_refusals(
     # A context variable on just one rank makes that rank's name local. Match the complete set of
     # sites taking each launch, so two calls sharing a choice cannot be retuned separately on a peer.
     sites: dict[tuple[str, Hashable], list] = {}
-    portable = set()
+    shared = {}
     for index, call, launch in _program_calls(program):
         key = launch.identity, launch.config
         sites.setdefault(key, []).append((index, launch.op, call.signature))
-        if launch.context is not None:
-            portable.add(key)
+        shared[key] = launch.shared
     by_key = {key: json.dumps([locations, encoded(key[1])], sort_keys=True)
               for key, locations in sites.items()}
     launches = {site: key for key, site in by_key.items()}
     merged: dict[tuple[tuple[str, Hashable], Refused], None] = {}
     unresolved: list[_records.JSON] = []
-    wire: list[_records.JSON] = [[by_key.get(key), key[0] if key in portable else None, kernel,
+    wire: list[_records.JSON] = [[by_key.get(key), shared.get(key), kernel,
                                  None if roles is None else [*roles]] for key, (kernel, roles) in refusals]
     for rank_items in pool_gather(wire):
         for site, identity, kernel, roles in rank_items:
             local = launches.get(site)
-            if local is None or (local in portable and identity is not None and identity != local[0]):
+            if local is None or shared[local] != identity:
                 unresolved.append([site, identity])
             else:
                 merged.setdefault((local, (kernel, None if roles is None else tuple(roles))), None)
@@ -925,4 +924,14 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
         read_binaries = binaries(executable, spills=True, named=named) if read is None else read(executable)
     except Exception as error:
         raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
-    return [found for found in read_binaries if found.refused]
+    refused = [found for found in read_binaries if found.refused]
+    if not refused or not callers(lowered):
+        return refused
+    # XLA may deduplicate identical calls from several local client contexts.
+    # All such sites must step past the same spilling tile.
+    owners: dict[str, set[str]] = {}
+    for _, call, _ in _program_calls(lowered):
+        if call.kind == "triton" and call.launched is not None:
+            owners.setdefault(call.name, set()).add(call.launched)
+    return [dataclasses.replace(binary, caller=owner) for binary in refused
+            for owner in owners.get(binary.traced, (binary.caller,))]

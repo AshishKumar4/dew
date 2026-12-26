@@ -1952,6 +1952,8 @@ class PriceContext:
 class KernelContext:
     """The caller's state for one kernel. A process-local name never enters a shared store."""
     key: PriceContext | str
+    emitted: PriceContext | None = None
+    """Known selector facts without opaque client values. Never authorizes a shared lookup."""
 
     @property
     def portable(self) -> PriceContext | None:
@@ -1990,6 +1992,10 @@ def kernel_context() -> KernelContext:
           _records.scoped(compiling._KERNELS_READ, value=False)):
         trace = trace_context(launch=True)
         if (portable := price_context(_trace=trace, provenance=False)) is not None:
+            # External JAX contexts are last. They still key the cache, even when their
+            # values are portable, but never name launch sites in a distributed module.
+            if portable.jax_states and portable.jax_states[-1][0] == "user_context":
+                return KernelContext(portable, _symbol_context(trace))
             return KernelContext(portable)
         # Neither a repr nor a hash distinguishes arbitrary clients' context values. Match them
         # by equality here and keep the opaque trace out of the process's launch and verdict tables.
@@ -2007,11 +2013,15 @@ DECISIONS_HELD = 256
 dropped past them: a model's distinct projections, each shape once."""
 
 
+def _symbol_context(trace: TraceContext) -> PriceContext | None:
+    return _price_context_from(trace, tuple(jax_config.trace_context_names()), provenance=False, symbol=True)
+
+
 @functools.lru_cache(maxsize=DECISIONS_HELD)
 def _local_kernel(trace: TraceContext) -> KernelContext:
     """Name an opaque trace, retaining it across eviction while a scope or settle still uses it."""
     if (name := _LOCAL_KERNELS.get(trace)) is None:
-        name = _LOCAL_KERNELS[trace] = KernelContext(secrets.token_hex())
+        name = _LOCAL_KERNELS[trace] = KernelContext(secrets.token_hex(), _symbol_context(trace))
     return name
 
 
@@ -2089,20 +2099,22 @@ def _told_unstated(names: tuple[str, ...]) -> None:
 
 
 @functools.lru_cache(maxsize=64)
-def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance: bool) -> PriceContext | None:
+def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance: bool, *,
+                        symbol: bool = False) -> PriceContext | None:
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
     schema = _selector_schema()
     settings = tuple(entry for entry in schema if isinstance(entry, contextvars.ContextVar))
     active = dict(scoped)
-    if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
+    if not symbol and (unstated := [key.name for key in active if key not in settings
+                                  and key not in _cache.OUTSIDE_PRICING]):
         _told_unstated(tuple(unstated))
         return None
     assumed = _lowering_mode()
     try:
         priced = functools.partial(_price_state, provenance=provenance)
-        states = price_states(traced, names, provenance=provenance)
+        states = price_states(traced, names, provenance=provenance, symbol=symbol)
         selector = tuple(
             (entry.label, entry.normalize(traced[_cache.STATE_INDEX[entry.context]]))
             if isinstance(entry, _TracedSelector)
@@ -2117,7 +2129,7 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
 
 
 def price_states(traced: tuple, names: tuple[str, ...], *,
-                 provenance: bool = True) -> tuple[tuple[str, Hashable], ...]:
+                 provenance: bool = True, symbol: bool = False) -> tuple[tuple[str, Hashable], ...]:
     """JAX's trace states `traced` (named `names`) as a price states them, the same in every process whatever
     order its modules registered them in: each named state by its name and each of Dew's contexts by its
     label (`_cache.STATE_LABELS`), in the order of those; then each other library's context, in its order,
@@ -2131,7 +2143,7 @@ def price_states(traced: tuple, names: tuple[str, ...], *,
         label = _cache.STATE_LABELS.get(at, name)
         if label != "user_context":
             named.append((label, _price_state(value, provenance=provenance)))
-        elif not unconfigured(value):
+        elif not symbol and not unconfigured(value):
             others.append((label, _price_state(value, provenance=provenance)))
     return (*sorted(named, key=lambda state: state[0]), *others)
 
