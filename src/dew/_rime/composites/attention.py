@@ -1163,16 +1163,6 @@ def initial_gradients(dout: jax.Array, delta: jax.Array, lse: jax.Array, lse_tai
 _CODES = {jnp.dtype(jnp.int8): "s8", jnp.dtype(jnp.float8_e4m3fn): "e4m3"}
 """A quantized cache's codes' `codes` attribute, by their dtype."""
 
-_BYTES = (jnp.dtype(jnp.int8), jnp.dtype(jnp.float8_e8m0fnu))
-"""The element types the XLA wire of the fork's Rime calls carries as their bytes, uint8 (its types stop at u8
-until the fork's next post): an int8 code's and an E8M0 scale's, their `codes` and `kv_scales` attributes
-stating them."""
-
-
-def _wired(value: jax.Array) -> jax.Array:
-    """`value` as the wire carries it: its bytes where its element type is one the wire lacks (`_BYTES`)."""
-    return jax.lax.bitcast_convert_type(value, jnp.uint8) if value.dtype in _BYTES else value
-
 
 class DecodeCache(NamedTuple):
     """A decode call's cache as `rime.attention_decode_*` reads it, where it lies: the keys `[B, S, KV, D]`,
@@ -1311,13 +1301,7 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
         carried, at = Carried(operands[at], operands[at + 1], acc), at + (3 if acc is not None else 2)
     (k_scale, v_scale), at = _take_optional(operands, at, kv_scales is not None,
                                             kv_scales is not None and not in_key)
-    # The wire's bytes read as the codes and scales they are (`_wired`).
-    if codes == "s8":
-        k = jax.lax.bitcast_convert_type(k, jnp.int8)
-        v = None if v is None else jax.lax.bitcast_convert_type(v, jnp.int8)
-    if kv_scales == "block32":
-        k_scale, v_scale = (None if each is None else jax.lax.bitcast_convert_type(each, jnp.float8_e8m0fnu)
-                            for each in (k_scale, v_scale))
+    del codes
     cache = DecodeCache(k, v, rows, table, kv_head_major_pages, None, value_dim)
     keys = cache.rows(k, k_scale)
     vals = keys[..., :value_dim] if v is None else cache.rows(v, v_scale)
@@ -1345,11 +1329,10 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
 def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans: Spans | None,
                      sinks: jax.Array | None, carried: Carried | None) -> list[jax.Array]:
     """A direct or split decode's operands in `rime.attention_decode_*`'s order: the query, the cache's keys
-    and values, the spans, the lengths, the table or sources, the sinks, the carried state, the scales; each
-    as the wire carries it (`_wired`)."""
-    return [q, *map(_wired, cache.operands()), *_taken(spans), kv_lens, *cache.reads(),
+    and values, the spans, the lengths, the table or sources, the sinks, the carried state, the scales."""
+    return [q, *cache.operands(), *_taken(spans), kv_lens, *cache.reads(),
             *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried)),
-            *map(_wired, cache.scales or ())]
+            *(cache.scales or ())]
 
 
 def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,

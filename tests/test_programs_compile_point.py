@@ -103,13 +103,22 @@ def test_an_attention_whose_bias_draws_from_a_captured_key_compiles_at_the_compi
 
 def test_a_block_compiling_as_xla_writes_it_turns_rimes_rewriter_off_for_every_compile_within():
     """A block compiling as XLA writes it (`compiled_with(without_pass(..., RIME_REWRITER_PASS))`, a
-    reference arm's, `arm_arithmetic.Unrewritten`) turns Rime's rewriter off for every compile within it
-    (`options.rime_rewriter_disabled`, which `compiling.targeted` asks as each compiles): a program built
-    before it opened, whose options are its own, and one holding Rime's composites among them; outside it,
-    neither."""
-    from dew.nn.kernels.options import RIME_REWRITER_PASS, compiled_with, rime_rewriter_disabled, without_pass
+    reference arm's, `arm_arithmetic.Unrewritten`) turns both Rime passes off for every compile within it
+    (`options.rime_passes_disabled`, which `compiling.targeted` asks as each compiles): a program built
+    before it opened, whose options are its own, and one holding Rime's composites among them; an explicit
+    `xla` choice turns only `RIME_FUSION_PASS` off; outside both, neither."""
+    from dew import kernels
+    from dew.nn.kernels.options import (
+        RIME_FUSION_PASS,
+        RIME_REWRITER_PASS,
+        compiled_with,
+        rime_passes_disabled,
+        without_pass,
+    )
 
-    asked = [rime_rewriter_disabled(), rime_rewriter_disabled(has_rime_composite=True)]
+    asked = [rime_passes_disabled()]
+    with kernels.use(attention="xla"):
+        asked.append(rime_passes_disabled())
     with compiled_with(without_pass(None, RIME_REWRITER_PASS)):
-        asked += [rime_rewriter_disabled(), rime_rewriter_disabled(has_rime_composite=True)]
-    assert asked == [False, False, True, True], asked
+        asked.append(rime_passes_disabled())
+    assert asked == [None, RIME_FUSION_PASS, RIME_REWRITER_PASS], asked

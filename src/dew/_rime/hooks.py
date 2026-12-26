@@ -42,7 +42,8 @@ _SHAPING = frozenset({"broadcast_in_dim", "reshape", "squeeze", "expand_dims", "
 invariant value to one varying over its axes (`pvary`)."""
 _TAGS = {jnp.dtype(jnp.float32): "f32", jnp.dtype(jnp.bfloat16): "bf16", jnp.dtype(jnp.float16): "f16",
          jnp.dtype(jnp.float8_e4m3fn): "f8e4m3", jnp.dtype(jnp.float8_e5m2): "f8e5m2",
-         jnp.dtype(jnp.bool_): "pred", jnp.dtype(jnp.uint8): "u8", jnp.dtype(jnp.uint32): "u32"}
+         jnp.dtype(jnp.float8_e8m0fnu): "f8e8m0", jnp.dtype(jnp.bool_): "pred",
+         jnp.dtype(jnp.uint8): "u8", jnp.dtype(jnp.uint32): "u32"}
 
 
 class Untranslatable(ValueError):
@@ -444,7 +445,8 @@ _JNP_BINARY = {
     "eq": jnp.equal, "ne": jnp.not_equal, "and": jnp.logical_and, "or": jnp.logical_or,
 }
 _JNP_TYPES = {"f32": jnp.float32, "bf16": jnp.bfloat16, "f16": jnp.float16, "f8e4m3": jnp.float8_e4m3fn,
-              "f8e5m2": jnp.float8_e5m2, "pred": jnp.bool_, "u8": jnp.uint8, "u32": jnp.uint32}
+              "f8e5m2": jnp.float8_e5m2, "f8e8m0": jnp.float8_e8m0fnu, "pred": jnp.bool_,
+              "u8": jnp.uint8, "u32": jnp.uint32}
 _SIDE_TYPES = {"pred": jnp.bool_, "u8": jnp.uint32, "u32": jnp.uint32}
 """The type a side of each tag is read as: a predicate's, a word's; every other's FP32."""
 _JNP_BITS = {
