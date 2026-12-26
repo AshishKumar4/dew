@@ -66,8 +66,9 @@ def gpu_tier(python: str) -> dict[str, list[str]]:
 def marked(python: str) -> tuple[dict[str, int], dict[str, dict[str, dict]]]:
     """Each test file of this checkout with tests marked one of `invocation.MARKS`, and how many, as pytest
     collects it on the CPU: what a batch's GPU run holds, whatever the records say; and each marked test of
-    each, its parameters together (pins.py): the GPU generations it is pinned to (the mark `generations`),
-    none where it runs on every one, and whether its run reads what its prepare made (`prepares`)."""
+    each (pins.py): what its parameters need, the GPU generations one is pinned to (the mark `generations`;
+    none, every one) and the GPUs its `mesh` takes, and whether its run reads what its prepare made
+    (`prepares`)."""
     found = ci.collection.selected(python, " or ".join(ci.invocation.MARKS), ci.test_files())
     return found.counts(), found.gpu
 

@@ -55,7 +55,9 @@ def _gpu_map(value: object) -> dict[str, dict[str, dict]] | None:
         return None
     for tests in value.values():
         if not isinstance(tests, dict) or not all(
-                isinstance(held, dict) and _str_list(held.get("generations")) is not None
+                isinstance(held, dict) and isinstance(held.get("needs"), list)
+                and all(isinstance(need, dict) and _str_list(need.get("generations")) is not None
+                        and isinstance(need.get("devices"), int) for need in held["needs"])
                 and isinstance(held.get("prepares"), bool) for held in tests.values()):
             return None
     return value

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import grading
+import host
 
 
 def pytest_addoption(parser):
@@ -41,8 +42,9 @@ class Selected:
 
     def pytest_collection_finish(self, session):
         nodes: dict[str, dict[str, list[str]]] = {}
-        # Each GPU-marked test, its parameters together: the generations it is pinned to, none where one of
-        # them runs on every one, and whether its run reads what its prepare made (`prepares`).
+        # Each GPU-marked test: what its parameters need, each need once, the GPU generations one is pinned to
+        # (none, every one) and how many GPUs its mesh takes; and whether its run reads what its prepare made
+        # (`prepares`).
         gpu: dict[str, dict[str, dict]] = {}
         for item in session.items:
             name = grading.owning(item.nodeid)
@@ -52,12 +54,14 @@ class Selected:
             nodes.setdefault(name, {}).setdefault(mode, []).append(item.nodeid)
             if item.get_closest_marker("gpu") is None:
                 continue
-            own = {str(g) for mark in item.iter_markers("generations") for g in mark.args}
-            tests, test = gpu.setdefault(name, {}), item.nodeid.partition("[")[0]
-            held = tests.get(test, {"generations": own, "prepares": False})
-            every = not own or not held["generations"]
-            tests[test] = {"generations": [] if every else sorted(own.union(held["generations"])),
-                           "prepares": held["prepares"] or item.get_closest_marker("prepares") is not None}
+            mesh = item.get_closest_marker("mesh")
+            pins = {str(g) for mark in item.iter_markers("generations") for g in mark.args}
+            devices = mesh.kwargs.get("devices", host.lane_environment().MESH_DEVICES) if mesh else 1
+            need = {"generations": sorted(pins), "devices": devices}
+            held = gpu.setdefault(name, {}).setdefault(item.nodeid.partition("[")[0],
+                                                       {"needs": [], "prepares": False})
+            held["needs"] += [need] * (need not in held["needs"])
+            held["prepares"] |= item.get_closest_marker("prepares") is not None
         payload = json.dumps({
             "nodes": nodes,
             "errors": sorted(self.errors),

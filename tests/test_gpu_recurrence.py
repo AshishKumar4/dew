@@ -62,7 +62,7 @@ import test_recurrence_template_stability as template_stability
 import test_selective_template as selective_template
 import test_supported_products as supported_products
 from delta_rule_support import fused_step
-from gpu_flow import Cell, covering, run_cells, when
+from gpu_flow import Cell, covering, run_cells
 from jax.sharding import NamedSharding, PartitionSpec
 from model_support import decode_through
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
@@ -493,11 +493,6 @@ def decode_cells() -> list[Cell]:
         Cell("the fused decode step gives the same bits however its launches are timed",
              the_fused_decode_step_gives_the_same_bits_however_its_launches_are_timed, fault=RACES,
              at_run=BITWISE),
-        *(Cell(f"a layer choosing the fused step decodes on a mesh as on one device: {axis}",
-               when(jax.device_count() >= 2, "needs two GPUs", functools.partial(
-                   a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device, axis)),
-               fault="two GPUs")
-          for axis in ("data", "tensor")),
     ]
 
 
@@ -590,6 +585,12 @@ def test_the_recurrences_run_on_this_gpu(family):
         run_cells(covering(FAMILIES[family]()))
     finally:
         conftest.release()
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axis", ["data", "tensor"])
+def test_a_layer_choosing_the_fused_step_decodes_on_two_gpus_as_on_one(axis):
+    a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis)
 
 
 def test_the_recurrence_matrix_holds_on_this_gpu():

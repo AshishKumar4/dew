@@ -50,10 +50,9 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
     (`gpu_flow.isolated`), each one's failure kept and all raised together."""
     in_own = isolated(tmp_path_factory)
 
-    saved, handed, links, split, clocked, watched, untuned = (
+    saved, handed, split, clocked, watched, untuned = (
         compile_ahead.a_step_compiled_ahead_and_saved_runs_on_its_gpu_in_the_run_s_place,
         compile_ahead.a_run_handed_its_step_compiled_ahead_trains_from_it_on_its_gpu,
-        compile_ahead.a_run_handed_a_step_compiled_ahead_traces_with_the_links_it_was_compiled_with,
         compile_ahead.a_run_takes_the_saved_offline_split_before_loading_its_executable,
         compile_ahead.a_clocked_run_with_a_cooldown_trains_from_its_step_compiled_ahead_compiling_no_other,
         compile_ahead.a_watched_run_handed_its_steps_compiled_ahead_compiles_neither,
@@ -73,8 +72,6 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
              in_own(saved, "saved"), at_run=AT_RUN),
         Cell("a run handed its step compiled ahead trains from it on its GPU",
              in_own(handed, "handed"), at_run=AT_RUN),
-        Cell("a run handed a step compiled ahead traces with the links it was compiled with",
-             in_own(links, "links", devices=2), at_run=AT_RUN),
         Cell("a run takes the saved offline split before loading its executable",
              in_own(split, "split"), at_run=AT_RUN),
         Cell("a watched run handed its steps compiled ahead compiles neither",
@@ -122,3 +119,10 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
              in_own(option_witness.the_attention_forms_a_run_names_reach_its_step, "forms"),
              generation="sm90", at_run=AT_RUN),
     ])
+
+
+@attending("xla")
+@pytest.mark.mesh(devices=2)
+@pytest.mark.compiles_at_run(reason=AT_RUN)
+def test_a_run_on_two_gpus_traces_with_the_links_its_step_was_compiled_with(tmp_path):
+    compile_ahead.a_run_handed_a_step_compiled_ahead_traces_with_the_links_it_was_compiled_with(tmp_path)

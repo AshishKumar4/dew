@@ -91,9 +91,10 @@ A row's record also says where its tests read the backend and which are
 marked to run on a GPU (`gpu-tier --evidence` reports it); `gpu-tier` names the
 files marked to run on a GPU, a day's and a batch's alike: the behavioural flows
 (tests/test_gpu_*.py; no unit test runs on a GPU, ledger 2452), and after them,
-on a line of JSON, each file's marked tests, with the GPU generations each is
-pinned to (the mark `generations`; none, every one) and whether its run reads
-what its prepare made (the mark `prepares`). A GPU
+on a line of JSON, each file's marked tests, with what each one's parameters
+need, their GPU generations (the mark `generations`; none, every one) and how
+many GPUs (`mesh`), and whether its run reads what its prepare made (the mark
+`prepares`). A GPU
 node runs them with `gpu-lane`, each as a task of a CUDA lane, whose rows are
 recorded and reused on the GPU's class as a CPU task's are on the CPU's. With `--prepare`, a lane's files
 run first on the node's CPU, no GPU drawn, for what their GPU run reads and must not compute while it holds

@@ -840,8 +840,8 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     (`collection.selected`) and collection grading (`ci.collect`) read pytest's structured collect reports
     (`pins.py`), so stdout text resembling error/skip headers never poisons sibling files, ordinary skips
     mentioning `could not import` stay green, and truncated, non-UTF-8 or schema-invalid selection files fall
-    back to red rows instead of crashing. Each GPU-marked test is reported with the generations it is pinned
-    to and whether it is prepared."""
+    back to red rows instead of crashing. Each GPU-marked test is reported with the generations and the number
+    of GPUs its parameters need, each need of theirs once, and whether it is prepared."""
     files = {
         "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
         "test_noisy.py": (
@@ -858,6 +858,9 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
             "import pytest\n"
             "@pytest.mark.gpu\n@pytest.mark.generations('sm90', 'sm80')\n"
             "@pytest.mark.parametrize('n', [1, 2])\ndef test_pinned(n): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.parametrize('n', [1,"
+            " pytest.param(2, marks=pytest.mark.generations('sm90')),"
+            " pytest.param(3, marks=pytest.mark.mesh(devices=2))])\ndef test_mixed(n): pass\n"
             "@pytest.mark.gpu\n@pytest.mark.prepares\ndef test_every(): pass\n"
             "def test_cpu(): pass\n"
         ),
@@ -897,10 +900,15 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     assert selection.errors == ["tests/test_broken.py"]
     assert list(selection.skipped_imports) == ["tests/test_missing.py"]
     assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
-    # A file's GPU tests each say their own GPUs, a pinned one's beside one of every GPU.
+    # A pinned test, or a pinned parameter, hides none that runs on every GPU, nor one that needs two.
+    every = {"generations": [], "devices": 1}
     assert selection.gpu == {"tests/test_marked.py": {
-        "tests/test_marked.py::test_pinned": {"generations": ["sm80", "sm90"], "prepares": False},
-        "tests/test_marked.py::test_every": {"generations": [], "prepares": True}}}
+        "tests/test_marked.py::test_pinned": {
+            "needs": [{"generations": ["sm80", "sm90"], "devices": 1}], "prepares": False},
+        "tests/test_marked.py::test_mixed": {
+            "needs": [every, {"generations": ["sm90"], "devices": 1}, {"generations": [], "devices": 2}],
+            "prepares": False},
+        "tests/test_marked.py::test_every": {"needs": [every], "prepares": True}}}
 
     bad_payloads = [
         (b"{truncated", "plugin crashed mid-write"),

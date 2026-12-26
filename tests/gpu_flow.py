@@ -389,16 +389,11 @@ def on_two_gpus(check: Callable[[], None]) -> Callable[[], None]:
 
 
 def isolated(tmp_path_factory) -> Callable[..., Callable[[], None]]:
-    """A flow's `in_own(check, name, *, devices=1, **given)`: `check` run as the suite runs a test, in a
-    directory of its own (`tmp_path`) with tests/conftest.py's per-test settings, its own rung records, data
-    cache, Hub answers and Hub cache, and a `monkeypatch` undone after it, each passed where it takes them;
-    skipped where this process holds fewer than `devices` devices."""
-    def in_own(check, name: str, *, devices: int = 1, **given) -> Callable[[], None]:
+    """A flow's `in_own(check, name, **given)`: `check` run as the suite runs a test, in a directory of its
+    own (`tmp_path`) with tests/conftest.py's per-test settings, its own rung records, data cache, Hub answers
+    and Hub cache, and a `monkeypatch` undone after it, each passed where it takes them."""
+    def in_own(check, name: str, **given) -> Callable[[], None]:
         def run():
-            import jax
-
-            if jax.device_count() < devices:
-                pytest.skip(f"needs {devices} devices; this process has {jax.device_count()}")
             directory = tmp_path_factory.mktemp(name)
             with pytest.MonkeyPatch.context() as patch:
                 lane_environment.per_test_settings(patch, lambda part: directory / part)
