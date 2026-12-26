@@ -51,7 +51,7 @@ _REPORTED = re.compile(r'^\s*(?:ROOT\s+)?%?[\w.\-]+\s+=\s+.*?\s(?P<op>[a-z][a-z0
 _REPORTED_TARGET = re.compile(r'custom_call_target="([^"]+)"')
 
 
-def _element(shape) -> str:
+def element_type(shape) -> str:
     """An array shape's element type as HLO names it (`f32`, `bf16`, `pred`), read off XLA's schema's
     own enum (`xla.PrimitiveType`); empty for a tuple's."""
     if shape.tuple_shapes:
@@ -61,11 +61,11 @@ def _element(shape) -> str:
 
 
 def _arrays(shape) -> tuple[tuple[str, tuple[int, ...], int], ...]:
-    """Each array a result holds, a tuple's every element in order: its element type (`_element`), its
+    """Each array a result holds, a tuple's every element in order: its element type (`element_type`), its
     dimensions and its bytes as XLA sizes them (`_bytes`, its layout's element size where it packs one)."""
     if shape.tuple_shapes:
         return tuple(array for element in shape.tuple_shapes for array in _arrays(element))
-    element, dims = _element(shape), tuple(shape.dimensions)
+    element, dims = element_type(shape), tuple(shape.dimensions)
     return ((element, dims, _bytes(element, dims, shape.layout.element_size_in_bits)),)
 
 
@@ -355,7 +355,7 @@ def _read(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled
         # collective's too.
         arrays = _arrays(proto.shape) if sized else ()
         dims = arrays[0][1] if arrays else _first_dims(proto.shape)
-        element = _element(proto.shape)
+        element = element_type(proto.shape)
         computation.shapes[read.name] = dims
         computation.elements[read.name] = element
         metadata = proto.metadata
