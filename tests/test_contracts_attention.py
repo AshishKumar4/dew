@@ -449,26 +449,26 @@ def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_i
 
 
 def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_model_norms_them():
-    """Qwen3's query norm in bf16 (`RowNorm.scale_after_cast`), which weighs the rows its cast rounded, a
-    cast Rime's prologue does not take: the queries Rime's launch reads, its prologue applied
-    (`rope.rime_prologues`, `composites.Prologue.applied`), are bitwise the model's own (the norm's module
-    call, `_RotatedRows.whole`), at angles of no turn, which rotate them exactly."""
+    """At zero angles the prologue must give the exact normalized bf16 rows, including when an
+    fp32 master scale follows the cast and the result dtype is implicit."""
     from dew.nn.kernels.templates.hooks import NO_HOOK
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rime_prologues, rotary_freqs, rotation_prologue
 
     tokens, width = 16, 32
     cos, sin = rotary_freqs(jnp.zeros(tokens), width, 10000.0, dtype=jnp.float32)
-    norm = RowNorm(1e-6, "bfloat16", scale_offset=False, scale_after_cast=True)
-    keys = jax.random.split(jax.random.key(0), 3)
-    query, key = (jax.random.normal(each, (2, tokens, 2, width)).astype(jnp.bfloat16) for each in keys[:2])
-    weight = (1.0 + 0.1 * jax.random.normal(keys[2], (width,))).astype(jnp.bfloat16)
-    hook = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
-    launched = rime_prologues(hook, NO_HOOK, query, key)
-    taken = launched.query if launched.prologue is None else launched.prologue.applied(launched.query)
-    eager = hook.fn.whole(query, *(side.value for side in hook.sides))
-    assert taken.dtype == eager.dtype == jnp.bfloat16
-    np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(eager, np.float32))
+    a, b, c = jax.random.split(jax.random.key(0), 3)
+    query, key = (jax.random.normal(seed, (2, tokens, 2, width)).astype(jnp.bfloat16) for seed in (a, b))
+    scale = 1.0 + 0.1 * jax.random.normal(c, (width,))
+    for dtype, weight in (("bfloat16", scale.astype(jnp.bfloat16)), (None, scale)):
+        norm = RowNorm(1e-6, dtype, scale_offset=False, scale_after_cast=True)
+        hook = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
+        launched = rime_prologues(hook, NO_HOOK, query, key)
+        taken = launched.query if launched.prologue is None else launched.prologue.applied(launched.query)
+        eager = hook.fn.whole(query, *(side.value for side in hook.sides))
+        assert taken.dtype == eager.dtype == query.dtype
+        np.testing.assert_array_equal(taken, eager, strict=True)
+        np.testing.assert_array_equal(eager, norm(query, weight), strict=True)
 
 
 @pytest.mark.parametrize(("heads", "kv_heads"), [(2, 2), (32, 8), (48, 1)],
