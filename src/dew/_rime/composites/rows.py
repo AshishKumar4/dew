@@ -43,7 +43,7 @@ def _planned_norm_bwd_groups(sm: str, rows: int, cols: int, io_tag: str,
     return persistent_ctas
 
 
-def _norm_bwd_groups(rows: int, cols: int, io_dtype: DTypeLike, *,
+def _norm_bwd_groups(rows: int, cols: int, io_dtype: jnp.dtype, *,
                      weight_period: int = 1, gated: bool = False) -> int:
     """Derive partial-reduction CTA count (`dw.shape[0]`) from Rime's target launch plan."""
     period = max(1, int(weight_period))
@@ -341,14 +341,10 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
               if inject_group_size > 1 else branch)
         rets.append(jnp.sum(dx_f * br.astype(jnp.float32), axis=-1))
 
-    if dw_row is not None or db_row is not None:
-        groups = (_norm_bwd_groups(rows, cols, io_dtype, weight_period=weight_period,
-                                   gated=has_gate)
-                  if _groups is None else _groups)
-        if dw_row is not None:
-            rets.append(_strided_partial_sum(dw_row, groups, weight_period))
-        if db_row is not None:
-            rets.append(_strided_partial_sum(db_row, groups, weight_period))
+    groups = (_norm_bwd_groups(rows, cols, io_dtype, weight_period=weight_period, gated=has_gate)
+              if _groups is None else _groups)
+    rets.extend(_strided_partial_sum(part, groups, weight_period)
+                for part in (dw_row, db_row) if part is not None)
     return tuple(rets)
 
 
