@@ -79,6 +79,33 @@ def test_an_empty_selection_has_no_output_or_gradient(impl, limits):
         assert not np.any(np.asarray(array))
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("packed", [True, False])
+def test_a_replicated_document_reads_only_keys_visible_on_its_own_shard(packed):
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.attention_masks import KeyBits
+
+    mesh = jax.make_mesh((2,), ("data",), devices=jax.devices()[:2])
+
+    def attend(x, ids, bounds):
+        return scaled_dot_product_attention(
+            x, x, x, implementation="reference", segment_ids=ids,
+            key_runs=KeyBits(bounds) if packed else None,
+            key_value_seq_lengths=None if packed else bounds)
+
+    # Both shards use the same documents. Only one document has any keys on the second shard.
+    x = jnp.ones((2, 128, 4, 64), jnp.bfloat16)
+    ids = 1 + (jnp.arange(128)[None] >= 32).astype(jnp.int32)
+    lengths = jnp.array([64, 32], jnp.int32)
+    words = jnp.broadcast_to(jnp.where(jnp.arange(4)[None, :] * 32 < lengths[:, None], -1, 0)
+                             [:, :, None], (2, 4, 128))
+    read = jax.shard_map(attend, mesh=mesh, in_specs=(P("data"), P(), P("data")), out_specs=P("data"))
+    found = jax.jit(read)(x, ids, words if packed else lengths)
+    expected = x.at[1, 32:].set(0)
+    np.testing.assert_array_equal(found, expected)
+
+
 @pytest.mark.parametrize(("queries", "keys"), [(128, 0), (0, 128)])
 def test_empty_splash_axes_have_no_output_or_gradient(queries, keys):
     q = jnp.ones((1, queries, 4, 64))
