@@ -512,7 +512,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     thread of its own (`compiling.attempted`: XLA's compile alone, which releases the GIL) so it compiles
     while this thread runs on. `attempting` takes it; the process's exit waits for it where it still runs,
     saying so (`dew._coordination.finish_at_exit`), so a run refused or stopped before taking it exits once
-    the compile ends, never through a compile XLA's exit tears down under it."""
+    the compile ends, never through a compile XLA's exit tears down under it. A program a block hands
+    compiled (`taking`: a file of programs compiled ahead) is that executable, its thread none."""
     from dew.nn.kernels.templates import compiling
 
     pallas_backends_imported()
@@ -522,6 +523,13 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
                               else (program.trace(*args, **kwargs), None, {}))
     lowered = traced.lower()
     attempt: Future = compiling.Behind()
+    abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
+    offline = compiling.offline(compiling.devices_of(lowered) or ())
+    policy = compiler_policy(compiling.overrides(lowered, None))
+    if (ahead := taken(lowered, program.options if isinstance(program, OuterProgram) else None)) is not None:
+        attempt.set_running_or_notify_cancel()
+        attempt.set_result(compiling.Attempt(ahead()))
+        return Compiling(program, abstract, lowered, attempt, offline, policy, refused=refused, reads=reads)
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
 
@@ -551,9 +559,6 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     thread = threading.Thread(target=attempted, name="dew-compile-ahead", daemon=True)
     withdraw = finish_at_exit(thread, said)
     thread.start()
-    abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
-    offline = compiling.offline(compiling.devices_of(lowered) or ())
-    policy = compiler_policy(compiling.overrides(lowered, None))
     return Compiling(program, abstract, lowered, attempt, offline, policy, refused=refused, reads=reads)
 
 

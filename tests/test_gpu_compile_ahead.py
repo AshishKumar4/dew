@@ -133,6 +133,7 @@ import tempfile
 from test_compile_ahead import BATCH, PREVIEW, SEQ_LEN, VOCAB, fine_tune, previewing_fit
 from token_support import token_rows
 
+from dew.checkpoints import Checkpoints, Keep
 from dew.data import Memory
 from dew.training import Inspection, LocalTracker, MeshSpec
 from dew.nn.kernels.generation import compile_only_gpus
@@ -146,9 +147,10 @@ with chosen(attention="xla"):
     # Planned at the loading run's share (argv[5]), which its pool takes of the GPU's memory.
     target = MeshSpec().build(compile_only_gpus(generation, 1, memory, multiprocessors=multiprocessors,
                                                 share=float(sys.argv[5])))
-    # A tracker its previews go to, as the run's.
+    # A tracker its previews go to and a store its saves write to, as the run's.
     trainer = fine_tune(target, split=2, inspection=Inspection(every=2), dtype="bfloat16", samples=PREVIEW,
-                        tracker=LocalTracker(tempfile.mkdtemp()))
+                        tracker=LocalTracker(tempfile.mkdtemp()),
+                        checkpoints=Checkpoints(tempfile.mkdtemp(), keep=Keep(ranked=False)))
     batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
     validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
     compile_ahead(trainer, batch, fit=previewing_fit(validation)).save(path)
@@ -350,6 +352,15 @@ def environment_of(tmp_path: Path) -> dict[str, str]:
     return {**os.environ, "PYTHONPATH": paths}
 
 
+def cold(environment: dict[str, str], cache: Path) -> dict[str, str]:
+    """`environment` with a compilation cache of its own at `cache`, empty: a run handed its programs compiled
+    ahead compiles every other it runs, as a fresh node would, so a program its file does not hand is a
+    compile it counts (`Program.built`, `compiled_in`), where an earlier process's cache served it unseen
+    (row 20319)."""
+    cache.mkdir()
+    return {**environment, "JAX_COMPILATION_CACHE_DIR": str(cache)}
+
+
 def computing_otherwise(environment: dict[str, str]) -> dict[str, str]:
     """`environment` with `COMPUTING` among its XLA flags."""
     return {**environment, "XLA_FLAGS": f"{environment.get('XLA_FLAGS', '')} {COMPUTING}".strip()}
@@ -394,11 +405,11 @@ def test_programs_built_with_no_gpu_run_on_this_gpu_with_nothing_compiled_bit_fo
                     str(tmp_path / "arguments.pkl"), str(tmp_path / "here.pkl")], env=environment, check=True)
     here = pickle.loads((tmp_path / "here.pkl").read_bytes())
     subprocess.run(build, env=deviceless, check=True)
-    # Loaded and run in a fresh process whose compilers' dumps must stay empty; refused in one whose XLA
-    # computes otherwise.
+    # Loaded and run in a fresh process over an empty cache (`cold`) whose compilers' dumps must stay empty;
+    # refused in one whose XLA computes otherwise.
     run = [sys.executable, str(tmp_path / "run.py"), str(tmp_path / "programs.dew-aot"),
            str(tmp_path / "arguments.pkl"), str(tmp_path / "outputs.pkl")]
-    subprocess.run(run, env=dumps(tmp_path / "dumps", environment), check=True)
+    subprocess.run(run, env=dumps(tmp_path / "dumps", cold(environment, tmp_path / "run-cache")), check=True)
     assert compiled_in(tmp_path / "dumps") == []
     subprocess.run([sys.executable, str(tmp_path / "refused.py"), str(tmp_path / "programs.dew-aot")],
                    env=computing_otherwise(environment), check=True)
@@ -413,15 +424,16 @@ def test_a_run_compiled_ahead_for_this_gpu_compiles_nothing_on_it_and_is_refused
     """A run handed its step compiled ahead for this GPU where no GPU is visible, two microbatches a step and
     sampled every second step, trains eight steps, evaluated, previewed and saved every third, in a fresh
     process compiling nothing on the GPU: its start, its window's allocation, its split step's whole, its
-    counters, its latest sample, its log's copies, its logged tokens' sum, its evaluations' keys, loss, sums
-    and reduction and its previews' sampling (the evaluation warm-up's one program list,
-    `evaluation.warmed_ahead`, T83) were compiled with the step (`AheadOfTime.starts`; row 4752), and its
-    bf16 compute's narrow copies, which it makes, were too (row 4777); the evaluation warm-up starts past its
-    first step's result. A fresh process resuming it from its sixth step's save reads its cursor and its rung
-    there and ends on the same weights, bit for bit. The run compiling its own programs (`plain`) compiles its
-    evaluations' and previews' on the warm-up's thread beside training: past its second step its own thread
-    compiles nothing, the evaluating steps' none. A fresh process whose XLA computes otherwise is refused that
-    step by the trainer's loader: the one rule every loader holds (row 3606)."""
+    counters, its latest sample, its log's copies, its logged tokens' sum, its saves' check and cut, its
+    evaluations' keys, loss, sums and reduction and its previews' sampling (the evaluation warm-up's one
+    program list, `evaluation.warmed_ahead`, T83) were compiled with the step (`AheadOfTime.starts`; row
+    4752), and its bf16 compute's narrow copies, which it makes, were too (row 4777); the evaluation warm-up
+    starts past its first step's result. A fresh process resuming it from its sixth step's save reads its
+    cursor and its rung there and ends on the same weights, bit for bit. The run compiling its own programs
+    (`plain`) compiles its saves' and later logs' as its first step ends and its evaluations' and previews'
+    on the warm-up's thread beside training: past its second step its own thread compiles nothing, the
+    evaluating steps' none. A fresh process whose XLA computes otherwise is refused that step by the
+    trainer's loader: the one rule every loader holds (row 3606)."""
     own = BuildTarget.of(jax.devices()[:1])
     for name, text in (("quiet_build.py", QUIET_BUILD), ("fine_tune.py", FINE_TUNE),
                        ("refused.py", TRAIN_REFUSED)):
@@ -439,7 +451,8 @@ def test_a_run_compiled_ahead_for_this_gpu_compiles_nothing_on_it_and_is_refused
     arms = {}
     for arm in ("ahead", "resumed", "plain"):
         subprocess.run([sys.executable, str(tmp_path / "fine_tune.py"), arm, str(tmp_path),
-                        str(tmp_path / "step.dew-aot")], env=environment, check=True)
+                        str(tmp_path / "step.dew-aot")], env=cold(environment, tmp_path / f"{arm}-cache"),
+                       check=True)
         arms[arm] = json.loads((tmp_path / f"{arm}.json").read_text())
     ahead, resumed, plain = arms["ahead"], arms["resumed"], arms["plain"]
     # The run handed its programs compiled ahead, and the one resuming it from its sixth step's save, compile
@@ -477,7 +490,7 @@ def test_a_sampled_run_compiled_ahead_for_this_gpu_compiles_none_of_its_counts_o
              str(pool_share())]
     subprocess.run(build, env={**environment, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"}, check=True)
     subprocess.run([sys.executable, str(tmp_path / "sampled.py"), str(tmp_path / "step.dew-aot")],
-                   env=environment, check=True)
+                   env=cold(environment, tmp_path / "run-cache"), check=True)
 
 
 PICKS_READ = """
@@ -631,9 +644,11 @@ import sys
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels import norm_swiglu
+from dew.kernels import use
+from dew.nn.kernels import recurrence_selective
 from dew.nn.kernels.generation import compile_only_gpus, device_generation
 from dew.nn.kernels.templates import compiling, refusals, report
+from dew.nn.mixers.mamba import selective_scan
 
 stated = []
 compile_ = jax.stages.Lowered.compile
@@ -650,19 +665,19 @@ def recorded(lowered, compiler_options=None, *args, **kwargs):
 jax.stages.Lowered.compile = recorded
 device = jax.devices("gpu")[0] if sys.argv[1] == "here" else compile_only_gpus(device_generation())[0]
 placed = jax.sharding.NamedSharding(jax.sharding.Mesh([device], ("x",)), jax.sharding.PartitionSpec())
-x = jax.ShapeDtypeStruct((96, 256), jnp.bfloat16, sharding=placed)
-scale = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=placed)
+rows = jax.ShapeDtypeStruct((1, 64, 256), jnp.bfloat16, sharding=placed)
+rates = jax.ShapeDtypeStruct((256, 16), jnp.float32, sharding=placed)
+states = jax.ShapeDtypeStruct((1, 64, 16), jnp.bfloat16, sharding=placed)
+skip = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=placed)
 
 
-def plain(x, scale):
-    wide = x.astype(jnp.float32)
-    return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
+def scanned(x, dt, A, B, C, D):
+    return recurrence_selective.selective_scan(x, dt, A, B, C, D, None, None, portable=selective_scan)[0]
 
 
-# A Mosaic launch's certification: a row norm's warpgroup launch, its rows a power of two wide.
-with refusals.certifying(device):
-    jax.jit(lambda x, scale: norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False,
-                                                  after_cast=False, portable=plain)).lower(x, scale)
+# A Mosaic launch's certification: the recurrence template's selective scan, two warpgroups of channels.
+with refusals.certifying(device), use(selective_scan="mosaic_gpu"):
+    jax.jit(scanned).lower(rows, rows, rates, states, states, skip)
 # Each distinct set of options a certification compiled under.
 print(json.dumps(sorted({json.dumps(each, sort_keys=True) for each in stated})))
 """
@@ -678,7 +693,10 @@ def test_a_certification_compiles_alike_on_this_gpu_and_a_compile_only_one_of_it
     in a process of its own: in one, the second reads the first's certification, keyed by its generation
     alone, and compiles none (row 9608). Each reads and writes a compilation cache of its own too, beside
     which its verdicts are stored (`verdict_store.store_verdict`, by generation, `report.verdict_target`): in
-    one they share, the second reads the first's verdict and compiles nothing to compare (row 10104)."""
+    one they share, the second reads the first's verdict and compiles nothing to compare (row 10104). The
+    launch is the recurrence template's selective scan, the last Mosaic launch Dew certifies since the row
+    norm's went (#8531): once the recurrence templates go, no Mosaic launch certifies, and this test goes
+    with report's Mosaic certification."""
     (tmp_path / "certified.py").write_text(CERTIFIED)
     environment = environment_of(tmp_path)
 

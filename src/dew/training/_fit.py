@@ -737,8 +737,8 @@ class FitRun:
     its last update asks again, resolved at the step the run ends on (`Trainer._wind_down`), branches there
     once, a resume's pending branch there among them."""
     warmed: JSON = None
-    """The last rung a warm of its scoring programs was asked at (`Trainer._warmed`), beside training or
-    not."""
+    """The last rung the programs past the run's first steps were warmed at (`Trainer._warmed`): its saves'
+    and logs' on the loop, its scoring programs beside training or not."""
     scoring: tuple[JSON, frozenset[str]] | None = None
     """The last rung whose scoring programs a warm beside training (`Evaluator.warmed`) or an evaluation
     compiled, and the suites they score: an evaluation of others, or at another rung, compiles its own on the

@@ -617,7 +617,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                     # Retain the first report's shapes just until we have an actual second batch.
                     prepare = functools.partial(_compile_scores, objective, variables, (device,), context,
                                                 mesh, loss, evaluating, score_key, prior=first, start=scored)
-                    built = _admitting(mesh, f"{split} evaluation's programs compiled at batch {scored}",
+                    built = admitting(mesh, f"{split} evaluation's programs compiled at batch {scored}",
                                        prepare)
                     first = built if not scored else None
             if evaluating or loss:
@@ -893,11 +893,11 @@ def _microbatch_shapes(batches: list[Batch], rows: int | None) -> list[Batch]:
 def _answering(mesh: Mesh) -> None:
     """Every device of `mesh` sums a word of its own with the others' and the sum is read back: what a
     device whose context a failure broke, or a broken collective between them, cannot do. Its program is
-    admitted to the pool's communicators before it runs (`_admitting`), as every evaluation's is."""
+    admitted to the pool's communicators before it runs (`admitting`), as every evaluation's is."""
     import jax.numpy as jnp
 
     placed, summed = NamedSharding(mesh, P(mesh.axis_names)), program(jnp.sum)
-    _admitting(mesh, "devices answering past a failed evaluation", lambda: summed.executable(
+    admitting(mesh, "devices answering past a failed evaluation", lambda: summed.executable(
         jax.ShapeDtypeStruct((mesh.size,), np.float32, sharding=placed)))
 
     def answered() -> None:
@@ -923,8 +923,9 @@ def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate
     return totals, passes
 
 
-def _admitting[T](mesh: Mesh, phase: str, prepare: Callable[[], T]) -> T:
-    """Share any compilation or admission failure before running a collective."""
+def admitting[T](mesh: Mesh, phase: str, prepare: Callable[[], T]) -> T:
+    """`prepare()`'s programs compiled over the shapes it hands them (`collecting`), each admitted to a pool's
+    communicators, any compilation or admission failure shared before running a collective."""
     from dew.communicators import admit_pool_program
 
     def admit():
@@ -1455,7 +1456,7 @@ class Evaluator[L, E]:
                batches: Mapping[str, list[Batch]]) -> None:
         """`warm` at `rung`, which the run then holds its warmed suites' programs compiled at
         (`FitRun.scored_compiled`), and
-        whose failure (its compile's or admission's, agreed on every process as `_admitting`
+        whose failure (its compile's or admission's, agreed on every process as `admitting`
         agrees it) the run trains past where `survives` says so, as a midway evaluation's (`midway`): kept
         for the run's next wait for its evaluations (`FitRun.wait_for_evaluation`), which says it on every
         process past the devices' answer (`_survived`), the evaluation then compiling its programs itself.
@@ -1529,7 +1530,7 @@ class Evaluator[L, E]:
         """Compile an admitted pass over its batches' shapes, beside training (`Trainer._warmed`). A pool
         confirms every local program before any rank runs it."""
         with region("evaluate"):
-            _admitting(self.mesh, "evaluation admission", lambda: self.warmed_ahead(
+            admitting(self.mesh, "evaluation admission", lambda: self.warmed_ahead(
                 plan, state, shardings, links, batches=batches))
         noted_outside(self.mesh, "the evaluations' programs warmed")
 

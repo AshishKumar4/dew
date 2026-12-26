@@ -89,19 +89,17 @@ class _Making(threading.local):
 
 _MAKING = _Making()
 
-type Handed = Callable[[Sequence[Device]], Mapping[str, Callable[[], jax.stages.Compiled]]]
-"""The probes a file of programs compiled ahead hands a process's GPUs, each loaded by its fingerprint on its
-GPU (`hand_probes`)."""
-
-_HANDED: list[Handed] = []
-"""What files of programs compiled ahead hand this process of the runtime's probes (`hand_probes`)."""
+_HANDED: dict[str, Callable[[], jax.stages.Compiled]] = {}
+"""The runtime's probes files of programs compiled ahead handed this process (`hand_probes`), each a load of
+one onto its GPU by its fingerprint there."""
 
 
-def hand_probes(handed: Handed) -> None:
-    """Take the probes `handed` names for a process's GPUs (each a loaded program, by its fingerprint on its
-    GPU: `dew.nn.kernels.options.placed`) in place of compiling them (`runtime_started`): a file of programs
-    compiled ahead hands the ones built with it (`dew.training.ahead.probes_handed`)."""
-    _HANDED.append(handed)
+def hand_probes(handed: Mapping[str, Callable[[], jax.stages.Compiled]]) -> None:
+    """Take the probes `handed` names for this process's GPUs (each a load of a program, by its fingerprint on
+    its GPU: `dew.nn.kernels.options.placed`) in place of compiling them (`runtime_started`): a file of
+    programs compiled ahead hands the ones built with it (`dew.training.ahead.probes_handed`), a file loaded
+    again the same ones, which replace those it handed before."""
+    _HANDED.update(handed)
 
 
 RuntimeProbe = Callable[[str, "Device", str], tuple["jax.stages.Compiled", tuple["jax.Array", ...]]]
@@ -282,8 +280,7 @@ def runtime_started(devices: Sequence[Device],
         # Each probe is one GPU's program, never its caller's: a caller compiling under a mesh of its own
         # (`jax.set_mesh`, a scoring server's) holds devices a program placed on one GPU does not match. A
         # probe a file of programs compiled ahead handed (`hand_probes`) runs as that file built it.
-        handed = {key: load for hands in _HANDED for key, load in hands(gpus).items()}
-        with jax.set_mesh(None), taking(handed):
+        with jax.set_mesh(None), taking(dict(_HANDED)):
             for device in gpus:
                 made = _MADE.setdefault(device.id, set())
                 for call in sorted(wanted - made):

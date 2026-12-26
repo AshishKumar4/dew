@@ -38,6 +38,7 @@ from jax.sharding import Mesh
 from dew import _builds, _cache, _code, _facts, _records, _stated
 from dew._facts import Facts
 from dew._files import is_uri
+from dew._pool import XLA_GPU_PLATFORMS
 from dew._stated import HeldTraceback, Unestablished
 from dew.telemetry.compiles import Took
 
@@ -430,10 +431,12 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
     (`OuterProgram.key_of`) and the code that traces it: Dew's whole package and the releases it runs on. A
     call on this process's own devices is one with another process's on its own, as each process of a run may
     serve by itself. Unnamed (`Restart.key`), and lowered as it is traced, where a value of the call's is the
-    user's own code, or one no statement names; for one that a mesh over several places and nothing of its own
-    does, which names no process it runs on; for another target than this process's own; and where JAX reads a
-    program's executables over several processes unagreed. Named and kept nowhere (`Restart.kept`) where JAX
-    keeps no executables here either, or in a run that `measured` the launches of its traces."""
+    user's own code, or one no statement names; for one that a mesh over several places and nothing of its
+    own does, which names no process it runs on; and where JAX reads a program's executables over several
+    processes unagreed. Named and kept nowhere (`Restart.kept`) where JAX keeps no executables here either,
+    in a run that `measured` the launches of its traces, and for another target than this process's own
+    (`generation.assumption`: a build compiled ahead for it), which lowers through the export that target's
+    process lowers, so the program a file hands it is the very module it looks for."""
     from .options import compiler_policy, unlaid
 
     _, dynamic, named = program._arguments(args, kwargs)
@@ -454,11 +457,8 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
     if not alone:
         with contextlib.suppress(Unestablished):
             alike.append(_static(program, args, kwargs, here=False))
-    restart = Restart(
-        program, args, kwargs, processes, jax.export.default_export_platform()
-        if first.platform == jax.default_backend() else first.platform, _digest(alike))
-    if (unplaced or generation.assumption() is not None or not (alone or _agreeing(processes))
-            or (releases := _releases()) is None):
+    restart = Restart(program, args, kwargs, processes, _exported_on(first), _digest(alike))
+    if unplaced or not (alone or _agreeing(processes)) or (releases := _releases()) is None:
         return restart
     try:
         call = _stated.stated(
@@ -471,9 +471,19 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
         _log.info("%s is traced again by each process: %s", program.called, str(unstated))
         return restart
     return dataclasses.replace(
-        restart, kept=None if measured else kept_here(),
+        restart, kept=None if measured or generation.assumption() is not None else kept_here(),
         key=_digest(call, _code.whole_digest(), releases, generation.target_key(),
                     os.environ.get("XLA_FLAGS", "")))
+
+
+def _exported_on(device) -> str:
+    """The platform JAX's export names `device`'s by: this process's own backend's as JAX exports it
+    (`default_export_platform`), and a compile-only GPU's CUDA, the topology every one is
+    (`generation.compile_only_gpus`), whose devices say `gpu`, a name JAX lowers for only where its backend
+    is present."""
+    if device.platform == jax.default_backend():
+        return jax.export.default_export_platform()
+    return "cuda" if device.platform in XLA_GPU_PLATFORMS else device.platform
 
 
 class _Held(NamedTuple):
