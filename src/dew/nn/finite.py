@@ -94,7 +94,7 @@ def finite_flags(leaves: Sequence[jax.Array]) -> list[bool]:
     read by the processes that hold it, and every process takes their verdicts in one round, so each answers
     alike (row 10780: each rank read each stage's scalar, those outside a stage holding none of it). Over
     leaves' shapes where programs are collected (`options.collecting`: a run's warm-up, a build compiled
-    ahead) its programs compile and every flag reads true."""
+    ahead) its programs compile and every flag is true, no process asked."""
     groups: dict[tuple, list[int]] = {}
     for index, leaf in enumerate(leaves):
         sharding = leaf.sharding
@@ -113,6 +113,9 @@ def finite_flags(leaves: Sequence[jax.Array]) -> list[bool]:
             read.append([True] * len(members) if _held_flag(program(all_finite)(held)) else
                         [_held_flag(finite) for finite in program(_finite_each)(held)])
     flags: list[bool] = [True] * len(leaves)
+    if collected():
+        # Its programs compiled over the leaves' shapes: nothing read, so nothing taken from the holders.
+        return flags
     for members, held in zip(groups.values(), read_by_holders(read, [devices for devices, _ in groups]),
                              strict=True):
         for index, finite in zip(members, held, strict=True):

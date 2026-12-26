@@ -1379,12 +1379,15 @@ def probes_built(device, programs: Iterable[jax.stages.Compiled]) -> dict[str, E
 
 def probes_handed(probes: Mapping[str, Executable], target: BuildTarget) -> None:
     """`probes` (`probes_built`) handed to this process's runtime probes (`runtime_calls.hand_probes`): each
-    loaded onto the one GPU a probe runs on, by its fingerprint there (`options.placed`), where that GPU is
-    one of `target`'s (`BuildTarget.differences` of it none); none on another's, whose probes compile."""
+    loaded onto the one GPU a probe runs on, its GPU backend's whichever backend is the default, by its
+    fingerprint there (`options.placed`), where that GPU is one of `target`'s (`BuildTarget.differences` of
+    it none); none on another's, whose probes compile."""
     one = dataclasses.replace(target, devices=1)
+    gpus = [device for name, backend in backends().items() if name in XLA_GPU_PLATFORMS
+            for device in backend.local_devices()]
     hand_probes({options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
-                 for device in jax.local_devices() if device.platform == "gpu"
-                 and not one.differences(BuildTarget.of([device])) for digest, probe in probes.items()})
+                 for device in gpus if not one.differences(BuildTarget.of([device]))
+                 for digest, probe in probes.items()})
 
 
 class Compile(Protocol):
