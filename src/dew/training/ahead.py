@@ -53,7 +53,6 @@ import logging
 import os
 import pickle
 import platform
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
@@ -71,6 +70,7 @@ from jax.extend.backend import backends
 from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
+from dew.runtime_calls import hand_probes, probes_compiled
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
@@ -103,7 +103,7 @@ from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
 from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.sharding import Link
-from dew.telemetry.compiles import Ledger, measured
+from dew.telemetry.compiles import DUMP_FLAGS, Ledger, measured
 from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
 from dew.training.memory import unlimited
@@ -388,6 +388,10 @@ class AheadOfTime:
     """Whether an executable leaves a choice to runtime that a native compile would fix."""
     starts: dict[str, Executable] = dataclasses.field(default_factory=dict)
     """Supporting programs keyed by their lowered computation, signature and compiler options."""
+    probes: dict[str, Executable] | None = None
+    """The runtime's probes of a GPU of its target, by their fingerprints (`probes_built`): what its run takes
+    in place of compiling each as it readies (`dew._process.ready_process`) and admits its programs; None
+    for a file saved before they were built with it, or a target the runtime probes none of."""
     pretrace_key: dict[str, JSON] | None = None
     """Validated pre-trace cache key (`rungs.step_digest` + topology + autotune digest + links + gathered
     threshold + plan rung) allowing a matching live run to load `executable` directly without re-tracing
@@ -546,6 +550,8 @@ class AheadOfTime:
                 _same_fields(path, companion, label)
                 companions.append(companion.executable)
         _current(path, "step", [step.executable, *companions])
+        if step.probes and step.built is not None:
+            probes_handed(step.probes, step.built)
         return step
 
     def loaded(self) -> jax.stages.Compiled:
@@ -741,8 +747,6 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
     }
 
 
-DUMP_FLAGS = ("--xla_dump", "--xla_gpu_dump")
-"""XLA_FLAGS that decide whether and what XLA dumps, which `dumps` sets for a run alone."""
 PHASE_FLAGS = (*DUMP_FLAGS, "--xla_gpu_load_autotune_results",
                "--xla_gpu_require_complete_aot_autotune_results", "--xla_gpu_per_fusion_autotune_cache_dir")
 """XLA_FLAGS of one phase's own (where a run dumps, what a build loads), which compute nothing a program
@@ -1051,6 +1055,10 @@ class AheadPrograms:
     """Format version of `kept`'s `options.placed` keys (`_BINDING_VERSION` for `keeping().save()`,
     `None` for named `compile_programs` archives). Refused at load if missing or mismatched on a keyed
     archive so pre-cutover archives never silently miss every lookup (row 19163)."""
+    probes: dict[str, Executable] | None = None
+    """The runtime's probes of a GPU of their target, by their fingerprints (`probes_built`), which their
+    load takes in place of compiling each as it admits them; None for programs kept (`keeping`), or a file
+    saved before they were built with it."""
 
     def save(self, path: str | Path) -> None:
         """Write the programs to `path`, for `load` in a process of their target."""
@@ -1067,6 +1075,8 @@ class AheadPrograms:
             )
         _current(path, "programs", [*programs.programs.values(),
                                     *(each.executable for each in (programs.kept or {}).values())])
+        if programs.probes:
+            probes_handed(programs.probes, programs.target)
         return programs
 
     def loaded(self) -> dict[str, jax.stages.Compiled]:
@@ -1091,7 +1101,7 @@ class AheadPrograms:
         return {name: program.loaded(devices) for name, program in self.programs.items()}
 
 
-_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "own"})
+_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "own", "probes"})
 """Optional cache-only `AheadOfTime` fields added after initial release; prior artifacts migrate cleanly with
 defaults (`None`, `()`, `False`) so they still reach trace-and-fingerprint admission (row 18795). A step that
 ran its commit apart was never saved before one could say so (`AheadOfTime.commit`), nor one its own run
@@ -1140,14 +1150,15 @@ def _saved[Saved: (AheadOfTime, AheadPrograms)](whole: bytes, path: str | Path, 
     if isinstance(loaded, AheadPrograms) and kind is AheadPrograms:
         held = set(vars(loaded))
         known = {field.name for field in dataclasses.fields(AheadPrograms)}
-        if not (held - known) and (known - held) == {"kept_binding_version"}:
-            if loaded.kept is not None:
+        missing = known - held
+        if not (held - known) and missing and missing <= {"kept_binding_version", "probes"}:
+            if "kept_binding_version" in missing and loaded.kept is not None:
                 raise ValueError(
                     f"{path} holds kept programs saved with pre-cutover binding keys "
                     f"(expected binding format v{_BINDING_VERSION}): "
                     "rebuild and save them again with keeping()"
                 )
-            rebuilt = kind(**{**vars(loaded), "kept_binding_version": None})
+            rebuilt = kind(**{**vars(loaded), **dict.fromkeys(missing)})
             _same_fields(path, rebuilt, what)
             return rebuilt
     _same_fields(path, loaded, what)
@@ -1349,6 +1360,34 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         yield programs
 
 
+def probes_built(device) -> dict[str, Executable] | None:
+    """The runtime's probes of a GPU of `device`'s target (`runtime_calls.probes_compiled`: every library
+    call's, as a process readies), compiled over their operands' shapes on that compile-only GPU and run
+    nowhere, by their fingerprints: what a run of programs compiled ahead takes in place of compiling each
+    as it readies and admits them (`probes_handed`). None for a device the runtime probes none of
+    (`runtime_started`: XLA's GPUs alone)."""
+    if device.platform != "gpu":
+        return None
+    with collecting() as collected:
+        probes_compiled(device)
+    return {digest: Executable.of(executable) for digest, executable in collected.items()}
+
+
+def probes_handed(probes: Mapping[str, Executable], target: BuildTarget) -> None:
+    """`probes` (`probes_built`) handed to this process's runtime probes (`runtime_calls.hand_probes`): each
+    loaded onto the one GPU a probe runs on, by its fingerprint there (`options.placed`), where that GPU is
+    one of `target`'s (`BuildTarget.differences` of it none); none on another's, whose probes compile."""
+    one = dataclasses.replace(target, devices=1)
+
+    def handed(devices: Sequence) -> dict[str, Callable[[], jax.stages.Compiled]]:
+        if not devices or one.differences(BuildTarget.of(devices[:1])):
+            return {}
+        return {options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
+                for digest, probe in probes.items() for device in devices}
+
+    hand_probes(handed)
+
+
 class Compile(Protocol):
     """A program's compile, as `compile_programs` makes each (`compiled`): `function` a program whose results
     it places (`out_shardings`), which `lower` lowers: Dew's compile point (`owned_program`), or `jax.jit`
@@ -1473,44 +1512,10 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     need = programs_need(gpus[0], [(executable.memory, 0, 0) for executable in built.values()])
     left = tuple(name for name, compiled in zip(programs, executables, strict=True)
                  if compiling.left_at_run(compiled))
+    # The runtime's probes beside them, which their load takes in place of compiling (none a memory's build).
+    probes = None if memory_only else probes_built(gpus[0])
     return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiler=compiler_of(gpus)),
-                         built, tuned=tuned, at_run=left)
-
-
-def dumps(directory: Path, environment: Mapping[str, str]) -> dict[str, str]:
-    """`environment` for a run whose every compile, in it or any process it starts from any directory, its
-    compilers write under `directory`: XLA's (`--xla_dump_to`, unfiltered, whatever the environment said of
-    XLA's dumping) and Mosaic GPU's own (`MOSAIC_GPU_DUMP_TO`, whose PTX-to-cubin compile writes
-    nothing of XLA's). A run of programs compiled ahead leaves both empty (`compiled_in`). Refused where
-    either cannot be written, as a compiler that cannot write its dump compiles on."""
-    root = directory.resolve()
-    for part in ("xla", "mosaic"):
-        (root / part).mkdir(parents=True, exist_ok=True)
-        if (root / part).is_symlink():
-            raise ValueError(f"{root / part} is a link, whose writes compiled_in would not read")
-        # A file written and removed, as a compiler's dump would be: a full or read-only filesystem refuses
-        # it.
-        with tempfile.NamedTemporaryFile(dir=root / part, prefix=".written-"):
-            pass
-    dumping = _xla_flags.appended(environment.get("XLA_FLAGS", ""), f"--xla_dump_to={root / 'xla'}",
-                                  dropping=lambda name: name.startswith(DUMP_FLAGS))
-    kept = {name: value for name, value in environment.items() if not name.startswith("MOSAIC_GPU_DUMP")}
-    return {**kept, "XLA_FLAGS": dumping, "MOSAIC_GPU_DUMP_TO": str(root / "mosaic")}
-
-
-def compiled_in(directory: Path) -> list[Path]:
-    """What the compilers of a run given `dumps(directory, ...)` wrote: none where nothing compiled. Refused
-    where `directory` is not one `dumps` made, or cannot be read, never read as empty."""
-    root = directory.resolve()
-    if linked := [part for part in ("xla", "mosaic") if (root / part).is_symlink()]:
-        raise ValueError(f"{root}'s {', '.join(linked)} dump directory is a link, whose writes go unread")
-    if missing := [part for part in ("xla", "mosaic") if not (root / part).is_dir()]:
-        raise FileNotFoundError(f"{root} holds no {', '.join(missing)} dump directory: dumps made none here")
-
-    def unreadable(error: OSError) -> None:
-        raise error
-
-    return sorted(Path(top) / name for top, _, names in os.walk(root, onerror=unreadable) for name in names)
+                         built, tuned=tuned, at_run=left, probes=probes)
 
 
 @contextlib.contextmanager
@@ -2266,7 +2271,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         refusals=refusals.refused_launches(), sampled=sampled, prepare=prepare,
         at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
         starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()},
-        pretrace_key=pretrace_key, copies=copies)
+        pretrace_key=pretrace_key, copies=copies, probes=probes_built(devices[0]))
 
 
 def _step_programs(planned: Planned, starts: Started, placed: TrainState

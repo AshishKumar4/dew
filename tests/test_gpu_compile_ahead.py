@@ -21,7 +21,8 @@ from jax.experimental import topologies
 from dew._devices import pool_share
 from dew.nn.kernels.generation import assumed
 from dew.nn.kernels.templates import refusals
-from dew.training.ahead import BuildTarget, compiled_in, dumps
+from dew.telemetry.compiles import compiled_in, dumps
+from dew.training.ahead import BuildTarget
 
 pytestmark = pytest.mark.gpu(reason="a program compiled ahead runs on the GPU it was built for")
 AT_RUN = ("a behavioral check of programs compiled ahead, built and loaded by processes of its own on this "

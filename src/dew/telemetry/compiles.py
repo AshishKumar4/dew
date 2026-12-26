@@ -5,15 +5,18 @@ programs alone (`executable_only`)."""
 import contextlib
 import contextvars
 import inspect
+import os
+import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import ClassVar, NamedTuple, Self
 
 import jax
 
-from dew import _cache
+from dew import _cache, _xla_flags
 from dew._records import scoped
 
 
@@ -343,7 +346,7 @@ def executable_only() -> Iterator[None]:
     JAX records it (`EVENTS`), and a loaded program (`dew.training.ahead.AheadPrograms.loaded`) runs: a GPU
     node measuring programs compiled ahead stops where one is missing (ledger 2716). JAX records an event as
     its step ends, so this stops a run, not the step itself; that no compile ran anywhere in a run, children
-    included, is its compilers' own dumps left empty (`dew.training.ahead.dumps`, `compiled_in`)."""
+    included, is its compilers' own dumps left empty (`dumps`, `compiled_in`)."""
     _listening()
     with _cache.enter_executable_only():
         yield
@@ -448,3 +451,54 @@ def measured(kind: str) -> Iterator[None]:
             for ledger in _open:
                 if isinstance(ledger, Costs):
                     ledger.heard(kind, seconds, {})
+
+
+DUMP_FLAGS = ("--xla_dump", "--xla_gpu_dump")
+"""XLA_FLAGS that decide whether and what XLA dumps, which `dumps` sets for a run alone."""
+
+
+def dumps(directory: Path, environment: Mapping[str, str]) -> dict[str, str]:
+    """`environment` for a run whose every compile, in it or any process it starts from any directory, its
+    compilers write under `directory`: XLA's (`--xla_dump_to`, unfiltered, whatever the environment said of
+    XLA's dumping) and Mosaic GPU's own (`MOSAIC_GPU_DUMP_TO`, whose PTX-to-cubin compile writes
+    nothing of XLA's). A run of programs compiled ahead leaves both empty (`compiled_in`). Refused where
+    either cannot be written, as a compiler that cannot write its dump compiles on."""
+    root = directory.resolve()
+    for part in ("xla", "mosaic"):
+        (root / part).mkdir(parents=True, exist_ok=True)
+        if (root / part).is_symlink():
+            raise ValueError(f"{root / part} is a link, whose writes compiled_in would not read")
+        # A file written and removed, as a compiler's dump would be: a full or read-only filesystem refuses
+        # it.
+        with tempfile.NamedTemporaryFile(dir=root / part, prefix=".written-"):
+            pass
+    dumping = _xla_flags.appended(environment.get("XLA_FLAGS", ""), f"--xla_dump_to={root / 'xla'}",
+                                  dropping=lambda name: name.startswith(DUMP_FLAGS))
+    kept = {name: value for name, value in environment.items() if not name.startswith("MOSAIC_GPU_DUMP")}
+    return {**kept, "XLA_FLAGS": dumping, "MOSAIC_GPU_DUMP_TO": str(root / "mosaic")}
+
+
+def compiled_in(directory: Path) -> list[Path]:
+    """What the compilers of a run given `dumps(directory, ...)` wrote of the modules they compiled: none
+    where nothing compiled. XLA writes each module it compiles before and after its passes
+    (`*.before_optimizations*`, `*.after_optimizations*`) beside the rest of its dump, and of an executable a
+    run loads compiled (one compiled ahead, one its persistent cache serves) the thunks alone; Mosaic GPU
+    writes only what it compiles. Refused where `directory` is not one `dumps` made, or cannot be read,
+    never read as empty."""
+    root = directory.resolve()
+    if linked := [part for part in ("xla", "mosaic") if (root / part).is_symlink()]:
+        raise ValueError(f"{root}'s {', '.join(linked)} dump directory is a link, whose writes go unread")
+    if missing := [part for part in ("xla", "mosaic") if not (root / part).is_dir()]:
+        raise FileNotFoundError(f"{root} holds no {', '.join(missing)} dump directory: dumps made none here")
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    written = [Path(top) / name for top, _, names in os.walk(root, onerror=unreadable) for name in names]
+    xla = root / "xla"
+    # XLA names each file of a module's dump `module_<id>.<name>.<what>`: a module compiled is one whose
+    # passes it wrote.
+    compiled = {path.name.split(".", 1)[0] for path in written if path.parent == xla
+                and (".before_optimizations" in path.name or ".after_optimizations" in path.name)}
+    return sorted(path for path in written
+                  if path.parent != xla or path.name.split(".", 1)[0] in compiled)
