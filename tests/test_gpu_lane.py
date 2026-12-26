@@ -154,14 +154,16 @@ def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_f
     gib = 2 ** 30
     for name in names:
         key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
-        record = {"key": None, "depends": [name], "peak": gib, "shares": 0, "pools": 0}
+        record = {"key": None, "depends": [name], "peak": gib, "shares": 0, "gpu_pools": 0}
         stored["/" + key] = json.dumps(record).encode()
     # The first file's runs are another GPU class's alone, its lane borrowing the most of them: a red one of
     # the larger peak, which records no arena, and a green one's arena.
     key = ci.record_key("3.12", ci.row("3.12", names[0], ""), ci.run_keys.device_class())
     record = json.loads(stored.pop("/" + key))
-    for held, measured in (("NVIDIA-H100-GenuineIntel-6-106", {"peak": 2 * gib, "arena": None}),
-                           ("NVIDIA-A100-GenuineIntel-6-106", {"arena": 10 * gib})):
+    for held, measured in (("NVIDIA-H100-GenuineIntel-6-106", {"peak": 2 * gib, "gpu_arena": None}),
+                           ("NVIDIA-A100-GenuineIntel-6-106", {"gpu_arena": 10 * gib}),
+                           # An older run's on two GPUs, its pools their sum.
+                           ("NVIDIA-B200-GenuineIntel-6-106", {"gpu_pools": None, "arena": 20 * gib})):
         stored["/" + ci.record_key("3.12", ci.row("3.12", names[0], ""), held)] = json.dumps(
             {**record, **measured}).encode()
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 25 * gib] for name in names}))
@@ -205,8 +207,8 @@ def test_a_lane_that_sees_two_gpus_gives_its_files_shares_of_the_one_with_less_m
     arena, peak = followed.gpu_memory()
     for name in names:
         key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
-        stored["/" + key] = json.dumps({"key": None, "depends": [name], "peak": peak, "shares": 0, "pools": 0,
-                                        "arena": arena}).encode()
+        stored["/" + key] = json.dumps({"key": None, "depends": [name], "peak": peak, "shares": 0,
+                                        "gpu_pools": 0, "gpu_arena": arena}).encode()
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 15 * gib] for name in names}))
     out = tmp_path / "verdict.json"
     assert ci.gpu_lane("3.12", names, out, cache="off", processes=2, deadline=600.0) == 0
@@ -263,7 +265,7 @@ def test_a_gpu_lane_runs_each_file_in_a_process_of_its_own_within_its_memory_sha
     for name, inputs in itertools.product([*names, "tests/test_spawner.py"], (None, common)):
         at = "/" + ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class(), inputs)
         stored[at] = json.dumps({"key": None, "depends": [name], "row": {}, "reads": [], "peak": 4 * 2 ** 30,
-                                 "shares": int(name == "tests/test_spawner.py"), "pools": 0}).encode()
+                                 "shares": int(name == "tests/test_spawner.py"), "gpu_pools": 0}).encode()
     # Their first green runs gone, as the bucket's expiry takes them, so the lane runs them again by these
     # measures rather than reusing those runs of exactly these inputs (a row keeps each green run's set).
     for at in [at for at in stored if "-sets/" in at or "-green/" in at]:
@@ -279,7 +281,7 @@ def test_a_gpu_lane_runs_each_file_in_a_process_of_its_own_within_its_memory_sha
     assert overlapping([*measured, ran("test_spawner")[-1]]) >= 2, "a followed spawner packs with the rest"
     gib, budget = 2 ** 30, 40 * 2 ** 30
     assert ci.gpu_needs({"depends": None, "peak": 4 * gib}, budget) == (budget, budget)
-    held = {"depends": [], "peak": 4 * gib, "shares": 2, "pools": gib}
+    held = {"depends": [], "peak": 4 * gib, "shares": 2, "gpu_pools": gib}
     assert ci.gpu_needs(held, budget) == (6 * gib, 19 * gib), "6 GiB, twice more for its children, and 1 GiB"
     assert ci.gpu_lane("3.12", [], out, cache="on", processes=4, deadline=600.0) == 0
     assert json.loads(out.read_text()) == {"rows": []}, "an empty lane runs nothing"
