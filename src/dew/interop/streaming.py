@@ -190,6 +190,13 @@ class HostArray(Protocol):
     def __array__(self, dtype=None, copy=None) -> np.ndarray: ...
 
 
+@runtime_checkable
+class _Slices(HostArray, Protocol):
+    """A bank that can give one expert before its host read."""
+
+    def __getitem__(self, index: int, /) -> HostArray: ...
+
+
 @dataclass(frozen=True)
 class WeightLayout:
     """Holds an existing source tensor's location and reversible storage layout.
@@ -257,7 +264,7 @@ class WeightLayout:
                 # Slice the expert where the leaf lives. One stacked leaf
                 # answers for E source tensors, so copying it to the host
                 # per tensor would move the whole stack E times.
-                if not hasattr(node, "__getitem__"):
+                if not isinstance(node, (jax.Array, np.ndarray, _Slices)):
                     node = np.asarray(node)  # A deferred transform may need its whole input.
                 if not node.shape or not 0 <= self.expert_index < node.shape[0]:
                     raise ValueError(

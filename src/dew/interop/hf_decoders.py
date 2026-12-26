@@ -1189,29 +1189,35 @@ def alias_groups(aliases: Collection[tuple[str, str]]) -> tuple[frozenset[str], 
     return tuple(set(groups.values()))
 
 
+@dataclasses.dataclass(frozen=True)
+class DecoderBinding:
+    """A native or verified decoder's weight map and the fields it reads."""
+
+    family: DecoderFamily
+    record: DecoderFields
+
+
 def validate_source_aliases(names: Collection[str], read: Callable[[str], Compared],
-                            config: Mapping[str, object], *, media: bool) -> tuple[tuple[str, str], ...]:
+                            config: Mapping[str, object], *,
+                            binding: DecoderBinding | WrapperFields | None) -> tuple[tuple[str, str], ...]:
     """Return the pairs of source tensor names that hold equal values.
 
     `read` decodes one tensor at a time in FP32, so no whole-checkpoint FP32
     copy is built. The pairs are checked before any narrowing cast, so a
     quantized weight and its unquantized copy can share one leaf instead of
-    rounding to different values. `media` is the loader's own reading of the
-    source as a media wrapper, its decoder under text_config, which a
-    registered family reading a nested config whole (Kimi K3) is not.
+    rounding to different values. Read spellings through the same decoder
+    binding as the load, including a decoder verified from parts.
     """
-    if config.get("model_type") == "diffusion_gemma":
+    if isinstance(binding, DecoderBinding):
+        tied = _tied_names(binding.family, binding.record, names)
+        return _text_aliases(names, read, binding.record, tied)
+    if binding is None:
         from dew.interop.diffusion_gemma import text_config
         text, _, aliases = _denoiser_sources(names, read, text_only=False)
         fields = translate_config(text_config(config))
-    elif media:
-        record = translate_wrapper_config(config)
-        sources, aliases = _wrapper_sources(names, read, record)
-        text, fields = sources["language_model"], record["text"]
     else:
-        fields = translate_config(config)
-        family = families()[_records.text(config.get("model_type"), "model_type")]
-        return _text_aliases(names, read, fields, _tied_names(family, fields, names))
+        sources, aliases = _wrapper_sources(names, read, binding)
+        text, fields = sources["language_model"], binding["text"]
     tied = _text_aliases(text, lambda name: read(text[name]), fields)
     return aliases + tuple((text[a], text[b]) for a, b in tied)
 

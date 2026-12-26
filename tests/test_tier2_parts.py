@@ -372,11 +372,15 @@ def test_a_model_of_known_parts_loads_natively_from_its_own_code(sources, tmp_pa
                                          "weight_block_size": [1, 32], "scale_fmt": "ue8m0"}
         (destination / "config.json").write_text(json.dumps(config))
         packed = Pretrained.load(destination, dtype="bfloat16", trust_remote_code=True, packed_weights=True)
-        exported = packed.export()
+        narrowed = Pretrained.load(destination, dtype="bfloat16", param_dtype="bfloat16",
+                                   trust_remote_code=True)
+        exported, rounded = packed.export(), narrowed.export()
         fused = [key for key in tensors if ".moe_experts." in key]
         assert fused
         for key in fused:
             np.testing.assert_array_equal(np.asarray(exported[key]), tensors[key], err_msg=key)
+            np.testing.assert_array_equal(np.asarray(rounded[key]), tensors[key].astype("bfloat16"),
+                                          err_msg=key)
 
 
 _LOADED = """

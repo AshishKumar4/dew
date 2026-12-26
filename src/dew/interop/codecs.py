@@ -416,9 +416,11 @@ def _mxfp8_bank(codes: Stored, exponents: Stored) -> PackedBank:
     shapes alone where the load reads no values."""
     from dew.nn.kernels.formats import MxFp8Bank
 
-    planes = codes, exponents.view(ml_dtypes.float8_e8m0fnu)
-    return MxFp8Bank(*(plane if unread.valued(plane) else jax.ShapeDtypeStruct(plane.shape, plane.dtype)
-                       for plane in planes))
+    scales = exponents.view(ml_dtypes.float8_e8m0fnu)
+    if unread.valued(codes) and unread.valued(scales):
+        return MxFp8Bank(codes, scales)
+    return jax.eval_shape(MxFp8Bank, jax.ShapeDtypeStruct(codes.shape, codes.dtype),
+                          jax.ShapeDtypeStruct(scales.shape, scales.dtype))
 
 
 def _mxfp8_weight(name: str, codes: Stored, exponents: Stored, rows: DecodedRows) -> PackedWeight:

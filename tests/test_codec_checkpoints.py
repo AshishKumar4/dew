@@ -518,7 +518,7 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
     from dew.interop.hf_decoders import expert_slots, translate_config
     from dew.interop.quantized_loads import packed_banks, with_banks
     from dew.interop.streaming import WeightLayout
-    from dew.interop.unread import Unread
+    from dew.interop.unread import Sliced, Unread
     from dew.nn.kernels.formats import MxFp8Bank
     from dew.quantization import QUANTIZATION, PackedDecode
 
@@ -554,7 +554,9 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
         packed = {"params": {"mlp": {"experts": {"up_proj": {"kernel": ExpertRows(bank, [])}}}}}
         for name, layout in zip(experts, layouts, strict=True):
             np.testing.assert_array_equal(layout.export(packed), codec.decode(stored, name))
-            np.testing.assert_array_equal(compared[name].rows(5, 9), codec.decode(stored, name)[5:9])
+            read = compared[name]
+            assert isinstance(read, Sliced)
+            np.testing.assert_array_equal(read.rows(5, 9), codec.decode(stored, name)[5:9])
         shapes = {name: Unread(held.shape, held.dtype) for name, held in stored.items()}
         _, abstract, _ = packed_banks(shapes, codec, slots=slots)
         assert {name: bank.shape for name, bank in abstract.items()} == dict.fromkeys(experts, (96, 64))
@@ -638,7 +640,7 @@ def test_a_packed_mxfp8_bank_exports_every_code_its_source_stores():
     float32's normals, under a middle one, one near float32's largest and the NaN byte: a bank served packed
     reaches the export (`quantization.deferred_packed`) as its source's own decode, bit for bit, so every code
     is written back as it was read."""
-    from dew.interop.codecs import inkling2_experts
+    from dew.interop.codecs import PackedWeight, inkling2_experts
     from dew.quantization import QUANTIZATION, deferred_packed
 
     exponents = np.asarray([0, 1, 9, 127, 246, 255], np.uint8)
@@ -646,7 +648,9 @@ def test_a_packed_mxfp8_bank_exports_every_code_its_source_stores():
     name = "model.layers.0.mlp.experts.w2_weight"
     stored = {name: codes.view(jnp.float8_e4m3fn),
               f"{name}_scale": np.repeat(exponents[:, None, None], 8, axis=1)}
-    bank = inkling2_experts().as_packed(stored, name).bank()
+    packed = inkling2_experts().as_packed(stored, name)
+    assert isinstance(packed, PackedWeight)
+    bank = packed.bank()
     held = deferred_packed({QUANTIZATION: {"experts": {"kernel": bank}}})["params"]["experts"]["kernel"]
     weight = np.asarray(held).swapaxes(-1, -2)
     np.testing.assert_array_equal(weight.view(np.uint32),
