@@ -1361,7 +1361,7 @@ def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too(
     assert taken == {("rime", None): 3}, taken
     emitted = sorted(call.name for call in kernel_calls(lowered) if call.kind == "rime")
     natives = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == "rime"]
-    # Narrow bf16 dense GEMMs on sm103 split K through FP32 sums plus a finish launch (`rime_gemm_s4_finish_`).
+    # Narrow bf16 dense GEMMs on sm103 split K through FP32 sums + finish (`rime_gemm_s4_finish_`).
     products = [binary for binary in natives if "_finish_" not in binary.kernel]
     assert (emitted == ["gemm", "gemm", "grouped_tgmm"] and len(products) == 3
             and all(binary.kernel.startswith(("rime_gemm_", "rime_tgmm_")) for binary in natives)), (
