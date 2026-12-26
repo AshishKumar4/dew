@@ -9,7 +9,7 @@ import numpy as np
 import optax
 import pytest
 from flax import linen as nn
-from model_support import attending, decoder
+from model_support import attending, decoder, live_buffers
 from serving_support import assert_same_draws
 
 from dew.data.dataset import Loader
@@ -65,8 +65,7 @@ def test_decoding_fp32_masters_draws_what_a_bf16_storage_load_draws(family):
 
     def buffers() -> set:
         gc.collect()
-        return {(shard.device, shard.data.unsafe_buffer_pointer())
-                for array in jax.live_arrays() for shard in array.addressable_shards}
+        return set(live_buffers())
 
     masters, native = (Pretrained.load(FIXTURES / family, dtype="bfloat16",
                                        max_seq_len=32, **storage)

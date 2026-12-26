@@ -438,6 +438,25 @@ def test_a_phase_whose_program_plans_other_copies_counts_them_built_in_its_fit(m
     assert phased.plan["probes"][0]["headroom"] <= fresh.plan["probes"][0]["headroom"]
 
 
+def test_the_allocator_counts_no_buffer_of_an_array_deleted_while_it_is_read(monkeypatch):
+    """The allocator a memory test reads (`model_support.allocating`: every buffer placed on it counted by its
+    storage, gone once deleted) counts an array placed on it, and none of it where it is deleted between the
+    allocator's listing the live arrays and its reading their storage: a step on the main thread donating
+    its state while a later phase's plan reads the allocator beside it (`ahead`'s "dew-later-phases"), whose
+    read of the deleted array's storage raised (row 20324)."""
+    from model_support import allocating
+
+    device = jax.devices()[0]
+    allocating(monkeypatch, 1 << 30, 1 << 30)
+    held = jax.device_put(np.ones((256, 256), np.float32), device)
+    placed = device.memory_stats()["bytes_in_use"]
+    # The live arrays as the plan's thread lists them, then the step's donation of one before it reads it.
+    listed = jax.live_arrays()
+    held.delete()
+    monkeypatch.setattr(jax, "live_arrays", lambda: listed)
+    assert placed >= held.nbytes and device.memory_stats()["bytes_in_use"] == placed - held.nbytes
+
+
 def corpus(tag: int):
     """Thirty-two rows of 17 tokens, read on in batches of eight, each `tag`'s own."""
     from dew.data import Memory

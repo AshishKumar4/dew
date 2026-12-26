@@ -31,7 +31,7 @@ import pytest
 from affine_run import Replaying
 from flax import linen as nn
 from interop_support import assert_restores, extract_fixture, tiny_pipeline
-from model_support import assert_forwards_alike, attending, flat_tree
+from model_support import assert_forwards_alike, attending, flat_tree, live_buffers
 from reference_error import (
     as_given,
     assert_as_exact,
@@ -340,8 +340,7 @@ def retained_buffers() -> dict[tuple, int]:
     import gc
 
     gc.collect()
-    return {(shard.device, shard.data.unsafe_buffer_pointer()): shard.data.nbytes
-            for array in jax.live_arrays() for shard in array.addressable_shards}
+    return {buffer: data.nbytes for buffer, data in live_buffers().items()}
 
 
 ADAPTER_STORE_SEEDS = 8

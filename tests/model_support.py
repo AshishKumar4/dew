@@ -615,14 +615,32 @@ def kept_by_slot(cache) -> dict[tuple[str, ...], np.ndarray]:
     return kept
 
 
-def device_buffers(device) -> dict[int, int]:
-    """Each buffer the live arrays hold in `device`'s own memory, by its storage's address, with its bytes:
-    an array's views and copies of one buffer counted once, host-pinned shards none."""
-    import jax
+def live_buffers() -> dict[tuple, jax.Array]:
+    """Each buffer the process's live arrays hold, by its device and its storage's address, with the shard's
+    array holding it: an array's views and copies of one buffer counted once. A deleted array (donated to a
+    program, or deleted by its owner) holds none, and one deleted while it is read (a step donating it on
+    the main thread while a later phase's plan reads the allocator beside it, `ahead`'s "dew-later-phases")
+    holds none either: its address is read only while it holds its buffer."""
+    held = {}
+    for array in jax.live_arrays():
+        try:
+            read = {(shard.device, shard.data.unsafe_buffer_pointer()): shard.data
+                    for shard in array.addressable_shards}
+        except RuntimeError:
+            # Deleted since it was listed (its shards and storage refused alike, JAX's runtime errors among
+            # them): it holds no buffer. Any other array's failure is its own.
+            if not array.is_deleted():
+                raise
+            continue
+        held.update(read)
+    return held
 
-    return {shard.data.unsafe_buffer_pointer(): shard.data.nbytes
-            for array in jax.live_arrays() for shard in array.addressable_shards
-            if shard.device == device and shard.data.sharding.memory_kind in (None, "device")}
+
+def device_buffers(device) -> dict[int, int]:
+    """Each buffer the live arrays hold in `device`'s own memory (`live_buffers`), by its storage's address,
+    with its bytes: host-pinned shards none."""
+    return {address: data.nbytes for (held, address), data in live_buffers().items()
+            if held == device and data.sharding.memory_kind in (None, "device")}
 
 
 def allocating(monkeypatch, limit: int, pool: int, in_use: int = 0) -> None:
