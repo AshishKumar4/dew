@@ -284,6 +284,42 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
             assert executable is not None and op.remaining(bound) == relief
 
 
+@COMPILES_ON_CPU
+def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context():
+    import contextvars
+
+    from test_kernel_compile_registers import _shared_refusal
+
+    from dew import _records
+    from dew.nn.kernels import mamba_ssd, options, refusals, report
+
+    mesh = kc._device("sm90")
+    whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    args = tuple(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole) for shape in ((1, 256, 8), (8,)))
+    op = mamba_ssd.ChunkCumsum()
+    settings = {"chunk": 64, "exact_sums": False, "interpret": False}
+    opaque = contextvars.ContextVar("client")
+    contexts = iter((object(), object()))
+    refusal = _shared_refusal()
+
+    def constrained(lowered, compile_it):
+        if any(config == first for _, config in refusals._launches(lowered)):
+            raise refusal
+        return compile_it(lowered)
+
+    def step(dt, a):
+        with _records.scoped(opaque, next(contexts)):
+            return op(dt, a, None, **settings)
+
+    with kc.compiling_for("sm90", mesh), refusals.scope(), kc.certifying_aside_afresh(mesh.devices.flat[0]):
+        first = op.remaining(op.bind(*args, None, **settings))
+        with report.compiling_alone(constrained):
+            lowered = options.owned_program(step).lower(*args)
+        launched = refusals._launches(lowered)
+        assert launched and all(config != first for _, config in launched)
+        assert any(miss.config == first and miss.stepped for miss in refusals.misses())
+
+
 def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
     """A process whose OS refuses it a lowering worker (no memory, no process left): a launch offered to its
     workers is told not lowered there at once, so it is lowered here, never left waiting on a worker none will

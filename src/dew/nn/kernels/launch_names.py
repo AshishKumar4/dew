@@ -49,11 +49,8 @@ class _Pending:
     @functools.cached_property
     def shared_identity(self) -> str:
         """The selector identity compared both at compilation and at spill settlement."""
-        from dew.nn.kernels.options import KernelContext
-
-        if self.context is not None and self.caller.emitted is None:
-            return self.identity
-        return self.describe(KernelContext(self.caller.emitted or ""))
+        selector = self.caller.symbol
+        return self.identity if selector is self.caller else self.describe(selector)
 
     @functools.cached_property
     def signature(self) -> str:

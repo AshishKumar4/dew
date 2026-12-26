@@ -51,6 +51,7 @@ from dew.nn.kernels.refusals import (
     Launch,
     Miss,
     Refused,
+    _Certificate,
     _certification_name,
     _identity,
     _kept,
@@ -135,7 +136,7 @@ class _AsideLaunch:
     """What a lowering worker made of it (`lowering_workers.shipped`), which its lowering here reads."""
 
 
-def _submitted(aside: Aside, key: tuple, work: Callable[[], tuple[dict, str | None, bool]]) -> None:
+def _submitted(aside: Aside, key: _Certificate, work: Callable[[], tuple[dict, str | None, bool]]) -> None:
     """Run a replay or a launch for another target beside the trace of `aside`'s block. Carry the calling
     thread's JAX settings as well as its Python contexts. Nested launches certify inline so no worker has
     to wait for another slot in this pool."""
@@ -190,7 +191,7 @@ def _alone(each: _AsideLaunch) -> tuple[dict, str | None, bool]:
             lowered_launch(each.op, each.arguments, each.config, each.placement), each.device)
 
 
-def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], settlement: "_Settlement"
+def _settled_captures(aside: Aside, captured: list[tuple[_Certificate, _AsideLaunch]], settlement: _Settlement
                       ) -> frozenset[tuple]:
     """`_settled_aside`'s keeping of each of `captured`, in order, the keys of those refused."""
     refused = set()
@@ -210,20 +211,21 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
             with _GUARD:
                 scopes = tuple(each.reporting)
             kept = True
-            launch = Launch(key[0], type(each.op).__name__, each.config)
+            launch = Launch(key.identity, type(each.op).__name__, each.config, shared=key.launch[0])
             refused_kernels = spilled(spilling)
             for reporting in scopes:
                 # Refused in each scope its call was taken in, whatever scope drains it.
                 with _reported_in(reporting):
-                    _refused_launch(key[0], each.config, refused_kernels)
-                    kept = _offered_again(key[0], each) and kept
+                    _refused_launch(key.identity, each.config, refused_kernels)
+                    kept = _offered_again(key.identity, each) and kept
                 # Held by the settle (`settling`) until a retry, under its own context, steps past it (row
                 # 11786).
                 with _GUARD:
                     settlement.deferred.append((key, launch, spilling, reporting))
             # A trace afresh would take a kept one again (`keep_refusal`): none is asked for it.
             if not kept:
-                refused.add(key)
+                refused.add((key.launch, key.config))
+    settlement.refused.update(refused)
     return frozenset(refused)
 
 
@@ -237,7 +239,8 @@ def _offered_again(identity: str, each: _AsideLaunch) -> bool:
     return offered
 
 
-def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple[tuple, object] | None:
+def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable
+                    ) -> tuple[_Certificate, object] | None:
     """Keep certificates separate by program, configuration, device and portable context."""
     device = _certifying_device() if certifying_kind() is not None else None
     if device is None or arguments.arguments.get("interpret"):
@@ -245,17 +248,20 @@ def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable) -
     from dew.nn.kernels import options
 
     context = options.kernel_context()
-    identity = _identity(op, arguments, generation.gpu_target(), context=context)
-    return (identity, config, device.id, device.device_kind, context.portable), device
+    target, selector = generation.gpu_target(), context.symbol
+    identity = _identity(op, arguments, target, context=context)
+    shared = identity if selector is context else _identity(op, arguments, target, context=selector)
+    return _Certificate(identity, config, (shared, device.id, device.device_kind), context.portable), device
 
 
-def _stored_certification(op, arguments: "tokamax.BoundArguments", key: tuple, device) -> tuple:
+def _stored_certification(op, arguments: "tokamax.BoundArguments", key: _Certificate, device) -> tuple:
     """The key the launch certified as `key` keeps its verdict under for `device`'s generation, and that
     verdict where its store holds one (`verdict_store.stored_verdict`), else None."""
     from dew.nn.kernels import verdict_store
 
     target = verdict_target(device)
-    stored = _verdict_key(key[0], key[1], key[4], op_provenance(op, arguments.arguments), target)
+    stored = _verdict_key(key.identity, key.config, key.context, op_provenance(op, arguments.arguments),
+                           target)
     return stored, None if stored is None else verdict_store.stored_verdict(target, stored)
 
 
@@ -286,8 +292,11 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable, *,
     if verdict is not None:
         return _kept_certification(key, op, verdict, (), device, read=True)
 
-    # A refusal's next choice depends on its preceding verdict.
-    if aside is not None and not refusals_of(key[0]):
+    # A fresh local alias cannot read an earlier alias's verdict. Certify that tile
+    # inline so this trace can take relief immediately if its own binary spills too.
+    settlement = _SETTLING.get()
+    repeated = settlement is not None and (key.launch, config) in settlement.refused
+    if aside is not None and not repeated and not refusals_of(key.identity):
         placement = _certifying_placement(device)
         target = generation.gpu_target()
         sent = lowering_workers.shipped(op, arguments, config, target, placement, len(aside.pending) + 1)
@@ -318,12 +327,12 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable, *,
     return _result(key, op, device, stored, lowering.future)
 
 
-def _result(key: tuple, op, device, stored: str | None, future: Future) -> tuple["Binary", ...] | None:
+def _result(key: _Certificate, op, device, stored: str | None, future: Future) -> tuple[Binary, ...] | None:
     """Publish a completed certification under the launch key and, if compiled here, its IR key."""
     try:
         kernels, lowered_key, read = future.result()
     except jax.errors.JaxRuntimeError as error:
-        _uncertified_launch(key, op, key[1], error)
+        _uncertified_launch(key, op, key.config, error)
         return None
     unstored = (stored,) if read else (stored, lowered_key)
     return _kept_certification(key, op, kernels, unstored, device, read=read)
@@ -361,11 +370,11 @@ def _uncertified_launch(key: tuple, op, config: Hashable, error: Exception) -> N
         lowerings.withdrawn(key)
 
 
-def _kept_certification(key: tuple, op, kernels: dict, stored: tuple[str | None, ...], device, *,
+def _kept_certification(key: _Certificate, op, kernels: dict, stored: tuple[str | None, ...], device, *,
                         read: bool) -> tuple["Binary", ...]:
     """Publish a verdict once per process, preserving the first result of concurrent callers."""
     kernels = _published(verdict_target(device), stored, kernels)
-    found = Certification(type(op).__name__, key[1], kernels, read, device)
+    found = Certification(type(op).__name__, key.config, kernels, read, device)
     with _GUARD:
         if found.refused:
             _CERTIFIED[key] = found
@@ -386,7 +395,7 @@ def _published(target: str, keys: tuple[str | None, ...], measured: dict) -> dic
     return (refusing or held or [measured])[0]
 
 
-def _outcome(key: tuple, found: Certification) -> tuple["Binary", ...]:
+def _outcome(key: _Certificate, found: Certification) -> tuple["Binary", ...]:
     """Every passing verdict steps the current scope, including a concurrent publisher's."""
     refused = found.refused
     if not refused and (settlement := _SETTLING.get()) is not None and settlement.deferred:
@@ -559,7 +568,7 @@ def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | 
     return _launch_binaries(lowered, triton), key, False
 
 
-def _capture(aside: Aside, key: tuple, closed) -> None:
+def _capture(aside: Aside, key: _Certificate, closed) -> None:
     """The launch certified aside under `key` (`certified`), its call as its block's trace made it
     (`closed`, its `ClosedJaxpr`: at the operands' own abstract values, a shard's inside a shard_map),
     replayed and compiled on the block's pool (`replay.replayed`) on the mesh it was traced on
@@ -578,7 +587,7 @@ def _capture(aside: Aside, key: tuple, closed) -> None:
             aside.pending.pop(key, None)
             _UNCERTIFIED[key] = "its trace placed its operands on meshes of two shapes"
         return
-    name = _certification_name(type(each.op).__name__, key[0], each.config)
+    name = _certification_name(type(each.op).__name__, key.identity, each.config)
     def replayed_here() -> tuple[dict, str | None, bool]:
         with lowering_workers.awaited(each.shipped):
             return _assembled_launch(replayed(closed, each.placement._replace(mesh=mesh), name),
