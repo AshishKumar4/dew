@@ -469,13 +469,18 @@ class RowNorm(FieldHook):
     axes: LogicalAxes | None = None
     """The rows' logical axes, which its module's call places its kernel by and constrains its output to."""
 
+    def result_dtype(self, row_dtype) -> jnp.dtype:
+        """The rows' own dtype unless the norm declares one, independent of its scale's dtype."""
+        return jnp.dtype(row_dtype if self.dtype is None else self.dtype)
+
     def __call__(self, x: jax.Array, weight: jax.Array | None = None, *, inverse=None) -> jax.Array:
-        return _rms_body(x, weight, self.epsilon, self.dtype or x.dtype, self.scale_offset,
+        return _rms_body(x, weight, self.epsilon, self.result_dtype(x.dtype), self.scale_offset,
                          self.scale_after_cast, fp32_statistics=True, rounding=_cast_through, inverse=inverse)
 
     def whole(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
-        normed = rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
-                                fp32_statistics=True, implementation=self.implementation, axes=self.axes)
+        normed = rms_normalized(x, weight, self.epsilon, self.result_dtype(x.dtype), self.scale_offset,
+                                self.scale_after_cast, fp32_statistics=True,
+                                implementation=self.implementation, axes=self.axes)
         return normed if self.axes is None else constrain(normed, self.axes)
 
 

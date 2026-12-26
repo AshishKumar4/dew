@@ -553,7 +553,7 @@ def _rounds_before_weight(norm: "RowNorm", weighted: bool, dtype) -> bool:
     """Whether `norm`, `weighted`, rounds rows of `dtype` it normed to a dtype narrower than fp32 before
     weighing them (`RowNorm.scale_after_cast`), a cast Rime's prologue, which weighs them in fp32 and rounds
     once after its rotation (`composites.Prologue.applied`), does not take."""
-    return weighted and norm.scale_after_cast and jnp.dtype(norm.dtype or dtype).itemsize < 4
+    return weighted and norm.scale_after_cast and norm.result_dtype(dtype).itemsize < 4
 
 
 def yarn_inv_freq(head_dim: int, theta: float, yarn: YarnScaling, *,
