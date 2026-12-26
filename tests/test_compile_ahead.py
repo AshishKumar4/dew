@@ -223,7 +223,8 @@ def test_a_fit_compiled_ahead_that_saves_compiles_its_saves_programs_with_its_st
 def test_a_fit_compiling_its_own_programs_compiles_none_on_its_loop_past_its_second_step(tmp_path):
     """A fine-tune compiling its own programs, logged every second step, evaluated, previewed and saved every
     third (`previewing_fit`), compiles nothing on its loop's thread past its second step: its later logs'
-    token sum and its saves' check and cut compiled as its first step ended (`Trainer._warmed`), its
+    token counts taken from its step counters, its saves' check and cut compiled as its first step ended
+    (`Trainer._warmed`), its
     previews' placement of their weights beside its evaluations' programs on the warm-up's thread
     (`_packed_leaf`), as the GPU tier's fine-tune asks of its plain run."""
     import threading

@@ -1453,17 +1453,17 @@ def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats():
     assert size(2, "plain") - size(1, "plain") > threes[False] / 4
 
 
-def _reading_hybrid(blocks: int, *, shared: bool, dtype="float32", bound: int | None = None):
+def _reading_hybrid(blocks: int, *, shared: bool):
     """A 3:1 hybrid of `blocks` periods past its prelude's one (`HYBRID`), its loop's later passes reading
     their residuals a sub-block of a period at a time (`ResidualReads` of four layers, adapted reads by time
     shifting the anchor), its attention reading its own keys or, `shared`, its prelude's
-    (`kv_shared_layers`), a run of its layers holding `bound` at most (`bank_layers`)."""
+    (`kv_shared_layers`)."""
     reads = ResidualReads(4, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
                           adapter_rank=2)
     layers = 4 * (blocks + 1)
-    return tiny(num_layers=layers, dtype=dtype, kinds=DELTA_NETS, layer_types=HYBRID * (blocks + 1),
+    return tiny(num_layers=layers, dtype="float32", kinds=DELTA_NETS, layer_types=HYBRID * (blocks + 1),
                 kv_shared_layers=tuple(range(7, layers, 4)) if shared else None,
-                bank_layers=bound, loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
+                loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
 
 
 @attending("reference")
@@ -1480,53 +1480,56 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count():
         assert three - two < 3 * two / 40, (shared, two, three)
 
 
-def _reading_blocks(size: int, *types: str, dtype="float32", bound: int | None = None):
-    """A pass reading its residuals in blocks of `size` layers, one kind per block and at most `bound`
-    layers in any scan."""
+def _reading_blocks(size: int, *types: str):
+    """A pass reading its residuals in blocks of `size` layers, one kind per block."""
     reads = ResidualReads(size, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
                           adapter_rank=2)
     layers = tuple(kind for kind in types for _ in range(size))
-    return tiny(num_layers=len(layers), dtype=dtype, layer_types=layers, bank_layers=bound,
+    return tiny(num_layers=len(layers), dtype="float32", layer_types=layers,
                 kinds={"sliding_attention": {"window": 4}} if "sliding_attention" in types else {},
                 loop=Loop(3, layers=(0, len(layers)), step_norm=False, rule=reads))
 
 
 @attending("reference")
-@pytest.mark.parametrize("stack, bound, spanned", [
-    (functools.partial(_reading_hybrid, 2, shared=True), None, {2}),
-    (functools.partial(_reading_hybrid, 2, shared=True), 2, set()),
-    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), 6, {2}),
-    (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), None, {3}),
-    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), 6, {3}),
-    (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), 2, {2})],
-    ids=["one run", "runs of two layers", "runs of two sub-blocks", "a run beside one unlike",
+@pytest.mark.parametrize("stack, spans", [
+    (functools.partial(_reading_hybrid, 2, shared=True), {None: {2}, 2: set()}),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), {6: {2}}),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), {None: {3}}),
+    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), {6: {3}}),
+    (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), {2: {2}})],
+    ids=["hybrid", "runs of two sub-blocks", "a run beside one unlike",
          "two-layer periods", "one-layer periods"])
-def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(
-        stack, bound, spanned):
+def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(stack, spans):
     """A residual-read pass's sub-blocks run as one scan of their period (`_reading_hybrid`, its attention
-    reading its prelude's keys), as scans of as many as a run holds (`spanned`), beside a last sub-block of
+    reading its prelude's keys), as scans of as many as a run holds (`spans`), beside a last sub-block of
     other layers by itself, or, where a run holds two layers at most, each sub-block's like layers as runs of
     two: its logits and gradients are its passes' traced apart (check 1; its own keys' are held in
     tests/test_contracts_loops.py's spans). No scan of a step holds more layers than the bound, which the
     passes' own scans dropped (row 20399)."""
     from test_residual_reads import moved_reads
 
-    looped, ids = stack(bound=bound), jnp.zeros((2, 8), jnp.int32)
-    tree = jax.eval_shape(looped.init, jax.random.key(0), ids)
-    program = jax.make_jaxpr(lambda held: looped.apply(held, ids, train=True))(tree)
-    scans = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.scan_p]
-    assert {eqn.params["length"] for eqn in scans if _span_scan(eqn, reverse=False)} == spanned
-    # A sub-block's three like layers, more than a run of two holds.
-    assert bound != 2 or not any(eqn.params["length"] == 3 for eqn in scans)
-    given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
+    # Share the abstract tree and the float64 program. Each layout keeps its own draws and float32
+    # reference: the prelude's runs affect both initialization and the rounding of its gradients.
+    model, ids = stack(), jnp.zeros((2, 8), jnp.int32)
+    tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+    truth = _logits_and_gradients(model.clone(dtype=jnp.float64))
+    for bound, expected in spans.items():
+        looped = model.clone(bank_layers=bound)
+        program = jax.make_jaxpr(functools.partial(looped.apply, train=True))(tree, ids)
+        scans = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.scan_p]
+        assert {eqn.params["length"] for eqn in scans if _span_scan(eqn, reverse=False)} == expected
+        # The hybrid has three like layers per sub-block, more than a run of two holds.
+        assert bound != 2 or not any(eqn.params["length"] == 3 for eqn in scans)
+        given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
 
-    def draw(seed):
-        variables, ids, cotangent = given(seed)
-        return moved_reads(variables, seed), ids, cotangent
+        def draw(seed, given=given):
+            variables, tokens, cotangent = given(seed)
+            return moved_reads(variables, seed), tokens, cotangent
 
-    assert_as_exact(_logits_and_gradients(looped), dew_path(_logits_and_gradients(looped, train=False)), draw,
-                    "a residual-read pass's sub-blocks scanned and traced apart", seeds=UNROLLED_SEEDS,
-                    truth_fn=_logits_and_gradients(stack(dtype=jnp.float64)))
+        reference = dew_path(_logits_and_gradients(looped, train=False))
+        assert_as_exact(_logits_and_gradients(looped), reference, draw,
+                        f"a residual-read pass's sub-blocks scanned and traced apart, bank_layers={bound}",
+                        seeds=UNROLLED_SEEDS, truth_fn=truth)
 
 
 @pytest.mark.parametrize("rung, shared", [("full", False), ("saving", False), ("offloading", False),

@@ -679,6 +679,22 @@ def worded(bits: jax.Array, words: int) -> jax.Array:
     return bits[:, :words] if held > words else jnp.pad(bits, ((0, 0), (0, words - held), (0, 0)))
 
 
+def visibility_rows(*, segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None,
+                    block_groups=None, image_groups=None, key_valid=None, key_runs=None, places=None,
+                    query_slots=None) -> int:
+    """The batch shared by the visibility coordinates. Only a rank-four run list has a batch axis."""
+    query_ids = segment_ids.query if isinstance(segment_ids, CrossDocuments) else segment_ids
+    places = places if isinstance(places, tuple) else (places,)
+    rowed = (query_ids, block_groups, image_groups, key_valid, query_slots, *places)
+    batches = [jnp.shape(x)[:1] for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
+    batches.extend(jnp.shape(x)[:1] for x in rowed if x is not None and jnp.ndim(x) >= 2)
+    if isinstance(key_runs, KeyBits):
+        batches.append(key_runs.words.shape[:1])
+    elif key_runs is not None and jnp.ndim(key_runs) == 4:
+        batches.append(jnp.shape(key_runs)[:1])
+    return int(np.broadcast_shapes(*batches, (1,))[0])
+
+
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
               segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None, *, block_groups=None,
               image_groups=None, key_valid=None, key_runs=None, places=None, chunk: int | None = None,
@@ -713,16 +729,10 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
             raise ValueError(f"key_runs of shape {shape} and dtype {key_runs.dtype} is none of the integer "
                              f"[B, Q, R, 2], [Q, R, 2] or [R, 2] over the call's {query_length} queries")
     if rows is None:
-        # The batch the coordinates broadcast to: a row's lengths and starts `[B]`, every other one's
-        # leading axis where it has a row axis.
-        rowed = [None if segment_ids is None else document_ids(segment_ids)[0], block_groups, image_groups,
-                 key_valid, pair[0], query_slots]
-        batches = [(jnp.shape(x)[0],) for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
-        batches += [(jnp.shape(x)[0],) for x in rowed if x is not None and jnp.ndim(x) >= 2]
-        runs_rows = (key_runs.words.shape[0] if packed else jnp.shape(key_runs)[0]
-                     if key_runs is not None and jnp.ndim(key_runs) == 4 else None)
-        batches += [] if runs_rows is None else [(runs_rows,)]
-        rows = int(np.broadcast_shapes(*batches, (1,))[0])
+        rows = visibility_rows(segment_ids=segment_ids, key_value_seq_lengths=key_value_seq_lengths,
+                               key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
+                               image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+                               places=places, query_slots=query_slots)
     lengths, starts = (None if x is None else jnp.asarray(x, jnp.int32)
                        for x in (key_value_seq_lengths, key_value_seq_starts))
     positions = None

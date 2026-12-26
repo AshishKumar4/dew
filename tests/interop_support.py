@@ -238,14 +238,6 @@ def respelled(source: Path, directory: Path, edit) -> Path:
     return directory
 
 
-def vae_tree(tensors: dict[str, np.ndarray]) -> dict:
-    """A Diffusers AutoencoderKL's tensors as the KL VAE binds them (`_vae_path`), read whole."""
-    from dew.interop.autoencoders.vae import _vae_path
-    from dew.interop.weights import placed
-
-    return placed(tensors, lambda name: _vae_path(name, np.ndim(tensors[name])))[0]
-
-
 def fixture_arrays(path: Path) -> dict[str, np.ndarray]:
     with np.load(path, allow_pickle=False) as source:
         return dict(source)

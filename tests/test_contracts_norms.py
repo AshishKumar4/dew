@@ -688,6 +688,24 @@ def test_a_surrogate_holds_every_order():
                                   np.asarray(2 * unrounded))
 
 
+def test_a_head_transform_bounds_the_gain_its_normalized_states_read():
+    """Rows with exact unit normalized values expose the gain used to bound a damped head step."""
+    from model_support import initialized
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    for dtype, stored, offset in ((jnp.float32, jnp.bfloat16, 2 ** -9),
+                                  (jnp.bfloat16, jnp.float32, 0.006)):
+        model = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, num_layers=1, max_seq_len=8,
+                                  norm_type="layer", head_transform="gelu", scale_offset=True, dtype=dtype)
+        variables = initialized(model)
+        variables["params"]["head_norm"]["scale"] = jnp.full((8,), offset, stored)
+        decoder = model.bind(variables)
+        rows = jnp.asarray([128., -128.] * 4, dtype).reshape(1, 1, 8)
+        observed = jnp.max(jnp.abs(decoder.head_norm(rows)))
+        assert decoder.head_bounds(rows).transform.norm.gain == observed
+
+
 def test_the_fused_norms_and_products_hold_every_order():
     """`norm_swiglu`'s fused pre-norm seam, a hyper-connection's injected grouped seam, RMS norm, RMS norm
     with an activation after it (its tangent on the tile declared), gated norm, SiLU product and packed SiLU

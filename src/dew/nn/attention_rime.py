@@ -121,22 +121,17 @@ class Parts(NamedTuple):
         return statics.prologue._replace(norm=norm, angles=self.angles[0])
 
     def rotary(self, statics: Statics) -> composites.Rotary | None:
-        """The rotations the backward takes the queries' and keys' gradients back through: each side's where
-        its rotation is its prologue's last step, None where neither's is."""
+        """Rime's backward has one rotary layout. Keys need it there. A query's last rotation
+        can share its pairing, span, table rows and width. The rest stays in `_query_pulled`."""
+        query, key = self.angles
         prologue = statics.prologue
-        queries = (prologue is not None and self.angles[0] is not None
-                   and (not statics.queries_normed or prologue.order == "norm_rope"))
-        if prologue is not None:
-            rope, span = prologue.rope, prologue.span
-        elif statics.key_rope is not None:
-            rope, span = statics.key_rope
-        else:
-            return None
-        keys = statics.key_rope is not None
-        if not (queries or keys):
-            return None
-        return composites.Rotary(self.angles[0] if queries else None, self.angles[1] if keys else None, rope,
-                                 span)
+        if (query is not None and prologue is not None
+                and (not statics.queries_normed or prologue.order == "norm_rope")):
+            geometry = (prologue.rope, prologue.span)
+            # Tables [batch or 1, sequence, pairs] may differ only in sequence length.
+            if key is None or (geometry == statics.key_rope and query[0].shape[::2] == key[0].shape[::2]):
+                return composites.Rotary(query, key, *geometry)
+        return None if statics.key_rope is None else composites.Rotary(None, key, *statics.key_rope)
 
     def gate(self, statics: Statics, values: jax.Array | None) -> composites.Gate | None:
         """The call's output gate over its `values`, None without one."""
@@ -290,7 +285,7 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     output, or with sinks or dropout from its keys' weights (`attention_surface_delta`, a natural
     log-sum-exp's cotangent among its terms, a gate's cotangent and gradient beside it), then its backward
     from the base-2 log-sum-exp and that's tail and that `D`, the
-    queries' and keys' gradients rotated back in it where rotation is their last step (`Parts.rotary`); the
+    keys and any compatible queries rotated back in it (`Parts.rotary`); the
     queries' then pulled back through the rest of their prologue (`_query_pulled`), and a sink's gradient
     formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
     query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals

@@ -1,7 +1,7 @@
 """The price of a form (docs/design/algebra.md §6.5): each term's work in the one cost vocabulary
 (`dew._rime.facts.Work`), turned into seconds by a schedule over a GPU target's facts (`GpuTarget`,
 their one owner): XLA's fusion for a program (`dew._rime.facts.Fused`), or a template's
-tile walk for a form a template's algebra takes (`walk`). E-graph node pricing and product work
+tile walk for a form a template's algebra takes (`Walk`). E-graph node pricing and product work
 execute natively in Rust (`rime_algebra::pricing`) over `rime-facts` with zero Python callbacks."""
 
 from __future__ import annotations
@@ -11,38 +11,12 @@ import functools
 from collections.abc import Sequence
 from typing import Protocol
 
-import jax.numpy as jnp
-
 from dew._rime import algebra as _rime_algebra, facts as kernel_cost, op_work as operation_work, terms
 from dew._rime.algebra import LeafPricePayload, ParamPricePayload
 from dew._rime.facts import Fused, Work
 from dew._rime.terms import Region
 from dew.nn import programs
 from dew.nn.kernels.targets import GpuTarget
-
-VALUE = jnp.dtype(jnp.float32)
-"""The dtype a term's value is priced at where the e-graph holds none (a leaf's and a product's are their
-own): a vector lane's fp32, as `LANE_BYTES` keeps it."""
-
-LANE_BYTES = 4
-"""The bytes a reduction's result element takes in what XLA's fusion keeps on chip: a vector lane's,
-32 bits, the width a TPU's vector unit reduces in."""
-
-
-@dataclasses.dataclass(frozen=True)
-class Level:
-    """One level of a node's price (`Linear`): its `summed` pieces, each summed over the chosen nodes, its
-    `peak`, the most of which any chosen node holds counts, and what it `added` beside them, summed."""
-
-    summed: tuple[float, ...] = ()
-    peak: float = 0.0
-    added: float = 0.0
-
-
-def kept(elements: float, itemsize: float = LANE_BYTES) -> float:
-    """The bytes a kernel's result of `elements` of `itemsize` moves on chip (`Work.kept_bytes`): written
-    once by the kernel and read once by its reader."""
-    return 2.0 * elements * itemsize
 
 
 def region_payload(
@@ -84,10 +58,8 @@ def schedule_name(schedule: object) -> str:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Seconds:
-    """A form's work and the seconds its schedule gives it, as extraction adds and compares it
-    (`extract.Linear`): the work summed, compared by the seconds the schedule gives the sum and the `extra`
-    seconds beside it, ties broken by the schedule's `tiebreak` (`Walk`'s: its units' seconds in series;
-    `Fused`'s none)."""
+    """A form's work priced by its schedule. Compare the time of the combined work plus any extra
+    seconds, breaking ties by the schedule's secondary cost."""
 
     work: Work
     schedule: Schedule = dataclasses.field(repr=False)
@@ -103,11 +75,6 @@ class Seconds:
 
     def __add__(self, other: Seconds) -> Seconds:
         return Seconds(self.work + other.work, self.schedule, self.extra + other.extra)
-
-    def levels(self) -> tuple[Level, ...]:
-        """Its seconds and its tie, as extraction composes them node by node (`extract.Linear`)."""
-        return (Level(self.schedule.pieces(self.work), self.schedule.spanned(self.work), self.extra),
-                Level((self.schedule.tiebreak(self.work),)))
 
     def __eq__(self, other) -> bool:
         return isinstance(other, Seconds) and self.key == other.key
@@ -173,8 +140,3 @@ class Walk:
 
     def unpriced(self, done: Work) -> tuple[float, ...]:
         return kernel_cost.walk_unpriced(done, self.facts)
-
-
-def walk(facts: GpuTarget) -> Walk:
-    """The template's tile walk's schedule over `facts` (`Walk`)."""
-    return Walk(facts)

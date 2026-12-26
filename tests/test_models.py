@@ -13,9 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from arm_arithmetic import ahead_on_the_host
 from flax import linen as nn
-from interop_support import vae_tree
 from reference_error import as_given, assert_as_exact, dew_path, torch_with_gradients, widened, with_gradients
 
 from dew.nn.autoencoders.vae import FlaxEncoder
@@ -30,63 +28,6 @@ def text(batch=2, tokens=77, features=768):
     return TextContext(jnp.ones((batch, tokens, features), jnp.float32), jnp.ones((batch, tokens)))
 
 
-ENCODER_SEEDS = 8
-"""The VAE encoder's declared draws, the device's run against the host's (check 1), sized by `seeds_for`
-paired with the device's run on the CPU."""
-
-
-def a_vae_encoder_keeps_the_host_reference_precision(batch, backward):
-    """The full jitted encoder, not an isolated downsampler, and its VJP, on an accelerator against its
-    host: a check of a device whose compiler is not the host's, run in the models' GPU flow
-    (tests/test_gpu_models.py), where on a CPU lane host and device are one and the check compared a run
-    with itself (the test audit's F3).
-
-    XLA:TPU's stride-two rewrite moved the batch-one output by 40%. The
-    device's run is on par with the host's fp32 run from the host's float64
-    run over drawn images and cotangents (check 1).
-    """
-    model = FlaxEncoder(out_channels=4, block_out_channels=(32, 64), layers_per_block=1,
-                        norm_num_groups=8)
-    host, device = jax.devices("cpu")[0], jax.devices()[0]
-    # A GPU tier part's prepare assumes its GPU, under which the encoder's attention would take Mosaic GPU,
-    # which lowers on no CPU (row 11834).
-    with ahead_on_the_host(wherever=True):
-        variables = jax.tree.map(np.asarray, model.init(jax.random.key(0), np.zeros((1, 17, 17, 3),
-                                                                                   np.float32)))
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (rng.standard_normal((batch, 17, 17, 3)).astype(np.float32),
-                rng.standard_normal((batch, 8, 8, 8)).astype(np.float32))
-
-    def evaluate(dtype, target):
-        network = model.clone(dtype=dtype)
-
-        @jax.jit
-        def run(params, x, cot):
-            if backward:
-                return jax.grad(lambda p, a: jnp.sum(network.apply(p, a) * cot),
-                                argnums=(0, 1))(params, x)
-            return network.apply(params, x)
-
-        def evaluated(image, cotangent):
-            arguments = jax.tree.map(lambda x: jax.device_put(np.asarray(x, dtype), target),
-                                     (variables, image, cotangent))
-            with jax.default_device(target):
-                value = jax.tree.map(np.asarray, run(*arguments))
-            # The complete parameter and input VJP as one vector, not a cancelling bias leaf scaled by
-            # its near-zero norm.
-            return np.concatenate([x.reshape(-1) for x in jax.tree.leaves(value)]) if backward else value
-
-        return as_given(evaluated)
-
-    # A site's label its batch's too: the flow's four cells share one store (rows 7858, 7859: batch 4's
-    # sites would replace batch 1's).
-    assert_as_exact(evaluate(np.float32, device), evaluate(np.float32, host), draw,
-                    f"VAE {'encoder VJP' if backward else 'encode'}, batch {batch}", seeds=ENCODER_SEEDS,
-                    truth_fn=evaluate(np.float64, host))
-
-
 VAE_ENCODER = Path(__file__).resolve().parent / "fixtures" / "vae" / "encoder.npz"
 VAE_ENCODER_SEEDS = {False: 8, True: 64}
 """Diffusers' encoder site's declared check-1 seeds, the moments' and the gradients', sized by `seeds_for`
@@ -96,59 +37,45 @@ paired on armada."""
 @pytest.mark.parametrize("batch", [1, 4])
 @pytest.mark.parametrize("backward", [False, True], ids=["encode", "vjp"])
 def test_a_vae_encoder_is_as_exact_as_diffusers(batch, backward):
-    """The encoder above against Diffusers' own `Encoder` at its geometry
-    (tools/vae_encoder_reference.py's weights), the moments, and the gradients
-    of the image and every parameter, on whichever backend runs the test, on par
-    with Diffusers' over drawn images and probes (check 1, the truth its float64
-    twin's). The host-precision test holds the device to the host;
-    this holds both to the published model. On the CPU the ratios are 1.62
-    (moments) and 1.60 (gradients) at a batch of one, where XLA convolves
-    another way, and 0.99 and 1.01 at four."""
+    """The full encoder on CPU and in the models' GPU flow, on par with Diffusers' own host encoder
+    (tools/vae_encoder_reference.py's weights) over drawn images and probes. Check 1 holds the moments,
+    image gradient and each parameter gradient separately against Diffusers' float64 twin. Both backends
+    answer to that same reference: Dew's CPU convolutions sum in channel blocks, unlike cuDNN's. An odd
+    image side and a batch of one expose the stride-two rewrite that once moved the output by 40%."""
     import ml_dtypes
     import torch
     from diffusers import AutoencoderKL
 
     from _dew_torch.precision import float64_twin, widened as widened_torch
+    from dew.interop.autoencoders.vae import _vae_path
+    from dew.interop.weights import placed
     from tools.vae_encoder_reference import CONFIG, SIZE, walk
 
     with np.load(VAE_ENCODER) as loaded:
         arrays = dict(loaded)
     names = [key.removeprefix("param.") for key in arrays if key.startswith("param.")]
     source = {name: arrays[f"param.{name}"].view(ml_dtypes.bfloat16).astype(np.float32) for name in names}
-    params = jax.tree.map(jnp.asarray,
-                          vae_tree({f"encoder.{name}": value for name, value in source.items()})["encoder"])
+    params, layouts = placed(source, lambda name: _vae_path(name, source[name].ndim))
     model = FlaxEncoder(out_channels=4, block_out_channels=(32, 64), layers_per_block=1, norm_num_groups=8)
     encoder = AutoencoderKL.from_config(CONFIG).encoder.eval()
     encoder.load_state_dict({name: torch.from_numpy(value) for name, value in source.items()})
     wide = float64_twin(encoder, lambda: AutoencoderKL.from_config(CONFIG).encoder)
-    shape = jax.eval_shape(model.apply, {"params": params}, jnp.zeros((batch, SIZE, SIZE, 3))).shape
+    image = jax.ShapeDtypeStruct((batch, SIZE, SIZE, 3), jnp.float32)
+    shape = jax.eval_shape(model.apply, {"params": params}, image).shape
 
     def draw(seed):
         rng = np.random.default_rng([67, batch, seed])
         return (rng.standard_normal((batch, 3, SIZE, SIZE)).astype(np.float32),
                 rng.standard_normal((shape[0], shape[3], shape[1], shape[2])).astype(np.float32))
 
-    def source_layout(tree, name: str):
-        """A Dew gradient in Diffusers' layout: the one tensor translated alone names its place, and
-        kernels transpose back."""
-        [(path, _)] = jax.tree_util.tree_flatten_with_path(vae_tree(
-            {f"encoder.{name}": np.zeros(source[name].shape, np.float32)})["encoder"])[0]
-        value = tree
-        for key in path:
-            value = value[key.key]
-        if path[-1].key == "kernel":
-            return jnp.transpose(value, (3, 2, 0, 1)) if value.ndim == 4 else value.T
-        return value
-
     def dew(image, probe):
         image, probe = jnp.moveaxis(image, 1, -1), jnp.moveaxis(probe, 1, -1)
-        moments = model.apply({"params": params}, image)
         if not backward:
-            return {"moments": jnp.moveaxis(moments, -1, 1)}
+            return {"moments": jnp.moveaxis(model.apply({"params": params}, image), -1, 1)}
         grad_params, grad_image = jax.grad(lambda p, x: jnp.sum(model.apply({"params": p}, x) * probe),
                                            argnums=(0, 1))(params, image)
         return {"grad_image": jnp.moveaxis(grad_image, -1, 1),
-                **{f"grad_param.{name}": source_layout(grad_params, name) for name in names}}
+                **{f"grad_param.{layout.name}": layout.source_array(grad_params) for layout in layouts}}
 
     def diffusers_walk(model, dtype, context):
         @as_given
@@ -161,7 +88,7 @@ def test_a_vae_encoder_is_as_exact_as_diffusers(batch, backward):
         return run
 
     assert_as_exact(dew, diffusers_walk(encoder, torch.float32, contextlib.nullcontext), draw,
-                    f"batch {batch} {'gradients' if backward else 'moments'}",
+                    f"VAE encoder, batch {batch} {'gradients' if backward else 'moments'}",
                     seeds=VAE_ENCODER_SEEDS[backward],
                     truth_fn=diffusers_walk(wide, torch.float64, widened_torch))
 
@@ -173,7 +100,7 @@ LINEARIZATION_SEEDS = 8
 
 def strided_convolution_linearizations_keep_host_precision(transform):
     """Random filters expose a tangent chain just as they expose the primal, on an accelerator against its
-    host, in the models' GPU flow as `a_vae_encoder_keeps_the_host_reference_precision` is.
+    host, in the models' GPU flow alongside the VAE encoder.
 
     A boundary whose JVP drops the barrier leaves the same miscompiled
     convolution chain in the tangent-only program.

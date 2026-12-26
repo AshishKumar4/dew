@@ -95,10 +95,11 @@ def bounds(decoder: CausalTransformer, states) -> HeadTerms:
         raise ValueError(f"a damped step bounds a head transform's curvature through its norm's "
                          f"derivatives, which {type(decoder.head_norm).__name__} bounds none of")
     dense = decoder.applied_kernel("head_dense")
-    spread = decoder.head_norm.spread(ungated_activation(decoder.head_transform, decoder.head_dense(states)))
+    activated = ungated_activation(decoder.head_transform, decoder.head_dense(states))
+    spread = decoder.head_norm.spread(activated)
     return HeadTerms.of(squared, decoder.final_logit_softcap, spread, HeadTransform.of(
         _SLOPES[UNGATED[decoder.head_transform]], growth["head_dense"] * jnp.sqrt(_squared_norm(dense)),
-        decoder.head_norm.derivative_bounds(dense.shape[-1])))
+        decoder.head_norm.derivative_bounds(dense.shape[-1], dtype=activated.dtype)))
 
 
 def head_logits(decoder: CausalTransformer, x):
