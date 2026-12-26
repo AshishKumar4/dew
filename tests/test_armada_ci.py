@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
@@ -120,19 +121,24 @@ def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
     main thread waiting on another's result, as pytest waits on an XLA computation's buffer, sleeps in the
     kernel and uses next to no CPU over the watch, the thread computing it does (rows 5452, 5454: a dump of
     Python threads alone showed the wait, never whether XLA's threads computed). The computing thread is named
-    past the kernel's 15 bytes (prctl's PR_SET_NAME, 15), its name cut mid-character, as a thread's may be."""
+    past the kernel's 15 bytes (prctl's PR_SET_NAME, 15), its name cut mid-character, as a thread's may be.
+    What it had printed into a file no name leads to, as pytest holds a test's output, is read too
+    (`printed`), and a pipe's bytes are left to their reader."""
     source = ("import ctypes, sys, threading\n\n\ndef spin(started):\n"
               "    ctypes.CDLL(None).prctl(15, ('\\u00e9' * 9).encode())\n    started.set()\n"
               "    while True:\n        pass\n\n\n"
               "started = threading.Event()\n"
               "spinning = threading.Thread(target=spin, args=(started,), daemon=True)\n"
-              "spinning.start()\nstarted.wait()\nprint(spinning.native_id, flush=True)\nsys.stdin.read()\n")
-    process = subprocess.Popen([sys.executable, "-c", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               text=True)
+              "spinning.start()\nstarted.wait()\nprint('cell: sm80-dense', file=sys.stderr, flush=True)\n"
+              "print(spinning.native_id, 'piped', sep='\\n', flush=True)\nsys.stdin.read()\n")
+    with tempfile.TemporaryFile() as held:
+        process = subprocess.Popen([sys.executable, "-c", source], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=held, text=True)
     try:
         computing = int(process.stdout.readline())
         pid = tmp_path / "pid"
         pid.write_text(str(process.pid))
+        assert (ci.stalls.printed(pid), process.stdout.readline()) == ("cell: sm80-dense", "piped\n")
         threads = {thread.tid: thread for thread in ci.stalls.activity(pid)}
     finally:
         process.kill()
