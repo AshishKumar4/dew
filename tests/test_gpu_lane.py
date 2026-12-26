@@ -156,13 +156,19 @@ def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_f
         key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
         record = {"key": None, "depends": [name], "peak": gib, "shares": 0, "pools": 0}
         stored["/" + key] = json.dumps(record).encode()
+    # The first file's runs are another GPU class's alone, its lane borrowing the most of them: a red one of
+    # the larger peak, which records no arena, and a green one's arena.
     key = ci.record_key("3.12", ci.row("3.12", names[0], ""), ci.run_keys.device_class())
-    stored["/" + key] = json.dumps({**json.loads(stored["/" + key]), "arena": 10 * gib}).encode()
+    record = json.loads(stored.pop("/" + key))
+    for held, measured in (("NVIDIA-H100-GenuineIntel-6-106", {"peak": 2 * gib, "arena": None}),
+                           ("NVIDIA-A100-GenuineIntel-6-106", {"arena": 10 * gib})):
+        stored["/" + ci.record_key("3.12", ci.row("3.12", names[0], ""), held)] = json.dumps(
+            {**record, **measured}).encode()
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 25 * gib] for name in names}))
     out = tmp_path / "verdict.json"
     assert ci.gpu_lane("3.12", names, out, cache="off", processes=2, deadline=600.0) == 0
     runs = [lane_runs(tmp_path, Path(name).stem)[0] for name in names]
-    # The first worker's proved 10-GiB arena exceeds both its 1-GiB live peak and the 8-GiB floor.
+    # The first worker's proved 10-GiB arena exceeds both its 2-GiB live peak and the 8-GiB floor.
     assert [float(share) for share, *_ in runs] == [0.125, 0.1]
     assert overlapping(runs) == 1  # the two 25-GiB reservations do not fit the 40-GiB lane together
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({names[0]: [8 * gib, 50 * gib]}))
