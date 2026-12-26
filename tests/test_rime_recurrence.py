@@ -580,7 +580,8 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
         outputs, pull = jax.vjp(scan, *inputs)
         return outputs, pull(outputs)
 
-    with (jax.set_mesh(mesh), generation.assumed('sm90'), nn.logical_axis_rules((('activation_heads', 'tensor'),))):
+    with (jax.set_mesh(mesh), generation.assumed('sm90'),
+          nn.logical_axis_rules((('activation_heads', 'tensor'),))):
         lowered = jax.jit(trained).trace(*operands).lower()
         compiled = lowered.compile()
     calls = [call for call in kernel_calls(lowered) if call.kind == 'rime']
@@ -610,8 +611,8 @@ def test_selective_row_gradients_round_after_the_channel_sum():
                                                     b, c, jnp.zeros(256), None, None, portable=portable)
         return y.astype(jnp.float32).sum()
 
-    with (jax.set_mesh(mesh), generation.assumed('sm90'), nn.logical_axis_rules((('activation_heads', 'tensor'),)),
-          generation.chosen(selective_scan='rime')):
+    with (jax.set_mesh(mesh), generation.assumed('sm90'),
+          nn.logical_axis_rules((('activation_heads', 'tensor'),)), generation.chosen(selective_scan='rime')):
         gradients = jax.jit(jax.grad(total, argnums=(0, 1)))(row, row)
     for gradient in gradients:
         np.testing.assert_array_equal(gradient, jnp.full_like(row, np.sum(x, dtype=np.float32)))

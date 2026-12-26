@@ -85,11 +85,13 @@ def test_packed_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
 
     def routes(bound, train=True):
         def loss(q, k, v, g, beta, starts):
-            y, _ = recurrence_chunk.chunk_gated_delta_rule(q, k, v, g, beta, starts=starts, max_segments=bound)
+            y, _ = recurrence_chunk.chunk_gated_delta_rule(q, k, v, g, beta, starts=starts,
+                                                           max_segments=bound)
             return y.astype(F32).sum()
 
         target = generation.gpu_target("NVIDIA H100 80GB HBM3")
-        return set(_measured_routes(Choice.GATED_DELTA_RULE, target, jax.grad(loss) if train else loss, *operands))
+        run = jax.grad(loss) if train else loss
+        return set(_measured_routes(Choice.GATED_DELTA_RULE, target, run, *operands))
 
     # A trace selects the primal before asking for its training realization.
     assert routes(7, train=False) == routes(None) == {("rime", False)}
