@@ -573,11 +573,14 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
     # member leaves the mixed stack whole in both the headers and the load.
     wrapper = {"model_type": "qwen3_5_moe", "tower": None, "projector": None}
     wrapped_slots = expert_slots(record, config["model_type"], wrapper=wrapper)
-    wrapped = {("model." if experts[0] in name else "") + "language_model." + name: tensor
-               for name, tensor in uneven.items()}
-    for source in (wrapped, {name: Unread(x.shape, x.dtype) for name, x in wrapped.items()}):
-        rest, banks, compared = packed_banks(source, codec, slots=wrapped_slots)
-        assert not banks and not compared and rest.keys() == source.keys()
+    def spelling(name):
+        return ("model." if experts[0] in name else "") + "language_model." + name
+
+    for members, expected in ((stored, set(map(spelling, experts))), (uneven, set())):
+        wrapped = {spelling(name): tensor for name, tensor in members.items()}
+        for source in (wrapped, {name: Unread(x.shape, x.dtype) for name, x in wrapped.items()}):
+            _, banks, compared = packed_banks(source, codec, slots=wrapped_slots)
+            assert set(banks) == set(compared) == expected
     zero_codes = np.array(codes[experts[0]], copy=True)
     zero_codes[0, :32] = jnp.float8_e4m3fn(0.0)
     zero_scales = exponents[experts[0]].view(jnp.float8_e8m0fnu).astype(np.float32).copy()

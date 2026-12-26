@@ -156,13 +156,11 @@ def _e8m0_bytes(stored: Stored, codes: Stored | None = None) -> Stored | None:
     exact = e8m0_scales(exponents).view(np.uint32) == words
     if exact.all():
         return exponents
-    if codes is not None and unread.valued(codes):
-        # Inspect only blocks with a zero scale. Both signs of E4M3 zero
-        # stay zero under the smallest E8M0 scale.
-        if np.all(exact | (words == 0)):
-            zeros = codes.view(np.uint8).reshape(*scales.shape, GROUP)[~exact]
-            if not (zeros & 0x7f).any():
-                return exponents
+    if codes is not None and unread.valued(codes) and np.all(exact | (words == 0)):
+        # Both signs of E4M3 zero stay zero under the smallest E8M0 scale.
+        zeros = codes.view(np.uint8).reshape(*scales.shape, GROUP)[~exact]
+        if not (zeros & 0x7f).any():
+            return exponents
     return None
 
 
