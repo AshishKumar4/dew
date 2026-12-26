@@ -158,12 +158,12 @@ def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tm
 @pytest.mark.parametrize("saved", [None, "bfloat16"], ids=["saved wider", "saved as served"])
 def test_a_loads_weights_lie_as_the_layer_scan_its_run_or_its_caller_names_reads_them(saved, tmp_path):
     """A run of four like layers, held on the host in fp32 beside the bf16 its task serves, or in that alone.
-    Its record pinning the layer scan, the load stacks its run, the one copy its calls read, unless the
-    caller names separate calls: the pins were attached once the weights lay apart, and each step stacked
-    them (row 20000). Its record pinning none, what a call reads lies as that call reads it whichever call
-    came first, of the task or of one over its weights whose decoder loops the middle two: stacked under a
-    scan its caller names, else apart, but for the loop over host weights, whose one stacked copy serves both.
-    The first call's layout served them all (row 20001)."""
+    Its record pinning the layer scan or none, the load stacks its run, the one copy its calls read, unless
+    the caller names separate calls: the pins were attached once the weights lay apart, and each step stacked
+    them (row 20000). What a call reads lies as that call reads it whichever call came first, of the task or
+    of one over its weights whose decoder loops the middle two: stacked, and apart where its caller names
+    separate calls over host weights. Weights the devices alone hold stay in their one stacked copy, which
+    serves both. The first call's layout served them all (row 20001)."""
     import dataclasses
 
     from dew.inference import TextGeneration
@@ -180,24 +180,24 @@ def test_a_loads_weights_lie_as_the_layer_scan_its_run_or_its_caller_names_reads
     def stacked(variables) -> bool:
         return "stages" in variables["params"]
 
-    task = loaded(pinning)
-    assert stacked(task.placed) and (saved is None or task.placed is task.variables)
-    with generation.chosen(layer_scan="plain"):
-        assert not stacked(loaded(pinning).placed)
-    plain, plain_named, looped, looped_named = calls = [
-        (loops, scan) for loops in (False, True) for scan in (False, True)]
-    for order in (calls, calls[::-1], [looped, plain_named, plain, looped_named]):
+    for stored in (pinning, run):
+        task = loaded(stored)
+        assert stacked(task.placed) and (saved is None or task.placed is task.variables)
+        with generation.chosen(layer_scan="plain"):
+            assert not stacked(loaded(stored).placed)
+    whole, whole_apart, looped, looped_apart = calls = [
+        (loops, apart) for loops in (False, True) for apart in (False, True)]
+    for order in (calls, calls[::-1], [looped, whole_apart, whole, looped_apart]):
         task = loaded(run)
         loop = dataclasses.replace(task, model=task.model.clone(loop=Loop(2, layers=(1, 3), step_norm=False)))
         read = {}
-        for loops, scan in order:
-            with generation.chosen(**({"layer_scan": "scanned"} if scan else {})):
-                read[loops, scan] = (loop if loops else task).placed
-        assert [stacked(read[call]) for call in calls] == [False, True, saved is None, True], order
-        assert (read[looped] is read[looped_named]) == (saved is None)
-    with generation.chosen(layer_scan="scanned"):
-        assert stacked(Server.from_task(task, slots=8, capacity=16).variables)
-    assert task.placed is read[plain]
+        for loops, apart in order:
+            with generation.chosen(**({"layer_scan": "plain"} if apart else {})):
+                read[loops, apart] = (loop if loops else task).placed
+        assert [stacked(read[call]) for call in calls] == [True, saved is not None] * 2, order
+        assert (read[looped] is read[looped_apart]) == (saved is not None)
+    assert stacked(Server.from_task(task, slots=8, capacity=16).variables)
+    assert task.placed is read[whole]
 
 
 @attending("xla")

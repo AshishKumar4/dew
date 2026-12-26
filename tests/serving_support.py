@@ -324,9 +324,12 @@ def assert_flows(flow: Flow) -> Server:
 
     with kernels_of(flow.target), kernels.chosen(**flow.chosen):
         server, tickets, shared = flow.opened(), [], []
-        # Its layers lie as the scan it names reads them, whatever drew over its task before it (row 20001).
-        named = kernels.kernel_named(kernels.Choice.LAYER_SCAN) == "scanned"
-        assert ("stages" in server.variables["params"]) == (named or "loop" in flow.kind)
+        # Whatever drew over its task before it (row 20001), its layers lie stacked where it names the scan,
+        # and where it names neither form unless its weights lie on its mesh's devices already, whose stack
+        # would hold them twice; a block drafter's trunk never, each layer handing it a state and run alone.
+        named = kernels.kernel_named(kernels.Choice.LAYER_SCAN)
+        stacks = named == "scanned" or (named is None and flow.mesh is None)
+        assert ("stages" in server.variables["params"]) == (stacks and "drafter" not in flow.kind)
         if flow.narrows:
             narrowing(server)
         if flow.prepared:

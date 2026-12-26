@@ -1742,7 +1742,7 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False,
     is now (`jax.default_device`), so a later call made elsewhere runs where the weights are rather than
     moving them. A task's generations and a server's steps read their weights so, where a host leaf would
     be copied to the device again at each call. A host store held a layer at a time has each run of like
-    layers its decode scans, a looped decoder's or where the run names the scan, stacked on the host as that
+    layers its decode scans, any but where the run names its layers `plain`, stacked on the host as that
     scan reads it, by stage (`layer_names.scanned_store`, `decoder_stages.decoding`), its projections packed
     in those banks alone (`projections.packed_owned`), and
     the devices hold the one copy placed: each step reads its runs where they lie, where a scanned run's

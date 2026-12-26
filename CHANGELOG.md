@@ -52,9 +52,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A server opened under `dew.kernels.use(layer_scan="scanned")` over a task that loaded or drew without it reads
   a stacked copy of its weights. Each of its steps stacked them again. A run whose record pins the scan loads
   stacked, in one copy.
-- Under `dew.kernels.use(layer_scan="scanned")`, a server that drafts through several prediction depths compiles
-  one copy of a depth's block for each loop over them. With four depths and blocks of eight, a step held eleven
-  copies, as it still does by default.
+- A server that drafts through several prediction depths compiles one copy of a depth's block for each loop over
+  them. With four depths and blocks of eight, a step held eleven copies.
 - Models whose attention adds a relative position bias (Inkling 2) read each row's cached keys and values in
   place on a GPU. Every decoded token copied every layer's whole cache, and admitting 64 prompts of 512 tokens
   into a cache of 4096 asked for 48 GiB to index the bias.
@@ -69,12 +68,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A server whose step moves a weight before its kernels read it compiles its later steps of that kind once.
   It compiled each of them twice and threw the first away. Its warning names the instruction that moves the
   weight.
-- A looped decoder's generation and serving hold each run of like layers in a step's program once, stacked as
-  its weights load, where every step stacked them again. `dew.kernels.use(layer_scan="scanned")` does so for
-  any decoder, so the program a server compiles grows with the pattern that repeats and not with the depth. On a
-  GPU a scan copies each layer's matrices in every step that admits a prompt or runs more than 16 tokens, so
-  other decoders still run a layer at a time by default. This covers weights `dew.pipeline` or `from_run`
-  loads, and host arrays; training is unchanged.
+- Generation and serving hold each run of like layers in a step's program once, stacked as the weights load,
+  so the program a server compiles grows with the pattern that repeats and not with the depth. Each kernel
+  reads its layer's weights where the stack holds them. This covers weights `dew.pipeline` or `from_run`
+  loads, and host arrays; `dew.kernels.use(layer_scan="plain")` runs a decoder's layers one by one, and
+  training is unchanged.
 - A pool whose processes load a remote rollout engine at two versions at once, as threads of each may, is told
   so on every process (`PoolDiffers`) and pushes neither. Process 0 pushed its own, and the others' draws were
   stamped with the version they had asked for.
