@@ -916,10 +916,10 @@ def loaded(flow: ModelFlow, kind: str) -> dict[str, Callable]:
 
     directory = store_of(flow, kind)
     on_device = json.loads((directory / ON_DEVICE).read_text())["programs"]
-    held: dict[str, Callable] = {
+    held = {
         name: program for arm in ("dew", "reference") if (directory / f"{arm}.programs").exists()
         for name, program in AheadPrograms.load(directory / f"{arm}.programs").loaded().items()}
-    # Each program its prepare could not prepare compiled on this GPU as it first runs, under this process's
+    # Each program its prepare could not prepare compiled on this GPU under this process's
     # flags, traced as its prepare traced it (the reference arm under its reference kernels), named in the
     # run's summary as its prepare declared (`truths_ahead.AT_RUN`), in the flow's truths' store, as an at-run
     # site's truths are (the store a flow's run opens names its records, tests/conftest.py's).
@@ -927,10 +927,24 @@ def loaded(flow: ModelFlow, kind: str) -> dict[str, Callable]:
     with compiled_truths(directory / "truths", prepare=False, stamp=stamp()) as truths:
         for name, why in on_device.items():
             kernels = reference_kernels() if name.endswith(" reference") else {}
-            held[name] = jax.jit(functools.partial(_traced_under, named[name][0], kernels))
+            program, shapes = named[name]
+            held[name] = jax.jit(functools.partial(_traced_under, program, kernels)).lower(*shapes).compile()
             truths.unprepared(f"{flow.name} {name}: {why}", AT_RUN, site=f"{flow.name} {name}")
+    held_launches(flow, {name: program for name, program in held.items() if name.endswith(" dew")})
     return {name: as_given(lambda params, *inputs, program=program: jax.device_get(
                 program(*jax.tree.leaves(params), *inputs))) for name, program in held.items()}
+
+
+def held_launches(flow: ModelFlow, programs: Mapping[str, jax.stages.Compiled]) -> None:
+    """Raise unless each of the flow's Dew programs runs every launch it planned as one: none XLA's Rime pass
+    declined after partitioning (`instrumentation.declined_launches`, row 20259), its composite's
+    decomposition run in its place, which check 1 passes at the decomposition's speed."""
+    from dew.telemetry.instrumentation import declined_launches
+
+    declined = {name: found for name, program in programs.items() if (found := declined_launches(program))}
+    if declined:
+        raise AssertionError(f"{flow.name}: XLA's Rime pass declined launches its programs planned: "
+                             f"{declined}")
 
 
 def _traced_under(program: Callable, kernels: Mapping[str, str], *arguments):

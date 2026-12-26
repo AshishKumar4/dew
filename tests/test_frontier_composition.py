@@ -350,10 +350,12 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     no value made concrete where a compile-only device runs nothing (a fused GEMM's filled operand in a
     manual region on a compile-only client); and every route takes the kernel its target prefers
     (`Route.kernel == Route.preferred`), none generic for a refusal no one named, but a derivative handed to
-    the ordinary products and the grouped hooks Rime's GEMMs do not take yet (row 19967). Its experts'
-    exchange and scatter cliffs are the H100 step's, which lowers its dispatch alike
+    the ordinary products and the grouped hooks Rime's GEMMs do not take yet (row 19967); and every launch
+    it planned runs as one, none XLA's Rime pass declined after partitioning (`declined_launches`, row
+    20259). Its experts' exchange and scatter cliffs are the H100 step's, which lowers its dispatch alike
     (`test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs`)."""
     from dew.nn.kernels.generation import compile_only_gpus, routes
+    from dew.telemetry.instrumentation import declined_launches
     from dew.training import MeshSpec
     from dew.training.ahead import compile_ahead
 
@@ -369,7 +371,8 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     trainer = trainer_of(model, MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8, 2**36)), steps=4)
     with routes() as taken:
         ahead = compile_ahead(trainer, token_rows(VOCAB, ROWS, SEQ + 1))
-    assert ahead.starts
+    assert ahead.starts and trainer.executable is not None
+    assert not declined_launches(trainer.executable)
     # A reverse pass's derivative products Rime's GEMMs hand to the ordinary ones are the selector's by design
     # (a handoff); its grouped products whose hooks Rime's element programs do not say (a side read over whole
     # columns) are XLA's, refused under that code alone, until those programs say them (row 19967). The rest

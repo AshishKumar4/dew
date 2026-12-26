@@ -128,6 +128,80 @@ def test_a_scheduled_optimizer_keeps_its_rates_on_the_device_and_trains_as_the_r
     assert identical(jax.device_get(on_host.opt_state), jax.device_get(on_device.opt_state))
 
 
+@attending("reference")
+def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tmp_path):
+    """A tower trains on an image and resumes from its checkpoint under the stored block names."""
+    from bank_support import identical as same_arrays
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stages import decoding, stacking, trained
+    from dew.nn.backbones.layer_names import scanned_store, staged_runs, stored_layers
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.multimodal import MultimodalTransformer
+    from dew.nn.vision import Qwen35Projector, Qwen35Vision
+    from dew.objectives.lm import LMObjective
+    from dew.quantization import InputQuantization
+
+    vision = Qwen35Vision(depth=3, hidden_size=16, num_heads=2, intermediate_size=32,
+                          patch_size=2, num_position_embeddings=4)
+    model = MultimodalTransformer(CausalTransformer(num_layers=2, **SHAPE), vision,
+                                  Qwen35Projector(16, 2, 64, 16), family="qwen3_5", image_token_id=1)
+    inputs = ModelInputs(jnp.asarray([[2, 1, 3, 4]]), {"image_indices": jnp.asarray([[-1, 0, -1, -1]])},
+                         {"pixel_values": jnp.arange(48, dtype=jnp.float32).reshape(1, 1, 3, 4, 4)})
+    checkpoints = Checkpoints(str(tmp_path))
+
+    def trainer():
+        return Trainer(LMObjective(model, 3), optax.adamw(1e-3), key=jax.random.key(0), split=1,
+                       mesh=MeshSpec().build(jax.devices()[:1]), checkpoints=checkpoints,
+                       advanced=TrainerAdvanced(layout=HOST))
+
+    data = Loader(train=lambda _: iter([{"text": inputs}]), val=None, batch=1, records=1)
+    whole = trainer().fit(data, steps=1, log_every=1, checkpoint_every=1)
+    checkpoints.wait()
+    run = trainer()
+    state = run.place()[0]
+    for moments, layered in zip(state.opt_state[0][1:], whole.opt_state[0][1:], strict=True):
+        held = moments["tower"]
+        blocks = [layered["tower"][f"blocks_{i}"] for i in range(vision.depth)]
+        assert memory_kinds(held) == {"pinned_host"}
+        assert len(jax.tree.leaves(layered["tower"])) - len(jax.tree.leaves(held)) == (
+            (vision.depth - 1) * len(jax.tree.leaves(blocks[0])))
+        assert all(any(np.asarray(leaf).any() for leaf in jax.tree.leaves(block)) for block in blocks)
+    same_arrays(stored_layers(model, state.variables), whole.variables)
+    same_arrays(run.stored(state).opt_state, whole.opt_state)
+    # An older store kept vision blocks apart beside the stacked text decoder. Loading reads
+    # those paths under eval_shape, before any array is placed.
+    mixed = {**state.variables, "params": {**state.variables["params"],
+                                           "tower": whole.variables["params"]["tower"]}}
+    layered = jax.eval_shape(functools.partial(stored_layers, model), mixed)
+    assert jax.tree.structure(layered) == jax.tree.structure(whole.variables)
+    # A decode borrows the caller's tower. During training, scales on different sites
+    # distinguish otherwise identical blocks even when every block has a scale.
+    with decoding(model, stacking(model, lent=True)):
+        borrowed = scanned_store(model, whole.variables)
+        assert all(given is kept for given, kept in zip(jax.tree.leaves(whole.variables["params"]["tower"]),
+                                                       jax.tree.leaves(borrowed["params"]["tower"]),
+                                                       strict=True))
+    sites = tuple((f"tower/blocks_{i}/mlp/{projection}_proj", "fp8")
+                  for i, projection in enumerate(("up", "down", "up")))
+    scaled = {**whole.variables, QUANTIZATION: InputQuantization(sites=sites).declared()}
+    with trained():
+        made = staged_runs(model.stage_sites(scaled, 1), scaled)
+        same_arrays(stored_layers(model, made), scaled)
+    # The serial tower does not consume its gradients during the scan. The decoder still
+    # reports the first nonfinite layer in its backward, or -1 for this finite update.
+    from dew.distributed.batches import shard_batch
+
+    resident = Trainer(LMObjective(model, 3), optax.adamw(1e-3), key=jax.random.key(0), split=1,
+                       mesh=run.device_mesh, advanced=TrainerAdvanced(layout=DEVICE))
+    start = resident.place()[0]
+    batch = shard_batch(run.device_mesh, {"text": inputs})
+    *_, committed = resident.compile(start, batch)(start, batch)
+    assert committed is not None and committed.unfinite_layer is not None
+    assert int(committed.unfinite_layer) == -1
+
+
 # --------------------------------------------------------------------------
 # The layer stack's parameter banks in pinned host memory
 # --------------------------------------------------------------------------
@@ -359,8 +433,11 @@ def test_synthetic_banks_keep_namespace_values_across_bank_sizes(kind):
               unpack(resident, sites, source.shapes()))
 
 
-@pytest.mark.parametrize("mode", ["plain", "holding", "scaled"])
-def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_branch(mode):
+@pytest.mark.parametrize(("holding", "skip", "scaled"), [
+    (False, None, False), (True, None, False), (True, optax.skip_not_finite, False),
+    (False, None, True), (True, optax.skip_not_finite, True),
+], ids=["plain", "holding", "skipping", "scaled", "scaled-skipping"])
+def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_branch(holding, skip, scaled):
     """A causal decoder's step of four microbatches an update, its Adam state on the host, compiled ahead for
     one compile-only H100, plain, held back two updates at a time (`optax.MultiSteps`, taken whole or not on
     its new state finite) or under a dynamic loss scale (its committed state's first leaf not finite read):
@@ -368,6 +445,7 @@ def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_br
     conditional that commits, none in the program a microbatch that commits nothing runs (row 15785:
     every microstep fetched and stored the whole optimizer state)."""
     import collections
+    import itertools
 
     from test_compile_ahead import gpus
 
@@ -380,21 +458,45 @@ def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_br
     seq, rows, vocab = 256, 8, 4096
     model = CausalTransformer(vocab_size=vocab, emb_features=256, num_heads=4, mlp_features=1024,
                               num_layers=2, max_seq_len=seq)
-    optimizer = (optax.MultiSteps(optax.adam(1e-3), 2).gradient_transformation() if mode == "holding"
-                 else optax.adam(1e-3))
+    optimizer = optax.adam(1e-3)
+    if holding:
+        optimizer = optax.MultiSteps(optimizer, 2, should_skip_update_fn=skip).gradient_transformation()
     trainer = Trainer(LMObjective(model, seq_len=seq), optimizer, key=jax.random.key(0), split=4,
                       mesh=MeshSpec().build(gpus("sm90", 1)),
-                      advanced=TrainerAdvanced(layout=HOST, dynamic_scale=mode == "scaled"))
+                      advanced=TrainerAdvanced(layout=HOST, dynamic_scale=scaled))
     compile_ahead(trainer, {"text": (np.arange(rows * (seq + 1)).reshape(rows, seq + 1) * 7 % vocab
                                      ).astype(np.int32)})
     module = hlo.walk(trainer.executable.runtime_executable().hlo_modules()[0])
-    # A predicated conditional calls its true branch first.
-    committing = {instruction.called_computation_ids[0] for computation in module.computations
-                  for instruction in computation.instructions if instruction.opcode == "conditional"}
-    moved = collections.Counter(computation.id for computation in module.computations
-                                for instruction in computation.instructions
-                                if instruction.opcode == "copy-start")
-    assert moved and set(moved) <= committing, (moved, committing)
+    # A held optimizer can choose between updating and skipping *inside* a commit. Check the
+    # complete call tree of a noncommitting microbatch, including its conditional's false branch.
+    moving = set()
+    for computation in module.computations:
+        for instruction in computation.instructions:
+            calls = instruction.called_computation_ids
+            if computation.id == module.entry_computation_id and instruction.opcode == "conditional":
+                calls = calls[1:]
+            if instruction.opcode == "copy-start" or moving.intersection(calls):
+                moving.add(computation.id)
+    assert moving and module.entry_computation_id not in moving
+    if holding or scaled:
+        # The transaction must not keep the whole optimizer on device until it can decide
+        # whether to accept the candidate, even under both loss scaling and a skip condition.
+        from dew.telemetry.instrumentation import array_bytes
+        from dew.training.live_buffers import live_intervals
+
+        buffers = live_intervals(trainer.executable)
+        assert buffers is not None
+        copied = {op.name for op in hlo.instructions(module) if op.opcode == "copy-start"
+                  and op.proto.shape.tuple_shapes[1].layout.memory_space}
+        changes = collections.Counter()
+        for item in buffers:
+            if item.kind == "temporary" and item.instruction in copied and item.charged:
+                changes[item.timeline, item.start] += item.bytes
+                changes[item.timeline, item.end] -= item.bytes
+        peak = max(itertools.accumulate(changes[point] for point in sorted(changes)))
+        pinned = sum(array_bytes(op.proto.shape) for op in hlo.instructions(module)
+                     if op.entry and op.opcode == "parameter" and op.proto.shape.layout.memory_space)
+        assert 0 < peak < pinned
 
 
 def test_a_held_back_update_with_an_infinite_injected_bound_on_the_host_trains_as_on_the_device():
@@ -406,12 +508,37 @@ def test_a_held_back_update_with_an_infinite_injected_bound_on_the_host_trains_a
 
     def optimizer():
         return optax.MultiSteps(optax.chain(optax.inject_hyperparams(optax.clip)(max_delta=math.inf),
-                                            optax.adam(0.1)), 2).gradient_transformation()
+                                            optax.adam(0.1)), 2)
 
-    on_host, on_device = (trained(layout, 0, 4, optimizer=optimizer()) for layout in (HOST, DEVICE))
+    on_host, on_device = (trained(layout, 0, 4, optimizer=optimizer().gradient_transformation())
+                          for layout in (HOST, DEVICE))
     # Four steps, every second applying the update held back.
     assert int(on_host.updates) == int(on_device.updates) == 2, (on_host.updates, on_device.updates)
     assert identical(on_host.variables, on_device.variables)
+
+    # Reject one nonfinite candidate moment after the finite first hold. The old moments,
+    # held gradients, clocks and EMA must all survive the failed second input.
+    multi = optimizer()
+
+    def broken(gradient, state, params=None):
+        updates, new = multi.update(gradient, state, params)
+        leaves, tree = jax.tree.flatten(new.acc_grads)
+        leaves[-1] = jnp.where(new.gradient_step > 0, jnp.nan, leaves[-1])
+        return updates, new._replace(acc_grads=tree.unflatten(leaves))
+
+    batch = next(Counting())
+    for layout, scaled in ((HOST, False), (HOST, True), (DEVICE, True)):
+        run = Trainer(Features(), optax.GradientTransformation(multi.init, broken), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=layout, dynamic_scale=scaled), split=1)
+        current = run.place()[0]
+        step = run.compile(current, batch)
+        current, _, _, finite, *_ = step(current, batch)
+        assert bool(finite)
+        saved = current.opt_state, current.variables, current.ema, current.updates
+        before = jax.tree.map(lambda x: jax.device_put(x, x.sharding, may_alias=False), saved)
+        after, _, _, finite, *_ = step(current, batch)
+        assert not bool(finite)
+        assert identical(before, (after.opt_state, after.variables, after.ema, after.updates))
 
 
 TABLES = {"engram": {}, "per-layer embedding": {"ple_conv_kernel_size": 2, "table_parts": 2},

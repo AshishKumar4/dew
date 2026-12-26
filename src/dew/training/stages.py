@@ -667,20 +667,19 @@ def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local:
     with local.held():
         layer_params = shapes["params"]
         layer_state = jax.eval_shape(optimizer.init, layer_params)
-        # The state as a run holds it: built over the layer tree, then stacked (`StageLocal.state`).
-        state = local.staged_shapes(layer_state)
-        if solves_equations(state):
+        if solves_equations(layer_state):
             # Its update is a solve of the step's system over every parameter at once (`dew.gauss_newton`),
             # read from the statistics the step hands it, not its gradient a layer at a time.
             return ["a Gauss-Newton solve, over every parameter at once"]
-        if clips_qk(state):
+        if clips_qk(layer_state):
             return ["a QK-Clip, which reads the attention maxima its forward reports for each layer"]
         params = local.staged_shapes(shapes)["params"]
         try:
             built = jax.eval_shape(optimizer.init, params)
+            # A mask can split the optimizer's mirrors even where its parameters stack.
+            state = local.staged_shapes(layer_state)
         except ValueError:
-            # optax refuses a tree its build was given for another (a mask of the layers' paths).
-            return ["a transformation built against the layer tree, which builds over no stacked one"]
+            return ["a transformation whose parameter or optimizer tree differs across layers"]
         if _schema(built) != _schema(state):
             return ["a transformation whose build reads its tree's shapes, deciding otherwise when stacked"]
         held_leaves = len(jax.tree.leaves((layer_params, layer_state, layer_params)))

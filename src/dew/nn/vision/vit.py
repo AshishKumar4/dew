@@ -28,10 +28,12 @@ import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, Initializer, PrecisionLike
 
+from dew.batch import Variables
 from dew.layout import coordinates
 from dew.nn.activations import activation as named_activation
 from dew.nn.attention_residuals import AttentionResiduals, DepthAttention
 from dew.nn.backbones.decoder_block import DecoderBlock
+from dew.nn.backbones.decoder_stack import DecoderBank, StackView, on_stored_layers, stored_by_stage
 from dew.nn.blocks import table_rows, torch_bicubic_resize, torch_cubic_weights
 from dew.nn.conv import Conv
 from dew.nn.dense import Dense
@@ -196,6 +198,10 @@ class ViTLayout:
     conv_kernel: int = 3
     scale_after_cast: bool = False
 
+    def block_view(self) -> StackView:
+        """The block rows of a homogeneous tower, in their checkpoint order."""
+        return StackView(((0, self.depth),), prefixes=("blocks_",))
+
     def __post_init__(self):
         if not len(self.attention) == len(self.order) == len(self.sinks) == self.depth:
             raise ValueError(f"{self.depth} layers need an attention, an order and a sinks flag each")
@@ -342,6 +348,23 @@ class ViTTower(TowerBase):
     def build(self) -> VisionTransformer:
         return VisionTransformer(self.layout())
 
+    def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
+        """Keep like blocks and their optimizer state together on one stage. The tower runs
+        on every pipeline stage, so it has no stage-local row over several stages."""
+        layout = self.layout()
+        view = layout.block_view()
+        if stages != 1 or not view.repeats or not view.holds(store.get("params", {})):
+            return ()
+        if not stored_by_stage(store):
+            # Adapters and quantization scales can give otherwise like blocks different leaves.
+            structures = view.layer_structures(store, layout.depth, prefix=view.prefixes[0])
+            depth = layout.attention_residuals
+            blocks = {(layout.attention[i], layout.order[i], layout.sinks[i], tree,
+                       None if depth is None else depth.site(i)) for i, tree in enumerate(structures)}
+            if len(blocks) != 1:
+                return ()
+        return (DecoderBank((), view, scanned=False),)
+
     def geometry(self) -> TowerGeometry:
         layout = self.layout()
         return TowerGeometry(patch_size=layout.patch_size, block_size=layout.spatial_merge_size,
@@ -422,8 +445,15 @@ class VisionTransformer(nn.Module):
             pooled = self.post_norm(pooled)
         return self._finished(hidden, pixel_values), pooled
 
-    @nn.compact
     def _sequence(self, pixel_values, grid_thw=None) -> jax.Array:
+        staged = stored_by_stage(self.variables)
+        if staged:
+            read = on_stored_layers(type(self)._unrolled, self.layout.block_view(), staged)
+            return read(self, pixel_values, grid_thw)
+        return self._unrolled(pixel_values, grid_thw)
+
+    @nn.compact
+    def _unrolled(self, pixel_values, grid_thw) -> jax.Array:
         lay = self.layout
         pixels, grid, images = self._packed(jnp.asarray(pixel_values), grid_thw)
         length = pixels.shape[1]

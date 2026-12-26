@@ -1032,7 +1032,8 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
         # the candidate's canonical per-leaf narrow copy dtypes (`candidate.copies`, row 18762).
         variables = candidate.prepared.variables
         gathered = layer_gathers(objective, variables, mesh.size, copies=candidate.copies)
-        own = None if xla_defaults else step_options(objective, candidate.micro, variables, mesh, gathered)
+        own = None if xla_defaults else step_options(
+            objective, candidate.micro, variables, mesh, gathered, hosted=bool(settings.layout.host))
         options = compiler_options() or None if xla_defaults else at_effort(own, pipelined=pipelined)
         programs = [("step", candidate.lowered)]
         if candidate.prepare is not None:

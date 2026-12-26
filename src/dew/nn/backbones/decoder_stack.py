@@ -78,6 +78,7 @@ from ..sharding import (
 )
 from .decoder_block import DecoderBlock, RematPolicy, scanned_remat
 from .layer_names import (
+    LAYERS,
     array_rows,
     group_layers,
     group_name,
@@ -1725,13 +1726,10 @@ def _written_at(tree: Mapping, keys: tuple[str, ...], rows: tuple[int, ...], hel
     return written(tree, 0)
 
 
-def _stacked_period(runs: Iterable[Mapping]) -> int:
-    """The period a run stacked by stage on one stage was stacked by (`StackView.stage_form`), read off the
-    subtrees `runs` that hold it, one a collection: a periodic run's held by position of its period
-    (`layers_0` to `layers_{period - 1}`, `StackView._groups`), as many as its positions; a run stacked
-    whole, one."""
-    names = [name for run in runs for name in run]
-    positions = [index for name in names if (index := layer_index(name)) is not None]
+def _stacked_period(runs: Iterable[Mapping], prefix: str) -> int:
+    """A periodic run stores each position under its numbered name, a flat run stores its leaves."""
+    names = {name for run in runs for name in run}
+    positions = [index for name in names if (index := layer_index(name, prefix)) is not None]
     return max(positions) + 1 if positions and len(positions) == len(names) else 1
 
 
@@ -1747,7 +1745,7 @@ class StackView:
     broadcast: tuple[str, ...] = ()
     banked: tuple[str, ...] = ()
     batch_axis: int = 0
-    prefixes: tuple[str, ...] = ('layers_',)
+    prefixes: tuple[str, ...] = (LAYERS,)
     offset: int = 0
     """The first stored layer a pipeline's stages run (`StageSplit.prefix`); the layers before it
     and after its stages stay as they are stored."""
@@ -1789,7 +1787,7 @@ class StackView:
         through the one stage's index, which costs no copy."""
         return (self.stages, *((count,) if count > 1 else ()))
 
-    def _inside_name(self, first: int, count: int, prefix: str = 'layers_') -> str | None:
+    def _inside_name(self, first: int, count: int, prefix: str = LAYERS) -> str | None:
         """A run's name inside, None for a layer the view leaves as it is."""
         if count > 1:
             return group_name(first, count, prefix)
@@ -1856,7 +1854,8 @@ class StackView:
         return None if row is None else row[0].keys
 
     @staticmethod
-    def layer_structures(variables: Mapping[str, Mapping], layers: int) -> tuple[tuple, ...]:
+    def layer_structures(variables: Mapping[str, Mapping], layers: int, *, prefix: str = LAYERS
+                         ) -> tuple[tuple, ...]:
         """Group layers only where their variable trees agree after removing leading storage
         axes. Preserve bank identity and position even if projection packing makes two positions
         look alike. An already banked collection dictates the grouping of any unstacked rows. Layers no
@@ -1866,7 +1865,7 @@ class StackView:
         banks: list[tuple[str, ...]] = [()] * layers
         read = list(range(layers))
         for name in sorted({name for tree in (*variables.values(), *staged.values()) for name in tree}):
-            if (run := group_layers(name)) is None or len(run) < 2:
+            if (run := group_layers(name, prefix)) is None or len(run) < 2:
                 continue
             banked = any(name in tree for collection, tree in variables.items() if collection != 'cache')
             for index in range(run.start, min(run.stop, layers)):
@@ -1881,17 +1880,17 @@ class StackView:
         own: list[list[tuple]] = [[] for _ in range(layers)]
         for collection, tree in variables.items():
             for key, value in tree.items():
-                if (index := layer_index(key)) is not None and index < layers:
+                if (index := layer_index(key, prefix)) is not None and index < layers:
                     own[index].append((collection, *held(value), () if banks[index] else placements(value)))
         for name in sorted({key for runs in staged.values() for key in runs}):
-            if (run := group_layers(name)) is None:
+            if (run := group_layers(name, prefix)) is None:
                 continue
             stacked = {collection: runs[name] for collection, runs in staged.items() if name in runs}
-            period = _stacked_period(stacked.values())
+            period = _stacked_period(stacked.values(), prefix)
             # The stage and layer dimensions are leading axes on every stored position.
             # A position's structure is shared by all its repeats, so flatten it only once.
             for position in range(period):
-                offset = f'layers_{position}'
+                offset = f'{prefix}{position}'
                 entries = [(collection, *held(values, 2)) for collection, tree in stacked.items()
                            if (values := tree if period == 1 else tree.get(offset)) is not None]
                 for index in range(run.start + position, min(run.stop, layers), period):
@@ -2033,7 +2032,7 @@ class StackView:
             _placed(runs, group.keys, with_stacked_axes(stacked, len(shape)))
         return runs
 
-    def stored_layer(self, tree: Mapping, layer: int, part: str, prefix: str = 'layers_'):
+    def stored_layer(self, tree: Mapping, layer: int, part: str, prefix: str = LAYERS):
         """Restore a stored layer from its stage and offset, preserving any unstacked leaves."""
         def read(leaf, rows):
             for row in rows:
@@ -2044,7 +2043,7 @@ class StackView:
         return functools.reduce(merge, (jax.tree.map(functools.partial(read, rows=rows), held)
                                         for _, rows, held in parts))
 
-    def with_stored_layer(self, tree: Mapping, layer: int, part: str, value, prefix: str = 'layers_') -> dict:
+    def with_stored_layer(self, tree: Mapping, layer: int, part: str, value, prefix: str = LAYERS) -> dict:
         """`tree` with stored layer `layer`'s subtree `part` replaced by `value`, each leaf written where
         `stored_layer` read it: on the layer's own entry, or at its row of a run in place, cast to the run's
         dtypes, its other rows as stored."""
