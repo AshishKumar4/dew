@@ -27,23 +27,13 @@ def test_an_equally_exact_arm_passes_at_its_declared_seeds_and_one_three_times_o
     with pytest.raises(parity.GateFailure) as direct:
         parity.judge(rounded(3.0), seeds, "three times off")
 
-    # Every form can also serve as the reference. Keep a seed's result when its role changes.
+    # The same live callable can change sides. A second read of a seed consumes a spent input.
     def sample(seed):
-        near, reference, truth = rounded()(seed)
+        near, ref, truth = rounded()(seed)
         far, _, _ = rounded(3.0)(seed)
-        return (seed, near, reference, far), truth
+        return (iter((near,)), iter((ref,)), iter((far,))), truth
 
-    def form(index):
-        seen = set()
-
-        def once(seed, *arms):
-            assert seed not in seen
-            seen.add(seed)
-            return arms[index]
-
-        return once
-
-    close, reference, far = map(form, range(3))
+    close, reference, far = (lambda *arms, i=i: next(arms[i]) for i in range(3))
     compare = parity.comparisons(sample, seeds, "three times off")
     compare(close, reference)
     compare(reference, far)
@@ -54,11 +44,8 @@ def test_an_equally_exact_arm_passes_at_its_declared_seeds_and_one_three_times_o
 
 
 def test_a_value_not_finite_on_the_last_draw_a_site_evaluates_fails_it():
-    """A site whose every leaf passes at its first look (64 of its 256 declared seeds, `parity_stages.looks`)
-    stops there, and a NaN on the last draw it evaluated fails it, not finite: the hard rules read every
-    draw a site evaluates, whatever look its ratio decides at, its own draws or a pool
-    past the look a judge holds (seed 100 of 128 pooled). Clean, the same draws pass at that look, drawing no
-    seed past it."""
+    """A clean site stops at its first look. A NaN on the last evaluated seed fails it, including
+    a seed beyond that look when the judge receives a larger pool of draws."""
     from dew.parity_stages import looks
 
     declared = 256
@@ -103,11 +90,8 @@ def _stopped(draws: parity._Draws, seeds: int, **options) -> tuple[int, set[str]
 
 
 def test_a_judgements_stages_line_names_what_each_look_left_undecided(tmp_path, monkeypatch):
-    """A site's stages-log line (check1_judge's STAGES_LOG) names each look its judgement judged and what
-    that look left undecided, each finding's leaf, rule, measure and message (its ratio, interval and
-    bound): a site of 128 seeds whose Dew and reference errors are drawn alike is undecided at its first
-    look (64) and passes at its second, so an owner reads why a site drew past its first look from the log
-    alone."""
+    """The stages log preserves each leaf finding through the final decision, even when
+    a second look resolves the uncertainty of the first."""
     import json
 
     from check1_judge import STAGES_LOG, Verdict, _verdicts
@@ -124,13 +108,8 @@ def test_a_judgements_stages_line_names_what_each_look_left_undecided(tmp_path, 
 
 
 def test_no_seed_past_a_look_passes_a_look_its_own_seeds_refuse():
-    """A judge's pool holds seeds past a look (`evaluated`), every rule but the ratio's reading them all: a
-    look its own seeds refuse never passes by them. A site of 64 seeds whose worst row fails over its 64, and
-    whose later seeds raise the reference's worst row past it while Dew's error grows ten times, is judged at
-    its second stage over all 320, over, as the two stages judged it; and a site of 128 whose reference is
-    exact on its first look's 64 seeds alone, Dew's error three times the reference's past them, has no
-    ratio at that look and is over at the next (review of the sequential check, P1: each passed at its first
-    look)."""
+    """Later seeds cannot pass a failing look. Hold the worst row on a site whose first
+    64 seeds miss, and reject a site whose reference is exact only up to its first look."""
     rng = np.random.default_rng(15409)
     errors = rng.standard_normal(320)
     worst = np.zeros((320, 1, 2))
@@ -143,11 +122,8 @@ def test_no_seed_past_a_look_passes_a_look_its_own_seeds_refuse():
 
 
 def test_a_looks_interval_holds_errors_float64_scales_into_its_subnormals():
-    """A look's resampled sums (`_look_intervals`) of errors spanning more of a log than float64 holds once
-    scaled by their largest are summed by their logs: one seed's error 1.4 times the reference's and every
-    other's 744 below it (2.35 times the reference's), the resamples without that seed read 2.35, where
-    rounded to float64's least subnormal they read 1, and the first look of a site of 128 seeds passed a
-    site it does not decide (review of the sequential check, P1)."""
+    """Bootstrap samples omitting the first seed must retain the larger ratio in the remaining
+    log errors. Scaling into float64 subnormals would incorrectly round it to one."""
     mine, theirs = np.full(640, -744.06), np.full(640, -2 * np.log(1.4) - 745.10)
     mine[0], theirs[0] = 0.0, -2 * np.log(1.4)
     from dew.parity_stages import looks
@@ -157,9 +133,7 @@ def test_a_looks_interval_holds_errors_float64_scales_into_its_subnormals():
 
 
 def test_an_infinite_value_fails_a_look_not_finite_with_no_ratio_read():
-    """An infinite value at a site of 128 seeds fails its first look not finite, its leaf left out of the
-    look's resampled intervals, whose infinity less the largest was NaN, NumPy's warning raised before any
-    finding (review of the sequential check, P1)."""
+    """A nonfinite leaf fails before its interval can subtract infinity from infinity."""
     errors = np.random.default_rng(10).standard_normal(640)
     mine, finite = errors.copy(), np.ones((640, 1), bool)
     mine[10], finite[10] = np.inf, False
@@ -167,10 +141,7 @@ def test_an_infinite_value_fails_a_look_not_finite_with_no_ratio_read():
 
 
 def test_a_host_class_judged_alone_takes_no_typical_draws_pass():
-    """A host class judged alone over every draw it holds (`staged_site`'s `at`, check1_judge's
-    `_passes_alone`) is judged as a first stage was, no typical draw passing a leaf its pooled ratio leaves
-    undecided: one seed six times off among sixty-three equal ones stays inconclusive (review of the
-    sequential check: at its last look, the typical draw passed it)."""
+    """A typical draw cannot pass an unresolved pooled ratio for a host class judged alone."""
     mine, theirs = np.zeros(64), np.zeros(64)
     theirs[0], mine[0] = 30.0, 30.0 + 2 * np.log(6)
     assert _stopped(_scalars(mine, theirs), 64, at=(64,)) == (64, set(), {"inconclusive"})
