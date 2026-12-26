@@ -1134,6 +1134,11 @@ def decode_gated_delta_rule(query, key, value, g, beta, state, active=None, *,
     return out[:, None], final
 
 
+PER_HEAD = ('rate', 'skip')
+"""A decode step's operands of a head, `[Hv]` (a rated decay's rate, the skip's `D`), each placed by its
+heads (`stepped_per_shard`, `steps_per_shard`), every other a token's own."""
+
+
 def stepped_per_shard(hooks: recurrence.Hooks, state: jax.Array, query: jax.Array, key: jax.Array,
                       value: jax.Array, log_decay: jax.Array | None, beta: jax.Array,
                       active: jax.Array | None, *, rate: jax.Array | None = None,
@@ -1150,7 +1155,7 @@ def stepped_per_shard(hooks: recurrence.Hooks, state: jax.Array, query: jax.Arra
     given = {name: operand for name, operand in (('query', query), ('key', key), ('value', value),
                                                   ('log_decay', log_decay), ('beta', beta), ('rate', rate),
                                                   ('skip', skip)) if operand is not None}
-    specs = {name: (P(heads) if name in ('rate', 'skip') else three if operand.ndim == 3 else two)
+    specs = {name: (P(heads) if name in PER_HEAD else three if operand.ndim == 3 else two)
              for name, operand in given.items()}
     if active is None:
         def local_unmasked(held, given):
@@ -1180,7 +1185,10 @@ def steps_per_shard(hooks: recurrence.Hooks, state: jax.Array, given: dict[str, 
     rows, heads = grouped_heads((state.shape[0], 1, *given['value'].shape[2:]), given['key'].shape[2])
     memory = P(rows, heads, None, None)
     operands = {**given, **({} if active is None else {'active': active})}
-    specs = {name: P(rows, None, *((heads, *(None,) * (operand.ndim - 3)) if operand.ndim > 2 else ()))
+    # A token's own operands `[B, S, ...]` by its rows and heads; a head's (a rated decay's rate, the skip's
+    # `D`) by its heads, as `stepped_per_shard` places them.
+    specs = {name: P(heads) if name in PER_HEAD else
+             P(rows, None, *((heads, *(None,) * (operand.ndim - 3)) if operand.ndim > 2 else ()))
              for name, operand in operands.items()}
 
     def local(held, operands):
@@ -1348,13 +1356,22 @@ class FusedToken:
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class SteppedToken:
-    """A delta rule layer's decode tokens on its decode step between its own conv and gated norm (the decode
+    """A recurrent layer's decode tokens on its decode step between its own conv and norm (the decode
     selector's 'rime', `DELTA_DECODE`): `held_scan`'s `token` as `FusedToken` is, its operands its fields. The
-    conv runs over the held history beside the step (`held_conv1d`, its `parts` l2-normalizing the queries
-    and keys), then a staged call's tokens (`several`, a verify's, a fold's) step in one call of the step
-    (`recurrence.steps`: Rime's staged launch where it takes them, `steps_per_shard`), a lone token on the
-    named `kernel` (`stepped_per_shard`); the output before the norm, which the layer applies. So a commit
-    folds a row's accepted tokens in one launch (`FusedSteps`), as the fused token's."""
+    conv runs over the held history beside the step (`held_conv1d`, its `parts` the conv's pieces, a delta
+    rule's queries and keys l2-normalized, with its `conv_bias` where it has one), then a staged call's
+    tokens (`several`, a verify's, a fold's) step in one call of the step (`recurrence.steps`: Rime's staged
+    launch where it takes them, `steps_per_shard`), a lone token on the named `kernel`
+    (`stepped_per_shard`). The readout returns in the conv's dtype before the layer gates it. The state
+    keeps the step's precision. A commit folds a row's
+    accepted tokens in one launch (`FusedSteps`), as the fused token's.
+
+    The conv's pieces, `heads` and `widths` in its order, are the step's operands `pieces` names: a delta
+    rule's queries, keys and values, its queries scaled by the root of their width (`scaled`) and its
+    queries and keys repeated to the value heads; Mamba-2's x, B and C (values, keys, queries), unscaled,
+    its B and C read by their groups (`grouped`). `per_row` are the step's operands of a token `[B, S, Hv,
+    ...]` (a delta rule's log decay and write gate, Mamba-2's step), `per_head` a head's `[Hv]` (Mamba-2's
+    rated decay's rate and skip's `D`)."""
 
     hooks: recurrence.Hooks = dataclasses.field(metadata={"static": True})
     taps: jax.Array
@@ -1367,6 +1384,12 @@ class SteppedToken:
     dtype: jnp.dtype = dataclasses.field(metadata={"static": True})
     several: bool = dataclasses.field(metadata={"static": True})
     kernel: str = dataclasses.field(metadata={"static": True})
+    per_head: dict = dataclasses.field(default_factory=dict)
+    conv_bias: jax.Array | None = None
+    pieces: tuple[str, str, str] = dataclasses.field(default=('query', 'key', 'value'),
+                                                     metadata={"static": True})
+    scaled: bool = dataclasses.field(default=True, metadata={"static": True})
+    grouped: bool = dataclasses.field(default=False, metadata={"static": True})
 
     def __call__(self, mixed, history, held, *, last: bool = False, kept: jax.Array | None = None,
                  outputs: bool = True):
@@ -1383,27 +1406,33 @@ class SteppedToken:
             fresh = jnp.asarray(self.starts, bool)[:, 0]
             held = jnp.where(fresh[:, None, None, None], jnp.zeros((), held.dtype), held)
             history = jnp.where(fresh[:, None, None], jnp.zeros((), history.dtype), history)
-        # The conv's queries, keys and values, each its own piece (`causal_conv1d`'s `parts`).
-        convolved, moved = held_conv1d(mixed, self.taps, valid, history.astype(mixed.dtype), parts=self.parts,
-                                       dtype=self.dtype, each=self.several and not last)
-        query, key, value = (jnp.asarray(part).reshape(batch, count, heads, width)
-                             for part, heads, width in zip(convolved, self.heads, self.widths, strict=True))
-        query, key = (repeat_kv_heads(x, self.heads[2]) for x in (query, key))
+        # The conv's pieces, each its own (`causal_conv1d`'s `parts`), the step's operands they name.
+        convolved, moved = held_conv1d(mixed, self.taps, valid, history.astype(mixed.dtype),
+                                       bias=self.conv_bias, parts=self.parts, dtype=self.dtype,
+                                       each=self.several and not last)
+        named = {name: jnp.asarray(part).reshape(batch, count, heads, width) for name, part, heads, width
+                 in zip(self.pieces, convolved, self.heads, self.widths, strict=True)}
+        query, key, value = named['query'], named['key'], named['value']
+        if not self.grouped:
+            query, key = (repeat_kv_heads(x, value.shape[2]) for x in (query, key))
         work = at_least_fp32(value.dtype)
+        scale = query.shape[-1] ** -0.5 if self.scaled else 1.0
         given: dict[str, jax.Array] = {
-            'query': query.astype(work) * self.widths[0] ** -0.5, 'key': key.astype(work),
-            'value': value.astype(work), **{name: x.astype(work) for name, x in self.per_row.items()}}
+            'query': query.astype(work) * scale, 'key': key.astype(work), 'value': value.astype(work),
+            **{name: x.astype(work) for name, x in self.per_row.items()}}
+        per_head = {name: x.astype(work) for name, x in self.per_head.items()}
         active = None if valid is None else jnp.asarray(valid, bool)
         if self.several:
-            out, state = steps_per_shard(self.hooks, held, given, active, last=last, outputs=outputs,
-                                         kernel=self.kernel)
+            out, state = steps_per_shard(self.hooks, held, {**given, **per_head}, active, last=last,
+                                         outputs=outputs, kernel=self.kernel)
         else:
-            query, key, value, log_decay, beta = (given[name][:, 0] for name in
-                                                  ('query', 'key', 'value', 'log_decay', 'beta'))
-            out, state = stepped_per_shard(self.hooks, held, query, key, value, log_decay, beta,
-                                           None if active is None else active[:, 0], kernel=self.kernel)
+            one = {name: x[:, 0] for name, x in given.items()}
+            out, state = stepped_per_shard(self.hooks, held, one['query'], one['key'], one['value'],
+                                           one.get('log_decay'), one['beta'],
+                                           None if active is None else active[:, 0], kernel=self.kernel,
+                                           **per_head)
             out = out[:, None]
-        return None if out is None else out.reshape(batch, count, -1), moved, state
+        return None if out is None else out.astype(self.dtype).reshape(batch, count, -1), moved, state
 
 
 @jax.tree_util.register_dataclass
