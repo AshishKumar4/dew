@@ -62,6 +62,48 @@ def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it
     assert run(changed) == (3 * scale, {})
 
 
+def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(capsys):
+    """A mesh operation binds only its constants. Fresh inputs and their gradients use the held span."""
+    from dew.mesh import over_arrays
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+
+    def scaled(x, *, scale):
+        print("traced scaled")
+        return x * x * scale
+
+    def run(x, scale):
+        def loss(value):
+            call, arrays = over_arrays(scaled, (value,), {"scale": scale})
+            return derivatives.marked(Algebra(), call)(*arrays)
+
+        result, slope = jax.jit(jax.value_and_grad(loss))(x)
+        return (float(result), float(slope)), _traced(capsys)
+
+    _traced(capsys)
+    assert run(2.0, 3) == ((12.0, 12.0), {"scaled": 1})
+    assert run(4.0, 3) == ((48.0, 24.0), {})
+    assert run(4.0, 2) == ((32.0, 16.0), {"scaled": 1})
+
+
+def test_a_symbolic_reverse_saves_only_the_factor_its_gradient_reads():
+    """With the same argument types either factor can be frozen. The forward must see which one."""
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.derivatives import declared_derivative
+
+    def forward(x, y):
+        return x.value * y.value, (y.value if x.perturbed else None, x.value if y.perturbed else None)
+
+    def backward(factors, bar):
+        return tuple(None if factor is None else factor * bar for factor in factors)
+
+    product = declared_derivative(Protected(), lambda x, y: x * y, forward, backward,
+                                  symbolic_zeros=True)
+    for live, expected in ((0, 3.0), (1, 2.0), ((0, 1), (3.0, 2.0))):
+        got = jax.jit(jax.grad(product, argnums=live))(2.0, 3.0)
+        np.testing.assert_array_equal(got, expected)
+
+
 def test_a_marked_span_no_statement_holds_is_traced_at_each_call_and_counted():
     """A marked span of a function no statement holds (one reading a lock) computes its value, traced at each
     call, each counted where the algebra's records are read (`derivations.spans`)."""

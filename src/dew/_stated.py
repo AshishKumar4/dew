@@ -740,7 +740,7 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
 
 
 def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
-           own: bool = True, here: bool = False) -> JSON:
+           own: bool = True, here: bool = False) -> str:
     """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
     holds an equal value iterated alike, computed in `O(V + E + B)` via Rime (`rime.StatedWalk`): a mapping's
     and a set's members in the order they iterate, which code reading them traces in (a set of strings
