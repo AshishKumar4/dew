@@ -47,7 +47,7 @@ def training_draw(length: int, parts, dtype, seed: int):
         x_key, taps_key, *piece_keys = jax.random.split(jax.random.fold_in(jax.random.key(1724), seed),
                                                         2 + len(parts))
         x = jax.random.normal(x_key, (2, length, channels), jnp.float32).astype(dtype)
-        weights = jax.random.normal(taps_key, (channels, 4), jnp.float32) * 0.5
+        weights = jax.random.normal(taps_key, (channels, 1, 4), jnp.float32) * 0.5
         grads = tuple(jax.random.normal(key, (2, length, width), jnp.float32).astype(dtype)
                       for key, (width, _) in zip(piece_keys, parts, strict=True))
         return x, weights, grads
@@ -57,7 +57,7 @@ def operands(batch, length, parts, *, taps=4, dtype=jnp.bfloat16, bias=False, va
     rng = np.random.default_rng(seed)
     channels = sum(width for width, _ in parts)
     x = jnp.asarray(rng.normal(size=(batch, length, channels)), dtype)
-    weights = jnp.asarray(rng.normal(size=(channels, taps)) * 0.5, jnp.float32)
+    weights = jnp.asarray(rng.normal(size=(channels, 1, taps)) * 0.5, jnp.float32)
     shift = jnp.asarray(rng.normal(size=(channels,)) * 0.1, jnp.float32) if bias else None
     # Right-padded rows: the second keeps half its tokens.
     kept = jnp.asarray(np.arange(length)[None, :] < np.array([length, length // 2] * batch)[:batch, None])
@@ -203,6 +203,36 @@ def test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv
                            kernel=public)
 
 
+@RIME_LAUNCHES
+def test_a_scanned_stack_of_convs_on_rimes_launches_keeps_its_stored_taps_for_the_backward():
+    """Three conv layers (`DepthwiseConv1d`'s taps, `causal_conv1d`) scanned over their stacked parameters,
+    on Rime's launches named (an H100 off a GPU): the backward holds the stored taps `[L, D, 1, K]`
+    themselves, no `[L, D, K]` copy of them beside (row 19956: the module's `weight[:, 0, :]`, outside the
+    conv's rule, was saved for every layer), and the taps' gradient is laid as they are stored."""
+    from flax import linen as nn
+
+    from dew.nn.linear import DepthwiseConv1d, causal_conv1d
+
+    layers, channels, width = 3, NARROW[0][0], 4
+
+    class Layer(nn.Module):
+        @nn.compact
+        def __call__(self, h, _):
+            taps, _ = DepthwiseConv1d(features=channels, kernel=width)()
+            return causal_conv1d(h, taps, activation=True, dtype=h.dtype), None
+
+    stack = nn.scan(Layer, variable_axes={"params": 0}, split_rngs={"params": True}, length=layers)()
+    x = jnp.asarray(np.random.default_rng(19956).normal(size=(2, 16, channels)), jnp.bfloat16)
+    params = stack.init(jax.random.key(19956), x, None)["params"]
+    assumed = generation.assumed("sm90") if interprets() else contextlib.nullcontext()
+    with assumed, generation.chosen(short_conv="rime"):
+        out, pullback = jax.vjp(lambda params: stack.apply({"params": params}, x, None)[0], params)
+        (grads,) = pullback(jnp.ones_like(out))
+    held = [leaf.shape for leaf in jax.tree.leaves(pullback)]
+    assert (layers, channels, width) not in held, held
+    assert jax.tree.map(jnp.shape, grads) == jax.tree.map(jnp.shape, params)
+
+
 def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True,
                            segments=None, kernel=kernel_conv):
     """`test_the_kernels_compute_causal_conv1d`'s checks, under `activation`, a packed call's documents
@@ -279,6 +309,7 @@ def test_documents_that_continue_another_convolve_after_their_chain_as_their_own
                              gradient_seeds=FORKED_GRADIENT_SEEDS[layout], rows=FORKED_ROWS)
 
 
+@pytest.mark.mesh(devices=2)
 def test_a_16_bit_convs_weight_gradients_round_once_with_its_rows_split():
     """A bf16 conv's (`linear.causal_conv1d`, its taps and bias bf16) output and gradients with its rows split
     over an Auto data axis of two, each device convolving its own rows (`linear._per_row_shard`), on par
@@ -296,7 +327,7 @@ def test_a_16_bit_convs_weight_gradients_round_once_with_its_rows_split():
     def draw(seed):
         rng = np.random.default_rng(np.random.SeedSequence([seed, 20480]))
         x, cotangent = (jnp.asarray(rng.standard_normal((4, 64, 32)), jnp.bfloat16) for _ in range(2))
-        taps = jnp.asarray(rng.standard_normal((32, 4)) * 0.5, jnp.bfloat16)
+        taps = jnp.asarray(rng.standard_normal((32, 1, 4)) * 0.5, jnp.bfloat16)
         return x, taps, jnp.asarray(rng.standard_normal(32), jnp.bfloat16), cotangent
 
     # Under the mesh the conv's rows split over its data axis, as the rule table places them (`_row_split`);

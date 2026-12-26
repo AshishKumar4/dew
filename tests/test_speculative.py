@@ -828,7 +828,7 @@ def test_a_held_convs_history_after_each_token_is_the_one_its_tokens_up_to_it_le
 
     rng = np.random.default_rng(17421)
     x, held, taps = (jnp.asarray(rng.standard_normal(shape), jnp.float32)
-                     for shape in ((2, 5, 3), (2, 3, 3), (3, 4)))
+                     for shape in ((2, 5, 3), (2, 3, 3), (3, 1, 4)))
     valid = None if valid is None else jnp.asarray(valid, bool)
     segments = None if segments is None else jnp.asarray(segments, jnp.int32)
     _, each = held_conv1d(x, taps, valid, held, segments=segments, each=True)

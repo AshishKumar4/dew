@@ -24,7 +24,7 @@ from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write,
 from dew.nn.kernels.recurrence_algebra import prefix_difference, suffix_sums, sums_before
 from dew.nn.precision import at_least_fp32, compensated_add
 from dew.nn.scatter import gather_positions
-from dew.nn.sharding import rows_like
+from dew.nn.sharding import placed_like, rows_like
 
 TWO_PI = (np.float32(2 * np.pi), np.float32(2 * np.pi - float(np.float32(2 * np.pi))))
 """2 pi as fp32's nearest and what it drops, a turn's whole in double float."""
@@ -690,11 +690,15 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     batch, length, heads, _ = query.shape
     count = firsts.shape[1]
     aligned = AlignedDocuments.of(Forked(firsts, loads, stores, None, held, adds), length, chunk)
-    chunks = aligned.length // chunk
-    real = aligned.laid(rows_like(jnp.ones((batch, length), jnp.bool_), firsts))[0]
+    chunks = aligned.document.shape[1]
+    offset = jnp.arange(chunk, dtype=jnp.int32)
+    real = offset < aligned.taken[..., None]
+    # Each token appears exactly once. A gap reads zero and writes past the end of its row.
+    tokens = jnp.where(real, aligned.start[..., None] + offset, length).reshape(batch, -1)
 
     def laid(x):
-        return _chunked(aligned.laid(x)[0], chunks, chunk)
+        found = jax.vmap(lambda row, at: row.at[at].get(mode="fill", fill_value=0))(x, tokens)
+        return _chunked(found, chunks, chunk)
 
     q, k = (laid(jnp.asarray(x, work)[..., :turned]) for x in (query, key))
     v, do = (laid(jnp.asarray(x, work)) for x in (value, d_out))
@@ -704,7 +708,7 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     log, phi, chunk_rot = _chunk_frames(laid(g), laid(_reduced_turn(turn, work)), cut_laid)
     seen = jnp.cumsum(cut_laid.astype(jnp.int32), axis=-1)
     b = laid(jnp.asarray(beta, work))
-    on = _chunked(real, chunks, chunk)[:, None]
+    on = real[:, None]
     reads, writes = on & (seen == 0), on & (seen == seen[..., -1:])
     (readers, rem_q), (writers, rem_k) = _sides(q, k, phi, log, b, reads, writes, scale)
     head, alive, last, final = aligned.document, aligned.alive, aligned.last, aligned.final
@@ -751,13 +755,14 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
                     *chunk_rot, reverse=True)
 
     def unlaid(total):
-        return aligned.unlaid(jnp.reshape(jnp.moveaxis(total, 1, 3),
-                                          (batch, aligned.length, heads, total.shape[-1])))
+        values = jnp.moveaxis(total, 1, 3).reshape(batch, chunks * chunk, heads, total.shape[-1])
+        out = placed_like(jnp.zeros((batch, length, heads, total.shape[-1]), values.dtype), values)
+        return jax.vmap(lambda row, at, x: row.at[at].set(x, mode="drop"))(out, tokens, values)
 
     # A chunk's tokens apart where a vanished decay cuts them (each chunk one document's).
     ids = head[:, None, :, None] * (chunk + 1) + seen
     # Each token's group, counted from its document's first token (a chunk's edge).
-    teams = _chunked(aligned.within // group, chunks, chunk)[:, None]
+    teams = ((aligned.within[..., None] + offset) // group)[:, None]
     sides = ((readers, rem_q, reads), (writers, rem_k, writes))
     return (q, k, phi, v, do, log, b, ids, teams, sides, memories, leaving, passes, chunk_rot), unlaid
 

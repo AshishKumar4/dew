@@ -120,12 +120,14 @@ def _padding_last(ids: jax.Array) -> jax.Array:
     return ids.astype(word) - jnp.asarray(1, word)
 
 
-def _searched(ordered: jax.Array, wanted: jax.Array, side: str) -> jax.Array:
-    """Each of `wanted` `[B, N]`'s position in its row of `ordered` `[B, M]` (`jnp.searchsorted`), its binary
-    search unrolled into one program: the default's loop ran each of its log2(M) trips as a launch of its
-    own, a GPU's loop iteration each, a speculative verify's search outlasting its attention."""
-    return jax.vmap(lambda row, ids: jnp.searchsorted(row, ids, side=side, method="scan_unrolled"))(ordered,
-                                                                                                    wanted)
+def searched_rows(ordered: jax.Array, wanted: jax.Array, side: str) -> jax.Array:
+    """Insertion positions in each ordered row, for that row's keys or keys shared by all rows.
+
+    Unroll the binary search into one program. A loop would launch kernels at every level of the
+    search for a query's keys or a chunk's document.
+    """
+    search = functools.partial(jnp.searchsorted, side=side, method="scan_unrolled")
+    return jax.vmap(search, in_axes=(0, None if wanted.ndim == 1 else 0))(ordered, wanted)
 
 
 def query_order(ids: jax.Array) -> jax.Array:
@@ -140,7 +142,7 @@ def held_keys(segment_ids: CrossDocuments) -> jax.Array:
     ascending order (`CrossDocuments`), which needs no sort."""
     queries, keys = document_ids(segment_ids)
     ordered, wanted = _padding_last(keys), _padding_last(queries)
-    return _searched(ordered, wanted, "right") - _searched(ordered, wanted, "left")
+    return searched_rows(ordered, wanted, "right") - searched_rows(ordered, wanted, "left")
 
 
 def holds_keys(segment_ids: CrossDocuments) -> jax.Array:
@@ -149,7 +151,8 @@ def holds_keys(segment_ids: CrossDocuments) -> jax.Array:
     none."""
     queries, keys = document_ids(segment_ids)
     ordered, wanted = jnp.sort(_padding_last(keys), axis=-1), _padding_last(queries)
-    return (queries != 0) & (_searched(ordered, wanted, "right") > _searched(ordered, wanted, "left"))
+    found = searched_rows(ordered, wanted, "right") > searched_rows(ordered, wanted, "left")
+    return (queries != 0) & found
 
 
 def aligned_places(segment_ids: CrossDocuments) -> jax.Array:
@@ -158,8 +161,8 @@ def aligned_places(segment_ids: CrossDocuments) -> jax.Array:
     queries, _ = document_ids(segment_ids)
     order = query_order(queries)
     ordered = jnp.take_along_axis(_padding_last(queries), order, axis=-1)
-    first = _searched(ordered, ordered, "left")
-    count = _searched(ordered, ordered, "right") - first
+    first = searched_rows(ordered, ordered, "left")
+    count = searched_rows(ordered, ordered, "right") - first
     # A query's rank among its document's queries and their count, put back in the queries' order.
     placed = rows_put(jnp.zeros_like(order), (jnp.arange(queries.shape[0])[:, None], order),
                       jnp.arange(queries.shape[-1])[None, :] - first - count)
@@ -177,7 +180,7 @@ def cross_document_mask(segment_ids: CrossDocuments, *, causal: bool,
     # under explicit sharding (test_parallelism_matrix's data4_explicit).
     _, keys = document_ids(segment_ids)
     ordered = _padding_last(keys)
-    key_rank = jnp.arange(keys.shape[-1])[None, :] - _searched(ordered, ordered, "left")
+    key_rank = jnp.arange(keys.shape[-1])[None, :] - searched_rows(ordered, ordered, "left")
     keep = document_mask(segment_ids) & visible(aligned_places(segment_ids)[:, :, None], key_rank[:, None, :],
                                                  causal=causal, window=sliding_window)
     return keep[:, None]

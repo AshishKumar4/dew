@@ -34,15 +34,8 @@ def document_tables(forked: Forked, length: int, *, entered: bool = False):
     writes (`entered`), the forks table `[B, NC, 3]`: each document's first chunk the document, -1 at every
     other."""
     aligned = AlignedDocuments.of(forked, length, chunked.CHUNK)
-    firsts = jnp.asarray(forked.firsts, jnp.int32)
-    ends = jnp.minimum(jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1), length)
-    # Each chunk's first token's place within its document, and the chunk's tokens: its document's from there.
-    within = aligned.within[:, ::chunked.CHUNK]
-    start = jnp.where(aligned.alive, jnp.take_along_axis(firsts, aligned.document, axis=1) + within, 0)
-    taken = jnp.where(aligned.alive, jnp.minimum(jnp.take_along_axis(ends, aligned.document, axis=1) - start,
-                                                 chunked.CHUNK), 0)
-    opens = aligned.alive & (within == 0)
-    table = chunked.aligned_table(start, taken, opens)
+    opens = aligned.loads >= 0
+    table = chunked.aligned_table(aligned.start, aligned.taken, opens)
     words = [aligned.loads, aligned.stores, *((jnp.where(opens, aligned.document, -1),) if entered else ())]
     return table, jnp.stack(words, axis=-1)
 
