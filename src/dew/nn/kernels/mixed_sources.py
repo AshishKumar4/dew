@@ -28,9 +28,11 @@ from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import jax
+import jax.extend.core as jcore
 import jax.numpy as jnp
 
 from dew._rime import composites, rows_dispatch
+from dew.nn import programs
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation
 from dew.nn.kernels.norm_swiglu import DTYPES
@@ -44,6 +46,7 @@ from dew.nn.sharding import (
     replica_operand,
     spec_partitions,
     typed_mesh,
+    varying_like,
     whole_first,
     whole_tables,
 )
@@ -233,34 +236,31 @@ def _adapted_forward(read: "_Read", dtype, *operands) -> tuple[tuple[jax.Array, 
     return (shares, normed), (operands, shares, dots, rms_inv, stream_rms_inv)
 
 
-def row_tile(rows: int) -> int:
-    """The rows a trip of a loop over a read's rows spans (`over_row_tiles`): one wave of the GPU's
-    multiprocessors, a row a lane of one warp on each (`multiprocessors * warp_threads`, at a power of two:
-    4,096 on an H100, a B200 and a B300), so a trip's column sums reduce down every lane of every
-    multiprocessor and its working set is the GPU's, not the tokens' (row 18794); every row where the target
-    states no multiprocessors (a host's). A tile sized to half an L2 partition, 64 to 128 rows of an adapted
-    read's reverse on an H100, ran an 8,192-token read as 64 trips of twenty-odd kernels, each behind a
-    host gap (row 19914): this one runs it in two."""
-    target = generation.gpu_target()
-    if not target.multiprocessors:
-        return rows
-    wave = target.multiprocessors * target.multiprocessor.warp_threads
-    return min(rows, 1 << (wave.bit_length() - 1))
-
-
-def over_row_tiles(pull: Callable, rowed, tile: int):
+def over_row_tiles(pull: Callable, rowed, tile: int | None = None):
     """`pull(rowed) -> (summed, per_row)` over `rowed`, a tree of arrays sharing a leading axis of rows,
-    `tile` rows a trip: one call where the tile holds every row, else a scan over the whole tiles and one
-    call over the rows left. `summed` added over the trips and `per_row` (each leaf's leading axis the
-    trip's rows) rejoined over every row: no operand padded, no row held past its trip's."""
+    `tile` rows a trip where given (a grouped read's one group a trip, its rows tiled within it), else as many
+    as hold a trip's working set within its operands' own bytes (`fitting_tile`): one call where they hold
+    every row's, else a scan over the whole tiles and one call over the rows left. `summed` added over the
+    trips, from zeros varying as its sums do (`sharding.varying_like`: a map's manual axes its operands
+    vary over), and `per_row` (each leaf's leading axis the trip's rows) rejoined over every row: no
+    operand padded, no row held past its trip's."""
     rows = jax.tree.leaves(rowed)[0].shape[0]
+    if tile is None:
+        whole = jax.make_jaxpr(pull, return_shape=True)(rowed)
+        tile = fitting_tile(whole[0], rows)
+    else:
+        whole = None
     if tile >= rows:
         return pull(rowed)
     blocks, rem = divmod(rows, tile)
     full = blocks * tile
     head = jax.tree.map(lambda leaf: leaf[:full].reshape(blocks, tile, *leaf.shape[1:]), rowed)
-    zero = jax.tree.map(lambda part: jnp.zeros(part.shape, part.dtype),
-                        jax.eval_shape(pull, jax.tree.map(lambda leaf: leaf[0], head))[0])
+    # A sum's type is its trips' alike, the whole call's or a tile's.
+    traced, (summed, _) = whole if whole is not None else jax.make_jaxpr(pull, return_shape=True)(
+        jax.tree.map(lambda leaf: leaf[0], head))
+    avals = jax.tree.unflatten(jax.tree.structure(summed), traced.out_avals[:len(jax.tree.leaves(summed))])
+    zero = jax.tree.map(lambda each, aval: varying_like(jnp.zeros(each.shape, each.dtype), aval),
+                        summed, avals)
 
     def trip(total, piece):
         summed, per_row = pull(piece)
@@ -274,6 +274,16 @@ def over_row_tiles(pull: Callable, rowed, tile: int):
     return (jax.tree.map(jnp.add, total, summed),
             jax.tree.map(lambda head_rows, tail_rows: jnp.concatenate([head_rows, tail_rows], axis=0),
                          joined, per_row))
+
+
+def fitting_tile(traced: jcore.Jaxpr, rows: int) -> int:
+    """The rows a trip of a loop over a read's `rows` rows spans (`over_row_tiles`), from `traced`, one call's
+    program over every row (`programs.working_set`): every row where the call's working set beside its
+    operands fits within those operands' own bytes, so a read's pullback holds at most twice what the read
+    holds already; else as many rows as hold it there, a trip's working set its rows' share. A wave of the
+    GPU a trip ran a B300's 65,536-token adapted read's reverse as 16 scan trips of twenty-odd kernels."""
+    operands, made = programs.working_set(traced)
+    return rows if made <= operands else max(1, rows * operands // made)
 
 
 def wide_source(source, wide) -> jax.Array:
@@ -341,8 +351,8 @@ def _adapted_tile_pullback(
 
 def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
     """Analytical XLA/tensor-core pullback of `adapter_inputs` (rows 18759, 18794, 18901): one pullback
-    body over the tokens a wave's tile at a time (`over_row_tiles`, `row_tile`), its tail directly, no
-    operand padded."""
+    body over the tokens a tile at a time (`over_row_tiles`, `fitting_tile`), its tail directly, no operand
+    padded."""
     operands, shares, dots, rms_inv, stream_rms_inv = saved
     sources, weights, queries, starts, bias, known, valid, fixed_scores = operands
     d_shares, d_normed = cotangent
@@ -378,7 +388,7 @@ def _adapted_pulled(read: "_Read", saved, _ops, cotangent, live) -> tuple:
             return (q_part, st_part), (out_s, w_part)
 
         (queries_bar, starts_bar), (source_bars, w_bar_core) = over_row_tiles(
-            pull, (tuple(sources), weights, coeff_dot, coeff_rms, d_normed, stream_rms_inv), row_tile(rows_a))
+            pull, (tuple(sources), weights, coeff_dot, coeff_rms, d_normed, stream_rms_inv))
     weights_bar = (w_bar_core + (0 if known is None else d_scores_grouped @ known.T)
                    if w_bar_core is not None else jnp.zeros_like(weights))
     starts_out = starts_bar.reshape(1, read.n)
@@ -645,9 +655,9 @@ def _ranked_mixer(at_w: jax.Array, wide, device_rows: int) -> Callable[[jax.Arra
 
 
 def _chunked_source_dot(source, q_wide: jax.Array, w_wide: jax.Array, wide) -> jax.Array:
-    """Compute `sum_r (v @ q_wide.T)[t, r] * w_wide[t, r]` in `wide` precision over the tokens a wave's tile
-    at a time (`over_row_tiles`, `row_tile`), its tail directly, no operand padded (row 18794): a narrow
-    source is widened a trip at a time, never whole."""
+    """Compute `sum_r (v @ q_wide.T)[t, r] * w_wide[t, r]` in `wide` precision over the tokens a tile at a
+    time (`over_row_tiles`, `fitting_tile`), its tail directly, no operand padded (row 18794): a narrow
+    source is widened a trip at a time, never whole beyond what its operands hold."""
     def dot_rows(rowed):
         piece, w_c = rowed
         v_c = wide_source(piece, wide)
@@ -655,7 +665,7 @@ def _chunked_source_dot(source, q_wide: jax.Array, w_wide: jax.Array, wide) -> j
 
     if not isinstance(source, Partial) and source.dtype == wide:
         return dot_rows((source, w_wide))[1]
-    return over_row_tiles(dot_rows, (source, w_wide), row_tile(w_wide.shape[0]))[1]
+    return over_row_tiles(dot_rows, (source, w_wide))[1]
 
 
 def _factored_read(

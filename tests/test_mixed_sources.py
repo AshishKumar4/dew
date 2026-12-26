@@ -518,6 +518,56 @@ def test_an_adapted_reads_inputs_hold_to_their_float64_truth(kind, valid, lead):
             assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]), kind, scaled=2e-5)
 
 
+def test_a_loop_over_rows_holds_a_trip_within_its_operands_bytes_and_reads_as_one_call():
+    """`mixed_sources.over_row_tiles` of a pull whose working set is several times its operands' bytes (each
+    bf16 row widened and multiplied beside itself): as many rows a trip as hold it within those bytes
+    (`fitting_tile`), a scan over whole tiles and its tail one call, its rows and sums as one call's; a pull
+    within them one call."""
+    # Small integers: every sum exact in f32 whatever order a tile's reduction takes.
+    x = jnp.asarray(np.random.default_rng(19914).integers(-3, 4, size=(1000, 64)), jnp.bfloat16)
+
+    def pull(rowed):
+        wide = rowed.astype(jnp.float32)
+        squared = wide * wide
+        return jnp.sum(squared, axis=0), jnp.sum(squared * wide, axis=-1)
+
+    def tiled(rowed):
+        return mixed_sources.over_row_tiles(pull, rowed)
+
+    assert 1 < mixed_sources.fitting_tile(jax.make_jaxpr(pull)(x), 1000) < 1000
+    assert [eqn.primitive.name for eqn in jax.make_jaxpr(tiled)(x).eqns].count("scan") == 1
+    for got, want in zip(jax.tree.leaves(tiled(x)), jax.tree.leaves(pull(x)), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    assert mixed_sources.fitting_tile(jax.make_jaxpr(lambda rowed: ((), rowed + 1))(x), 1000) == 1000
+
+
+def test_an_adapted_reads_reverse_over_a_b300s_tokens_walks_them_in_a_few_trips():
+    """An adapted read's reverse (`mixed_sources.adapter_inputs`, each token's row weights) over 65,536 bf16
+    tokens of six 2048-wide sources, compiled for a compile-only B300: its loop over the tokens
+    (`mixed_sources.over_row_tiles`) spans as many a trip as hold the trip's working set within its operands'
+    own bytes (`mixed_sources.fitting_tile`), at most three trips, where a wave of the GPU a trip ran it in
+    16, each behind its kernels' gaps."""
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import hlo_module
+
+    lead, width, sources, rows = (2, 32768), 2048, 6, 2
+    tables = ((*lead, rows), (rows, width), (sources,), (rows, sources, width), (rows, sources))
+    specs = ((jax.ShapeDtypeStruct((*lead, width), jnp.bfloat16),) * sources,
+             *(jax.ShapeDtypeStruct(shape, jnp.float32) for shape in tables))
+
+    def read(values, at, queries, starts, bias, known):
+        shares, normed = mixed_sources.adapter_inputs(values, at, queries, starts=starts, bias=bias,
+                                                      known=known, norm_eps=1e-6, scaled=True,
+                                                      dtype=jnp.bfloat16)
+        return jnp.sum(shares) + jnp.sum(normed.astype(jnp.float32))
+
+    with generation.assumed("sm103"), refusals.scope():
+        executable = lowered_for(jax.grad(read, argnums=(0, 2, 3, 4, 5)), specs, "sm103").compile()
+    loops = [(op.proto.metadata.op_name, hlo.while_trips(op.proto.backend_config))
+             for op in hlo.instructions(hlo_module(executable)) if op.opcode == "while"]
+    assert loops and all(trips is not None and trips.steps <= 3 for _, trips in loops), loops
+
+
 @pytest.mark.parametrize("sources", [6, 17], ids=["six sources", "a core read's seventeen"])
 def test_an_adapted_reads_inputs_compile_to_one_unspilled_launch(sources):
     """An adapted read's operands (`mixed_sources.adapter_inputs`) over a looped model's bf16 rows of 2048,

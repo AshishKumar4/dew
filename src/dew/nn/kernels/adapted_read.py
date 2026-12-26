@@ -433,8 +433,8 @@ def _pull_one_group(
     group: Sequence, d_out_g, sh_g, do_g, ri_g, sri_g, dl_g, *,
     w_g, q_g, beta_g, st_arr, a_m, va, qs, bs, kn, cfg: _ShiftTileConfig,
 ) -> tuple:
-    """The pullback of one weight-sharing group of `per` rows (`per > 1`), a wave's tile of its rows a trip
-    (`mixed_sources.over_row_tiles`)."""
+    """The pullback of one weight-sharing group of `per` rows (`per > 1`), a tile of its rows a trip
+    (`mixed_sources.over_row_tiles`, `fitting_tile`)."""
     from . import mixed_sources
 
     def pull(rowed):
@@ -445,7 +445,7 @@ def _pull_one_group(
         return tuple(parts), (out_s, fx_p)
 
     rowed = (tuple(group), d_out_g, sh_g, do_g, ri_g, sri_g, dl_g)
-    parts, (s_out, fx_g) = mixed_sources.over_row_tiles(pull, rowed, mixed_sources.row_tile(d_out_g.shape[0]))
+    parts, (s_out, fx_g) = mixed_sources.over_row_tiles(pull, rowed)
     return (list(s_out), *parts, fx_g)
 
 
@@ -504,8 +504,8 @@ def _pull_token_shift(
     srcs, ws, st_arr, qs, bs, kn, va, a_m, out_bar, shares, dots, rms_inv, stream_rms_inv, d_low, *,
     tokens: int, cfg: _ShiftTileConfig,
 ) -> tuple:
-    """Per-token (`per == 1`) pullback over `tokens` rows, a wave's tile of them a trip
-    (`mixed_sources.over_row_tiles`)."""
+    """Per-token (`per == 1`) pullback over `tokens` rows, a tile of them a trip
+    (`mixed_sources.over_row_tiles`, `fitting_tile`)."""
     from . import mixed_sources
 
     def pull(rowed):
@@ -517,7 +517,7 @@ def _pull_token_shift(
 
     rowed = (tuple(srcs), ws, out_bar, shares, dots, rms_inv, stream_rms_inv, d_low)
     (a_bar_w, q_bar, b_bar, k_bar, starts_bar), (s_bars, w_bar_c, fixed_bar) = mixed_sources.over_row_tiles(
-        pull, rowed, mixed_sources.row_tile(tokens))
+        pull, rowed)
     queries_bar = jnp.zeros_like(qs) if q_bar is None else q_bar
     bias_bar = None if bs is None else (jnp.zeros_like(bs) if b_bar is None else b_bar)
     known_bar = None if kn is None else (jnp.zeros_like(kn) if k_bar is None else k_bar)
@@ -532,8 +532,8 @@ def _adapted_shift_pulled(
     shifted_partial: bool, use_shifted: bool, interpret,
 ) -> tuple:
     """Unified reverse pass for `adapted_shift_bound` (rows 18901, 19476, 19479): runs `gemm_t` for `dB`,
-    `gemm` for `d_low`, and one pass over `sources`, a wave's tile of rows a trip
-    (`mixed_sources.row_tile`), combining epilogue (its bias's table mixed), scoring, RMSNorm, and `dA`."""
+    `gemm` for `d_low`, and one pass over `sources`, a tile of rows a trip (`mixed_sources.fitting_tile`),
+    combining epilogue (its bias's table mixed), scoring, RMSNorm, and `dA`."""
     from . import mixed_sources
 
     given, shares, dots, rms_inv, stream_rms_inv, low = saved

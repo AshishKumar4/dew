@@ -1076,10 +1076,10 @@ def _shift_launches(values) -> bool:
 def _score_per_token_fixed(source: jax.Array, queries: jax.Array | Replicas, at_over: jax.Array, *,
                            eps: float, factor: jax.Array | None, wide) -> jax.Array:
     """Compute `[L, *lead]` fixed-source scores for one source `[*lead, D]` under per-token weights `at_over`
-    a wave's tile of tokens a trip (`mixed_sources.over_row_tiles`, `row_tile`: 1x HBM read per fixed
-    source, bounded `[tile, L, r]` intermediates, ordinary matmul precision, no static `L * r` cap); a
-    source split by its features scores every site at once, its `[L, ..., r]` a few columns a token. Its row
-    map reads each device's own copy of `queries`
+    a tile of tokens a trip (`mixed_sources.over_row_tiles`, `fitting_tile`: 1x HBM read per fixed
+    source, `[tile, L, r]` intermediates within the source's own bytes, ordinary matmul precision, no static
+    `L * r` cap); a source split by its features scores every site at once, its `[L, ..., r]` a few
+    columns a token. Its row map reads each device's own copy of `queries`
     where the loop's passes hold them so (`sharding.Replicas`, `replica_operand`): the map's transpose leaves
     each device's partial gradient in its copy, summed once a program, not at each fixed source's map (row
     19779); every other read takes them whole."""
@@ -1111,7 +1111,7 @@ def _score_per_token_fixed(source: jax.Array, queries: jax.Array | Replicas, at_
 
         rowed = (src_local.reshape(tokens, width),
                  jnp.broadcast_to(at_local, (*lead, knots)).reshape(tokens, knots))
-        _, scored = mixed_sources.over_row_tiles(score_rows, rowed, mixed_sources.row_tile(tokens))
+        _, scored = mixed_sources.over_row_tiles(score_rows, rowed)
         return jnp.moveaxis(scored, -1, 0).reshape(sites, *lead)
 
     src_spec = explicit_spec(source)

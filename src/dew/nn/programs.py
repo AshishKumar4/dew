@@ -549,6 +549,16 @@ def held_bytes(jaxpr: jcore.Jaxpr, eqns: Sequence[jcore.JaxprEqn], *, delayed: C
     return max(peak, sum(held.values()) + sum(map(weight, returned)))
 
 
+def working_set(program: jcore.Jaxpr) -> tuple[int, int]:
+    """The bytes `program`'s operands hold and the most bytes its own values hold live at once beside them
+    (`held_bytes`, each call within it run in place, `flattened`): what a call of it reads, and what it
+    makes to run."""
+    flat, _, _ = flattened(program)
+    given = frozenset((*flat.invars, *flat.constvars))
+    made = held_bytes(flat, flat.eqns, weight=lambda var: 0 if var in given else _nbytes(var))
+    return sum(map(_nbytes, flat.invars)), made
+
+
 def flattened(jaxpr: jcore.Jaxpr, opened: Callable | None = None
               ) -> tuple[jcore.Jaxpr, tuple[tuple[int, ...], ...], tuple]:
     """`jaxpr` with each call `opened` opens run in its caller, its calls' too, each value of a body its own
