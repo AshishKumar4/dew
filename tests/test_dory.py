@@ -598,10 +598,12 @@ def test_a_cut_loop_trains_the_layers_before_it_through_the_input_every_pass_rea
 
 
 @attending("xla")
-def test_a_cut_loops_backward_memory_falls_with_its_backprop_steps():
+@pytest.mark.parametrize("train", [False, True], ids=["inference", "training"])
+def test_a_cut_loops_backward_memory_falls_with_its_backprop_steps(train):
     """The cut is static (`backprop_steps`): at six passes the gradient's compiled program keeps no
     residual of a pass before the cut, so its temporary bytes fall as the passes it trains through do,
-    from every pass to three to the last alone."""
+    from every pass to three to the last alone; under a training call too, whose passes are calls of one
+    program (`_Passes.once`, row 20300: its cut a traced stop kept every pass's backward)."""
     loaded = load()
     ids, cotangent = REFERENCE['input_ids'], REFERENCE['cotangent']
 
@@ -609,7 +611,7 @@ def test_a_cut_loops_backward_memory_falls_with_its_backprop_steps():
         model = loaded.model.with_passes(6, backprop_steps=backprop_steps)
 
         def loss(params):
-            return jnp.sum(model.apply({**loaded.variables, 'params': params}, ids) * cotangent)
+            return jnp.sum(model.apply({**loaded.variables, 'params': params}, ids, train=train) * cotangent)
 
         compiled = jax.jit(jax.grad(loss)).lower(loaded.variables['params']).compile()
         return compiled.memory_analysis().temp_size_in_bytes

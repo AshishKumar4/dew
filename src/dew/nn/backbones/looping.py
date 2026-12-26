@@ -2106,20 +2106,23 @@ class _Passes:
 
     def once(self, x, bank, steps: range, *, cut: int | None):
         """Trace one later pass and reuse it without stacking the backward residuals: one program a form of
-        exit (`exits_before`, `traced_once`), each pass's call stating the cut's stops (`fixed`'s: a pass at
-        or before the cut exits without passing its gradient back, the pass at it enters stopped). Each call
-        appends its own router and diagnostic output in pass order."""
+        exit (`exits_before`, `traced_once`), the cut's stops static (`fixed`'s: a pass at or before the cut
+        exits without passing its gradient back, the program its exit stops; the pass at it enters stopped,
+        its carry stopped before the call), so a reverse pass prunes every pass before the cut, its residuals
+        and its backward, as it prunes an unrolled one's (row 2696). Each call appends its own router and
+        diagnostic output in pass order."""
         model, loop = self.model, self.loop
         rows = _theta(model, loop, steps, rows=True)
-        programs: dict[bool, Callable] = {}
+        programs: dict[tuple[bool, bool], Callable] = {}
         passed = []
         for index, step in enumerate(steps):
             exits = self.exits_before(step)
-            program = self.once_program(programs, exits)
+            program = self.once_program(programs, exits, exit_stop=cut is not None and step <= cut)
             theta = (_theta(model, loop, steps) if rows is None
                      else jax.tree.map(lambda row, index=index: row[index], rows))
-            stops = (cut is not None and step <= cut, step == cut)
-            (x, bank), exited = self.once_pass(program, (x, bank), step, theta, stops)
+            # The pass at the cut enters stopped: its state and bank, all its entry reads of the pass before
+            # (`_entered`; its exit, read from the same state, at or before the cut stopped too).
+            (x, bank), exited = self.once_pass(program, _stopped((x, bank), step == cut), step, theta)
             passed.append(exited)
             self.remember(bank, step)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
@@ -2130,21 +2133,23 @@ class _Passes:
                 self.sown(model, output, gated, leaving)
         return x, bank
 
-    def once_program(self, programs: dict[bool, Callable], exits: bool) -> Callable:
-        """The later passes' program whose pass before exits or not (`exits`, `exits_before`), traced once
-        for every pass a walk calls it on (`traced_once`, held in `programs`)."""
-        if exits not in programs:
-            programs[exits] = traced_once(self.stepped, exits=exits)
-        return programs[exits]
+    def once_program(self, programs: dict[tuple[bool, bool], Callable], exits: bool, *,
+                     exit_stop: bool = False) -> Callable:
+        """The later passes' program whose pass before exits or not (`exits`, `exits_before`), its exit
+        stopped where `exit_stop` says (a stop no pass reads where none exits), traced once for every pass a
+        walk calls it on (`traced_once`, held in `programs`)."""
+        form = (exits, exits and exit_stop)
+        if form not in programs:
+            programs[form] = traced_once(self.stepped, exit_stop=form[1], exits=exits)
+        return programs[form]
 
-    def once_pass(self, program, carry, step: int, theta, stops: tuple[bool, bool] = (False, False)):
-        """Later pass `step` from `carry`: `program` (`traced_once`'s) over its own collections alone, its
-        exit and its entry stopped where `stops` says."""
+    def once_pass(self, program, carry, step: int, theta):
+        """Later pass `step` from `carry`: `program` (`traced_once`'s) over its own collections alone."""
         view, mapped = self.pass_stack(range(step, step + 1), stacked=False)
         run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
                                trans_out_fn=view.outside, mutable=True)
         return run(self.model, carry, theta, (self.inputs, self.prelude, self.injected),
-                   jnp.asarray(step, jnp.int32), tuple(jnp.asarray(stop) for stop in stops))
+                   jnp.asarray(step, jnp.int32))
 
     def scanned(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool, passes=None, walk=None,
                 exits: bool = True):
