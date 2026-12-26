@@ -257,9 +257,9 @@ class WeightLayout:
                 # Slice the expert where the leaf lives. One stacked leaf
                 # answers for E source tensors, so copying it to the host
                 # per tensor would move the whole stack E times.
-                if not isinstance(node, (np.ndarray, jax.Array, StoredRow)):
-                    node = np.asarray(node)  # a leaf built as it is read, sliced once built
-                if node.ndim == 0 or not 0 <= self.expert_index < node.shape[0]:
+                if not hasattr(node, "__getitem__"):
+                    node = np.asarray(node)  # A deferred transform may need its whole input.
+                if not node.shape or not 0 <= self.expert_index < node.shape[0]:
                     raise ValueError(
                         f"{self.name} is expert {self.expert_index} of {path}, which "
                         f"holds {node.shape}")

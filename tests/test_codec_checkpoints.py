@@ -477,7 +477,11 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
     from dew.interop.streaming import WeightLayout
     from dew.interop.unread import Unread
     from dew.nn.kernels.formats import MxFp8Bank
-    from dew.quantization import QUANTIZATION
+    from dew.quantization import QUANTIZATION, PackedDecode
+
+    class ExpertRows(PackedDecode):
+        def __array__(self, dtype=None, copy=None):
+            raise AssertionError("an export of one expert decoded the whole bank")
 
     rng = np.random.default_rng(823)
     codec = fp8_blocks((1, 32), ue8m0=True)
@@ -501,7 +505,9 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
                                       np.stack([exponents[name] for name in experts]))
         np.testing.assert_array_equal(np.asarray(bank.decoded(jnp.float32)),
                                       np.stack([codec.decode(stored, name).T for name in experts]))
-        for name in experts:
+        packed = {"params": {"mlp": {"experts": {"up_proj": {"kernel": ExpertRows(bank, [])}}}}}
+        for name, layout in zip(experts, layouts, strict=True):
+            np.testing.assert_array_equal(layout.export(packed), codec.decode(stored, name))
             np.testing.assert_array_equal(compared[name].rows(5, 9), codec.decode(stored, name)[5:9])
         shapes = {name: Unread(held.shape, held.dtype) for name, held in stored.items()}
         assert {name: bank.shape for name, bank in packed_banks(shapes, codec)[1].items()} == dict.fromkeys(
@@ -535,15 +541,34 @@ def test_a_unit_code_under_a_unit_scale_is_one_loaded_dense_or_packed(scale):
     """An FP8 block's scale is one value however its source stores it: a unit code under exponent byte 127,
     raw or typed E8M0, or under the float it states, is one to a load that decodes it and to one that serves
     it packed. An integer that states no exponent is refused by both."""
-    from dew.interop.codecs import PackedWeight, fp8_blocks
+    from dew.interop.codecs import PackedWeight, source_quantization
+    from dew.interop.quantized_weights import stored_grid, weight_records
 
-    codec, name = fp8_blocks((1, 32), ue8m0=True), "model.layers.0.mlp.experts.0.up_proj.weight"
+    config = {"quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [1, 32],
+                                      "scale_fmt": "ue8m0"}}
+    codec, name = source_quantization(config), "model.layers.0.mlp.experts.0.up_proj.weight"
+    assert codec is not None
     stored = {name: np.ones((2, 32), jnp.float8_e4m3fn), f"{name}_scale_inv": scale}
     packed = codec.as_packed(stored, name)
     assert isinstance(packed, PackedWeight)
     np.testing.assert_array_equal(codec.decode(stored, name), np.ones((2, 32), np.float32))
     served = packed.bank().decoded(jnp.float32)
     np.testing.assert_array_equal(np.asarray(served), np.ones((32, 2), np.float32))
+    records = weight_records(codec, stored, (name,), None)
+    writer = source_quantization(config, grid=stored_grid(records), loaded={name: None})
+    assert writer is not None
+    specs = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), stored)
+    values = np.asarray(served).T.copy()
+    for edited in (False, True):
+        if edited:
+            values[1] = 1024.0
+        written = writer.requantize({name: values}, (name,), specs)
+        for part, tensor in stored.items():
+            reread = written[part]
+            assert reread.dtype == tensor.dtype
+            kept = slice(None, 1 if edited else 2)
+            np.testing.assert_array_equal(reread[kept].view(np.uint8), tensor[kept].view(np.uint8))
+        np.testing.assert_array_equal(codec.decode(written, name), values)
     signed = {**stored, f"{name}_scale_inv": np.full((2, 1), 127, np.int32)}
     for read in (codec.decode, codec.as_packed):
         with pytest.raises(ValueError):

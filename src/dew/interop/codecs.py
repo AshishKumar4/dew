@@ -966,15 +966,37 @@ def scaled_names(tensors: Mapping[str, Stored]) -> tuple[str, ...]:
     return names
 
 
-def fp8_blocks(block: Block = BLOCK, *, ue8m0: bool = False) -> SourceQuantization:
-    """Finegrained FP8 in `block`s (`Block`) under `_scale_inv` partners,
-    encoded back with ue8m0 scales where the source's are."""
+def fp8_blocks(block: Block = BLOCK, *, ue8m0: bool = False, grid: Mapping[str, Stored] | None = None,
+               loaded: Mapping[str, str | None] | None = None) -> SourceQuantization:
+    """Fine-grained FP8 under `_scale_inv` partners. MXFP8 sources retain both planes
+    so an unedited block exports with its original codes and scale representation."""
+    mxfp8 = ue8m0 and block_sides(block) == (1, GROUP)
+
+    def encode(name: str, weight: np.ndarray) -> dict[str, np.ndarray]:
+        partner = name + SCALE_SUFFIX
+        if mxfp8 and grid is not None:
+            original, scales = _gridded(grid, name, (name, partner))
+            decoded = dequantize_fp8_blocks(original, scales, block)
+            same = _as_loaded(decoded, np.asarray(weight), None if loaded is None else loaded[name])
+            if same.all():
+                return {name: original, partner: scales}
+            # Every edited block gets a new power of two. Neither an unrelated
+            # edit nor the fresh scale of a neighbouring block changes a kept byte.
+            retained = np.logical_and.reduceat(same, np.arange(0, same.shape[1], GROUP), axis=1)
+            keep = np.repeat(retained, GROUP, axis=1)[:, :same.shape[1]]
+            codes, powers = quantize_fp8_blocks(np.where(keep, 0, weight), block, ue8m0=True)
+            codes = np.where(keep, original, codes)
+            if scales.dtype in _E8M0_DTYPES:
+                powers = (powers.view(np.uint32) >> 23).astype(np.uint8).view(scales.dtype)
+            return {name: codes, partner: np.where(retained, scales, powers.astype(scales.dtype, copy=False))}
+        codes, scales = quantize_fp8_blocks(weight, block, ue8m0=ue8m0)
+        return {name: codes, partner: scales}
+
     return SourceQuantization(
         scaled_names, lambda name: (name + SCALE_SUFFIX,),
         lambda tensors, name: dequantize_fp8_blocks(tensors[name], tensors[name + SCALE_SUFFIX], block),
-        lambda name, weight: dict(zip((name, name + SCALE_SUFFIX),
-                                      quantize_fp8_blocks(weight, block, ue8m0=ue8m0), strict=True)),
-        as_packed=partial(_fp8_as_packed, mxfp8=ue8m0 and block_sides(block) == (1, GROUP)))
+        encode, grid=lambda name: (name, name + SCALE_SUFFIX) if mxfp8 else (),
+        as_packed=partial(_fp8_as_packed, mxfp8=mxfp8))
 
 
 def _fp8_as_packed(tensors: Mapping[str, Stored], name: str, *, mxfp8: bool) -> PackedWeight | str:
@@ -2421,7 +2443,8 @@ def source_quantization(config: Mapping[str, object], *, scale_dtype: str | None
         if block == (1, 32) and ue8m0:
             # MXFP8: E4M3 values under one power-of-two exponent per 32 inputs, Inkling 2's MXFP8 banks among
             # them (Inkling-2-Small-MXFP8), read by their layout.
-            return with_expert_banks(inkling2_experts(grid, loaded), fp8_blocks(block, ue8m0=ue8m0))
+            blocks = fp8_blocks(block, ue8m0=True, grid=grid, loaded=loaded)
+            return with_expert_banks(inkling2_experts(grid, loaded), blocks)
         tables = _records.strings(quantization.get("modules_to_convert") or [], "modules_to_convert")
         # The embedding tables it stores in FP8 under one scale each (Qwen4-35B-A3B-FP8's n-gram tables).
         blocks = fp8_blocks(block, ue8m0=ue8m0)
