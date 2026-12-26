@@ -696,7 +696,8 @@ def test_a_looped_mixtures_routing_record_holds_an_entry_each_time_a_layer_runs(
 
     model, ids, variables = _tiny_looped_moe()
     assert model.routing_visits() == routed_layers(model.loop, model.num_layers) == 8
-    assert [model.routing_visits(steps) for steps in (1, 2, 3)] == [4, 6, 8]
+    truncated = model.with_passes(backprop_steps=2)
+    assert [truncated.routing_visits(steps) for steps in (1, 2, 3)] == [4, 6, 8]
     with pytest.raises(ValueError):
         model.routing_visits(0)
     routes = np.zeros((1, 6, 8, 2), np.int32)
@@ -768,6 +769,30 @@ def test_distillations_columns_score_beside_the_proximal_policy_under_the_record
     trained = packed[RESPONSE_MASK_KEY] != 0
     assert np.all(top_ids[trained] >= 0) and np.all(np.isfinite(teacher[trained]))
     assert np.all(top_ids[:, 0] == -1)
+
+    # In a one-pass training phase the teacher still runs the original
+    # three passes. Compare to two independent full vocabulary scores.
+    from rl_split_support import nudged_tree
+
+    from dew.objectives.rl.sessions import IDS_KEY, packed_coordinates
+
+    short = objective.substituted((model.with_passes(1),))
+    frozen = nudged_tree(variables, 5)
+    plain = {name: value for name, value in packed.items()
+             if name not in (LOOP_PASSES, ROUTED_EXPERTS_KEY, ROUTED_KEY)}
+    _, ids, log_probs = scored_rows_with_oprd(short, variables, frozen, plain, updates)
+    inputs = jnp.asarray(plain[IDS_KEY], jnp.int32)
+    layout = packed_coordinates(plain)
+
+    def logits(actor, params):
+        return actor.token_scores(params, inputs, coordinates=layout, logits=True).logits
+
+    _, expected = jax.lax.top_k(logits(short, variables), 4)
+    selected = jnp.take_along_axis(logits(objective, frozen), expected, axis=-1)
+    live = trained[:, 1:]
+    np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
+    np.testing.assert_allclose(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
+                               rtol=2e-5, atol=2e-5)
     rounded = Session("t0", "g0", 0, 0, first.calls, Status.COMPLETED, 1.0 + 1e-8)
     assert not varies([first, rounded]) and varies([first, second])
     with pytest.raises(ValueError):

@@ -612,7 +612,7 @@ def test_a_looped_qwen4_exp_model_exports_its_reads_and_router_deltas_and_reads_
 
     from safetensors import safe_open
 
-    from dew.inference.rollouts import _served
+    from dew.inference.rollouts import _published, _served
     from dew.nn.pass_rules import ResidualReads, TimeReads
 
     loaded = _loaded("qwen4-exp-tiny")
@@ -626,7 +626,7 @@ def test_a_looped_qwen4_exp_model_exports_its_reads_and_router_deltas_and_reads_
 
     def moved(path, leaf):
         keys = tuple(str(getattr(key, "key", key)) for key in path)
-        if (len(keys) > 1 and keys[1].startswith("loop_")) or keys[-1] == "pass_delta":
+        if (len(keys) > 1 and keys[1].startswith("loop_")) or keys[-1] in ("pass_delta", "A_log", "dt_bias"):
             return jnp.asarray(rng.normal(0.0, 0.05, leaf.shape), leaf.dtype)
         return leaf
 
@@ -647,7 +647,16 @@ def test_a_looped_qwen4_exp_model_exports_its_reads_and_router_deltas_and_reads_
     assert held["loop"] > 0 and held["delta"] == 2 and held["kernel"] > 0, held
 
     saved = tmp_path / "looped_qwen4"
-    PretrainedDecoder.from_model(model, variables).save(saved)
+    release = PretrainedDecoder.from_model(model, variables)
+    release.save(saved)
+    pushed = _published(release, variables, jnp.dtype("bfloat16")).export()
+    expected = release.export(served)
+    recurrent = [name for name in expected if name.endswith((".A_log", ".dt_bias"))]
+    assert recurrent
+    for name in recurrent:
+        actual = np.asarray(pushed[name])
+        assert actual.dtype == np.float32
+        np.testing.assert_array_equal(actual, np.asarray(expected[name]), err_msg=name)
     config = json.loads((saved / "config.json").read_text(encoding="utf-8"))["loopres_config"]
     assert (config["loop_start"], config["loop_end"], config["router_deltas"], config["sampler"]) == (
         1, 3, True, "exp")

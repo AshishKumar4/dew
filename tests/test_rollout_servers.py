@@ -886,13 +886,24 @@ class _Fleet(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def fleet():
-    """Two replicas' URLs, both one `_Fleet`'s, its calls and state fresh."""
-    _Fleet.calls, _Fleet.state = [], {"version": 1, "passes": 0}
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Fleet)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    yield (f"http://127.0.0.1:{httpd.server_port}",) * 2
-    httpd.shutdown()
-    httpd.server_close()
+    """Two engines, each with its own listener, state and request log."""
+    listeners, replicas = [], []
+    try:
+        for _ in range(2):
+            class Replica(_Fleet):
+                calls = []
+                state = {"version": 1, "passes": 0}
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), Replica)
+            listeners.append(httpd)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            replicas.append(SimpleNamespace(url=f"http://127.0.0.1:{httpd.server_port}",
+                                            calls=Replica.calls, state=Replica.state))
+        yield replicas
+    finally:
+        for listener in listeners:
+            listener.shutdown()
+            listener.server_close()
 
 
 def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_sleeps_between_rollouts(fleet):
@@ -906,9 +917,11 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
     from dew.sampling.text import Sampling
 
     def pushed(_variables, version):
-        _Fleet.state["version"] = version
+        for engine in fleet:
+            engine.state["version"] = version
 
-    server = VLLMGenerateServer(fleet, Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), pushed,
+    sampling = Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,))
+    server = VLLMGenerateServer(tuple(engine.url for engine in fleet), sampling, pushed,
                                 version=1, workers=2, timeout=30.0, require_version=True, loop_passes=True,
                                 colocated_sleep=True)
     try:
@@ -919,21 +932,75 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
         server.after_rollout()
         server.load({}, 2)
         assert server.version == 2
+        # An uncounted draw of the full policy must leave the previous
+        # two-pass cohort before its first turn.
+        server.cohort(4, server.drain)
+        assert server.submit((1, 3, 4), 8, key=3).result(timeout=30).loop_passes == 4
         for wrong in ({"mixed": True}, {"off": 1}, {"lost": True}):
-            _Fleet.state.update(wrong)
+            for engine in fleet:
+                engine.state.update(wrong)
             with pytest.raises(ValueError):
-                server.submit((1, 3, 4), 8, key=3, loop_passes=2).result(timeout=30)
-            for name in wrong:
-                del _Fleet.state[name]
+                server.submit((1, 3, 4), 8, key=3).result(timeout=30)
+            for engine in fleet:
+                for name in wrong:
+                    del engine.state[name]
     finally:
         server.close()
-    paths = [path for path, _, _ in _Fleet.calls]
-    sessions = {session for path, _, session in _Fleet.calls[:4] if path == "/inference/v1/generate"}
-    assert sessions == {"session-7"}, _Fleet.calls
-    assert paths[:2] == ["/set_loop_passes"] * 2, paths
-    assert paths.count("/close_session") == 2 and paths.count("/sleep?level=1&mode=wait") == 2, paths
-    assert (paths.index("/wake_up?tags=weights") < paths.index("/wake_up?tags=kv_cache")
-            and paths.index("/sleep?level=1&mode=wait") < paths.index("/wake_up?tags=weights")), paths
+    draws = [sum(session == "session-7" and path == "/inference/v1/generate"
+                 for path, _, session in engine.calls) for engine in fleet]
+    assert sorted(draws) == [0, 2]
+    for engine in fleet:
+        paths = [path for path, _, _ in engine.calls]
+        assert engine.state["passes"] == 4
+        assert paths.count("/close_session") == paths.count("/sleep?level=1&mode=wait") == 1
+        assert (paths.index("/sleep?level=1&mode=wait") < paths.index("/wake_up?tags=weights")
+                < paths.index("/wake_up?tags=kv_cache"))
+
+
+def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
+    """A draw queued ahead must not switch the shared engines during the current call.
+    A subsequent full-depth call restores all passes and can open its same-depth neighbor.
+    """
+    from model_support import TINY_DECODER
+    from test_grpo import trainer_of
+    from test_rl_methods import VOCAB, Served, varying
+
+    from dew.batch import LOOP_PASSES
+    from dew.data.dataset import DataPartition, Loader, replayed
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.rl import RolloutScheduler
+    from dew.objectives.rl.grpo import GRPOObjective
+    from dew.objectives.rl.scheduler import Asynchronous
+    from dew.sampling import Sampling
+
+    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, dtype="float32",
+                              loop=Loop(3, step_norm=False))
+    objective = GRPOObjective(model, 15, behavior_importance=2.)
+    server = VLLMGenerateServer(tuple(engine.url for engine in fleet), Sampling(temperature=1.),
+                                lambda _variables, _version: None, version=0, loop_passes=True)
+    source = Served({str(task): varying(task) for task in range(3)})
+    acquisition = Asynchronous(source, server, objective, width=16, rows=2, ahead=1)
+    scheduler = RolloutScheduler(acquisition, groups=2, scorer=objective)
+    state = trainer_of(objective).initial_state()
+    loader = Loader(train=replayed(lambda _: ({"task_id": np.array([i])} for i in range(3))),
+                    val=None, records=None, batch=1)
+    try:
+        first, second, _ = scheduler.tasks(loader).train(DataPartition())
+        scheduler.draws_passes(lambda step: 2 if step == 0 else 3)
+        sampled = scheduler(state, first, jax.random.key(0), objective=objective)
+        np.testing.assert_array_equal(sampled[LOOP_PASSES], np.full(2, 2))
+        assert source.submitted == [("0", 2)]
+        assert all(engine.state["passes"] == 2 for engine in fleet)
+        scheduler.draws_passes(None)
+        full = scheduler(state, second, jax.random.key(1), objective=objective)
+        assert LOOP_PASSES not in full
+        assert {task for task, _ in source.submitted} == {"0", "1", "2"}
+        assert all(engine.state["passes"] == 3 for engine in fleet)
+    finally:
+        scheduler.close()
+        server.close()
 
 
 def test_a_cancelled_queued_draw_holds_up_no_cohort_switch_nor_sleep(fleet):
@@ -943,15 +1010,16 @@ def test_a_cancelled_queued_draw_holds_up_no_cohort_switch_nor_sleep(fleet):
     from dew.inference.rollouts import VLLMGenerateServer
     from dew.sampling.text import Sampling
 
-    server = VLLMGenerateServer(fleet[0], Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)),
+    engine = fleet[0]
+    server = VLLMGenerateServer(engine.url, Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)),
                                 lambda _variables, _version: None, version=1, workers=1, timeout=30.0,
                                 loop_passes=True, colocated_sleep=True)
-    _Fleet.state["gate"] = threading.Event()
+    engine.state["gate"] = threading.Event()
     try:
         running = server.submit((1, 3), 4, key=1, loop_passes=4)
         queued = server.submit((1, 3), 4, key=2, loop_passes=4)
         assert queued.cancel()
-        _Fleet.state["gate"].set()
+        engine.state["gate"].set()
         assert running.result(timeout=30).loop_passes == 4
         server.after_rollout()
         assert server.version < 0
@@ -959,6 +1027,6 @@ def test_a_cancelled_queued_draw_holds_up_no_cohort_switch_nor_sleep(fleet):
         assert server.submit((1, 3), 4, key=3, loop_passes=3).result(timeout=30).loop_passes == 3
     finally:
         server.close()
-    paths = [path for path, _, _ in _Fleet.calls]
+    paths = [path for path, _, _ in engine.calls]
     assert paths.count("/inference/v1/generate") == 2, paths
-    assert [body["num_passes"] for path, body, _ in _Fleet.calls if path == "/set_loop_passes"] == [4, 3]
+    assert engine.state["passes"] == 3

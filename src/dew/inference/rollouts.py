@@ -938,14 +938,14 @@ def _authoritative_version(spans: object, tokens: int, expected: int, *, require
     return drawn
 
 
-def _authoritative_passes(choice: Mapping[str, object], expected: int | None) -> None:
-    """Refuse a draw vLLM says ran a looped model's block another count of passes (`loop_passes`) than the
-    `expected` one it was sent for; none checked where none was."""
-    if expected is None:
-        return
+def _authoritative_passes(choice: Mapping[str, object], expected: int | None) -> int | None:
+    """Keep the engine's actual count, checking it against the requested one."""
     returned = choice.get("loop_passes")
-    if type(returned) is not int or returned != expected:
+    if returned is None and expected is None:
+        return None
+    if type(returned) is not int or returned < 1 or (expected is not None and returned != expected):
         raise ValueError(f"vLLM drew at loop_passes={returned!r}, the draw sent for {expected}")
+    return returned
 
 
 class _Request:
@@ -1169,7 +1169,10 @@ class _RequestServer:
         """What failed the last push, None where it succeeded."""
         self._passes = passes
         self._running: int | None = None
-        """The count of passes the engines run a looped model's block at, None before a draw states one."""
+        """The count last set on every replica. None means no confirmed count."""
+        self._switching = False
+        self._cohort: int | None = None
+        """The scheduler's agreed depth, fixed for every turn of every admitted session."""
         self._session = _Session()
 
     @property
@@ -1201,8 +1204,14 @@ class _RequestServer:
         """The count of passes a draw of `loop_passes` is sent for, called holding `_changed`: the engines
         switched to it where they run another, once no draw is outstanding and no push runs; the count they
         run where it states none."""
+        if self._cohort is not None:
+            if loop_passes is not None and loop_passes != self._cohort:
+                raise ValueError(f"the current rollout runs {self._cohort} passes, got {loop_passes}")
+            return self._cohort
         if loop_passes is None:
-            return self._running
+            if self._running is not None or self._switching:
+                raise ValueError("after switching engine depth, give the full count for an unabridged draw")
+            return None
         if not self._passes:
             raise ValueError(f"loop_passes={loop_passes} runs a looped model's block that many passes, which "
                              "this server's engines are not stated to switch; serve the rollouts natively "
@@ -1214,8 +1223,12 @@ class _RequestServer:
         self._changed.wait_for(lambda: self._running == loop_passes
                                or (not self._outstanding and not self._pushing))
         if self._running != loop_passes:
+            # An interrupted switch may have changed only some replicas.
+            self._running = None
+            self._switching = True
             self._switch_passes(loop_passes)
             self._running = loop_passes
+            self._switching = False
             self._changed.notify_all()
         return loop_passes
 
@@ -1635,6 +1648,30 @@ class VLLMGenerateServer(_RequestServer):
     def _switch_passes(self, passes: int) -> None:
         _vllm_set_loop_passes(self._control, passes, self._timeout)
 
+    @property
+    def switches_passes(self) -> bool:
+        """Whether each scheduler cohort sets a single depth across the engines."""
+        return self._passes
+
+    def cohort(self, passes: int, sessions: Callable[[], None]) -> None:
+        """Switch once on behalf of all data shares. Each finishes its earlier
+        sessions, including turns still running tools, before any engine switches.
+        Request workers never enter a process collective.
+        """
+        agreed_same("rollout cohort depth", lambda: (passes, self._cohort))
+        if self._cohort == passes:
+            return
+        agreed("finish previous rollout sessions", sessions)
+        with self._publishing, self._changed:
+            agreed("drain previous rollout draws", lambda: self.drain(timeout=self._timeout))
+            self._running = self._cohort = None
+            self._switching = True
+            agreed("set rollout cohort depth", lambda: self._switch_passes(passes)
+                   if jax.process_index() == 0 else None)
+            self._running = self._cohort = passes
+            self._switching = False
+            self._changed.notify_all()
+
     def _publish(self, variables: Variables, version: int) -> None:
         # A draw may proceed only after both the push and the KV cache wakeup.
         if self._sleeping:
@@ -1646,13 +1683,15 @@ class VLLMGenerateServer(_RequestServer):
                    if jax.process_index() == 0 else None)
             self._sleeping = False
 
-    def after_rollout(self) -> None:
+    def after_rollout(self, sessions: Callable[[], None] | None = None) -> None:
         if not self._colocated_sleep:
             return
+        if sessions is not None:
+            agreed("finish rollout sessions before sleep", sessions)
         with self._publishing, self._changed:
             if self._sleeping:
                 return
-            self.drain(timeout=self._timeout)
+            agreed("drain rollout draws before sleep", lambda: self.drain(timeout=self._timeout))
             # No version is available during sleep. The next acquisition must
             # publish even when its ordinary synchronization interval is longer.
             self._sleeping = True
@@ -1687,7 +1726,7 @@ class VLLMGenerateServer(_RequestServer):
         probabilities = _sampled_log_probs(tokens, choice["logprobs"]["content"])
         drawn_by = _authoritative_version(choice.get("weight_versions"), len(tokens), version,
                                           required=self._require_version)
-        _authoritative_passes(choice, request.passes)
+        passes = _authoritative_passes(choice, request.passes)
         # vLLM defines sampling_mask in entrypoints/scale_out/token_in_token_out (at 1c0eee9).
         mask = choice.get("sampling_mask")
         if mask is None:
@@ -1696,7 +1735,7 @@ class VLLMGenerateServer(_RequestServer):
         return _drawn(prompt, tokens, probabilities, drawn_by, sampling, budget,
                       choice["finish_reason"], matched_stop(choice),
                       routed=None if routed is None else decode_routed_experts(routed), routing=self._routing,
-                      support=tuple(tuple(kept) for kept in mask), loop_passes=request.passes)
+                      support=tuple(tuple(kept) for kept in mask), loop_passes=passes)
 
 
 def _sampled_log_probs(tokens: tuple[int, ...], entries: Sequence[Mapping]) -> tuple[float, ...]:

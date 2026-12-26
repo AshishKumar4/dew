@@ -831,6 +831,8 @@ def per_entry_routing(session: Session, decoder: RoutingEntries, passes: int | N
     records of two forms disagree on (row 19904)."""
     from dew.nn.backbones.looping import per_entry
 
+    if not any(call.routed_experts is not None for call in session.calls):
+        return session
     physical = decoder.routing_entries()
     if physical is None:
         return session

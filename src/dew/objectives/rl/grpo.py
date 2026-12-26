@@ -32,7 +32,15 @@ from dew.nn.flops import MissingFlopsCount, document_fork_lengths, forked_flops
 from dew.nn.inputs import rotate_rows
 from dew.nn.precision import at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress
-from dew.nn.protocols import CountedLogits, LogitsWidth, Looped, StatesVocabulary, head_table, logits_width
+from dew.nn.protocols import (
+    CountedLogits,
+    LogitsWidth,
+    Looped,
+    Looping,
+    StatesVocabulary,
+    head_table,
+    logits_width,
+)
 from dew.nn.scatter import slice_sequence, token_placed
 from dew.nn.sharding import whole_along
 from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown
@@ -172,7 +180,8 @@ class GRPOObjective(TokenScorer):
     `compute_policy_loss_vanilla` with `token-mean` and `kl_penalty_forward`
     with `k3`).
 
-    `beta` is the KL strength, and at 0.0 no frozen reference is allocated.
+    `beta` sets the KL strength. A frozen reference is kept for a KL term,
+    a reference reward or a teacher scored by the scheduler.
     `kl_term` is its estimator (`KL_TERMS`). `reward_kl` is a reference
     penalty in the reward instead (RLOO's, arXiv:2402.14740 equation 3): the
     rollout subtracts `reward_kl` times each call's summed log-ratio of the
@@ -249,8 +258,8 @@ class GRPOObjective(TokenScorer):
     `scheduler.scored_rows_with_oprd`): the student's top `oprd_top_k` ids and, over them, the
     frozen starting policy (the state's reference, which the objective then keeps) as the
     teacher, `oprd_chunk_tokens` tokens of a row a block, a looped teacher at
-    `oprd_teacher_passes` where set (within its loop's steps); a batch drawn past the decay
-    carries neither.
+    `oprd_teacher_passes` where set (within its loop's steps). After decay the scheduler
+    skips the teacher and emits both columns at width zero.
     """
 
     # The loss is a policy-gradient surrogate: its value is no measure of
@@ -321,6 +330,19 @@ class GRPOObjective(TokenScorer):
         self.oprd_teacher_passes = oprd_teacher_passes
         self.score_centering = score_centering
         super().__init__(model, seq_len, balance=balance, **options)
+        # The rollout's teacher keeps the starting policy's execution depth
+        # when a later training phase shortens the student. Set it statically
+        # so implicit and explicitly unrolled loops use the same schedule.
+        self._teacher_model = model
+        if oprd_teacher_passes is not None and looped is not None and oprd_teacher_passes != looped.steps:
+            if not isinstance(model, Looping):
+                raise ValueError("a different teacher depth requires a model that can change its loop")
+            horizon = looped.backprop_steps
+            trained = None if horizon is None else min(horizon, oprd_teacher_passes)
+            teacher = model.with_passes(oprd_teacher_passes, backprop_steps=trained)
+            if teacher is None:
+                raise ValueError("the model cannot run the requested teacher depth")
+            self._teacher_model = teacher
         # The reference is the starting policy, frozen at unit decay, where a KL term reads it, or the
         # reverse distillation scores it as its teacher (`distills_at`).
         distills = self.oprd_lambda > 0 and self.oprd_top_k > 0
@@ -633,12 +655,13 @@ class GRPOObjective(TokenScorer):
                 and (self.oprd_decay_steps is None or updates < self.oprd_decay_steps))
 
     def _distilled(self, batch) -> bool:
-        """Whether the step reads `batch`'s reverse distillation: wherever it carries its columns, and
-        wherever no decay takes its weight to zero, which a batch lacking them refuses
-        (`reverse_distillation`); a batch drawn past the decay carries none (`distills_at`), its weight
-        zero."""
-        return (DISTILLED_SUPPORT_KEY in batch or TEACHER_LOG_PROBS_KEY in batch
-                or self.oprd_decay_steps is None or not self.oprd_top_k)
+        """A scheduler packs an empty support pair once the teacher has decayed.
+        A missing column still fails the same way as in a run with no decay.
+        """
+        empty = (*jnp.shape(batch[IDS_KEY]), 0)
+        return not (self.oprd_decay_steps is not None and self.oprd_top_k and all(
+            key in batch and jnp.shape(batch[key]) == empty
+            for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)))
 
     def proximal_and_oprd(self, params: Variables, teacher_params: Variables, batch, *,
                           progress: Progress = END) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -652,12 +675,11 @@ class GRPOObjective(TokenScorer):
         the teacher's at the student's top ids alone; a head no matrix gives, over its full logits."""
         proximal, scores = self._packed_scores(params, batch, progress=progress)
         ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
-        passes = self.oprd_teacher_passes
-        taught = self.token_scores(thaw(teacher_params), ids, coordinates=packed_coordinates(batch),
-                                   progress=progress,
-                                   loop_passes=None if passes is None else jnp.asarray(passes, jnp.int32))
+        scorer = self.substituted((self._teacher_model,))
+        taught = scorer.token_scores(thaw(teacher_params), ids, coordinates=packed_coordinates(batch),
+                                     progress=progress)
         trained = jnp.asarray(batch[RESPONSE_MASK_KEY])[:, 1:] != 0
-        student, teacher = head_table(self.model, thaw(params)), head_table(self.model, thaw(teacher_params))
+        student, teacher = head_table(self.model, thaw(params)), head_table(scorer.model, thaw(teacher_params))
         if student is not None and teacher is not None:
             top_ids, taught_log_probs = self._distilled_by_heads(student, teacher, scores.hidden,
                                                                  taught.hidden, trained)
@@ -666,7 +688,7 @@ class GRPOObjective(TokenScorer):
             logits = model_logits(self.model, thaw(params), scores.hidden).astype(jnp.float32) / temperature
             _, top_ids = jax.lax.top_k(logits, min(self.oprd_top_k, logits.shape[-1]))
             top_ids = jnp.where(trained[..., None], top_ids, -1).astype(jnp.int32)
-            taught_logits = model_logits(self.model, thaw(teacher_params), taught.hidden).astype(jnp.float32)
+            taught_logits = model_logits(scorer.model, thaw(teacher_params), taught.hidden).astype(jnp.float32)
             chosen = jnp.take_along_axis(taught_logits / temperature, jnp.maximum(top_ids, 0), axis=-1)
             taught_log_probs = jnp.where(trained[..., None], jax.nn.log_softmax(chosen, axis=-1), 0.0)
         rows, _, kept = top_ids.shape

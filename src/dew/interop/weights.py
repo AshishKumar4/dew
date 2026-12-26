@@ -100,7 +100,7 @@ def preserved_fp32_path(path: tuple[str, ...]) -> bool:
 
     return bool(path) and (path[0] == "constants" or (
         path[0] in ("params", FROZEN) and (
-            any(read_scope(scope) for scope in path[1:-1])
+            any(read_scope(scope) for scope in path[1:])
             or path[-1] in ("head_bias", "pass_delta", "router_pass_delta", "A_log", "dt_bias"))))
 
 

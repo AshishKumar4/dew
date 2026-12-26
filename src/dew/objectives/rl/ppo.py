@@ -563,9 +563,10 @@ class PPORollout:
             Synchronous(self.episodes),
             groups=self.groups, log=self.log, scorer=self.objective, estimates_advantages=False))
 
-    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool:
+    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT],
+                                       updates: int = 0) -> bool:
         """Delegate reference-weight requirement (`reward_kl`) to the underlying scheduler (row 17805)."""
-        return self.rollout.reads_reference(objective)
+        return self.rollout.reads_reference(objective, updates)
 
     @property
     def metrics(self) -> Mapping[str, float]:

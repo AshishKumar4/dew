@@ -153,11 +153,11 @@ from dew._coordination import agreed, agreed_count, from_every_process
 from dew.batch import LOOP_PASSES, VALID_ROWS, Batch, Variables, part
 from dew.data.dataset import DataPartition, Loader, rows_of, tapped
 from dew.distributed.batches import first_reader_batch, shard_batch
-from dew.inference.rollouts import counted
+from dew.inference.rollouts import VLLMGenerateServer, counted
 from dew.nn.inputs import local_rows, mesh_of
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import Progress
-from dew.nn.protocols import RoutingEntries
+from dew.nn.protocols import Looped, RoutingEntries
 from dew.objectives.base import Objective, Shown, own_objective
 from dew.sampling.text import Sampling
 from dew.state import TrainState
@@ -320,6 +320,8 @@ class _Entry:
     """The count of a looped model's passes its groups draw at and its rows train at, the run's draw at
     the step it trains at (`RolloutScheduler.draws_passes`), its home's where it packs into another's;
     None for every pass."""
+    depth: int | None = None
+    """The actual passes served, including the full count of a static training phase."""
 
 
 @dataclass
@@ -366,9 +368,10 @@ class Synchronous:
         self._rescores = rescores
         self._serial = 0
 
-    def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False) -> bool:
-        """Whether `actor` reads its proximal policy elsewhere than the collected raw likelihoods."""
-        return bool(self._rescores or support or (actor is not None and _rescores(actor)))
+    def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False, updates: int = 0) -> bool:
+        """Whether `actor` needs scores beyond the collected raw likelihoods."""
+        return bool(self._rescores or support or (actor is not None and (
+            actor.sampling_temperature != 1.0 or actor.distills_at(updates))))
 
     @property
     def width(self) -> int:
@@ -534,9 +537,19 @@ class Asynchronous:
                                f"serve version {self.weights.version}")
         self._unsynced = False
 
+    def _finish_ahead(self) -> None:
+        """Wait for whole sessions. A tool turn can still submit another draw."""
+        with self._lock:
+            pending = [sample.future for entry in self._registered for group in entry.groups
+                       for sample in group.live if not sample.future.done()]
+        if pending:
+            wait(pending)
+
     def after_rollout(self) -> None:
         """Tell the publisher a call's rollouts are admitted, where it listens (`_AfterRollout`)."""
-        if isinstance(self.weights, _AfterRollout):
+        if isinstance(self.weights, VLLMGenerateServer):
+            self.weights.after_rollout(self._finish_ahead)
+        elif isinstance(self.weights, _AfterRollout):
             self.weights.after_rollout()
 
     def entries(self, batch: Batch, tasks_of: Callable[[Batch], Sequence[Task]]) -> list[_Entry]:
@@ -611,11 +624,11 @@ class Asynchronous:
         while live := pending():
             wait(live, return_when=FIRST_COMPLETED)
 
-    def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False) -> bool:
+    def rescores_for(self, actor: GRPOObjective | None, *, support: bool = False, updates: int = 0) -> bool:
         """The packed rows are always rescored under the step's objective at its weights (`scored_rows`): a
         lagged collection's calls drew from earlier weights, so their likelihoods are the behavior
         policy's."""
-        del actor, support
+        del actor, support, updates
         return True
 
 
@@ -734,22 +747,12 @@ def _objective_shares[L, E](objective: Scorer | Objective[L, E], fallback: bool)
     return objective.shares_prefixes(train=True) if isinstance(objective, Scorer) else fallback
 
 
-def reads_reference[L, E](objective: Scorer | Objective[L, E]) -> bool:
+def reads_reference[L, E](objective: Scorer | Objective[L, E], updates: int = 0) -> bool:
     """Whether a rollout for `objective` reads its reference, the frozen tree a run's `TrainState.ema`
     holds. The reward penalty and the teacher for on-policy distillation both read it,
     including when the actor is part of a PPO objective."""
     actor, _ = _rollout_actor(objective)
-    return actor is not None and (actor.reward_kl > 0 or actor.distills_at(0))
-
-
-def _rescores(objective: Scorer) -> bool:
-    """Whether a collection's rows are rescored for the objective they train, one policy every factory
-    reads: at the step's weights where a policy actor reads its ratio at another `sampling_temperature`
-    than the proximal likelihoods' 1 (`Synchronous.rescores`), so unchanged weights give a ratio of 1
-    (GRPO and PPO alike), or where it distills its reference on its own top ids, which the
-    rescoring scores beside it (`GRPOObjective.oprd_top_k`, `scored_rows_with_oprd`)."""
-    actor, _ = _rollout_actor(objective)
-    return actor is not None and (actor.sampling_temperature != 1.0 or actor.distills_at(0))
+    return actor is not None and (actor.reward_kl > 0 or actor.distills_at(updates))
 
 
 class RolloutScheduler:
@@ -844,6 +847,7 @@ class RolloutScheduler:
         self.on_group_complete = on_group_complete
         self.metrics: dict[str, float] = {}
         self._branch: str | None = None
+        self._full_depth: int | None = None
         self._routing: RoutingEntries | None = None
         """The stack layer each entry of the routing record of the policy the call trains runs
         (`dew.nn.protocols.RoutingEntries`), each admitted rollout's records read so (`_settle`); None where
@@ -1093,6 +1097,9 @@ class RolloutScheduler:
                 or max(versions, default=sample.submitted) > updates):
             self._replace(group, sample, "stale", tally)
             return
+        for call in rollout.calls:
+            if call.loop_passes is not None and call.loop_passes != (entry.depth or 1):
+                raise ValueError(f"the session drew at {call.loop_passes} passes, expected {entry.depth or 1}")
         # Its routing records read as the policy replays them before its group plans its rows (row 19904).
         entered = rollout if self._routing is None else per_entry_routing(rollout, self._routing, entry.passes)
         group.done.append(dataclasses.replace(entered, task=group.task.id, group=group.label,
@@ -1177,19 +1184,18 @@ class RolloutScheduler:
         """`entries`, the stream's next batches in order from the one training at `step`, each at the run's
         count of a looped model's passes at the step it trains at (`draws_passes`), where the run draws one
         (row 17616: a batch opened ahead as a further draw moved it drew at every pass)."""
-        if self._draw is not None:
-            for offset, entry in enumerate(entries):
-                self._drawn_at(entry, self._draw(step + offset))
+        for offset, entry in enumerate(entries):
+            self._drawn_at(entry, None if self._draw is None else self._draw(step + offset))
 
     def _drawn_at(self, entry: _Entry, passes: int | None) -> None:
         """`entry` drawn at `passes` (`_Entry.passes`): one an earlier call opened at another count (a batch
         opened ahead of a step a further draw has since moved) has its groups cancelled, drawn again at
         this count where it is opened."""
-        if entry.passes == passes:
-            return
-        self.acquisition.cancel([sample for group in entry.groups for sample in group.live])
-        entry.groups.clear()
-        entry.passes = passes
+        depth = self._full_depth if passes is None else passes
+        if entry.depth != depth:
+            self.acquisition.cancel([sample for group in entry.groups for sample in group.live])
+            entry.groups.clear()
+        entry.passes, entry.depth = passes, depth
 
     def _admitted_groups(self, home: _Entry, tally: _Tally, drawn: int) -> list[_Group]:
         """The call's admitted groups, its first `_target` complete ones, none for a batch of no real row
@@ -1213,11 +1219,12 @@ class RolloutScheduler:
         pass where None, a fit that draws none."""
         self._draw = draw
 
-    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool:
+    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT],
+                                       updates: int = 0) -> bool:
         """Whether a call for `objective` reads its reference (`reads_reference`, the average a run's state
         holds), which the trainer copies onto the devices it samples on for it alone
         (`dew.training.rollout.Referenced`)."""
-        return reads_reference(objective)
+        return reads_reference(objective, updates)
 
     def __call__[LossT, EffectsT](self, state: TrainState, batch: Batch, key: jax.Array,
                                   further: Callable[[], Batch | None] | None = None, *,
@@ -1233,6 +1240,8 @@ class RolloutScheduler:
         actor, subtree = _rollout_actor(objective)
         model = None if actor is None else actor.model
         self._routing = model if isinstance(model, RoutingEntries) else None
+        loop = model.loop if isinstance(model, Looped) else None
+        self._full_depth = None if loop is None else loop.steps
         share = _objective_shares(objective, self.share)
         # Only the reward penalty changes advantages. The teacher also reads the reference
         # while scoring, without changing rewards.
@@ -1264,7 +1273,8 @@ class RolloutScheduler:
             packed = first_reader_batch(mesh, agreed_records(packed, self.support_capacity))
         # Decide proximal scoring once at the agreed packed-batch boundary so mixed multi-share batches
         # (e.g. one share with top-p support and one without) keep identical schemas across every rank.
-        rescores = self.acquisition.rescores_for(actor, support=SUPPORT_KEY in packed)
+        rescores = self.acquisition.rescores_for(actor, support=SUPPORT_KEY in packed,
+                                                 updates=snapshot.updates)
         if rescores and actor is None:
             raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
                             f"{type(objective).__name__}")
@@ -1277,6 +1287,11 @@ class RolloutScheduler:
                 if sampling else packed))
             if mesh is not None:
                 packed = first_reader_batch(mesh, packed)
+        if actor is not None and actor.distills_at(0) and not actor.distills_at(snapshot.updates):
+            # An expired teacher and missing training data are distinct.
+            shape = (*packed[RESPONSE_MASK_KEY].shape, 0)
+            packed[DISTILLED_SUPPORT_KEY] = np.empty(shape, np.int32)
+            packed[TEACHER_LOG_PROBS_KEY] = np.empty(shape, np.float32)
         if penalized and actor is not None:
             packed = self._penalized(state, mesh, mine if sampling else None, packed, actor, subtree=subtree)
         if sampling:
@@ -1323,6 +1338,12 @@ class RolloutScheduler:
         from it too. A share's later reader opens what the first does and admits nothing: it trains on
         the first reader's rows."""
         home, tally, drawn = entries[0], _Tally(), 1
+        acquisition = self.acquisition
+        controlled = (isinstance(acquisition, Asynchronous)
+                      and isinstance(acquisition.weights, VLLMGenerateServer)
+                      and acquisition.weights.switches_passes)
+        if controlled:
+            acquisition.weights.cohort(home.depth or 1, acquisition._finish_ahead)
         admitting = acquiring and partition.reader == 0
         # The wait counts a synchronous collection, which opening an entry runs.
         began = time.perf_counter()
@@ -1332,6 +1353,8 @@ class RolloutScheduler:
             keyed = snapshot if drawn == 1 else dataclasses.replace(
                 snapshot, key=jax.random.fold_in(snapshot.key, drawn - 1))
             for pending in opened:
+                if controlled and pending.depth != home.depth:
+                    break
                 self.acquisition.open(pending, self.groups + self.oversample, keyed)
             if admitting:
                 self._admit(opened[0], snapshot.updates, tally, share=share)

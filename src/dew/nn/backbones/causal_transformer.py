@@ -1937,12 +1937,9 @@ class CausalTransformer(LinearProducts):
     def routing_entries(self, steps: int | None = None) -> tuple[int, ...]:
         """The layer of each routing record entry, at the pass count an engine served."""
         loop = self.loop
-        if steps is not None:
-            if type(steps) is not int or not 1 <= steps <= (loop.steps if loop else 1):
-                raise ValueError(f"the routing record names {steps} passes outside the decoder's schedule")
-            if loop is not None:
-                loop = dataclasses.replace(loop, steps=steps)
-        return routed_physical(loop, self.num_layers)
+        if steps is not None and (type(steps) is not int or not 1 <= steps <= (loop.steps if loop else 1)):
+            raise ValueError(f"the routing record names {steps} passes outside the decoder's schedule")
+        return routed_physical(loop, self.num_layers, steps)
 
     def per_layer_inputs(self, tokens, inputs_embeds):
         """Every layer's input signal `[B, S, L, P]` (Gemma 3n/4 PLE; `embeddings.per_layer_inputs`)."""

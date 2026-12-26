@@ -695,7 +695,11 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     centered, distilled = ({**batch, OLD_LOG_PROBS_KEY: old, BEHAVIOR_LOG_PROBS_KEY: old} for batch, old in (
         (drawn(0), np.zeros((3, 12), np.float32)) for drawn in (_centered_batch, _distilled_batch)))
     teacher = distilled[TEACHER_LOG_PROBS_KEY]
+    scheduled = GRPOObjective(TinyHead(vocab_size=16), 11, oprd_lambda=0.5, oprd_decay_steps=4, oprd_top_k=4)
+    columns = (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)
+    missing = {name: value for name, value in distilled.items() if name not in columns}
     for objective, batch in (
+            (scheduled, missing),
             (centering, {key: value for key, value in centered.items() if key != HEAD_IDS_KEY}),
             (distilling, {key: value for key, value in distilled.items() if key != DISTILLED_SUPPORT_KEY}),
             (distilling, {**distilled, TEACHER_LOG_PROBS_KEY: teacher[..., :1]})):
@@ -708,6 +712,11 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     ended, alone = (grpo_loss(objective, params, None, distilled, updates=4)
                     for objective in (distilling, plain))
     assert float(ended) == float(alone) != float(grpo_loss(distilling, params, None, distilled))
+    from dew.objectives.rl.scheduler import reads_reference
+
+    expired = {**missing, **{key: distilled[key][..., :0] for key in columns}}
+    assert reads_reference(scheduled, 3) and not reads_reference(scheduled, 4)
+    assert float(grpo_loss(scheduled, params, None, expired, updates=4)) == float(alone)
 
 
 # --- a head's selected columns, its table split over devices --------------------
