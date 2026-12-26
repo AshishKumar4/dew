@@ -133,6 +133,7 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
     """A tower trains on an image and resumes from its checkpoint under the stored block names."""
     from bank_support import identical as same_arrays
 
+    from dew.batch import under
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.backbones.decoder_stages import decoding, stacking, trained
@@ -142,6 +143,7 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
     from dew.nn.multimodal import MultimodalTransformer
     from dew.nn.pass_rules import PassReads, ResidualReads
     from dew.nn.vision import Qwen35Projector, Qwen35Vision
+    from dew.objectives.base import EMASpec
     from dew.objectives.lm import LMObjective
     from dew.quantization import InputQuantization
 
@@ -153,9 +155,12 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
                          {"pixel_values": jnp.arange(48, dtype=jnp.float32).reshape(1, 1, 3, 4, 4)})
     checkpoints = Checkpoints(str(tmp_path))
 
-    def trainer():
-        return Trainer(LMObjective(model, 3), optax.adamw(1e-3), key=jax.random.key(0), split=1,
-                       mesh=MeshSpec().build(jax.devices()[:1]), checkpoints=checkpoints,
+    def trainer(directory=checkpoints, selected=None):
+        task = LMObjective(model, 3)
+        if selected is not None:
+            task.ema = EMASpec(optax.constant_schedule(.99), select=selected)
+        return Trainer(task, optax.adamw(1e-3), key=jax.random.key(0), split=1,
+                       mesh=MeshSpec().build(jax.devices()[:1]), checkpoints=directory,
                        advanced=TrainerAdvanced(layout=HOST))
 
     data = Loader(train=lambda _: iter([{"text": inputs}]), val=None, batch=1, records=1)
@@ -172,6 +177,22 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
         assert all(any(np.asarray(leaf).any() for leaf in jax.tree.leaves(block)) for block in blocks)
     same_arrays(stored_layers(model, state.variables), whole.variables)
     same_arrays(run.stored(state).opt_state, whole.opt_state)
+    # A partial average of the tower leaves the text decoder banked. It follows exactly
+    # the chosen block through an update and a new trainer's restore.
+    partial = Checkpoints(str(tmp_path / "ema"))
+    following = functools.partial(trainer, partial, under("params", "tower", "blocks_2"))
+    first = following()
+    initial = first.initial_state()
+    averaged = first.fit(data, steps=1, log_every=1, checkpoint_every=1)
+    partial.wait()
+    restored = following()
+    resumed = restored.place()[0]
+    assert "stages" in resumed.variables["params"]["language_model"]
+    assert memory_kinds(resumed.ema) == {"pinned_host"}
+    assert jax.tree.structure(averaged.ema) == jax.tree.structure(
+        {"params": {"tower": {"blocks_2": averaged.variables["params"]["tower"]["blocks_2"]}}})
+    same_arrays(restored.stored(resumed).ema, averaged.ema)
+    _check_vision_average(averaged.ema, initial.ema, averaged.variables["params"]["tower"]["blocks_2"])
     # On one device a loop cannot gather over FSDP. Its prelude and tower still travel as banks.
     loop = Loop(2, layers=(2, 4), step_norm=False, rule=ResidualReads(1, PassReads(2)))
     looped = model.clone(language_model=CausalTransformer(num_layers=4, loop=loop, **SHAPE))
@@ -215,6 +236,14 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
     *_, committed = resident.compile(start, batch)(start, batch)
     assert committed is not None and committed.unfinite_layer is not None
     assert int(committed.unfinite_layer) == -1
+
+
+def _check_vision_average(ema, initial, block):
+    weight = np.float32(.99)
+    for average, start, updated in zip(*map(jax.tree.leaves, (ema, initial, block)), strict=True):
+        expected = weight * np.asarray(start) + (1 - weight) * np.asarray(updated)
+        assert_rows_near(np.reshape(average, (1, -1)), np.reshape(expected, (1, -1)),
+                         "averaged vision block", scaled=3 * np.finfo(np.float32).eps)
 
 
 # --------------------------------------------------------------------------

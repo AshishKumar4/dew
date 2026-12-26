@@ -15,7 +15,7 @@ import dataclasses
 import functools
 import math
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Concatenate, Literal, NamedTuple
 
 import jax
@@ -82,10 +82,8 @@ from .layer_names import (
     array_rows,
     group_layers,
     group_name,
-    layer_index,
     mapped_leaves,
     on_layers,
-    placements,
     stacked_rows,
     stacks_run,
     stage_count,
@@ -1640,7 +1638,7 @@ def _refuse_unlike(collection: str, trees: Sequence, names: Sequence[str]) -> No
     whose `collection` differs in structure, as layers a checkpoint quantizes
     differently do: a bank is one array per leaf, and every stage runs stage
     0's body. Layers held apart run as scanned runs of their own instead
-    (`StackView.layer_structures`)."""
+    (`layer_names.layer_structures`)."""
     structures = [jax.tree.structure(tree) for tree in trees]
     unlike = [name for name, structure in zip(names, structures, strict=True) if structure != structures[0]]
     if unlike:
@@ -1724,13 +1722,6 @@ def _written_at(tree: Mapping, keys: tuple[str, ...], rows: tuple[int, ...], hel
             return {**node, keys[depth]: written(node[keys[depth]], depth + 1)}
         return {**node, keys[-1]: jax.tree.map(row_written, held, own) if rows else own}
     return written(tree, 0)
-
-
-def _stacked_period(runs: Iterable[Mapping], prefix: str) -> int:
-    """A periodic run stores each position under its numbered name, a flat run stores its leaves."""
-    names = {name for run in runs for name in run}
-    positions = [index for name in names if (index := layer_index(name, prefix)) is not None]
-    return max(positions) + 1 if positions and len(positions) == len(names) else 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1837,6 +1828,27 @@ class StackView:
         return any(0 < sum(layer in tree for layer in group.layers) < len(group.layers)
                    for group in self._groups)
 
+    def mirrored(self, collections: Mapping[str, Mapping]) -> "StackView | None":
+        """Leave runs with different selected leaves on their layers. Each position of a
+        periodic run compares only its own rows. A pipeline cannot split a run across stages."""
+        apart = {group.keys[0] for group in self._groups for tree in collections.values()
+                 if len({jax.tree.structure(tree.get(name)) for name in group.layers}) > 1}
+        if not apart:
+            return self
+        if self.stages > 1:
+            return None
+        groups, periods = [], []
+        periods_in = self.periods or (None,) * len(self.groups)
+        for (start, count), period in zip(self.groups, periods_in, strict=True):
+            if any(self._inside_name(start, count, prefix) in apart for prefix in self.prefixes):
+                groups.extend((index, 1) for index in range(start, start + count))
+                periods.extend([None] * count)
+            else:
+                groups.append((start, count))
+                periods.append(period)
+        view = dataclasses.replace(self, groups=tuple(groups), periods=tuple(periods))
+        return view if view.repeats else None
+
     def run_layers(self, name: str) -> tuple[list[str], int] | None:
         group = self._by_keys.get((name,))
         return None if group is None else (group.layers, len(group.layers) // self.stages)
@@ -1852,53 +1864,6 @@ class StackView:
     def staged_keys(self, layer: str) -> tuple[str, ...] | None:
         row = self._by_layer.get(layer)
         return None if row is None else row[0].keys
-
-    @staticmethod
-    def layer_structures(variables: Mapping[str, Mapping], layers: int, *, prefix: str = LAYERS
-                         ) -> tuple[tuple, ...]:
-        """Group layers only where their variable trees agree after removing leading storage
-        axes. Preserve bank identity and position even if projection packing makes two positions
-        look alike. An already banked collection dictates the grouping of any unstacked rows. Layers no
-        bank holds group where they lie alike (`placements`; row 20398)."""
-        staged = {collection: tree['stages'] for collection, tree in variables.items()
-                  if isinstance(tree.get('stages'), Mapping) and stage_count(tree) == 1}
-        banks: list[tuple[str, ...]] = [()] * layers
-        read = list(range(layers))
-        for name in sorted({name for tree in (*variables.values(), *staged.values()) for name in tree}):
-            if (run := group_layers(name, prefix)) is None or len(run) < 2:
-                continue
-            banked = any(name in tree for collection, tree in variables.items() if collection != 'cache')
-            for index in range(run.start, min(run.stop, layers)):
-                banks[index] += (name,)
-                if banked:
-                    read[index] = min(read[index], run.start)
-
-        def held(tree, stacked: int = 0) -> tuple:
-            leaves, structure = jax.tree.flatten(tree)
-            return structure, tuple((jnp.shape(leaf)[stacked:], jnp.result_type(leaf)) for leaf in leaves)
-
-        own: list[list[tuple]] = [[] for _ in range(layers)]
-        for collection, tree in variables.items():
-            for key, value in tree.items():
-                if (index := layer_index(key, prefix)) is not None and index < layers:
-                    own[index].append((collection, *held(value), () if banks[index] else placements(value)))
-        for name in sorted({key for runs in staged.values() for key in runs}):
-            if (run := group_layers(name, prefix)) is None:
-                continue
-            stacked = {collection: runs[name] for collection, runs in staged.items() if name in runs}
-            period = _stacked_period(stacked.values(), prefix)
-            # The stage and layer dimensions are leading axes on every stored position.
-            # A position's structure is shared by all its repeats, so flatten it only once.
-            for position in range(period):
-                offset = f'{prefix}{position}'
-                entries = [(collection, *held(values, 2)) for collection, tree in stacked.items()
-                           if (values := tree if period == 1 else tree.get(offset)) is not None]
-                for index in range(run.start + position, min(run.stop, layers), period):
-                    if period > 1:
-                        banks[index] += (f'{name}/{offset}',)
-                    own[index].extend(entries)
-        layered = [tuple(sorted(entries, key=lambda entry: entry[0])) for entries in own]
-        return tuple((bank, layered[first]) for bank, first in zip(banks, read, strict=True))
 
     def bank_names(self) -> list[str]:
         """Return every run's stored name, in order. A banked store uses these names as keys."""

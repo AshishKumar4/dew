@@ -34,6 +34,7 @@ from dew.nn.activations import activation as named_activation
 from dew.nn.attention_residuals import AttentionResiduals, DepthAttention
 from dew.nn.backbones.decoder_block import DecoderBlock
 from dew.nn.backbones.decoder_stack import DecoderBank, StackView, on_stored_layers, stored_by_stage
+from dew.nn.backbones.layer_names import layer_structures
 from dew.nn.blocks import table_rows, torch_bicubic_resize, torch_cubic_weights
 from dew.nn.conv import Conv
 from dew.nn.dense import Dense
@@ -357,7 +358,7 @@ class ViTTower(TowerBase):
             return ()
         if not stored_by_stage(store):
             # Adapters and quantization scales can give otherwise like blocks different leaves.
-            structures = view.layer_structures(store, layout.depth, prefix=view.prefixes[0])
+            structures = layer_structures(store, layout.depth, prefix=view.prefixes[0])
             depth = layout.attention_residuals
             blocks = {(layout.attention[i], layout.order[i], layout.sinks[i], tree,
                        None if depth is None else depth.site(i)) for i, tree in enumerate(structures)}

@@ -78,6 +78,7 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
     import jax.numpy as jnp
     import numpy as np
     import optax
+    from bank_support import identical
     from jax.sharding import NamedSharding, PartitionSpec
     from reference_error import assert_computes_the_oracle
     from test_run_artifact import ppo_batch
@@ -142,7 +143,15 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
         trainer_s._compiler.climb_to({"loop_gathered": True})
         assert trainer_s._compiler.stated_gathering(trainer_s._stepping(), state_s.variables) is False
 
-        before = {part: [np.asarray(x) for x in jax.tree.leaves(state_g.variables["params"][part])]
+        # Only the actor's gathered layers need their individual paths.
+        assert "stages" in state_g.variables["params"]["critic"]["backbone"]
+        # A supplied state can use the same stage count but stack both decoders. The
+        # receiving trainer has to convert the policy and its mirrors back to layers.
+        received = trainer_g._as_step(state_s)
+        assert jax.tree.structure(received) == jax.tree.structure(state_g)
+        identical(trainer_s.stored(state_s).variables, trainer_g.stored(received).variables)
+        initial = trainer_g.stored(state_g)
+        before = {part: [np.asarray(x) for x in jax.tree.leaves(initial.variables["params"][part])]
                   for part in ("policy", "critic")}
         step_g = trainer_g.compile(state_g, batch)
         step_s = trainer_s.compile(state_s, batch)
@@ -150,8 +159,7 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
         next_s, loss_s, *_ = step_s(state_s, batch)
         assert_computes_the_oracle(np.asarray(loss_g), np.asarray(loss_s),
                                    "gathered vs sharded PPO loss", roundings=10_000)
-        # Each trainer's state on its layers (`Trainer.stored`): the sharded twin's stores its runs stacked
-        # (`decoder_stages.trained`), the gathered one's on its layers, where its plan reads its block.
+        # Compare each trainer's state on its stored layers, regardless of the policy's layout.
         stored_g, stored_s = trainer_g.stored(next_g), trainer_s.stored(next_s)
         for part_name in ("policy", "critic"):
             g_leaves = jax.tree.leaves(stored_g.variables["params"][part_name])
