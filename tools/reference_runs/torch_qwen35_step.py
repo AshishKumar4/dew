@@ -59,30 +59,31 @@ KINDS = ("gemm", "attention", "gdn", "elementwise", "reduce", "layout", "optimiz
 
 
 def _rime_cuda_requirements() -> tuple[list[str], str]:
-    """Read Dew's pinned Linux `rime==<version>` and package index lines from `constraints.txt` so the
-    CUDA reference environment resolves the exact standalone wheel without duplicating its pin."""
+    """Read Dew's single unmarked `rime==<version>` pin and package index lines from `constraints.txt` so
+    the CUDA reference environment resolves the exact standalone wheel without duplicating its pin."""
     constraints = Path(__file__).resolve().parents[2] / "constraints.txt"
     indexes: list[str] = []
-    rime_version: str | None = None
+    rime_versions: list[str] = []
     for raw in constraints.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
         if line.startswith("--extra-index-url "):
             indexes.append(line)
-            continue
-        spec, sep, marker = line.partition(";")
-        if sep and re.search(r"sys_platform\s*!=\s*['\"]linux['\"]", marker):
-            continue
-        spec = spec.strip()
-        if spec.startswith("rime=="):
-            version = spec.removeprefix("rime==").strip()
-            if not version or any(ch.isspace() for ch in version) or ";" in version:
+        elif line.startswith("rime=="):
+            if ";" in line:
+                raise RuntimeError(
+                    f"constraints.txt ({constraints}) must pin rime unconditionally: {raw!r}"
+                )
+            version = line.removeprefix("rime==").strip()
+            if not version or any(ch.isspace() for ch in version):
                 raise RuntimeError(f"constraints.txt ({constraints}) has malformed rime pin: {raw!r}")
-            rime_version = version
-    if not indexes or rime_version is None:
-        raise RuntimeError(f"constraints.txt ({constraints}) does not pin rime and Dew's package index")
-    return indexes, rime_version
+            rime_versions.append(version)
+    if not indexes or len(rime_versions) != 1:
+        raise RuntimeError(
+            f"constraints.txt ({constraints}) must pin exactly one rime version and Dew's package index"
+        )
+    return indexes, rime_versions[0]
 
 
 class Requirements(argparse.Action):
