@@ -83,12 +83,11 @@ class PagedKV:
     page_size: int | None = None
     """The slots a page holds over the model's own layout; None, its own layout's, else `PAGE_SIZE`."""
     pages: int | None = None
-    """The pool's pages over the model's own layout, a pool at its most from the first step; None, a pool
-    that starts at every slot's `SHARED_PAGES_FROM` slots of pages and doubles as its rows' draws reach them,
-    to a row's capacity of pages for every slot, or as many as the devices have room for beside the weights
-    (`dew.inference.serving_room.pages_held`). Each size's programs compile behind the steps before the pool
-    grows to it, or all before serving (`Server.prepare`); a row that needs its pages sooner preempts the one
-    seated last, as in a pool at its most."""
+    """The pool's pages over the model's own layout; None, a row's whole capacity of pages for every slot, or
+    where the devices have no room for so many beside the weights, two thirds of what they have as the server
+    opens (`dew.inference.serving_room.pages_held`). A server holds its pool whole for as long as it lives; a
+    row whose draws reach a page it has none left of preempts the one seated last. Name them where something
+    else is to use the devices beside the server, such as a trainer's steps."""
     layout: KVCache | None = None
     """The pool's layout (`dew.nn.kv_cache.KVCache`) as it states it in place of the model's: its format
     (`quantized`, None unquantized), its offload, its page size (None, `PAGE_SIZE`) and its pool; None, the
@@ -125,7 +124,8 @@ class PagedKV:
     (`cache_ceiling`) holds a row in whole pages (`_holds`), and, where the server chooses pages over whole
     rows, its rows are at least the measured crossover's capacity (`SHARED_PAGES_FROM`): a stated
     `prefix_cache` or `host_pages`, or pages a layout declares, hold at any capacity (`_measured`, row
-    13278); the model's own layout elsewhere (rows 5374, 5375, 7420, `PAGE_SIZE`)."""
+    13278); the model's own layout elsewhere (rows 5374, 5375, 7420, `PAGE_SIZE`). A pool of named `pages` is
+    laid whether they pay or not, or refused where the model takes none."""
 
     def __post_init__(self) -> None:
         if self.layout is not None and (self.page_size is not None or self.pages is not None):
@@ -151,6 +151,12 @@ class PagedKV:
             raise ValueError("prefix_store is a directory of a mounted disk, read as a request waits for its "
                              f"seat; got {os.fspath(self.prefix_store)}")
 
+    @property
+    def whole_unless_paying(self) -> bool:
+        """Whether a server holds its rows whole over this cache where its pages do not pay: `shared` ones, in
+        a pool the caller names no size of."""
+        return self.shared and self.pages is None
+
     def check_repeatable(self) -> None:
         """Refuse a cache whose prompts read what earlier runs left to a server whose batches repeat
         (`Server.from_task`'s `repeatable`, `EpisodeCollector.repeatable`)."""
@@ -169,12 +175,17 @@ of that many slots, each row's cache whole ('whole'), or pages where requests re
 and None); `named_cache` reads it."""
 
 
-def named_cache(page_size: PageSize) -> ServedCache:
+def named_cache(page_size: PageSize, pages: int | None = None) -> ServedCache:
     """The cache a run's named `page_size` serves its rollouts over: whole rows for 'whole', pages of that
-    many slots for an int, and pages where requests repeat prompts otherwise (`PagedKV.shared`)."""
+    many slots for an int, and pages where requests repeat prompts otherwise (`PagedKV.shared`), in a pool of
+    `pages` where it names them (`PagedKV.pages`)."""
     if page_size == "whole":
+        if pages is not None:
+            raise ValueError(f"rows held whole take no pool of pages; name pages ({pages}) with a page_size "
+                             "of slots or 'shared'")
         return DenseKV()
-    return PagedKV(shared=True) if page_size in (None, "shared") else PagedKV(page_size=page_size)
+    return (PagedKV(shared=True, pages=pages) if page_size in (None, "shared")
+            else PagedKV(page_size=page_size, pages=pages))
 
 
 def served_layout(task: TextGeneration, capacity: int, cache: ServedCache | None = None) -> KVCache | None:
@@ -189,7 +200,7 @@ def served_layout(task: TextGeneration, capacity: int, cache: ServedCache | None
     base = cache.layout if isinstance(cache, PagedKV) and cache.layout is not None else own
     shares = layout is not None and _pages_pay(task.model, layout, capacity, strategy,
                                                measured=_measured(cache, base))
-    return None if isinstance(cache, PagedKV) and cache.shared and not shares else layout
+    return None if isinstance(cache, PagedKV) and cache.whole_unless_paying and not shares else layout
 
 
 def _reuses_prefixes(model: nn.Module, kv_cache: KVCache | None, strategy: Strategy) -> bool:
@@ -211,8 +222,9 @@ def _laid(task: TextGeneration, cache: ServedCache | None, capacity: int, strate
     row's cache whole; for `PagedKV` the model's own in pages of its `page_size` (the model's own, else
     `PAGE_SIZE`), its pool of `pages` (the model's own where its pages are the model's); and for
     `PagedKV.shared` over a model that pages none, those pages only where they pay (`_pages_pay`: a prefix
-    cache kept, rows held in whole pages, at least the measured crossover's capacity), so requests over one
-    prompt prefill it once (rows 5374, 5375, 7420), the model's own unpaged elsewhere. A layout either names
+    cache kept, rows held in whole pages, at least the measured crossover's capacity; `pages` it names are
+    laid whatever pays), so requests over one prompt prefill it once (rows 5374, 5375, 7420), the model's own
+    unpaged elsewhere. A layout either names
     (`layout`) is laid in place of the model's, exactly: its format, its offload, a paged one's page size
     (`PAGE_SIZE` where it names none) and pool."""
     model = task.model
@@ -226,7 +238,7 @@ def _laid(task: TextGeneration, cache: ServedCache | None, capacity: int, strate
         laid = own if cache.layout is None else cache.layout
         return None if laid is None else unpaged(laid)
     if cache.layout is None:
-        if own is None and cache.shared:
+        if own is None and cache.whole_unless_paying:
             return None
         base = KVCache() if own is None else own
         size = cache.page_size or base.page_size or PAGE_SIZE
@@ -238,7 +250,7 @@ def _laid(task: TextGeneration, cache: ServedCache | None, capacity: int, strate
     # groups a saved model's layout was split among (the review of API02b: an odd pool named for one group
     # was refused as split among a saved model's two).
     paged = dataclasses.replace(base, page_size=size, pages=pages, groups=1)
-    if not cache.shared or base.page_size is not None:
+    if not cache.whole_unless_paying or base.page_size is not None:
         return paged
     measured = _measured(cache, base, chunk)
     pays = _pages_pay(model, paged, capacity, strategy, measured=measured)
@@ -406,10 +418,9 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
     """The model over its cache's layout, its pages pooled for `slots` rows of `capacity` slots in `groups`
     where it pages, and the rows' host side (`Server.from_task`'s arguments, `ahead` the slots past its
     prompt the call seating a row writes, `admitted_writes`, `lookahead` the tokens past a page its keys
-    depend on, `Pages.lookahead`). A pool its layout names no pages of starts at every row's
-    `SHARED_PAGES_FROM` slots, what whole rows short of the crossover hold, and grows with the pages its rows
-    take (`Server._grow_pool`) to every row's whole capacity, which it never needs past, both no more than
-    the devices have room for (`Programs.fitted`); a pool of named pages holds those."""
+    depend on, `Pages.lookahead`). A pool its layout names no pages of holds every row's whole capacity,
+    which it never needs past, or what the devices have room for (`Programs.fitted`); one of named pages
+    holds those."""
     if (host or stored is not None) and not prefix_cache:
         raise ValueError(f"a {'host tier' if host else 'prefix store'} keeps a prefix cache's pages; serve "
                          "with cache=PagedKV(prefix_cache=True)")
@@ -420,15 +431,11 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
             raise ValueError("prefix caching runs over a paged cache; serve with cache=PagedKV()")
         return model, DenseRows(groups, chunk)
     width, rows = capacity // layout.page_size, slots // groups
-    # Each group's part: its rows' every page at most, those its rows reach at the crossover to begin.
-    if layout.pages is None:
-        most = rows * width
-        part = min(most, rows * -(-min(capacity, SHARED_PAGES_FROM) // layout.page_size))
-    else:
-        most, part = None, layout.pages // groups
-        if part * groups != layout.pages or not part:
-            raise ValueError(f"pages ({layout.pages}) split over the {groups} groups the mesh splits rows "
-                             "into, each holding one at least")
+    # Each group's part: its rows' every page, or its share of those named.
+    part = rows * width if layout.pages is None else layout.pages // groups
+    if layout.pages not in (None, part * groups) or not part:
+        raise ValueError(f"pages ({layout.pages}) split over the {groups} groups the mesh splits rows into, "
+                         "each holding one at least")
     # The host holds the pages waiting to be written: at most those of two calls that read them out
     # (`serving_moves.Places.move`), one being written as the next comes.
     store = None if stored is None else PrefixStore(stored, most_stored, room=2 * groups * width)
@@ -440,4 +447,5 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
     assert isinstance(model, Layered)
     model = model.with_kv_cache(dataclasses.replace(layout, pages=pages[0].pool * groups, groups=groups))
     return model, PagedRows(pages, chunk, width,
-                            states=rows if states is None else states, every=every, ahead=ahead, most=most)
+                            states=rows if states is None else states, every=every, ahead=ahead,
+                            named=layout.pages is not None)

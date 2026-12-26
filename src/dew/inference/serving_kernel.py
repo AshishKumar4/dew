@@ -1948,35 +1948,6 @@ def history_program(formats: Formats, rows: NamedSharding | None, groups: int) -
                          out_shardings=(resident, carried))
 
 
-def _regrown(model: nn.Module, params: Variables, pad_id: int, slots: int, capacity: int,
-             plan: Speculative | None, impl: str, types: StateTypes, groups: int, resident: Slots,
-             carried: Slots) -> tuple[Slots, Slots]:
-    """A server's state over a pool of fewer pages, over the pool `model`'s layout states: each group's part
-    of every pooled leaf (`pooled_in`) its own pages first, as the tables name them (a table names a page
-    within its group's part), the rest of its part as a fresh pool holds it (`opened`); every other leaf as
-    it is."""
-    held = joined(resident, carried)
-    fresh = opened(model, params, pad_id, slots, capacity, plan, impl, types)
-    pooled = pooled_in(held.decoder.cache)
-
-    def kept(path: tuple[jax.tree_util.KeyEntry, ...], new: jax.Array, old: jax.Array) -> jax.Array:
-        if not pooled(path):
-            return old
-        axis = _pages_axis(path)
-        part = (*(slice(None),) * (axis + 1), slice(0, old.shape[axis] // groups))
-        return grouped(new, axis, groups).at[part].set(grouped(old, axis, groups)).reshape(new.shape)
-
-    cache = jax.tree_util.tree_map_with_path(kept, fresh.decoder.cache, held.decoder.cache)
-    return split_donated(dataclasses.replace(held, decoder=dataclasses.replace(held.decoder, cache=cache)))
-
-
-def grown_program(formats: Formats) -> OuterProgram:
-    """The program that moves a server's state onto a larger pool (`_regrown`), allocated in `formats`, the
-    old state donated."""
-    return outer_program(_regrown, static_argnums=(0, 2, 3, 4, 5, 6, 7, 8), donate_argnums=(9, 10),
-                         out_shardings=split_donated(formats))
-
-
 def _host_moves(read: Callable, write: Callable, placed: tuple[Placements, ...], out: Placements,
                 rows: NamedSharding | None) -> tuple[OuterProgram, OuterProgram]:
     """The pair of programs that move a device store's places, placed as `placed` (its arguments before the
@@ -2179,13 +2150,13 @@ class Shortage(NamedTuple):
 
 
 class PoolPrograms(NamedTuple):
-    """What a server runs over its cache at one size of its pool (`Programs.made`)."""
+    """What a server runs over its cache (`Programs.made`)."""
 
     model: nn.Module
     """The model over the pool."""
     weights: Variables
     """The served weights' shapes, which each of its programs compiles for: the weights themselves are the
-    server's to free (`Server.release`) while a larger pool's compile behind its steps."""
+    server's to free (`Server.release`)."""
     formats: Formats
     state: tuple[Slots, Slots]
     """The state's shapes in `formats`, as a step takes it (`state_shapes`)."""
@@ -2199,9 +2170,7 @@ class PoolPrograms(NamedTuple):
     """The steps that compile one executable a placement and an admission's size (`Dispatched`)."""
     movers: dict[str, Callable]
     """The programs that move the state's pages, tables and row states (`Programs._mover_programs`), where
-    they are compiled ahead of the pool."""
-    grown: dict[int, Callable]
-    """The program that moves a smaller pool's state onto this one, by a group's pages of it."""
+    they are compiled before a step runs one."""
     decodes: set[Held]
     """The decoding steps compiled beside `chosen`, by what each reads and runs."""
     admits: dict[AdmittedSize, set[Held]]
@@ -2216,13 +2185,12 @@ class PoolPrograms(NamedTuple):
     left. Each with the room there was, which says when it is asked for again (`Programs.refuses`)."""
     asked: dict[str, Shortage]
     """The admitting steps asked for again here (`Programs.asked_again`), none compiled since, by the names
-    every process agreed: the room each was refused in, which its compile finds more than, or waits for. Each
-    pool's own: one that compiles behind the steps takes no turn of the pool they run over."""
+    every process agreed: the room each was refused in, which its compile finds more than, or waits for."""
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the
     server prefills on one."""
     halted: Callable[[Slots, jax.Array], Slots]
-    """The program that stops rows (`halt_program`), compiled as the pool's are made: a row cancelled or
+    """The program that stops rows (`halt_program`), compiled as the rest are made: a row cancelled or
     preempted stops at the next step, whatever compiles behind it."""
 
     def taken(self, placement: Placement, admission: Admission | None) -> Step:

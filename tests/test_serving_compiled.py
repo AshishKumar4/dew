@@ -286,7 +286,7 @@ def test_a_servers_step_holds_a_prediction_depths_program_once_however_many_dept
     def products(depths: int) -> int:
         programs = loaded_server(depths).programs
         step, _ = serving_kernel.decode_programs(programs.over.formats, None, options.compiler_options())
-        arguments = programs._arguments(programs.over, programs.decoding_call(programs.sizes.whole))
+        arguments = programs._arguments(programs.decoding_call(programs.sizes.whole))
         return step.lower(*arguments).as_text().count("dot_general")
 
     assert 0 < products(4) <= products(2)
@@ -390,7 +390,7 @@ def test_a_server_named_on_rimes_gemms_starts_and_admits_over_its_weights_as_sto
             programs.open(server.model, programs.shapes(server.model, variables), variables)
             size = serving_kernel.AdmittedSize(1, serving_kernel.Piece(128))
             (call,) = programs.admitting_calls({size: ()})
-            compiled = programs.compiled(programs.over, call)
+            compiled = programs.compiled(call)
     assert compiled is not None
     (module,) = hlo.compiled_modules(compiled)
     step = [each for each in hlo.instructions(module) if each.entry]

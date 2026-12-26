@@ -335,9 +335,9 @@ def test_a_row_that_fits_its_prefill_mesh_waits_on_no_other_rows_piece():
 
 def test_two_prompts_alike_but_in_what_their_groups_are_each_run_their_own_step():
     """A prompt of image groups and one of block groups, alike in every shape, through one server (rows 19421,
-    19463): each kind is admitted by its own step's program, kept as its own, compiled for the larger pool the
-    rows grow to while they draw, and run again there by a second prompt of each with none compiled; and each
-    request draws what it draws alone. A server that kept its steps by their shapes held one of the two."""
+    19463): each kind is admitted by its own step's program, kept as its own, and run again by a second prompt
+    of each with none compiled; and each request draws what it draws alone. A server that kept its steps by
+    their shapes held one of the two."""
     from process_support import compiled_on_this_thread
 
     from dew.inference.serving_caches import SHARED_PAGES_FROM
@@ -348,28 +348,19 @@ def test_two_prompts_alike_but_in_what_their_groups_are_each_run_their_own_step(
                           sampling=Sampling(temperature=0, pad_token_id=0))
     server = Server.from_task(lone, slots=2, capacity=capacity, decode_steps=4, admission=1)
     assert isinstance(server.rows, PagedRows)
-    (pool,) = server.rows.pages
-    begun = pool.count
 
     def grouped(field: str, seed: int) -> ModelInputs:
         tokens = np.random.default_rng(seed).integers(1, VOCAB, (1, length)).astype(np.int32)
         return ModelInputs(tokens, {field: np.where(np.arange(length) < 9, 0, -1)[None].astype(np.int32)})
 
-    def drawn(seed: int, *, growing: bool = False) -> None:
+    def drawn(seed: int) -> None:
         prompts = [grouped(field, seed + at) for at, field in enumerate(("image_groups", BLOCKS_FIELD))]
         tickets = [server.submit(prompt, 24, key=key) for key, prompt in enumerate(prompts)]
-        if growing:
-            # Both seated, one a step, hold the pool whole: its next size, compiled behind them, is ready.
-            server.step()
-            server.step()
-            assert server.programs.ahead is not None
-            server.programs.ahead[1].result()
         server.run()
         for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
             assert_same_draws(ticket.result(), lone(prompt, 24, key=key))
 
-    drawn(0, growing=True)
-    assert pool.count > begun and not server.preempted
+    drawn(0)
     kinds = [call.size.fields for call in server.programs.calls.values() if call.size is not None]
     assert set(kinds) == {("image_groups",), (BLOCKS_FIELD,)}
     with compiled_on_this_thread() as compiled:

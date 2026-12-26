@@ -855,7 +855,7 @@ class RolloutScheduler:
                decode: Callable[[Sequence[int]], str] = lambda ids: " ".join(str(token) for token in ids),
                groups: int = 4, max_new_tokens: int = 32, estimator: str = "group", truncation: str = "score",
                sampling: Sampling | None = None, ahead: int = 1, max_lag: int = 1, sync_every: int = 1,
-               page_size: PageSize = None,
+               page_size: PageSize = None, pages: int | None = None,
                log: Callable[[SchedulerRecord], None] | None = None, varied: bool = False,
                overlong: tuple[int, int] | None = None, admit: int | None = None,
                generation_batches: int = 1, rescore_chunk: int | None = None) -> RolloutScheduler:
@@ -870,8 +870,10 @@ class RolloutScheduler:
         The server pages its cache in pages of `page_size` slots, keeps each row's cache whole for
         'whole', and by default pages it for prompts a group's samples repeat (`Server.from_task`'s
         'shared'), in pages that keep a prefix cache wherever they serve the policy as it draws, so a
-        group's samples of one prompt prefill it once (`dew.inference.pages.Pages.waits`). A run over
-        several processes serves from one server over its mesh, each process's rows seated on its own
+        group's samples of one prompt prefill it once (`dew.inference.pages.Pages.waits`). Its pool holds
+        `pages` of them, by default as many as its rows could come to or two thirds of the devices' room
+        beside the run's state (`PagedKV.pages`): name them where the trainer's steps need more of it. A run
+        over several processes serves from one server over its mesh, each process's rows seated on its own
         devices, which every process steps together as it admits each call's groups and reloads at each
         push (`NativeRolloutServer.waited`): its draws run between the trainer's steps, not beside them.
         Its calls score their packed rows `rescore_chunk` at a time where given (`RolloutScheduler`)."""
@@ -887,7 +889,7 @@ class RolloutScheduler:
         def built(variables: Variables, version: int) -> Server:
             return Server.from_task(
                 objective.policy(variables, drawing, Progress(jnp.asarray(version, jnp.int32))),
-                slots=slots, capacity=width, cache=named_cache(page_size))
+                slots=slots, capacity=width, cache=named_cache(page_size, pages))
 
         server = NativeRolloutServer.deferred(built, drawing)
         source = PromptSource(server, reward, decode=decode, max_new_tokens=max_new_tokens)
