@@ -31,6 +31,7 @@ from serving_support import (
     assert_same_generation,
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
+    clocked,
     drew,
     flow_task,
     hybrid_model,
@@ -185,17 +186,18 @@ FLOWS = {
         "hybrid bf16", (laned((110, 5)), laned((104, 5), (78, 5), (66, 5))), {"cache": PagedKV(
             page_size=16, pages=10, prefix_cache=True, prefix_states=8), **IN_LANES}, hits=(0, 224),
         preempts=True, target="sm90"),
-    # A convolution that reaches past the lane before: a prompt of three lanes that starts where another was,
-    # and two that go on from the state that one left at its first lane's end.
+    # A convolution that reaches past the lane before: a prompt of three lanes that starts in the slot another
+    # left, and two that go on there from the state that one kept at its first lane's end.
     "lanes, recurrent, long convolution, launched": Flow(
         "long hybrid", (laned((70, 5)), ((laned((130, 1))[0][0][::-1], 5), *laned((200, 5), (150, 5)))),
         {"cache": PagedKV(page_size=16, pages=40, prefix_cache=True, prefix_states=8), "admission": None,
-         "capacity": 256}, hits=(0, 128), target="sm90"),
+         "capacity": 256}, slots=1, hits=(0, 128), target="sm90"),
     # The portable walk named for the recurrence.
     "lanes, recurrent, portable, launched": Flow("hybrid bf16", (LANES[:3],), {
         "cache": DenseKV(), **IN_LANES}, target="sm90", chosen={"gated_delta_rule": "xla"}),
-    "lanes, recurrent, in groups, launched": Flow("hybrid bf16", (LANES,), {"cache": unshared(
-        40, page_size=16), **IN_LANES}, mesh="groups", target="sm90"),
+    "lanes, recurrent, in groups, launched": Flow("hybrid bf16", (LANES,), {"cache": PagedKV(
+        page_size=16, pages=40, prefix_cache=True, prefix_states=8), **IN_LANES}, mesh="groups",
+        target="sm90"),
     # Pieces of fewer tokens than the heads over a key head, on the vector kernels an fp32 step takes.
     "short pieces, launched": Flow("wide fp32", (LAUNCHED[1:4],), {"cache": DenseKV(), "chunk": 2}, slots=2,
                                    target="sm90"),
@@ -335,12 +337,14 @@ def test_a_server_whose_recurrence_names_a_kernel_that_walks_no_lanes_serves_on_
             assert assert_flows(flow).sizes.lane is None
 
 
-@pytest.mark.parametrize("kind, state", [("wide depths", "mtp"), ("hybrid bf16", "recurrent_state")])
+@pytest.mark.parametrize("kind, state", [("wide depths", "mtp"), ("hybrid bf16", "recurrent_state"),
+                                         ("long hybrid", "conv_state")])
 def test_a_prompts_lanes_in_one_step_leave_what_a_piece_a_step_does(kind, state):
     """A prompt of two lanes, both in one step, leaves the pages of its layers and its prediction depths, and
     its row's recurrent memory and conv history, as a piece of a lane a step leaves them, to a few units of
-    the dtype they round in. A draw hardly hangs on the one entry a depth makes of the state before a lane, so
-    no flow sees that taken from anywhere else."""
+    the dtype they round in, in a slot another request left, whose state is none of its lanes'. A draw hardly
+    hangs on the one entry a depth makes of the state before a lane, nor on what a long convolution's lane
+    reads past the lane before it, so no flow sees those taken from anywhere else."""
     flow, prompt = Flow(kind, (), target="sm90"), laned((120, 1))[0][0]
     left = []
     with kernels_of(flow.target):
@@ -348,6 +352,10 @@ def test_a_prompts_lanes_in_one_step_leave_what_a_piece_a_step_does(kind, state)
             server = dataclasses.replace(flow, slots=2, options={"cache": unshared(16, page_size=16),
                                                                  **options}).opened()
             assert (server.sizes.lane is None) == (steps == 2)
+            # Both lanes in one step on any machine: a prompt's tokens cost little beside an iteration.
+            clocked(server, drawing=1, prompt=2 ** -10)
+            server.submit(prompt[::-1], 2, key=1)
+            server.run()
             server.submit(prompt, 8, key=0)
             for _ in range(steps):
                 server.step()
