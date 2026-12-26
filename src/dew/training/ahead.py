@@ -394,7 +394,7 @@ class AheadOfTime:
     in place of compiling each as it readies (`dew._process.ready_process`) and admits its programs; None
     for a file saved before they were built with it, or a target the runtime probes none of."""
     calls: tuple[str, ...] | None = None
-    """The runtime's library calls its programs make (`programs_calls`), the handles its run readies alone
+    """The runtime's library calls its programs make (`probes_built`), the handles its run readies alone
     (`runtime_calls.hand_probes`); None for a file saved before it said them, whose run readies every one."""
     pretrace_key: dict[str, JSON] | None = None
     """Validated pre-trace cache key (`rungs.step_digest` + topology + autotune digest + links + gathered
@@ -1050,7 +1050,7 @@ class AheadPrograms:
     load takes in place of compiling each as it admits them; None for programs kept (`keeping`), or a file
     saved before they were built with it."""
     calls: tuple[str, ...] | None = None
-    """The runtime's library calls the programs make (`programs_calls`), the handles a process loading them
+    """The runtime's library calls the programs make (`probes_built`), the handles a process loading them
     readies alone (`runtime_calls.hand_probes`); None for programs kept or filed before it was said."""
 
     def save(self, path: str | Path) -> None:
@@ -1353,34 +1353,32 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         yield programs
 
 
-def programs_calls(programs: Iterable[jax.stages.Compiled]) -> tuple[str, ...]:
-    """The runtime's library calls `programs` make (`program_calls`), each once, sorted: the handles a run of
-    them readies (`AheadOfTime.calls`)."""
-    return tuple(sorted({call for program in programs for call in program_calls(program)}))
-
-
-def probes_built(device, programs: Iterable[jax.stages.Compiled]) -> dict[str, Executable] | None:
+def probes_built(device, programs: Sequence[jax.stages.Compiled]
+                 ) -> tuple[dict[str, Executable] | None, tuple[str, ...]]:
     """The runtime's probes of a GPU of `device`'s target (`runtime_calls.probes_compiled`), compiled over
-    their operands' shapes on that compile-only GPU and run nowhere, by their fingerprints: those admitting
-    each of `programs` makes, its own calls' types first (`program_calls`), the only handles a run of them
-    readies (`programs_calls`). What it takes in place of compiling each as it readies and admits them
-    (`probes_handed`), admitted as its programs are: none leaving a choice to run time
-    (`compiling.left_at_run`: a convolution's algorithm, row 20333), which its run compiles on its GPU. None
-    for a device the runtime probes none of (`runtime_started`: XLA's GPUs alone, `cuda` compile-only)."""
+    their operands' shapes on that compile-only GPU and run nowhere, by their fingerprints, and the library
+    calls `programs` make (`program_calls`), each once, sorted: the handles a run of them readies, and the
+    probes it makes them by as it readies (each call's probe types in turn) and as it admits each program
+    (that program's own types first). What it takes in place of compiling each (`probes_handed`), admitted
+    as its programs are: none leaving a choice to run time (`compiling.left_at_run`: a convolution's
+    algorithm, row 20333), which its run compiles on its GPU. No probe for a device the runtime probes none
+    of (`runtime_started`: XLA's GPUs alone, `cuda` compile-only)."""
+    called = [program_calls(program) for program in programs]
+    calls = tuple(sorted({call for each in called for call in each}))
     if device.platform not in XLA_GPU_PLATFORMS:
-        return None
+        return None, calls
     with collecting() as collected:
-        for program in programs:
-            probes_compiled(device, program_calls(program))
+        for stated in (dict.fromkeys(calls, ()), *called):
+            probes_compiled(device, stated)
     return {digest: Executable.of(executable) for digest, executable in collected.items()
-            if not compiling.left_at_run(executable)}
+            if not compiling.left_at_run(executable)}, calls
 
 
 def probes_handed(probes: Mapping[str, Executable], target: BuildTarget, calls: Sequence[str] | None) -> None:
     """`probes` (`probes_built`) handed to this process's runtime probes (`runtime_calls.hand_probes`) as each
     GPU a probe runs on takes them, opening no backend: loaded onto it by their fingerprints there
     (`options.placed`) where it is one of `target`'s (`BuildTarget.differences` of it none), else none; and
-    `calls`, the library calls its programs make (`programs_calls`), the handles the process readies."""
+    `calls`, the library calls its programs make (`probes_built`), the handles the process readies."""
     one = dataclasses.replace(target, devices=1)
 
     def on(device) -> dict[str, Callable[[], jax.stages.Compiled]]:
@@ -1517,9 +1515,9 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     left = tuple(name for name, compiled in zip(programs, executables, strict=True)
                  if compiling.left_at_run(compiled))
     # The runtime's probes beside them, which their load takes in place of compiling (none a memory's build).
-    probes = None if memory_only else probes_built(gpus[0], executables)
+    probes, calls = (None, None) if memory_only else probes_built(gpus[0], executables)
     return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiler=compiler_of(gpus)),
-                         built, tuned=tuned, at_run=left, probes=probes, calls=programs_calls(executables))
+                         built, tuned=tuned, at_run=left, probes=probes, calls=calls)
 
 
 @contextlib.contextmanager
@@ -2263,6 +2261,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         target=target, mesh=mesh, links=trainer._compiler.links(mesh), split=planned.split)
     copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
                    for path, dtype in sorted(planned.candidate.copies.items()))
+    probes, calls = probes_built(devices[0], [executable for executable, _, _ in programs])
     return AheadOfTime(
         generation, len(devices), dict(trainer.device_mesh.shape),
         _fingerprint(lowered, planned.options), Executable.of(compiled),
@@ -2276,8 +2275,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
         starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()},
         pretrace_key=pretrace_key, copies=copies,
-        probes=probes_built(devices[0], [executable for executable, _, _ in programs]),
-        calls=programs_calls(executable for executable, _, _ in programs))
+        probes=probes, calls=calls)
 
 
 def _step_programs(planned: Planned, starts: Started, placed: TrainState
