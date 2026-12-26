@@ -9,13 +9,12 @@ import numpy as np
 import pytest
 import tier_wire
 from arm_arithmetic import drawn_on_the_host
-from attention_oracle import attention_on_par, kept, packed_ids, qkv, value_and_grads
+from attention_oracle import attention_on_par, kept, packed_ids, qkv
 from reference_error import FEWEST_SEEDS, equations, with_gradients
 
 from dew.nn import programs
 from dew.nn.attention import reference_attention, scaled_dot_product_attention
 from dew.nn.precision import FP32_SUMS
-
 
 SHAPE = (2, 256, 4, 64)
 GPU = [("cudnn", "mask"), ("cudnn", "padding"), ("flash", "padding")]
@@ -32,10 +31,19 @@ def _structure(case):
 
 
 def _zero_rows(implementation, structure, rows, dtype, **extra):
-    found = value_and_grads(implementation, *qkv(SHAPE, dtype), **structure, **extra)
+    def read(query, key, value):
+        return scaled_dot_product_attention(query, key, value, implementation=implementation,
+                                            **structure, **extra)
+
+    # A loss such as sum(output**2) supplies zero cotangents at excluded queries.
+    # Drive every row so a backward that leaks the incoming gradient fails here.
+    operands = (*qkv(SHAPE, dtype), jnp.ones(SHAPE, dtype))
+    traced = jax.jit(with_gradients(read)).trace(*operands)
+    output, dq, *_ = traced.lower().compile()(*operands)
     assert rows.any()
-    for name, array in zip(("output", "query gradient"), found[:2], strict=True):
-        assert not np.any(array[rows]), f"{implementation} has a nonzero {name} on an excluded row"
+    for name, array in (("output", output), ("query gradient", dq)):
+        assert not np.any(np.asarray(array)[rows]), (implementation, name)
+    return traced.jaxpr
 
 
 def _on_par(implementation, case, dtype, seeds):
@@ -79,14 +87,8 @@ def a_row_that_sees_no_key_reads_nothing_on_the_fused_gpu_kernels(implementation
 def test_a_rime_call_zeros_a_row_that_sees_no_key_in_its_launch_alone():
     """Rime zeros padded outputs and query gradients in its launch, without a later select."""
     structure, rows = _structure("padding")
-    _zero_rows("rime", structure, rows, jnp.float32)
-
-    def read(query, key, value):
-        return scaled_dot_product_attention(query, key, value, implementation="rime", **structure)
-
-    specs = (jax.ShapeDtypeStruct(SHAPE, jnp.float32),) * 4
     with jax.default_matmul_precision("tensorfloat32"):
-        traced = jax.make_jaxpr(with_gradients(read))(*specs)
+        traced = _zero_rows("rime", structure, rows, jnp.float32)
     selects = [eq for eq in equations(traced, prune=programs.opaque)
                if eq.primitive is jax.lax.select_n_p and eq.outvars[0].aval.shape == SHAPE]
     assert not selects, selects

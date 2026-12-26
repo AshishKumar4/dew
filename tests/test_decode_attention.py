@@ -204,17 +204,25 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
 
     # An explicit precision wins over the run in either direction. A requested
     # narrowing algorithm still needs the reference implementation.
-    def route(precision):
-        return resolve_implementation("auto", query, key, key_value_seq_lengths=lengths,
-                                      precision=precision, published=False)
+    from test_contracts_attention import _composites
+
+    def products(precision):
+        def step(q, k, v):
+            return scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths, precision=precision)
+
+        program = jax.make_jaxpr(step)(query, key, value)
+        return {call.get("precision", "default") for call in _composites(program)
+                if call["name"] in ("rime.attention_decode_direct", "rime.attention_decode_split_kv")}
 
     with assumed("sm100"), chosen(decode="rime"):
         with jax.default_matmul_precision("tensorfloat32"):
-            assert route(jax.lax.Precision.HIGHEST).kernel == route(None).kernel == "rime"
+            assert products(None) == {"default"}
+            assert products(jax.lax.Precision.HIGHEST) == {"highest"}
         with jax.default_matmul_precision("highest"):
-            assert route(jax.lax.Precision.HIGH).kernel == route(None).kernel == "rime"
+            assert products(None) == {"highest"}
+            assert products(jax.lax.Precision.HIGH) == {"default"}
             with pytest.raises(selection.KernelRefused):
-                route(jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
+                products(jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
 
 
 def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
