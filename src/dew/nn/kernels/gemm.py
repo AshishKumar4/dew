@@ -1513,7 +1513,7 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
         else _scaled_program(epilogue.fn, _abstract(*sides), axes, (stored,), None, shape)
     )
 
-    def finished(summed, values, in_kernel: bool):
+    def finished(summed, values, *, in_kernel: bool):
         out = (summed if epilogue.fn is None or in_kernel else hook_sides.gradient_epilogue(
             epilogue.fn, summed, values, axes).astype(stored))
         return out if banks == 1 else tuple(jnp.split(out, banks, axis=-1))
@@ -1527,7 +1527,7 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
             summed = rime.grouped_tgmm(lhs_codes, rhs_codes, group_offsets(group_blocks * SCALE_DEPTH),
                                        *_laid_alike(lhs, lhs_scales, rhs, rhs_scales), *read_sides(values),
                                        scale_mode=mode, output_dtype=summed_dtype, hook=prog)
-            return finished(summed, values, prog is not None)
+            return finished(summed, values, in_kernel=prog is not None)
 
         return launch
 
@@ -1539,7 +1539,7 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
             rows, columns = (dataclasses.replace(each, codes=codes, scales=scales).decoded(decoded).T
                              for each, codes, scales in pairs)
             sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-            return finished(gemm_t(rows, columns, sizes, out_dtype=summed_dtype), values, False)
+            return finished(gemm_t(rows, columns, sizes, out_dtype=summed_dtype), values, in_kernel=False)
 
         # Either route's decoded product a protected span the algebra pass keeps whole (`ScaledPlan`'s).
         return marked(Protected(), decoded_product)
@@ -1782,6 +1782,34 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     return plan()
 
 
+def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
+                             epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
+                             transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
+                             stages: tuple[generation.Choice, ...], derived: bool):
+    """Whether Rime's GEMMs take a single device's row-sharded slice of a product."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.projections import device_rows as rows_held
+
+    rows = rows_held(lhs, split).shape[0]
+
+    def device_share(value, axes=None):
+        if value is None:
+            return None
+        shape = tuple(rows if axis == 'rows' else extent
+                      for axis, extent in zip(axes or (None,) * value.ndim, value.shape, strict=True))
+        return jax.ShapeDtypeStruct(shape, value.dtype)
+
+    sizes = jax.ShapeDtypeStruct((1 if dense else group_sizes.shape[0],), jnp.int32)
+    call, product = _gemm_call(
+        device_share(lhs, ('rows', None)), device_share(rhs), sizes, prologue,
+        tuple(map(device_share, prologue_arrays, prologue_axes)), prologue_axes, epilogue,
+        tuple(map(device_share, epilogue_arrays, epilogue_axes)), epilogue_axes, dtypes, several=several,
+        transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense, paired=None,
+        first=device_share(first), gather=None, scatter=None, summed_as=summed_as)
+    case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
+    return grouped_matmul.row_programs(case, lhs.shape[0])
+
+
 @combined.through
 def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
           epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret_on_cpu: bool,
@@ -1841,7 +1869,10 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         split = rows_split(lhs)
         if split is None:
             return None
-        programs = _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first)
+        programs = _local_rime_row_programs(
+            split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
+            epilogue_arrays, epilogue_axes, dtypes, first, several=several, transpose_rhs=transpose_rhs,
+            precision=precision, dense=dense, summed_as=summed_as, stages=stages, derived=derived)
         if programs is None:
             return None
         count = len(prologue_arrays)
@@ -1855,29 +1886,6 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
 
         return device_rows(local, lhs, rhs, group_sizes, (*prologue_arrays, *epilogue_arrays),
                            (*prologue_axes, *epilogue_axes), dense=dense, extra=(first,))
-
-    def _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first):
-        # Whether Rime's GEMMs take a device's call: its rows a device's share, every operand abstract.
-        from dew.nn.kernels.projections import device_rows as rows_held
-
-        rows = rows_held(lhs, split).shape[0]
-
-        def device_share(value, axes=None):
-            if value is None:
-                return None
-            shape = tuple(rows if axis == 'rows' else extent
-                          for axis, extent in zip(axes or (None,) * value.ndim, value.shape, strict=True))
-            return jax.ShapeDtypeStruct(shape, value.dtype)
-
-        sizes = jax.ShapeDtypeStruct((1 if dense else group_sizes.shape[0],), jnp.int32)
-        call, product = _gemm_call(
-            device_share(lhs, ('rows', None)), device_share(rhs), sizes, prologue,
-            tuple(map(device_share, prologue_arrays, prologue_axes)), prologue_axes, epilogue,
-            tuple(map(device_share, epilogue_arrays, epilogue_axes)), epilogue_axes, dtypes, several=several,
-            transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense, paired=None,
-            first=device_share(first), gather=None, scatter=None, summed_as=summed_as)
-        case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
-        return grouped_matmul.row_programs(case, lhs.shape[0])
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  beside, *, direct_bf16: bool = False):
