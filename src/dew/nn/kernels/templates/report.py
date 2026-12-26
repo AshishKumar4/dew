@@ -586,11 +586,8 @@ def _certifying_device():
 
 
 def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
-                   placement: lowering_workers.Certifying,
-                   lowering: contextlib.AbstractContextManager | None = None) -> jax.stages.Lowered:
-    """Lower the launch alone at the caller's placement, its lowering
-    (its trace's past) within `lowering` where given (a lowering worker's process facts, which no trace
-    reads)."""
+                   placement: lowering_workers.Certifying) -> jax.stages.Lowered:
+    """Lower the launch alone at the caller's placement."""
     from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.options import owned_program
@@ -627,8 +624,7 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
         with unblocked():
             traced = owned_program(certified).trace(*specs)
             # On no concrete mesh, lowered for the device its placement names.
-            with (contextlib.nullcontext() if lowering is None else lowering,
-                  contextlib.nullcontext() if concrete else jax.default_device(mesh.devices.flat[0])):
+            with contextlib.nullcontext() if concrete else jax.default_device(mesh.devices.flat[0]):
                 return traced.lower()
 
 

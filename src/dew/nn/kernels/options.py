@@ -521,12 +521,11 @@ class Compiling:
 @functools.cache
 def pallas_backends_imported() -> None:
     """Import, once a process, every Pallas backend a Dew trace may lower to (`jax.experimental.pallas`'s
-    `mosaic_gpu`, `tpu` and `triton`), before compile threads (`compiling`'s, `compiling.attempts`' and a
+    `tpu` and `triton`), before compile threads (`compiling`'s, `compiling.attempts`' and a
     block certifying aside) trace beside each other: each import adds its effects to JAX's global effect
     sets, which a thread tracing a `cond` iterates, so a backend imported lazily as another thread traces
     raises `RuntimeError: Set changed size during iteration`. Not at import: `import dew.config` reads none
     of them (row 5556)."""
-    importlib.import_module("jax.experimental.pallas.mosaic_gpu")
     importlib.import_module("jax.experimental.pallas.tpu")
     importlib.import_module("jax.experimental.pallas.triton")
 

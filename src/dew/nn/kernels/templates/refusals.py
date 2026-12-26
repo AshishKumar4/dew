@@ -668,11 +668,7 @@ def refusals_held(begun: tuple, read: Reading, program: jax_core.Jaxpr
 
 
 def _launched_in(program: jax_core.Jaxpr) -> set[tuple[str, Hashable]]:
-    """A traced program's `_launches`, each launch its kernels name, its identity and config (`traced`): a
-    Mosaic GPU call's by the launch its call carries (`KernelCall.caller`), any other's by its kernel's name
-    (`named`); none within a kernel's body."""
-    from jax._src.pallas.mosaic_gpu import core as gpu_core
-
+    """The identities and configurations of launches in a program, excluding their bodies."""
     from dew.nn import programs
 
     found = set()
@@ -685,11 +681,7 @@ def _launched_in(program: jax_core.Jaxpr) -> set[tuple[str, Hashable]]:
                 continue
             params = equation.params
             if (digest := (equation.ctx.xla_metadata or {}).get(LAUNCH)) is None:
-                # A Mosaic GPU core map's name its mesh's (`plgpu.kernel`), any other call's its own, where
-                # either holds one (a TPU core map's mesh holds none).
-                meshes = params.get("meshes", ())
-                name = (meshes[0].kernel_name if meshes and isinstance(meshes[0], gpu_core.Mesh)
-                        else params.get("name"))
+                name = params.get("name")
                 digest = kernel_of(name)[1] if isinstance(name, str) else None
             if digest is not None and (launch := traced(digest)) is not None:
                 found.add((launch.identity, launch.config))

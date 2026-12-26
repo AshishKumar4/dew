@@ -310,7 +310,7 @@ def certifying_aside_afresh(device) -> Iterator[Counter]:
     told: Counter = Counter()
 
     def heard(event, *args, **kwargs):
-        if event.startswith(("/dew/mosaic_gpu/workers/", "/dew/mosaic_gpu/lowerings/")):
+        if event.startswith(("/dew/triton/workers/", "/dew/triton/lowerings/")):
             told[event.rsplit("/", 2)[-2] + "/" + event.rsplit("/", 1)[-1]] += 1
 
     jax.monitoring.register_event_listener(heard)
