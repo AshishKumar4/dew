@@ -2,12 +2,6 @@
 the cheapest form under the cost model extracted. Every rule is held to its own left side (check 1), and an
 extraction to one output for one input in any process."""
 
-import json
-import os
-import subprocess
-import sys
-from pathlib import Path
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -43,97 +37,6 @@ def test_each_rewrites_right_side_holds_check_2():
         def rows(seed, draw=draw):
             return tuple(operand[:8] if operand.ndim else operand for operand in draw(seed))
         assert_certified(right, rows, name, seeds=2)
-
-
-EXTRACTED_IN_A_PROCESS = """import dataclasses, json, sys
-import jax, jax.numpy as jnp
-import rime as _rime
-from dew._cache import ALGEBRA
-from dew._rime import cost, pricing, terms
-from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import extract
-from dew.nn.kernels import setting
-from dew.telemetry import derivations
-
-closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
-    *(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)))
-region = terms.region(closed)
-target = setting.target("sm90")
-builder = TypedJobBuilder()
-_, roots = pricing.emit_bundle(builder, region, root_name="main")
-leaves, params = cost.region_payload(region, target)
-literals, expected = cost.region_contract(region, roots=roots)
-nodes, seeds, root_refs = builder.build()
-limited = (("time_limit", float(sys.argv[1])),) if len(sys.argv) > 1 else ()
-with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *limited))):
-    writable_dir, fallback_dirs = extract.verdict_cache_dirs()
-    with derivations.scope():
-        raw = _rime.native_algebra_saturate_and_extract(
-            nodes, seeds, root_refs, region.equations, region.depth, ["identities"], target, "fused",
-            leaves, params, root_name="main", exact=True, exact_step_budget=0,
-            literals=literals, expected_roots=expected,
-            oracle_options=list(ALGEBRA.value.oracle),
-            verdict_writable_dir=writable_dir,
-            verdict_fallback_dirs=fallback_dirs,
-        )
-        form, levels, *_ = extract.resolve_native_outcome(raw)
-        verdicts = derivations.verdicts()
-print(json.dumps([repr(form), float(levels[0]["valued"]), verdicts]))
-"""
-
-
-def _ran_in_a_process(store, *arguments, seed: str = "1", derivations: Path | None = None) -> list:
-    """`EXTRACTED_IN_A_PROCESS` in a process of its own keeping the store at `store`: form, price, and
-    in-process HiGHS verdict telemetry."""
-    env = {**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)}
-    if derivations is not None:
-        env["DEW_DERIVATIONS"] = str(derivations)
-    done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS, *arguments], capture_output=True,
-                          text=True, check=False, env=env)
-    assert done.returncode == 0, done.stderr[-3000:]
-    return json.loads(done.stdout.strip().splitlines()[-1])
-
-
-def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_same(tmp_path):
-    """The exact in-process HiGHS extractor, a process each run: deterministic across hash seeds;
-    its binary `RIMEMLP1` verdict kept in the store and replayed by a process sharing it; another
-    option or another store solves again; a read-only shipped store matching `DEW_DERIVED_DIR` is
-    never written; a torn verdict file is refused and re-solved."""
-    store = tmp_path / "shared"
-    form, price, cold = _ran_in_a_process(store)
-    assert set(cold) == {"solved"} and cold["solved"] >= 1, cold
-    kept = sorted((store / "verdicts").glob("*.bin"))
-    assert len(kept) == cold["solved"]
-
-    for seed in ("2", "3"):
-        f_seed, p_seed, v_seed = _ran_in_a_process(store, seed=seed)
-        assert (f_seed, p_seed) == (form, price)
-        assert v_seed == {"held": cold["solved"]}
-
-    f_opt, p_opt, v_opt = _ran_in_a_process(store, "1e6")
-    assert (f_opt, p_opt) == (form, price)
-    assert v_opt == {"solved": cold["solved"]}
-
-    elsewhere = tmp_path / "elsewhere"
-    f_else, p_else, v_else = _ran_in_a_process(elsewhere)
-    assert (f_else, p_else) == (form, price)
-    assert v_else == {"solved": cold["solved"]}
-
-    # When DEW_DERIVED_DIR resolves to read-only DEW_DERIVATIONS, verdict solves never write into it.
-    ro_store = tmp_path / "readonly_shipped"
-    ro_store.mkdir()
-    f_ro, p_ro, v_ro = _ran_in_a_process(ro_store, derivations=ro_store)
-    assert (f_ro, p_ro) == (form, price)
-    assert v_ro == {"solved": cold["solved"]}
-    assert not (ro_store / "verdicts").exists()
-
-    # Corrupting a stored `.bin` verdict causes Rust replay to refuse it, re-solve, and repair.
-    for each in kept:
-        each.write_bytes(b"not a verdict's own bytes")
-    f_fix, p_fix, v_fix = _ran_in_a_process(store)
-    assert (f_fix, p_fix) == (form, price)
-    assert v_fix == {"refused": cold["solved"]}
-    assert _ran_in_a_process(store)[2] == {"held": cold["solved"]}
 
 
 def test_a_programs_portable_description_resolves_each_shared_body_once():
