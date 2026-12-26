@@ -700,8 +700,8 @@ class _Sites:
             group = launch.shared, launch.config
             calls.setdefault(group, []).append((index, launch.op, call.name, call.signature))
             aliases.setdefault(group, {})[launch.identity, launch.config] = None
-        self.aliases = {_Site(*group, tuple(locations)): tuple(aliases[group])
-                        for group, locations in calls.items()}
+        self.aliases = {_Site(shared, config, tuple(locations)): tuple(aliases[shared, config])
+                        for (shared, config), locations in calls.items()}
         self.local = {key: site for site, keys in self.aliases.items() for key in keys}
 
     def agreed(self, refusals: list[_Decision], pool_gather: Callable[[_records.JSON], list] | None,
