@@ -229,9 +229,8 @@ def recurrence_output(x):
 
 def recomputed_memory() -> bool:
     """Whether the layers traced here recompute the delta rule's memory in their backward (`RECOMPUTED`): the
-    template's call takes it as an argument (`template.mosaic_rule`'s `recomputed`), so the selectors' binds
-    (`port_kernel`, `scan_kernel`) and the run's (`template_rule`) read it alike, and a launch a compile
-    refused under the rung is the one the route judges (row 4133)."""
+    port's rule and the portable math's walk keep it or form it again by it (`recurrence_chunk._blocked_rule`,
+    `_walk_once`)."""
     return Residual.DELTA_MEMORY in (RECOMPUTED.value or ())
 
 

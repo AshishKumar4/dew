@@ -159,24 +159,18 @@ def _walked_reductions(
     found = []
     seen: set[Hashable] = set()
     for term, _ in region.shapes:
-        made = terms.made_by(term)
-        if made == _DOT:
-            named = terms.key(term)
-            handle = builder.handle_of(term)
-            if named not in seen and handle is not None and session.check_rel(summed_rel, [handle]):
-                seen.add(named)
-                found.append(term)
-        elif made == _REDUCE:
-            named = terms.key(term)
-            if named in seen:
-                continue
-            args = terms.args_of(term, Term.reduce)
-            monoid = None if args is None else terms.text(args[1])
-            h = builder.handle_of(term)
-            if h is not None and ((monoid == "sum" and session.check_rel(summed_rel, [h]))
-                                  or (monoid == "max" and session.check_rel(peaked_rel, [h]))):
-                seen.add(named)
-                found.append(term)
+        op = terms.made_by(term)
+        if op not in (_DOT, _REDUCE) or (named := terms.key(term)) in seen:
+            continue
+        seen.add(named)
+        if op == _DOT:
+            relation = summed_rel
+        elif (reduction := terms.reduce_of(term)) is not None and reduction[0] in ("sum", "max"):
+            relation = summed_rel if reduction[0] == "sum" else peaked_rel
+        else:
+            continue
+        if (handle := builder.handle_of(term)) is not None and session.check_rel(relation, [handle]):
+            found.append(term)
     return tuple(found)
 
 

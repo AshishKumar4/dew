@@ -49,6 +49,65 @@ def rule_math(q, k, v, g, beta, h0, *, scale: float | None = None, delta: bool =
     return jnp.moveaxis(out, 0, 1), final
 
 
+def sixteen_bit_chunked(query, key, value, log_decay, beta, state, reads=None, *, chunk: int = CHUNKED):
+    """The delta rule chunked as the upstream's kernels round it, an implementation of its own: 16-bit
+    products into fp32 sums (fla 0.5.2 ops/gated_delta_rule's WY form, chunk_h and chunk_o), the check 1
+    reference of a 16-bit call no upstream release computes (a read erase's reads apart from its keys, an
+    untied erase's laid tokens). Each chunk of `chunk` tokens solves its corrected writes `x = T (beta v) -
+    T (beta r e^G) S`, `T = (I + A)^-1`, `A[t, s] = beta_t (r_t e^{G_t}) . (k_s e^{-G_s})` below the
+    diagonal, its decay cumulated within it (`G`, natural log, a head's `[B, T, Hv]` or a key dimension's
+    `[B, T, Hv, Dk]`), `T`, the corrected writes, the scaled keys and reads, the entering memory read by a
+    product and the scores rounded to the tokens' dtype, its memory carried fp32: `S' = e^{G_C} S + sum_s
+    (k_s e^{G_C - G_s}) x_s^T`, each token reading `q^T S_t Dk^-1/2` after its write. `reads` `[B, T, Hk,
+    Dk]` its correction's reads (its keys where None), the keys, reads and queries each key head's over its
+    value heads; `(output in the values' dtype, final memory fp32)`."""
+    reads = key if reads is None else reads
+    narrow, wide = value.dtype, jnp.float32
+    group = value.shape[2] // key.shape[2]
+    query, key, reads = (jnp.repeat(x, group, axis=2) for x in (query, key, reads))
+    batch, length, heads, width = key.shape
+    count = -(-length // chunk)
+    padding = count * chunk - length
+
+    def chunks(x):
+        # The last chunk's padding writes nothing: no key, value or write gate, no decay.
+        x = jnp.pad(x, ((0, 0), (0, padding), *((0, 0),) * (x.ndim - 2)))
+        return jnp.moveaxis(x.reshape(batch, count, chunk, *x.shape[2:]), 1, 0)
+
+    def rounded(x):
+        return x.astype(narrow).astype(wide)
+
+    per_key = log_decay.ndim == 4
+    decays = log_decay.astype(wide) if per_key else log_decay.astype(wide)[..., None]
+    lower = jnp.tril(jnp.ones((chunk, chunk), bool), -1)
+
+    def one(memory, given):
+        q, k, v, g, b, r = given
+        cumulated = jnp.cumsum(g, axis=1)                                     # [B, C, H, K | 1]
+        q, k, r = (x.astype(wide) for x in (q, k, r))
+        rising, falling = jnp.exp(cumulated), jnp.exp(-cumulated)
+        read, written = rounded(r * rising), rounded(k * falling)
+        scores = jnp.einsum('bthk,bshk->bhts', read, written) * jnp.moveaxis(b, 1, 2)[..., None]
+        solved = jnp.linalg.inv(jnp.eye(chunk) + jnp.where(lower, scores, 0.0))
+        inverse = rounded(solved)
+        weighed = rounded(jnp.einsum('bhts,bshk->bthk', inverse, rounded(read * b[..., None])))
+        updates = rounded(jnp.einsum('bhts,bshv->bthv', inverse, rounded(v.astype(wide) * b[..., None])))
+        corrected = rounded(updates - jnp.einsum('bthk,bhkv->bthv', weighed, rounded(memory)))
+        last = cumulated[:, -1:]
+        decayed = rounded(k * jnp.exp(last - cumulated))
+        leaving = (memory * jnp.moveaxis(jnp.exp(last), 1, -1)
+                   + jnp.einsum('bthk,bthv->bhkv', decayed, corrected))
+        attended = jnp.einsum('bthk,bshk->bhts', rounded(q * rising), written)
+        causal = jnp.tril(jnp.ones((chunk, chunk), bool))
+        own = jnp.einsum('bhts,bshv->bthv', rounded(jnp.where(causal, attended, 0.0)), corrected)
+        out = (jnp.einsum('bthk,bhkv->bthv', rounded(q * rising), rounded(memory)) + own) * width ** -0.5
+        return leaving, out.astype(narrow)
+
+    tokens = (query, key, value, decays, beta.astype(wide), reads)
+    final, out = jax.lax.scan(one, state.astype(wide), tuple(chunks(x) for x in tokens))
+    return jnp.moveaxis(out, 0, 1).reshape(batch, count * chunk, heads, -1)[:, :length], final
+
+
 def checkpointed(chunk: int):
     """`rule_math`, its tokens scanned a `chunk` at a time with each chunk's scan recomputed on the way back,
     so its gradient keeps one memory a chunk rather than one a token: the float64 oracle at a model's real

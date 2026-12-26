@@ -51,14 +51,13 @@ class DiagonalCase:
     group: int
     starts: bool
 
-    def walk(self, sm: str) -> tuple | None:
-        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_planned`, `diagonal_span`) on
-        `sm`'s device of the target's multiprocessors (`rows_dispatch.target_facts`), None where a dtype is
-        none Rime's walk reads."""
-        tags = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
-        if None in tags or len(self.shape) != 3 or 0 in self.shape:
+    def walk(self, sm: str) -> _rime_rows.ChannelWalk | None:
+        """The channel walk for this shard on the target device."""
+        io, gate = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
+        if io is None or gate is None or len(self.shape) != 3 or 0 in self.shape:
             return None
-        return (sm, _rime_rows.target_facts()[0], *self.shape, *tags, self.group, self.starts)
+        return _rime_rows.ChannelWalk(sm=sm, multiprocessors=_rime_rows.target_facts()[0], shape=self.shape,
+                                      io_dtype=io, gate_dtype=gate, group=self.group, starts=self.starts)
 
 
 SUPPORTS: tuple[Requirement[DiagonalCase], ...] = (
@@ -72,12 +71,12 @@ SUPPORTS: tuple[Requirement[DiagonalCase], ...] = (
 
 
 def _rime_diagonal_declined(case: DiagonalCase, sm: str) -> str | None:
-    """Why Rime's channel walk declines the call on `sm` (`rows_dispatch.diagonal_planned`); None where it
-    takes it."""
+    """Why Rime's channel walk declines the call on `sm` (`rows_dispatch.ChannelWalk.declined`, its planner's
+    reason); None where it takes it."""
     walk = case.walk(sm)
     if walk is None:
         return f"the walk reads no {case.shape} rows of {case.dtype} writes and {case.gate_dtype} gates"
-    return None if _rime_rows.diagonal_planned(*walk) else f"the channel walk declines {case.shape} rows"
+    return walk.declined()
 
 
 RIME_DIAGONAL = _rime_rows.rime_kernel(SUPPORTS, _rime_diagonal_declined, "diagonal scan")
@@ -112,12 +111,12 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
         return x, jnp.zeros((x.shape[0], x.shape[-1]), wide) if state is None else state.astype(wide)
 
     def walked(x, g, state, *given):
-        # A shard's rows whole, its walk's span planned at their shape (`rows_dispatch.diagonal_span`).
+        # A shard's rows whole, its walk's span planned at their shape (`rows_dispatch.ChannelWalk.span`).
         starts = jnp.asarray(given[0], jnp.int32) if given else None
         sm = _rime_rows.target_sm()
         walk = None if sm is None else _case(x, g, starts=starts).walk(sm)
         assert walk is not None, "Rime's walk runs where its planner admitted the call (`RIME_DIAGONAL`)"
-        return _rime_scan(x, g, state, starts, _rime_rows.diagonal_span(*walk))
+        return _rime_scan(x, g, state, starts, walk.span())
 
     def run(kernel, x, g, state, starts):
         if kernel != 'rime':
@@ -140,7 +139,7 @@ def _rime_scan(x, g, state, starts, span_tokens: int):
     """`diagonal_scan` on Rime's walk, its reverse Rime's backward walk (`rime.diagonal_scan_bwd`) from the
     forward's spans' entering states, which the binder keeps between them (`Realization.forward`): `state`
     `[B, D]` fp32, `starts` `[B, S]` int32 or None, `span_tokens` the walk's span
-    (`rows_dispatch.diagonal_span`). A decay a group's gradient is its channels' shares summed."""
+    (`rows_dispatch.ChannelWalk.span`). The walk sums each decay's gradient over its group's channels."""
 
     def value(x, g, state, starts):
         return tuple(_rime_composites.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)[:2])
@@ -154,12 +153,9 @@ def _rime_scan(x, g, state, starts, span_tokens: int):
         # never are).
         x, g, _, starts = operands
         dy, dfinal = cotangents
-        dx, shares, dstate = _rime_composites.diagonal_scan_bwd(
+        formed = _rime_composites.diagonal_scan_bwd(
             x, g, entering, jnp.asarray(dy, x.dtype), jnp.asarray(dfinal, jnp.float32), starts,
             span_tokens=span_tokens)
-        group = x.shape[-1] // g.shape[-1]
-        dg = shares if group == 1 else jnp.sum(shares.astype(jnp.float32).reshape(*g.shape, group), axis=-1)
-        formed = (dx, dg.astype(g.dtype), dstate)
         return tuple(formed[index] for index in live)
 
     def portable(x, g, state, starts):

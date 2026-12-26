@@ -1201,21 +1201,46 @@ KEY_STEP = recurrence.Hooks(decay='vector')
 dimension."""
 
 
-def decode_kernel(state: jax.Array | jax.ShapeDtypeStruct, *, groups: int, fuses: bool,
+@dataclasses.dataclass(frozen=True)
+class FusedForm:
+    """A layer's fused decode token as the decode selector plans it (`DecodeCase.fused`, `FusedToken.form`):
+    its `hooks` (its conv, gates and gated norm), its conv's pieces' heads and widths (`heads`, `widths`, the
+    queries', keys' and values' as `fused_token` takes them) and its width (`taps`), and the dtypes Rime's
+    staged step reads of its call (`recurrence.call_shapes`): its streams', history's, taps' and conv bias'
+    (None without one), its gate's and write gate's pre-activations' and its gated norm's gate's and weight's
+    (each None where the token gives none), and its output's (`out`)."""
+
+    hooks: recurrence.Hooks
+    heads: tuple[int, int, int]
+    widths: tuple[int, int, int]
+    taps: int
+    stream: np.dtype
+    history: np.dtype
+    taps_dtype: np.dtype
+    bias: np.dtype | None
+    gate: np.dtype | None
+    beta: np.dtype | None
+    z: np.dtype | None
+    weight: np.dtype | None
+    out: np.dtype
+
+
+def decode_kernel(state: jax.Array | jax.ShapeDtypeStruct, *, groups: int, fused: FusedForm | None = None,
                   normed: bool = True, tokens: int = 1, io_dtype: Dtype | None = None,
                   hooks: recurrence.Hooks = STEP) -> str:
     """The kernel a decode token over `state` `[B, Hv, Dk, Dv]` runs on the target, as the decode selector
     reports it (`DELTA_DECODE`) of the state each shard steps (`stepped_per_shard`, `grouped_heads`: the
     value heads split whole where the split divides the `groups` they read, a delta rule's key heads or
-    Mamba-2's B and C groups): a caller that has its conv and gates for the fused step to take (`fuses`),
-    and a gated norm over a head with them (`normed`; Mamba2's norms its groups after the step), over its
-    call's `tokens` (a staged call's, `kv_cache.staged`; a decode call's one)."""
+    Mamba-2's B and C groups): a caller's fused token where it has its conv and gates for the fused step to
+    take (`fused`, `FusedToken.form`), and a gated norm over a head with them (`normed`; Mamba2's norms its
+    groups after the step), over its call's `tokens` (a staged call's, `kv_cache.staged`; a decode call's
+    one)."""
     rows, heads = grouped_heads((state.shape[0], 1, state.shape[1], state.shape[-1]), groups)
     mesh = jax.sharding.get_abstract_mesh()
     rows, heads = (math.prod(mesh.shape[axis] for axis in mesh_axes(axes)) for axes in (rows, heads))
     shard = (state.shape[0] // rows, state.shape[1] // heads, *state.shape[2:])
     step_io = jnp.dtype(state.dtype) if io_dtype is None else jnp.dtype(io_dtype)
-    return select(DELTA_DECODE, DecodeCase(shard, jnp.dtype(state.dtype), fuses, normed, tokens,
+    return select(DELTA_DECODE, DecodeCase(shard, jnp.dtype(state.dtype), fused, normed, tokens,
                                            step_io, hooks)).kernel
 
 
@@ -1238,6 +1263,19 @@ class FusedToken:
     widths: tuple[int, int, int] = dataclasses.field(metadata={"static": True})
     dtype: jnp.dtype | None = dataclasses.field(metadata={"static": True})
     several: bool = dataclasses.field(metadata={"static": True})
+
+    def form(self, stream, history) -> FusedForm:
+        """The token as the decode selector plans it (`FusedForm`), its tokens' streams in `stream` and its
+        conv's history in `history`, its output in its `dtype` (at least fp32 of the streams' where None)."""
+        def dtype_of(x):
+            return None if x is None else jnp.dtype(x.dtype)
+
+        stream = jnp.dtype(stream)
+        return FusedForm(self.hooks, self.heads, self.widths, self.taps.shape[-1], stream, jnp.dtype(history),
+                         jnp.dtype(self.taps.dtype), dtype_of(self.conv_bias),
+                         dtype_of(self.per_row.get('gate')), dtype_of(self.per_row.get('beta')),
+                         dtype_of(self.per_row.get('z')), dtype_of(self.weight),
+                         at_least_fp32(stream) if self.dtype is None else self.dtype)
 
     def __call__(self, mixed, history, held, *, last: bool = False, kept: jax.Array | None = None,
                  outputs: bool = True):
@@ -1430,8 +1468,8 @@ def decode_step(hooks: recurrence.Hooks, state: jax.Array, query: jax.Array, key
     mixed = len({query.dtype, key.dtype, value.dtype}) > 1
     work = at_least_fp32(jnp.promote_types(value.dtype, state.dtype)) if mixed else value.dtype
     query, key, value = (x.astype(work) for x in (query, key, value))
-    chosen = decode_kernel(state, groups=key.shape[1], fuses=False, io_dtype=work, hooks=hooks)
-    if chosen in ('rime', 'step'):
+    chosen = decode_kernel(state, groups=key.shape[1], io_dtype=work, hooks=hooks)
+    if chosen == 'rime':
         out, final = stepped_per_shard(hooks, state, query, key, value, log_decay, beta, active, rate=rate,
                                        skip=skip, kernel=chosen)
     else:
@@ -1466,13 +1504,14 @@ _F32_DTYPE = np.dtype(np.float32)
 @dataclasses.dataclass(frozen=True)
 class DecodeCase:
     """A decode token as the decode selector reads it (`DELTA_DECODE`): its state's
-    `[rows, heads, Dk, Dv]` `shape` on a shard (`decode_kernel`) and `dtype`, whether the caller has a
-    conv, gates and a gated norm for the fused step to take (`fuses`), over its call's `tokens`, and its
-    recurrence `hooks`."""
+    `[rows, heads, Dk, Dv]` `shape` on a shard (`decode_kernel`) and `dtype`, the caller's fused token where
+    it has a conv, gates and a gated norm for Rime's staged step to take with the update (`fused`,
+    `FusedForm`), whether its norm reads a head whole (`normed`), over its call's `tokens`, the step's
+    streams' `io_dtype`, and its recurrence `hooks`."""
 
     shape: tuple[int, ...]
     dtype: np.dtype
-    fuses: bool
+    fused: FusedForm | None = None
     normed: bool = True
     tokens: int = 1
     io_dtype: np.dtype = _F32_DTYPE
@@ -1480,93 +1519,77 @@ class DecodeCase:
 
 
 def _rime_decode_declined(case: DecodeCase, sm: str) -> str | None:
-    """Why Rime does not step the decode tokens of `case` between its caller's conv and norm on `sm`; None
-    where it does: the staged step of its call's tokens where it plans one (`recurrence.rime_token_plan`, a
-    verify's last state kept), else `rime.recurrence_step` of a call's one token (`recurrence._launched`'s
-    order)."""
-    if recurrence.rime_token_plan(case.hooks, case.shape, case.dtype, case.io_dtype, tokens=case.tokens):
-        return None
-    if case.tokens == 1 and recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm):
-        return None
-    return (f"neither the staged step of {case.tokens} tokens nor the step of one plans a {case.dtype} "
-            f"state {case.shape}")
+    """A verify takes one staged launch. A single token can also use the plain step."""
+    state = jax.ShapeDtypeStruct(case.shape, case.dtype)
+    call = recurrence.call_shapes(case.hooks, state, case.io_dtype, tokens=case.tokens)
+    staged = recurrence.rime_staged_declined(case.hooks, call, None, sm, last=True)
+    if staged is None or case.tokens != 1:
+        return staged
+    step = recurrence.rime_step_declined(case.hooks, case.shape, case.dtype, case.io_dtype, sm)
+    return None if step is None else f"staged step ({staged}), single step ({step})"
 
 
-def _step_fits(case: DecodeCase, *, fused: bool) -> bool:
-    """Whether the template's step takes `case`'s state (`templates.recurrence.step.fits`): the fused step's
-    a head whole where its gated norm reads one (`fused`, a caller's with a conv, gates and norm to fuse; one
-    without them hands its token to the step, `unfused`), the step's by its own widths."""
-    from dew.nn.kernels.templates.recurrence import step
+def _rime_fused_declined(case: DecodeCase, sm: str) -> str | None:
+    """Why Rime's staged step does not take the caller's fused token (`case.fused`) on the shard of `case`;
+    None where it does: its conv over the held history, its gates, the update and its gated norm in one
+    launch, a call of several tokens keeping each token's state (a verify's), a call of one its last; the
+    staged step's admission reads the run's target `sm` itself (`recurrence.rime_staged_declined`)."""
+    form = case.fused
+    assert form is not None and form.hooks.conv is not None, "a fused token's hooks take its conv"
+    rows, value_heads, _, value_width = case.shape
+    key_heads = form.heads[0] * value_heads // form.heads[2]
+    pieces = {'q': key_heads * form.widths[0], 'k': key_heads * form.widths[1],
+              'v': value_heads * form.widths[2]}
+    channels = sum(pieces[name] for name in form.hooks.conv.order)
+    token = (rows, case.tokens)
 
-    return step.fits(case.shape, fused and case.fuses and case.normed)
+    def shaped(shape, dtype):
+        return None if dtype is None else jax.ShapeDtypeStruct(shape, dtype)
 
-
-def _widths(fused: bool) -> Requirement[DecodeCase]:
-    """A decode kernel's widths (`_step_fits`): the fused step's or the step's own, so a state the fused
-    step's norm refuses (fla's value heads of 512 or 64) still steps on the step."""
-    return Requirement('widths', lambda case: _step_fits(case, fused=fused),
-                       lambda case: "the launch's warpgroup takes a value column a thread over key vectors a "
-                                    "warpgroup wide{}, not {} keys by {} values".format(
-                                        " (a fused step's values a warpgroup a head)" if fused else "",
-                                        *case.shape[-2:]), row='roadmap: recurrence step widths')
-
-
-def _template_runs() -> bool:
-    """Whether a Mosaic GPU bundle claims the device the token runs on (`mainloop.family_of`)."""
-    from dew.nn.kernels.templates.recurrence import mainloop
-
-    return mainloop.family_of(jnp.float32) is not None
-
-
-_LAUNCH: tuple[Requirement[DecodeCase], ...] = (
-    Requirement('capability', lambda case: _template_runs(),
-                "no GPU a Mosaic GPU bundle claims (`mainloop.family_of`): off one the step interprets, as "
-                "the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
-    Requirement('precision', lambda case: case.dtype in (jnp.float32, jnp.bfloat16),
-                lambda case: f"the launch holds a state in fp32 or bf16 and computes in fp32, not "
-                             f"{case.dtype} (a float64 state keeps its own precision in `step_reference`)",
-                row=INHERENT),
-)
-"""What the decode launches need of a token's state, the fused step and the step alike, the recurrence
-template's decode step (`templates.recurrence.step`): a GPU a Mosaic GPU bundle claims and a state in fp32 or
-bf16; beside them each kernel's own widths of whole warpgroups (`_widths`: a thread a value column; the fused
-step's values one block a head, as its conv's history and its gated norm read a head whole)."""
+    struct = jax.ShapeDtypeStruct
+    call = recurrence.call_shapes(
+        form.hooks, struct(case.shape, case.dtype), form.stream, tokens=case.tokens,
+        token=struct((*token, channels), form.stream),
+        held=struct((rows, form.taps - 1, channels), form.history),
+        taps=struct((channels, form.taps), form.taps_dtype), conv_bias=shaped((channels,), form.bias),
+        z=shaped((*token, value_heads, value_width), form.z), weight=shaped((value_width,), form.weight),
+        active=struct(token, jnp.bool_), gate=shaped((*token, value_heads), form.gate),
+        beta=shaped((*token, value_heads), form.beta))
+    return recurrence.rime_staged_declined(form.hooks, call, form.out, sm, last=case.tokens == 1)
 
 
 def _decode_preferred(case: DecodeCase) -> str:
     """A fused norm assigns a whole value head to a program. A call's one token hides the extra conv and gate
     work in an underfilled wave, by the local state shape; a call of several (a staged verify's) steps them
-    all in one launch (`recurrence.steps`), each state read and written once a call where the step reads and
-    writes it once a token, whatever the waves its heads fill (row 19394); otherwise prefer Rime's native
-    recurrence step when its planner admits it."""
+    all in one launch with its conv and norm (`recurrence.steps`), each state read and written once a call
+    where the step reads and writes it once a token, whatever the waves its heads fill (row 19394); otherwise
+    Rime's step between the caller's own conv and norm."""
     rows, heads, _, _ = case.shape
-    if case.fuses and case.normed and _step_fits(case, fused=True):
+    if case.fused is not None and case.normed:
         sms = generation.gpu_target().multiprocessors
         if case.tokens > 1 or (sms and rows * heads <= sms):
             return 'fused'
-    if _rime_rows.rime_planned(case, _rime_decode_declined):
-        return 'rime'
-    return 'step'
+    return 'rime'
 
 
 RIME_DECODE = _rime_rows.rime_kernel((), _rime_decode_declined, "recurrence step")
 
+FUSED_DECODE = _rime_rows.rime_kernel(
+    (Requirement('unfused', lambda case: case.fused is not None,
+                 "the caller has no conv, gates or gated norm for the fused step to take; its token runs the "
+                 "step alone", row=INHERENT, kind='handoff'),),
+    _rime_fused_declined, "recurrence staged step", name='fused')
+
 DELTA_DECODE: Op[DecodeCase] = Op(Choice.DELTA_DECODE, (
-    Kernel('fused', (*_LAUNCH, _widths(fused=True),
-                     Requirement('unfused', lambda case: case.fuses,
-                                 "the caller has no conv, gates or gated norm for the fused step to take; "
-                                 "its token runs the step alone", row=INHERENT, kind='handoff'))),
-    RIME_DECODE,
-    Kernel('step', (*_LAUNCH, _widths(fused=False))),
-    Kernel('xla', (), generic=True, portable=True)), _decode_preferred,
+    FUSED_DECODE, RIME_DECODE, Kernel('xla', (), generic=True, portable=True)), _decode_preferred,
     named_from={(Choice.GATED_DELTA_RULE, 'xla'): 'xla'})
 """The decode selector of both recurrence callers (a gated delta net's layer, `decode_step`'s), by what each
-kernel takes (no table of GPUs): the step (`recurrence.step` alone, `decode_gated_delta_rule`) between a
-caller's own conv and norm when its heads fill several waves, or the portable recurrence where a caller
-names the rule's math (`generation.chosen`), so a reference decodes unfused;
-the fused step (`recurrence.step` with the layer's conv, gates and norm) within one wave or by name; else the
-portable recurrence ('xla'), a kernel the token does not take handing it to the next. Both kernels update
-the state in place and take their derivatives from the portable step (`recurrence.step`)."""
+kernel takes (no table of GPUs): the fused step (Rime's staged step with the layer's conv, gates and norm,
+`FusedToken`) within one wave or over a staged call's tokens; Rime's step (`recurrence.step` alone,
+`decode_gated_delta_rule`) between a caller's own conv and norm when its heads fill several waves; or the
+portable recurrence where a caller names the rule's math (`generation.chosen`), so a reference decodes
+unfused, else ('xla') where a kernel the token does not take hands it to the next. Both kernels update the
+state in place and take their derivatives from the portable step (`recurrence.step`)."""
 
 
 def recurrent_gated_delta_rule(query, key, value, g, beta, state=None):
@@ -1892,13 +1915,17 @@ class GatedDeltaNet(nn.Module):
         return scan_cache(rows, self.conv_kernel, self.conv_features, 'recurrent_state',
                           (self.num_v_heads, self.head_k_dim, self.head_v_dim), stored, conv)
 
-    def _decode_kernel(self, rows: int, tokens: int, operand, *, fuses: bool) -> str:
-        """The kernel the decode tokens of `rows` rows run, `tokens` a row (`decode_kernel`): the fused step
-        with the layer's conv, gates and norm (`_fused_token`) where it `fuses` them, the step (`rime` or
-        `step`) alone between them (`decode_gated_delta_rule`), or the portable recurrence ('xla')."""
-        state = jax.ShapeDtypeStruct((rows, self.num_v_heads, self.head_k_dim, self.head_v_dim),
-                                     self._stored(operand)[0])
-        return decode_kernel(state, groups=self.num_k_heads, fuses=fuses, tokens=tokens,
+    def _decode_kernel(self, rows: int, tokens: int, operand, sides) -> str:
+        """The kernel the decode tokens of `rows` rows run, `tokens` a row (`decode_kernel`): Rime's staged
+        step taking the conv, gates and norm in its launch (`_fused_token`, its form as its launch would take
+        `sides`, the token's gates' and output gate's pre-activations as projected, where the layer fuses
+        them); else Rime's decode stepping a staged call's tokens whole between the layer's own conv and norm
+        (`SteppedToken`), as its plan took them; else the portable recurrence ('xla')."""
+        stored, history = self._stored(operand)
+        fused = (None if sides is None
+                 else self._fused_token(operand)(sides, None, None).form(operand, history))
+        state = jax.ShapeDtypeStruct((rows, self.num_v_heads, self.head_k_dim, self.head_v_dim), stored)
+        return decode_kernel(state, groups=self.num_k_heads, fused=fused, tokens=tokens,
                              io_dtype=at_least_fp32(operand), hooks=STEP)
 
     def _tokens_gated(self, a, b, valid):
@@ -2001,13 +2028,12 @@ class GatedDeltaNet(nn.Module):
         # An initialization runs the general path, where the layer makes its parameters; a DeltaProduct's
         # updates the step's reference (`_updates_token`).
         if fed and not self.is_initializing() and self.householders == 1:
-            kernel = self._decode_kernel(B if admitted is None else admitted.rows, fed, operand, fuses=fusing)
-            # The fused step takes the conv, gates and norm in its launch; Rime's decode steps a staged call's
-            # tokens whole between the layer's own conv and norm (`SteppedToken`), as its plan took them.
+            kernel = self._decode_kernel(B if admitted is None else admitted.rows, fed, operand,
+                                         {'a': a, 'b': b, 'z': z} if fusing else None)
             fused = kernel == 'fused'
             token = (self._fused_token(operand) if fused
                      else self._stepped_token(STEP, heads, widths, wide) if kernel == 'rime' else None)
-            stepped = kernel if kernel in ('rime', 'step') else None
+            stepped = kernel if kernel == 'rime' else None
 
         g, beta = self._tokens_gated(a.astype(wide), b.astype(wide), valid)
         # The conv rounds once, to the dtype the rule takes: the projections' where the port runs it
@@ -2019,11 +2045,10 @@ class GatedDeltaNet(nn.Module):
             rows, keys, values = (self._split_heads(part, width) for part, width in
                                   zip(jnp.split(mixed, [key_dim, 2 * key_dim], axis=-1), widths, strict=True))
             ported = (S > 1 and not steps_tokens
-                      and kernel_routed(rows, keys, values, g, beta, **self.declared))
+                      and kernel_routed(rows, keys, values, g, beta))
             if admitted is not None:
                 # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
-                ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
-                                       **self.declared)
+                ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)))
 
         gate = z.reshape(B, S, -1, self.head_v_dim)
         # The chunked op forms the gates from their pre-activations and, where the layer has made its

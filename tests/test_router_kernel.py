@@ -1,6 +1,6 @@
-"""The MoE router's launch (`dew.nn.kernels.router`, row 14176): a softmax router's choice and weights in one
-Rime launch (`rime.router`), as `moe.Router` takes it where its selector or a block names it. Its counts as
-its dispatch would count them and its ties broken as XLA's top-k breaks them."""
+"""The MoE router's launch (`dew.nn.kernels.router`, row 14176): a router's choice and weights by its form
+(`RouterForm`) in one Rime launch (`rime.router`), as `moe.Router` takes it where its selector or a block
+names it. Its counts as its dispatch would count them and its ties broken as XLA's top-k breaks them."""
 
 
 import contextlib
@@ -12,7 +12,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, RIME_LAUNCHES, interprets
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.router import ROUTER
+from dew.nn.kernels.router import ROUTER, RouterForm
 from dew.nn.moe import Router
 
 INTERPRETED = interprets()
@@ -69,7 +69,66 @@ def test_a_router_counts_no_slots_of_several_rows_or_off_its_launch():
             *_, sizes = module.apply(variables, rows, method=Router.counted)
         assert sizes is None, kernel
     with assumed(), pytest.raises(ValueError):
-        launched(jnp.zeros((3, 8), jnp.float32), top_k=2, normalized=True, counted=True)
+        launched(jnp.zeros((3, 8), jnp.float32), form=RouterForm(2), counted=True)
+
+
+FORMS = {
+    "deepseek v3": {"score_function": "sigmoid", "expert_groups": 4, "groups_per_token": 2},
+    "deepseek v4": {"score_function": "sqrtsoftplus", "bias_in_weights": True, "expert_groups": 4,
+                    "groups_per_token": 2, "group_score": "max", "weight_sum_min": 0.25},
+    "kimi k2": {"score_function": "sigmoid"},
+    "a.x k2": {"score_function": "sigmoid", "expert_groups": 4, "groups_per_token": 2,
+               "excluded_group_score": 0.0},
+}
+"""Routers of the forms Rime's launch takes beside a softmax's top-k (`RouterForm`): DeepSeek V3's sigmoid
+chosen on its balancing bias inside its best two of four groups by their best two experts, V4's
+sqrt-softplus weighed by its bias too, its groups by their best expert and a floor on its weights' sum, Kimi
+K2's biased sigmoid ungrouped, and A.X K2's excluded groups' experts scored zero."""
+
+
+@RIME_LAUNCHES
+@pytest.mark.parametrize("form", list(FORMS))
+def test_a_router_of_each_form_takes_rimes_launch_as_its_xla_route_routes(form):
+    """A router of each form (`FORMS`) takes Rime's launch (`rime.router`), each having taken XLA's launches
+    a layer for its scores, bias, groups, top-k and weights, its choices and weights its XLA route's: its
+    balancing bias handed to the launch beside its logits, its form's attributes stated to it."""
+    from model_support import under_kernels
+    from reference_error import FEWEST_SEEDS, assert_as_exact, dew_path
+    from selection_margins import capturing
+
+    from dew.nn.moe import EXPERT_BIAS, EXPERT_BIAS_COLLECTION
+
+    module = Router(num_experts=32, in_features=16, top_k=6, expert_bias=True, **FORMS[form])
+
+    def draw(seed):
+        return (jnp.asarray(np.random.default_rng(20264 + seed).standard_normal((5, 16)), jnp.float32),)
+
+    (x,) = draw(0)
+    variables = module.init(jax.random.key(0), x)
+    # A bias that moves the choice: the experts' scores' own spread.
+    variables = {**variables, EXPERT_BIAS_COLLECTION: {EXPERT_BIAS: jnp.linspace(-0.1, 0.1, 32)}}
+
+    def run(kernel):
+        with (generation.assumed("sm90") if INTERPRETED else contextlib.nullcontext(),
+              generation.chosen(router=kernel), generation.routes() as found):
+            (_, indices), picked = capturing(module, variables, x)
+        groups = picked["intermediates"]["group_mask"] if module.expert_groups > 1 else ()
+        return indices, groups, {route.kernel for route in found if route.choice == ROUTER.choice}
+
+    indices, groups, kernels = run("rime")
+    plain_indices, plain_groups, plain = run("xla")
+    assert kernels == {"rime"} and plain == {"xla"}, (kernels, plain)
+    np.testing.assert_array_equal(groups, plain_groups)
+    np.testing.assert_array_equal(indices, plain_indices)
+
+    def weights(inputs):
+        return module.apply(variables, inputs)[0]
+
+    with generation.assumed("sm90" if INTERPRETED else None):
+        candidate = jax.jit(under_kernels(router="rime")(weights))
+        reference = jax.jit(under_kernels(router="xla")(weights))
+        assert_as_exact(candidate, dew_path(reference), draw, f"{form} router weights", seeds=FEWEST_SEEDS,
+                        truth_fn=reference)
 
 
 @RIME_LAUNCHES

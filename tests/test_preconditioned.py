@@ -1,13 +1,13 @@
 """Preconditioned delta rules, read erasure and derivatives of the saturated squash."""
 
 import dataclasses
-import functools
 
+import delta_rule_support
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS, interprets
+from generation_support import interprets
 from map_judge import marked_seeds
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import hosted, sigmoid, softplus
@@ -24,9 +24,9 @@ each pair of value heads sharing a key head's moment; eight key heads, so a draw
 key head's sum over every token and key, holds eight (two held its pooled ratio's interval past 1.5 at 80
 draws)."""
 CHUNK = 16
-TEMPLATED = (2, 80, 2, 4, 32, 32)
-"""The delta rule erasing along reads of its own on the recurrence template (`chunk_forward.forward`'s
-`reads`): a whole chunk of its 64 tokens and a part one, two value heads a key head's."""
+ROUTED = (2, 80, 2, 4, 32, 32)
+"""The delta rule erasing along reads of its own on Rime's chunked launches (`rime_rule`'s `reads`): a whole
+chunk of their 64 tokens and a part one, two value heads a key head's."""
 INTERPRETED = interprets()
 
 
@@ -59,7 +59,8 @@ def read_erased(query, key, value, log_decay, beta, state, reads):
 def with_key_decays(query, key, value, log_decay, beta, state, reads):
     """Give every key the same decay as its head."""
     keyed = jnp.broadcast_to(log_decay[..., None], (*log_decay.shape, key.shape[-1]))
-    return read_erased_on_the_template(query, key, value, keyed, beta, state, reads)
+    return read_erased_routed(query, key, value, keyed, beta, state, reads)
+
 
 
 def but_state(fn):
@@ -73,17 +74,17 @@ def but_state(fn):
 
 
 def along_its_keys(query, key, value, log_decay, beta, state):
-    """`read_erased_on_the_template` reading along its own keys: the keys' gradient their reads' and their own
+    """`read_erased_routed` reading along its own keys: the keys' gradient their reads' and their own
     summed by the derivative."""
-    return read_erased_on_the_template(query, key, value, log_decay, beta, state, key)
+    return read_erased_routed(query, key, value, log_decay, beta, state, key)
 
 
 def kimis(query, key, value, log_decay, beta, state):
-    """Kimi's delta attention (the delta rule erasing along its keys) under a decay a key dimension on the
-    template, as `read_erased_on_the_template` runs the read erase."""
+    """Kimi's delta attention (the delta rule erasing along its keys) under a decay a key dimension on Rime's
+    launches, as `read_erased_routed` runs the read erase."""
     fast = dataclasses.replace(generation.numerics(), forms='fast')
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.run_precision(fast), generation.chosen(gated_delta_rule="mosaic_gpu")):
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=False),
+          generation.run_precision(fast), generation.chosen(gated_delta_rule="rime")):
         return chunk(Hooks(decay='vector', scale=query.shape[-1] ** -0.5),
                      Chunk(query, key, value, log_decay=log_decay, beta=beta, state=state))
 
@@ -104,10 +105,10 @@ def key_decayed_along_its_keys(seed):
 
 
 def read_erase_operands(seed):
-    """A seed's fp32 operands of `TEMPLATED`'s shape, as PGDN gives its delta rule: its reads unit keys, its
+    """A seed's fp32 operands of `ROUTED`'s shape, as PGDN gives its delta rule: its reads unit keys, its
     keys the reads scaled a channel at a time within ATK's squash's range (2/3 to 3/2), log decays a
     sigmoid's log, write gates a sigmoid's, an entering memory, and the cotangents."""
-    rows, length, key_heads, value_heads, keys, values = TEMPLATED
+    rows, length, key_heads, value_heads, keys, values = ROUTED
     normal = np.random.default_rng([1458, 2, seed]).standard_normal
     reads = normal((rows, length, key_heads, keys))
     reads = reads / np.sqrt(np.sum(reads ** 2, axis=-1, keepdims=True))
@@ -120,12 +121,12 @@ def read_erase_operands(seed):
     return tuple(hosted(x) for x in drawn)
 
 
-def templated(*operands, kernel: str = "mosaic_gpu", target: str = "sm90"):
-    """`chunked` with the delta rule on `kernel` (the recurrence template's where unnamed) under the run's
+def routed(*operands, kernel: str = "rime", target: str = "sm90"):
+    """`chunked` with the delta rule on `kernel` (Rime's launches where unnamed) under the run's
     fast forms, where an fp32 call's products round as fla's do (`recurrence_chunk.fast_rounding`), at
     `target`'s facts (an H100's)."""
     fast = dataclasses.replace(generation.numerics(), forms='fast')
-    with (generation.assumed(target if INTERPRETED else None, interpreted=INTERPRETED),
+    with (generation.assumed(target if INTERPRETED else None, interpreted=INTERPRETED and kernel != "rime"),
           generation.run_precision(fast), generation.chosen(gated_delta_rule=kernel)):
         return chunked(*operands)
 
@@ -157,14 +158,14 @@ def operands(per_key: bool, shape: tuple[int, ...] = SHAPE):
     return at
 
 
-def read_erased_on_the_template(query, key, value, log_decay, beta, state, reads, *, group: int = 1,
-                                kernel: str = "mosaic_gpu"):
-    """The chunked op's delta rule erasing along `reads` (`recurrence.Hooks.erase` 'read') on the recurrence
-    template (or `kernel`) under the run's fast forms at an H100's facts, its queries, keys and reads repeated
+def read_erased_routed(query, key, value, log_decay, beta, state, reads, *, group: int = 1,
+                       kernel: str = "rime"):
+    """The chunked op's delta rule erasing along `reads` (`recurrence.Hooks.erase` 'read') on Rime's chunked
+    launches (or `kernel`) under the run's fast forms at an H100's facts, its queries, keys and reads repeated
     `group` times over their heads first (each value head a key head of its own where `group` is the
     call's)."""
     query, key, reads = (jnp.repeat(x, group, axis=2) for x in (query, key, reads))
-    # Its reads unit keys (`read_erase_operands`'), declared so: the template takes no other read erase.
+    # Its reads unit keys (`read_erase_operands`'), declared so.
     hooks = Hooks(decay='vector' if log_decay.ndim == 4 else 'scalar', erase='read', unit_reads=True,
                   scale=query.shape[-1] ** -0.5)
     fast = dataclasses.replace(generation.numerics(), forms='fast')
@@ -184,48 +185,32 @@ def sixteen_bit_read_erase(seed):
 
 
 @pytest.mark.check1_shards(seeds=16, per_task=8)
-def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart(request):
-    """A 16-bit delta rule erasing along reads of its own, apart from its keys, through the chunked op on the
-    template, its keys and reads a key head's over two value heads each (`TEMPLATED`), on par from float64
-    with the same call whose keys and reads are repeated a value head's each before it (check 1, the truth
-    its recurrence a token at a time): its output, final memory and every operand's gradient, the key heads'
-    summed over their value heads by the repeat's own derivative. A value head reading another key head's
-    keys or reads, or a gradient summed onto the wrong key head, moves its leaves far past the repeated
-    call's, whose arithmetic is the grouped call's (head review of 410aee86f). Its seeds two tasks' (row
-    20088: a task of all 16 ran past a task's bound)."""
-    group = TEMPLATED[3] // TEMPLATED[2]
-    assert_as_exact(jax.jit(with_gradients(read_erased_on_the_template)),
-                    jax.jit(with_gradients(functools.partial(read_erased_on_the_template, group=group))),
-                    sixteen_bit_read_erase, "a grouped read erase on the template",
+def test_a_grouped_read_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_reference(request):
+    """A 16-bit delta rule erasing along reads of its own, apart from its keys, on Rime's launches, its keys
+    and reads a key head's over two value heads each (`ROUTED`), on par from float64 with the same call
+    chunked as the upstream's kernels round it (`delta_rule_support.sixteen_bit_chunked`: an implementation
+    of its own, 16-bit products into fp32 sums), its truth the recurrence a token at a time (check 1): its
+    output, final memory and every operand's gradient. A read taken from the keys or dropped on every
+    Rime call, a value head reading another key head's keys or reads, or a gradient summed onto the wrong
+    key head moves its leaves far past the reference's (head review of 410aee86f, train review 20281). Its
+    seeds two tasks' (row 20088: a task of all 16 ran past a task's bound)."""
+    assert_as_exact(jax.jit(with_gradients(read_erased_routed)),
+                    jax.jit(with_gradients(delta_rule_support.sixteen_bit_chunked)),
+                    sixteen_bit_read_erase, "a grouped read erase on Rime's launches",
                     seeds=marked_seeds(request), truth_fn=jax.jit(with_gradients(read_erased)))
-
-
-@pytest.mark.check1_shards(seeds=16, per_task=8)
-def test_a_grouped_read_erase_on_rimes_launches_is_as_exact_as_the_templates(request):
-    """The same 16-bit grouped read erase, its reads apart from its keys, on Rime's chunked launches, on par
-    from float64 with the template's call (check 1, the truth its recurrence a token at a time): an
-    implementation of its own at the same roundings (16-bit products into fp32 sums), so a read Rime's
-    launches take from its keys, or drop, on every call moves its leaves far past the template's; its
-    output, final memory and every operand's gradient but the entering memory's, which the template keeps
-    finer than fla's rounding and Rime's launches hold at fla's (the tied rule's cell). Its seeds two
-    tasks'."""
-    assert_as_exact(jax.jit(but_state(functools.partial(read_erased_on_the_template, kernel="rime"))),
-                    jax.jit(but_state(read_erased_on_the_template)), sixteen_bit_read_erase,
-                    "a grouped read erase on Rime's launches", seeds=marked_seeds(request),
-                    truth_fn=jax.jit(but_state(read_erased)))
 
 
 @pytest.mark.check1_shards(seeds=16, per_task=8)
 def test_a_read_erase_on_rimes_launches_is_as_exact_as_fla_on_its_tied_rule(request):
     """A 16-bit delta rule erasing along reads of its own on Rime's chunked launches
     (`recurrence_chunk.RIME_DELTA`, named: the reads its WY launch's Gram rows and `W`'s keys, each key head's
-    over two value heads, `TEMPLATED`), its reads its keys, on par from float64 with fla's chunked rule
+    over two value heads, `ROUTED`), its reads its keys, on par from float64 with fla's chunked rule
     (`fla_rule`, its kernels interpreted off a GPU) of the same rule tied to its keys: the bar a delta rule's
     Rime route is held to, fla's rounding (bf16 products into fp32 sums), where no fla kernel erases along
     reads of their own (check 1, the truth its recurrence a token at a time): its output, final memory and
     every operand's gradient, the keys' through both their writes and their reads."""
     def tied(query, key, value, log_decay, beta, state):
-        return read_erased_on_the_template(query, key, value, log_decay, beta, state, key, kernel="rime")
+        return read_erased_routed(query, key, value, log_decay, beta, state, key, kernel="rime")
 
     def ported(query, key, value, log_decay, beta, state):
         hooks = Hooks(decay='vector' if log_decay.ndim == 4 else 'scalar', scale=query.shape[-1] ** -0.5)
@@ -273,8 +258,8 @@ def test_a_preconditioned_write_and_its_adjoint_cross_a_chunk(per_key):
         return y[:, -1], final
 
     fast = dataclasses.replace(generation.numerics(), forms="fast")
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.run_precision(fast), generation.chosen(gated_delta_rule="mosaic_gpu")):
+    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=False),
+          generation.run_precision(fast), generation.chosen(gated_delta_rule="rime")):
         (out, final), pull = jax.vjp(run, value, initial)
         dv, dstate = pull((jnp.ones_like(out), jnp.ones_like(final)))
     expected = jnp.full_like(initial, 0.5).at[..., 0, :].set(1)
@@ -284,27 +269,6 @@ def test_a_preconditioned_write_and_its_adjoint_cross_a_chunk(per_key):
     np.testing.assert_array_equal(final, expected)
     np.testing.assert_array_equal(dv, zeros.at[:, 0].set(0.25))
     np.testing.assert_array_equal(dstate, expected.at[..., 0, :].set(0.75))
-
-
-@INTERPRETS
-@pytest.mark.parametrize('target', ['sm90', 'sm86'])
-def test_a_key_decays_read_erase_trains_on_the_template(target):
-    """PKDA's 16-bit training call naming the template, traced through the public gradient, the template's
-    on an H100 and on an sm86 (99 KB a block) alike: the kernels its traced routes name, beside the portable
-    tangent's. Its key memory launch landing its inverse's gradient through its key block's landing, its
-    reads hold whole value rows on a 99 KB part (row 12890: a `[C, C]` landing of its own walked them, its
-    memory sums carried, and spilled; the part refused)."""
-    drawn = operands(per_key=True, shape=TEMPLATED)(0)[:-1]
-    drawn = (*(x.astype(jnp.bfloat16) for x in drawn[:3]), *drawn[3:])
-
-    def loss(*given):
-        return templated(*given, target=target)[0].astype(jnp.float32).sum()
-
-    gradient = functools.partial(jax.eval_shape, jax.grad(loss, argnums=(0, 1, 2)), *drawn)
-    with generation.routes() as found:
-        gradient()
-    assert {route.kernel for route in found if route.choice == generation.Choice.GATED_DELTA_RULE} == {
-        'mosaic_gpu', 'xla'}
 
 
 @pytest.mark.mesh(devices=2)
@@ -330,12 +294,12 @@ def test_the_rule_runs_in_a_shard_map_that_checks_varying_axes():
 
 
 KEY_DECAY_CASES = {
-    'head decays': (but_state(with_key_decays), but_state(read_erased_on_the_template),
+    'head decays': (but_state(with_key_decays), but_state(read_erased_routed),
                     but_state(read_erased), sixteen_bit_read_erase),
     'along its keys': (with_gradients(along_its_keys), with_gradients(kimis),
                        with_gradients(recurrence_along_its_keys), key_decayed_along_its_keys),
 }
-"""The template's read erase under a decay a key dimension (PKDA's), its reference and truth (its
+"""Rime's read erase under a decay a key dimension (PKDA's), its reference and truth (its
 recurrence a token at a time in float64) and draw: each key's decay the head's against the same call under
 that decay a head, every leaf but the entering memory's gradient; each key its own decay, reading along its
 keys, against Kimi's delta attention, every leaf."""
@@ -343,25 +307,19 @@ keys, against Kimi's delta attention, every leaf."""
 
 @pytest.mark.check1_shards(seeds=16, per_task=8)
 @pytest.mark.parametrize('case', KEY_DECAY_CASES)
-def test_a_key_decays_read_erase_on_the_template_is_as_exact_as_its_reference(case, request):
-    """The delta rule erasing along reads of its own under a decay a key dimension (PKDA's) on the template,
-    16-bit (the system's rows the reads' in its own pairs and the intra walk, its weights the reads' and its
-    decayed keys the keys' apart, `chunk_forward._paired` and `_key_weighted`; its backward's the same,
-    `key_backward.gradients`' reads), its output, final memory and operands' gradients on par from float64
-    with a reference (check 1): 'head decays', each key's decay the head's, against the same call under that
-    decay a head, whose read erase check 1 holds to the recurrence at the accurate forms: a system whose rows
-    and columns trade the reads and the keys, weights formed from the keys, or a gradient landing on the
-    other, lands far past it; every leaf but the entering memory's gradient, which a decay a key dimension's
-    reverse walk forms 1.87 times as far from float64 as a decay a head's on Kimi's delta attention itself
-    against the gated delta net (scratch jsf-beta2, no read erase: check 1's leaf `[6]`). 'along its keys',
-    each key its own decay, reading along its keys, against Kimi's delta attention on the template, every
-    leaf, the keys' gradient its reads' and its own summed, which check 1 holds to fla's recorded sites
-    (`test_recurrence_mosaic_gradient`): a read's decay taken from another key's, or a term lost between the
-    reads' gradient and the keys', moves it far past. fla's recorded PKDA sites hold it once its recorded
-    fixture lands (rows 1459, 12696). Its seeds two tasks' (a task of all 16 ran past a task's bound)."""
+def test_a_key_decays_read_erase_on_rimes_launches_is_as_exact_as_its_reference(case, request):
+    """The delta rule erasing along reads of its own under a decay a key dimension (PKDA's) on Rime's
+    launches, 16-bit, its output, final memory and operands' gradients on par from float64 with a reference
+    (check 1): 'head decays', each key's decay the head's, against the same call under that decay a head: a
+    system whose rows and columns trade the reads and the keys, weights formed from the keys, or a gradient
+    landing on the other, lands far past it; every leaf but the entering memory's gradient, which a decay a
+    key dimension's reverse walk forms further from float64 than a decay a head's. 'along its keys', each
+    key its own decay, reading along its keys, against Kimi's delta attention on the same launches, every
+    leaf, the keys' gradient its reads' and its own summed: a read's decay taken from another key's, or a
+    term lost between the reads' gradient and the keys', moves it far past. Its seeds two tasks'."""
     dew, reference, truth, draw = KEY_DECAY_CASES[case]
     assert_as_exact(jax.jit(dew), jax.jit(reference), draw,
-                    f"a key decay's read erase on the template: {case}", seeds=marked_seeds(request),
+                    f"a key decay's read erase on Rime's launches: {case}", seeds=marked_seeds(request),
                     truth_fn=jax.jit(truth))
 
 
@@ -394,6 +352,7 @@ def test_the_squash_saturated_keeps_the_centers_and_moments_gradients():
     for got, want in zip(found, expected, strict=True):
         assert np.all(got != 0)
         np.testing.assert_array_equal(np.sign(got), np.sign(want))
+
 
 
 def test_the_squash_saturated_keeps_its_second_derivative():

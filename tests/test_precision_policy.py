@@ -1253,7 +1253,7 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)
         assert not attention_case(query, query).fp32_products
         assert precision.rounds_products() and recurrence_chunk.fast_rounding(jnp.float32)
-        assert all(admits(supports, np.float32) for supports in (*ports, recurrence_chunk.TEMPLATE_SUPPORTS))
+        assert all(admits(supports, np.float32) for supports in ports)
     with generation.run_precision(Numerics("32-true", matmul="highest")):
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)
         assert not reference_only(query.astype(jnp.bfloat16), None, None, force_fp32_for_softmax=True)
@@ -1275,11 +1275,9 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
             assert not any(admits(supports, np.float32) for supports in ports)
             assert all(admits(supports, jnp.bfloat16) for supports in ports)
         assert generation.cuda_at_least(8, 0) or all(admits(supports, np.float32) for supports in ports)
-        assert admits(recurrence_chunk.TEMPLATE_SUPPORTS, np.float32)
     with generation.run_precision(Numerics("32-true", matmul="TF32_TF32_F32")):
         assert reference_only(query, None, None, force_fp32_for_softmax=True)
-        assert not admits(recurrence_chunk.TEMPLATE_SUPPORTS, np.float32)
-    # The TPU scan and the selective template widen a 16-bit call's operands and multiply them in fp32,
+    # The TPU scan and Rime's selective walk widen a 16-bit call's operands and multiply them in fp32,
     # which bf16 parts narrow.
     widening = (recurrence_chunk.TPU_SCAN_SUPPORTS, recurrence_selective.SELECTIVE_SUPPORTS)
     with generation.run_precision(Numerics("32-true", matmul="BF16_BF16_F32")):
@@ -1303,17 +1301,11 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
 @pytest.mark.kernel
 def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
     """An fp32 gated delta rule's forward, routed for an H100 under the run's fast forms at each declared
-    product precision, takes a route that computes the declaration: at the default, any (the port's TF32
-    products, the template's two bf16 parts an operand: `fast_rounding`); at 'highest' and F32_F32_F32 no
-    route that narrows them (the port and Rime's launches refuse, `_port_precision`), the template's launches
-    multiplying whole (its three parts an operand, twice the default's two parts' products, by the FLOPs each
-    launch states) where it takes the call; and under a TF32 algorithm XLA alone, which computes it (the
-    template's and the port's 'precision' requirements)."""
+    product precision beyond the default, takes a route that computes the declaration: at 'highest',
+    F32_F32_F32 and a TF32 algorithm no route that narrows the products or rounds them past it (the port and
+    Rime's launches refuse, `_port_precision`), XLA's computing it."""
     from dew.nn.kernels import recurrence
-    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-    from dew.nn.kernels.templates import product
-    from dew.nn.kernels.templates.recurrence import mainloop
 
     rows, length, heads, width = 1, 128, 2, 64
     operands = [jax.ShapeDtypeStruct((rows, length, heads, width), jnp.float32)] * 3 + [
@@ -1323,26 +1315,16 @@ def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
     def forward(query, key, value, log_decay, beta):
         return chunk(hooks, Chunk(query, key, value, log_decay=log_decay, beta=beta))[0]
 
-    def routed(matmul: str) -> tuple[set[str], list[float]]:
+    def routed(matmul: str) -> set[str]:
         mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
         with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
               generation.routes() as found, generation.run_precision(Numerics("32-true")),
               jax.default_matmul_precision(matmul)):
-            lowered = jax.jit(forward).trace(*operands).lower(lowering_platforms=("cuda",))
-        kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
-        launches = [call.flops or 0.0 for call in kernel_calls(lowered) if call.kind == "mosaic_gpu"]
-        return kernels, sorted(launches)
+            jax.jit(forward).trace(*operands).lower(lowering_platforms=("cuda",))
+        return {route.kernel for route in found if route.choice == "gated_delta_rule"}
 
-    fast, fast_flops = routed("default")
-    exact_parts = product.bf16_part_count(jnp.float32, accurate=True)
-    whole_terms = len(product.terms(exact_parts, exact_parts))
-    rounded_terms = len(product.terms(mainloop.FAST_PARTS, mainloop.FAST_PARTS))
-    for matmul in ("highest", "F32_F32_F32"):
-        kernels, flops = routed(matmul)
-        assert kernels.isdisjoint({"fla", "rime"}), (matmul, kernels)
-        if kernels == {"mosaic_gpu"} and fast == {"mosaic_gpu"}:
-            assert flops == [held * whole_terms / rounded_terms for held in fast_flops], matmul
-    assert routed("TF32_TF32_F32") == ({"xla"}, [])
+    for matmul in ("highest", "F32_F32_F32", "TF32_TF32_F32"):
+        assert routed(matmul) == {"xla"}, matmul
 
 
 def test_an_unsigned_64_bit_word_rounds_once_to_binary64():

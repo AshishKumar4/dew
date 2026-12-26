@@ -1,5 +1,4 @@
-"""TPU Pallas splash attention (`implementation='tpu'`): 2048-token parity, flash fallback, full oracle
-cases, scoped VMEM budgets, TPU kernel/decode matrices, and paged decode fallback."""
+"""TPU Splash and Flash attention, derivative and placement contracts, and paged decode."""
 
 import attention_kernels_matrix as kernels_matrix
 import decode_matrix
@@ -11,7 +10,7 @@ from attention_oracle import float64_weights, kept, packed_ids, qkv, value_and_g
 from gpu_flow import cells_of, run_cells
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
 
-from dew.nn.attention import SeparableBias, dense_bias, scaled_dot_product_attention
+from dew.nn.attention import SeparableBias, dense_bias, forward_mode_attention, scaled_dot_product_attention
 from dew.nn.documents import document_mask
 
 on_tpu = pytest.mark.tpu(reason="needs a TPU; the interpreter covers the rest here")
@@ -27,6 +26,11 @@ ORACLE_CASES = {
     "sinks": ((2, 256, 8, 64), (2, 256, 2, 64), {"causal": True, "sinks": True}),
     "sinks-window": ((2, 256, 8, 64), (2, 256, 2, 64),
                      {"causal": True, "sliding_window": 128, "sinks": True}),
+    "long": ((2, 2048, 8, 128), (2, 2048, 2, 128), {"causal": True}),
+    "long softcap": ((2, 2048, 8, 128), (2, 2048, 2, 128), {"causal": True, "softcap": 1.0}),
+    "long sinks": ((2, 2048, 8, 128), (2, 2048, 2, 128), {"causal": True, "sinks": True}),
+    "long packed": ((2, 2048, 8, 128), (2, 2048, 2, 128),
+                    {"causal": True, "sliding_window": 256, "segment_ids": True}),
     "mask": ((2, 256, 4, 64), None, {"causal": True, "mask": True}),
     "packed-window": ((2, 256, 4, 64), None, {"causal": True, "sliding_window": 64, "segment_ids": True}),
 }
@@ -36,41 +40,36 @@ def _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, label: str, *, sunk: b
     structure = dict(structure)
     live = structure.pop("live", None)
     softcap = structure.pop("softcap", None)
-    keep = kept(q_shape[1], (kv_shape or q_shape)[1], **structure)
-    group = np.arange(q_shape[2]) // (q_shape[2] // (kv_shape or q_shape)[2])
+    kv_shape = kv_shape or q_shape
+    keep = kept(q_shape[1], kv_shape[1], **structure)
+    group = np.arange(q_shape[2]) // (q_shape[2] // kv_shape[2])
 
     def draw(seed):
-        query, _, _ = qkv(q_shape, dtype, seed=10 * seed)
-        _, key, value = qkv(kv_shape or q_shape, dtype, seed=10 * seed + 1)
-        # A head's sinks, or a query's own (`sunk` "query").
-        sunk_shape = q_shape[:3] if sunk == "query" else (q_shape[2],)
-        sinks = 2.0 + jax.random.normal(jax.random.PRNGKey(10 * seed + 2), sunk_shape, jnp.float32)
-        cotangent = jax.random.normal(jax.random.PRNGKey(10 * seed + 3), q_shape, dtype)
-        return tuple(np.asarray(x) for x in (query, key, value, *((sinks,) if sunk else ()), cotangent))
+        operands = qkv(q_shape, dtype, seed=10 * seed, kv_shape=kv_shape)
+        if sunk:
+            shape = q_shape[:3] if sunk == "query" else (q_shape[2],)
+            operands += (2.0 + jax.random.normal(jax.random.key(10 * seed + 2), shape, jnp.float32),)
+        cotangent = jax.random.normal(jax.random.key(10 * seed + 3), q_shape, dtype)
+        return tuple(map(np.asarray, (*operands, cotangent)))
 
     def read(out):
-        return out if live is None else jnp.where(jnp.asarray(live)[:, :, None, None], out, 0)
+        return out if live is None else jnp.where(live[:, :, None, None], out, 0)
 
     def attend(implementation, **options):
-        def run(query, key, value, *sinks):
-            return read(scaled_dot_product_attention(
-                query, key, value, implementation=implementation, sinks=sinks[0] if sinks else None,
-                softcap=softcap, **({} if bias is None else {"bias": bias}), **structure, **options))
-
+        def run(query, key, value, sinks=None):
+            return read(scaled_dot_product_attention(query, key, value, implementation=implementation,
+                                                      sinks=sinks, softcap=softcap, bias=bias,
+                                                      **structure, **options))
         return with_gradients(run)
 
     @as_given
     def truth(*inputs):
-        host = jax.devices("cpu")[0]
-        with jax.enable_x64(new_val=True), jax.default_device(host):
-            wide_bias = None if bias is None else jnp.asarray(
-                np.asarray(dense_bias(bias, (kv_shape or q_shape)[1]), np.float64))
+        with jax.enable_x64(new_val=True), jax.default_device(jax.devices("cpu")[0]):
+            wide_bias = None if bias is None else np.asarray(dense_bias(bias, kv_shape[1]), np.float64)
 
-            def exact(query, key, value, *sinks):
-                weights, _ = float64_weights(query, key, keep, sinks[0] if sinks else None, softcap,
-                                             anchored=True, bias=wide_bias)
-                out = jnp.einsum("bhqk,bkhd->bqhd", weights, value[:, :, group])
-                return out if live is None else jnp.where(np.asarray(live)[:, :, None, None], out, 0)
+            def exact(query, key, value, sinks=None):
+                weights, _ = float64_weights(query, key, keep, sinks, softcap, anchored=True, bias=wide_bias)
+                return read(jnp.einsum("bhqk,bkhd->bqhd", weights, value[:, :, group]))
 
             wide = [jnp.asarray(np.asarray(x, np.float64)) for x in inputs]
             return [np.asarray(x) for x in jax.jit(with_gradients(exact))(*wide)]
@@ -81,28 +80,8 @@ def _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, label: str, *, sunk: b
 
 @on_tpu
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-@pytest.mark.parametrize("call", ["causal", "softcap", "sinks", "packed_window"])
-def test_the_mosaic_kernel_is_on_par_at_a_length_only_a_tpu_affords(dtype, call):
-    """Splash at 2048 keys and 128-wide grouped heads holds Check 1 natively on TPU."""
-    structure: dict = {"causal": True}
-    if call == "softcap":
-        structure["softcap"] = 1.0
-    elif call == "packed_window":
-        segment_ids = packed_ids((700, 600, 500), (1000, 1000), length=2048)
-        structure.update(sliding_window=256, segment_ids=segment_ids, live=segment_ids != 0)
-    _on_par_on_a_tpu((2, 2048, 8, 128), (2, 2048, 2, 128), dtype, structure, f"splash at 2048 keys, {call}",
-                     sunk=call == "sinks")
-
-
-@on_tpu
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 @pytest.mark.parametrize("call", ["documents", "separable", "key validity", "query sinks"])
 def test_the_flash_fallback_keeps_packed_documents_apart_by_their_segment_ids(dtype, call):
-    """A `'tpu'` call splash's descriptor cannot take, on flash (`pallas_flash_attention`): a T5 bias over
-    packed documents kept apart by their `segment_ids`; and at a length off flash's blocks, which it pads,
-    the three the attention template took on a TPU before its deletion: a separable bias written out (FoX's),
-    the keys' own validity as the call's mask, and a query's own sinks, one more key of no value, under
-    causality and packed documents folded into the mask."""
     length = 1024 if call == "documents" else 1000
     draw = jax.random.split(jax.random.PRNGKey(5), 3)
     segment_ids = packed_ids((300, 500, 100), (900,), length=length)
@@ -120,25 +99,103 @@ def test_the_flash_fallback_keeps_packed_documents_apart_by_their_segment_ids(dt
                      sunk="query" if call == "query sinks" else False)
 
 
-def oracle_layout(case: str) -> tuple[tuple, tuple | None, dict, bool]:
-    q_shape, kv_shape, structure = ORACLE_CASES[case]
-    structure = dict(structure)
-    sunk = structure.pop("sinks", False)
-    if structure.pop("mask", False):
-        structure["mask"] = np.asarray(document_mask(packed_ids((100, 84, 72))[:1]))[:, None]
-    if structure.pop("segment_ids", False):
-        structure["segment_ids"] = packed_ids((100, 84, 50), (30, 190, 10))
-        structure["live"] = structure["segment_ids"] != 0
-    return q_shape, kv_shape, structure, sunk
-
-
 @on_tpu
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
 @pytest.mark.parametrize("case", ORACLE_CASES)
 def test_splash_is_on_par_on_a_tpu(case, dtype):
-    """Splash compiled natively on TPU holds Check 1 across all `ORACLE_CASES` in fp32 and bf16."""
-    q_shape, kv_shape, structure, sunk = oracle_layout(case)
+    q_shape, kv_shape, given = ORACLE_CASES[case]
+    structure = dict(given)
+    sunk = structure.pop("sinks", False)
+    if structure.pop("mask", False):
+        structure["mask"] = np.asarray(document_mask(packed_ids((100, 84, 72))[:1]))[:, None]
+    if structure.pop("segment_ids", False):
+        structure["segment_ids"] = (packed_ids((100, 84, 50), (30, 190, 10)) if q_shape[1] == 256
+                                    else packed_ids((700, 600, 500), (1000, 1000), length=q_shape[1]))
+        structure["live"] = structure["segment_ids"] != 0
     _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, f"splash on a tpu, {case}", sunk=sunk)
+
+
+def test_forward_mode_preserves_splash_products_and_uses_flashs_portable_tangent():
+    inputs, direction = (qkv((1, 128, 2, 64), seed=seed) for seed in (3, 5))
+
+    def tangent(implementation, **given):
+        def call(q, k, v):
+            return scaled_dot_product_attention(q, k, v, implementation=implementation, causal=True, **given)
+        return jax.jit(lambda *x: jax.jvp(call, x, direction)[1])(*inputs)
+
+    splash = tangent("tpu")
+    bias = inputs[0].swapaxes(1, 2).repeat(2, -1)
+    flash = tangent("reference", bias=bias)
+    with forward_mode_attention():
+        np.testing.assert_array_equal(tangent("tpu"), splash, strict=True)
+        np.testing.assert_array_equal(tangent("tpu", bias=bias), flash, strict=True)
+
+
+def test_splash_broadcasts_the_callers_mask_over_long_sequences():
+    from dew.nn.attention_tpu import splash_mask_descriptor
+
+    mask = np.arange(4096) % 3 != 1
+    expanded = np.broadcast_to(mask, (1, 4, 4096, 4096))
+    descriptor = splash_mask_descriptor(4096, 4096, 4, causal=True, sliding_window=None, mask=mask)
+    assert descriptor == splash_mask_descriptor(
+        4096, 4096, 4, causal=True, sliding_window=None, mask=expanded)
+    block = np.arange(2040, 2056)
+    expected = (block[:, None] >= block) & mask[block]
+    np.testing.assert_array_equal(descriptor[2, 2040:2056, 2040:2056], expected)
+
+
+def test_splash_softcap_accepts_static_visibility():
+    from dew.nn.attention_masks import KeyBits
+
+    qkvs, mask = qkv((1, 512, 4, 64)), np.arange(512) < 256
+
+    def run(**given):
+        def attend(*qkv):
+            return scaled_dot_product_attention(*qkv, implementation="tpu", softcap=1.0, causal=True, **given)
+        return jax.jit(attend)(*qkvs)
+
+    expected = run(mask=mask[None])
+    words = np.broadcast_to(np.where(mask[::32], -1, 0).astype(np.int32)[None, :, None], (1, 16, 512))
+    for given in ({"key_runs": KeyBits(words)}, {"key_runs": np.array([[0, 256]], np.int32)},
+                  {"mask": mask}, {"key_valid": mask.astype(np.int32)[None]},
+                  {"key_value_seq_lengths": np.array([256]), "key_value_seq_starts": np.array([0])}):
+        np.testing.assert_array_equal(run(**given), expected, strict=True)
+
+
+def test_splash_counts_packed_windows_in_each_document():
+    q = jnp.zeros((1, 128, 2, 64))
+    slots = np.arange(128, dtype=np.int32)[None]
+    values = jnp.broadcast_to(slots[..., None, None], q.shape).astype(q.dtype)
+
+    def attend(implementation):
+        return jax.jit(lambda: scaled_dot_product_attention(
+            q, q, values, implementation=implementation, segment_ids=slots // 64 + 1, places=slots % 64,
+            causal=True, sliding_window=2, softcap=1.0))()
+
+    np.testing.assert_array_equal(attend("tpu"), attend("reference"))
+
+
+def test_splash_reads_device_visibility_as_operands():
+    from dew.nn.attention_masks import KeyBits
+
+    q = jnp.zeros((2, 128, 2, 64))
+    valid = jax.device_put(np.arange(128) < 2)
+    values = jnp.broadcast_to(jnp.arange(128, dtype=q.dtype)[None, :, None, None], q.shape)
+    words = jnp.broadcast_to(jnp.array([-3, -2], jnp.int32)[:, None, None], (2, 4, 128))
+
+    def attend(query, value, keys=valid, bits=None, *, implementation="tpu"):
+        out = scaled_dot_product_attention(query, query, value, implementation=implementation,
+                                           key_valid=keys, key_runs=bits, causal=True, softcap=1.0)
+        return out.sum(), out
+
+    derivative = jax.value_and_grad(attend, argnums=1, has_aux=True)
+    with jax.transfer_guard_device_to_host("disallow"):
+        # The closed array must survive tracing. Pass it as an operand at lowering too.
+        jax.make_jaxpr(attend)(q, values)
+        (_, actual), grad = jax.jit(derivative)(q, values, valid, KeyBits(words))
+    (_, expected), pull = derivative(q, values, valid, KeyBits(words), implementation="reference")
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(grad, pull)
 
 
 @on_tpu
@@ -146,21 +203,18 @@ def test_splash_is_on_par_on_a_tpu(case, dtype):
     (jnp.bfloat16, 128, True), (jnp.float32, 128, True), (jnp.float32, 256, False),
     (jnp.bfloat16, 256, True)], ids=["bf16-softcap", "fp32-softcap", "fp32-256", "bf16-256-softcap"])
 def test_splash_compiles_within_a_tpus_scoped_vmem(dtype, width, softcap):
-    """Splash forward and backward over 2048 tokens fit within TPU scoped VMEM."""
-    query, key, value = qkv((1, 2048, 2, width), dtype)
-    found = value_and_grads("tpu", query, key, value, causal=True, **({"softcap": 30.0} if softcap else {}))
+    found = value_and_grads("tpu", *qkv((1, 2048, 2, width), dtype), causal=True,
+                            softcap=30.0 if softcap else None)
     assert all(np.isfinite(array).all() for array in found)
 
 
 @on_tpu
 def test_the_attention_kernels_matrix_holds_on_this_tpu():
-    """TPU tier attention-kernels check-1 matrix."""
     run_cells(cells_of(kernels_matrix.a_kernels_training_step_is_on_par))
 
 
 @on_tpu
 def test_the_decode_matrix_holds_on_this_tpu():
-    """TPU tier decode check-1 matrix."""
     run_cells(cells_of(decode_matrix.a_decode_step_is_on_par))
 
 
@@ -168,7 +222,6 @@ def test_the_decode_matrix_holds_on_this_tpu():
 @pytest.mark.parametrize(("width", "precision"), [(64, None), (128, "highest")],
                          ids=["default-64", "highest-128"])
 def test_a_paged_decode_step_on_this_tpu_falls_back_where_jaxs_kernel_refuses(width, precision):
-    """TPU paged decode matches compact reference and falls back cleanly where Pallas paged refuses."""
     from decode_matrix import assert_paged_decode_on_par
 
     from dew.nn.backbones.causal_transformer import CausalTransformer

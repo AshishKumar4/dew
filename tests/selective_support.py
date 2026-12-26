@@ -24,9 +24,9 @@ def selective_draw(seed: int, case: str) -> dict[str, np.ndarray]:
 def stepwise(x, dt, A, B, C, D, state, starts=None):
     """The selective scan a token at a time, `mamba_selective_state_update` (modeling_mamba.py:129-172) from
     `state`, the state zeroed entering each document's first token where `starts` marks them, its readout
-    summed pairwise over the states as `recurrence_algebra.selective_read` defines it: the selective scans'
-    token oracle (test_mamba's, test_selective_template's), whose readout order sets a cancelling one's
-    rounding near float32's largest."""
+    summed pairwise over the states: the selective scans' token oracle (test_mamba's,
+    test_selective_template's), whose readout order sets a cancelling one's rounding near float32's
+    largest."""
     # One token a step of a `lax.scan`, each step the loop's arithmetic, compiled once a step where a Python
     # loop unrolled every order of its tokens (row 9511); the state in the steps' type as the first step's
     # update promotes it.

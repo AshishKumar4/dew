@@ -1,7 +1,7 @@
 """An int32 table's layout declared once: a `NamedTuple` of its columns, its writer stacking a record in that
 order (`packed`) and its readers taking a row as the record (`unpacked`) or a field's column by name
 (`column`), so no writer or reader states a column's position. The recurrence's descriptors
-(`chunked_launch.Span`, `ChunkSpan`, the template's `mainloop.Walked`) and the GEMM's tile groups read it."""
+(`chunked_launch.Span`, `ChunkSpan`) and the GEMM's tile groups read it."""
 
 from collections.abc import Callable
 from typing import NamedTuple

@@ -14,7 +14,7 @@ import functools
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels import bits, generation
+from dew.nn.kernels import bits, formats, generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.mx_quantize import QuantizeCase, e4m3, launched, rime_quantized, supports, takes_launch
 from dew.nn.kernels.selection import Kernel, Op
@@ -54,12 +54,11 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, live: jax.Array 
     `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
     `[..., depth, rows / 16]`, by `coded`'s rule. `live`, an int32 scalar: each matrix's rows (the last axis
     but one) from it on read as zeros, every row read where None. `tiled`, the scales stored in their
-    block-scale tiles (`mosaic_sm100.scales_tiled`'s shape) as the products read them. With `slices`, each
+    block-scale tiles (`formats.scales_tiled`'s shape) as the products read them. With `slices`, each
     block's residual terms (`bits.nvfp4_slices`), a launch a term coding what the terms before it left, the
     codes and scales of each requested term beside one another in each block (`_interleaved`, as
     `formats.NvFp4Block.quantized` lays them; one launch reading the source once for every term is Rime's to
     come); their scales land at the same indices as the codes."""
-    from dew.nn.kernels.templates import mosaic_sm100
 
     accurate = generation.numerics().forms == "accurate"
 
@@ -76,7 +75,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, live: jax.Array 
     codes, scales = (_interleaved(each, per)
                      for each, per in zip(zip(*terms, strict=True), (NVFP4.depth // 2, 1), strict=True))
     scales = jax.lax.bitcast_convert_type(scales, NVFP4.scale)
-    return codes, mosaic_sm100.scales_tiled(scales) if tiled else scales
+    return codes, formats.scales_tiled(scales) if tiled else scales
 
 
 def _interleaved(terms: tuple[jax.Array, ...], per: int) -> jax.Array:

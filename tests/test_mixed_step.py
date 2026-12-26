@@ -449,13 +449,16 @@ launches are nearly all the test's time."""
 @pytest.mark.parametrize("kind", list(FUSED))
 def test_a_mixed_calls_decoding_rows_run_the_token_kernel_their_own_decode_call_runs(kind, fed):
     """A server's mixed call (`ADMITTED`) over layers whose decode token is one launch (`delta_decode`'s
-    fused kernel, interpreted off a GPU), the decoding row's one token or a speculative block's three of
+    fused kernel, Rime's staged step, at an H100 assumed off a GPU, where its launch lowers to its
+    composite's meaning), the decoding row's one token or a speculative block's three of
     which it keeps two: its rows run that kernel as their own decode call does, once a layer whatever they
     feed, a block's state folded from its tokens' steps as it commits, beside the pieces' prefill; and the
     step's logits, every state it leaves and the next step's logits are check 1's against the separate
     calls, the truth those calls in float64: each kind writes its state by its own rule, its single token's
     as well as its block's (row 19836)."""
     from arm_forms import dew_path
+    from delta_decode_matrix import REFERENCES
+    from generation_support import interprets
     from model_support import float64_twin
     from reference_error import assert_as_exact
 
@@ -477,7 +480,9 @@ def test_a_mixed_calls_decoding_rows_run_the_token_kernel_their_own_decode_call_
         with generation.chosen(delta_decode="xla"):
             return separate(float64_twin(model))(*operands)
 
-    with generation.chosen(delta_decode="fused"):
+    # The other choices a token reaches at their references, as the decode matrix's cells run them.
+    with generation.assumed("sm90" if interprets() else None), generation.chosen(delta_decode="fused",
+                                                                                **REFERENCES):
         found = token_kernels(mixed)
         assert set(found) == {"fused"} and found == token_kernels(separate), found
         assert_as_exact(jax.jit(mixed(model)), dew_path(jax.jit(separate(model))), draw,

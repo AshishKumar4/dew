@@ -7,9 +7,8 @@
 documents each its own (`Sequences`, fla's `cu_seqlens`, `chunk_indices` and `chunk_offsets`), a
 chunk's place and its masked loads and stores, the tiles a launch takes (`Tiles`, `_Launch`), and a forked
 call's documents, each token's part in their walk (`Forked.tokens`) and their place on a packed call's
-chunks (`ForkedChunks`). The recurrence template's stages
-(`dew.nn.kernels.recurrence`), the ported kernels (`fla_gdn`, `fla_kda`, `mamba_ssd`) and the portable walk
-read them alike.
+chunks (`ForkedChunks`). The ported kernels (`fla_gdn`, `fla_kda`, `mamba_ssd`), Rime's chunked launches
+(`rime_delta`) and the portable walk read them alike.
 """
 
 import dataclasses
@@ -223,16 +222,6 @@ def slots(spans: Sequences, batch: int, length: int, chunk: int = 64) -> int:
     packed, whose sequences take more chunks than the rows' own."""
     packed = spans.chunks.shape[0] != batch * -(-length // chunk)
     return _passing(batch, length, chunk, packed) + batch + packed
-
-
-def packed_sequences(starts, firsts, bound: int, *, chunk: int) -> Sequences:
-    """The spans (`sequences`) of a packed call's documents, `starts` `[B, T]` each one's first token,
-    `firsts` `[B, D]` where given, at most `bound` a row: the one form a packed call's chunks
-    (`templates.recurrence.chunk_forward`) and a forked call's (`ForkedChunks.of`) take."""
-    from dew.nn.inputs import cu_seqlens
-
-    batch, length = starts.shape
-    return sequences(batch, length, cu_seqlens(starts, batch * (bound + 1), firsts), chunk=chunk)
 
 
 def entry_terms(key, value, weight, *, values_first: bool = False) -> list[tuple]:
@@ -481,6 +470,12 @@ def _span(span_ref, length: int, chunk: int, aligned: bool) -> Span:
     return span._replace(takes=span.takes == 1, gives=span.gives == 1)
 
 
+TURN_LOAD_SCALE = 4.0
+"""The power of two a turned forked load carries out until each consumer applies its decay: scaled by `1 / 4`
+before it rotates, two slots and any entry write stay within fp32 (`<= (2 sqrt(2) + 1) / 4 * FLT_MAX`), and
+each chunk's decay times `4` restores the exact value, unturned calls untouched."""
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class Forked:
@@ -491,7 +486,7 @@ class Forked:
     own), the second slot each document adds to the one it enters, where the call gives them (`adds` `[B, D]`,
     `Chunk.adds`), and where a turned call gives it, the rotation `(cos, sin)` `[B, D, Hv, A]` each document
     turns the memory it takes up by as its walk loads it, its first `A` key pairs (`turning`,
-    `templates.recurrence.turned`: minus the document's own turns)."""
+    `recurrence_turned`: minus the document's own turns)."""
 
     firsts: jax.Array
     loads: jax.Array
@@ -605,6 +600,14 @@ class Forked:
         return jnp.max(jnp.sum(marks, axis=(-2, -1)))
 
 
+def first_tokens(firsts, length: int) -> jax.Array:
+    """Each document's first token `[B, length]` bool of its first slots `firsts` `[B, D]` (one past a row's
+    last, none), placed as `firsts`' rows are."""
+    firsts = jnp.asarray(firsts, jnp.int32)
+    return scatter_rows(rows_like(jnp.zeros((firsts.shape[0], length), bool), firsts), firsts,
+                        jnp.ones_like(firsts, bool))
+
+
 def place_tokens(x, slots, length):
     """Place each row's tokens at its distinct slots. Unused slots hold zero."""
     base = placed_like(jnp.zeros((x.shape[0], length, *x.shape[2:]), x.dtype), x)
@@ -619,7 +622,7 @@ def take_tokens(x, slots):
 @dataclasses.dataclass(frozen=True)
 class AlignedDocuments:
     """A forked call's documents laid from chunks' edges (`Forked`; the turned recurrence's adjoint's walk,
-    `templates.recurrence.turned`, where Mamba-1's portable scan walks its documents in place): each
+    `recurrence_turned`, where Mamba-1's portable scan walks its documents in place): each
     document's tokens moved past the tokens before it to the next multiple of the chunk, the slots between
     tokens zero (leaving the memory as it was), so a walk takes up each document's memory at its first
     chunk's edge and leaves its final at its last chunk's. At most `chunk - 1` slots a document, against a
@@ -688,87 +691,6 @@ class AlignedDocuments:
 
     def unlaid(self, out):
         return take_tokens(out, self.slots)
-
-
-@dataclasses.dataclass(frozen=True)
-class ForkedChunks:
-    """A forked call's documents on the chunks a packed call's are laid on (`sequences` over its documents'
-    spans, fla's `chunk_indices`: each document from a chunk's edge, `ceil(B * S / C) + N` chunks), each row
-    walking its documents' chunks in turn: the table slot each chunk takes its memory up from (`loads` `[NC]`,
-    `Chunk.loads`' one-based, zero a zero memory; -1 but at a document's first chunk), the stored slot it
-    leaves its memory in (`stores` `[NC]`, zero but at a storing document's last chunk), the document a first
-    chunk begins (`taken` `[NC]`, `row * D + d`; -1 elsewhere), which its entry write reads, and the row each
-    chunk walks (`rows` `[NC]`; the last row's past every row's chunks)."""
-
-    loads: jax.Array
-    stores: jax.Array
-    taken: jax.Array
-    rows: jax.Array
-
-    @classmethod
-    def of(cls, forked: Forked, starts, chunk: int) -> "ForkedChunks":
-        """Place each document on the same chunk boundaries as the packed walk."""
-        batch = starts.shape[0]
-        spans = packed_sequences(starts, forked.firsts, forked.loads.shape[1], chunk=chunk)
-        span = unpacked(Span, lambda i: jnp.asarray(spans.spans)[:, i])
-        count = spans.chunks.shape[0]
-        live = span.tokens > 0
-        sizes = -(-span.tokens // chunk)
-        firsts = jnp.cumsum(sizes) - sizes
-        # Each sequence's document: the sequences are each row's documents in turn (`cu_seqlens`' order).
-        number = jnp.arange(span.first.shape[0], dtype=jnp.int32)
-        opening = jax.ops.segment_min(jnp.where(live, number, number.shape[0]), span.memory,
-                                      num_segments=batch)
-        documents = forked.loads.shape[1]
-        document = jnp.clip(number - opening[jnp.clip(span.memory, 0, batch - 1)], 0, documents - 1)
-        row = jnp.clip(span.memory, 0, batch - 1)
-        drop = jnp.where(live, 0, count)
-        loads = jnp.full((count,), -1, jnp.int32).at[firsts + drop].set(
-            jnp.asarray(forked.loads, jnp.int32)[row, document], mode="drop")
-        stores = jnp.zeros((count,), jnp.int32).at[firsts + sizes - 1 + drop].set(
-            jnp.asarray(forked.stores, jnp.int32)[row, document], mode="drop")
-        taken = jnp.full((count,), -1, jnp.int32).at[firsts + drop].set(row * documents + document,
-                                                                         mode="drop")
-        # Each chunk's row: its sequence's, a sequence's chunks following its first.
-        owner = jnp.clip(jnp.searchsorted(firsts + sizes, jnp.arange(count), side="right"), 0,
-                         row.shape[0] - 1)
-        return cls(loads, stores, taken, row[owner])
-
-    def turning(self, forked: Forked):
-        """Each chunk's load rotation (`Forked.turning`), the document it takes up's, a unit turn for none:
-        `(cos, sin)` `[NC, Hv, A]`; None where the call gives none."""
-        if forked.turning is None:
-            return None
-        live = (self.taken >= 0)[:, None, None]
-        taken = jnp.maximum(self.taken, 0)
-        cos, sin = (part.reshape(-1, *part.shape[2:])[taken] for part in forked.turning)
-        return jnp.where(live, cos, 1.0), jnp.where(live, sin, 0.0)
-    def added(self, forked: Forked) -> jax.Array | None:
-        """Each chunk's added slot (`recurrence_chunk.Chunk.adds`), the document it takes up's, zero for none:
-        `[NC]`; None where the call adds none."""
-        if forked.adds is None:
-            return None
-        return jnp.where(self.taken >= 0, jnp.asarray(forked.adds, jnp.int32).reshape(-1)[
-            jnp.maximum(self.taken, 0)], 0)
-
-    def entries(self, forked: Forked):
-        """Each chunk's entry write (`recurrence_chunk.Chunk.entry_key`), the document it takes up's, zero for
-        none: `[NC, Hv, Dk, Dv]` summed over its terms and weighed; None where the call gives none. A chunk's
-        own, formed once a chunk."""
-        if forked.entry is None:
-            return None
-        # Each row's documents flat, by their count: a write of no terms leaves `-1` nothing to infer.
-        key, value, weight = _flat(*forked.entry)
-        taken = jnp.maximum(self.taken, 0)
-        key, value, weight = (x[taken] for x in (key, value, weight))
-        group = value.shape[-2] // key.shape[-2]
-        if group > 1:
-            key = jnp.repeat(key, group, axis=-2)
-        # The weight inside the contraction, so its gradient is one too (`dot_general`'s accumulation), not
-        # an elementwise product summed after: summed after, the SSD port's weight gradient took on more
-        # error than each document alone takes from float64.
-        weighed = jnp.where((self.taken >= 0)[:, None], weight, 0)
-        return entry_write(jnp.moveaxis(key, 1, 2), jnp.moveaxis(value, 1, 2), weighed[..., None, None])
 
 
 Cumulation = Literal["fp32", "float64", "compensated", "reverse"]
@@ -840,7 +762,7 @@ class ChunkLocalCumsum(_Launch):
     PICKS = _picks(Tiles(0, 0, 2, 1))
 
     def _fwd(self, g: jax.Array, chunk_spans: jax.Array, sequence_spans: jax.Array, *, chunk: int,
-             scale: float | None, interpret: bool, config: Tiles, form: Cumulation = "float64",
+             scale: float | None, interpret: bool, config: Tiles, form: Cumulation = "fp32",
              return_residuals: bool = False):
         spans = Sequences(chunk_spans, sequence_spans)
         batch, length, heads, *columns = (int(size) for size in g.shape)

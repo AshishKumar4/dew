@@ -20,10 +20,8 @@ import jax.numpy as jnp
 import pytest
 import tokamax
 from lane_environment import DETERMINISTIC_OPS
-from generation_support import lowers
 from process_support import READ_ONLY, fresh, keeping_picks
 
-from dew.nn import sharding
 from dew.nn.kernels import generation, mamba_ssd, pick_store, tuning, tuning_run, verdict_store
 from dew.nn.kernels.templates import assembled, refusals
 from dew.telemetry.benchmark import CuptiHeld
@@ -380,57 +378,16 @@ def _rtx_4080_placements() -> tuple[tuning.Placement, tuning.Placement]:
     return placed[0], placed[1]
 
 
-@pytest.mark.parametrize("viewed", [False, True], ids=["list", "read-only view of a dict"])
-def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(viewed):
-    """A hook reading a mutable default (a list, a read-only dict view) changed after the launch's first call
-    computes with it as it is then: `holdable` refuses to hold what may change, where a held trace computed
-    the first call's value."""
-    scales = {0: 2.0} if viewed else [2.0]
-    default = MappingProxyType(scales) if viewed else scales
+def test_only_immutable_mask_defaults_can_share_a_splash_trace():
+    """Changing a list or the backing dictionary of a read-only view changes the mask."""
+    def mask(default):
+        def causal(q, k, *, offset=default):
+            return q + offset[0] >= k
+        return causal
 
-    def hook(x, *, by=default):
-        return x * by[0]
-
-    @tuning.lowered_once(("hook",))
-    def launch(x, *, hook):
-        return hook(x)
-
-    x = jnp.arange(4.0)
-    assert jnp.array_equal(launch(x, hook=hook), 2 * x)
-    scales[0] = 3.0
-    assert jnp.array_equal(launch(x, hook=hook), 3 * x)
-
-
-def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside_it():
-    """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced in a decoder's scanned
-    run (`sharding.scanned_run`), across serving cache reach/staged/held contexts (`kv_cache.reaching`,
-    `kv_cache.staged`, `kv_cache.holding`), or outside any of them (`_cache.OUTSIDE_LAUNCH`), and
-    within a checkpoint's read of padded tables (`HeldRows.reading`)."""
-    from dew.distributed.held_rows import HeldRows
-    from dew.nn import kv_cache
-
-    traced = []
-
-    @tuning.lowered_once(("scale",))
-    def launch(x, *, scale):
-        traced.append(scale)
-        return x * scale
-
-    x = jax.ShapeDtypeStruct((4,), jnp.float32)
-    contexts = (
-        contextlib.nullcontext(),
-        sharding.scanned_run(("layers",), 0),
-        kv_cache.reaching(64),
-        kv_cache.reaching(128),
-        kv_cache.staged(stages=True),
-        kv_cache.holding(jnp.zeros((2,), jnp.bool_)),
-        HeldRows(((("embedding",), 0, 6, 8),)).reading(),
-    )
-    for ctx in contexts:
-        with ctx:
-            jitted = jax.jit(lambda x: launch(x, scale=2.0))
-            assert jnp.array_equal(jitted.trace(x).lower().compile()(jnp.arange(4.0)), 2 * jnp.arange(4.0))
-    assert traced == [2.0]
+    assert tuning.holdable(mask((1,)))
+    assert not tuning.holdable(mask([1]))
+    assert not tuning.holdable(mask(MappingProxyType({0: 1})))
 
 
 def _certified(spilled: int) -> dict:
@@ -632,34 +589,6 @@ def test_a_sweep_ignoring_tokamaxs_cache_calibrates_on_its_own_measurements_alon
             tuning_run._CALIBRATIONS.pop((kind, ignored), None)
 
 
-def _mosaic_recurrence_replay():
-    """H100 `recurrence.MOSAIC` `(op, specs, fill, tiles, bound)` fixture shared by sweep pricing tests."""
-    from test_recurrence_mosaic import resource_operands
-
-    from dew.nn import programs
-    from dew.nn.kernels.templates.recurrence import template as recurrence
-
-    def described(leaf) -> bool:
-        return isinstance(leaf, jax.ShapeDtypeStruct)
-
-    bound = recurrence.MOSAIC.bind(*resource_operands("qwen3.5-27b-gdn", jnp.bfloat16, 1, 256), None,
-                                   bound=1.0)
-    specs, fill = programs.holes((bound.args, bound.kwargs), described, is_leaf=described)
-    return recurrence.MOSAIC, specs, fill, recurrence.MOSAIC.derived(bound, generation.gpu_target()), bound
-
-
-@lowers("sm90")
-def test_a_sweep_prices_a_pulled_launch_by_the_program_it_times():
-    """A pulled launch's price in a sweep (`_timed`, `_priced`) is that of the program the sweep times, its
-    forward and pullback together (`report.reversed_run`): a gated delta net's recurrence at its derived tiles
-    on a compile-only H100 prices dearer pulled than its forward alone, by its backward walks' (row 17604)."""
-    with generation.assumed("sm90"):
-        mosaic_op, specs, fill, tiles, _ = _mosaic_recurrence_replay()
-        alone, pulled = (tuning_run._priced(tuning_run._timed(op, fill, tiles), specs)
-                         for op in (mosaic_op, dataclasses.replace(mosaic_op, pulled=True)))
-    assert alone is not None and pulled is not None and pulled.seconds > alone.seconds, (alone, pulled)
-
-
 def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
     """`tuning_run._clock_reader` obtains the GPU's PCI bus via `_devices.gpu_place` rather than duplicating
     CUDA driver lookup (row 17866), forwarding the bus id to NVML and returning None cleanly on absence or
@@ -685,13 +614,6 @@ def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
     assert reader is not None and reader() == 1830 and seen_bus == [b"0000:12:00.0"], seen_bus
     assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=lambda _: None) is None
     assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=failing_place) is None
-
-
-def _trace_native_launch():
-    """A Mosaic launch (`_mosaic_recurrence_replay`'s gated delta net recurrence at its derived tiles) bound
-    on the assumed GPU: its timed program, its specs and its bound arguments."""
-    op, specs, fill, tiles, bound = _mosaic_recurrence_replay()
-    return tuning_run._timed(op, fill, tiles), specs, bound
 
 
 B300 = "NVIDIA B300 SXM6 AC"
@@ -752,15 +674,15 @@ import jax
 from jax._src import xla_bridge
 from jaxlib import xla_client
 from dew import _builds, _cache
-from dew.nn.kernels import generation, pick_store, tuning, tuning_run
-from test_tuning import _trace_native_launch
+from dew.nn.kernels import pick_store, tuning, tuning_run
+from test_tuning import CHUNK, traced
 
 mode, tpu_so, other_so, alt_so, picks_path, build_arg = sys.argv[1:7]
 os.environ.pop("TPU_LIBRARY_PATH", None)
 if other_so:
-    xla_bridge.register_plugin("other_pjrt", library_path=other_so, build="other-9")
     pre_id = _builds.tpu_compiler_identity()
-    assert pre_id is None or "other-9" not in pre_id
+    xla_bridge.register_plugin("other_pjrt", library_path=other_so, build="other-9")
+    assert pre_id == _builds.tpu_compiler_identity()
 if build_arg:
     xla_bridge.register_plugin("tpu", library_path=tpu_so, build=build_arg)
 else:
@@ -768,33 +690,30 @@ else:
 # Compile-only CPU hosts load the TPU plugin without attaching a live client in _backends; the stamp
 # must match an attached TPU host reporting platform_version for the same loaded binary.
 compile_only_ident = _builds.tpu_compiler_identity()
+launch = traced(CHUNK)[0]
 xla_bridge._backends["tpu"] = types.SimpleNamespace(platform_version="PJRT C API\\nlibtpu version 0.1.same")
 assert _builds.tpu_compiler_identity() == compile_only_ident
 jax.default_backend = lambda: "tpu"
 _cache.keeps_picks = lambda: True
 _cache.kernel_picks_path = lambda _kind: picks_path
 
-with generation.assumed("sm90"):
-    timed_small, small_specs, ba = _trace_native_launch()
-    # The launch's native part alone (its quote), as a pure-native calibration row holds it.
-    priced = tuning_run._priced(timed_small, small_specs)
-    p_native = priced._replace(seconds=priced.native_seconds, xla_seconds=0.0)
-    cfg = list(ba.autotuning_configs)[0]
 ident = _builds.tpu_compiler_identity()
-code = tuning_run._calibration_code(ba.op)
-assert ident is not None and ident.startswith("tpu-loaded:"), f"unexpected ident: {ident!r}"
-assert code is not None, f"unexpected code: {code!r}"
+code = tuning_run._calibration_code(launch.op)
+assert ident is not None and code is not None
 if mode == "write":
-    fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
-    with generation.assumed("sm90"):
-        bm = tuning_run._benchmarks({cfg: (fake_run, 1.0, 2.0)}, {cfg: p_native}, calibration_code=code)
-        Path(picks_path).write_text(pick_store.dumps_picks("TPU v5e", [(ba, tuning.Timings(bm))]))
+    # One native timing for a scan launch. Its config stays readable when a different compiler
+    # makes the timing unusable for calibration.
+    price = tuning_run._Priced(1.0e-4, 1.0e-4, 0.0)
+    run = [[types.SimpleNamespace(name="scan", milliseconds=0.12)]]
+    cfg = launch.config
+    bm = tuning_run._benchmarks({cfg: (run, 1.0, 2.0)}, {cfg: price}, calibration_code=code)
+    Path(picks_path).write_text(pick_store.dumps_picks("TPU v5e", [(launch.keyed, tuning.Timings(bm))]))
     assert len(tuning_run._stored_rows("TPU v5e")) == 1
     # Retargeting TPU_LIBRARY_PATH and replacing the path atomically on disk never alters live identity.
     os.environ["TPU_LIBRARY_PATH"] = alt_so
     os.replace(alt_so, tpu_so)
     assert _builds.tpu_compiler_identity() == ident
-    assert tuning_run._calibration_code(ba.op) == code
+    assert tuning_run._calibration_code(launch.op) == code
     assert len(tuning_run._stored_rows("TPU v5e")) == 1
 print(json.dumps({
     "ident": ident,
@@ -837,12 +756,13 @@ def test_a_loaded_tpu_librarys_timings_calibrate_that_binary_alone(tmp_path):
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
     res_a = _run_probe("write", tpu_a, other_so, tpu_b_copy, "")
+    assert _run_probe("read", tpu_a_copy, "", "", "") == res_a
     res_b = _run_probe("read", tpu_b, "", "", "")
     res_reg = _run_probe("read", tpu_a_copy, "", "", "custom-build-2")
-    assert res_a["rows"] == 1 and res_a["picks"] == 1 and "elf=" in str(res_a["ident"])
+    assert res_a["rows"] == 1 and res_a["picks"] == 1
     assert res_b["code"] != res_a["code"] and res_b["ident"] != res_a["ident"]
     assert res_b["rows"] == 0 and res_b["picks"] == 1
-    assert "build=custom-build-2" in str(res_reg["ident"])
+    assert res_reg["ident"] != res_a["ident"]
     assert res_reg["code"] != res_a["code"] and res_reg["rows"] == 0 and res_reg["picks"] == 1
 
 

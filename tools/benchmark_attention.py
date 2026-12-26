@@ -1,63 +1,47 @@
 #!/usr/bin/env python3
-"""Time the attention kernel alone, one implementation at a time.
+"""Time Rime against one supported attention reference on the same inputs.
 
-`tools/benchmark_step.py` is the arbiter of what gets adopted: an
-optimization counts only when the full training step is faster. This tool is
-the cheaper question under that one, and the reason a candidate step change
-is worth measuring at all: which kernel wins at this shape, forward-only and
-forward+backward.
-
-Six of the paths are the kernels Dew's attention selector names
-(`attention_kernels.ATTENTION`), each timed through the production entry,
-`scaled_dot_product_attention`: flash, from the dew_flash_attn wheel
-(FlashAttention-3 on Hopper, FlashAttention-2 on sm8x and sm120); triton,
-tokamax's Pallas-Triton kernel behind Dew's adapter, which refuses what that
-adapter refuses (windows, softcap, sinks); cudnn; tpu; xla; and the reference
-einsum. Two are upstream arms called directly: `jax_cudnn`,
-`jax.nn.dot_product_attention`'s cuDNN call, which takes heads wider than
-Dew's cudnn path does, over the call's window and refusing a softcap it has no
-form for, and `tokamax_triton`, `tokamax.dot_product_attention`'s
-Triton kernel with its own window and softcap. Batch and head counts are picked so every
-implementation sees the same token x head count, which is the fair
-comparison at a fixed sequence length; `--batch-size` and `--heads` fix a
-model's own shape instead.
+The vendor arm asks the production selector about the available FlashAttention
+and cuDNN kernels. The output identifies which one ran. Explicit implementations
+remain available for diagnostics. Use --reference-error for an fp32 accuracy check.
 
 Usage:
-    python tools/benchmark_attention.py
-    python tools/benchmark_attention.py --implementations cudnn xla \\
-        --sequence-lengths 4096 --head-dims 128
-    python tools/benchmark_attention.py --implementations xla tokamax_triton \\
-        --head-dims 256 --kv-groups 2 --causal True --reference-error \\
-        --triton-device-kind "NVIDIA GeForce RTX 4090"
+    python tools/benchmark_attention.py --sequence-lengths 4096 --head-dims 128
+    python tools/benchmark_attention.py --implementations rime flash --kv-groups 4
 """
 
 import contextlib
 import dataclasses
+import itertools
 import json
 import os
 import statistics
 import sys
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, get_args
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import tokamax
 import tyro
 
+from dew.nn.attention import AttentionImpl, attention_case
 from dew.nn.attention_kernels import ATTENTION
+from dew.nn.flops import attention_flops
+from dew.nn.kernels import generation
 from dew.nn.kernels.options import program
-from dew.telemetry.benchmark import largest_difference, samples
+from dew.nn.kernels.selection import KernelRefused, Unlowerable
+from dew.nn.kernels.targets import capability
+from dew.nn.visibility import window_sides
+from dew.telemetry.benchmark import _program_of, largest_difference, samples
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import peak_memory
 
-IMPLEMENTATIONS = (*(kernel.name for kernel in ATTENTION.kernels), 'jax_cudnn', 'tokamax_triton')
-"""Dew's attention kernels as the selector names them, each through the production entry, then two
-upstream arms called directly: jax.nn's cuDNN call and tokamax's Triton kernel."""
-# B chosen so batch * sequence * heads is constant across the sequence sweep:
-# 512k query tokens at every row, so a slower row is a slower kernel, not a
-# smaller one.
+UPSTREAM = ("jax_cudnn", "tokamax_triton")
+IMPLEMENTATIONS = (*(k.name for k in ATTENTION.kernels if k.name in get_args(AttentionImpl)),
+                   "vendor", *UPSTREAM)
 TOKEN_HEAD_BUDGET = 2 ** 19
 
 
@@ -67,7 +51,7 @@ class BenchmarkConfig:
 
     sequence_lengths: tuple[int, ...] = (256, 1024, 4096)
     head_dims: tuple[int, ...] = (64, 128)
-    implementations: tuple[str, ...] = ('reference', 'xla', 'cudnn')
+    implementations: tuple[str, ...] = ("rime", "vendor")
     causal: tuple[bool, ...] = (False, True)
     kv_groups: int = 1
     """Query heads per key/value head; 1 is multi-head attention."""
@@ -127,32 +111,37 @@ def decision_runs(batch: int, seq: int, options: int):
 
 def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sinks=None, dtype=None,
                  block_groups=None, runs=None):
-    from dew.nn.attention import attention_implementation, scaled_dot_product_attention
+    from dew.nn.attention import attention_implementation, scaled_dot_product_attention, widen_value_heads
     from dew.nn.local_attention import local_attention
     window, softcap = config.sliding_window, config.softcap
-    if sinks is not None and implementation in ('jax_cudnn', 'tokamax_triton'):
-        raise ValueError(f"{implementation} takes no attention sinks")
-    if block_groups is not None and implementation in ('jax_cudnn', 'tokamax_triton'):
-        raise ValueError(f"{implementation} takes no block groups")
-    if runs is not None and implementation in ('jax_cudnn', 'tokamax_triton'):
-        raise ValueError(f"{implementation} takes no key runs")
-    if softcap is not None and implementation == 'jax_cudnn':
-        raise ValueError("jax_cudnn takes no softcap")
+    local = None if window is None else window_sides(causal, window)
+    if implementation in UPSTREAM:
+        for feature, operand in (("sinks", sinks), ("block groups", block_groups), ("key runs", runs)):
+            if operand is not None:
+                raise NotImplementedError(f"{implementation} takes no {feature}")
     if implementation == 'jax_cudnn':
-        # jax.nn's own cuDNN call, which takes heads wider than Dew's cudnn path does, over the call's window:
-        # a causal one's w most recent keys, else the keys within w - 1 of the query on either side.
-        local = None if window is None else (window - 1, 0 if causal else window - 1)
-        return lambda q, k, v: jax.nn.dot_product_attention(q, k, v, is_causal=causal,
-                                                            local_window_size=local, implementation='cudnn')
+        if softcap is not None:
+            raise NotImplementedError("jax_cudnn takes no softcap")
+        if local is not None and local[1]:
+            raise NotImplementedError("jax_cudnn takes only a left window")
+
+        def upstream(q, k, v):
+            if v.shape[-1] > q.shape[-1]:
+                raise NotImplementedError("jax_cudnn cannot represent values wider than the query")
+            padded = widen_value_heads(q, v) if v.shape[-1] < q.shape[-1] else v
+            y = jax.nn.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
+                                             implementation="cudnn")
+            return y[..., :v.shape[-1]]
+
+        return upstream
     if implementation == 'tokamax_triton':
-        local = None if window is None else (window - 1, 0)
         return lambda q, k, v: tokamax.dot_product_attention(
             q, k, v, is_causal=causal, local_window_size=local,
             logits_soft_cap=softcap, implementation='triton')
     if causal and window is not None and block_groups is None and runs is None:
         return lambda q, k, v: local_attention(
-            q, k, v, window=window, implementation=attention_implementation(implementation), sinks=sinks, softcap=softcap,
-            dtype=dtype)
+            q, k, v, window=window, implementation=attention_implementation(implementation),
+            sinks=sinks, softcap=softcap, dtype=dtype)
     key_runs, places = (None, None) if runs is None else runs
     return lambda q, k, v: scaled_dot_product_attention(
         q, k, v, implementation=attention_implementation(implementation),
@@ -168,20 +157,45 @@ def lowering_target(implementation: str, config: BenchmarkConfig):
         jax.sharding.AbstractMesh((), (), abstract_device=device))
 
 
-def failure(error: BaseException) -> str:
-    return f"{type(error).__name__}: {str(error).splitlines()[0][:160]}"
+def _vendor_order(facts, config):
+    device = capability(generation.device_generation())
+    # The RTX PRO 6000 prefill grid favors FlashAttention-2 at d64 and d256 and cuDNN at d128.
+    # Training has its own FlashAttention-2 comparison.
+    g4 = ("g4" in generation.gpu_target().aliases and (facts.rows, facts.queries) in ((1, 4096), (2, 8192))
+          and (facts.heads, facts.kv_heads) == (32, 8) and facts.head_dim == facts.value_dim
+          and facts.head_dim in (64, 128, 256) and config.sliding_window is None
+          and not (config.forward_only and facts.head_dim == 128))
+    flash_first = g4 or (device is not None and device[0] in (8, 9))
+    return ("flash", "cudnn") if flash_first else ("cudnn", "flash")
 
 
-def measure(case: dict, config: BenchmarkConfig) -> dict:
-    """One row: implementation x shape x causality, forward and backward.
+def _vendor(query, key, value, config, causal, sinks, groups, runs):
+    """Filter the measured order by the installed kernels' actual support."""
+    facts = attention_case(query, key, value=value, causal=causal, sliding_window=config.sliding_window,
+                           sinks=sinks, softcap=config.softcap, block_groups=groups, planned=False,
+                           key_runs=None if runs is None else runs[0], named="vendor")
+    reasons = []
+    for name in _vendor_order(facts, config):
+        refusal = ATTENTION.kernel(name).refused(facts, forced=True)
+        if refusal is None:
+            return name, reasons
+        reasons.append(f"{name}: {refusal}")
+    raise NotImplementedError("; ".join(reasons))
 
-    A kernel that cannot serve the shape is a row with served=False and the
-    reason; the row is part of the answer, not an error. jax raises
-    NotImplementedError for a shape its cudnn checks refuse, a
-    JaxRuntimeError when the materialized logits do not fit in memory or a
-    Pallas kernel exceeds the card's shared memory. A forward that runs but a
-    backward that does not is a served row with `backward_reason`.
-    """
+
+def _selected(implementation, kernel, *operands):
+    """Bind the executable while observing the route, then run and time that very invocation."""
+    with generation.routes() as routes:
+        _, call = _program_of(program(kernel), operands)
+    for route in routes:
+        if (route.choice in (generation.Choice.ATTENTION, generation.Choice.DECODE)
+                and route.kernel != implementation):
+            raise NotImplementedError(f"{implementation} handed off to {route.kernel}: {route.refusal}")
+    return call, jax.block_until_ready(call())
+
+
+def _prepare(case: dict, config: BenchmarkConfig) -> tuple[dict, dict]:
+    """Compile one implementation and retain its calls for interleaved timing."""
     seq, head_dim = case['sequence_length'], case['head_dim']
     heads = config.heads or max(1, TOKEN_HEAD_BUDGET // (seq * case['batch_size']))
     if heads % config.kv_groups:
@@ -201,39 +215,46 @@ def measure(case: dict, config: BenchmarkConfig) -> dict:
         block_groups = jnp.broadcast_to(jnp.where(run % 2 == 1, run, -1).astype(jnp.int32), (batch, seq))
     runs = None if config.options is None else decision_runs(batch, seq, config.options)
     causal = case['causal']
-    row = {**case, 'heads': heads, 'kv_heads': heads // config.kv_groups}
-
-    with lowering_target(case['implementation'], config):
+    row = {**case, "heads": heads, "kv_heads": heads // config.kv_groups,
+           "device": jax.devices()[0].device_kind, "generation": generation.device_generation(),
+           "value_dim": value_dim, "dtype": str(q.dtype),
+           "peak_flops_per_second": generation.gpu_target().bf16_peak}
+    calls = {}
+    if config.blocks is None and config.options is None:
+        row["model_flops"] = attention_flops(np.full(batch, seq), heads, head_dim, value_dim,
+                                            causal=causal, window=config.sliding_window)
+    errors = (ImportError, NotImplementedError, KernelRefused, Unlowerable)
+    with lowering_target(case["implementation"], config):
         try:
-            kernel = attention_fn(case['implementation'], config, causal, sinks, block_groups=block_groups,
+            if case["implementation"] == "vendor":
+                row["implementation"], row["unavailable"] = _vendor(
+                    q, k, v, config, causal, sinks, block_groups, runs)
+            kernel = attention_fn(row["implementation"], config, causal, sinks, block_groups=block_groups,
                                   runs=runs)
-            # Dew's arm compiles as a run's program does (`program`: the spill step-down).
-            fn = program(kernel)
-            out = fn(q, k, v)
-            out.block_until_ready()
-        except (ImportError, NotImplementedError, ValueError, jax.errors.JaxRuntimeError) as e:
-            return {**row, 'served': False, 'reason': failure(e)}
+            if row["implementation"] == "jax_cudnn":
+                facts = attention_case(q, k, value=v, causal=causal, sliding_window=config.sliding_window,
+                                       planned=False, named="cudnn")
+                reason = ATTENTION.kernel("cudnn").refused(facts, forced=True)
+                if reason is not None:
+                    raise NotImplementedError(str(reason))
+            forward, out = _selected(row["implementation"], kernel, q, k, v)
+        except errors as error:
+            return {**row, "served": False, "reason": f"{type(error).__name__}: {error}"}, calls
+        row["served"] = True
+        calls["forward"] = forward
 
-        def time_call(callable_, *args):
-            measured = samples(callable_, *args, warmup=config.warmup, repeats=config.steps)
-            return statistics.mean(measured) * 1e3
-
-        row.update(served=True, forward_ms=time_call(fn, q, k, v))
-
-        # The cotangent is an argument: `program` keeps each function it compiled, and a closure over it
-        # would keep every case's (128 to 256 MiB in fp32) until the sweep ended.
         def loss(q, k, v, cotangent):
             return jnp.sum(kernel(q, k, v).astype(jnp.float32) * cotangent)
 
         grads = None
         if not config.forward_only:
-            grad = program(jax.grad(loss, argnums=(0, 1, 2)))
             try:
-                grads = grad(q, k, v, cotangent)
-                jax.block_until_ready(grads)
-                row['forward_backward_ms'] = time_call(grad, q, k, v, cotangent)
-            except (NotImplementedError, jax.errors.JaxRuntimeError) as e:
-                row['backward_reason'] = failure(e)
+                train, grads = _selected(row["implementation"], jax.grad(loss, argnums=(0, 1, 2)),
+                                         q, k, v, cotangent)
+            except errors as error:
+                row["backward_reason"] = f"{type(error).__name__}: {error}"
+            else:
+                calls["forward_backward"] = train
 
     if config.reference_error:
         # The reference einsum in fp32 on the same bf16 values, the number
@@ -247,7 +268,41 @@ def measure(case: dict, config: BenchmarkConfig) -> dict:
                 lambda q, k, v: jnp.sum(reference(q, k, v) * cotangent), argnums=(0, 1, 2)))(q, k, v)
             row['gradient_error'] = largest_difference(grads, expected_grads)
             row['gradient_scale'] = float(max(jnp.max(jnp.abs(g)) for g in expected_grads))
-    return row
+    return row, calls
+
+
+def measure(group: list[dict], config: BenchmarkConfig) -> list[dict]:
+    """Interleave warmed calls, retaining each sample and the paired Rime/reference ratio."""
+    prepared = [_prepare(case, config) for case in group]
+    rng = np.random.default_rng()
+    for phase, multiple in (("forward", 1), ("forward_backward", 3)):
+        live = [(row, calls[phase]) for row, calls in prepared if phase in calls]
+        key = f"{phase}_samples_ms"
+        for row, call in live:
+            samples(call, warmup=config.warmup, repeats=0)
+            row[key] = []
+        for _ in range(config.steps):
+            for index in rng.permutation(len(live)):
+                row, call = live[index]
+                seconds, = samples(call, warmup=0, repeats=1)
+                row[key].append(seconds * 1e3)
+        for row, _ in live:
+            ms = statistics.median(row[key])
+            row[f"{phase}_ms"] = ms
+            if "model_flops" in row:
+                rate = multiple * row["model_flops"] / (ms * 1e-3)
+                row[f"{phase}_tflops"] = rate / 1e12
+                if row["peak_flops_per_second"]:
+                    row[f"{phase}_peak_fraction"] = rate / row["peak_flops_per_second"]
+        vendors = [row for row, _ in live if row["implementation"] in ("flash", "cudnn", "jax_cudnn")]
+        if len(vendors) == 1:
+            reference, = vendors
+            for row, _ in live:
+                if row["implementation"] == "rime":
+                    ratios = [a / b for a, b in zip(row[key], reference[key], strict=True)]
+                    row[f"{phase}_ratio"] = statistics.median(ratios)
+                    row[f"{phase}_reference"] = reference["implementation"]
+    return [row for row, _ in prepared]
 
 
 def cases(config: BenchmarkConfig) -> list[dict]:
@@ -281,8 +336,8 @@ def format_table(rows: list[dict]) -> str:
         block = [r for r in rows
                  if (r['sequence_length'], r['head_dim'], r['causal']) == (seq, head_dim, causal)]
         lines.append("")
-        lines.append(f"S={seq} D={head_dim} causal={causal}, "
-                     f"tokens*heads fixed at {TOKEN_HEAD_BUDGET}")
+        lines.append(f"S={seq} D={head_dim} causal={causal}, B={block[0]['batch_size']} "
+                     f"H={block[0]['heads']}/{block[0]['kv_heads']}")
         for row in sorted(block, key=lambda r: IMPLEMENTATIONS.index(r['implementation'])):
             if not row.get('served'):
                 lines.append(f"{row['implementation']:<11}{'-':>9}{'-':>11}{'-':>10}{'-':>10}   "
@@ -294,6 +349,11 @@ def format_table(rows: list[dict]) -> str:
                      f"{row['forward_error']:.4f}" if 'forward_error' in row else "-",
                      f"{row['gradient_error']:.4f}" if 'gradient_error' in row else "-")
             note = f"   backward: {row['backward_reason'][:60]}" if 'backward_reason' in row else ""
+            for phase in ("forward", "forward_backward"):
+                if f"{phase}_peak_fraction" in row:
+                    note += f"   {phase} {row[f'{phase}_peak_fraction']:.1%} peak"
+                if f"{phase}_ratio" in row:
+                    note += f"   {phase}/{row[f'{phase}_reference']} {row[f'{phase}_ratio']:.3f}x"
             lines.append(f"{row['implementation']:<11}{cells[0]:>9}{cells[1]:>11}"
                          f"{cells[2]:>10}{cells[3]:>10}{note}")
     return "\n".join(lines)
@@ -302,7 +362,7 @@ def format_table(rows: list[dict]) -> str:
 def main(config: BenchmarkConfig) -> list[dict]:
     if config.peak_run is not None:
         # The row's own work alone: its accuracy reference materializes the logits a fused kernel avoids.
-        measure(cases(config)[config.peak_run], dataclasses.replace(config, reference_error=False))
+        _prepare(cases(config)[config.peak_run], dataclasses.replace(config, reference_error=False))
         return []
     # Each row's measured peak, before this process opens a backend, which would hold the device each
     # row's peak process needs.
@@ -310,28 +370,18 @@ def main(config: BenchmarkConfig) -> list[dict]:
              for index in range(len(cases(config)))]
     print(f"Devices: {jax.device_count()} x {jax.devices()[0].device_kind}")
     rows = []
-    for case, peak in zip(cases(config), peaks, strict=True):
-        row = measure(case, config)
-        # A row its kernel did not serve has no program's peak.
-        row["peak_device_bytes"] = peak_memory.max_peak(peak) if row.get("served") else None
-        rows.append(row)
-        label = (f"{row['implementation']} S={row['sequence_length']} "
-                 f"D={row['head_dim']} causal={row['causal']}")
-        if row.get('served'):
-            print(f"{label}: fwd {row['forward_ms']:.3f} ms"
-                  + (f", fwd+bwd {row['forward_backward_ms']:.3f} ms"
-                     if 'forward_backward_ms' in row else "")
-                  + (f", backward failed: {row['backward_reason']}"
-                     if 'backward_reason' in row else ""))
-        else:
-            print(f"{label}: unsupported: {row['reason']}")
+    for _, group in itertools.groupby(cases(config), key=lambda case: (
+            case["sequence_length"], case["head_dim"], case["causal"])):
+        for row in measure(list(group), config):
+            peak = peaks[len(rows)]
+            row["peak_device_bytes"] = peak_memory.max_peak(peak) if row["served"] else None
+            rows.append(row)
+            for reason in row.get("unavailable", ()):
+                print(f"Unavailable vendor implementation: {reason}")
         if config.json_out:
             with open(config.json_out, "w") as handle:
                 json.dump(rows, handle, indent=2)
-    print()
     print(format_table(rows))
-    if config.json_out:
-        print(f"\nWrote {config.json_out}")
     return rows
 
 

@@ -108,23 +108,6 @@ def test_a_switch_over_triton_launches_counts_its_costliest_branch(generation):
     assert counted is not None and (counted.hardware, counted.unsized) == (21, 0), counted
 
 
-def test_a_kernel_is_named_from_its_location_wherever_the_location_nests_the_name():
-    """A Mosaic GPU call's kernel name and launch (`lowered._kernel_name`) from its location's name stack
-    wherever the location nests it: its own, a call site's callee's, a fused location's part (a rewrite
-    that merged operations); a location that carries no name gives none, and the report names the call by
-    its hash."""
-    from jax.extend.mlir import ir
-
-    from dew.nn.kernels import lowered
-
-    with ir.Context():
-        named = ir.Location.name("jit(step)/attention_forward__l0123456789/mpmd_map")
-        source = ir.Location.file("model.py", 1, 1)
-        for location in (named, ir.Location.callsite(named, [source]), ir.Location.fused([source, named])):
-            assert lowered._kernel_name(location) == ("attention_forward", "0123456789")
-        assert lowered._kernel_name(ir.Location.fused([source])) is None
-
-
 def _expert_layer_step(rows: int):
     """An expert layer's loss and its arguments over `rows` tokens, top-2 of 8 experts: its grouped GEMM
     launches' rows are the routed slots, two a token."""
@@ -191,7 +174,7 @@ def _short_conv_step(rows: int):
 
 
 def _selective_step(rows: int):
-    """A bf16 Mamba layer over `[2, rows / 2, 64]`, one channel block of 128 wide, its scan the template's
+    """A bf16 Mamba layer over `[2, rows / 2, 64]`, one channel block of 128 wide, its scan Rime's walk
     (`generation.chosen`): its scan runs per shard of rows, B and C every channel's (`manual_map`)."""
     from dew.nn.mixers.mamba import Mamba
 
@@ -203,7 +186,7 @@ def _selective_step(rows: int):
     from dew.nn.kernels.generation import chosen
 
     def loss(variables, x):
-        with chosen(selective_scan="mosaic_gpu"):
+        with chosen(selective_scan="rime"):
             return jnp.asarray(layer.apply(variables, x)).astype(jnp.float32).sum()
 
     return loss, (variables, x)
@@ -303,33 +286,6 @@ def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
     assert memory is not None and memory.temp_size_in_bytes < rows * width * 4, memory
 
 
-def _mamba1_lowered(generation_name: str, layers: int = 1):
-    """`layers` bf16 Mamba layers of one shape in series, forward and backward, their selective scans the
-    template's where its selector takes the call (`recurrence_selective.SELECTIVE`, the template chosen),
-    lowered for `generation_name` after its launches are settled as the trainer settles a step's
-    (`tuning_run.tune`)."""
-    from dew.nn.kernels import tuning_run
-    from dew.nn.kernels.generation import chosen
-    from dew.nn.mixers.mamba import Mamba
-
-    layer = Mamba(emb_features=64, intermediate_size=256, state_size=16, time_step_rank=8, chunk_size=32,
-                  dtype=jnp.bfloat16)
-    x = jax.ShapeDtypeStruct((2, 128, 64), jnp.bfloat16)
-    variables = jax.eval_shape(lambda: layer.init(jax.random.key(1), jnp.zeros(x.shape, x.dtype)))
-
-    def loss(variables, x):
-        for _ in range(layers):
-            x = layer.apply(variables, x)
-        return jnp.asarray(x).astype(jnp.float32).sum()
-
-    def lower():
-        return jax.jit(jax.value_and_grad(loss)).trace(variables, x).lower(lowering_platforms=('cuda',))
-
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation_name)
-    with assumed(generation_name), jax.sharding.use_abstract_mesh(mesh), chosen(selective_scan="mosaic_gpu"):
-        return tuning_run.tune(lower)
-
-
 def test_a_norm_then_an_activation_lowers_its_reverse_inside_a_steps_gradient():
     """A norm with SiLU after it, its forward and its reverse lowered for an H100 inside a step's gradient:
     Rime's launches each way, the activation's program in the forward and its slope's in the reverse
@@ -337,23 +293,6 @@ def test_a_norm_then_an_activation_lowers_its_reverse_inside_a_steps_gradient():
     loss, args = _norm_step(384, 2048, jax.nn.silu)
     launched = _kernel_launches(loss, args, "sm90", 1, ("row_norm",))[0]
     assert {call.name for call in launched} == {"row_norm_fwd", "row_norm_bwd"}, launched
-
-
-def test_two_mamba_layers_lower_the_template_scans_launches_once():
-    """Two Mamba layers of one shape, forward and backward, lowered for an H100: each of the selective
-    template's launches is one Mosaic GPU call in the lowered program, which both layers call
-    (`tuning.lowered_once`), as many as one layer's. Built in each call, a model's layers' identical
-    launches were each traced and lowered again (row 2969). The selective template's alone: the second
-    layer's input projection takes its input's gradient, which the first's has none of, its own launch."""
-    from dew.nn.kernels.lowered import kernel_calls
-
-    def launches(layers: int) -> int:
-        # Every lowered call, a function no run reaches too (`unrun`): the code lowered, each once.
-        return len([call for call in kernel_calls(_mamba1_lowered("sm90", layers), unrun=True)
-                    if call.kind == "mosaic_gpu" and call.name.startswith("selective_scan")])
-
-    one = launches(1)
-    assert one > 0 and launches(2) == one
 
 
 Shapes = set[tuple[int, ...]]

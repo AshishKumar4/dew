@@ -60,7 +60,6 @@ from dew.distributed.held_rows import HeldRows
 from dew.mesh import STAGE_AXIS, LayoutRefused
 from dew.nn import programs
 from dew.nn.kernels.options import owned_program, program
-from dew.nn.kernels.templates.layout import entrywise
 from dew.nn.programs import branches, cumulative, reduction, scan_body, scan_counts
 from dew.nn.sharding import boxed, held_by_stage, spec_partitions, with_partitions
 
@@ -913,8 +912,9 @@ class _Numbering:
             return None
         count, held = len(operands[stacked[0]]), leads[stacked[0]]
         whole = tuple(shapes[stacked[0]])
+        mapped = programs.entrywise(equation.primitive)
         for index, operand in enumerate(operands):
-            if index in stacked or not entrywise(equation) or tuple(shapes[index]) != whole:
+            if index in stacked or not mapped or tuple(shapes[index]) != whole:
                 continue
             # An entrywise equation's operand of no stack of a stack's shape: each row's the same where it
             # is a scalar's broadcast; any other's is read whole beside each row, a key no layer's
@@ -1153,7 +1153,7 @@ def _row_form(equation, held: int, stacked: set[int], shapes: Sequence) -> Mappi
     rows = shapes[next(iter(stacked))][:held]
     if tuple(out[:held]) != tuple(rows):
         return None
-    if entrywise(equation) and primitive is not jax.lax.broadcast_in_dim_p:
+    if programs.entrywise(primitive):
         # Each operand of its result's shape, a scalar, or of one entry along an axis it broadcasts.
         fits = all(tuple(shape) == () or (len(shape) == len(out) and all(
             size in (whole, 1) for size, whole in zip(shape, out, strict=True))) for shape in shapes)

@@ -20,7 +20,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew._devices import deterministic_ops_requested
 from dew._rime import composites
 from dew._rime.composites.attention import LOG2E
-from dew._rime.rows_dispatch import accepts, target_facts, target_sm
+from dew._rime.rows_dispatch import target_facts, target_sm
 from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
 from dew.nn.kernels import generation
 from dew.nn.kv_formats import KVDtype, format_of
@@ -71,6 +71,7 @@ class Statics(NamedTuple):
     fp32 products, `composites.attention_surface`'s), forward, delta and backward alike."""
 
     mask: str
+    window_size: int
     scale: float
     softcap: float | None
     fill: float | None
@@ -121,41 +122,39 @@ class Parts(NamedTuple):
         return statics.prologue._replace(norm=norm, angles=self.angles[0])
 
     def rotary(self, statics: Statics) -> composites.Rotary | None:
-        """The rotations the backward takes the queries' and keys' gradients back through: each side's where
-        its rotation is its prologue's last step, None where neither's is."""
+        """Rime's backward has one rotary layout. Keys need it there. A query's last rotation
+        can share its pairing, span, table rows and width. The rest stays in `_query_pulled`."""
+        query, key = self.angles
         prologue = statics.prologue
-        queries = (prologue is not None and self.angles[0] is not None
-                   and (not statics.queries_normed or prologue.order == "norm_rope"))
-        if prologue is not None:
-            rope, span = prologue.rope, prologue.span
-        elif statics.key_rope is not None:
-            rope, span = statics.key_rope
-        else:
-            return None
-        keys = statics.key_rope is not None
-        if not (queries or keys):
-            return None
-        return composites.Rotary(self.angles[0] if queries else None, self.angles[1] if keys else None, rope,
-                                 span)
+        if (query is not None and prologue is not None
+                and (not statics.queries_normed or prologue.order == "norm_rope")):
+            geometry = (prologue.rope, prologue.span)
+            # Tables [batch or 1, sequence, pairs] may differ only in sequence length.
+            if key is None or (geometry == statics.key_rope and query[0].shape[::2] == key[0].shape[::2]):
+                return composites.Rotary(query, key, *geometry)
+        return None if statics.key_rope is None else composites.Rotary(None, key, *statics.key_rope)
 
     def gate(self, statics: Statics, values: jax.Array | None) -> composites.Gate | None:
         """The call's output gate over its `values`, None without one."""
         return None if statics.gate is None or values is None else composites.Gate(values, *statics.gate)
 
 
-def rime_spans(spans: KeySpans) -> tuple[str, composites.Spans | None]:
-    """A call's visibility as Rime's static mask and its spans: causality alone the static mask's, every
-    other narrowing each query's key runs (int32 `[B, Q]` or `[B, Q, R]`), document ids and packed key
-    bits."""
+def rime_spans(spans: KeySpans) -> tuple[str, int, composites.Spans | None]:
+    """Preserve static tile bounds even when IDs or per-query intervals narrow them further."""
+    left, right = spans.reached
+    if spans.form == "sliding_window":
+        return spans.form, left + 1, None
     if spans.form != "spans":
-        return spans.form, None
+        return spans.form, 0, None
+    mask = "full" if right != 0 else "causal" if left < 0 else "sliding_window"
     held = spans.per_query()
 
     def words(each: jax.Array | None) -> jax.Array | None:
         return None if each is None else each.astype(jnp.int32)
 
-    return "full", composites.Spans(held.start.astype(jnp.int32), held.end.astype(jnp.int32),
-                                    words(held.query_ids), words(held.key_ids), words(held.bits))
+    return mask, left + 1 if mask == "sliding_window" else 0, composites.Spans(
+        held.start.astype(jnp.int32), held.end.astype(jnp.int32),
+        words(held.query_ids), words(held.key_ids), words(held.bits))
 
 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: KeySpans, *,
@@ -177,8 +176,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     caller rounds the output to the queries' dtype
     as it returns it, nothing between (`dew.nn.attention.rime_attention`'s cast), so its cotangent reaches the
     launch in that dtype, which a 16-bit call's launches take."""
-    mask, held = rime_spans(spans)
-    statics = Statics(mask, float(query.shape[-1] ** -0.5 if scale is None else scale), softcap, fill,
+    mask, window, held = rime_spans(spans)
+    statics = Statics(mask, window, float(query.shape[-1] ** -0.5 if scale is None else scale), softcap, fill,
                       None if bias is None else bias.form, value_dim, spans.excluded,
                       None if dropout is None else float(dropout.rate),
                       None if gate is None else (gate.activation, float(gate.scale)),
@@ -223,7 +222,8 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
     prologue = parts.prologue(statics, norm)
     with (composites.meaning() if statics.meaning else contextlib.nullcontext()):
         found = composites.attention_surface(
-            query, key, value, scale=statics.scale, mask=statics.mask, softcap=statics.softcap,
+            query, key, value, scale=statics.scale, mask=statics.mask, window_size=statics.window_size,
+            softcap=statics.softcap,
             spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
             dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
             gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
@@ -290,7 +290,7 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     output, or with sinks or dropout from its keys' weights (`attention_surface_delta`, a natural
     log-sum-exp's cotangent among its terms, a gate's cotangent and gradient beside it), then its backward
     from the base-2 log-sum-exp and that's tail and that `D`, the
-    queries' and keys' gradients rotated back in it where rotation is their last step (`Parts.rotary`); the
+    keys and any compatible queries rotated back in it (`Parts.rotary`); the
     queries' then pulled back through the rest of their prologue (`_query_pulled`), and a sink's gradient
     formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
     query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals
@@ -302,7 +302,8 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     # one, so Rime's plan admits its reverse only where its launches take an f32 dO.
     if statics.gate is None and statics.rounded:
         dout = dout.astype(prologued.dtype)
-    given = {"scale": statics.scale, "mask": statics.mask, "softcap": statics.softcap, "spans": parts.spans,
+    given = {"scale": statics.scale, "mask": statics.mask, "window_size": statics.window_size,
+             "softcap": statics.softcap, "spans": parts.spans,
              "bias": _bias(statics, terms, parts), "fill": statics.fill, "dropout": parts.dropping(statics),
              "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested(),
              "accurate": statics.accurate, "precision": statics.precision, "reads": statics.reads,
@@ -349,22 +350,38 @@ def _query_pulled(statics: Statics, parts: Parts, query: jax.Array, norm: jax.Ar
 
 
 @functools.lru_cache(maxsize=512)
-def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                  value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, ids: bool,
-                  accurate: bool) -> int:
+def decode_plans(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
+                 value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, ids: bool,
+                 accurate: bool) -> tuple[int, str | None]:
     """The splits Rime's plan takes a decode step's keys in on `sm` (`codegen_plan_attention_launch`'s
-    `kv_splits`, the count left to it), raising where it admits no launch. A split's sinks join at its merge
-    (`attention_decode_merge`, `decode`), so its parts are planned without them; one split is the direct
-    launch, which takes them itself, as its own plan admits."""
+    `kv_splits`, the count left to it), and why it declines them (its verdict's reason, None where it takes
+    them). A split's sinks join at its merge (`attention_decode_merge`, `decode`), so its parts are planned
+    without them; one split is the direct launch, which takes them itself, as its own plan admits."""
     def planned(kind: str, has_sinks: bool):
         return _rime.codegen_plan_attention_launch(
             sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind=kind, dtype=dtype,
             page_size=page_size, mask="full", softcap=softcap, has_sinks=has_sinks, has_doc_ids=ids,
             accurate=accurate, requested_splits=0)
 
-    splits = planned("decode_split", has_sinks=False)["kv_splits"]
-    if splits == 1 and sinks:
-        planned("decode_direct", has_sinks=True)
+    split = planned("decode_split", has_sinks=False)
+    if not split["admitted"]:
+        return 0, split["reason"]
+    if split["kv_splits"] == 1 and sinks:
+        direct = planned("decode_direct", has_sinks=True)
+        if not direct["admitted"]:
+            return 0, direct["reason"]
+    return split["kv_splits"], None
+
+
+def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
+                  value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, ids: bool,
+                  accurate: bool) -> int:
+    """The splits a decode step's launches take its keys in on `sm` (`decode_plans`), a step its selector
+    admitted (`decode_declined`): one Rime's plan declines reached no launch."""
+    splits, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype,
+                                  page_size, softcap=softcap, sinks=sinks, ids=ids, accurate=accurate)
+    if reason is not None:
+        raise ValueError(f"a decode step reached Rime's launch its plan declines: {reason}")
     return splits
 
 
@@ -374,42 +391,43 @@ def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, hea
     """The queries of a row, at most its `queries`, that one tile of Rime's decode takes on `sm`: its plan's
     rows over the query heads of a key head it packs (`gqa_group_tile`, not all of them where their count is
     no power of two); all of them where it plans none, or on its vector kernels, which tile no queries."""
-    planned = functools.partial(
-        _rime.codegen_plan_attention_launch, sm, 1, queries, keys, heads, kv_heads, head_dim,
-        value_dim=value_dim, kind="decode_direct", dtype=dtype, page_size=page_size, mask="full",
-        softcap=softcap, has_sinks=sinks)
-    if not accepts(planned):
+    plan = _rime.codegen_plan_attention_launch(
+        sm, 1, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind="decode_direct",
+        dtype=dtype, page_size=page_size, mask="full", softcap=softcap, has_sinks=sinks)
+    if not plan["admitted"] or not plan["uses_tensor_core"]:
         return queries
-    plan = planned()
-    return min(queries, plan["block_q"] // plan["gqa_group_tile"]) if plan["uses_tensor_core"] else queries
+    return min(queries, plan["block_q"] // plan["gqa_group_tile"])
 
 
-def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                   value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
-                   spans: bool, sources: bool = False, in_key: bool = False,
-                   quantized: KVDtype | None = None, query_sinks: bool = False,
-                   precision: str) -> bool:
-    """Whether Rime's planner takes on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
+def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
+                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
+                    spans: bool, sources: bool = False, in_key: bool = False,
+                    quantized: KVDtype | None = None, query_sinks: bool = False,
+                    precision: str) -> str | None:
+    """Why Rime's planner declines on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
     length, or within `spans` of its own, their values the keys' leading columns where `in_key`, or codes and
     their scales in a cache's `quantized` format; its `sinks` a head's, or each query's own (`query_sinks`).
-    The planner is asked of the launches themselves, traced abstractly on no mesh, as a device runs them
-    (`composites.declined`): a kernel for these heads may take one of those forms and not another."""
-    return _decode_planned(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim,
-                           value_dim, dtype, page_size, softcap=softcap, sinks=sinks, accurate=accurate,
-                           spans=spans, sources=sources, in_key=in_key, quantized=quantized,
-                           query_sinks=query_sinks, precision=precision)
+    The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
+    themselves, traced abstractly on no mesh, as a device runs them (`composites.declined`, their verdicts'
+    reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`):
+    a kernel for these heads may take one of those forms and not another. None where it takes them."""
+    return _decode_declined(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim, value_dim,
+                            dtype, page_size, softcap, sinks, accurate, spans, sources, in_key, quantized,
+                            query_sinks, precision)
 
 
 @functools.lru_cache(maxsize=512)
-def _decode_planned(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
-                    kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, *,
-                    softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
-                    quantized: KVDtype | None, query_sinks: bool, precision: str) -> bool:
-    """`decode_planned`'s verdict held by the device it is planned for: `sm` and its `facts`
-    (`rows_dispatch.target_facts`, its multiprocessors and the shared memory a block opts into), which its
-    composites' plans read (`composites.common._plan_of`), so no device's verdict serves another of its tag
-    (row 20162)."""
+def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
+                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, softcap: bool,
+                     sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
+                     quantized: KVDtype | None, query_sinks: bool, precision: str) -> str | None:
+    """Hold the verdict by the multiprocessors and opt-in shared memory `composites.common._plan_of`
+    reads. Two devices of one SM tag can admit different launches."""
+    _, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype, page_size,
+                             softcap=softcap, sinks=sinks, ids=False, accurate=accurate)
+    if reason is not None:
+        return reason
     if page_size:
         pages = keys // page_size
         lead, owner = (kv_heads, rows * pages, page_size), (rows, pages)
@@ -433,13 +451,8 @@ def _decode_planned(sm: str, facts: tuple[int, int], rows: int, queries: int, ke
         return _decoded(sm, accurate, query, cache, seen, sinks=sink if sinks else None,
                         softcap=1.0 if softcap else None, scale=None, precision=precision)
 
-    def asked() -> None:
-        with meshless():
-            reason = composites.declined(sm, launch, *operands)
-        if reason is not None:
-            raise ValueError(reason)
-
-    return accepts(asked)
+    with meshless():
+        return composites.declined(sm, launch, *operands)
 
 
 def furthest(ends: jax.Array) -> jax.Array:
@@ -462,7 +475,7 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     no GPU runs the direct launch's meaning, which walks the keys once whatever the count. Its products at
     the call's `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
     `attention.products_precision`, at the highest, TF32's at the default), its launches' and their meaning's
-    alike."""
+    and its planner's probe alike."""
     from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans,

@@ -124,9 +124,9 @@ class KimiDeltaAttention(nn.Module):
     @property
     def declared(self) -> dict:
         """What the layer declares of the chunked rule's operands at every call of it (`recurrence.Hooks`):
-        its write gates a sigmoid's, at most one, of keys and queries the conv l2-normalized, each of at most
-        unit norm (`write_bound`, `unit_queries`), and its least log decay a token (`decay_bound`)."""
-        return {"write_bound": 1.0, "unit_queries": True, "decay_bound": self.lower_bound}
+        its write gates a sigmoid's, at most one, of keys the conv l2-normalized, each of at most unit norm
+        (`write_bound`), and its least log decay a token (`decay_bound`)."""
+        return {"write_bound": 1.0, "decay_bound": self.lower_bound}
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -236,16 +236,11 @@ class KimiDeltaAttention(nn.Module):
         fusing = not self.is_initializing() and not watched_or_owned(self.o_norm)
         # The conv's pieces, the queries and keys l2-normalized (`causal_conv1d`'s).
         heads = ((self.qkv_features, self.head_dim),) * 2 + ((self.qkv_features, None),)
-        # An initialization runs the general path, where the layer makes its parameters. The fused step
-        # takes the conv, gates and norm in its launch; Rime's decode steps a staged call's tokens whole
-        # between the layer's own conv and norm (`SteppedToken`), as its plan took them; else each token's
-        # step selects (and reports) its own route (`decode_delta_rule`).
+        # An initialization runs the general path, where the layer makes its parameters (`_decode_kernel`).
         kernel = None
         if fed and not self.is_initializing():
-            kernel = decode_kernel(
-                jax.ShapeDtypeStruct((B if admitted is None else admitted.rows, self.num_heads,
-                                      self.head_dim, self.head_dim), wide),
-                groups=self.num_heads, fuses=fusing, tokens=fed, hooks=KEY_STEP)
+            kernel = self._decode_kernel(B if admitted is None else admitted.rows, fed, taps, projected.dtype,
+                                         wide, {'g': g, 'beta': beta, 'z': gate} if fusing else None)
         fused = kernel == 'fused'
         if fused:
             token = self._fused_token(taps, projected.dtype)
@@ -289,11 +284,10 @@ class KimiDeltaAttention(nn.Module):
         # fla's layer hands them over, the wide one for the math.
         rows, keys, values = (split(part) for part in jnp.split(projected, 3, axis=-1))
         # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces).
-        ported = S > 1 and not steps_tokens and kernel_routed(rows, keys, values, g, beta, **self.declared)
+        ported = S > 1 and not steps_tokens and kernel_routed(rows, keys, values, g, beta)
         if admitted is not None:
             # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
-            ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
-                                   **self.declared)
+            ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)))
         shards = sequence_split(decode, tokens)
         if shards > 1:
             rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments,
@@ -330,6 +324,18 @@ class KimiDeltaAttention(nn.Module):
         output = norms.OutputNorm(self.norm_eps, 'sigmoid', read_in=jnp.dtype(operand).name)
         return dataclasses.replace(FUSED, conv=None, l2norm=False, scale=self.head_dim ** -0.5,
                                    output=output if normed else None, **self.declared)
+
+    def _decode_kernel(self, rows: int, tokens: int, taps, operand, wide, sides) -> str:
+        """The kernel the decode tokens of `rows` rows run, `tokens` a row (`decode_kernel`): Rime's staged
+        step taking the conv, gates and norm in its launch (`_fused_token`, its form as its launch would take
+        `sides`, the token's decay, write gate and output gate, where the layer fuses them); else Rime's
+        decode stepping a staged call's tokens whole between the layer's own conv and norm (`SteppedToken`),
+        as its plan took them; else each token's step selecting (and reporting) its own route
+        (`decode_delta_rule`)."""
+        form = (None if sides is None
+                else self._fused_token(taps, operand)(sides, None, None).form(operand, wide))
+        state = jax.ShapeDtypeStruct((rows, self.num_heads, self.head_dim, self.head_dim), wide)
+        return decode_kernel(state, groups=self.num_heads, fused=form, tokens=tokens, hooks=KEY_STEP)
 
     def _stepped_token(self, taps, parts, wide):
         """Decode tokens on Rime's step between the layer's conv and norm (`linear.SteppedToken` under

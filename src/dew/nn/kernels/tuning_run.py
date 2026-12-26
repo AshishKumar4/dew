@@ -399,15 +399,15 @@ def _calibration(kind: str, *, bus_id: str | None = None) -> _Calibration:
 
 def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
     """Content digest tying stored calibration timings to `op_type`'s native lowering code, the
-    analytical quote engine (`emission` + `_rime`), the installed JAX/jaxlib/CUDA/libtpu build and
-    compiler env (`verdict_store.sealed_key`), and backend compiler/assembler builds (`assemblers.named`
+    analytical quote engine (`dew._rime.triton`), the installed JAX/jaxlib/CUDA/libtpu build and
+    compiler env (`verdict_store.sealed_key`), and backend compiler/assembler builds (`assemblers.triton`
     on GPU, `_builds.tpu_compiler_identity` on TPU), excluding stale binary timings while leaving stored
     picks readable. Returns `None` when the installation or backend compiler cannot be sealed."""
     from dew import _builds, _code
     from dew.nn.kernels import verdict_store
     from dew.nn.kernels.templates import assemblers
 
-    roots: list[str] = ["dew.nn.kernels.templates.emission"]
+    roots: list[str] = ["dew._rime.triton", "dew._rime.pricing"]
     for base in op_type.__mro__:
         if base.__module__.startswith("dew."):
             roots.append(base.__module__)
@@ -416,7 +416,7 @@ def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
     def stated() -> tuple | None:
         backend = jax.default_backend()
         if backend == "gpu":
-            if (compiler := assemblers.named(("mosaic_gpu", "triton"))) is None:
+            if (compiler := assemblers.triton()) is None:
                 return None
         elif backend == "tpu":
             if (compiler := _builds.tpu_compiler_identity()) is None:
@@ -434,7 +434,7 @@ def _calibration_code(op: KernelOp) -> str | None:
 
 def _sweep_group_id(ba: tokamax.BoundArguments) -> str:
     """Canonical persisted-launch group ID shared between `_stored_rows` and `_measured`, derived from
-    the exact persisted launch identity (`_launch_json`: op identity including `pulled` mode, static
+    the exact persisted launch identity (`_launch_json`: op identity, static
     options, traced hooks, and keyed arguments)."""
     payload = json.dumps(_launch_json(ba), sort_keys=True)
     return _rime.blake3_domain_bytes("dew.tuning.sweep_group.v1", payload.encode())
@@ -624,15 +624,13 @@ def _clock_reader(device, *, nvml=None,
 
 
 def _timed(op: KernelOp, fill: Callable, config: Hashable) -> Callable:
-    """The program priced and timed for this config, including reverse mode on a pulled launch."""
-    from dew.nn.kernels.templates import report
-
+    """The program priced and timed for this config on the call's actual operands."""
     configured = op.replace(config=config)
 
     def run(*arrays):
         args, kwargs = fill(list(arrays))
         return configured(*args, **kwargs)
-    return report.reversed_run(run) if op.pulled else run
+    return run
 
 
 _VIEW_PRIMITIVES = frozenset((
@@ -652,13 +650,8 @@ _REDUCE_JAXPR_PRIMITIVES = frozenset((jax.lax.reduce_window_p, jax.lax.reduce_p)
 
 def _entrywise_combine(equation: jcore.JaxprEqn) -> bool:
     """Whether every sub-jaxpr of a reduction/window primitive flattens to entrywise/view operations."""
-    from dew.nn.kernels.templates import emission
-
     for body in jcore.jaxprs_in_params(equation.params):
-        try:
-            flat, _, _ = programs.flattened(body, _open_for_pricing)
-        except emission.Unpriced as error:
-            _log.debug("unpriced combine platform choice (%s)", str(error))
+        if (flat := _flattened_live(body)) is None:
             return False
         for inner in flat.eqns:
             if any(jcore.jaxprs_in_params(inner.params)):
@@ -720,33 +713,26 @@ def _zero_cost_xla(equation: jcore.JaxprEqn) -> bool:
 
 def _open_for_pricing(equation: jcore.JaxprEqn):
     """Expand inlined calls, high-level ops, and platform choices while keeping native launches opaque."""
-    from dew.nn.kernels.templates import emission
-
     if equation.primitive in programs.NATIVE_KERNELS:
         return None
-    if (opened := programs._called_opening(equation)) is not None:
-        return opened
-    if (expanded := emission._expanded(equation)) is not None:
-        body, consts, taken = expanded
-        operands = equation.invars if taken is None else [equation.invars[at] for at in taken]
-        return body, consts, operands, None
+    if (expanded := programs.high_expansion(equation)) is not None:
+        return expanded, expanded.consts, [v for v in equation.invars if programs.computed(v)], None
     if (equation.primitive is jax.lax.cond_p
             and (platforms := equation.params.get("branches_platforms")) is not None):
-        branch = programs.branches(equation)[emission._platform_branch(platforms)]
-        return branch, tuple(branch.consts), list(equation.invars[1:]), None
-    return None
+        platform = generation.lowering_platform()
+        if platform is not None and any(names is None or platform in names for names in platforms):
+            branch = programs.branches(equation)[programs.platform_branch(platforms, platform)]
+            return branch, tuple(branch.consts), list(equation.invars[1:]), None
+    return programs._called_opening(equation)
 
 
 def _flattened_live(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr | None:
-    """Flatten inlined calls, high-level ops, and known-platform choices once and prune dead equations."""
-    from dew.nn.kernels.templates import emission
-
-    try:
-        flat, _, _ = programs.flattened(jaxpr, _open_for_pricing)
-    except emission.Unpriced as error:
-        _log.debug("unpriced XLA platform choice (%s)", str(error))
+    """Open calls and prune dead equations. Unknown platform choices have no single price."""
+    flat, _, _ = programs.flattened(jaxpr, _open_for_pricing)
+    live = programs.live(flat.eqns, flat.outvars)
+    if any(eq.params.get("branches_platforms") is not None for eq in live):
         return None
-    return flat.replace(eqns=programs.live(flat.eqns, flat.outvars))
+    return flat.replace(eqns=live)
 
 
 def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
@@ -808,28 +794,28 @@ def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
 
 
 def _priced(timed: Callable, specs: Sequence[jax.ShapeDtypeStruct]) -> _Priced | None:
-    """Analytical price and canonical 23-d residual features (`_Priced`) of `timed` on `specs` for the active
-    GPU target: flattens calls and known-platform choices once (`_flattened_live`), quotes every emitted
-    native launch via `emission.quote_launches`, adds non-native XLA segment work (`_xla_seconds`), and
-    extracts dimensionless residual features on pinned SKUs."""
-    from dew._rime import facts as cost
+    """Quote the actual native grids a candidate traces, plus its surrounding XLA work.
+    The sweep measures directly where a launch or loop has no analytical price."""
+    from dew._rime import facts as cost, triton
     from dew.nn.kernels import launches
-    from dew.nn.kernels.templates import emission
 
+    target = generation.gpu_target()
     try:
-        traced = launches.priced_trace(timed, *specs).jaxpr
-        flat = _flattened_live(traced)
-        found = None if flat is None else emission.launched_kernels(flat)
+        flat = _flattened_live(launches.priced_trace(timed, *specs).jaxpr)
     except ValueError as error:
         _log.info("no price of %s (%s): its sweep ranks no config", timed, str(error))
         return None
-    if flat is None or not found:
+    if flat is None:
         return None
-    target = generation.gpu_target()
-    xla = _xla_seconds(flat, target)
-    if xla is None:
+    found = []
+    for eq in flat.eqns:
+        if eq.primitive in programs.NATIVE_KERNELS:
+            if (launch := triton.launch(eq, target)) is None:
+                return None
+            found.append(launch)
+    if not found or (xla := _xla_seconds(flat, target)) is None:
         return None
-    quote = emission.quote_launches(found, target)
+    quote = cost.quote_emitted(found, target)
     features = cost.extract_quote_features(target, quote.launches, quote.seconds)
     return _Priced(xla + quote.seconds, quote.seconds, xla, features, max(1, len(quote.launches)))
 
@@ -1316,7 +1302,8 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         # slots, a step's launch waiting on its measurement, under the options its target takes (`targeted`).
         middle = time.perf_counter()
         executable = compiling.xla_compiled(lowered, None)
-        return executable, (middle - start) * 1e3, (time.perf_counter() - middle) * 1e3
+        return executable, (middle - start) * 1e3, (time.perf_counter() - middle) * 1e3, (
+            compiling.triton_names(lowered))
 
     def attempted(config):
         try:
@@ -1343,14 +1330,14 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
             try:
                 if isinstance(built, Exception):
                     raise built
-                executable, lowering, compiled_ms = built
+                executable, lowering, compiled_ms, names = built
                 # Check the block resources of the executable that will run.
                 if jax.default_backend() == "gpu":
                     # Its binaries read on a GPU alone: a CPU run or a server settling its picks loads no
                     # binary reader.
                     from dew.nn.kernels.templates import assembled
 
-                    binaries = assembled.binaries(executable)
+                    binaries = assembled.binaries(executable, named=names)
                     if past := past_block(binaries, generation.gpu_target().multiprocessor):
                         timings[config] = ValueError(f"candidate binaries no block launches: {past}")
                         continue
@@ -1421,7 +1408,7 @@ def _benchmarks(read: Mapping,
                 profile: cost.NodeSiliconProfile | None = None,
                 kind: str | None = None) -> dict[Hashable, tokamax.BenchmarkData]:
     """The configs `_measured` timed, each run's time the sum of its own kernels' (`DeviceTime.behind`),
-    the kernels it ran named in its metadata (`kernels`: a pulled op's backward among them), and Dew's price
+    the kernels it ran named in its metadata (`kernels`), and Dew's price
     of it where it prices it (`priced_seconds`, `launch_count`, optional `xla_seconds` or
     `residual_features`, per-config clock-refined `silicon_profile`, and `calibration_code` provenance for
     `_measured_row`) and the median SM clock NVML read as each of its runs returned (`sm_clock_after_mhz`)."""
@@ -1591,7 +1578,7 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
     return Tuned(lowered, reached)
 
 
-TUNED_COMPILERS = ("triton", "mosaic_gpu", "mosaic_tpu")
+TUNED_COMPILERS = ("triton", "mosaic_tpu")
 """The kernel compilers whose launches the tuner times (`tune`): a GPU's Triton and Mosaic GPU, a TPU's
 Mosaic TPU."""
 
@@ -1619,11 +1606,8 @@ class Reach(NamedTuple):
 def reach(found: Seen, lowered: jax.stages.Lowered) -> Reach:
     """The launches of `found` and the foreign kernels a run of `lowered` may make, read in one walk of its
     reached calls (`lowered.reached_calls`): a call carrying a launch's digest is Dew's, one carrying none
-    foreign. A call stating its caller (`KernelCall.caller`: a Mosaic GPU or FFI kernel's) reaches the
-    launch of that digest alone, its mode among it (`launch_names.launch_digest`: a scan's reverse launch is
-    not its forward's, however alike their shapes and config); one naming its launch by its kernel's name
-    alone (a Triton or TPU call's, `launch_names.named`), which states no mode, reaches the launches of its
-    identity and config in either."""
+    foreign. A declared caller names its launch directly. A Triton or TPU kernel's name
+    identifies the launch and config through the registry."""
     from dew.nn.kernels.lowered import reached_calls
 
     called, named, foreign = set(), set(), {}
@@ -1691,7 +1675,7 @@ def _placement_facts(placed: Placement) -> str:
 def _usable(timings: Timings, calls: Sequence[Observed]) -> Timings | None:
     """The fastest of `timings` that ran at a config every one of `calls` takes as its pick (`_takes`),
     pruned to it; None where none does: a call that could not take the pick falls back to its own derivation
-    (`KernelOp.taken`), its config then differing from its peers'."""
+    (`KernelOp.chosen`), its config then differing from its peers'."""
     ran = timings.prune_errors()
     held = Timings({config: ran[config] for config in _takes(calls, list(ran))})
     return held.prune() if held else None
@@ -1699,9 +1683,8 @@ def _usable(timings: Timings, calls: Sequence[Observed]) -> Timings | None:
 
 def _takes(calls: Sequence[Observed], configs: Sequence[Hashable] | None = None) -> list[Hashable]:
     """Those of `configs` (the first call's space in its order where None) every one of `calls` takes as its
-    pick, as `KernelOp.taken` reads one at the call's placement: in its key's space there (`_pick`; each space
-    read once, every space's before any legality), and taken by the call's own arguments
-    (`KernelOp.pinnable`)."""
+    pick. Read each key's space at its own placement, intersect them, then check the
+    caller's actual arguments for each candidate (`KernelOp.pinnable`)."""
     spaces = []
     for call in calls:
         with _placed_in(call.placed):
@@ -1717,7 +1700,7 @@ def _legal(call: Observed, config: Hashable) -> bool:
 
 
 def _effective(call: Observed) -> Hashable | None:
-    """The pick `call` takes at its placement, as `KernelOp.taken` reads one (`_pick`, legal by its own
+    """The pick `call` takes at its placement, as `KernelOp.chosen` reads one (`_pick`, legal by its own
     arguments); None where it takes its own derivation."""
     with _placed_in(call.placed):
         return call.op._measured_pick(call.arguments, _pick(call.op, call.keyed))

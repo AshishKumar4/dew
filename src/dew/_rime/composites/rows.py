@@ -8,6 +8,7 @@ from typing import Literal, overload
 
 import jax
 import jax.numpy as jnp
+import rime as _rime
 from jax import lax
 from jax.typing import DTypeLike
 
@@ -708,15 +709,15 @@ def mixed_sources(*operands: jax.Array, kind: str, sources: int, table_rows: int
     )
 
 
-def _row_map_decomp(*sides: jax.Array, program: str, outputs: str | None = None, accurate: bool,
-                    uses_pdl: bool) -> tuple[jax.Array, ...]:
+def _row_map_decomp(*sides: jax.Array, program: str, outputs: str | None = None,
+                    aliases: str | None = None, accurate: bool, uses_pdl: bool) -> tuple[jax.Array, ...]:
     """`rime.row_map`: the element `program` (no lanes, every input a side, `hooks.apply`) at each place of
     its rows and columns (`hooks.extent`), each output stored in its dtype and laid as `outputs` states them:
     a row's `[R, C]` each (`row`, every one where None), or `parts` of them side by side (`parted:parts`, `[R,
-    parts * C]`)."""
+    parts * C]`). `aliases` requests in-place output-to-operand aliasing (`'ret:arg,...'`) from the kernel."""
     from dew._rime import hooks
 
-    del accurate, uses_pdl
+    del aliases, accurate, uses_pdl
     rows, cols = hooks.extent(program, sides)
     made = iter(each.astype(dtype) for each, dtype in zip(
         hooks.apply(program, [], sides, rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
@@ -728,21 +729,11 @@ def _row_map_decomp(*sides: jax.Array, program: str, outputs: str | None = None,
     return tuple(jnp.concatenate([next(made) for _ in range(parts)], axis=1) for parts in laid)
 
 
-def row_map(*sides: jax.Array, program: str, outputs: str | None = None, accurate: bool = False,
-            uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+def row_map(*sides: jax.Array, program: str, outputs: str | None = None, aliases: str | None = None,
+            accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.row_map` (`_row_map_decomp`'s outputs) of its element `program` over `sides`."""
     return _emit("rime.row_map", _row_map_decomp, *sides, program=program, outputs=outputs,
-                 accurate=accurate, uses_pdl=uses_pdl)
-
-
-def _tile_scales_32x4(scales: jax.Array) -> jax.Array:
-    if scales.ndim == 3:
-        bsz, rows, kblocks = scales.shape
-        return (scales.reshape(bsz, rows // 128, 4, 32, kblocks // 4, 4)
-                .transpose(0, 1, 4, 3, 2, 5).reshape(bsz, rows // 128, kblocks // 4, 512))
-    rows, kblocks = scales.shape
-    return (scales.reshape(rows // 128, 4, 32, kblocks // 4, 4)
-            .transpose(0, 3, 2, 1, 4).reshape(rows // 128, kblocks // 4, 32, 16))
+                 aliases=aliases, accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array | float | None,
@@ -752,7 +743,7 @@ def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array
     format: MXFP8's (`mx_quantize.coded`, four blocks a power-of-two scale where `scale_group_blocks` is
     4, `mx_quantize.grouped_coded`), NVFP4's at `tensor_scale` (`nvfp4_quantize.coded`, Transformer
     Engine's arithmetic unless `accurate`); the scales in their block-scale tiles where `tiled_scales`."""
-    from dew.nn.kernels import mx_quantize, nvfp4_quantize
+    from dew.nn.kernels import formats, mx_quantize, nvfp4_quantize
 
     if format == "mxfp8":
         grouped = scale_group_blocks == 4
@@ -760,7 +751,12 @@ def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array
     else:
         codes, scales = nvfp4_quantize.coded(src, jnp.asarray(tensor_scale, jnp.float32).reshape(()),
                                              fast=not accurate)
-    return codes, (_tile_scales_32x4(scales) if tiled_scales else scales)
+    if tiled_scales:
+        scales = formats.scales_tiled(scales)
+        if src.ndim == 3:
+            # Batched launches flatten the two inner tile dimensions into one byte vector.
+            scales = scales.reshape(*scales.shape[:-2], -1)
+    return codes, scales
 
 
 def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: float | None = None,
@@ -862,29 +858,13 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
         accurate=accurate, uses_pdl=uses_pdl)
 
 
-def _router_decomp(logits: jax.Array, *, top_k: int, renormalize: bool, emit_counts: bool,
-                   accurate: bool, uses_pdl: bool) -> tuple[jax.Array, ...]:
-    del accurate, uses_pdl
-    lf = logits.astype(jnp.float32)
-    scores = jax.nn.softmax(lf, axis=-1)
-    _, indices = lax.top_k(_f32_order_keys(scores), top_k)
-    if renormalize:
-        chosen_logits = jnp.take_along_axis(lf, indices, axis=-1)
-        weights = jax.nn.softmax(chosen_logits, axis=-1)
-    else:
-        weights = jnp.take_along_axis(scores, indices, axis=-1)
-    indices_i32 = indices.astype(jnp.int32)
-    if emit_counts:
-        counts = jnp.zeros((logits.shape[1],), dtype=jnp.int32).at[indices_i32.reshape(-1)].add(jnp.int32(1))
-        return weights, indices_i32, scores, counts
-    return weights, indices_i32, scores
-
-
-def router(logits: jax.Array, *, top_k: int, renormalize: bool, emit_counts: bool = False,
-           accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.router` over `[T, E]` float32 gate logits."""
-    return _emit("rime.router", _router_decomp, logits, top_k=top_k, renormalize=renormalize,
-                 emit_counts=emit_counts, accurate=accurate, uses_pdl=uses_pdl)
+def router(logits: jax.Array, *bias: jax.Array, meaning: Callable[..., tuple[jax.Array, ...]],
+           **attrs: AttrInput) -> tuple[jax.Array, ...]:
+    """Emit `rime.router` over `[T, E]` float32 gate logits and, where `attrs` state one (`has_bias`), the
+    balancing bias `[E]` float32: its results the chosen weights and experts `[T, top_k]`, the scores `[T,
+    E]` and with `emit_counts` each expert's count of the chosen slots `[E]` int32. Its decomposition is its
+    caller's `meaning`, the router's own arithmetic (`dew.nn.kernels.router.RouterForm`)."""
+    return _emit("rime.router", meaning, logits, *bias, **attrs)
 
 
 def _gather_row_decomp(*operands: jax.Array, kind: str, routes: int, has_weights: bool,
@@ -1148,14 +1128,11 @@ _UNARY_CHAIN_OPS: dict[str, Callable[[jax.Array], jax.Array]] = {
     "silu": _silu_f32,
     "gelu": _gelu_tanh_f32,
     "sigmoid": _logistic_f32,
-    "relu": lambda t: jnp.maximum(t, jnp.float32(0.0)),
     "relu_sq": lambda t: jnp.square(jnp.maximum(t, jnp.float32(0.0))),
     "tanh": jnp.tanh,
-    "exp": jnp.exp,
-    "rsqrt": lax.rsqrt,
+    "exp2": jnp.exp2,
     "neg": lambda t: -t,
     "abs": jnp.abs,
-    "square": jnp.square,
 }
 
 
@@ -1164,28 +1141,25 @@ def _apply_chain_ops(cur: jax.Array, ops_spec: str, sides: list[jax.Array],
                      pre_val: jax.Array | None = None, red_val: jax.Array | None = None) -> jax.Array:
     if not ops_spec:
         return cur
-    for raw in ops_spec.split(";"):
-        token = raw.strip()
-        if not token:
-            continue
-        name, _, arg = token.partition(":")
+    for name, args in _rime.row_chain_ops(ops_spec):
         if (unary := _UNARY_CHAIN_OPS.get(name)) is not None:
             cur = unary(cur)
         elif name == "add_side":
-            cur = cur + sides[int(arg)].astype(jnp.float32)
+            cur = cur + sides[int(args[0])].astype(jnp.float32)
         elif name == "mul_side":
-            cur = cur * sides[int(arg)].astype(jnp.float32)
+            cur = cur * sides[int(args[0])].astype(jnp.float32)
         elif name == "sub_side":
-            cur = cur - sides[int(arg)].astype(jnp.float32)
+            cur = cur - sides[int(args[0])].astype(jnp.float32)
         elif name == "tee_aux_out":
-            aux_outs[int(arg)] = cur.astype(io_dtype)
+            aux_outs[int(args[0])] = cur.astype(io_dtype)
         elif name == "scale_const":
-            cur = cur * jnp.float32(float(arg))
-        elif name == "add_const":
-            cur = cur + jnp.float32(float(arg))
+            cur = cur * jnp.float32(args[0])
+        elif name == "bias_const":
+            cur = cur + jnp.float32(args[0])
+        elif name == "cast_round_io":
+            cur = cur.astype(io_dtype).astype(jnp.float32)
         elif name == "clamp":
-            lo_s, hi_s = arg.split(",")
-            cur = jnp.clip(cur, jnp.float32(float(lo_s)), jnp.float32(float(hi_s)))
+            cur = jnp.clip(cur, jnp.float32(args[0]), jnp.float32(args[1]))
         elif name == "pre_sub_red":
             assert pre_val is not None and red_val is not None
             cur = pre_val - red_val
@@ -1193,7 +1167,7 @@ def _apply_chain_ops(cur: jax.Array, ops_spec: str, sides: list[jax.Array],
             assert pre_val is not None and red_val is not None
             cur = pre_val / red_val
         else:
-            raise ValueError(f"Unsupported row_chain op: {token!r}")
+            raise ValueError(f"Unsupported row_chain op: {name!r}")
     return cur
 
 

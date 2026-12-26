@@ -1,7 +1,5 @@
 """Native JAX cache reuse across fresh interpreters."""
 
-import pytest
-
 
 def test_real_persistent_cache_events_distinguish_a_cold_compile_from_a_warm_load(tmp_path):
     import json
@@ -106,36 +104,30 @@ import collections, contextvars, json, sys
 import jax, jax.numpy as jnp
 from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
-from dew.nn.kernels import generation
+from dew.nn.kernels import fla_gdn, generation
 from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.mixers.lightning import LIGHTNING
 from dew.training.runtime import ready_process
 
 served = []
 monitoring.register_event_listener(lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]])
-                                   if "/dew/mosaic_gpu/lowerings/" in event else None)
+                                   if "/dew/triton/lowerings/" in event else None)
 ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
 placed = NamedSharding(devices, PartitionSpec())
-heads = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16, sharding=placed)
-decay = jnp.broadcast_to(-jnp.asarray([0.02, 0.05], jnp.float32), (1, 128, 2))
+keys = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16, sharding=placed)
+decay = jax.ShapeDtypeStruct((1, 128, 2), jnp.float32, sharding=placed)
+beta = jax.ShapeDtypeStruct((1, 128, 2), jnp.bfloat16, sharding=placed)
 opaque = contextvars.ContextVar("opaque_unportable_state", default=None)
+contexts = collections.defaultdict(object)
 
-
-def chunked(q, k, v):
-    return chunk(LIGHTNING, Chunk(q, k, v, log_decay=decay), chunk_size=64)[0]
-
-
-with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")),
-      generation.chosen(gated_delta_rule="mosaic_gpu")):
+with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
     for at, spec in enumerate(sys.argv[1].split(",")):
         precision, _, unstated = spec.partition(":")
         served.append(collections.Counter())
-        token = opaque.set(object()) if unstated else None
+        token = opaque.set(contexts[unstated]) if unstated else None
         try:
             with jax.default_matmul_precision(None if precision == "default" else precision):
-                jax.jit(lambda q, k, v: chunked(q, k, v) + at).trace(heads, heads, heads).lower()
+                jax.jit(lambda k, g, b: fla_gdn.kkt_solve(k, g, b) + at).trace(keys, decay, beta).lower()
         finally:
             if token is not None:
                 opaque.reset(token)
@@ -145,8 +137,8 @@ print(json.dumps([dict(counts) for counts in served]))
 
 def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_program_and_process(tmp_path):
     """A run whose compilation cache directory the user or a launcher names (JAX_COMPILATION_CACHE_DIR)
-    keeps each Pallas Mosaic GPU lowering (a lightning layer's chunked recurrence on Mosaic GPU,
-    `gated_delta_rule='mosaic_gpu'`) beside its programs, as Dew's own directory does: a second program
+    keeps a named launch's lowering (the gated delta rule's Triton chunk solve, `fla_gdn.kkt_solve`)
+    beside its programs, as Dew's own directory does. A second program
     of the process and a second process read the kernel's lowering back rather than lowering it again,
     where it lowered every kernel again in every program and process. Kept by the kernel's whole identity
     (`kept_lowerings.Keyed`): another matmul precision's kernels take a distinct context-keyed name, so both
@@ -177,44 +169,15 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     assert both[1].get("miss") and not both[1].get("hit"), both
     assert both[2].get("hit") and not both[2].get("miss"), both
     assert both[3].get("hit") and not both[3].get("miss"), both
-    # An unstated (opaque context) trace neither inherits an existing portable entry by name nor poisons the
-    # portable name for later traces: each unstated lowering keys by its own portable body instead (19511).
-    mixed = lowered("default,highest:opaque,default,highest:opaque", cache="unstated")
-    assert mixed[0].get("miss") and not mixed[0].get("hit"), mixed
-    assert mixed[1].get("miss") and not mixed[1].get("hit"), mixed
-    assert mixed[2].get("hit") and not mixed[2].get("miss"), mixed
-    assert mixed[3].get("hit") and not mixed[3].get("miss"), mixed
+    # Equal local contexts share a name under the same precision. A different caller's opaque
+    # value gets a distinct symbol even when it traced the same arithmetic.
+    mixed = lowered("default,highest:a,default,highest:a,highest:b,highest:a", cache="unstated")
+    for result, hit in zip(mixed, (False, False, True, True, False, True), strict=True):
+        assert bool(result.get("hit")) == hit and bool(result.get("miss")) != hit, mixed
     first_unstated = lowered("default:opaque,default,default", cache="unstated_first")
     assert first_unstated[0].get("miss") and not first_unstated[0].get("hit"), first_unstated
     assert first_unstated[1].get("miss") and not first_unstated[1].get("hit"), first_unstated
     assert first_unstated[2].get("hit") and not first_unstated[2].get("miss"), first_unstated
-
-
-TRITON_LOWERED = """
-import collections, json, sys
-import jax, jax.numpy as jnp
-from jax._src import monitoring
-from jax.sharding import NamedSharding, PartitionSpec
-from dew.nn.kernels import fla_gdn, generation
-from dew.nn.kernels.generation import compile_only_gpus
-from dew.training.runtime import ready_process
-
-served = []
-monitoring.register_event_listener(lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]])
-                                   if "/dew/triton/lowerings/" in event else None)
-ready_process()
-devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
-whole = NamedSharding(devices, PartitionSpec())
-keys = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16, sharding=whole)
-decay = jax.ShapeDtypeStruct((1, 128, 2), jnp.float32, sharding=whole)
-beta = jax.ShapeDtypeStruct((1, 128, 2), jnp.bfloat16, sharding=whole)
-with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
-    for at in range(int(sys.argv[1])):
-        served.append(collections.Counter())
-        jax.jit(lambda keys, decay, beta: fla_gdn.kkt_solve(keys, decay, beta) + at
-                ).trace(keys, decay, beta).lower()
-print(json.dumps([dict(counts) for counts in served]))
-"""
 
 
 FREE_LOWERED = """
@@ -250,20 +213,14 @@ print(json.dumps([dict(counts) for counts in served]))
 """
 
 
-@pytest.mark.parametrize("script", [TRITON_LOWERED, FREE_LOWERED], ids=["a launch's", "no launch's"])
 def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_program_and_process(
-        tmp_path, script):
-    """A cache directory the user names keeps each Pallas Triton lowering beside its programs as it keeps
-    Mosaic GPU's (`kept_lowerings.PallasLowerings`): a launch's Triton kernel (the gated delta rule's chunk
-    solve, `fla_gdn.kkt_solve`) lowered by a second program of the process and by a second process is read
-    back, where every process lowered every Triton kernel again, about a second each; and a kernel called
-    outside any launch (a free-standing `launches.pallas_call`, as a sparse selection's or an indexer's
-    are), its name no launch's, by its own body (`kept_lowerings.body_identity`), where every lowering of it
-    was unkeyed (row 17183: a recomputed frontier step lowered its free kernels again in each program)."""
+        tmp_path):
+    """A kernel outside any named launch (`launches.pallas_call`) is kept by its own body
+    (`kept_lowerings.body_identity`). A second program and a second process both reuse the lowering."""
     from process_support import fresh
 
     def lowered(programs: int) -> list[dict]:
-        return fresh(script, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
+        return fresh(FREE_LOWERED, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
                      variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
 
     first, again = lowered(2)
@@ -441,12 +398,10 @@ print(jax.config.jax_compilation_cache_dir, jax.config.jax_persistent_cache_min_
 on_the_host = "://" not in records_root()
 import dew.data.storage
 print(on_the_host, records_root().startswith(sys.argv[1]))
-# Dew's own records of the cache: a derived choice, a certification verdict and a GPU's measured picks.
-verdict_store.store_choice("sm90", "a launch", (64, 128))
+# A certification verdict and measured GPU picks share the bucket.
 verdict_store.store_verdict("sm90", "a launch", {})
 pick_store._store("NVIDIA H100", {})
-print(verdict_store.stored_choice("sm90", "a launch") == (64, 128))
-verdict_store.choices_written()
+print(verdict_store.stored_verdict("sm90", "a launch") == {})
 print(len(fsspec.filesystem("memory").find(sys.argv[1].split("://")[1])))
 # Two nodes keeping one record at once, a third reading it: the first's is kept, read whole or not at all, and
 # a later writer's leaves it.
@@ -476,7 +431,7 @@ print(pick_store._stored(picks, tuning._contents(picks)))
 """
 """A process that set two of JAX's cache settings naming its cache (`enable_compilation_cache`), printing
 JAX's cache directory and its settings after, then keeping Dew's own records of the cache and printing
-whether its derived choice reads back, how many objects an in-memory bucket's cache holds, a raced record's
+whether its certification reads back, how many objects an in-memory bucket's cache holds, a raced record's
 and a raced store of picks'."""
 
 
@@ -499,7 +454,7 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     the settings its caller made of JAX's are kept, a compile-time threshold and a kernel cache asked of JAX,
     where a named cache's set every program cached and took JAX's kernel caches off (row 15453); a threshold
     it left unset keeps every program, its size threshold below every program's. Dew's own records of the
-    cache, its kernels' derived choices, verdicts and measured picks, are kept in the bucket beside its
+    cache, its kernels' verdicts and measured picks, are kept in the bucket beside its
     executables and read back, so a node new to the cache reads them (they were kept on each host apart, a
     pool's new node certifying every kernel again), none under the bucket's URL in the working directory (row
     15528). Two nodes keeping one record at once keep the first's whole, the store making an object only where
@@ -515,16 +470,15 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     ran = subprocess.run([sys.executable, "-c", CACHED, "memory://a-bucket/cache"], cwd=work,
                          env=_uncached_environment(tmp_path), capture_output=True, text=True, timeout=120)
     assert ran.returncode == 0, ran.stderr
-    assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "-1", "all", "True", "True", "True", "3",
+    assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "-1", "all", "True", "True", "True", "2",
                                   "True", "True", "True", '["another\'s"]']
     assert not any(work.iterdir())
 
 
-def test_parallel_lowering_and_certification_workers_isolate_and_guard_shared_caches(tmp_path):
+def test_parallel_lowering_and_certification_workers_isolate_and_guard_shared_caches():
     """Row 19587: background workers spawned via `compiling.submitted` or running under `refusals.unblocked`
-    must not mutate an enclosing thread's `_facts.recording()` dict while it is iterated; `storing_choices`
-    retains immediate visibility inside synchronous `unblocked` traces, publishes snapshots on success, and
-    publishes nothing on exception; shared caches (`_facts`, `kept_lowerings._PROGRAMS`,
+    must not mutate an enclosing thread's `_facts.recording()` dict while it is iterated. The
+    shared caches (`_facts`, `kept_lowerings._PROGRAMS`,
     `_cache._named_states`, `_code._TREE`) tolerate concurrent parallel lowering reads and writes."""
     import contextvars
     import threading
@@ -534,7 +488,7 @@ def test_parallel_lowering_and_certification_workers_isolate_and_guard_shared_ca
     import jax.numpy as jnp
 
     from dew import _cache, _code, _facts
-    from dew.nn.kernels import options, verdict_store
+    from dew.nn.kernels import options
     from dew.nn.kernels.templates import compiling, kept_lowerings, refusals
 
     @_facts.traced_fact
@@ -577,45 +531,13 @@ def test_parallel_lowering_and_certification_workers_isolate_and_guard_shared_ca
         thread.join()
         assert not errors, errors
 
-    # 3. `verdict_store.storing_choices` preserves immediate visibility inside synchronous `unblocked()`,
-    #    drops both synchronous and late-worker choices on exceptional exit, and publishes both in-scope
-    #    and late-worker choices cleanly on successful commit.
-    with verdict_store.verdicts_kept_in(str(tmp_path / "choices")):
-        aborted_ctx: list[contextvars.Context] = []
-        with pytest.raises(RuntimeError), verdict_store.storing_choices():
-            verdict_store.store_choice("sm103", "outer_key", (16, 32))
-            with refusals.unblocked():
-                assert verdict_store.stored_choice("sm103", "outer_key") == (16, 32)
-                verdict_store.store_choice("sm103", "inner_key", (64, 64))
-            aborted_ctx.append(contextvars.copy_context())
-            raise RuntimeError("abort batch")
-        # Late worker finishing after an aborted batch must not publish.
-        aborted_ctx[0].run(verdict_store.store_choice, "sm103", "late_aborted", (99, 99))
-        verdict_store.choices_written()
-        assert verdict_store.stored_choice("sm103", "outer_key") is None
-        assert verdict_store.stored_choice("sm103", "inner_key") is None
-        assert verdict_store.stored_choice("sm103", "late_aborted") is None
-
-        committed_ctx: list[contextvars.Context] = []
-        with verdict_store.storing_choices():
-            compiling.independent(
-                list(range(32)),
-                lambda slot: verdict_store.store_choice("sm103", f"par_{slot}", (slot, slot + 1)))
-            committed_ctx.append(contextvars.copy_context())
-        committed_ctx[0].run(verdict_store.store_choice, "sm103", "late_committed", (7, 8))
-        verdict_store.choices_written()
-        assert verdict_store.stored_choice("sm103", "par_0") == (0, 1)
-        assert verdict_store.stored_choice("sm103", "par_31") == (31, 32)
-        assert verdict_store.stored_choice("sm103", "late_committed") == (7, 8)
-
-    # 4. Concurrent `kept_lowerings.hooked_program`/`owned_body`, `_cache.trace_states`, and `_code.reached`.
+    # 3. Concurrent `kept_lowerings.hooked_program`, `_cache.trace_states`, and `_code.reached`.
     bodies = [jax.make_jaxpr(lambda x, k=k: x + jnp.float32(k))(
         jax.ShapeDtypeStruct((4,), jnp.float32)).jaxpr for k in range(8)]
 
     def worker(slot: int) -> tuple[str, bool]:
         body = bodies[slot % len(bodies)]
-        owned = kept_lowerings.owned_body(body)
-        found = kept_lowerings.hooked_program(owned)
+        found = kept_lowerings.hooked_program(body)
         _cache.trace_states()
         _code.reached([kept_lowerings.hooked_program])
         return found
@@ -623,3 +545,4 @@ def test_parallel_lowering_and_certification_workers_isolate_and_guard_shared_ca
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(worker, range(64)))
     assert all(portable for _, portable in results)
+    assert len(set(results)) == len(bodies)

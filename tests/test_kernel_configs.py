@@ -9,24 +9,20 @@ import functools
 import itertools
 import json
 import logging
-import math
-import os
 import threading
-from pathlib import Path
 
 import fla_gdn_support as support
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import rime
 from fla_gdn_support import kda_training_cases
-from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations
+from generation_support import COMPILES_FOR_TPU, generations
 from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures, lowered_for
 
 from dew import _facts
 from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, targets
-from dew.nn.kernels.templates import assembled, compiling, report, swizzling
+from dew.nn.kernels.templates import compiling, report
 
 
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])
@@ -131,6 +127,7 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
     from concurrent.futures import ThreadPoolExecutor
 
     import compile_evidence
+    import compile_records
 
     monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path))
     monkeypatch.setenv("DEW_XLA_CACHE_URL", "http://unreached.invalid")
@@ -145,25 +142,26 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
         pytest.fail("a test waited for its optional store")
 
     monkeypatch.setattr(records, "written", never_write)
+
     def produce(i):
-        key = compile_evidence.PREFIX + f"{i:064x}"
-        refused = compile_evidence.Evidence(None, None, (), str(i), None, None)
-        return compile_evidence.evidence(key, lambda: refused)
+        key = compile_records.PREFIX + f"{i:064x}"
+        return compile_records.kept(key, lambda: compile_records.Compile([(str(i), b"\x08\x01")]))
 
     with ThreadPoolExecutor(8) as pool:
         values = list(pool.map(produce, range(128)))
-    files = tmp_path / "compile-cache-outbox" / records.CACHE_PREFIX / compile_evidence.PREFIX
-    kept = [json.loads((files / f"{i:064x}").read_bytes())["refusal"] for i in range(128)]
-    assert kept == [x.refusal for x in values]
+    files = tmp_path / "compile-cache-outbox" / records.CACHE_PREFIX / compile_records.PREFIX
+    kept = [json.loads((files / f"{i:064x}").read_bytes()) for i in range(128)]
+    assert kept == [value.record() for value in values]
     assert (writer.queued, writer.skipped) == (128, 0)
     # Re-publishing an existing key preserves the first writer's bytes with no stray temps.
-    writer.put(compile_evidence.PREFIX + f"{0:064x}", "test", b'{"refusal":"overwrite"}')
-    assert json.loads((files / f"{0:064x}").read_bytes())["refusal"] == "0"
+    writer.put(compile_records.PREFIX + f"{0:064x}", "test", b"{}")
+    assert json.loads((files / f"{0:064x}").read_bytes()) == kept[0]
     assert not [p for p in files.iterdir() if p.name.startswith(".")]
 
 
 def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_path, monkeypatch):
     import compile_evidence
+    import compile_records
 
     # GPU sessions have an artifact directory but no CPU agent capable of publishing into their store.
     monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "out"))
@@ -175,7 +173,7 @@ def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_p
     writer = compile_evidence.Publications()
     writer.put("illegal:key", "test", b"failure")
     def publish(i):
-        worker_key = compile_evidence.PREFIX + f"{i:064x}"
+        worker_key = compile_records.PREFIX + f"{i:064x}"
         writer.put(worker_key, "test", str(i).encode())
         return records.store("test").get(f"{records.CACHE_PREFIX}/{worker_key}")
 
@@ -303,99 +301,6 @@ def test_each_triton_call_needs_a_launch_of_its_own():
         assert ({"probe", "probe_headroom"} - {said}).isdisjoint(evidence["error"].split())
 
 
-def test_records_a_failed_process_of_their_own_wrote_are_refused():
-    """A test whose Mosaic GPU modules this process compiled before its gate, printing no PTX of them, runs
-    again in a pytest process of its own (`kernel_compile.compiled_apart`), whose records are written before
-    its own checks and teardown: a test that wrote them there and then failed gives none (row 1877)."""
-    import apart_records
-    from kernel_compile import compiled_apart
-
-    test = os.environ["PYTEST_CURRENT_TEST"].rsplit(" ", 1)[0]
-    if apart_records.RECORDS in os.environ:
-        apart_records.written(Path(os.environ[apart_records.RECORDS]), test, 0, [])
-        pytest.fail("this test failed after it wrote its records, as a failed teardown does")
-    with pytest.raises(RuntimeError):
-        compiled_apart(test, 0)
-
-
-def _scratch_estimate(size=1024):
-    """A body's scratch as its lowering states it (`lowered_reads.MosaicLaunch`): `size` shared bytes, no
-    tensor memory."""
-    return size, 0
-
-
-@COMPILES_ON_CPU
-def test_the_resource_gate_refuses_spills_and_invalid_allocations():
-    """Read complete, contradictory and incomplete reports through the compile gate."""
-    from kernel_compile import inherited, mosaic_failures, reports
-
-    within = {"kernel": "k", "unread": [], "shared": 1024, "tmem": 256, "registers": 168, "spilled": 0,
-              "cap": 168}
-    record = {"name": "case", "limit": 2048, "tmem_limit": 512, "kernels": [within]}
-    assert not mosaic_failures([record])
-    for past in ({"shared": 4096}, {"tmem": 513}, {"spilled": 40},
-                 {"unread": ["shared bytes", "tensor memory columns"], "shared": None, "tmem": None}):
-        assert mosaic_failures([{**record, "kernels": [{**within, **past}]}])
-    for incomplete in ({"kernels": []}, {"shared": 4096}, {"uncertified": ["Oversized at Rows(1)"]}):
-        assert mosaic_failures([{**record, **incomplete}])
-
-    complete = _scratch_estimate()
-    compiled = {"a": {"registers": 168, "spilled": 0}, "b": {"registers": 255, "spilled": 40}}
-    binary = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024)
-    partial = reports({"a": complete, "c": (1024, None)},
-                      [binary, dataclasses.replace(binary, kernel="b", registers=255, frame=40)])
-    a, b, c = [inherited(dataclasses.asdict(held), compiled, "sm90") for held in partial]
-    assert not a["unread"]
-    assert set(b["unread"]) == {"shared bytes", "tensor memory columns"}
-    assert set(c["unread"]) == {"shared bytes", "tensor memory columns", "binary", "registers", "spills"}
-    assert len(mosaic_failures([{**record, "kernels": [{**each, "cap": 255} for each in (a, b, c)]}])) == 2
-    for scratch, shared, evidence in ((1024, 512, None), (0, 512, None), (0, 512, 16), (0, 0, 16)):
-        with pytest.raises(ValueError):
-            reports({"a": _scratch_estimate(scratch)}, [dataclasses.replace(binary, shared=shared)],
-                    allocated={"a": evidence})
-    [missing] = reports({"a": complete}, [])
-    unbound = inherited(dataclasses.asdict(missing), compiled, "sm90")
-    assert "binary" in unbound["unread"] and mosaic_failures([{**record, "kernels": [unbound]}])
-
-
-def test_a_kernel_no_ptx_covers_takes_its_binarys_figures_only_under_every_build_its_gpus_run(monkeypatch):
-    """Only the entire toolchain can stand in for missing PTX. Retain losses on cache hits."""
-    import kernel_compile as kc
-
-    def judged(build, gpu, notes=()):
-        monkeypatch.setattr(kc, "cuda_builds", lambda: [build])
-        binary = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024, notes=notes)
-        [read] = kc.reports({"a": _scratch_estimate()}, [binary])
-        return kc.inherited(dataclasses.asdict(read), {}, gpu)
-
-    taken = judged("cuda13", "sm100")
-    assert (taken["registers"], taken["spilled"]) == (168, 0) and not taken["unread"], taken
-    for code in (assembled.IGNORED_RAISE, "C7512"):
-        noted = judged("cuda13", "sm100", (assembled.AssemblerNote(code, "loss"),))
-        run = {"name": "decode", "limit": 2048, "tmem_limit": 512, "kernels": [{**noted, "cap": 168}]}
-        assert kc.mosaic_failures([run])
-    for gpu in ("sm90", "sm100"):
-        held = judged("cuda12", gpu)
-        assert held["registers"] is None and {"registers", "spills"} <= set(held["unread"]), held
-
-
-def test_the_resource_gate_refuses_two_kernels_of_one_name_and_launch():
-    """Evidence of one kernel's name and launch from two kernels is one kernel's at most: two modules
-    (`report.kernel_modules`) or two binaries (`reports`) of one raise."""
-    from kernel_compile import reports
-
-    from dew.nn.kernels.lowered import KernelCall, KernelsOfOneName
-
-    calls = [KernelCall("mosaic_gpu", "k", b"", module, None, "0123456789") for module in ("aa", "bb")]
-    assert report.kernel_modules(calls[:1]) == {"k__l0123456789": "aa"}
-    with pytest.raises(KernelsOfOneName):
-        report.kernel_modules(calls)
-    binaries = [assembled.Binary("k", "0123456789", registers, 0, "mosaic_gpu") for registers in (168, 200)]
-    assert len(reports({}, binaries[:1])) == 1
-    with pytest.raises(ValueError):
-        reports({}, binaries)
-
-
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
 def test_splash_compiles_for_a_v5e_with_libtpu():
@@ -496,7 +401,10 @@ def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every
     compiled = kernel_calls(lowered, unrun=True)
     weighted = kernel_launches(lowered, unrun=True)
     assert compiled == [call for call, _ in weighted]
-    assert {call.name for call in reached_calls(lowered)} == {"doubled", "decremented"}
+    live = {call.name for call in reached_calls(lowered)}
+    assert live == {"doubled", "decremented"}
+    entries, _, _ = report._assembled_launch(lowered, generation.compile_only_gpus("sm90")[0])
+    assert live <= {binary.traced for _, binary in entries.values()}
     assert {call.name: count for call, count in weighted} == {
         "unrun_kernel": 0, "doubled": 0, "decremented": 3}
     with _watchdog_lines(2) as named:
@@ -630,70 +538,6 @@ def test_a_price_traced_held_by_stage_keys_the_stage_local_sites():
     assert options.price_context() is not None
     held, other = priced(((0, 4), (4, 4))), priced(((0, 8),))
     assert held is not None and held == priced(((0, 4), (4, 4))) and other is not None and other != held
-
-
-@pytest.mark.parametrize("swizzle", [swizzling.UNSWIZZLED, 32, 64, 128])
-def test_a_traced_staged_address_is_the_staging_rules_at_every_row_below_its_anchor(swizzle):
-    """The staged address traced in a kernel's MLIR (`swizzling.TracedStaging`), its anchor at a row and a
-    column and each row below it within the anchor's tile, folds to the staging's own address
-    (`rime.schedule_staged_address`) of that row and column, for a block of 256-byte rows at each swizzle: the
-    one traced form a drain reads a staged tile by."""
-    from jax._src.interpreters import mlir as jax_mlir
-    from jax._src.lib.mlir import passmanager
-    from jax.experimental.mosaic.gpu import utils as mgpu_utils
-    from jax.extend.mlir import ir
-    from jax.extend.mlir.dialects import func
-
-    row_bytes = 256
-    staging = swizzling.TracedStaging(row_bytes, swizzle)
-    cases = [(row, column, below) for row in range(0, 24, 3) for column in range(0, row_bytes, 48)
-             for below in (None, *range(swizzling.TILE_ROWS - row % swizzling.TILE_ROWS))]
-    with jax_mlir.make_ir_context(), ir.Location.unknown():
-        module = ir.Module.create()
-        i32 = ir.IntegerType.get_signless(32)
-        with ir.InsertionPoint(module.body):
-            function = func.FuncOp("addresses", ir.FunctionType.get([], [i32] * len(cases)))
-            with ir.InsertionPoint(function.add_entry_block()):
-                anchors = {(row, column): staging.anchor(mgpu_utils.c(row, i32), mgpu_utils.c(column, i32))
-                           for row, column, _ in cases}
-                func.ReturnOp([staging.address(anchors[row, column],
-                                               None if below is None else mgpu_utils.c(below, i32))
-                               for row, column, below in cases])
-        passmanager.PassManager.parse("builtin.module(canonicalize)").run(module.operation)
-        returned = function.entry_block.operations[len(function.entry_block.operations) - 1]
-        folded = [ir.IntegerAttr(value.owner.attributes["value"]).value for value in returned.operands]
-    assert folded == [rime.schedule_staged_address(row + (below or 0), column, row_bytes, swizzle)
-                      for row, column, below in cases]
-
-
-@pytest.mark.parametrize(("shape", "dtype"), [((128, 64), jnp.bfloat16), ((128, 192), jnp.bfloat16),
-                                              ((64, 64), jnp.float32), ((16, 8), jnp.bfloat16),
-                                              ((128, 128), jnp.int8), ((128, 64), jnp.int8)])
-def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_banks_once(shape, dtype):
-    """An mma.sync output tile's staging (`Issuer.fragment_swizzle`): each warp store of its accumulator
-    fragment (an 8-row slab by 8 columns, two elements a lane) passes shared memory's banks the fewest times
-    at the staging chosen, once a phase where a swizzle's row fits its columns, by the staging's own address
-    arithmetic (`rime.schedule_staged_address`), a one-byte tile's too, whose lanes' two elements fill half a
-    word; plain, rows of 128 bytes share their banks (row 5271's dense kernel gradient's bank conflicts)."""
-    from dew.nn.kernels.templates import mosaic_sm80
-
-    family = mosaic_sm80.Mma(jnp.dtype(dtype))
-    itemsize = jnp.dtype(dtype).itemsize
-    row_bytes = shape[1] * itemsize
-
-    def passes(swizzle: int) -> int:
-        addresses = [rime.schedule_staged_address(lane // 4, (2 * (lane % 4)) * itemsize, row_bytes, swizzle)
-                     for lane in range(32)]
-        return rime.schedule_wavefronts(addresses, 2 * itemsize)
-
-    chosen = family.fragment_swizzle(shape, dtype)
-    phases = math.ceil(32 * 2 * itemsize / 128)  # of 32 banks, 4 bytes each
-    if row_bytes % swizzling.NARROWEST_SWIZZLE_BYTES == 0:
-        assert chosen != swizzling.UNSWIZZLED and passes(chosen) == phases
-    else:
-        assert chosen == swizzling.UNSWIZZLED
-    if row_bytes == 128:
-        assert passes(swizzling.UNSWIZZLED) > phases
 
 
 def test_a_build_stating_its_gpus_kind_derives_from_that_parts_facts_and_loads_on_that_kind_alone():

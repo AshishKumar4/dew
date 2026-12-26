@@ -58,6 +58,8 @@ def _launch(entry: object) -> tokamax.BoundArguments:
     op = decoded(entry.get("op"))
     if not isinstance(op, tokamax.Op):
         raise Unreadable(f"a stored launch's op is no tokamax Op: {op!r}")
+    if isinstance(op, KernelOp) and op.pulled is not False:
+        raise Unreadable("this launch needs a forward timing independent of its pullback")
     ba = tokamax.BoundArguments(op, {name: decoded(value) for name, value in arguments.items()})
     if set(arguments) != set(ba.signature.parameters) - {"config"}:
         raise Unreadable(f"{type(op).__name__}'s stored arguments are not this checkout's: "

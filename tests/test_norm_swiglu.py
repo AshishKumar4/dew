@@ -1372,10 +1372,7 @@ def fused_blend(*, axes=None):
 @pytest.mark.check1_shards(seeds=32, per_task=8)
 @pytest.mark.parametrize("width", [64, 1000])
 def test_a_memory_blend_and_every_gradient_hold_the_float64_gate(width):
-    """A cross-pass memory's four lanes mixed by each token's matrix and blended toward the total at their
-    rates, one launch over the tokens' rows (`norm_swiglu.memory_blend`: the lanes planes of their own, the
-    matrix and the rates a token's values): the lanes and every operand's gradient on par with XLA's (check
-    1), over a whole tile and a masked one."""
+    """Check the four-lane blend and every gradient at a tiled and a masked width."""
     def draw(index):
         keys = [drawn_key(31 + at, index) for at in range(5)]
         lanes = jax.random.normal(keys[0], (4, 3, 37, width)).astype(jnp.bfloat16)
@@ -1389,9 +1386,8 @@ def test_a_memory_blend_and_every_gradient_hold_the_float64_gate(width):
 
 
 def test_a_memory_blend_of_three_lanes_lowers_its_launches_for_an_h100():
-    """A memory blend of three lanes, forward and reverse, lowered for an H100 at a width of 2048: Rime's
-    launch each way (`rime.mhc_stream_mix`)."""
     from kernel_compile import lowered_for
+    from reference_error import dot_precisions
 
     from dew.nn.kernels.lowered import kernel_calls
 
@@ -1404,7 +1400,9 @@ def test_a_memory_blend_of_three_lanes_lowers_its_launches_for_an_h100():
     specs = (lanes, matrices, rates, jax.ShapeDtypeStruct((256, 2048), jnp.bfloat16), lanes)
     with generation.assumed("sm90"):
         lowered = lowered_for(step, specs, "sm90")
+        fp32 = [p for p, dtype, _ in dot_precisions(step, *specs) if dtype == jnp.float32]
     calls = [(call.kind, call.name) for call in kernel_calls(lowered, unrun=True)]
     assert calls == [("rime", "mhc_stream_mix")] * 2, calls
+    assert fp32 and all(p != (jax.lax.Precision.HIGHEST,) * 2 for p in fp32), fp32
 
 

@@ -97,7 +97,6 @@ def sites() -> dict[str, Site]:
     """Every recorded site by name: each regime's forward and gradient of the rated scan."""
     import test_recurrence_stability as stability
     from test_recurrence_chunk import cotangents as drawn_cotangents
-    from test_recurrence_template_stability import bf16
 
     hooks = stability.SITES["rated"]
     found = {}
@@ -107,14 +106,14 @@ def sites() -> dict[str, Site]:
 
         def forward(seed, tag=tag, regime=regime):
             normal = _normals(tag, 0, seed)
-            operands = bf16(stability.stressed(hooks, regime, seed, normal=normal)[0], hooks)
+            operands = stability.bf16(stability.stressed(hooks, regime, seed, normal=normal)[0], hooks)
             return operands, drawn_cotangents(operands, seed, normal=normal)
 
         def gradient(seed, tag=tag, regime=regime):
             normal = _normals(tag, 1, seed)
             operands, (out, final) = stability.cotangents(hooks, regime, seed, normal=normal)
             restored = stability.restarting(lambda given: given, regime)(operands)
-            return bf16(restored, hooks), (out.astype(jnp.bfloat16), final)
+            return stability.bf16(restored, hooks), (out.astype(jnp.bfloat16), final)
 
         found[f"stability/rated/{regime}/forward"] = Site(forward, FORWARD)
         found[f"stability/rated/{regime}/gradient"] = Site(gradient)

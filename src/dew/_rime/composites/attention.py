@@ -703,20 +703,27 @@ _BIAS_TERMS = {"key": 1, "dense": 1, "separable": 2, "band": 1}
 """Each bias form's terms (`Bias.terms`), a band's origins beside its one."""
 
 
-def _counted(deterministic: bool, *, turned: bool) -> int:
-    """The counters a reverse call of `rime.attention` takes, each a zero operand after its first gradient's
-    (a backward's `dq`, a delta's `D` terms) that its launch returns aliased after its gradients and before a
-    bias's: the turns, where it is `deterministic` or pulls its queries' rotations back (`turned`), then the
-    ticket, where `deterministic`."""
-    return int(deterministic or turned) + int(deterministic)
+def _counted(deterministic: bool) -> int:
+    """The counters a delta call of `rime.attention` takes where `deterministic`, each a zero operand after
+    its `D` terms that its launch returns aliased after its gradients and before a bias's: the turns, then
+    the ticket. A backward takes none: a deterministic one, or one pulling its queries' rotations back, runs
+    as Rime's two passes, the queries' gradient a pass of its own (`_dq_summed`)."""
+    return 2 if deterministic else 0
 
 
-def _counters(stats: tuple[int, int, int], layout: str, *, deterministic: bool,
-              turned: bool) -> tuple[jax.Array, ...]:
-    """`_counted`'s zeros for a call of `stats` `(B, Hq, Sq)`: the turns int32 laid as its statistics, the
-    ticket int32 `[1]`."""
-    turns = (_stats(jnp.zeros(stats, jnp.int32), layout),) if deterministic or turned else ()
-    return (*turns, *((jnp.zeros((1,), jnp.int32),) if deterministic else ()))
+def _counters(stats: tuple[int, int, int], layout: str, *, deterministic: bool) -> tuple[jax.Array, ...]:
+    """`_counted`'s zeros for a delta call of `stats` `(B, Hq, Sq)`: the turns int32 laid as its statistics,
+    the ticket int32 `[1]`."""
+    if not deterministic:
+        return ()
+    return _stats(jnp.zeros(stats, jnp.int32), layout), jnp.zeros((1,), jnp.int32)
+
+
+def _dq_summed(deterministic: bool, turned: bool) -> bool:
+    """Whether a backward call of `rime.attention` sums its queries' gradient into a zero operand `dq` its
+    launch returns aliased (its atomic adds); a `deterministic` one, or one pulling its queries' rotations
+    back (`turned`), writes it whole, a pass of its own over the keys, and takes none."""
+    return not (deterministic or turned)
 
 
 def _stripped(found: tuple[jax.Array, ...], lead: int, taken: int) -> tuple[jax.Array, ...]:
@@ -777,10 +784,12 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
             # The output form reads the ungated output; the products form neither it nor a gate.
             (out,), at = _take_optional(operands, at, not products)
             reverse, at = (dout, lse, tail, out, operands[at]), at + 1
+            taken = _counted(bool(deterministic))
+            counters, at = tuple(operands[at:at + taken]), at + taken
         else:
-            reverse, at = (dout, lse, tail, *operands[at:at + 2]), at + 2
-        taken = _counted(deterministic, turned=direction == "backward" and bool(prologue.get("query_rope")))
-        counters, at = tuple(operands[at:at + taken]), at + taken
+            # The delta, then the zero `dq` a summing backward adds its queries' gradient into.
+            taken = 1 + int(_dq_summed(bool(deterministic), bool(prologue.get("query_rope"))))
+            reverse, at = (dout, lse, tail, *operands[at:at + taken]), at + taken
     walked, at = _walked_parts(operands, at, layout, heads, spans=spans, ids=ids, bits=bits, bias=bias,
                                dropout=dropout, drop_queries=drop_queries, drop_keys=drop_keys,
                                query_scales=query_scales, key_scales=key_scales)
@@ -868,8 +877,9 @@ def _surface_backward_decomp(operands: tuple[jax.Array, ...], reverse: tuple, wa
     """The backward direction's results (`_surface_decomp`): `dq`, then `dk` and `dv` (each query head's
     summed over its key head's group, the values' within the keys' where they are its columns), then its
     `counters` as given (`_counted`'s), then each bias term's; the queries' and keys' rotated back where
-    `rotary` names theirs."""
-    dout, lse, tail, delta, dq_init = reverse
+    `rotary` names theirs; `dq` added to the zero operand a summing backward takes (`_dq_summed`), after its
+    delta among its `reverse` operands."""
+    dout, lse, tail, delta, *summed = reverse
     dq, dk, dv, dterms = _surface_backward_f32(
         walk, _bshd(dout, layout, heads), _stats_bhs(lse, layout, heads), _stats_bhs(tail, layout, heads),
         _stats_bhs(delta, layout, heads), keys_too=keys_too)
@@ -881,7 +891,7 @@ def _surface_backward_decomp(operands: tuple[jax.Array, ...], reverse: tuple, wa
             dk = _rotated(dk, rotary.key_angles, rotary.rope, rotary.span, back=True)
     if rotary is not None and rotary.query_angles is not None:
         dq = _rotated(dq, rotary.query_angles, rotary.rope, rotary.span, back=True)
-    found = (_laid(dq, layout) + dq_init.astype(jnp.float32),)
+    found = (_laid(dq, layout) + summed[0].astype(jnp.float32) if summed else _laid(dq, layout),)
     if dk is not None and dv is not None:
         found += (_laid(dk, layout),) + (() if in_key else (_laid(dv, layout),))
     found += counters
@@ -916,7 +926,7 @@ class _SurfaceWork:
     def __call__(self, decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *, direction: str,
                  mask: str, layout: str, heads: int, window_size: int = 0, value_dim: int | None = None,
                  grads: str = "all", spans: bool = False, delta_form: str | None = None,
-                 dropout: float | None = None, **unread: AttrInput) -> Work:
+                 dropout: float | None = None, fill: float | None = None, **unread: AttrInput) -> Work:
         from dew.telemetry.instrumentation import attention_work
 
         del decomposition, unread
@@ -925,15 +935,18 @@ class _SurfaceWork:
             return Work(0.0, 0.0, bounded=False)
         q, k = operands[0], operands[1]
         batch, query_heads, queries = _stats_shape(q, layout, heads)
-        # The keys left of its own a query reaches (-1 unbounded) and right of it (`_visible`).
-        window = (window_size - 1 if mask == "sliding_window" else -1, -1 if mask == "full" else 0)
-        if self.reached is not None:
-            window = (_narrower(window[0], self.reached[0]), _narrower(window[1], self.reached[1]))
+        # A finite fill weighs even keys outside the mask and spans. Every tile participates.
+        window = (-1, -1)
+        if fill is None:
+            window = (window_size - 1 if mask == "sliding_window" else -1, -1 if mask == "full" else 0)
+            if self.reached is not None:
+                window = (_narrower(window[0], self.reached[0]), _narrower(window[1], self.reached[1]))
         model, hardware = attention_work(
-            queries, k.shape[1], window, first=0, reads=self.reads, rows=batch * query_heads,
+            queries, k.shape[1], window, first=0, reads=self.reads if fill is None else None,
+            rows=batch * query_heads,
             width=q.shape[-1], value=operands[2].shape[-1] if value_dim is None else value_dim,
             backward=direction == "backward", keys_too=grads != "dq")
-        return Work(0.0 if direction == "delta" else model, hardware, bounded=spans)
+        return Work(0.0 if direction == "delta" else model, hardware, bounded=spans and fill is None)
 
 
 def _surface_attributes(q: jax.Array, *, layout: str, heads: int, mask: str, scale: float, window_size: int,
@@ -992,11 +1005,8 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
     its keys arrive prologued), and its `gate` multiplies the output (`Gate`); a call keeping its residuals
     returns the softmax's ungated output (`keeps_ungated`) and then the prologued queries
     (`keeps_prologued`) after the rest. Its products at `precision`: TF32's at the default, an fp32 call's,
-    IEEE fp32's accuracy at the highest (its fp32 operands split into TF32 parts). `reads` the most keys each
-    query's spans let it see where given (a selection's budget, QSA's), which the work its launch states holds
-    to (`_SurfaceWork`). `reads` the most keys each query's spans let it see where given (a selection's
-    budget, QSA's), and `reached` the keys left and right of its own each reaches beside `mask` (its call's
-    static causality and window over spans), which the work its launch states holds to (`_SurfaceWork`)."""
+    IEEE fp32's accuracy at the highest (its fp32 operands split into TF32 parts). Without a fill, `reads`
+    bounds the keys per query and `reached` bounds the keys on either side of it (`_SurfaceWork`)."""
     if (v is None) != (value_dim is not None):
         raise ValueError("values from the keys' leading columns take their width (`value_dim`), and V none")
     if sinks is not None and carried is not None:
@@ -1074,7 +1084,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
         cotangent = _bshd(dout, layout, heads).astype(jnp.float32)
         rowed = jnp.sum(cotangent * _bshd(carried.acc, layout, heads).astype(jnp.float32), axis=-1)
         terms = terms + _stats(weight * jnp.moveaxis(rowed, 1, 2), layout)
-    counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=False)
+    counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic)
     ops = [q, k, *(() if v is None else (v,)), *(() if gate is None else (gate.values,)), dout, lse, lse_tail,
            *(() if products else (out.astype(jnp.float32),)), terms, *counters, *_taken(spans, bias, dropout)]
     return _stripped(tuple(_emit_working(
@@ -1104,18 +1114,17 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
     `dk` holding the values' gradient where V is K's leading columns (no `dv`), `dq` alone with `dq_only`, a
     gradient of each of `bias`'s terms after them, laid out as its term; a prologued call's `q` and `k` its
     prologued queries and keys, whose gradients `rotary` rotates back to before their rotations, and a gated
-    call's `dout` the delta's `dO_eff`. A `deterministic` call sums the queries' gradient in a fixed order
-    over two counters of zeros (turns `[B, Hq, Sq]` and a ticket, int32). `reads` and `reached` as
-    `attention_surface`'s."""
+    call's `dout` the delta's `dO_eff`. A `deterministic` call, or one rotating its queries' gradient back,
+    writes that gradient whole in a pass of its own (Rime's two passes); any other sums it into a zero
+    operand (`_dq_summed`). `reads` and `reached` as `attention_surface`'s."""
     terms = () if bias is None else bias.terms
     turned = rotary is not None and rotary.query_angles is not None
-    counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=turned)
+    summed = _dq_summed(deterministic, turned)
     ops = [q, k, *(() if v is None else (v,)), dout, lse, lse_tail, delta,
-           jnp.zeros(q.shape, jnp.float32), *counters, *_taken(spans, bias, dropout),
+           *((jnp.zeros(q.shape, jnp.float32),) if summed else ()), *_taken(spans, bias, dropout),
            *(() if rotary is None else rotary.operands()),
            *(jnp.zeros(term.shape, jnp.float32) for term in terms)]
-    lead = 1 if dq_only else 2 if v is None else 3
-    return _stripped(_emit_working(
+    return tuple(_emit_working(
         "rime.attention", _surface_decomp, _SurfaceWork(reads, reached), *ops, direction="backward",
         grads="dq" if dq_only else None,
         bias_grads=True if bias is not None else None, deterministic=True if deterministic else None,
@@ -1123,8 +1132,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
                               softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
                               value_dim=value_dim, accurate=accurate, precision=precision,
-                              uses_pdl=uses_pdl)),
-        lead, len(counters))
+                              uses_pdl=uses_pdl)))
 
 
 def initial_gradients(dout: jax.Array, delta: jax.Array, lse: jax.Array, lse_tail: jax.Array, *,
@@ -1154,16 +1162,6 @@ def initial_gradients(dout: jax.Array, delta: jax.Array, lse: jax.Array, lse_tai
 
 _CODES = {jnp.dtype(jnp.int8): "s8", jnp.dtype(jnp.float8_e4m3fn): "e4m3"}
 """A quantized cache's codes' `codes` attribute, by their dtype."""
-
-_BYTES = (jnp.dtype(jnp.int8), jnp.dtype(jnp.float8_e8m0fnu))
-"""The element types the XLA wire of the fork's Rime calls carries as their bytes, uint8 (its types stop at u8
-until the fork's next post): an int8 code's and an E8M0 scale's, their `codes` and `kv_scales` attributes
-stating them."""
-
-
-def _wired(value: jax.Array) -> jax.Array:
-    """`value` as the wire carries it: its bytes where its element type is one the wire lacks (`_BYTES`)."""
-    return jax.lax.bitcast_convert_type(value, jnp.uint8) if value.dtype in _BYTES else value
 
 
 class DecodeCache(NamedTuple):
@@ -1296,20 +1294,13 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
         taken = Spans(start, end, query_ids, key_ids, words)
     kv_lens, at = operands[at], at + 1
     (table, rows), at = _take_optional(operands, at, page_size > 0, sources)
-    (sink,), at = _take_optional(operands, at, sinks is not None)
+    (k_scale, v_scale, sink), at = _take_optional(
+        operands, at, kv_scales is not None, kv_scales is not None and not in_key, sinks is not None)
     carried = None
     if initial is not None:
         acc = operands[at + 2] if initial == "carried_values" else None
         carried, at = Carried(operands[at], operands[at + 1], acc), at + (3 if acc is not None else 2)
-    (k_scale, v_scale), at = _take_optional(operands, at, kv_scales is not None,
-                                            kv_scales is not None and not in_key)
-    # The wire's bytes read as the codes and scales they are (`_wired`).
-    if codes == "s8":
-        k = jax.lax.bitcast_convert_type(k, jnp.int8)
-        v = None if v is None else jax.lax.bitcast_convert_type(v, jnp.int8)
-    if kv_scales == "block32":
-        k_scale, v_scale = (None if each is None else jax.lax.bitcast_convert_type(each, jnp.float8_e8m0fnu)
-                            for each in (k_scale, v_scale))
+    del codes
     cache = DecodeCache(k, v, rows, table, kv_head_major_pages, None, value_dim)
     keys = cache.rows(k, k_scale)
     vals = keys[..., :value_dim] if v is None else cache.rows(v, v_scale)
@@ -1337,11 +1328,9 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
 def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans: Spans | None,
                      sinks: jax.Array | None, carried: Carried | None) -> list[jax.Array]:
     """A direct or split decode's operands in `rime.attention_decode_*`'s order: the query, the cache's keys
-    and values, the spans, the lengths, the table or sources, the sinks, the carried state, the scales; each
-    as the wire carries it (`_wired`)."""
-    return [q, *map(_wired, cache.operands()), *_taken(spans), kv_lens, *cache.reads(),
-            *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried)),
-            *map(_wired, cache.scales or ())]
+    and values, the spans, the lengths, the table or sources, the scales, sinks and carried state."""
+    return [q, *cache.operands(), *_taken(spans), kv_lens, *cache.reads(), *(cache.scales or ()),
+            *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried))]
 
 
 def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
@@ -1402,15 +1391,15 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
     # The attributes the composite states, its unset ones left at the decomposition's defaults.
     whole = {name: value for name, value in _decode_attributes(cache, sinks=sinks, **given).items()
              if value is not None}
-    # The sinks' place among the whole walk's operands: after the reads, before the cache's scales.
-    at = len(_decode_operands(q, kv_lens, cache, spans, None, None)) - len(cache.scales or ())
-    sunk = 0 if sinks is None else 1
+    inputs = _decode_operands(q, kv_lens, cache, spans, None, None)
+    count = len(inputs)
     rows, queries, heads, _ = q.shape
 
     def launched(*operands: jax.Array) -> jax.Array:
-        partials, sums = _split_kv((*operands[:at], *operands[at + sunk:]), splits, split_attrs)
+        partials, sums = _split_kv(operands[:count], splits, split_attrs)
         merged, _ = attention_decode_merge(partials, sums, out_dtype=q.dtype,
-                                           sinks=operands[at] if sunk else None, accurate=accurate,
+                                           sinks=operands[count] if len(operands) > count else None,
+                                           accurate=accurate,
                                            uses_pdl=uses_pdl)
         return jnp.swapaxes(merged.reshape(rows, heads, queries, -1), 1, 2)
 
@@ -1423,7 +1412,7 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
 
     declared = contracted("test_the_paged_decode_kernel_holds_every_order")(
         declared_tangent(KernelGlue(), launched, tangent))
-    return declared(*_decode_operands(q, kv_lens, cache, spans, sinks, None))
+    return declared(*inputs, *_present((sinks,)))
 
 
 def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array, *rest: jax.Array,

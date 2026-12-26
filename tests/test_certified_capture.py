@@ -1,39 +1,6 @@
-"""Certification's capture of a program's Mosaic launches: the lowering events a trace and its lowering
-read (`lowering_events`), a launch traced inside a lowering, and a program launching no kernel."""
+"""Kernel certification during lowering and a program that needs none."""
 
-import contextlib
-import threading
-
-import jax
 from process_support import fresh
-
-
-@contextlib.contextmanager
-def lowering_events():
-    """Program names, programs reusing Mosaic modules and all Mosaic lookup outcomes.
-    A certification thread can hit an earlier rung. Attribute hits to the conversion on that thread."""
-    programs, reused, lookups = [], [], []
-    current = threading.local()
-
-    def seen(event, *args, fun_name=None, **kwargs):
-        if event.startswith("/dew/mosaic_gpu/lowerings/"):
-            outcome = event.rsplit("/", 1)[-1]
-            lookups.append(outcome)
-            if outcome == "hit":
-                current.hit = True
-        elif event == "/jax/core/compile/jaxpr_to_mlir_module_duration":
-            programs.append(fun_name)
-            if getattr(current, "hit", False):
-                reused.append(fun_name)
-                current.hit = False
-
-    jax.monitoring.register_event_listener(seen)
-    jax.monitoring.register_event_duration_secs_listener(seen)
-    try:
-        yield programs, reused, lookups
-    finally:
-        jax.monitoring.unregister_event_duration_listener(seen)
-        jax.monitoring.unregister_event_listener(seen)
 
 
 def test_a_launchs_trace_reads_the_gpu_it_lowers_for_inside_a_lowering():

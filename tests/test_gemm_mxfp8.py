@@ -471,13 +471,12 @@ def test_block_scaled_products_of_no_whole_scale_tiles_run_on_the_template(recip
 @INTERPRETS
 def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     """A block-scaled quantization's `tiled` (`MxFp8.tiled`): each quantize launch (`rime.block_quantize`'s
-    meaning) stores its scales in Blackwell's block-scale tiles, bitwise `mosaic_sm100.scales_tiled` of its
+    meaning) stores its scales in Blackwell's block-scale tiles, bitwise `formats.scales_tiled` of its
     scales in rows, either orientation, a matrix's leading axis too, which `scales_untiled` undoes. The
     template's forward (interpreted) and XLA's read tiled operands to the sums of untiled ones; and a B200's
     MX step, lowered, transposes no scales, its quantizations writing the tiles its three products read (the
     XLA pass laying a 2048-row bank's scales out took 143 us on a B200)."""
     from dew.nn.kernels import bits, mx_quantize, nvfp4_quantize
-    from dew.nn.kernels.templates import mosaic_sm100
 
     rng = np.random.default_rng(17007)
     x = rng.standard_normal((2, 256, 256)) * np.exp2(rng.integers(-8, 8, (2, 256, 1)))
@@ -488,8 +487,11 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
         codes, scales = launch(transpose=transpose)
         tiled_codes, tiles = launch(transpose=transpose, tiled=True)
         assert tiles.shape == (2, 2, 256 // block // 4, 32, 16), tiles.shape
-        for got, want in ((tiled_codes, codes), (tiles, mosaic_sm100.scales_tiled(scales)),
-                          (mosaic_sm100.scales_untiled(tiles), scales)):
+        # The tcgen05 layout puts row i's four scales in lane i % 32, in word (i // 32) % 4.
+        row = np.arange(scales.shape[-2])[:, None]
+        col = np.arange(scales.shape[-1])[None, :]
+        placed = np.asarray(tiles)[:, row // 128, col // 4, row % 32, (row // 32 % 4) * 4 + col % 4]
+        for got, want in ((tiled_codes, codes), (placed, scales), (formats.scales_untiled(tiles), scales)):
             np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
 
     blocks = jnp.asarray([1, 2], jnp.int32)
@@ -528,7 +530,6 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     `kept` (row 17029): the activation itself stored too, its codes and scales unmoved."""
     from dew._rime import hooks
     from dew.nn.kernels import mx_quantize
-    from dew.nn.kernels.templates import mosaic_sm100
 
     rng = np.random.default_rng(17011)
     joined = rng.standard_normal((2, 256, 256)) * np.exp2(rng.integers(-6, 6, (2, 256, 1)))
@@ -561,7 +562,7 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
             np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                           np.asarray(want_each).view(np.uint8))
     np.testing.assert_array_equal(np.asarray(launched[True][1]).view(np.uint8),
-                                  np.asarray(mosaic_sm100.scales_tiled(launched[False][1])).view(np.uint8))
+                                  np.asarray(formats.scales_tiled(launched[False][1])).view(np.uint8))
     kept = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, kept=True)
     for got_each, want_each in zip(kept, (*launched[False], hidden), strict=True):
         np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
@@ -872,12 +873,26 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     assert any(dtype == "bf16" and shape[-1] == 2 * up.shape[-1] and coded == (up.shape[-1], shape[0])
                for (shape, dtype), (coded, _) in transposed if len(shape) == 2), transposed
 
-    # The pullback is Rime's one row map, reading the packed gate and up input and writing their cotangents
-    # as one packed output of its type (row 20250: in its place, once Rime's row map aliases its last read).
+    # The pullback is Rime's one row map, reading the packed gate and up input once and writing their
+    # cotangents in place of it (row 20250: `aliases="0:1"` lowered to `output_operand_aliasing`).
     (pulled,) = [call.signature for call, _ in kernel_launches(trained) if call.name == "row_map"]
     reads, outputs = pulled
-    (packed,) = {each for each in reads if each[0][-1] == 2 * up.shape[-1]}
+    (packed,) = [each for each in reads if each[0][-1] == 2 * up.shape[-1]]
     assert outputs == (packed,), pulled
+
+    from jax._src.lib.mlir import ir
+
+    from dew.nn.kernels.lowered import read_operations
+
+    def row_map_aliases(op):
+        if op.name != "stablehlo.composite":
+            return None
+        if ir.StringAttr(op.attributes["name"]).value != "rime.row_map":
+            return None
+        attrs = ir.DictAttr(op.attributes["composite_attributes"])
+        return ir.StringAttr(attrs["aliases"]).value if "aliases" in attrs else None
+
+    assert read_operations(trained, row_map_aliases) == [f"0:{reads.index(packed)}"], reads
     assert not any(all(shape[:-1] == packed[0][:-1] and dtype == packed[1] for shape, dtype in operands)
                    and sum(shape[-1] for shape, _ in operands) == packed[0][-1]
                    for operands in _wide_concatenations(trained))

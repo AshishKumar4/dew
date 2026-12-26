@@ -64,11 +64,10 @@ def _aliased(op) -> list[str]:
     return [op.operands[alias.operand_index] for alias in op.proto.output_operand_aliasing]
 
 
-STEPPING = ('mosaic_gpu', '__rime$kernel')
-"""The custom-call targets of the launches that step a state (`_steps`): Dew's recurrence step kernels, Mosaic
-GPU's (`mosaic_gpu_v2`), and Rime's. XLA's library calls read a state as any product does and step none:
-cuBLAS's products of the portable prefill, which XLA lowers to `__cublas$lt$matmul` from JAX 0.12.1, outside
-the token loop."""
+STEPPING = ('__rime$kernel',)
+"""The custom-call targets of the launches that step a state (`_steps`): Rime's recurrence step kernels. XLA's
+library calls read a state as any product does and step none: cuBLAS's products of the portable prefill,
+which XLA lowers to `__cublas$lt$matmul` from JAX 0.12.1, outside the token loop."""
 
 
 class _Stepped(NamedTuple):
@@ -238,10 +237,9 @@ def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, s
 @COMPILES_ON_CPU
 @pytest.mark.parametrize('strategy', [Sample(), Beam(width=2)], ids=['sampled', 'beam'])
 @pytest.mark.parametrize('layer_scan', ['scanned', 'plain'])
-@pytest.mark.parametrize('stepping', ['step', 'rime'])
-def test_a_generations_loop_updates_each_recurrent_state_in_place(stepping, layer_scan, strategy):
-    """A hybrid model's generation, eight rows drawing four tokens each, its tokens stepped by either decode
-    kernel (`stepping`, Dew's or Rime's), its program compiled for an H100 as `generate` compiles it
+def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan, strategy):
+    """A hybrid model's generation, eight rows drawing four tokens each, its tokens stepped by Rime's decode
+    kernel, its program compiled for an H100 as `generate` compiles it
     (`sampling.text._checked` through Dew's compile point), its prompt prefilled on the portable recurrence
     so its only step launches (`STEPPING`) are its tokens' steps, its gated delta nets scanned as one bank
     (the default) or unrolled: each step writes its state in place where the loop carries it (`_sample_rows`'
@@ -253,14 +251,14 @@ def test_a_generations_loop_updates_each_recurrent_state_in_place(stepping, laye
     scanned, each layer gathering its slice of the run's bank and stepping it in place, the loop copying none
     of it (row 14271); unrolled, each layer's next state written apart into the loop's carry, copying
     none."""
-    _assert_generates_in_place(stepping, layer_scan, strategy, precision='default')
+    _assert_generates_in_place('rime', layer_scan, strategy, precision='default')
 
 
 @COMPILES_ON_CPU
 def test_a_state_held_in_float32_is_updated_in_place_by_rimes_step_of_it():
     """The generation above at the highest precision, whose delta nets hold their states in float32: Rime
-    steps each by its step of a state alone (`recurrence.rime_step_plan`), not the staged one that runs the
-    layer's conv and norm with it, and writes it where the loop holds it."""
+    steps each by its step of a state alone (`recurrence.rime_step_declined`), not the staged one that runs
+    the layer's conv and norm with it, and writes it where the loop holds it."""
     _assert_generates_in_place('rime', 'plain', Sample(), precision='highest')
 
 

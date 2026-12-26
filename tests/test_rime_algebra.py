@@ -524,10 +524,7 @@ def test_the_store_command_verifies_a_batch_of_verdicts_without_jax(tmp_path):
 
 
 def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_ids():
-    """Rows 17850 & 17865: Python `AlgebraNode` constructors bind directly to native Rust `CtorId`s
-    (carrying `node.ctor_id` with exact `ref_of` resolution and rejecting unknown ops without spelling
-    reconstruction), and `TypedJobBuilder` / `decode_checked_dag` derive every scalar, vector, ctor, seed,
-    and DAG discriminant from `_rime.algebra_schema_ids()` and round-trip through a live native session."""
+    """Round-trip the typed job's scalar and vector arguments across incremental native sessions."""
     from dew._rime import algebra as rime_algebra
 
     schema = _rime.algebra_schema_ids()
@@ -536,7 +533,6 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
     node_tags = schema["node_tags"]
     seed_tags = schema["seed_tags"]
 
-    # Every bound constructor on Term, Token, Affine, Chunk carries its exact native CtorId and sort.
     samples = [
         (Term.leaf, Term.leaf(0)),
         (Term.bundle, Term.bundle((Term.leaf(0),))),
@@ -587,7 +583,11 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
         assert sess.lookup_i64(func_id("walked"), [tb.handle_of(red)]) == 1
         tb.emit_set("walked", (leaf,), 1)
         tb.emit_relation("local", leaf)
+        other = red.unary("neg", 0)
+        tb.bind(Term.bundle((red, other, red)))
+        tb.emit_relation("local", other)
         sess.ingest_delta(*tb.take_delta())
+        assert sess.check_rel(rel_id("local"), [tb.handle_of(other)])
         assert sess.check_rel(rel_id("local"), [tb.handle_of(leaf)])
         assert sess.has_func(func_id("walked"), [tb.handle_of(leaf)])
         assert sess.lookup_i64(func_id("walked"), [tb.handle_of(leaf)]) == 1

@@ -602,11 +602,12 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
     emits zero singleton-group `scatter-add` (`axes.at_rows`) kernels over wide `[T, 2048]` rows and zero
     register spills."""
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from kernel_compile import compiling_for, kernel_calls, lowered_for
+    from kernel_compile import compiling_for, lowered_for
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kernels.templates import assembled, axes as side_axes
     from dew.nn.pass_rules import ResidualReads, TimeReads
     from dew.nn.sharding import boxed, boxed_axes, placing

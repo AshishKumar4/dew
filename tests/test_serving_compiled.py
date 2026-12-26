@@ -3,8 +3,8 @@ weights, and which stored picks and refusals they take."""
 
 import collections
 import contextlib
+import contextvars
 import dataclasses
-import itertools
 import math
 
 import jax
@@ -16,7 +16,7 @@ from kernel_compile import compiling_for
 from model_support import allocated_cache, initialized
 from serving_support import MESHES, placed
 
-from dew import _cache
+from dew import _cache, _records
 from dew._rime import composites
 from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
@@ -95,15 +95,22 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
     return compiled
 
 
+def _prim_type(name: str) -> int:
+    """XLA's `PrimitiveType` enum integer for `name` (derived from XLA's protobuf, not hardcoded)."""
+    return int(hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_name[name].number)
+
+
 def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
-    """Whether a Rime launch of `compiled` takes the pool's table, XLA's S32 (`PrimitiveType` 4) of
-    `rows_pages` (its work list's items and each one's row's pages), as an operand."""
+    """Whether a Rime launch of `compiled` takes the pool's table (`S32` of `rows_pages`: its work list's
+    items and each one's row's pages) as an operand."""
     (module,) = hlo.compiled_modules(compiled)
     ops = list(hlo.instructions(module))
     shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
              for each in ops}
+    s32 = _prim_type("S32")
     launches = [call for call in ops if call.custom_call_target == "__rime$kernel"]
-    return any((4, rows_pages) in [shape[call.computation, at] for at in call.operands] for call in launches)
+    return any((s32, rows_pages) in [shape[call.computation, at] for at in call.operands]
+               for call in launches)
 
 
 @pytest.mark.parametrize("target, width, mesh, admitting, items", [
@@ -172,16 +179,15 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
 
 @pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
 def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on_rimes_launch(admitting):
-    """A four-layer server drafting and verifying blocks of four over FP8 pages of 64 keys
-    (`quantized="float8_e4m3fn"`), its step compiled for a B300 (sm103), admitting a prompt piece or not: its
-    attention reads the pool's codes through its rows' table on Rime's launch (row 20064: the Mosaic
-    template's load of a 32-key tile of codes in a 64-row layout crashed this step's compile)."""
+    """A four-layer server with three prediction depths drafting and verifying blocks of four over FP8 pages
+    of 64 keys (`quantized="float8_e4m3fn"`), its step compiled for a B300 (sm103), admitting a prompt piece
+    or not: its attention reads the pool's codes through its rows' table on Rime's launch."""
     from dew.sampling import Speculative
 
     decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_layers=4,
-                           num_nextn_predict_layers=1)
+                           num_nextn_predict_layers=3)
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
-                          initialized(decoder, jnp.ones((1, 4), jnp.int32)))
+                          initialized(decoder, jnp.ones((1, 5), jnp.int32)))
     policy = dataclasses.replace(GREEDY, strategy=Speculative(block=4))
     server = Server.from_task(TextGeneration(decoder, params, sampling=policy), slots=4, capacity=1024,
                               cache=PagedKV(layout=KVCache(page_size=64, quantized="float8_e4m3fn"),
@@ -190,14 +196,23 @@ def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on
     ops = list(hlo.instructions(module))
     shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
              for each in ops}
-    # Each launch's operands: a table of 1024 // 64 pages a row (XLA's S32, `PrimitiveType` 4) beside a pool
-    # of FP8 codes (F8E4M3FN, 20).
+    s32, f8e4m3 = _prim_type("S32"), _prim_type("F8E4M3FN")
     read = [[shape[call.computation, at] for at in call.operands] for call in ops
             if call.custom_call_target == "__rime$kernel"]
-    tabled = [operands for operands in read if any(kind == 4 and dims[-1:] == (1024 // 64,)
+    tabled = [operands for operands in read if any(kind == s32 and dims[-1:] == (1024 // 64,)
                                                    for kind, dims in operands)
-              and any(kind == 20 for kind, _ in operands)]
+              and any(kind == f8e4m3 for kind, _ in operands)]
     assert tabled, read
+
+
+def test_a_two_gpu_servers_decode_step_launches_rimes_split_kv():
+    """A server over two compile-only B300s (a data-sharded mesh) decoding over 64-key pages: SPMD preserves
+    `rime.attention_decode_split_kv`'s composite mark so each device launches Rime's split decode reading its
+    rows' page table rather than inlining the portable decomposition."""
+    decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_layers=2)
+    server = bf16_server(decoder, 4, mesh="groups", capacity=1024,
+                         cache=PagedKV(page_size=64, prefix_cache=False))
+    assert _reads_its_table(step_compiled(server, "sm103", admitting=False), (2, 1024 // 64))
 
 
 def launched_alike(every: list[hlo.Instruction], steps: int) -> list[str] | None:
@@ -570,23 +585,61 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     state = next(launch for launch in traced(64) if isinstance(launch.op, mamba_ssd.ChunkState))
     other = picked(state)
 
-    def twice(*given):
-        own = step()(*given)
-        with tuning.pinned({mamba_ssd.ChunkState: other}):
-            return own, step()(*given)
+    opaque = contextvars.ContextVar("serving_client")
 
-    lowered = lowered_for(twice, _shapes(64), "sm80")
-    spilled = next(first for first, second in itertools.permutations(refusals._launches(lowered), 2)
-                   if first[0] == second[0])
-    vote = [spilled[0], tuning.encoded(spilled[1]), "kernel", ["consumer"]]
+    def lowered_spill(*, split=False):
+        def twice(*given):
+            own = step()(*given)
+            with tuning.pinned({mamba_ssd.ChunkState: other}):
+                first = step()(*given)
+                with _records.scoped(opaque, object()) if split else contextlib.nullcontext():
+                    return own, first, step()(-given[0], *given[1:])
+
+        program = lowered_for(twice, _shapes(64), "sm80")
+        launches = refusals._launches(program)
+        identities = {key for key, config in launches if config != other}
+        return program, next((key, cfg) for key, cfg in launches if cfg == other and key in identities)
+
+    with jax.default_matmul_precision("default"):
+        lowered, spilled = lowered_spill()
+    with jax.default_matmul_precision("highest"):
+        changed, different = lowered_spill()
+    assert different[0] != spilled[0]
+
+    # A caller's opaque context may differ on every rank. Exchange its launch by site in
+    # the common program, resolving the refusal to the matching config of the local launch.
+    with _records.scoped(opaque, object()):
+        first, sending = lowered_spill()
+        separated, partial = lowered_spill(split=True)
+    with _records.scoped(opaque, object()):
+        second, receiving = lowered_spill()
+    assert sending[0] != receiving[0]
 
     def beside(peer, lost=False):
         """A pool of this process and one that votes `peer`, and says whether it `lost` a launch."""
         return lambda ours: [ours, peer if isinstance(ours, list) else lost]
 
     monkeypatch.setattr(jax, "process_count", lambda: 2)
-    assert report._agreed_refusals([], lowered, beside([vote])) == [(spilled, ("kernel", ("consumer",)))]
+    refusal = ("kernel", ("consumer",))
+
+    def sent(program, key):
+        votes = []
+
+        def gathered(ours):
+            if isinstance(ours, list):
+                votes.extend(ours)
+            return [ours]
+
+        assert report._agreed_refusals([(key, refusal)], program, gathered) == [(key, refusal)]
+        return votes
+
+    portable, local = sent(lowered, spilled), sent(first, sending)
     assert report._agreed_refusals([], lowered, None) == []
-    for pool in (beside([["another launch", *vote[1:]]]), beside([vote], lost=True)):
+    for program, key, votes in ((lowered, spilled, portable), (second, receiving, local),
+                                (lowered, spilled, local), (first, sending, portable)):
+        assert report._agreed_refusals([], program, beside(votes)) == [(key, refusal)]
+    split_vote = sent(separated, partial)
+    for program, pool in ((changed, beside(portable)), (lowered, beside(portable, lost=True)),
+                          (first, beside(split_vote)), (separated, beside(local))):
         with pytest.raises(RuntimeError):
-            report._agreed_refusals([], lowered, pool)
+            report._agreed_refusals([], program, pool)

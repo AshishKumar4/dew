@@ -20,7 +20,7 @@ import struct
 import threading
 import types
 import weakref
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, Self, SupportsIndex, TypedDict
 
 import jax
@@ -631,31 +631,26 @@ def args_of(
     return node.args if node.op == target else None
 
 
-def iter_subterms(roots: Sequence[AlgebraNode]) -> list[AlgebraNode]:
-    """Iterative O(V+E) postorder walk over all unique `AlgebraNode`s reachable from `roots`."""
+def iter_subterms(
+    roots: Sequence[AlgebraNode], *, bound: Collection[AlgebraNode] = (),
+) -> Iterator[AlgebraNode]:
+    """Visit each new DAG node in operand order after its inputs, pruning subgraphs already bound."""
     visited: set[AlgebraNode] = set()
-    order: list[AlgebraNode] = []
-    stack: list[tuple[AlgebraNode, bool]] = [(r, False) for r in reversed(roots)]
+    stack = [(root, False) for root in reversed(roots)]
     while stack:
         node, ready = stack.pop()
-        if node in visited:
+        if node in visited or node in bound:
             continue
         if ready:
             visited.add(node)
-            order.append(node)
+            yield node
             continue
         stack.append((node, True))
         for arg in reversed(node.args):
             if isinstance(arg, AlgebraNode):
-                if arg not in visited:
-                    stack.append((arg, False))
+                stack.append((arg, False))
             elif isinstance(arg, tuple):
-                stack.extend(
-                    (member, False)
-                    for member in reversed(arg)
-                    if isinstance(member, AlgebraNode) and member not in visited
-                )
-    return order
+                stack.extend((child, False) for child in reversed(arg) if isinstance(child, AlgebraNode))
 
 
 class TypedJobBuilder:
@@ -700,117 +695,61 @@ class TypedJobBuilder:
         self._nodes.append(entry)
         return node_id
 
-    def _intern_scalar[K](self, cache: dict[K, int], key: K, tag: int, value: int | float | str) -> int:
+    def _intern[K](self, cache: dict[K, int], key: K, tag: int, value: int | float | str | list[int]) -> int:
         existing = cache.get(key)
-        if existing is not None:
-            return existing
-        node_id = self._emit_node((tag, value))
-        cache[key] = node_id
-        return node_id
-
-    def _intern_vec(self, cache: dict[tuple[int, ...], int], key: tuple[int, ...], tag: int) -> int:
-        existing = cache.get(key)
-        if existing is not None:
-            return existing
-        node_id = self._emit_node((tag, list(key)))
-        cache[key] = node_id
-        return node_id
-
-    def _bind_int(self, value: int) -> int:
-        v = int(value)
-        return self._intern_scalar(self._int_ids, v, self._tag_int, v)
-
-    def _bind_float(self, value: float) -> int:
-        f = float(value)
-        key = b"nan" if math.isnan(f) else struct.pack(">d", f)
-        return self._intern_scalar(self._float_ids, key, self._tag_float, f)
-
-    def _bind_str(self, value: str) -> int:
-        return self._intern_scalar(self._str_ids, value, self._tag_str, value)
-
-    def _bind_int_vec(self, values: Sequence[int]) -> int:
-        return self._intern_vec(self._ivec_ids, tuple(int(v) for v in values), self._tag_int_vec)
-
-    def _bind_term_vec(self, child_ids: Sequence[int]) -> int:
-        return self._intern_vec(self._tvec_ids, tuple(child_ids), self._tag_term_vec)
+        if existing is None:
+            existing = self._emit_node((tag, value))
+            cache[key] = existing
+        return existing
 
     def bind(self, node: AlgebraNode) -> int:
-        """Emits postorder typed node definitions for `node` and returns its dense node index."""
-        existing = self._node_ids.get(node)
-        if existing is not None:
-            return existing
-        stack: list[tuple[AlgebraNode, bool]] = [(node, False)]
-        while stack:
-            cur, ready = stack.pop()
-            if cur in self._node_ids:
-                continue
-            if not ready:
-                stack.append((cur, True))
-                for arg in reversed(cur.args):
-                    if isinstance(arg, AlgebraNode):
-                        if arg not in self._node_ids:
-                            stack.append((arg, False))
-                    elif isinstance(arg, tuple):
-                        stack.extend(
-                            (member, False)
-                            for member in reversed(arg)
-                            if isinstance(member, AlgebraNode) and member not in self._node_ids
-                        )
-                continue
+        """Bind a DAG once across all roots and deltas of this job."""
+        if (known := self._node_ids.get(node)) is not None:
+            return known
+        for cur in iter_subterms((node,), bound=self._node_ids):
             if cur.op == "TermBundle":
                 elems = cur.args[0]
                 if not isinstance(elems, tuple):
                     raise TypeError(f"TermBundle expects tuple of Terms, got {elems!r}")
-                child_ids = [self._bind_term_tuple(elems, already_traversed=True)]
+                children = [self._terms(elems)]
             else:
-                child_ids = [self._bind_arg(arg, already_traversed=True) for arg in cur.args]
-            if cur.ctor_id < 0:
-                raise KeyError(cur.op)
-            self._node_ids[cur] = self._emit_node((self._tag_ctor, cur.ctor_id, child_ids))
+                children = [self.bind_value(arg) for arg in cur.args]
+            self._node_ids[cur] = self._emit_node((self._tag_ctor, cur.ctor_id, children))
         return self._node_ids[node]
 
-    def _bind_term_tuple(
-        self, members: Sequence[AlgebraNode | SupportsIndex], *, already_traversed: bool
-    ) -> int:
-        ids: list[int] = []
+    def _terms(self, members: Sequence[AlgebraNode | SupportsIndex]) -> int:
+        ids = []
         for member in members:
             if not isinstance(member, Term):
                 raise TypeError(f"expected Term element in TermVec, got {member!r} ({type(member).__name__})")
-            ids.append(self._node_ids[member] if already_traversed else self.bind(member))
-        return self._bind_term_vec(ids)
-
-    def _bind_int_tuple(self, members: Sequence[AlgebraNode | SupportsIndex]) -> int:
-        ints: list[int] = []
-        for member in members:
-            if isinstance(member, bool) or not isinstance(member, SupportsIndex):
-                raise TypeError(
-                    f"expected integer element in IntVec, got {member!r} ({type(member).__name__})"
-                )
-            ints.append(operator.index(member))
-        return self._bind_int_vec(ints)
-
-    def _bind_arg(self, arg: NodeArg, *, already_traversed: bool) -> int:
-        if isinstance(arg, AlgebraNode):
-            return self._node_ids[arg] if already_traversed else self.bind(arg)
-        if isinstance(arg, bool):
-            return self._bind_int(1 if arg else 0)
-        if isinstance(arg, int):
-            return self._bind_int(arg)
-        if isinstance(arg, float):
-            return self._bind_float(arg)
-        if isinstance(arg, str):
-            return self._bind_str(arg)
-        if isinstance(arg, tuple):
-            if arg and isinstance(arg[0], AlgebraNode):
-                return self._bind_term_tuple(arg, already_traversed=already_traversed)
-            return self._bind_int_tuple(arg)
-        if isinstance(arg, SupportsIndex):
-            return self._bind_int(operator.index(arg))
-        raise TypeError(f"unsupported typed algebra argument {arg!r} of type {type(arg).__name__}")
+            ids.append(self.bind(member))
+        return self._intern(self._tvec_ids, tuple(ids), self._tag_term_vec, ids)
 
     def bind_value(self, arg: NodeArg) -> int:
-        """Binds any `AlgebraNode`, scalar, or `I64Vec`/`TermVec` tuple to its dense node index."""
-        return self._bind_arg(arg, already_traversed=False)
+        """Bind a constructor, scalar or typed vector to its dense node index."""
+        if isinstance(arg, AlgebraNode):
+            return self.bind(arg)
+        if isinstance(arg, int):
+            value = int(arg)
+            return self._intern(self._int_ids, value, self._tag_int, value)
+        if isinstance(arg, float):
+            key = b"nan" if math.isnan(arg) else struct.pack(">d", arg)
+            return self._intern(self._float_ids, key, self._tag_float, float(arg))
+        if isinstance(arg, str):
+            return self._intern(self._str_ids, arg, self._tag_str, arg)
+        if isinstance(arg, tuple):
+            if arg and isinstance(arg[0], AlgebraNode):
+                return self._terms(arg)
+            values = []
+            for member in arg:
+                if isinstance(member, bool) or not isinstance(member, SupportsIndex):
+                    raise TypeError(f"expected integer element in IntVec, got {member!r}")
+                values.append(operator.index(member))
+            return self._intern(self._ivec_ids, tuple(values), self._tag_int_vec, values)
+        if isinstance(arg, SupportsIndex):
+            value = operator.index(arg)
+            return self._intern(self._int_ids, value, self._tag_int, value)
+        raise TypeError(f"unsupported typed algebra argument {arg!r} of type {type(arg).__name__}")
 
     def bind_form_of(self, token: Token) -> int:
         """Emits the search-only `(form_of token)` Affine root node for scan token recognition."""
@@ -842,13 +781,9 @@ class TypedJobBuilder:
         self,
     ) -> tuple[list[TypedNodeEntry], list[TypedSeedEntry], list[tuple[str, int]]]:
         """Takes pending `(nodes, seeds, roots)` for incremental `RimeNativeSession.ingest_delta`."""
-        nodes = list(self._nodes)
-        seeds = list(self._seeds)
-        roots = list(self._roots)
-        self._nodes.clear()
-        self._seeds.clear()
-        self._roots.clear()
-        return nodes, seeds, roots
+        delta = self.build()
+        self._nodes, self._seeds, self._roots = [], [], []
+        return delta
 
     def build(
         self,

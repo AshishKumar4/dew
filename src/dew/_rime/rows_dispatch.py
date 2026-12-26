@@ -179,49 +179,79 @@ def io_dtype_tag(dtype: DTypeLike) -> str | None:
     return _IO_DTYPE_TAGS.get(jnp.dtype(dtype))
 
 
-def accepts[**P, R](fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> bool:
-    """Whether native Rime planner/emitter `fn` admits `(args, kwargs)` without a plan/spec error."""
-    try:
-        fn(*args, **kwargs)
-    except ValueError:
-        return False
-    return True
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ChannelWalk:
+    """One shard's diagonal or selective scan. Admission, the forward's checkpoint shape and the
+    backward all read the same plan for the device that will execute the scan."""
+
+    sm: str
+    multiprocessors: int
+    shape: tuple[int, ...]
+    io_dtype: str
+    gate_dtype: str
+    starts: bool
+    group: int = 1
+    states: int = 0
+    rows_dtype: str | None = None
+    biased: bool = False
+    slots: tuple[int, int] | None = None
+
+    def declined(self) -> str | None:
+        """The planner's first reason for declining either direction."""
+        return _channel_plan(self, backward=False)["reason"] or _channel_plan(self, backward=True)["reason"]
+
+    def span(self) -> int:
+        """Number of tokens between the entering states the forward hands to its backward."""
+        plan = _channel_plan(self, backward=False)
+        if plan["reason"] is not None:
+            raise ValueError(plan["reason"])
+        return plan["layout"]["tokens"]
+
+    def reverse_group(self, operand_bytes: int) -> ChannelWalk:
+        """Size a reverse launch so its checkpoints and partials fit beside one copy of the token operands.
+
+        Rows are independent. Schedule whole groups, leaving the device enough programs to fill it. Use
+        the group's span for both directions so its backward reads exactly the forward's checkpoints.
+        """
+        rows, length, channels = self.shape
+        if sum(_channel_plan(self, backward=True)["scratch"]) <= operand_bytes:
+            return self
+        # A smaller launch can require more spans per row. Use its actual footprint
+        # and grid. Where no whole group fits, take the smallest that fills the device.
+        smallest = self
+        for size in range(rows // 2, 0, -1):
+            if rows % size:
+                continue
+            group = dataclasses.replace(self, shape=(size, length, channels))
+            plan = _channel_plan(group, backward=True)
+            layout = plan["layout"]
+            if size * layout["blocks"] * layout["spans"] >= self.multiprocessors:
+                smallest = group
+                if sum(plan["scratch"]) <= operand_bytes:
+                    return group
+        return smallest
+
+
+@functools.lru_cache
+def _channel_plan(walk: ChannelWalk, *, backward: bool):
+    batch, length, channels = walk.shape
+    given, held = walk.slots or (0, 0)
+    return _rime.codegen_plan_channel_walk(
+        walk.sm, batch, length, channels, io_dtype=walk.io_dtype, gate_dtype=walk.gate_dtype,
+        gate_group=walk.group, states=walk.states, rows_dtype=walk.rows_dtype, biased=walk.biased,
+        has_starts=walk.starts, backward=backward, sm_count=walk.multiprocessors,
+        slots_given=given, slots_held=held)
 
 
 @functools.lru_cache(maxsize=512)
-def diagonal_planned(sm: str, sm_count: int, batch: int, seq_len: int, channels: int, io_dtype: str,
-                     gate_dtype: str, gate_group: int, has_starts: bool) -> bool:
-    """Whether Rime's native channel walk admits the diagonal recurrence's forward and backward
-    (`rime.diagonal_scan` and `_bwd`) on `sm`'s part of `sm_count` multiprocessors (`target_facts`), a log
-    decay serving `gate_group` channels."""
-    return all(
-        accepts(_rime.codegen_emit_diagonal_scan_ptx, sm, batch, seq_len, channels, io_dtype=io_dtype,
-                gate_dtype=gate_dtype, gate_group=gate_group, has_starts=has_starts, backward=backward,
-                sm_count=sm_count)
-        for backward in (False, True))
-
-
-@functools.lru_cache(maxsize=512)
-def diagonal_span(sm: str, sm_count: int, batch: int, seq_len: int, channels: int, io_dtype: str,
-                  gate_dtype: str, gate_group: int, has_starts: bool) -> int:
-    """The tokens of a span of Rime's channel walk on `sm`'s part of `sm_count` multiprocessors (its layout's,
-    as many spans as fill the device's multiprocessors), at which the forward returns each span's entering
-    state: the composites' `span_tokens`."""
-    walk = _rime.codegen_emit_diagonal_scan_ptx(sm, batch, seq_len, channels, io_dtype=io_dtype,
-                                                gate_dtype=gate_dtype, gate_group=gate_group,
-                                                has_starts=has_starts, sm_count=sm_count)
-    return int(walk["layout"]["tokens"])
-
-
-@functools.lru_cache(maxsize=512)
-def recurrence_step_planned(sm: str, batch: int, heads: int, key_dim: int, value_dim: int,
-                            io_dtype: str, *, decay: str = "per_head", delta_rule: bool = True,
-                            has_skip: bool = False) -> bool:
-    """Whether Rime's native recurrence planner admits `recurrence_step` on `sm`."""
-    return accepts(
-        _rime.codegen_plan_recurrence_launch, sm, batch, 1, heads, key_dim, value_dim,
-        kind="step", dtype=io_dtype, decay=decay, delta_rule=delta_rule,
-        has_skip=has_skip, has_state_in=True, has_state_out=True)
+def recurrence_step_declined(sm: str, batch: int, heads: int, key_dim: int, value_dim: int,
+                             io_dtype: str, *, decay: str = "per_head", delta_rule: bool = True,
+                             has_skip: bool = False) -> str | None:
+    """Why Rime's recurrence planner declines `rime.recurrence_step` on `sm` (its plan's verdict's reason);
+    None where it plans it."""
+    return _rime.codegen_plan_recurrence_launch(
+        sm, batch, 1, heads, key_dim, value_dim, kind="step", dtype=io_dtype, decay=decay,
+        delta_rule=delta_rule, has_skip=has_skip, has_state_in=True, has_state_out=True)["reason"]
 
 
 class StagedStepAttrs(TypedDict, closed=True):
@@ -260,7 +290,7 @@ class StagedStepAttrs(TypedDict, closed=True):
 class StagedStep:
     """`rime.recurrence_step_staged`'s form (`dew.nn.kernels.recurrence._rime_staged_form`): its operands'
     dtype tags (`*_dtype`, a conv's and a gated norm's where it has them) and its attributes, which its
-    composite (`attrs`) and its native emitter's admission (`recurrence_step_staged_planned`) read alike.
+    composite (`attrs`) and its planner's verdict (`recurrence_step_staged_declined`) read alike.
     `gates` is where its decay and write gate come from: 'given', formed before the launch; 'law', formed in
     it from their pre-activations (in `gate_dtype`) by the gate law (`recurrence.gate_law`: its `gate_bound`,
     the step's `gate_limit_lo` and `gate_limit_hi`, each where that end is closed, and `write_step`, the step
@@ -330,16 +360,17 @@ class StagedStep:
 
 
 @functools.lru_cache(maxsize=512)
-def recurrence_step_staged_planned(sm: str, batch: int, tokens: int, heads: int, key_dim: int, value_dim: int,
-                                   step: StagedStep) -> bool:
-    """Whether Rime's native emitter admits `rime.recurrence_step_staged` of a call's `tokens` on `sm` in its
-    form `step`; a history's dtype its tokens' where it has no conv."""
-    return accepts(
-        _rime.codegen_emit_recurrence_step_staged_ptx, sm, batch, tokens, heads, key_dim, value_dim,
+def recurrence_step_staged_declined(sm: str, batch: int, tokens: int, heads: int, key_dim: int,
+                                    value_dim: int, step: StagedStep) -> str | None:
+    """Why Rime's planner declines `rime.recurrence_step_staged` of a call's `tokens` on `sm` in its form
+    `step` (`codegen_plan_recurrence_step_staged`'s verdict's reason, planned without emitting it); None
+    where it plans it. A history's dtype its tokens' where it has no conv."""
+    return _rime.codegen_plan_recurrence_step_staged(
+        sm, batch, tokens, heads, key_dim, value_dim,
         io_dtype=step.io_dtype, state_dtype=step.state_dtype,
         hist_dtype=step.io_dtype if step.hist_dtype is None else step.hist_dtype, taps_dtype=step.taps_dtype,
         cbias_dtype=step.cbias_dtype, out_weight_dtype=step.out_weight_dtype, gate_dtype=step.gate_dtype,
-        **step.attrs())
+        **step.attrs())["reason"]
 
 
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct
@@ -424,8 +455,9 @@ def rime_planned[C](case: C, declined: Callable[[C, str], str | None]) -> bool:
 
 def rime_kernel[C](supports: tuple[Requirement[C], ...], declined: Callable[[C, str], str | None],
                    family: str, *, skip: tuple[str, ...] = ("capability",),
-                   kind: str = "capability") -> Kernel[C]:
-    """A selector's `Kernel('rime', ...)`: the call's own requirements (`supports`, those coded in `skip`
+                   kind: str = "capability", name: str = "rime") -> Kernel[C]:
+    """A selector's `Kernel(name, ...)`, 'rime' unless an op names two of Rime's launches apart (the decode's
+    fused step, `linear.FUSED_DECODE`): the call's own requirements (`supports`, those coded in `skip`
     aside), a CUDA target and a JAX lowering Rime's composites, and Rime's planner taking the call's launches
     on that target (`declined`, why it declines them, None where it takes them: `launch_declined` of the
     launches a case states). A decline is a limit Rime's planner lifts, its refusal Rime's own reason under
@@ -433,7 +465,7 @@ def rime_kernel[C](supports: tuple[Requirement[C], ...], declined: Callable[[C, 
     (`tests/model_flows.claimed`, row 20260)."""
     shared = tuple(req for req in supports if req.code not in skip)
     return Kernel[C](
-        "rime",
+        name,
         (
             *shared,
             Requirement(

@@ -39,9 +39,8 @@ from dew import _cache, quantization
 from dew._rime import composites
 from dew.batch import Variables
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, mesh_axes, spec_axes
-from dew.nn import categorical
 from dew.nn.copies import read_narrow
-from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
+from dew.nn.dense import Dense, amax_history, captures_any_method, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.expert_low_rank import LowRank
@@ -117,19 +116,11 @@ from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, s
 from .kept_slices import BankProjection, BankReads, Kept, beside_kept
 from .kernels import formats, gemm, generation, projections, xla_products
 from .kernels.combined import Combined
-from .kernels.router import ROUTER, RouterCase, routed
+from .kernels.router import ROUTER, WEIGHT_SUM_EPSILON, RouterCase, RouterForm, routed
 from .kernels.selection import select
 from .numerics import projection_role, recipe_role
 from .pass_rules import RowWeights, weighed_rows
-from .precision import (
-    at_least_fp32,
-    capped_logits,
-    exact_float32,
-    float32_dot_general,
-    fp32_sum,
-    rounded_operand,
-    softplus,
-)
+from .precision import at_least_fp32, capped_logits, exact_float32, float32_dot_general, rounded_operand
 from .protocols import ProjectionGroup, Routes, declared_groups
 from .sharding import (
     automatic_axes,
@@ -299,50 +290,6 @@ join it by their rows as they join the choices."""
 EXPERT_BIAS_COLLECTION = 'moe'
 EXPERT_BIAS = 'e_score_correction_bias'
 
-# DeepSeek divides the selected weights by their sum plus this, so a token
-# whose sigmoid scores are all zero stays finite
-# (modeling_deepseek_v3.py:166, maxtext layers/moe.py:839). In fp32 the term
-# changes no bit of a denominator above 1e-12. A softmax's choices renormalize
-# as the softmax of their own logits instead (`renormalized_softmax`). A
-# router states another as its `weight_sum_epsilon` (LFM2-MoE's 1e-6).
-WEIGHT_SUM_EPSILON = 1e-20
-
-
-def expert_softmax(logits: jax.Array) -> jax.Array:
-    """The softmax over the experts, the last axis: each exponential over their sum (`fp32_sum`), as torch's
-    softmax sums them. Differentiated as a softmax is (`categorical.probabilities`), as PyTorch's softmax
-    backward takes it, never through its division, whose derivatives were most of a sparse decoder's
-    programs (row 12805: 258k of the 376k operations its test's programs held)."""
-    return _expert_softmax(logits)
-
-
-def _expert_probabilities(logits: jax.Array) -> jax.Array:
-    """`expert_softmax`'s value."""
-    shifted = jnp.exp(logits - jax.lax.stop_gradient(jnp.max(logits, axis=-1, keepdims=True)))
-    return shifted / fp32_sum(shifted, (shifted.ndim - 1,))[..., None]
-
-
-def _probabilities_in_dtype(logits: jax.Array) -> jax.Array:
-    """`categorical.probabilities` of `logits` rounded to their dtype, as `expert_softmax`'s value is: a
-    bfloat16 router's tangent bfloat16 too (`categorical` widens its logits)."""
-    return categorical.probabilities(logits).astype(logits.dtype)
-
-
-_expert_softmax = bind(
-    Statement("test_an_expert_softmax_holds_every_order", meaning=_probabilities_in_dtype),
-    Realization(_expert_probabilities, kind=Protected()))
-"""`expert_softmax`'s value differentiated in its logits as every softmax of Dew's is
-(`categorical.probabilities`), at every order."""
-
-
-def renormalized_softmax(logits: jax.Array, indices: jax.Array) -> jax.Array:
-    """The softmax's probabilities at `indices` renormalized to sum to one,
-    `[..., k]`: the softmax of the chosen logits alone. Renormalizing the full
-    softmax's probabilities instead underflows where a replayed choice
-    (`chosen_experts`) sits far below the router's own, to 0 / 0."""
-    return expert_softmax(jnp.take_along_axis(logits, indices, axis=-1))
-
-
 def chosen_experts(selected: Callable[[], jax.Array], shape: tuple[int, ...],
                    routes: Routes | None) -> jax.Array:
     """The experts a router uses: `selected()`, or the replayed record.
@@ -446,19 +393,6 @@ def load_balance_update(counts: jax.Array, rate: jax.typing.ArrayLike) -> jax.Ar
     else:
         direction = jnp.sign(jnp.sum(counts) / counts.size - counts)
     return jnp.asarray(rate) * direction
-
-
-def sqrt_softplus(logits: jax.Array) -> jax.Array:
-    """DeepSeek V4's score, `sqrt(softplus(logits))`, the plain formula wherever `exp(logits)` is above its
-    dtype's epsilon, and below it its tail `exp(logits / 2)`, which the formula equals there to within
-    the epsilon: where softplus underflows, the plain formula's derivative, `sqrt`'s at zero, is infinite
-    and an unselected expert's zero cotangent made the router's gradient NaN; a selected expert far down
-    the tail keeps its score where the plain formula rounded it to zero. Each branch reads only the
-    logits its side takes, so neither's derivative is evaluated past its range."""
-    tail = jnp.log(jnp.finfo(logits.dtype).eps)
-    below = logits < tail
-    plain = jnp.sqrt(softplus(jnp.where(below, tail, logits)))
-    return jnp.where(below, jnp.exp(jnp.minimum(logits, tail) / 2), plain)
 
 
 class Router(nn.Module):
@@ -642,46 +576,46 @@ class Router(nn.Module):
             fixed_router(self.path, {'kernel': self.kernel, 'pass_delta': self.pass_delta} if self.pass_rows
                          else self.kernel)
         rows = projections.rows_split(logits)
+        form = self.form
+        bias = self.bias.value if self.expert_bias else None
+        operands = (logits, *(() if bias is None else (bias,)))
         # Counts are group sizes for a single token globally, never for each shard's first token.
-        launched = composites.launch(routed, logits, top_k=self.top_k, normalized=self.normalize_weights,
+        launched = composites.launch(routed, *operands, form=form,
                                      counted=counting and math.prod(logits.shape[:-1]) == 1)
         case = RouterCase(whole=rows is not None or not automatic_axes(),
-                          plain=self._plain(tokens, media, routes, blocks),
-                          experts=self.num_experts, top_k=self.top_k, dtype=jnp.dtype(logits.dtype),
-                          launch=launched)
+                          own=self._chooses_by_scores(tokens, media, routes, blocks),
+                          dtype=jnp.dtype(logits.dtype), launch=launched)
         if select(ROUTER, case).kernel == 'rime':
             local = functools.partial(routed, **dict(launched.attrs))
-            weights, indices, scores, *counts = (local(logits) if rows is None else
-                                                 on_shards(local, rows, (logits,)))
+            weights, indices, scores, *counts = (local(*operands) if rows is None else
+                                                 on_shards(local, rows, operands, whole=(1,)))
             # Selection captures and the auxiliary loss both read the assembled scores.
-            self.selection(scores)
+            if captures_any_method(self):
+                selection = self.selection(scores)
+                if self.expert_groups > 1:
+                    self.group_mask(selection)
             self._sown(logits, scores, indices)
             return weights * self.routed_scaling_factor, indices, (counts[0] if counts else None)
-        scores = self._activated(logits)
+        scores = form.scores(logits)
         indices = chosen_experts(lambda: self._selected(scores, tokens, media, blocks),
                                  (*scores.shape[:-1], self.top_k), routes)
         self._sown(logits, scores, indices)
-        if (self.normalize_weights and self.score_function == 'softmax' and not self.bias_in_weights
-                and not self.weight_sum_min):
-            weights = renormalized_softmax(logits, indices)
-        else:
-            gating = scores + self.bias.value if self.bias_in_weights else scores
-            weights = jnp.take_along_axis(gating, indices, axis=-1)
-            if self.normalize_weights:
-                total = jnp.sum(weights, axis=-1, keepdims=True) + self.weight_sum_epsilon
-                if self.weight_sum_min:
-                    total = jnp.maximum(total, self.weight_sum_min)
-                weights = weights / total
+        weights = form.weighed(logits, scores, bias, indices)
         return weights * self.routed_scaling_factor, indices, None
 
-    def _plain(self, tokens, media, routes: Routes | None, blocks) -> bool:
-        """Whether this call chooses as a softmax's top-k over its own scores and weighs the chosen by their
-        scores or renormalized over them, which the fused router computes (`kernels.router.ROUTER`): no
-        balancing bias (a media token's among them), expert groups, hash table, routing blocks, floor on a
-        renormalization or replayed choice."""
-        return (self.score_function == 'softmax' and not self.expert_bias and self.expert_groups == 1
-                and self.hash_vocab is None and self.routing_block is None
-                and not (self.normalize_weights and self.weight_sum_min) and routes is None
+    @property
+    def form(self) -> RouterForm:
+        """How this router chooses and weighs its experts (`kernels.router.RouterForm`), XLA's arithmetic
+        and Rime's launch's alike."""
+        return RouterForm(self.top_k, self.score_function, self.normalize_weights, self.expert_bias,
+                          self.bias_in_weights, self.expert_groups, self.groups_per_token, self.group_score,
+                          self.excluded_group_score, self.weight_sum_epsilon, self.weight_sum_min)
+
+    def _chooses_by_scores(self, tokens, media, routes: Routes | None, blocks) -> bool:
+        """Whether this call chooses on its own scores alone, by its form (`form`), which the fused router
+        computes (`kernels.router.ROUTER`): no hash table, routing blocks, replayed choice or media tokens'
+        bias."""
+        return (self.hash_vocab is None and self.routing_block is None and routes is None
                 and tokens is None and media is None and blocks is None)
 
     def _sown(self, logits, scores, indices) -> None:
@@ -711,8 +645,7 @@ class Router(nn.Module):
             raise ValueError("only a hash router reads the token ids")
         selection = self.selection(scores, media, blocks)
         if self.expert_groups > 1:
-            fill = -jnp.inf if self.excluded_group_score is None else self.excluded_group_score
-            selection = jnp.where(self.group_mask(selection), selection, fill)
+            selection = self.form.grouped(selection, self.group_mask(selection))
         _, indices = jax.lax.top_k(selection, self.top_k)
         return indices
 
@@ -743,36 +676,15 @@ class Router(nn.Module):
             logits = logits + pass_change(wide, self.pass_delta, weights, precision=precision)
         return capped_logits(logits, self.logit_softcap)
 
-    def _activated(self, logits):
-        if self.score_function == 'softmax':
-            return expert_softmax(logits)
-        if self.score_function == 'sqrtsoftplus':
-            return sqrt_softplus(logits)
-        return logistic(logits)
-
     def group_mask(self, selection):
-        """True where an expert sits in one of a token's best groups.
-
-        Patterned on `maxtext layers/moe.py:843` `expert_group_mask`, which
-        scores a group by its two best experts. The groups are the expert index
-        cut into `expert_groups` contiguous blocks, the layout DeepSeek's
-        `n_group` means.
-        """
-        per_group = self.num_experts // self.expert_groups
-        _, groups = jax.lax.top_k(self.group_scores(selection), self.groups_per_token)
-        kept = jnp.sum(
-            jax.nn.one_hot(groups, self.expert_groups, dtype=jnp.int32), axis=-2)
-        return jnp.repeat(kept > 0, per_group, axis=-1)
+        """True where an expert sits in one of a token's best groups of their scores (`group_scores`,
+        `RouterForm.group_mask`): a method of its own, so a capture of a router's choice reads it."""
+        return self.form.group_mask(self.group_scores(selection), self.num_experts)
 
     def group_scores(self, selection):
-        """Each expert group's score, by which a token's best groups are chosen (`group_mask`): its
-        best expert's selection score, or its two best's sum. `[..., expert_groups]`."""
-        grouped = selection.reshape(*selection.shape[:-1], self.expert_groups,
-                                    self.num_experts // self.expert_groups)
-        if self.group_score == 'max':
-            return jnp.max(grouped, axis=-1)
-        best_two, _ = jax.lax.top_k(grouped, 2)
-        return jnp.sum(best_two, axis=-1)
+        """Each expert group's score, by which a token's best groups are chosen (`RouterForm.group_scores`):
+        `[..., expert_groups]`, a method of its own, so a capture of a router's choice reads it."""
+        return self.form.group_scores(selection)
 
     @staticmethod
     def block_mask(selection, blocks, experts: int):

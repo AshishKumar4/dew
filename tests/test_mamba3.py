@@ -10,7 +10,6 @@ import jax.numpy as jnp
 import mamba3_sites
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, lowers
 from reference_error import assert_as_exact, with_gradients
 from test_recurrence_chunk import hosted, marked, sigmoid, softplus
 
@@ -137,16 +136,14 @@ def test_the_chunked_form_is_as_exact_as_the_recurrence(packed, rank):
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)
-@pytest.mark.parametrize("kernel", [None, "mosaic_gpu"], ids=["selected", "template"])
 @pytest.mark.parametrize("site", list(mamba3_sites.sites()))
-def test_a_bf16_layers_chunked_form_is_as_exact_as_mamba_ssm(site, kernel):
+def test_a_bf16_layers_chunked_form_is_as_exact_as_mamba_ssm(site):
     """Mamba-3's chunked form on a bf16 layer's operands, as a layer runs it (each product's selected
-    kernel) and on the recurrence template (interpreted off a GPU: its forward and its fast backward, which a
-    bf16 layer trains on, row 16681), on par from float64 with mamba_ssm's own `mamba3_siso_combined`
+    kernel), on par from float64 with mamba_ssm's own `mamba3_siso_combined`
     recorded (`mamba3_sites`, tools/mamba3_reference.py): its output and every operand's gradient, its
     parametrization's own (raw angles, trapezoid logits, `ADT` and `DT`), the truth the recurrence a token
     at a time in float64 (check 1, docs/design/testing.md's upstream; row 7923)."""
-    mamba3_sites.the_chunked_form_is_as_exact_as_mamba_ssm(kernel, site)
+    mamba3_sites.the_chunked_form_is_as_exact_as_mamba_ssm(None, site)
 
 
 def _layer(tokens: int, heads: int, width: int, groups: int, state: int, chunk: int) -> tuple:
@@ -194,96 +191,14 @@ def test_a_bf16_layer_trains_on_rimes_launches():
         assert kernels == {"rime"}, found
 
 
-BACKWARD_LAUNCHES = ("recurrence_scores_back", "recurrence_reverse", "recurrence_local_back",
-                     "recurrence_query_key")
-"""The template's fast backward's launches a layer's gradient compiles (`mainloop_backward.gradients`)."""
-
-
-@COMPILES_ON_CPU
-@lowers("sm80")
-def test_an_a100s_bf16_layer_trains_on_the_template_spilling_nothing():
-    """A bf16 layer's gradient (`chunk_mamba3`) at mamba_ssm's state of 128, compiled for a compile-only A100
-    as a start compiles it (`kernel_compile.compile_mosaic_kernels`): it takes the template's fast backward,
-    every launch compiled spilling nothing at the tiles its derivation steps to. Its operands in fp32's three
-    parts there (`recurrence_chunk.chunk_rounding`), its scores' backward held the scores' accumulator beside
-    the compensated value sum's running total, carry and partial, and spilled at every value block, and the
-    template refused the training call (row 17164)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures, uncompiled
-
-    from dew.nn.kernels import generation
-
-    sites = mamba3_sites
-    _, trained, operands = _layer(256, sites.HEADS, sites.WIDTH, sites.GROUPS, 128, sites.CHUNK)
-    case = KernelCase("an A100's bf16 Mamba-3 training", lambda: (trained, operands))
-    with generation.chosen(gated_delta_rule="mosaic_gpu"):
-        found = compile_mosaic_kernels([case], "sm80")
-    assert not (failed := mosaic_failures(found)), "\n".join(failed)
-    # Every build's fast backward launches compiled, not the portable math's gradient beside a Mosaic forward.
-    assert not (missing := uncompiled(found, BACKWARD_LAUNCHES)), missing
-
-
-def test_a_tpus_automatic_route_forwards_a_layer_on_its_scan_and_trains_it_on_the_template():
+def test_a_tpus_automatic_route_forwards_and_trains_a_layer_on_its_scan():
     """A bf16 layer's call at mamba_ssm's Mamba3 defaults (64 heads of 64, state 128, one row of 2048 tokens:
-    the scoreboard's `mamba3-siso`) on a v5e: its forward launches the TPU's Pallas scan alone
-    (`recurrence_chunk.TPU_PORT`), 6.33 ms against the template's 6.46, and its gradient the recurrence
-    template's launches alone, 19.17 ms against the scan's forward and the portable math's gradient, 101.85
-    (REC-tputheme-v5e1-081dcb1f, row 17160)."""
+    the scoreboard's `mamba3-siso`) on a v5e: its forward and its gradient each launch the TPU's Pallas scan
+    alone (`recurrence_chunk.TPU_PORT`), no portable math's gradient beside them (row 17160)."""
     loss, trained, operands = _layer(2048, 64, 64, 1, 128, 64)
     forward, training = (_launched("v5e", program, operands) for program in (loss, trained))
     assert forward and all(name.startswith("ssd") for name in forward), forward
-    assert training and all(name.startswith("recurrence") for name in training), training
-
-
-def _query_key_commits(primal: str, pullback: str) -> int:
-    """The warpgroup MMA groups a bf16 layer's gradient (`chunk_mamba3`) on the template commits in its
-    query/key launch, lowered for an H100: its forward traced under the run's `primal` forms and its pullback
-    under its `pullback` forms."""
-    import dataclasses
-
-    import jax.experimental.mosaic.gpu as mgpu
-    from jax.extend.mlir import ir
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
-
-    sites = mamba3_sites
-    loss, _, operands = _layer(256, sites.HEADS, sites.WIDTH, sites.GROUPS, sites.STATE, sites.CHUNK)
-
-    def under(forms: str):
-        return generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms))
-
-    def pulled(*operands):
-        with under(primal):
-            value, pull = jax.vjp(loss, *operands)
-        return pull(jnp.ones_like(value))
-
-    with under(pullback), generation.chosen(gated_delta_rule="mosaic_gpu"):
-        lowered = lowered_for(pulled, operands, "sm90")
-    (kernel,) = [call for call in kernel_calls(lowered)
-                 if call.kind == "mosaic_gpu" and call.name.startswith("recurrence_query_key")]
-    module, commits = mgpu.deserialized(kernel.ir), []
-
-    def counted(operation):
-        if operation.name == "llvm.inline_asm":
-            commits.append("wgmma.commit_group" in ir.StringAttr(operation.attributes["asm_string"]).value)
-        return ir.WalkResult.ADVANCE
-
-    with module.context:
-        module.operation.walk(counted)
-    return sum(commits)
-
-
-def test_a_bf16_layers_keys_gradient_sums_descending_under_the_accurate_forms_alone():
-    """A bf16 layer's gradient (`chunk_mamba3`) on the template on an H100: its keys' scores' gradient
-    summed from the chunk's last token (`issuer.Issuer.descended`, a warpgroup MMA group a 16-deep step) where
-    its forward traced under the run's accurate forms alone, its query/key launch committing more groups than
-    one traced under its fast forms, the default, which sum as mamba_ssm does, a group a product, though the
-    call keeps fp32's parts there (row 17319: both forms summed descending, alike). Each pullback traced under
-    the other forms: the forms its call was routed under decide, not its pullback's (row 17347: a pullback
-    outside the primal's scope summed as its own)."""
-    assert _query_key_commits("accurate", pullback="fast") > _query_key_commits("fast", pullback="accurate")
+    assert training and all(name.startswith("ssd") for name in training), training
 
 
 def test_an_fp16_calls_reads_past_fp16s_range_stay_finite():

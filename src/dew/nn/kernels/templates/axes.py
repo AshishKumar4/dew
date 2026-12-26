@@ -1,21 +1,14 @@
-"""Named axes (design §6, the view vocabulary's first part): a template operand's axes by launch name ('rows',
-'depth', 'columns'), and what a launch takes of it, axis by axis, from facts it states by name: a block's
-extents, a view's slices, a step's block indices. Every backend's launch reads them so (Mosaic GPU's and TPU's
-mainloops, Pallas-Triton's), instead of each spelling the per-axis comprehension its own way."""
+"""Named axes and broadcast geometry of whole operands and their tiles."""
 
 import json
 from collections.abc import Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
-from jax.experimental import pallas as pl
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.mesh import explicit_placement
 from dew.nn.sharding import explicit_spec, spec_partitions, whole_along
-
-WHOLE = slice(None)
-"""An axis taken whole (a view's slice along an axis it does not cut)."""
 
 GROUPS = 'groups'
 """A side operand's axis of one value a group (`dew.nn.kernels.gemm`'s, row 3963): a launch reads the operand
@@ -124,80 +117,18 @@ def blocks_of(axis) -> int | None:
     return _counted(axis, f'{DEPTH_BLOCKS}/')
 
 
-def runs_in(axes: Sequence[str]) -> int:
-    """The runs a side tile on `axes` is one of (`run_axis`), whose columns are the tile's a `runs`-th: 1 for
-    a side of no runs."""
-    return next((found[1] for found in map(run_of, axes) if found is not None), 1)
-
-
-def run_columns(by_axis: Mapping, axes: Sequence[str]) -> dict:
-    """`by_axis` as a side on `axes` reads it: its 'columns' entry (an extent, a slice or a `pl.ds`) a
-    `runs_in`-th of the accumulator's, the narrowed output's columns a run's tile holds (`RUNS`)."""
-    runs = runs_in(axes)
+def run_columns(by_axis: Mapping[str, int], axes: Sequence[str]) -> dict[str, int]:
+    """Give a side spanning one interleaved run its share of the product's columns."""
+    runs = next((run[1] for run in map(run_of, axes) if run is not None), 1)
     if runs == 1 or 'columns' not in by_axis:
         return dict(by_axis)
-    columns = by_axis['columns']
-    if isinstance(columns, slice):
-        narrowed = slice(columns.start // runs, columns.stop // runs)
-    elif isinstance(columns, pl.Slice):
-        # A traced start is a tile's origin (`mosaic_gpu._side_origins`), a whole multiple of the tile's
-        # width: its run's a multiple of the run's, stated, as Mosaic GPU proves no quotient's divisibility,
-        # so a run's copy lands in staging tiled as the epilogue's register load reads it (a warpgroup
-        # MMA's run tiles found no layout at an origin of unknown alignment: row 16710).
-        start, size = columns.start // runs, columns.size // runs
-        if isinstance(start, jax.Array) and isinstance(size, int):
-            start = pl.multiple_of(start, size)
-        narrowed = pl.ds(start, size)
-    else:
-        narrowed = columns // runs
-    return {**by_axis, 'columns': narrowed}
-
-
-def named[T](axes: Sequence[str], by_axis: Mapping[str, T]) -> tuple[T, ...]:
-    """`by_axis[axis]` for each of `axes`, in their order: an operand's block extents or origins, every axis
-    stated."""
-    return tuple(by_axis[axis] for axis in axes)
+    return {**by_axis, 'columns': by_axis['columns'] // runs}
 
 
 def whole(count: int, block: int) -> int:
     """`count` rounded up to whole `block`s: the extent a launch's tiles of `block` cover, or an extent
     aligned to a unit of `block` (an allocation's, a step's depth)."""
     return -(-count // block) * block
-
-
-def blocked(ref, block: Sequence[int], indices: Sequence):
-    """`ref`'s block of extents `block` at block indices `indices`, axis by axis (`pl.ds(index * extent,
-    extent)`): a step's tile of a stream's view, as a `BlockSpec`'s index map reads it (a GPU ring's
-    `rings.viewed`, a TPU core's copy, a pipeline's cp.async fill, `mosaic_tpu.Streams.copy`). An index given
-    as a slice (`pl.ds`) is the block's own rows along its axis, an element offset rather than a block's, of
-    the block's extent (a kernel gradient's step from its group's first row, `gemm.boundaries.stepped_rows`,
-    row 3614); one of another extent is refused, never read past."""
-    return ref.at[tuple(_block_slice(index, extent) for index, extent in zip(indices, block, strict=True))]
-
-
-def _block_slice(index, extent: int):
-    """`blocked`'s slice of one axis: a block index's `extent` elements from `index * extent`, or a slice of
-    the block's own extent as it is."""
-    if not isinstance(index, pl.Slice):
-        return pl.ds(index * extent, extent)
-    if index.size != extent or index.stride != 1:
-        raise ValueError(f"a block's slice takes its {extent} elements, not {index}")
-    return index
-
-
-def placed[T](axes: Sequence[str], by_axis: Mapping[str, T],
-              rest: T | slice = WHOLE) -> tuple[T | slice, ...]:
-    """`by_axis[axis]` for each of `axes` it states, `rest` for the others: a view whole along every axis but
-    those it cuts (`rest` a whole slice), or a step's block indices along its walked axes (`rest` the block
-    index of each other axis)."""
-    return tuple(by_axis.get(axis, rest) for axis in axes)
-
-
-def held(axes: Sequence[str]) -> tuple[str, ...]:
-    """The axes of a side operand's tile as a launch holds it: all but `GROUPS`, along which it reads one
-    group's; a run's axis (`run_axis`) its tile's columns, a `runs`-th of the accumulator's
-    (`run_columns`)."""
-    return tuple('columns' if run_of(axis) is not None else axis for axis in axes if axis != GROUPS)
 
 
 def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows: int) -> jax.Array:
@@ -223,7 +154,7 @@ def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows:
             out_shape = (*source.shape[:axis], rows, *source.shape[axis + 1:])
             return jax.lax.broadcast_in_dim(source, out_shape, tuple(range(source.ndim)), out_sharding=whole)
         groups = _rows_groups(whole_along(group_sizes.astype(jnp.int32), 0), rows)
-        return array.at[(WHOLE,) * axis + (groups,)].get(
+        return array.at[(slice(None),) * axis + (groups,)].get(
             mode="promise_in_bounds", out_sharding=whole, wrap_negative_indices=False)
 
 
@@ -238,7 +169,7 @@ def _rows_groups(sizes: jax.Array, rows: int) -> jax.Array:
 
 def hook_axes(axes: Sequence[str], *, selected: bool = False) -> tuple[str, ...]:
     """A side's axes as its hook takes its tile: along `GROUPS` each of the tile's rows (a product's side by
-    group, its value at each of its rows, `by_rows`), or, a side spanning rows of its own beside its groups (a
+    group, its value at each of its rows), or, a side spanning rows of its own beside its groups (a
     kernel gradient's, `gemm.sides.GRADIENT_AXES`: the gradient's groups and depth rows, a tile at its
     group), the groups indexed away as the launch holds it. `selected`, each tile one group's (a kernel
     gradient's, `gemm.hooks.Hooks.group_tiles`): the group indexed away wherever the side spans more than
@@ -246,14 +177,3 @@ def hook_axes(axes: Sequence[str], *, selected: bool = False) -> tuple[str, ...]
     if 'rows' in axes or (selected and any(axis != GROUPS for axis in axes)):
         return tuple(axis for axis in axes if axis != GROUPS)
     return tuple(axes)
-
-
-def by_rows(tile: jax.Array, axes: Sequence[str], rows: int, *, selected: bool = False) -> jax.Array:
-    """A side tile read at one group (`held`) as the hook takes it (`hook_axes`, its tile one group's where
-    `selected`): along `GROUPS`, each of `rows` rows the group's value, a broadcast of the held tile (a
-    vector's, as every launch's lowering takes one); a side its hook takes at its group, as held."""
-    if GROUPS not in hook_axes(axes, selected=selected):
-        return tile
-    kept = tuple(i for i, axis in enumerate(axes) if axis != GROUPS)
-    shape = tuple(rows if axis == GROUPS else tile.shape[kept.index(i)] for i, axis in enumerate(axes))
-    return jax.lax.broadcast_in_dim(tile, shape, kept)

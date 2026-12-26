@@ -127,11 +127,14 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
         sf = bits.e8m0_decoded(sb)
         return (xf.reshape(*xf.shape[:-1], cols // 32, 32) * sf[..., None]).reshape(xf.shape)
     if scale_mode in ("nvfp4", "block_scaled_nvfp4"):
-        raw = lax.bitcast_convert_type(x, jnp.uint8).astype(jnp.uint32)
-        # Each byte's two codes by integer arithmetic (`bits.decoded`): a table of their values would be a
-        # constant the composite takes as an operand ahead of its own.
-        codes = jnp.stack([raw & jnp.uint32(0x0F), raw >> jnp.uint32(4)], axis=-1)
-        xf = bits.decoded(codes, bits.E2M1).reshape(*raw.shape[:-1], raw.shape[-1] * 2)
+        if x.dtype == jnp.float4_e2m1fn:
+            xf = x.astype(jnp.float32)
+        else:
+            raw = lax.bitcast_convert_type(x, jnp.uint8).astype(jnp.uint32)
+            # Each byte's two codes by integer arithmetic (`bits.decoded`): a table of their values would be a
+            # constant the composite takes as an operand ahead of its own.
+            codes = jnp.stack([raw & jnp.uint32(0x0F), raw >> jnp.uint32(4)], axis=-1)
+            xf = bits.decoded(codes, bits.E2M1).reshape(*raw.shape[:-1], raw.shape[-1] * 2)
         rows, cols = xf.shape[-2], xf.shape[-1]
         sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 16)
         sf = lax.bitcast_convert_type(sb, jnp.float8_e4m3fn).astype(jnp.float32)
@@ -145,7 +148,7 @@ def _prepare_gemm_inputs(
     output_dtype: str | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None, jax.Array | None, jnp.dtype]:
     out_dt = (_dtype_from_tag(output_dtype) if output_dtype is not None
-              else (jnp.dtype(jnp.float32) if a.dtype == jnp.uint8 else a.dtype))
+              else (jnp.dtype(jnp.float32) if a.dtype in (jnp.uint8, jnp.float4_e2m1fn) else a.dtype))
     has_scales = scale_mode != "none"
     (a_scales, b_scales, gather_idx, bias, residual, accum), _ = _take_optional(
         operands, extra_start, has_scales, has_scales, gather_mode in ("rows", "gathered_rows"),
@@ -157,18 +160,16 @@ def _prepare_gemm_inputs(
     return a_eff, b, bias, residual, accum, out_dt
 
 
-def _side_count(program: str | None) -> int:
-    """The side operands a program reads (`;s` items of its canonical text)."""
-    return 0 if program is None else sum(statement.startswith("s ") for statement in program.split(";"))
-
-
 def _programs_operands(operands: tuple[jax.Array, ...], hook: str | None, prologue_a: str | None,
                        prologue_b: str | None, first: bool, scatter: bool = False
                        ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], tuple[jax.Array, ...],
                                   jax.Array | None, jax.Array | None]:
     """The operands past a GEMM's own the kernel reads after them, in their order: the epilogue program's
     sides, A's, B's (`dew._rime.hooks`), then a bank's `first` and the rows' `scatter` (`grouped_gmm`)."""
-    counts = (_side_count(hook), _side_count(prologue_a), _side_count(prologue_b))
+    from dew._rime import hooks
+
+    counts = tuple(0 if text is None else len(hooks.info(text)["sides"])
+                   for text in (hook, prologue_a, prologue_b))
     tail = len(operands) - sum(counts) - int(first) - int(scatter)
     split, at = [], tail
     for count in counts:
@@ -229,15 +230,7 @@ def _read_through(matrix: jax.Array, program: str | None, sides: tuple[jax.Array
     if lanes[0].ndim == 3 and groups is None:
         groups = jnp.arange(lanes[0].shape[0], dtype=jnp.int32)[:, None, None]
     (made,) = hooks.apply(program, lanes, sides, rows=rows, cols=cols, groups=groups)
-    return made.astype(_program_type(program))
-
-
-def _program_type(program: str) -> jnp.dtype:
-    """The type a program's first output is stored as."""
-    from dew._rime import hooks
-
-    first = next(statement for statement in program.split(";") if statement.startswith("o "))
-    return jnp.dtype(hooks._JNP_TYPES[first.split(" ")[2]])
+    return made.astype(hooks.output_dtypes(program)[0])
 
 
 def _epilogue_through(acc: jax.Array, epilogue: str, program: str, sides: tuple[jax.Array, ...],
@@ -254,8 +247,7 @@ def _epilogue_through(acc: jax.Array, epilogue: str, program: str, sides: tuple[
     made = hooks.apply(program, lanes, sides, rows=rows, cols=cols, groups=groups)
     if accum is not None:
         made[0] = made[0] + accum.astype(jnp.float32)
-    stored = [statement.split(" ")[2] for statement in program.split(";") if statement.startswith("o ")]
-    return tuple(value.astype(hooks._JNP_TYPES[dtype]) for value, dtype in zip(made, stored, strict=True))
+    return tuple(value.astype(dtype) for value, dtype in zip(made, hooks.output_dtypes(program), strict=True))
 
 
 def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
@@ -287,25 +279,6 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
     return y_f32.astype(out_dt)
 
 
-def _normalize_gemm_scale_operands(
-    a: jax.Array, b: jax.Array, extra: tuple[jax.Array, ...], scale_mode: str,
-) -> tuple[jax.Array, jax.Array, tuple[jax.Array, ...]]:
-    """Bitcast block-scale inputs (`float8_e8m0fnu`, `float4_e2m1fn`) to `uint8` (0-cost view)."""
-    if scale_mode in ("nvfp4", "block_scaled_nvfp4"):
-        if a.dtype == jnp.float4_e2m1fn:
-            a = lax.bitcast_convert_type(a.reshape(*a.shape[:-1], -1, 2), jnp.uint8)
-        if b.dtype == jnp.float4_e2m1fn:
-            b = lax.bitcast_convert_type(b.reshape(*b.shape[:-1], -1, 2), jnp.uint8)
-    if scale_mode in ("mxfp8", "block_scaled_mxfp8", "nvfp4", "block_scaled_nvfp4") and len(extra) >= 2:
-        a_s, b_s = extra[0], extra[1]
-        if a_s.dtype != jnp.uint8 and jnp.dtype(a_s.dtype).itemsize == 1:
-            a_s = lax.bitcast_convert_type(a_s, jnp.uint8)
-        if b_s.dtype != jnp.uint8 and jnp.dtype(b_s.dtype).itemsize == 1:
-            b_s = lax.bitcast_convert_type(b_s, jnp.uint8)
-        extra = (a_s, b_s, *extra[2:])
-    return a, b, extra
-
-
 def _parts_asked() -> int | None:
     """The parts a product asks Rime to sum its depth in: one under deterministic ops
     (`deterministic_ops_requested`), where blocks each adding their own part to the output as they end would
@@ -327,7 +300,6 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
     sides its operands after the product's own, in that order. Its depth's parts are `_parts_asked`'s."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
-    a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     out_tag = (output_dtype if isinstance(output_dtype, str)
                else (_dtype_tag(output_dtype) if output_dtype is not None else None))
     return _emit(
@@ -396,7 +368,11 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
         # A row outside every group runs the program at a zero sum (the product's rows there), its sides the
         # nearest group's (`_row_groups`), as the kernel runs it.
         made = _epilogue_through(acc, epilogue, hook, e_sides, accum, group_ids[:, None])
-        made = _scattered(made, rows_at)
+        if rows_at is not None:
+            from dew._rime import hooks
+
+            made = tuple(_scatter_rows(output, rows_at, summed=span is not None)
+                         for output, (_, _, span) in zip(made, hooks.info(hook)["outputs"], strict=True))
         return made[0] if len(made) == 1 else made
     if bias is not None:
         bias = jnp.where(routed[:, None], bias[group_ids], jnp.zeros((), bias.dtype))
@@ -405,16 +381,13 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     made = _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
     if rows_at is None:
         return made
-    (made,) = _scattered((made,), rows_at)
-    return made
+    return _scatter_rows(made, rows_at)
 
 
-def _scattered(outputs: tuple[jax.Array, ...], rows_at: jax.Array | None) -> tuple[jax.Array, ...]:
-    """`outputs`, each product row `r` at row `rows_at[r]` (`grouped_gmm`'s `scatter`, a permutation), as the
-    kernel stores them."""
-    if rows_at is None:
-        return outputs
-    return tuple(jnp.zeros_like(value).at[rows_at].set(value, unique_indices=True) for value in outputs)
+def _scatter_rows(value: jax.Array, rows_at: jax.Array, *, summed: bool = False) -> jax.Array:
+    """A summed output holds the partials for one row in a column."""
+    index = (slice(None), rows_at) if summed else rows_at
+    return jnp.zeros_like(value).at[index].set(value, unique_indices=True)
 
 
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
@@ -432,7 +405,6 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
     alike; both after every other operand, in that order."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
-    a, w, extra = _normalize_gemm_scale_operands(a, w, extra, scale_mode)
     # Its work its rows' products, each against its group's matrix, the most its groups' sizes take.
     return _emit_working(
         "rime.grouped_gmm", _grouped_gmm_decomp, bounded_products_work, a, w, group_offsets, *extra,
@@ -540,7 +512,6 @@ def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: j
     (its one output, each group's sums whole at each element of `[G, N, K]`, its sides the operands after
     every other). Its launch states its work a bound, its groups' sizes data, but `whole`: its groups hold
     every row (a dense kernel gradient's one group). Its rows' parts are `_parts_asked`'s."""
-    a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     return _emit_working("rime.grouped_tgmm", _grouped_tgmm_decomp,
                          _whole_tgmm_work if whole else _grouped_tgmm_work, a, b, group_offsets, *extra,
                          scale_mode=None if scale_mode == "none" else scale_mode, gather_mode=gather_mode,
