@@ -57,6 +57,7 @@ from .common import (
     verdict,
 )
 from .gemm import (
+    batched_gemm,
     gemm,
     grouped_gmm,
     grouped_tgmm,
@@ -114,6 +115,7 @@ __all__ = [
     "attention_surface",
     "attention_surface_backward",
     "attention_surface_delta",
+    "batched_gemm",
     "block_quantize",
     "chunked_prefix_scan",
     "declined",

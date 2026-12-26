@@ -222,7 +222,7 @@ def _rime_epilogue(case: GroupedCase) -> Program | None:
     if options['hooks'].epilogue is None and not two_part:
         return None
     if case.kind.made is Made.KERNEL_GRADIENT:
-        if len(options['hooks'].out_dtypes) > 1:
+        if options['hooks'].out_dtypes and len(options['hooks'].out_dtypes) > 1:
             raise rime_hooks.Untranslatable("a kernel gradient's multi-output epilogue")
         _, depth, width = case.extents
         return epilogue_program(options['hooks'], _epilogue_operands(case), options['out_dtype'],

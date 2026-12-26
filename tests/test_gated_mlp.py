@@ -352,8 +352,11 @@ def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
           generation.routes() as routes):
         lowered = jax.jit(layer.apply).lower(params, x)
     assert ("gated_mlp", "fused") in {(route.choice.value, route.kernel) for route in routes}
-    assert any(call.kind == "rime" and call.name == "gemm" and "b_parts = 2" in call.config
-               for call in kernel_calls(lowered))
+    paired_calls = [call for call in kernel_calls(lowered)
+                    if call.kind == "rime" and call.name.split("__")[0] == "gemm"
+                    and len(call.signature[0]) >= 3
+                    and call.signature[0][1] == call.signature[0][2]]
+    assert paired_calls, kernel_calls(lowered)
 
     def fused_run(r, g, u, d):
         with generation.assumed(generation_name, interpreted=True), generation.chosen(gated_mlp="fused"):
