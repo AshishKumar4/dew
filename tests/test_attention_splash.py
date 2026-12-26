@@ -200,7 +200,8 @@ def test_splash_reads_device_visibility_as_operands():
     np.testing.assert_array_equal(grad, pull)
 
     def bounded(q, k, v, keys, lo, hi, docs, *, implementation="tpu"):
-        y = scaled_dot_product_attention(q, k, v, causal=True, sliding_window=32, softcap=1.,
+        gate = (jnp.arange(128) % 3 != 1)[None, None, :, None]
+        y = scaled_dot_product_attention(q, k, v, causal=True, sliding_window=32, softcap=1., mask=gate,
                                          implementation=implementation, segment_ids=docs, key_valid=keys,
                                          key_value_seq_starts=lo, key_value_seq_lengths=hi)
         return y.sum(), y

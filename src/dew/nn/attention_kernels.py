@@ -485,6 +485,9 @@ def _dense_peak(case: AttentionCase) -> int | None:
         placed = None
     elif found is None or found.interpreted:
         placed = jax.sharding.make_single_device_sharding(generation.placed_devices()[0])
+    elif generation.backend() == "tpu":
+        topology = generation.tpu_topology(found.generation, 1)
+        placed = jax.sharding.make_single_device_sharding(generation.compile_only_tpus(topology)[0])
     else:
         multiprocessors = generation.gpu_target().multiprocessors
         placed = jax.sharding.make_single_device_sharding(

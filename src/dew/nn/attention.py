@@ -72,7 +72,7 @@ from .attention_parallel import (
     tensor_shards,
     visibility_refused,
 )
-from .attention_tpu import compact_mask, splash_grid, splash_inputs, tpu_attention, tpu_columns
+from .attention_tpu import compact_mask, splash_grid, splash_inputs, tpu_attention, tpu_visibility
 from .decode_geometry import folded_attention, folds, grouped_query, grouped_rows
 from .documents import (
     CrossDocuments,
@@ -1652,8 +1652,6 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
     mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
     lengths, starts = key_value_seq_lengths, key_value_seq_starts
-    if implementation == "tpu" or generation.backend() == "tpu":
-        mask, key_valid = tpu_columns(mask, key_valid, key_runs)
     facts = {"dtype": dtype, "precision": precision, "force_fp32_for_softmax": force_fp32_for_softmax,
              "softcap": softcap, "sinks": sinks, "causal": causal, "sliding_window": sliding_window,
              "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
@@ -1694,6 +1692,10 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         out = _output_applied(out, output_hook)
         return checkpoint_name(out, Residual.CONTEXT) if context_named else out
     resolved = 'rime' if route.kernel in RIME_ATTENDED else route.kernel
+    gate = None
+    if mask is not None and (resolved == "tpu" or generation.backend() == "tpu"):
+        mask, key_valid, key_runs, gate = tpu_visibility(
+            mask, key_valid, key_runs, filled=mask_fill is not None)
     query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
                                                     fill=mask_fill, in_key=in_key)
     bias = _kernel_bias(bias, key.shape[-3], resolved)
@@ -1722,7 +1724,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
 
     # A declared entrywise output hook (a model's gate) every arm takes; any other the call's output takes
     # past it all (`_Arms`).
-    hooked = _hooked_output(output_hook, mask_fill)
+    hooked = gate is None and _hooked_output(output_hook, mask_fill)
     sides, hook_of = holes(output_hook if hooked else None, lambda _: True)
     kept, prologues_of = holes(prologues, lambda _: True)
     alive, live_of = holes(live, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
@@ -1741,6 +1743,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             weighed = _fill_weighed(ran, mask_fill, query, key, facts)
             out = _filled(ran, weighed, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
                           softcap=softcap, precision=precision, dropping=dropout_seed is not None)
+    out = _read_nothing(out, gate)
     out = out if hooked or output_hook is None else _output_applied(out, output_hook)
     return _named_context(out, route, output_hook, dropout_seed, mask_fill,
                           quantized_rule(sinks is not None, bool(dropout_rate))) if context_named else out
@@ -2109,7 +2112,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
     asks Rime's planner nothing (`_planned_by_its_caller`)."""
     tpu = named == "tpu" or generation.backend() == "tpu"
     if tpu:
-        mask, key_valid = tpu_columns(mask, key_valid, key_runs, abstract=True)
+        mask, key_valid, key_runs, _ = tpu_visibility(mask, key_valid, key_runs, filled=filled, abstract=True)
     cross = isinstance(segment_ids, CrossDocuments)
     q_len, kv_len = query.shape[-3], key.shape[-3]
     laid = (None if bias is None else bias.shape if isinstance(bias, SeparableBias | RouteBias)
