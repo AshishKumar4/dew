@@ -715,17 +715,11 @@ def test_a_commit_folds_the_rows_that_keep_a_part_of_what_they_fed(counts, state
     ids=["fused", "one tap", "a state past a wave"])
 def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_layer(named, taps, heads,
                                                                                      rows):
-    """A gated delta net's staged call (a speculative block's one verify) and the commit keeping a part of
-    its tokens, lowered for an sm103: each steps every token in one launch a layer, as one decode token
-    takes (a lone token Rime's staged step of it where Rime takes it, `recurrence._rime_staged`), not a launch
-    a token, that launch reading the state, the conv's history and its taps together and no conv launched
-    apart, the verify over the whole call's tokens; the state and the conv's history
-    written once, after the last token, by the verify, and alone, with no output, by the commit's fold (row
-    19341); and the verify runs every other launch a decode token runs, the same kernel over the same arrays
-    (row 17289's review), one over the call's token rows (a SiLU product on Rime) the same kernel over its
-    tokens. So with the fused token named, over a conv of four taps or of one, whose history
-    holds nothing (row 19462), and by default where the state fills more than a wave, in which a lone token
-    runs the step alone (row 19394)."""
+    """Each layer verifies the block in a single step and commits just its final state.
+
+    Check the convolution, the per-head gated norm and the remaining per-token kernels.
+    The verify may fuse the norm into the same step that reads the recurrent state.
+    """
     from dew.nn.kernels.lowered import reached_calls
 
     # One token fewer than the conv holds, so no operand of the history's stands for the tokens'.
@@ -792,11 +786,11 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
     # consumes its gate and scale directly, returning the normed output for the whole block.
     fused = collections.Counter()
     for _, _, (reads, writes) in stepping(staged):
-        for shape, dtype in writes:
-            if shape[:3] == (rows, block, heads) and (shape, dtype) in reads:
-                for weight in reads:
-                    if weight[0] == shape[3:]:
-                        fused[((rows * heads, *shape[3:]), dtype), weight] += 1
+        # recurrence_step_staged takes the epilogue's gate and weight together.
+        (shape, dtype), weight = reads[-2:]
+        if shape[:3] == (rows, block, heads) and weight[0] == shape[3:]:
+            assert (shape, dtype) in writes, listed
+            fused[((rows * heads, *shape[3:]), dtype), weight] += 1
 
     def per_call(call):
         name, ir, (reads, writes) = call
