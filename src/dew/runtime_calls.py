@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from dew._builds import CUDA_BUILDS, LEAST_CUBLAS_BESIDE_TENSOR_MEMORY, PACKAGE_INDEX
@@ -91,49 +91,36 @@ class _Making(threading.local):
 _MAKING = _Making()
 
 type Handed = Callable[["Device"], Mapping[str, Callable[[], "jax.stages.Compiled"]]]
-"""The probes a file of programs compiled ahead holds, as one GPU takes them (`hand_probes`): each a load of a
+"""The probes a file of programs compiled ahead holds, as one GPU takes them (`handing`): each a load of a
 program onto that GPU, by its fingerprint there (`dew.nn.kernels.options.placed`); none on a GPU of another
 target, whose probes compile."""
 
-_HANDED: list[Handed] = []
-"""The runtime's probes the files of programs compiled ahead this process read handed it (`hand_probes`), held
-until each of its GPUs holds every handle it readies (`_readied`), then let go."""
-
-_CALLED: set[frozenset[str]] = set()
-"""The library calls the programs of the files compiled ahead this process read call (`hand_probes`)."""
+_HANDED: list[tuple[Handed, frozenset[str]]] = []
+"""The probes and the library calls of each file compiled ahead a run of this process holds (`handing`)."""
 
 
-def hand_probes(handed: Handed, calls: Iterable[str] | None) -> None:
-    """Take the probes `handed` loads onto each of this process's GPUs in place of compiling them
-    (`runtime_started`) until every handle it readies is made, and ready those `calls` names, the library
-    calls the file's programs make (every one where None, a file saved before it said them): a file of
-    programs compiled ahead hands the ones built with it as it is read (`dew.training.ahead.probes_handed`),
-    opening no backend, so a run reads its file before its process readies (`dew.config.RunConfig.run`, row
-    20332)."""
-    _HANDED.append(handed)
-    _CALLED.add(frozenset(RUNTIME_CALLS if calls is None else calls))
+@contextlib.contextmanager
+def handing(handed: Handed, calls: Iterable[str]) -> Iterator[None]:
+    """Within the block, the runtime takes the probes `handed` loads onto each of this process's GPUs in place
+    of compiling them (`runtime_started`) and readies the handles `calls` names alone, the library calls a
+    file of programs compiled ahead says its programs make (`_readied`): what a run of that file holds as it
+    readies, admits and runs them (`dew.config.RunConfig.run`, `dew.training.Trainer.fit`,
+    `dew.training.ahead.AheadPrograms.loaded`), and lets go as it ends, however it ends, so a file read and
+    never run hands nothing and no file a run ended with outlives it (row 20332)."""
+    held = (handed, frozenset(calls))
+    _HANDED.append(held)
+    try:
+        yield
+    finally:
+        _HANDED.remove(held)
 
 
 def _readied() -> frozenset[str]:
     """The handles a process makes on each of its GPUs as it readies (`runtime_started` asked for no call in
-    particular): those the programs of the files compiled ahead it was handed call (`hand_probes`), where it
-    was handed any, so it makes none they never call (a decoder's, cuDNN's: row 20333); else every library
-    call's. Any other a program calls is made as it is admitted (`dew.communicators.admit`)."""
-    return frozenset().union(*_CALLED) if _CALLED else frozenset(RUNTIME_CALLS)
-
-
-def _let_go() -> None:
-    """Let the probes handed this process go (`_HANDED`) once each of its GPUs holds every handle it readies,
-    whichever backend is its default: nothing asks for one again, and a file read past it hands none to
-    keep."""
-    from jax.extend.backend import backends
-
-    if not _HANDED:
-        return
-    gpus = [device for backend in backends().values() for device in backend.local_devices()
-            if device.platform == "gpu"]
-    if all(_readied() <= _MADE.get(device.id, set()) for device in gpus):
-        _HANDED.clear()
+    particular): those the programs of the files compiled ahead its runs hold call (`handing`), where they
+    hold any, so it makes none they never call (a decoder's cuDNN: row 20333); else every library call's.
+    Any other a program calls is made as it is admitted (`dew.communicators.admit`)."""
+    return frozenset().union(*(calls for _, calls in _HANDED)) if _HANDED else frozenset(RUNTIME_CALLS)
 
 
 RuntimeProbe = Callable[[str, "Device", str], tuple["jax.stages.Compiled", tuple["jax.Array", ...]]]
@@ -343,23 +330,21 @@ def runtime_started(devices: Sequence[Device],
             and device.process_index == jax.process_index()
             and not set(RUNTIME_CALLS) <= _MADE.get(device.id, set())]
     if not gpus:
-        _let_go()
         return {}
     stated: Mapping[str, Sequence[str]] = dict.fromkeys(_readied(), ()) if calls is None else calls()
     wanted = set(stated) & set(RUNTIME_CALLS)
     if not (gpus := [device for device in gpus if not wanted <= _MADE.get(device.id, set())]):
-        _let_go()
         return {}
     unmade: dict[int, frozenset[str]] = {}
     _MAKING.on = True
     try:
         # Each probe is one GPU's program, never its caller's: a caller compiling under a mesh of its own
         # (`jax.set_mesh`, a scoring server's) holds devices a program placed on one GPU does not match. A
-        # probe a file of programs compiled ahead handed for this GPU (`hand_probes`) runs as it was built.
+        # probe a file of programs compiled ahead a run holds for this GPU (`handing`) runs as it was built.
         with jax.set_mesh(None):
             for device in gpus:
                 made = _MADE.setdefault(device.id, set())
-                with taking({key: load for each in tuple(_HANDED) for key, load in each(device).items()}):
+                with taking({key: load for each, _ in tuple(_HANDED) for key, load in each(device).items()}):
                     for call in sorted(wanted - made):
                         for element in _probe_types(call, stated[call], device):
                             compiled, operands = probe(call, device, element)
@@ -374,5 +359,4 @@ def runtime_started(devices: Sequence[Device],
                     unmade[device.id] = missing
     finally:
         _MAKING.on = False
-    _let_go()
     return unmade

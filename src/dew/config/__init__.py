@@ -94,7 +94,7 @@ from dew.state import TrainState
 from dew.telemetry.profile import CaptureOptions
 from dew.telemetry.records import RunRecord, TrialFinished, packages_installed, tracker_json
 from dew.training._fit import FitArguments, validation_suites
-from dew.training.ahead import AheadOfTime, CompiledAhead, fit_plan
+from dew.training.ahead import AheadOfTime, CompiledAhead, fit_plan, probes_handed
 from dew.training.cadence import AtSteps, parse_step_list
 from dew.training.display import TrainingDisplay
 from dew.training.evaluation import EvalSuite, Split, episodic
@@ -1451,16 +1451,17 @@ class RunConfig:
         from dew.training import prepare_process
 
         trainer = self.trainer
-        # Its step compiled ahead read first (`AheadOfTime.load`, which opens no backend): the runtime's
-        # probes built with it are handed before the process readies, which takes them in place of compiling
-        # them on its GPUs (row 20332), and its training takes the step read (`_ahead_of`).
-        read = None if trainer.ahead is None else (trainer.ahead, AheadOfTime.load(trainer.ahead))
-        token = _AHEAD_READ.set(read)
+        # Its step compiled ahead read first (`AheadOfTime.load`, which opens no backend) and held for the
+        # run (`probes_handed`): the process readies on the runtime probes built with it in place of
+        # compiling them on its GPUs (row 20332), and its training takes the step read (`_ahead_of`).
+        ahead = None if trainer.ahead is None else AheadOfTime.load(trainer.ahead)
+        token = _AHEAD_READ.set(None if ahead is None else (trainer.ahead, ahead))
         try:
-            prepare_process(trainer.wandb, trainer.multi_host, self.diagnostics.xla_flags,
-                            trainer.compilation_cache_dir)
-            prepared = self.prepare()
-            return prepared.train(prepared.run.run_name())
+            with probes_handed(*(() if ahead is None else (ahead.probes, ahead.built, ahead.calls))):
+                prepare_process(trainer.wandb, trainer.multi_host, self.diagnostics.xla_flags,
+                                trainer.compilation_cache_dir)
+                prepared = self.prepare()
+                return prepared.train(prepared.run.run_name())
         finally:
             _AHEAD_READ.reset(token)
 

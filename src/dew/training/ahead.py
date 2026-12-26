@@ -103,7 +103,7 @@ from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
 from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.sharding import Link
-from dew.runtime_calls import hand_probes, probes_compiled, program_calls
+from dew.runtime_calls import handing, probes_compiled, program_calls
 from dew.telemetry.compiles import DUMP_FLAGS, Ledger, measured
 from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
@@ -554,8 +554,6 @@ class AheadOfTime:
                 _same_fields(path, companion, label)
                 companions.append(companion.executable)
         _current(path, "step", [step.executable, *companions])
-        if step.built is not None:
-            probes_handed(step.probes or {}, step.built, step.calls)
         return step
 
     def loaded(self) -> jax.stages.Compiled:
@@ -1068,8 +1066,6 @@ class AheadPrograms:
             )
         _current(path, "programs", [*programs.programs.values(),
                                     *(each.executable for each in (programs.kept or {}).values())])
-        if programs.probes is not None:
-            probes_handed(programs.probes, programs.target, programs.calls)
         return programs
 
     def loaded(self) -> dict[str, jax.stages.Compiled]:
@@ -1091,7 +1087,8 @@ class AheadPrograms:
                 "defaults where a device's compile tunes its convolutions and GEMMs): compile them for this "
                 "node's topology (compile_programs' topology, $DEW_NODE_TOPOLOGY), or run with the autotuner "
                 "off (xla_gpu_autotune_level 0)")
-        return {name: program.loaded(devices) for name, program in self.programs.items()}
+        with probes_handed(self.probes, self.target, self.calls):
+            return {name: program.loaded(devices) for name, program in self.programs.items()}
 
 
 _OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "own", "probes", "calls"})
@@ -1374,20 +1371,25 @@ def probes_built(device, programs: Sequence[jax.stages.Compiled]
             if not compiling.left_at_run(executable)}, calls
 
 
-def probes_handed(probes: Mapping[str, Executable], target: BuildTarget, calls: Sequence[str] | None) -> None:
-    """`probes` (`probes_built`) handed to this process's runtime probes (`runtime_calls.hand_probes`) as each
-    GPU a probe runs on takes them, opening no backend: loaded onto it by their fingerprints there
-    (`options.placed`) where it is one of `target`'s (`BuildTarget.differences` of it none), else none; and
-    `calls`, the library calls its programs make (`probes_built`), the handles the process readies."""
+def probes_handed(probes: Mapping[str, Executable] | None = None, target: BuildTarget | None = None,
+                  calls: Sequence[str] | None = None) -> contextlib.AbstractContextManager[None]:
+    """The block a run of programs compiled ahead holds their runtime probes (`probes_built`) and readies
+    their library calls (`calls`) alone in (`runtime_calls.handing`), each GPU a probe runs on taking them as
+    it probes it, opening no backend: loaded onto it by their fingerprints there (`options.placed`) where it
+    is one of `target`'s (`BuildTarget.differences` of it none), else none. A file that states no calls,
+    saved before probes were admitted as programs are (one may hold a convolution's left to run time), hands
+    none and its run readies every handle as a run without a file does."""
+    if calls is None or target is None:
+        return contextlib.nullcontext()
     one = dataclasses.replace(target, devices=1)
 
     def on(device) -> dict[str, Callable[[], jax.stages.Compiled]]:
         if one.differences(BuildTarget.of([device])):
             return {}
         return {options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
-                for digest, probe in probes.items()}
+                for digest, probe in (probes or {}).items()}
 
-    hand_probes(on, calls)
+    return handing(on, calls)
 
 
 class Compile(Protocol):

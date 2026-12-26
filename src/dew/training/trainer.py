@@ -1207,14 +1207,8 @@ class Trainer(Generic[Loss, Effects]):
             return state
         return dropped(state)
 
-    def fit(
-        self,
-        dataset: Dataset | Loader | Handed,
-        *,
-        state: TrainState | None = None,
-        resume: Resume = "auto",
-        **asked: Unpack[FitArguments],
-    ) -> TrainState:
+    def fit(self, dataset: Dataset | Loader | Handed, *, state: TrainState | None = None,
+            resume: Resume = "auto", **asked: Unpack[FitArguments]) -> TrainState:
         """Train until the step or real-token cap is reached, resuming the latest checkpoint as `resume` says;
         return the state as the run holds it, which over a pipeline's stages its model reads off the mesh
         (`off_stages`), and on one stage with every layer on its stored layers (`stored`).
@@ -1271,9 +1265,14 @@ class Trainer(Generic[Loss, Effects]):
         the run trains (`Observe`). `device_prefetch` training batches are placed on the devices ahead of
         the step, which the step's memory plan holds room for. The process is readied first
         (`dew._process.ready_process`), as `prepare_process` readies it: a program that never called
-        that gets Dew's log handler, and one whose JAX opened on the CPU beside an NVIDIA GPU stops.
+        that gets Dew's log handler, and one whose JAX opened on the CPU beside an NVIDIA GPU stops. A run
+        handed a step compiled ahead holds its runtime probes while it runs (`ahead.probes_handed`).
         """
-        return self._fit(dataset, state=state, resume=resume, **asked)
+        from dew.training.ahead import probes_handed
+
+        ahead = self._ahead_handed or self._compiler.ahead
+        with probes_handed(*(() if ahead is None else (ahead.probes, ahead.built, ahead.calls))):
+            return self._fit(dataset, state=state, resume=resume, **asked)
 
     @in_trainer_scope
     @ruled

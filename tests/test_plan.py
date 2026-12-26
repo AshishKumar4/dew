@@ -95,6 +95,23 @@ def test_a_miss_its_copies_casts_cannot_clear_keeps_its_copies_whatever_their_ba
     assert not short(100, prepared=True), "a preparation's 100-byte miss beside an 800-byte bank it holds"
 
 
+def test_a_release_its_miss_priced_at_nothing_is_deferred_only_where_its_step_reads_a_resident_bank():
+    """A copy-free release the start's miss priced at nothing (`copies_measured`) is asked last (`unproven`)
+    only where the step reads a resident bank of narrow copies (`FitSearch.copies`): a step reading none
+    lowers one program either way, asked once (row 14129), and defers no second ask of it (row 20352)."""
+    from types import SimpleNamespace
+
+    from dew.training.planning import FitSearch, Rung
+
+    model = lm(policy="auto").objective.model
+    start = Rung((model,), None, fused=False, xla_defaults=False, narrow=True)
+    for copies, measured, deferred in ((True, True, True), (False, True, False), (True, False, False)):
+        search = SimpleNamespace(copies=copies, unproven=[],
+                                 copies_measured=lambda begun, read=measured: read)
+        assert FitSearch.deferred_release(search, start, "start") is deferred, (copies, measured)
+        assert search.unproven == ([dataclasses.replace(start, narrow=False)] if deferred else []), search
+
+
 def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_them():
     """A tight start's first jump, to its compute copies' release alone, misses (a GPU's step casts its
     weights whole without them): its next jump is priced from the start holding them and takes the remat place
