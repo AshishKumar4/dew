@@ -7,7 +7,8 @@ channel's past held as a numerator and a denominator scaled by a running maximum
              beta' = e^{w + eps - eps'} beta + e^{k_t - eps'}
 
 with `w = -exp(time_decay)` a channel's decay and `u` (time_first) the current token's bonus. Width one a
-channel holds no product: it runs on the portable math, a span's carry composing with the next's
+channel holds no product. Rime walks its keys and values together and keeps the carry entering each turn.
+The portable scan composes a span's carry with the next's
 associatively (`joined`), one `associative_scan` of every token's `(e^{k} v, e^{k}, max k, 1)` over the
 sequence, segmented at packed documents' first tokens."""
 
@@ -18,9 +19,17 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.sharding import PartitionSpec as P
 
+from dew._rime import composites
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import varying_like
+from dew.nn.sharding import grouped_heads, manual_map, varying_like
+
+from .diagonal import channel_case, channel_op, checkpoint_stride
+from .generation import Choice
+from .recurrence_chunk import _per_product
+from .selection import select
 
 EMPTY = -jnp.inf
 """An empty past's running maximum: a span that holds no token, so it never stands for a token's (a finite
@@ -90,17 +99,63 @@ def _operands(time_decay, time_first, key, value, state):
     return decay, bonus, jnp.asarray(key, state.dtype), jnp.asarray(value, state.dtype), state, dtype
 
 
+WKV4 = channel_op(Choice.WKV4)
+
+
+def _walk(key, value, decay, bonus, state, *given):
+    """One shard of complete rows. A turn's entering state suffices to replay the turn in reverse."""
+    starts = jnp.asarray(given[0], jnp.int32) if given else None
+    stride = checkpoint_stride(channel_case(key, value, starts=starts, wkv4=True))
+
+    def forward(*operands):
+        out, final, entering = composites.wkv4(*operands, span_tokens=stride)
+        return (out, final), entering
+
+    def result(*operands):
+        return forward(*operands)[0]
+
+    def pulled(entering, operands, cotangents, live):
+        k, v, w, u, _, firsts = operands
+        dy, dfinal = cotangents
+        dk, dv, dw, du, dstate = composites.wkv4_bwd(
+            k, v, w, u, entering, firsts, dy.astype(jnp.result_type(k, v)), dfinal.astype(jnp.float32),
+            span_tokens=stride)
+        formed = (dk, dv, jnp.sum(dw, axis=0), jnp.sum(du, axis=0), dstate)
+        return tuple(formed[index] for index in live)
+
+    def meaning(*operands):
+        return composites.wkv4_meaning(*operands, span_tokens=stride)[:2]
+
+    walked = bind(Statement("test_the_wkv4_scan_holds_its_orders", meaning=meaning),
+                  Realization(result, launch=True, forward=forward, pulled=pulled, primal=result))
+    return walked(key, value, decay, bonus, state, starts)
+
+
 def wkv4(time_decay, time_first, key, value, state=None, starts=None):
     """RWKV4's WKV over a sequence. `time_decay` and `time_first` `[C]` (the decay `w = -exp(time_decay)`,
     the bonus `u`), `key` and `value` `[B, S, C]`; `state` `[B, 3, C]` the carry entering (fla's alpha,
     beta and eps; an empty past where None); `starts` `[B, S]` each packed document's first token, which
     enters an empty past. Returns `(out [B, S, C] in the inputs' dtype, state [B, 3, C] in at least fp32)`,
-    as fla's `fused_recurrent_rwkv4` (its state's last token), on the portable scan (`scanned`). A call of no
-    tokens walks none: its final carry is the one entering."""
+    as fla's `fused_recurrent_rwkv4` (its state's last token), on Rime's normalized walk or the portable
+    scan (`scanned`). A call of no tokens returns the entering carry."""
     if key.shape[1] == 0:
         *_, state, dtype = _parameters(time_decay, time_first, key, value, state)
         return jnp.zeros(key.shape, dtype), state
-    return scanned(time_decay, time_first, key, value, state, starts)
+
+    def run(kernel, time_decay, time_first, key, value, state, starts):
+        if kernel == 'xla':
+            return scanned(time_decay, time_first, key, value, state, starts)
+        decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
+        rows, _ = grouped_heads((*key.shape[:2], 1, key.shape[-1]), 1)
+        three = P(rows, None, None)
+        operands = (key, value, decay, bonus, carry, *(() if starts is None else (starts,)))
+        specs = (three, three, P(None), P(None), three, P(rows, None))[:len(operands)]
+        return manual_map(_walk, specs, (three, three))(*operands)
+
+    given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
+    case = channel_case(key, value, *given, starts=starts, wkv4=True)
+    chosen = WKV4.bound(lambda product: select(WKV4, case).kernel)
+    return _per_product(chosen, run, time_decay, time_first, key, value, state, starts, parameters=(0, 1))
 
 
 def scanned(time_decay, time_first, key, value, state=None, starts=None):
@@ -131,27 +186,5 @@ def scanned(time_decay, time_first, key, value, state=None, starts=None):
 def recurrent_wkv4(time_decay, time_first, key, value, state=None, starts=None):
     """`wkv4`'s recurrence a token at a time as fla's kernel steps it (fused_recurrent.py:94-114), in at
     least fp32 (float64 where the inputs are); operands and results as `wkv4`'s."""
-    decay, bonus, key, value, state, dtype = _operands(time_decay, time_first, key, value, state)
-    batch, length, _ = key.shape
-    starts = jnp.zeros((batch, length), bool) if starts is None else jnp.asarray(starts, bool)
-
-    def one_token(carry, step):
-        alpha, beta, eps = carry
-        k, v, begun = step
-        alpha, beta = (jnp.where(begun[:, None], 0.0, x) for x in (alpha, beta))
-        eps = jnp.where(begun[:, None], EMPTY, eps)
-        own = bonus + k
-        tau = jnp.maximum(own, eps)
-        past, present = jnp.exp(eps - tau), jnp.exp(own - tau)
-        out = (past * alpha + present * v) / (past * beta + present)
-        aged = decay + eps
-        # A tie the key's, as fla's backward takes it (fused_recurrent.py: the maximum's cotangent the
-        # decay's where `w + eps > k`).
-        eps = jnp.where(k >= aged, k, aged)
-        kept, added = jnp.exp(aged - eps), jnp.exp(k - eps)
-        return (kept * alpha + added * v, kept * beta + added, eps), out
-
-    entering = (state[:, 0], state[:, 1], state[:, 2])
-    steps = tuple(jnp.moveaxis(x, 1, 0) for x in (key, value, starts))
-    final, out = jax.lax.scan(one_token, entering, steps)
-    return jnp.moveaxis(out, 0, 1).astype(dtype), jnp.stack(final, axis=1)
+    decay, bonus, state, _ = _parameters(time_decay, time_first, key, value, state)
+    return composites.wkv4_meaning(key, value, decay, bonus, state, starts, span_tokens=1)[:2]

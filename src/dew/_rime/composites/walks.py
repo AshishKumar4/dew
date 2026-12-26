@@ -6,9 +6,11 @@ channel's `N` states `h_t = exp(delta_t A) h_{t-1} + delta_t x_t B_t` read as `y
 head's channels sharing its decay); the forward returns each span's entering states, `[B, spans, C]` (a
 selective scan's `[B, spans, C, N]`) fp32 at spans of `span_tokens` tokens (Rime's layout's,
 `rows_dispatch.ChannelWalk.span`), which the backward reads in the call's entering states'
-place."""
+place. The normalized WKV4 walk saves its three state components every turn."""
 
 from __future__ import annotations
+
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -91,14 +93,32 @@ def diagonal_scan_bwd(x: jax.Array, g: jax.Array, entering: jax.Array, dy: jax.A
                  uses_pdl=uses_pdl)
 
 
+class _Table(NamedTuple):
+    """A forked selective scan's table (Rime's `WalkSlots`): its tokens' forks pairs `forks [B, T, 2]` int32
+    (the one-based table slot a document's first token loads, -1 at every other token; the held slot a
+    storing document's last token stores, zero elsewhere), its `held` slots' count, and what a load of a held
+    slot adds to it (`offsets [B, held, N, C]`, zero: their tangent the backward's held states' gradient,
+    each document's entering states' cotangent summed into the slot it took them from)."""
+
+    forks: jax.Array
+    held: int
+    offsets: jax.Array | None = None
+
+
 def _selective_meaning(x: jax.Array, dt: jax.Array, rates: jax.Array, b: jax.Array, c: jax.Array,
                        skip: jax.Array, state: jax.Array, bias: jax.Array | None, starts: jax.Array | None,
-                       span_tokens: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+                       span_tokens: int,
+                       table: _Table | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The selective scan a token at a time in fp32: its step `dt`, or `softplus(dt + bias)`; a packed
     document's first token (`starts`) its write alone, selected, never a state times a zero decay. `rates`
     `[C, N]`, `skip` and `bias` `[C]` a call's, or each row's span's (`[B, spans, C, N]`, `[B, spans, C]`,
     whose gradients are then each span's share); `(y in x's dtype, final [B, C, N], each span's entering
-    states [B, spans, C, N])`."""
+    states [B, spans, C, N])`. A forked call (`table`, `_Table`) walks each row in one span from zero states,
+    `state` its given states `[B, given, N, C]`: a document's first token takes its states up from its table
+    slot, the given states then the held ones as earlier documents left them, or opens from zero states where
+    it loads zero or past the table, and a storing document's last token leaves its states in its held slot;
+    its third result the held states `[B, held, N, C]`. A slot holds its states a row of channels each, as
+    Rime's walk lays its table (`WalkSlots`)."""
     rows, length, _ = x.shape
 
     def per_token(parameter: jax.Array, shared: int) -> jax.Array:
@@ -114,89 +134,207 @@ def _selective_meaning(x: jax.Array, dt: jax.Array, rates: jax.Array, b: jax.Arr
         step = softplus(step + per_token(bias.astype(jnp.float32), 1))
     rates, skip = per_token(rates, 2), per_token(skip, 1)
     firsts = (jnp.zeros((rows, length), bool) if starts is None else starts != 0)
+    cells = rates.shape[2:]
+    held = 0 if table is None else table.held
+    given = None if table is None else state.astype(jnp.float32)
+    count = 0 if given is None else given.shape[1] + held
+    if table is not None:
+        # A document's first token loading no slot (zero, or past the table) opens from zero states.
+        loads = table.forks[..., 0]
+        firsts = firsts | ((loads >= 0) & ~((loads >= 1) & (loads <= count)))
+    slot = (rows, held, *cells[::-1])
+    offsets = jnp.zeros(slot, jnp.float32) if table is None or table.offsets is None else table.offsets
 
-    def token(held, given):
-        xt, st, bt, ct, at, dt_, first = given
+    def token(carried, given_t):
+        h, kept = carried
+        xt, st, bt, ct, at, dt_, first, *pair = given_t
+        if given is not None:
+            # A document's first token takes its states up from its table slot (the held ones plus `offsets`).
+            load = pair[0]
+            loaded = jnp.concatenate([given, kept + offsets], axis=1)
+            taken = jnp.take_along_axis(loaded, jnp.clip(load - 1, 0, count - 1)[:, None, None, None], axis=1)
+            taken = jnp.swapaxes(taken[:, 0], -1, -2)
+            h = jnp.where(((load >= 1) & (load <= count))[:, None, None], taken, h)
         written = (st * xt)[..., None] * bt[:, None, :]
-        held = jnp.where(first[:, None, None], written, jnp.exp(st[..., None] * at) * held + written)
-        return held, (jnp.einsum("bcn,bn->bc", held, ct) + dt_ * xt, held)
+        h = jnp.where(first[:, None, None], written, jnp.exp(st[..., None] * at) * h + written)
+        if held:
+            left = jnp.swapaxes(h, -1, -2)[:, None]
+            kept = jnp.where((jnp.arange(held) == pair[1][:, None] - 1)[:, :, None, None], left, kept)
+        return (h, kept), (jnp.einsum("bcn,bn->bc", h, ct) + dt_ * xt, h)
 
-    tokens = tuple(jnp.swapaxes(operand, 0, 1) for operand in (x32, step, b, c, rates, skip, firsts))
-    # The carry varies over every manual axis the tokens it reads do (a checked map's rows).
-    held = varying_like(state.astype(jnp.float32), *tokens)
-    final, (out, states) = jax.lax.scan(token, held, tokens)
+    walked = (x32, step, b, c, rates, skip, firsts, *(() if table is None else (table.forks[..., 0],
+                                                                                 table.forks[..., 1])))
+    tokens = tuple(jnp.swapaxes(operand, 0, 1) for operand in walked)
+    # The carry varies over every manual axis the tokens and states it reads do (a checked map's rows): a
+    # forked row's from zero states.
+    read = (*tokens, *(() if given is None else (given,)))
+    seeds = (state.astype(jnp.float32) if given is None else jnp.zeros((rows, *cells), jnp.float32),
+             jnp.zeros(slot, jnp.float32))
+    carried = tuple(varying_like(seed, *read) for seed in seeds)
+    (final, kept), (out, states) = jax.lax.scan(token, carried, tokens)
+    if table is not None:
+        return jnp.swapaxes(out, 0, 1).astype(x.dtype), final, kept
     states = jnp.swapaxes(states, 0, 1)
     spans = -(-length // span_tokens)
     exits = states[:, span_tokens - 1::span_tokens][:, :spans - 1]
-    entering = jnp.concatenate([held[:, None], exits], axis=1)
-    return jnp.swapaxes(out, 0, 1).astype(x.dtype), final, entering
+    spanned = jnp.concatenate([carried[0][:, None], exits], axis=1)
+    return jnp.swapaxes(out, 0, 1).astype(x.dtype), final, spanned
 
 
-def _selective_operands(operands: tuple[jax.Array, ...], biased: bool, cotangents: int):
-    """A selective composite's operands by name: its seven, then the bias where `biased`, the starts where
-    given, and its last `cotangents` (the backward's two)."""
+def _selective_operands(operands: tuple[jax.Array, ...], biased: bool, cotangents: int, slots_given: int,
+                        slots_held: int):
+    """A selective composite's operands by name: its seven, then (a forked backward's) the forward's held
+    states, which its meaning forms again, the bias where `biased`, the starts where given, a forked call's
+    forks table (`slots_given`, `slots_held`, `_Table`), and its last `cotangents` (the backward's two)."""
     x, dt, rates, b, c, skip, state = operands[:7]
     rest = list(operands[7:len(operands) - cotangents])
+    forked = slots_given > 0 or slots_held > 0
+    if forked and cotangents and slots_held:
+        rest.pop(0)
     bias = rest.pop(0) if biased else None
+    table = _Table(rest.pop(), slots_held) if forked else None
     starts = rest.pop(0) if rest else None
-    return (x, dt, rates, b, c, skip, state), bias, starts, operands[len(operands) - cotangents:]
+    return (x, dt, rates, b, c, skip, state), bias, starts, table, operands[len(operands) - cotangents:]
 
 
 def _selective_scan_decomp(*operands: jax.Array, span_tokens: int, biased: bool = False,
-                           uses_pdl: bool = False) -> tuple[jax.Array, jax.Array, jax.Array]:
+                           uses_pdl: bool = False, slots_given: int = 0,
+                           slots_held: int = 0) -> tuple[jax.Array, ...]:
     del uses_pdl
-    head, bias, starts, _ = _selective_operands(operands, biased, 0)
-    return _selective_meaning(*head, bias, starts, span_tokens)
+    head, bias, starts, table, _ = _selective_operands(operands, biased, 0, slots_given, slots_held)
+    out, final, third = _selective_meaning(*head, bias, starts, span_tokens, table)
+    return (out, final) if table is not None and not table.held else (out, final, third)
 
 
 def _selective_scan_bwd_decomp(*operands: jax.Array, span_tokens: int, biased: bool = False,
-                               uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """The forward's meaning's gradients from the first span's entering states, the rates', the skip's and
-    the bias's each span's share (the walk's: the caller sums them)."""
+                               uses_pdl: bool = False, slots_given: int = 0,
+                               slots_held: int = 0) -> tuple[jax.Array, ...]:
+    """The forward's meaning's gradients from the first span's entering states (a forked call's given
+    states), the rates', the skip's and the bias's each span's share (the walk's: the caller sums them), and a
+    forked call's held states' (`_Table.offsets`)."""
     del uses_pdl
-    head, bias, starts, (dy, dfinal) = _selective_operands(operands, biased, 2)
+    head, bias, starts, table, (dy, dfinal) = _selective_operands(operands, biased, 2, slots_given,
+                                                                  slots_held)
     x, dt, rates, b, c, skip, entering = head
-    spans = entering.shape[1]
+    spans = 1 if table is not None else entering.shape[1]
 
     def spread(parameter):
         return jnp.broadcast_to(parameter, (x.shape[0], spans, *parameter.shape))
 
-    def walked(x, dt, rates, b, c, skip, state, *bias):
+    def walked(x, dt, rates, b, c, skip, state, offsets, *bias):
+        laid = None if table is None else table._replace(offsets=offsets)
         return _selective_meaning(x, dt, rates, b, c, skip, state, bias[0] if bias else None, starts,
-                                  span_tokens)[:2]
+                                  span_tokens, laid)[:2]
 
     shared = (spread(rates.astype(jnp.float32)), spread(skip.astype(jnp.float32)))
     biases = () if bias is None else (spread(bias.astype(jnp.float32)),)
-    _, pulled = jax.vjp(walked, x, dt, shared[0], b, c, shared[1], entering[:, 0], *biases)
-    dx, ddt, drates, db, dc, dskip, dstate, *dbias = pulled((dy.astype(x.dtype), dfinal.astype(jnp.float32)))
+    state = entering if table is not None else entering[:, 0]
+    offsets = jnp.zeros((x.shape[0], slots_held, *rates.shape[::-1]), jnp.float32)
+    _, pulled = jax.vjp(walked, x, dt, shared[0], b, c, shared[1], state, offsets, *biases)
+    dx, ddt, drates, db, dc, dskip, dstate, doffsets, *dbias = pulled(
+        (dy.astype(x.dtype), dfinal.astype(jnp.float32)))
     formed = [dx.astype(x.dtype), ddt.astype(dt.dtype), drates, db.astype(b.dtype), dc.astype(c.dtype), dskip,
-              dstate, *dbias]
+              dstate, *dbias, *([doffsets] if slots_held else [])]
     return tuple(formed)
 
 
 def selective_scan(x: jax.Array, dt: jax.Array, rates: jax.Array, b: jax.Array, c: jax.Array, skip: jax.Array,
-                   state: jax.Array, bias: jax.Array | None = None, starts: jax.Array | None = None, *,
-                   span_tokens: int, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array, jax.Array]:
+                   state: jax.Array, bias: jax.Array | None = None, starts: jax.Array | None = None,
+                   forks: jax.Array | None = None, *, span_tokens: int, held: int = 0,
+                   uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.selective_scan`: `x` and `dt [B, T, C]`, `rates [C, N]` fp32, `b` and `c [B, T, N]` of one
     dtype, `skip [C]` fp32, `state [B, C, N]` fp32, the step's `bias [C]` fp32 (its step `softplus(dt +
     bias)`, else `dt`) and, packing documents, `starts [B, T]` int32; `(y [B, T, C] in x's dtype, final [B,
-    C, N] fp32, entering [B, spans, C, N] fp32)` at spans of `span_tokens`."""
+    C, N] fp32, entering [B, spans, C, N] fp32)` at spans of `span_tokens`. A forked call (`forks [B, T,
+    2]` int32, each token's table slot loaded and held slot stored: Rime's `WalkSlots`) walks each row in one
+    span, `state` its given states `[B, given, N, C]`; its third result its `held` slots' states `[B, held, N,
+    C]`, where it holds any: a slot's states a row of channels each."""
     operands = (x, dt, rates, b, c, skip, state, *(() if bias is None else (bias,)),
-                *(() if starts is None else (starts,)))
+                *(() if starts is None else (starts,)), *(() if forks is None else (forks,)))
+    slots = {} if forks is None else {"slots_given": state.shape[1], "slots_held": held}
     return _emit("rime.selective_scan", _selective_scan_decomp, *operands, span_tokens=span_tokens,
-                 biased=bias is not None, uses_pdl=uses_pdl)
+                 biased=bias is not None, uses_pdl=uses_pdl, **slots)
 
 
 def selective_scan_bwd(x: jax.Array, dt: jax.Array, rates: jax.Array, b: jax.Array, c: jax.Array,
                        skip: jax.Array, entering: jax.Array, dy: jax.Array, dfinal: jax.Array,
-                       bias: jax.Array | None = None, starts: jax.Array | None = None, *, span_tokens: int,
+                       bias: jax.Array | None = None, starts: jax.Array | None = None,
+                       forks: jax.Array | None = None, kept: jax.Array | None = None, *, span_tokens: int,
                        uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.selective_scan_bwd`: the forward's operands with its `entering` states in the state's
     place, `dy [B, T, C]` in x's dtype and `dfinal [B, C, N]` fp32; `(dx, ddt in dt's dtype, each span's share
     of drates [B, spans, C, N], db, dc in their dtype, each span's share of dskip [B, spans, C], dstate [B, C,
     N] and, biased, each span's share of dbias [B, spans, C])`, every state recomputed from its span's
-    entering one."""
-    operands = (x, dt, rates, b, c, skip, entering, *(() if bias is None else (bias,)),
-                *(() if starts is None else (starts,)), dy, dfinal)
+    entering one. A forked call's (`forks`) given states `[B, given, N, C]` take the entering states' place,
+    the forward's held states `kept` (where it holds any) follow them, `dstate` is the given states' gradient
+    and the held ones' is its last result, each laid as its states."""
+    operands = (x, dt, rates, b, c, skip, entering, *(() if kept is None else (kept,)),
+                *(() if bias is None else (bias,)), *(() if starts is None else (starts,)),
+                *(() if forks is None else (forks,)), dy, dfinal)
+    slots = ({} if forks is None
+             else {"slots_given": entering.shape[1], "slots_held": 0 if kept is None else kept.shape[1]})
     return _emit("rime.selective_scan_bwd", _selective_scan_bwd_decomp, *operands, span_tokens=span_tokens,
-                 biased=bias is not None, uses_pdl=uses_pdl)
+                 biased=bias is not None, uses_pdl=uses_pdl, **slots)
+
+
+def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.Array,
+                 state: jax.Array, starts: jax.Array | None, *, span_tokens: int):
+    """FLA's recurrent RWKV4 in the state's precision. The carry before each turn is the backward's
+    checkpoint. A reset discards all three components. A tie for the new frame belongs to the key."""
+    batch, length, _ = key.shape
+    fresh = jnp.zeros((batch, length), bool) if starts is None else starts != 0
+    tokens = tuple(jnp.swapaxes(part, 0, 1) for part in (key, value, fresh))
+    state = varying_like(state, *tokens, decay, bonus)
+
+    def step(carry, token):
+        k, v, first = token
+        k, v = k.astype(state.dtype), v.astype(state.dtype)
+        alpha, beta, top = carry
+        alpha, beta = (jnp.where(first[:, None], 0.0, x) for x in (alpha, beta))
+        top = jnp.where(first[:, None], -jnp.inf, top)
+        own = bonus + k
+        tau = jnp.maximum(own, top)
+        past, present = jnp.exp(top - tau), jnp.exp(own - tau)
+        out = (past * alpha + present * v) / (past * beta + present)
+        aged = decay + top
+        frame = jnp.where(k >= aged, k, aged)
+        kept, added = jnp.exp(aged - frame), jnp.exp(k - frame)
+        after = (kept * alpha + added * v, kept * beta + added, frame)
+        return after, (out, carry)
+
+    final, (out, before) = jax.lax.scan(step, (state[:, 0], state[:, 1], state[:, 2]), tokens)
+    checkpoints = jnp.stack([part[::span_tokens].swapaxes(0, 1) for part in before], axis=2)
+    return out.swapaxes(0, 1).astype(jnp.result_type(key, value)), jnp.stack(final, axis=1), checkpoints
+
+
+def _wkv4_decomp(*operands: jax.Array, span_tokens: int):
+    key, value, decay, bonus, state, *starts = operands
+    return wkv4_meaning(key, value, decay, bonus, state, starts[0] if starts else None,
+                        span_tokens=span_tokens)
+
+
+def _wkv4_bwd_decomp(*operands: jax.Array, span_tokens: int):
+    key, value, decay, bonus, entering, *starts, dy, dfinal = operands
+
+    def walked(k, v, w, u, state):
+        return _wkv4_decomp(k, v, w, u, state, *starts, span_tokens=span_tokens)[:2]
+
+    # Each row returns its own decay and bonus cotangents. Their sum spans the row mesh as well.
+    rows = (key.shape[0], key.shape[-1])
+    _, pull = jax.vjp(walked, key, value, jnp.broadcast_to(decay, rows), jnp.broadcast_to(bonus, rows),
+                      entering[:, 0])
+    return pull((dy, dfinal))
+
+
+def wkv4(key, value, decay, bonus, state, starts, *, span_tokens: int):
+    """Emit the normalized walk. Keys and values may use different storage dtypes. Its output has their
+    common dtype, its final state and the entering states of its turns are fp32."""
+    operands = (key, value, decay, bonus, state, *(() if starts is None else (starts,)))
+    return _emit("rime.wkv4", _wkv4_decomp, *operands, span_tokens=span_tokens)
+
+
+def wkv4_bwd(key, value, decay, bonus, entering, starts, dy, dfinal, *, span_tokens: int):
+    """Emit the walk back from the last state and the readouts' cotangents. Return both token gradients,
+    each row's share of the parameter gradients and the entering state's cotangent."""
+    operands = (key, value, decay, bonus, entering, *(() if starts is None else (starts,)), dy, dfinal)
+    return _emit("rime.wkv4_bwd", _wkv4_bwd_decomp, *operands, span_tokens=span_tokens)

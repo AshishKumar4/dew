@@ -205,6 +205,7 @@ class Choice(enum.StrEnum):
     SSD = 'ssd'
     SWIGLU = 'swiglu'
     TOP_K = 'top_k'
+    WKV4 = 'wkv4'
 
 
 CHOICES = frozenset(choice.value for choice in Choice)

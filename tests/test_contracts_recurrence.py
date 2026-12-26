@@ -441,8 +441,7 @@ sized 256 on the mesh."""
 
 @pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_wkv4_scan_holds_its_orders(taken):
-    """RWKV4's WKV from a given carry on its portable scan (`rwkv4.wkv4`, its spans joined associatively),
-    against its recurrence a token at a time (`rwkv4.recurrent_wkv4`)."""
+    """RWKV4's normalized walk from a given carry, held to its associative scan and its token oracle."""
     def draw(seed, scale):
         decay, bonus, key, value, numerator, beta, top = normal_draw(
             1455 + 4096 * seed, (128,), (128,), (2, 9, 128), (2, 9, 128), (2, 128), (2, 128), (2, 128))
@@ -452,9 +451,10 @@ def test_the_wkv4_scan_holds_its_orders(taken):
         direction = (*drawn[:3], drawn[3] * scale, drawn[4])
         return primals, direction, normal_draw(1457 + 4096 * seed, (2, 12, 128))[0]
 
-    scanned, plain = (_joined_carry(fn) for fn in (rwkv4.wkv4, rwkv4.recurrent_wkv4))
-    assert_drawn_contract(scanned, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=plain,
-                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
+    kernel, truth = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice, "rime")
+    assert_drawn_contract(kernel, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=truth,
+                          plain_fn=_joined_carry(rwkv4.scanned),
+                          taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
 
 
@@ -471,7 +471,7 @@ def _joined_carry(scan_fn):
 
 @functools.cache
 def _channel_arms(scan_fn, choice, named: str):
-    """A channel walk on its `named` kernel (Rime's diagonal walk, planned for an sm90 and lowered to its
+    """A channel walk on its `named` kernel (Rime's walks, planned for an sm90 and lowered to each
     composites' meaning off a GPU) and its token oracle (`walk_matrix.TRUTHS`), each output beside its final
     carry (`_joined_carry`)."""
     from walk_matrix import TRUTHS
