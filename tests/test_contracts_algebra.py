@@ -20,38 +20,31 @@ from dew.nn.derived import _generated
 from tools.algebra import format_cases
 
 
-class _Recorded:
-    """A generated module whose forms record each call by their body's name (`taken`)."""
+def _rounding_tables(taken):
+    """A copy of each declared primal and tangent table that records which bodies run."""
+    from dew.nn.derived import format_cases as generated
 
-    def __init__(self, module, tables: dict | None = None):
-        self.taken: list[str] = []
-        self._module, self._tables = module, tables
+    def recording(name, form):
+        def run(*operands):
+            taken.append(name)
+            return form(*operands)
+        return run
 
-    def __getattr__(self, attribute):
-        held = self._tables[attribute] if self._tables is not None else getattr(self._module, attribute)
-        name = attribute.removeprefix("_").removesuffix("_forms")
-
-        def recorded(form):
-            def run(*operands):
-                self.taken.append(name)
-                return form(*operands)
-            return run
-        cases = {key: recorded(form) for key, form in held.cases.items()}
-        return _generated.Forms(single=held.single, cases=cases)
-
-
-def _recorded(module):
-    emitted = _Recorded(module)
-    return emitted, emitted.taken
+    tables = {}
+    for _, case in format_cases.ROUNDED.cases:
+        for name in (case.name, *map(case.tangent_name, case.tangents)):
+            table = _generated.table(generated, name)
+            bodies = {key: recording(name, fn) for key, fn in table.cases.items()}
+            tables[_generated.table_name(name)] = dataclasses.replace(table, cases=bodies)
+    return types.SimpleNamespace(**tables)
 
 
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
 def test_generated_rounded_bodies_keep_the_written_surrogate_law(dtype):
     from dew.nn import precision
-    from dew.nn.derived import format_cases as format_cases_derived
 
-    emitted, taken = _recorded(format_cases_derived)
-    composed = format_cases.ROUNDED.assembled(emitted)
+    taken = []
+    composed = format_cases.ROUNDED.assembled(_rounding_tables(taken))
 
     def rounded(value):
         return composed(value, dtype=dtype)
@@ -139,7 +132,8 @@ def test_every_derived_tangent_holds_its_bound_orders(name):
                         f"the derived {name} {edge}", plain_fn=meaning, taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("placed", [False, True], ids=["unplaced", "split over a reduced axis"])
+@pytest.mark.parametrize("placed", [False, pytest.param(True, marks=pytest.mark.mesh(devices=2))],
+                         ids=["unplaced", "split over a reduced axis"])
 def test_a_reduction_over_five_axes_takes_its_derived_tangent(placed):
     """A rank-five reduction takes the derived tangent over its rank in reverse mode (row 15327). The
     compensated sum's gradient is ones, the peak's the maximum's shared between ties, and a split reduced axis
@@ -623,22 +617,15 @@ def test_a_bound_meanings_tangent_through_an_effect_keeps_every_output(effect):
 
 def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
     """A surrogate over a generated module whose table lacks or adds a declared case is refused."""
-    from dew.nn.derived import format_cases as format_cases_derived
-
     for change in ("missing", "extra"):
-        tables = {}
-        for _, case in format_cases.ROUNDED.cases:
-            for name in (case.name, *map(case.tangent_name, case.tangents)):
-                held = _generated.table(format_cases_derived, name)
-                copied = _generated.Forms(single=held.single, cases=dict(held.cases))
-                tables[_generated.table_name(name)] = copied
-        rows = tables[_generated.table_name("rounded")].cases
+        tables = _rounding_tables([])
+        rows = _generated.table(tables, "rounded").cases
         if change == "missing":
             rows.pop(next(iter(rows)))
         else:
             rows["default", "sm90", ((((3, 5), "float32"),))] = next(iter(rows.values()))
         with pytest.raises(ValueError):
-            format_cases.ROUNDED.assembled(types.SimpleNamespace(**tables))
+            format_cases.ROUNDED.assembled(tables)
 
 
 def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
