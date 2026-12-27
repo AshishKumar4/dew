@@ -219,21 +219,26 @@ def _readers(lowered, count):
 
 
 @RIME_LAUNCHES
-@pytest.mark.parametrize("factors,train", [(jnp.bfloat16, False), (jnp.float32, False),
-                                           (jnp.bfloat16, True)], ids=["narrow", "wide", "training"])
-def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(factors, train):
+@pytest.mark.parametrize("factors,train,devices", [
+    (jnp.bfloat16, False, 1), (jnp.float32, False, 1), (jnp.bfloat16, True, 1), (jnp.bfloat16, True, 2)],
+    ids=["narrow", "wide", "training", "split"])
+def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(factors, train, devices):
     """The grouped write accepts fp32 factors on bf16 streams, and the down projection
     and injection share one product beside Rime's separate gated read."""
-    from kernel_compile import lowered_for
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
 
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
     from dew.nn.norms import Injected
+    from dew.nn.sharding import placing
 
     spec = HyperConnections(head="gated", hc_mult=4, hc_lowrank=256)
     site = GatedResidual(spec, 2048, dtype=jnp.bfloat16)
     rows = 512
-    streams = jax.ShapeDtypeStruct((1, rows, 4, 2048), jnp.bfloat16)
-    output = jax.ShapeDtypeStruct((1, rows, 2048), factors)
-    injection = jax.ShapeDtypeStruct((1, rows, 4), factors)
+    streams = jax.ShapeDtypeStruct((devices, rows, 4, 2048), jnp.bfloat16)
+    output = jax.ShapeDtypeStruct((devices, rows, 2048), factors)
+    injection = jax.ShapeDtypeStruct((devices, rows, 4), factors)
     variables = nn.unbox(jax.eval_shape(site.init, jax.random.key(0), streams))
 
     def update(params, x, branch, weights):
@@ -243,8 +248,12 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(fact
         values, pull = jax.vjp(update, *args)
         return values, pull(jax.tree.map(jnp.ones_like, values))
 
-    with generation.chosen(rms_norm="rime", gated_read="rime"):
-        lowered = lowered_for(training if train else update, (variables, streams, output, injection), "sm103")
+    split = PartitionSpec("data")
+    mesh = Expected((("data", devices),), (None, split, split, split), frozenset())
+    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+          generation.chosen(rms_norm="rime", gated_read="rime")):
+        lowered = lowered_for(training if train else update, (variables, streams, output, injection),
+                              "sm103", mesh if devices > 1 else None)
     calls = kernel_calls(lowered)
     norm, = (call for call in calls if call.name == "row_norm_fwd")
     assert ((rows, 2048), "bf16") in norm.signature[0], norm.signature
