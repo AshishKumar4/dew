@@ -2195,8 +2195,10 @@ def _cpu_fit(path, count, *, build):
             # An earlier step file kept the device IDs inside JAX's binary alone. Handing it
             # the first CPU here used to fail inside JAX's unpickler after target admission.
             unbound = dataclasses.replace(saved.executable, device_ids=None)
-            with pytest.raises(ValueError):
-                ahead.AheadOfTime.read(ahead.filed(dataclasses.replace(saved, executable=unbound)), path)
+            for earlier in (dataclasses.replace(saved, executable=unbound),
+                            dataclasses.replace(saved, probes={unbound.digest: unbound})):
+                with pytest.raises(ValueError):
+                    ahead.AheadOfTime.read(ahead.filed(earlier), path)
         probes = record(trainer.plan, "plan")["probes"]
         first, *_ = listed(probes, "probes", read=record, what="probes")
         assert "compiled" not in record(first["spent"], "spent")

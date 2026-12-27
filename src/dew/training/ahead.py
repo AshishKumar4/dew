@@ -566,8 +566,9 @@ class AheadOfTime:
                 _same_fields(path, companion, label)
                 companions.append(companion.executable)
         _current(path, "step", [step.executable, *companions])
-        if step.executable.device_ids is None:
-            raise ValueError(f"{path} holds a step saved without its device assignment; "
+        if step.executable.device_ids is None or any(
+                probe.device_ids is None for probe in (step.probes or {}).values()):
+            raise ValueError(f"{path} holds a step or runtime probe saved without its device assignment; "
                              "compile it ahead again")
         return step
 
@@ -1337,27 +1338,25 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         yield programs
 
 
-def probes_built(device, programs: Sequence[Libraries]
+def probes_built(devices: Sequence, programs: Sequence[Libraries]
                  ) -> tuple[dict[str, Executable] | None, tuple[str, ...]]:
-    """The runtime's probes of a GPU of `device`'s target (`runtime_calls.probes_compiled`), compiled over
-    their operands' shapes on that compile-only GPU and run nowhere, by their fingerprints, and the library
-    calls `programs` make (`libraries`), each once, sorted: the handles a run of them readies, and the
-    probes it makes them by as it readies (each call's probe types in turn) and as it admits each program
-    (that program's own types first). What it takes in place of compiling each (`probes_handed`), admitted
-    as its programs are: none leaving a choice to run time (`Libraries.at_run`: a convolution's
-    algorithm, row 20333), which its run compiles on its GPU. No probe for a device the runtime probes none
-    of (`runtime_started`: XLA's GPUs alone, `cuda` compile-only)."""
+    """Compile each requested probe once per device. JAX serializes the device ID in a single-device
+    sharding, so these probes cannot be handed across GPUs. Share probes across all programs that
+    request them, excluding algorithms the device must pick at run time."""
     called = [program.calls for program in programs]
     calls = tuple(sorted({call for each in called for call in each}))
-    if device.platform not in XLA_GPU_PLATFORMS:
+    if not calls or devices[0].platform not in XLA_GPU_PLATFORMS:
         return None, calls
-    # Probe selection and admission inspect the same executable. Keep only its library
-    # facts for this collection, including probes shared by several step programs.
-    inspect = functools.cache(libraries)
-    with collecting() as collected:
-        probes_compiled(device, (dict.fromkeys(calls, ()), *called), inspect)
-    return {digest: Executable.of(executable) for digest, executable in collected.items()
-            if not inspect(executable).at_run}, calls
+    requests = (dict.fromkeys(calls, ()), *called)
+
+    def on(device):
+        inspect = functools.cache(libraries)
+        with collecting() as collected:
+            probes_compiled(device, requests, inspect)
+        return {options.placed(digest, [device.id]): Executable.of(executable, target=[device])
+                for digest, executable in collected.items() if not inspect(executable).at_run}
+
+    return {key: probe for group in compiling.independent(devices, on) for key, probe in group.items()}, calls
 
 
 def probes_handed(probes: Mapping[str, Executable] | None = None, target: BuildTarget | None = None,
@@ -1374,8 +1373,8 @@ def probes_handed(probes: Mapping[str, Executable] | None = None, target: BuildT
     def on(device) -> dict[str, Callable[[], jax.stages.Compiled]]:
         if one.differences(BuildTarget.of([device])):
             return {}
-        return {options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
-                for digest, probe in (probes or {}).items()}
+        return {key: functools.partial(probe.loaded, [device])
+                for key, probe in (probes or {}).items() if probe.device_ids in (None, (device.id,))}
 
     return handing(on, calls)
 
@@ -1507,7 +1506,7 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     uses = [libraries(executable) for executable in executables]
     left = tuple(name for name, usage in zip(programs, uses, strict=True) if usage.at_run)
     # The runtime's probes beside them, which their load takes in place of compiling (none a memory's build).
-    probes, calls = (None, None) if memory_only else probes_built(gpus[0], uses)
+    probes, calls = (None, None) if memory_only else probes_built(gpus[:1], uses)
     return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiled_on=gpus[0]),
                          built, tuned=tuned, at_run=left, probes=probes, calls=calls)
 
@@ -2081,9 +2080,7 @@ def compile_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Bat
 def fit_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], dataset: Dataset | Loader | Handed,
                               fit: FitArguments) -> FitPlan:
     """What `trainer.fit(dataset, **fit)` runs (`Trainer._fit_plan`, which states `fit`'s defaults)."""
-    from dew.training.runtime import ready_process
-
-    ready_process()
+    trainer._ready()
     return trainer._fit_plan(dataset, ahead=True, **fit)
 
 
@@ -2253,7 +2250,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
                    for path, dtype in sorted(planned.candidate.copies.items()))
     uses = [libraries(executable) for executable, _, _ in programs]
-    probes, calls = probes_built(devices[0], uses)
+    probes, calls = probes_built(devices, uses)
     return AheadOfTime(
         generation, len(devices), dict(trainer.device_mesh.shape),
         fingerprint, Executable.of(compiled, target=devices),

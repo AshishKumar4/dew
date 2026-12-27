@@ -880,7 +880,7 @@ class Trainer(Generic[Loss, Effects]):
         (`AheadOfTime.holding`)."""
         ahead = self._ahead_handed or self._compiler.ahead
         with contextlib.nullcontext() if ahead is None else ahead.holding():
-            ready_process()
+            ready_process(lambda: self.device_mesh.devices.flat)
 
     def _handed_ahead(self) -> None:
         """Take the step compiled ahead this trainer was handed once the process is readied (`_ready`): every

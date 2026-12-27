@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING
 
 import jax
 
@@ -18,12 +20,16 @@ from dew._devices import (
     FRACTIONS,
     backend_open,
     cuda_pool,
+    deviceless,
     preallocate_gpu_pool,
     refuse_cpu_only_jax,
 )
 from dew._logging import configure as configure_logging
 from dew._pool import share_host_once
 from dew.runtime_calls import refuse_unsafe_cublas, runtime_started
+
+if TYPE_CHECKING:
+    from jaxlib._jax import Device
 
 _log = logging.getLogger(__name__)
 
@@ -58,7 +64,7 @@ def pooled(*, joins: bool) -> None:
     communicators.hold(communicators.sized_pool(processes=pool_size()))
 
 
-def ready_process() -> None:
+def ready_process(on: Callable[[], Iterable[Device]] = jax.devices) -> None:
     """Settle device memory and cache policy before the first backend access. Safe to call again when
     entering fit on a process that has already joined its pool."""
     # Its fatal signals Python's fault handler's before NCCL starts (`dew._faults.owned`).
@@ -68,11 +74,13 @@ def ready_process() -> None:
     configure_logging()
     persist_compilations()
     refuse_cpu_only_jax()
-    refuse_unsafe_cublas()
+    # Resolve placements after pool setup. A compile-only topology runs no libraries here.
+    devices = [device for device in on() if not deviceless(device)]
+    refuse_unsafe_cublas(devices)
     # A pool's share of its hosts, whoever joined it: one JAX's own initialization joined records it here.
     if jax.distributed.is_initialized():
         share_host_once(from_every_process)
     # The runtime's handles made on each local GPU before any program is admitted on what its GPUs have
     # free outside XLA's pool (`dew.runtime_calls.runtime_started`), which then counts them; none under a
     # trace, each program's admission making those it calls then.
-    runtime_started(jax.local_devices())
+    runtime_started(devices)

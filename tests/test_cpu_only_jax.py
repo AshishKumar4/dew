@@ -32,6 +32,30 @@ def stand_in(directory, printed: str, status: int = 0):
     return f"{directory}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
+@pytest.mark.parametrize("gpu", ["cuda", "rime_cuda"])
+def test_a_cpu_default_does_not_hide_the_other_client_a_run_can_use(tmp_path, monkeypatch, gpu):
+    """A process with an open accelerator client may place programs on the CPU too."""
+    import jax
+    import optax
+    from affine_run import Counting, Regression
+    from jax.extend import backend
+
+    from dew.training import CPUOnlyJax, Trainer
+
+    devices = jax.devices("cpu")
+    opened = {"cpu": devices[0].client}
+    monkeypatch.setattr(backend, "backends", lambda: opened)
+    monkeypatch.setenv("JAX_PLATFORMS", f"cpu,{gpu}")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("PATH", stand_in(tmp_path, "580.82.07, 9.0\\n"))
+    trainer = Trainer(Regression(), optax.sgd(.01))
+    with pytest.raises(CPUOnlyJax):
+        trainer.initial_state()
+    opened[gpu] = devices[0].client
+    state = trainer.fit(next(Counting()), steps=1, log_every=1)
+    assert int(state.updates) == 1
+
+
 def test_the_installer_touches_only_environments_with_native_wheels(tmp_path):
     """A CPU install still needs the native compiler. Reject an unsupported machine before bootstrapping."""
     script = os.path.join(ROOT, "site", "public", "install.sh")
