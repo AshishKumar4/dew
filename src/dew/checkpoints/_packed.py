@@ -10,7 +10,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Mapping
-from typing import Any
 
 import jax
 import numpy as np
@@ -159,8 +158,7 @@ def _paired_depth(tree, root, owner, names, width, padded) -> int | None:
             return None
 
 
-def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (),
-               records: bool = False) -> dict[str, Any]:
+def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bool = False):
     """Recover the registered nodes in a step or the subtree at `root`.
     A frozen store's digest reads the checkpoint records in their declared
     field order. A model read then checks their forms and returns matrices.

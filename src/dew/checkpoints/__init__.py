@@ -577,7 +577,7 @@ def _filled(template, restored: dict, step: int):
     window disagrees with the directory it came from, since both are part of
     the resume contract.
     """
-    if template is None or isinstance(template, Mapping):
+    if isinstance(template, Mapping):
         return restored
     if int(restored["step"]) != step:
         raise ValueError("checkpoint directory and serialized attempted step disagree")
@@ -2208,11 +2208,10 @@ class Checkpoints:
             restored = migrated_fields(restored, legacy, _fields_of(placed, restored))
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
-        if typed is not None:
-            named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
-            restored = _unstored(restored, {name: named[name] for name in restored})
-        else:
-            restored = typed_tree(restored, snapshot.custom_metadata or {})
+        if typed is None:
+            return typed_tree(restored, snapshot.custom_metadata or {}), saved
+        named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
+        restored = _unstored(restored, {name: named[name] for name in restored})
         if scalar_clock:
             low = restored["consumed"].astype(jnp.uint32)
             restored["consumed"] = jnp.stack((low, jnp.zeros_like(low)))
