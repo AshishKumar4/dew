@@ -31,9 +31,9 @@ from dew.nn.kernels.targets import (
     GpuTarget,
     architecture,
     capability,
+    named_target,
     register_bundles,
     shared_budget,
-    sku_target,
     tpu,
 )
 
@@ -371,18 +371,7 @@ def gpu_target(identifier: str | None = None) -> GpuTarget:
         if real and gpu_placed():
             _one_kind(_run_devices())
         return _resolved(device, device_generation(), real)
-    if identifier in TARGETS:
-        return TARGETS[identifier]
-    if (sku := sku_target(identifier)) is not None:
-        return sku
-    for target in TARGETS.values():
-        if identifier.lower() in target.aliases:
-            return target
-    matches = [(len(prefix), target) for target in TARGETS.values()
-               for prefix in target.device_kind_prefixes if identifier.startswith(prefix)]
-    if matches:
-        return max(matches, key=lambda entry: entry[0])[1].replace(device_kind=identifier)
-    return GpuTarget(identifier, identifier, host_links={})
+    return named_target(identifier)
 
 
 def built_target(generation: str, multiprocessors: int | None = None, memory: int | None = None,
