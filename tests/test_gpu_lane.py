@@ -41,6 +41,7 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
     # The caller's own pytest selection and installed plugins must not decide which
     # processes the lane starts. The task will run all its tests under its own selection.
     monkeypatch.setenv("PYTEST_ADDOPTS", "-k as_a_user")
+    monkeypatch.setenv("DEW_TEST_USERS_ARITHMETIC", "1")
     out = tmp_path / "verdict.json"
     assert ci.gpu_prepared("3.12", [file], out, processes=2, deadline=600.0) == 0
     units = [file, f"{file}#@users"]

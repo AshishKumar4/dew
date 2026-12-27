@@ -144,7 +144,7 @@ def borrowed_records(names: list[str], python: str, held: str, token: str,
                               names, exclude=held, strict=strict, until=until)
 
 
-VARIANTS = {"": {}, "users": {"DEW_TEST_USERS_ARITHMETIC": "1"}}
+VARIANTS = {"": {"DEW_TEST_USERS_ARITHMETIC": "0"}, "users": {"DEW_TEST_USERS_ARITHMETIC": "1"}}
 """The environments of a GPU lane's arithmetic modes (pins.Selected). XLA reads a process's flags once,
 so tests that must open under a user's flags
 (no deterministic ops, JAX's own matmul precision) are a process of their own: under its word the suite's
