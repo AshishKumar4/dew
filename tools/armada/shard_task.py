@@ -36,7 +36,8 @@ DRAIN_SECONDS = 30
 """How long a task's output is read after its subreaper ended and its tree was killed."""
 REAP_GRACE_SECONDS = 10.0
 """How long a subreaper drives SIGKILL + `wait4(-1, WNOHANG)` sweeps to reap all adopted descendants through
-`ECHILD`; if any descendant still cannot be reaped, CPU accounting is reported as `None` (incomplete) rather than returning a partial number."""
+`ECHILD`; if any descendant still cannot be reaped, CPU accounting is reported as `None` (incomplete) rather
+than returning a partial number."""
 _PR_SET_CHILD_SUBREAPER = 36
 
 
