@@ -743,7 +743,8 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
     # eager transforms (vmap/grad), and conflicting ambient overrides must agree across `taken`,
     # `collecting`, background `compiling`, `compiled_passes`, and `Keeping.heard` (row 20544).
     with compiled_with({"xla_dew_no_such_option": True}):
-        for called in (lambda: plain(rows), lambda: jax.vmap(plain)(rows),
+        for called in (lambda: plain(rows), lambda: plain.lower(rows).compile(),
+                       lambda: jax.vmap(plain)(rows),
                        lambda: jax.grad(lambda x: jnp.sum(plain(x)))(rows)):
             with pytest.raises(jax.errors.JaxRuntimeError):
                 called()
@@ -771,6 +772,30 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
         with options.keeping(keeper.heard):
             built_true.compiled(rows)
         assert false_placed in keeper.kept and true_placed not in keeper.kept
+    # F5/F6/F7: direct `.lower()` retains ambient options after leaving scope; `targeted` preserves
+    # explicit/ambient `CUDNN_DEVICELESS`; `autotuned` & `compiled_as_here` honor ambient autotune=0.
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import compiling, generation
+
+    assert compiling.overrides(false_lowered, None)["xla_cpu_enable_fast_math"] is False
+    gpus = generation.compile_only_gpus("sm103", 1)
+    gpu_x = jax.ShapeDtypeStruct((16, 16), jnp.bfloat16,
+                                 sharding=NamedSharding(Mesh(np.array(gpus), ("d",)), PartitionSpec()))
+    gpu_low = owned_program(double).lower(gpu_x)
+    disabled = "CUDNN_DEVICELESS_COMPILATION_DISABLED"
+    assert compiling.targeted(gpu_low, {compiling.CUDNN_DEVICELESS: disabled})[
+        compiling.CUDNN_DEVICELESS] == disabled
+    with compiled_with({compiling.CUDNN_DEVICELESS: disabled}):
+        assert compiling.targeted(gpu_low, None)[compiling.CUDNN_DEVICELESS] == disabled
+    with compiling.for_devices():
+        assert compiling.autotuned(gpus)
+        assert not compiling.compiled_as_here(gpus, tuned=False, at_run=False)
+        with compiled_with({"xla_gpu_autotune_level": 0}):
+            assert not compiling.autotuned(gpus)
+            assert compiling.compiled_as_here(gpus, tuned=False, at_run=False)
+            tgt = compiling.targeted(gpu_low, None) or {}
+            assert "xla_gpu_require_complete_aot_autotune_results" not in tgt
 
 
 def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read():

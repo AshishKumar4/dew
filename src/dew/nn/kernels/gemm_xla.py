@@ -145,7 +145,8 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
             else:
                 accs.append(xla_products.xla_ragged_dot(product, each.astype(lhs.dtype), group_sizes,
                                                         precision=precision, preferred_element_type=wide,
-                                                        transposed=transpose_rhs))
+                                                        transposed=transpose_rhs,
+                                                        unreduced=config.unreduced))
         accs = tuple(accs)
     outs = accs if epilogue is None else as_tuple(epilogue(*accs, *epilogue_arrays))
     return stored_products(outs, dtypes, epilogue, several=several, scatter=scatter)
@@ -235,5 +236,6 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
         return stored_through(call.epilogue, out, call.out_dtype, stored)
     placed = xla_products.ragged_placement((None, (lhs, 1), (rhs, 1)), group_sizes)
     summed = xla_products.contracted_rows(lhs.astype(compute), rhs.astype(compute), group_sizes,
-                                          precision=precision, placed=placed, preferred_element_type=wide)
+                                          precision=precision, placed=placed, preferred_element_type=wide,
+                                          unreduced=call.unreduced)
     return stored_through(call.epilogue, summed, call.out_dtype, stored)

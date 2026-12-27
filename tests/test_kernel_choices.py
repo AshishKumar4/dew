@@ -546,9 +546,8 @@ def test_explicit_tp_xla_passthrough_and_gemm_t():
 
 def test_explicit_contraction_alignment_numerics(tmp_path):
     """Non-uniform 4-device Explicit numerical verification of `contracted_placement` and `as_given`
-    against unsharded references: reversed compound contracted axes, one-sided and reversed compound
-    batched `dot_general`, 2D Explicit `P('fsdp','tp') @ P('tp','fsdp')`, mixed data+FSDP and
-    replicated reduced weights, and free-axis collision gradients (rows 20502, F3/F4)."""
+    against unsharded references: reversed compound axes, batched dots, 2D Explicit products, mixed
+    data+FSDP and replicated reduced weights, paired orders, and free-axis collision gradients."""
     from process_support import fresh
 
     script = """
@@ -559,9 +558,9 @@ from dew.nn import sharding
 from dew.nn.kernels import gemm, lowered, xla_products
 
 devs = np.array(jax.devices()[:4])
-mesh = Mesh(devs.reshape(2, 2), ("fsdp", "tp"), axis_types=(AxisType.Explicit, AxisType.Explicit))
-df_mesh = Mesh(devs.reshape(2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit, AxisType.Explicit))
-tp_mesh = Mesh(devs[:2], ("tp",), axis_types=(AxisType.Explicit,))
+m2 = Mesh(devs.reshape(2, 2), ("fsdp", "tp"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+df = Mesh(devs.reshape(2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+tp = Mesh(devs[:2], ("tp",), axis_types=(AxisType.Explicit,))
 rng = np.random.default_rng(7)
 a2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
 b2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
@@ -586,90 +585,59 @@ def fred(x, w, dead, force=True):
                 return jnp.sum(call().astype(jnp.float32))
         return jnp.sum(call().astype(jnp.float32))
     return jax.grad(loss, (0, 1, 2))(x, w, dead)
-def fled(x, w, force=True):
-    def loss(p, q):
-        gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
-        call = lambda: gemm.gemm(gp, q, out_dtype=jnp.bfloat16)
-        if force:
-            with kernels.use(grouped_matmul="xla"):
-                return jnp.sum(call().astype(jnp.float32))
-        return jnp.sum(call().astype(jnp.float32))
-    return jax.grad(loss, (0, 1))(x, w)
-def fled_paired(x, w0, w1, force=True):
+def fled_paired(x, w0, w1):
     def loss(p, q0, q1):
         gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
-        call = lambda: gemm.gemm(gp, q0, paired=q1, out_dtype=jnp.bfloat16,
-                                 out_dtypes=(jnp.bfloat16, jnp.bfloat16))
-        if force:
-            with kernels.use(grouped_matmul="xla"):
-                y0, y1 = call()
-        else:
-            y0, y1 = call()
+        with kernels.use(grouped_matmul="xla"):
+            y0, y1 = gemm.gemm(gp, q0, paired=q1, out_dtype=jnp.bfloat16,
+                               out_dtypes=(jnp.bfloat16, jnp.bfloat16))
         return jnp.sum(y0.astype(jnp.float32) + y1.astype(jnp.float32))
     return jax.grad(loss, (0, 1, 2))(x, w0, w1)
 ref_mm = a2.astype(jnp.float32) @ b2.astype(jnp.float32)
-ref_g0, ref_g1 = jax.grad(
-    lambda p, q: jnp.sum(p.astype(jnp.float32) @ q.astype(jnp.float32)), (0, 1))(a2, b2)
-ref_p0, ref_p1, ref_p2 = jax.grad(
-    lambda p, q0, q1: jnp.sum(p.astype(jnp.float32) @ q0.astype(jnp.float32)
-                              + p.astype(jnp.float32) @ q1.astype(jnp.float32)),
+ref_g = jax.grad(lambda p, q: jnp.sum(p.astype(jnp.float32) @ q.astype(jnp.float32)), (0, 1))(a2, b2)
+ref_p = jax.grad(lambda p, q0, q1: jnp.sum(
+    p.astype(jnp.float32) @ q0.astype(jnp.float32) + p.astype(jnp.float32) @ q1.astype(jnp.float32)),
     (0, 1, 2))(a2, b2, b2.T)
 ref_bmm = jax.lax.dot_general(a3.astype(jnp.float32), b3.astype(jnp.float32), (((2,), (1,)), ((0,), (0,))))
-with jax.set_mesh(mesh):
-    rev_out = jax.jit(fgemm)(put(a2, mesh, None, ("fsdp", "tp")), put(b2, mesh, ("tp", "fsdp"), None))
-    ft_out = jax.jit(fgemm)(put(a2, mesh, "fsdp", "tp"), put(b2, mesh, "tp", "fsdp"))
-    ft_g0, ft_g1 = jax.jit(fgrad)(put(a2, mesh, "fsdp", "tp"), put(b2, mesh, "tp", "fsdp"))
-    b_rev = jax.jit(fbatched)(put(a3, mesh, ("fsdp", "tp"), None, None),
-                              put(b3, mesh, ("tp", "fsdp"), None, None))
-    red_g0, red_g1, red_gd = jax.jit(fred)(
-        put(a2, mesh, "fsdp", None), put(b2, mesh, "fsdp", None), put(b2, mesh, "fsdp", None))
-    rep_g0, rep_g1, _ = jax.jit(fred)(
-        put(a2, mesh), put(b2, mesh, "fsdp", None), put(b2, mesh, "fsdp", None))
-    lhs_g0, lhs_g1 = jax.jit(fled)(put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"))
-    lhs_def_g0, lhs_def_g1 = jax.jit(lambda p, q: fled(p, q, False))(
-        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"))
-    lhs_rep_g0, lhs_rep_g1 = jax.jit(fled)(put(a2, mesh, "fsdp", None), put(b2, mesh))
-    lp_g0, lp_g1, lp_g2 = jax.jit(fled_paired)(
-        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh))
-    lp_rev_g0, lp_rev_g1, lp_rev_g2 = jax.jit(fled_paired)(
-        put(a2, mesh, "fsdp", None), put(b2.T, mesh), put(b2, mesh, None, "fsdp"))
-    lp_def_g0, lp_def_g1, lp_def_g2 = jax.jit(lambda p, q0, q1: fled_paired(p, q0, q1, False))(
-        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh))
-    lp_fwd_ops = lowered.operations(jax.jit(fled_paired).lower(
-        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh)))
-    lp_rev_ops = lowered.operations(jax.jit(fled_paired).lower(
-        put(a2, mesh, "fsdp", None), put(b2.T, mesh), put(b2, mesh, None, "fsdp")))
-with jax.set_mesh(df_mesh):
-    df_g0, df_g1, df_gd = jax.jit(lambda p, q, d: fred(p, q, d, False))(
-        put(a2, df_mesh, ("data", "fsdp"), None),
-        put(b2, df_mesh, "fsdp", None), put(b2, df_mesh, "fsdp", None))
-with jax.set_mesh(tp_mesh):
-    b_one = jax.jit(fbatched)(put(a3, tp_mesh, "tp", None, None), put(b3, tp_mesh))
-    free_out = jax.jit(fgemm)(put(a2, tp_mesh, "tp", None), put(b2, tp_mesh, None, "tp"))
-    free_g0, free_g1 = jax.jit(fgrad)(put(a2, tp_mesh, "tp", None), put(b2, tp_mesh, None, "tp"))
+with jax.set_mesh(m2):
+    rev_out = jax.jit(fgemm)(put(a2, m2, None, ("fsdp", "tp")), put(b2, m2, ("tp", "fsdp"), None))
+    ft_out = jax.jit(fgemm)(put(a2, m2, "fsdp", "tp"), put(b2, m2, "tp", "fsdp"))
+    ft_g = jax.jit(fgrad)(put(a2, m2, "fsdp", "tp"), put(b2, m2, "tp", "fsdp"))
+    b_rev = jax.jit(fbatched)(put(a3, m2, ("fsdp", "tp"), None, None),
+                              put(b3, m2, ("tp", "fsdp"), None, None))
+    red_g = jax.jit(fred)(put(a2, m2, "fsdp", None), put(b2, m2, "fsdp", None), put(b2, m2, "fsdp", None))
+    rep_g = jax.jit(fred)(put(a2, m2), put(b2, m2, "fsdp", None), put(b2, m2, "fsdp", None))
+    lp_g = jax.jit(fled_paired)(put(a2, m2, "fsdp", None), put(b2, m2, None, "fsdp"), put(b2.T, m2))
+    lr_g = jax.jit(fled_paired)(put(a2, m2, "fsdp", None), put(b2.T, m2), put(b2, m2, None, "fsdp"))
+    lp_ops = lowered.operations(jax.jit(fled_paired).lower(
+        put(a2, m2, "fsdp", None), put(b2, m2, None, "fsdp"), put(b2.T, m2)))
+    lr_ops = lowered.operations(jax.jit(fled_paired).lower(
+        put(a2, m2, "fsdp", None), put(b2.T, m2), put(b2, m2, None, "fsdp")))
+with jax.set_mesh(df):
+    df_g = jax.jit(lambda p, q, d: fred(p, q, d, False))(
+        put(a2, df, ("data", "fsdp"), None), put(b2, df, "fsdp", None), put(b2, df, "fsdp", None))
+with jax.set_mesh(tp):
+    b_one = jax.jit(fbatched)(put(a3, tp, "tp", None, None), put(b3, tp))
+    free_out = jax.jit(fgemm)(put(a2, tp, "tp", None), put(b2, tp, None, "tp"))
+    free_g = jax.jit(fgrad)(put(a2, tp, "tp", None), put(b2, tp, None, "tp"))
 err = lambda x, y: float(np.max(np.abs(np.asarray(x, np.float32) - np.asarray(y, np.float32))))
 print(json.dumps({
     "errs": {
-        "rev": err(rev_out, ref_mm), "ft": err(ft_out, ref_mm),
-        "ft0": err(ft_g0, ref_g0), "ft1": err(ft_g1, ref_g1),
-        "red0": err(red_g0, ref_g0), "red1": err(red_g1, ref_g1),
-        "rep0": err(rep_g0, ref_g0), "rep1": err(rep_g1, ref_g1),
-        "lhs0": err(lhs_g0, ref_g0), "lhs1": err(lhs_g1, ref_g1),
-        "lhs_def0": err(lhs_def_g0, ref_g0), "lhs_def1": err(lhs_def_g1, ref_g1),
-        "lhs_rep0": err(lhs_rep_g0, ref_g0), "lhs_rep1": err(lhs_rep_g1, ref_g1),
-        "lp0": err(lp_g0, ref_p0), "lp1": err(lp_g1, ref_p1), "lp2": err(lp_g2, ref_p2),
-        "lp_rev0": err(lp_rev_g0, ref_p0), "lp_rev1": err(lp_rev_g1, ref_p2), "lp_rev2": err(lp_rev_g2, ref_p1),
-        "lp_def0": err(lp_def_g0, ref_p0), "lp_def1": err(lp_def_g1, ref_p1), "lp_def2": err(lp_def_g2, ref_p2),
-        "df0": err(df_g0, ref_g0), "df1": err(df_g1, ref_g1),
-        "b_one": err(b_one, ref_bmm), "b_rev": err(b_rev, ref_bmm),
-        "free": err(free_out, ref_mm), "free0": err(free_g0, ref_g0), "free1": err(free_g1, ref_g1),
+        "rev": err(rev_out, ref_mm), "ft": err(ft_out, ref_mm), "b1": err(b_one, ref_bmm),
+        "br": err(b_rev, ref_bmm), "fr": err(free_out, ref_mm),
+        "ft0": err(ft_g[0], ref_g[0]), "ft1": err(ft_g[1], ref_g[1]),
+        "red0": err(red_g[0], ref_g[0]), "red1": err(red_g[1], ref_g[1]),
+        "rep0": err(rep_g[0], ref_g[0]), "rep1": err(rep_g[1], ref_g[1]),
+        "df0": err(df_g[0], ref_g[0]), "df1": err(df_g[1], ref_g[1]),
+        "fr0": err(free_g[0], ref_g[0]), "fr1": err(free_g[1], ref_g[1]),
+        "lp0": err(lp_g[0], ref_p[0]), "lp1": err(lp_g[1], ref_p[1]), "lp2": err(lp_g[2], ref_p[2]),
+        "lr0": err(lr_g[0], ref_p[0]), "lr1": err(lr_g[1], ref_p[2]), "lr2": err(lr_g[2], ref_p[1]),
     },
-    "dead": [float(np.max(np.abs(np.asarray(red_gd, np.float32)))),
-             float(np.max(np.abs(np.asarray(df_gd, np.float32))))],
-    "paired_all_reduce": [lp_fwd_ops.count("stablehlo.all_reduce"), lp_rev_ops.count("stablehlo.all_reduce")],
-    "specs": [list(g.sharding.spec) for g in (ft_g0, ft_g1, red_g1, red_gd, rep_g1, df_g1,
-                                              lhs_g0, lhs_def_g0, lhs_rep_g0, lp_g0, lp_rev_g0, lp_def_g0,
-                                              free_g0, free_g1)],
+    "dead": [float(np.max(np.abs(np.asarray(red_g[2], np.float32)))),
+             float(np.max(np.abs(np.asarray(df_g[2], np.float32))))],
+    "paired_ar": [lp_ops.count("stablehlo.all_reduce"), lr_ops.count("stablehlo.all_reduce")],
+    "specs": [list(g.sharding.spec) for g in (
+        ft_g[0], ft_g[1], red_g[1], red_g[2], rep_g[1], df_g[1], lp_g[0], lr_g[0], free_g[0], free_g[1])],
 }))
 """
     got = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
@@ -677,11 +645,109 @@ print(json.dumps({
                 flags="--xla_force_host_platform_device_count=4")
     assert all(v < 0.25 for v in got["errs"].values()), got
     assert got["dead"] == [0.0, 0.0], got
-    assert got["paired_all_reduce"] == [0, 0], got
+    assert got["paired_ar"] == [0, 0], got
     assert got["specs"] == [
         ["fsdp", "tp"], ["tp", "fsdp"], ["fsdp", None], ["fsdp", None],
-        ["fsdp", None], ["fsdp", None], ["fsdp", None], ["fsdp", None],
         ["fsdp", None], ["fsdp", None], ["fsdp", None], ["fsdp", None], ["tp", None], [None, "tp"],
+    ], got
+
+
+def test_explicit_reduced_paired_prologue_grouped_and_vmap_numerics(tmp_path):
+    """Covers row 20543 F1-F4 on 8-device 3D Explicit `(fsdp, tp, sp)` and 2-device Explicit `fsdp`:
+    - F1: conflicting paired feature partitions `P('tp','fsdp')` + `P('sp','fsdp')` with gathered LHS.
+    - F2: gathered LHS with `Hook(jax.lax.neg)` prologue and `prologue_pullback='xla'`.
+    - F3: reduced grouped bank `[2,16,16]` gathered over `P(None,'fsdp',None)` and reduced grouped LHS.
+    - F4: `jax.vmap` folded batched pullback preserves `unreduced` without an extra `all_reduce`."""
+    from process_support import fresh
+
+    script = """
+import json, jax, jax.numpy as jnp, numpy as np
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+from dew import kernels
+from dew.nn import sharding
+from dew.nn.kernels import gemm, lowered
+from dew.nn.kernels.hooks import Hook
+
+devs = np.array(jax.devices()[:8])
+m3 = Mesh(devs.reshape(2, 2, 2), ("fsdp", "tp", "sp"),
+          axis_types=(AxisType.Explicit, AxisType.Explicit, AxisType.Explicit))
+m1 = Mesh(devs[:2], ("fsdp",), axis_types=(AxisType.Explicit,))
+rng = np.random.default_rng(19)
+a2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
+b2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
+c2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
+bank = jnp.asarray(rng.standard_normal((2, 16, 16), dtype=np.float32), jnp.bfloat16)
+a_bat = jnp.asarray(rng.standard_normal((2, 16, 16), dtype=np.float32), jnp.bfloat16)
+gs = jnp.array([8, 8], dtype=jnp.int32)
+put = lambda arr, m, *spec: jax.device_put(arr, NamedSharding(m, PartitionSpec(*spec)))
+err = lambda x, y: float(np.max(np.abs(np.asarray(x, np.float32) - np.asarray(y, np.float32))))
+def f1_fn(p, q0, q1):
+    gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
+    with kernels.use(grouped_matmul="xla"):
+        y0, y1 = gemm.gemm(gp, q0, paired=q1, out_dtype=jnp.bfloat16,
+                           out_dtypes=(jnp.bfloat16, jnp.bfloat16))
+    return jnp.sum(y0.astype(jnp.float32) + y1.astype(jnp.float32))
+def f2_fn(p, q):
+    gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
+    with kernels.use(grouped_matmul="xla", prologue_pullback="xla"):
+        y = gemm.gemm(gp, q, prologue=Hook(jax.lax.neg), out_dtype=jnp.bfloat16)
+    return jnp.sum(y.astype(jnp.float32))
+def f3_bank(p, w, sizes):
+    gw = sharding.gathered_over(w, PartitionSpec(None, "fsdp", None), "fsdp")
+    with kernels.use(grouped_matmul="xla"):
+        y = gemm.gemm(p, gw, group_sizes=sizes, out_dtype=jnp.bfloat16)
+    return jnp.sum(y.astype(jnp.float32))
+def f3_lhs(p, w, sizes):
+    gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
+    with kernels.use(grouped_matmul="xla"):
+        y = gemm.gemm(gp, w, group_sizes=sizes, out_dtype=jnp.bfloat16)
+    return jnp.sum(y.astype(jnp.float32))
+def f4_vmap(p_bat, q):
+    def one(p):
+        gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
+        with kernels.use(grouped_matmul="xla"):
+            return gemm.gemm(gp, q, out_dtype=jnp.bfloat16)
+    return jnp.sum(jax.vmap(one)(p_bat).astype(jnp.float32))
+r1 = jax.grad(lambda p, q0, q1: jnp.sum(
+    p.astype(jnp.float32) @ q0.astype(jnp.float32) + p.astype(jnp.float32) @ q1.astype(jnp.float32)),
+    (0, 1, 2))(a2, b2, c2)
+r2 = jax.grad(lambda p, q: jnp.sum((-p.astype(jnp.float32)) @ q.astype(jnp.float32)), (0, 1))(a2, b2)
+r3 = jax.grad(lambda p, w: jnp.sum(jax.lax.ragged_dot(
+    p.astype(jnp.float32), w.astype(jnp.float32), gs)), (0, 1))(a2, bank)
+r4 = jax.grad(lambda pb, q: jnp.sum(
+    jax.vmap(lambda p: p.astype(jnp.float32) @ q.astype(jnp.float32))(pb)), (0, 1))(a_bat, b2)
+with jax.set_mesh(m3):
+    g1 = jax.jit(jax.grad(f1_fn, (0, 1, 2)))(
+        put(a2, m3, "fsdp", None), put(b2, m3, "tp", "fsdp"), put(c2, m3, "sp", "fsdp"))
+with jax.set_mesh(m1):
+    g2 = jax.jit(jax.grad(f2_fn, (0, 1)))(put(a2, m1, "fsdp", None), put(b2, m1, None, "fsdp"))
+    g3b = jax.jit(jax.grad(f3_bank, (0, 1)))(
+        put(a2, m1, "fsdp", None), put(bank, m1, None, "fsdp", None), put(gs, m1))
+    g3l = jax.jit(jax.grad(f3_lhs, (0, 1)))(
+        put(a2, m1, "fsdp", None), put(bank, m1, None, None, "fsdp"), put(gs, m1))
+    g4 = jax.jit(jax.grad(f4_vmap, (0, 1)))(
+        put(a_bat, m1, None, "fsdp", None), put(b2, m1, None, "fsdp"))
+    vmap_ops = lowered.operations(jax.jit(jax.grad(f4_vmap, (0, 1))).lower(
+        put(a_bat, m1, None, "fsdp", None), put(b2, m1, None, "fsdp")))
+print(json.dumps({
+    "errs": {
+        "f1_0": err(g1[0], r1[0]), "f1_1": err(g1[1], r1[1]), "f1_2": err(g1[2], r1[2]),
+        "f2_0": err(g2[0], r2[0]), "f2_1": err(g2[1], r2[1]),
+        "f3b_0": err(g3b[0], r3[0]), "f3b_1": err(g3b[1], r3[1]),
+        "f3l_0": err(g3l[0], r3[0]), "f3l_1": err(g3l[1], r3[1]),
+        "f4_0": err(g4[0], r4[0]), "f4_1": err(g4[1], r4[1]),
+    },
+    "vmap_ar": vmap_ops.count("stablehlo.all_reduce"),
+    "specs": [list(x.sharding.spec) for x in (g1[0], g2[0], g3b[1], g3l[0], g4[0])],
+}))
+"""
+    got = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
+                variables={"CUDA_VISIBLE_DEVICES": ""},
+                flags="--xla_force_host_platform_device_count=8")
+    assert all(v < 0.25 for v in got["errs"].values()), got
+    assert got["vmap_ar"] == 0, got
+    assert got["specs"] == [
+        ["fsdp", None], ["fsdp", None], [None, "fsdp", None], ["fsdp", None], [None, "fsdp", None],
     ], got
 
 

@@ -346,6 +346,22 @@ def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
     return None if devices is None or next(iter(devices)).platform != "gpu" else devices
 
 
+def args_target_gpu(args: tuple, kwargs: dict, shardings: tuple = ()) -> bool:
+    """Whether a jit call over `(args, kwargs)` and optional `shardings` targets GPU devices."""
+    from jax.sharding import AbstractMesh
+
+    for leaf in jax.tree.leaves((args, kwargs, shardings)):
+        sharding = leaf if isinstance(leaf, jax.sharding.Sharding) else getattr(leaf, "sharding", None)
+        if sharding is None or isinstance(getattr(sharding, "mesh", None), AbstractMesh):
+            continue
+        for dev in getattr(sharding, "device_set", ()):
+            return dev.platform == "gpu"
+    mesh = jax.sharding.get_mesh()
+    if not mesh.empty:
+        return next(iter(mesh.devices.flat)).platform == "gpu"
+    return jax.default_backend() == "gpu"
+
+
 def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> dict:
     """XLA receives the jit's embedded options followed by explicit per-compile `options`
     (last-value-wins per `pxla.MeshComputation.compile`), with any active ambient scope
@@ -723,6 +739,25 @@ def offline(devices: Sequence) -> bool:
         _KERNELS_READ.get() or (deviceless(device) and not _FOR_DEVICES.get()))
 
 
+def _effective_setting(name: str, options: jax.stages.CompilerOptions | None = None, *, gpu: bool = True):
+    """Effective value of XLA option `name` across explicit/embedded `options`, active `compiled_with`,
+    and `XLA_FLAGS`."""
+    from dew.nn.kernels import options as kernel_options
+
+    if options is not None and name in options:
+        return options[name]
+    ambient = kernel_options.effective_compiler_options(gpu=gpu)
+    if name in ambient:
+        return ambient[name]
+    return xla_flag(name)
+
+
+def _autotune_level(options: jax.stages.CompilerOptions | None = None) -> str | None:
+    """Normalized string value of effective `xla_gpu_autotune_level`, or None if unset."""
+    value = _effective_setting("xla_gpu_autotune_level", options, gpu=True)
+    return None if value is None else str(value)
+
+
 def compiled_as_here(devices: Sequence, *, tuned: bool, at_run: bool) -> bool:
     """Whether a program compiled ahead runs as `devices`' own compile of it would: none of its choices left
     to run time (`at_run`, `at_run_time`) and, where `devices`' compile tunes (`autotuned`), tuned. A
@@ -730,11 +765,11 @@ def compiled_as_here(devices: Sequence, *, tuned: bool, at_run: bool) -> bool:
     return not at_run and (tuned or not autotuned(devices))
 
 
-def autotuned(devices: Sequence) -> bool:
+def autotuned(devices: Sequence, options: jax.stages.CompilerOptions | None = None) -> bool:
     """Whether a program compiled for `devices` takes XLA's tuned choices, as `targeted` compiles it: for a
-    device to run (not `offline`), where the run's XLA_FLAGS leaves the autotuner on. One read offline skips
-    it, its workspaces XLA's defaults, which a tuned convolution's on the device may exceed."""
-    return not offline(devices) and xla_flag("xla_gpu_autotune_level") != "0"
+    device to run (not `offline`), where neither effective compiler options nor `XLA_FLAGS` disables the
+    autotuner (`xla_gpu_autotune_level=0`)."""
+    return not offline(devices) and _autotune_level(options) != "0"
 
 
 CUDNN_DEVICELESS = "xla_gpu_cudnn_deviceless_compilation_mode"
@@ -751,41 +786,43 @@ device's compile plans on its own cuDNN as before, and both compiles take the on
 def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
              ) -> jax.stages.CompilerOptions | None:
     """`options` for the target `lowered` compiles for. A cuDNN plan is compiled from the target's description
-    where no device is (`CUDNN_DEVICELESS`), unless the run's XLA_FLAGS names the mode. On compile-only GPUs
-    (`deviceless`) nothing runs to autotune a product on, and a compile beside a run's steps (`picks_read`)
-    measures nothing beside them: a program a device will run (`for_devices`) takes each tuned choice the
-    device's runs left in the autotune cache, every one required
+    where no device is (`CUDNN_DEVICELESS`), unless effective options or `XLA_FLAGS` names the mode. On
+    compile-only GPUs (`deviceless`) nothing runs to autotune a product on, and a compile beside a run's
+    steps (`picks_read`) measures nothing beside them: a program a device will run (`for_devices`) takes
+    each tuned choice the device's runs left in the autotune cache, every one required
     (`xla_gpu_require_complete_aot_autotune_results`; a miss fails as `Untuned`), the executable a device
     compile makes under the same key; one only read for its memory or text (a plan offline, a validation, a
     step compiled into a file, a probe) skips the autotuner (`xla_gpu_autotune_level` 0, its own key, which no
     device's run reads) and keeps XLA's sorts as they fall back, its memory the same. A program holding a dot
     XLA's Triton GEMM computes wrong on the compile's own target (`triton_wrong`) compiles its GEMMs on
     cuBLAS, on a device or for one alike, read from the program and its device alone, opening no backend. A
-    run's own autotune level in XLA_FLAGS is kept: an offline compile then autotunes as the run asks, and a
-    deviceless one or one beside the steps reads the cache alone at that level, which its level 0 turns off.
-    Every program compiled here takes it, a run's step and every program it compiles ahead alike."""
+    run's own autotune level in effective options or `XLA_FLAGS` is kept: an offline compile then autotunes
+    as asked, and a deviceless one or one beside the steps reads the cache alone at that level, which its
+    level 0 turns off. Every program compiled here takes it, a run's step and every program it compiles
+    ahead alike."""
     from dew.nn.kernels import options as kernel_options
 
     devices = target_devices(lowered)
     ambient = kernel_options.effective_compiler_options(gpu=devices is not None)
+    effective = overrides(lowered, options)
     if ambient:
-        merged_all = overrides(lowered, options)
         options = {
             **(options or {}),
-            **{key: merged_all[key] for key in ambient if key in merged_all},
+            **{key: effective[key] for key in ambient if key in effective},
         }
     if devices is None:
         return options
-    if xla_flag(CUDNN_DEVICELESS) is None:
+    if CUDNN_DEVICELESS not in effective and xla_flag(CUDNN_DEVICELESS) is None:
         options = {**(options or {}), CUDNN_DEVICELESS: CUDNN_DEVICELESS_WHERE_NONE}
     device = next(iter(devices))
-    if (xla_flag("xla_gpu_enable_triton_gemm") is None
+    if ("xla_gpu_enable_triton_gemm" not in effective
+            and xla_flag("xla_gpu_enable_triton_gemm") is None
             and triton_wrong(lowered, generation.device_target(device))):
         options = {**(options or {}), "xla_gpu_enable_triton_gemm": False}
+    level = _autotune_level(effective)
     if offline(devices):
-        return options if xla_flag("xla_gpu_autotune_level") is not None else {
-            **(options or {}), "xla_gpu_autotune_level": 0}
-    if (deviceless(device) or _PICKS_READ.get() is not None) and xla_flag("xla_gpu_autotune_level") != "0":
+        return options if level is not None else {**(options or {}), "xla_gpu_autotune_level": 0}
+    if (deviceless(device) or _PICKS_READ.get() is not None) and level != "0":
         # At the level the run asks, its own `xla_gpu_autotune_level` kept: a run naming one still measures
         # nothing beside its steps or where no device runs (row 19753).
         return {**(options or {}), "xla_gpu_experimental_autotune_cache_mode": AUTOTUNE_CACHE_READ,

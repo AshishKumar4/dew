@@ -731,4 +731,6 @@ class Restart:
             _, dynamic, named = split(args, kwargs)
             return _checks_read(tree.unflatten(exported.call(*jax.tree.leaves((dynamic, named)))))
 
-        return self.program.jitted(called).lower(*self.args, **self.kwargs)
+        return self.program.jitted(
+            called, gpu=self.platform in ("cuda", "gpu", "rime_cuda")
+        ).lower(*self.args, **self.kwargs)

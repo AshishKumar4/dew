@@ -1116,18 +1116,23 @@ class OuterProgram:
             self._compiles.clear()
             self._kept.clear()
 
-    def _jitted(self) -> jax.stages.Wrapped:
-        """Its jit, of a callable of its own, past JAX's trace cache (a relowering's, `compiled`)."""
-        return jax.jit(_fresh(self.function), **self.arguments)
+    def _effective_arguments(self, *, exported: bool = False, gpu: bool = False) -> dict:
+        if exported:
+            return {name: unlaid(value) if name == "in_shardings" else value
+                    for name, value in self.arguments.items() if name.startswith(("static_", "in_"))}
+        ambient = effective_compiler_options(gpu=gpu)
+        return (self.arguments if not ambient
+                else {**self.arguments, "compiler_options": merged(self.arguments.get("compiler_options"),
+                                                                   ambient)})
 
-    def jitted(self, function: Callable, *, exported: bool = False) -> jax.stages.Wrapped:
-        """The jit of `function`, which stands for this program's own as a process keeps it for the next
-        (`restarts.Restart`), by its name and under its arguments; of its export, those that say which
-        arguments are static and where it takes the others, the rest the jit's that calls it."""
-        arguments = self.arguments if not exported else {
-            name: unlaid(value) if name == "in_shardings" else value
-            for name, value in self.arguments.items() if name.startswith(("static_", "in_"))}
-        return jax.jit(functools.wraps(self.function)(function), **arguments)
+    def _jitted(self, *, gpu: bool = False) -> jax.stages.Wrapped:
+        """Its jit, of a callable of its own, past JAX's trace cache (a relowering's, `compiled`)."""
+        return jax.jit(_fresh(self.function), **self._effective_arguments(gpu=gpu))
+
+    def jitted(self, function: Callable, *, exported: bool = False, gpu: bool = False) -> jax.stages.Wrapped:
+        """The jit of `function` under this program's arguments (or export-only arguments)."""
+        return jax.jit(functools.wraps(self.function)(function),
+                       **self._effective_arguments(exported=exported, gpu=gpu))
 
     @contextlib.contextmanager
     def _captured_options(self, ambient: Mapping[str, Option] | None = None):
@@ -1190,7 +1195,11 @@ class OuterProgram:
         def traced_by(*, fresh: bool = False):
             nonlocal made
             if fresh:
-                made = self._jitted(), refusals._snapshot()
+                from dew.nn.kernels import compiling
+
+                gpu = compiling.args_target_gpu(
+                    args, kwargs, (self.arguments.get("in_shardings"), self.arguments.get("out_shardings")))
+                made = self._jitted(gpu=gpu), refusals._snapshot()
             with refusals.reading(made[1], frozen=frozen and not fresh) as read:
                 reads.append(read)
                 return made[0].trace(*args, **kwargs)
@@ -1829,9 +1838,13 @@ class OuterProgram:
             key = None if unheld else self._held_key(args, kwargs)
             held = None if key is None else self._held_jit(key)
             marks = route_marks()
+            from dew.nn.kernels import compiling
+
+            gpu = compiling.args_target_gpu(
+                args, kwargs, (self.arguments.get("in_shardings"), self.arguments.get("out_shardings")))
             outcome, reads = _read_by(functools.partial(
-                self._traced, (self._jitted() if held is None else held, snapshot), args, kwargs,
-                frozen=held is not None))
+                self._traced, (self._jitted(gpu=gpu) if held is None else held, snapshot),
+                args, kwargs, frozen=held is not None))
             if isinstance(outcome, refusals.ReadingRefused):
                 # A held jit's trace recorded a refusal (its cached program dropped): it took nothing, and
                 # the next trace, under the refusals with it, takes a jit of its own.

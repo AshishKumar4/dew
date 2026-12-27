@@ -94,10 +94,11 @@ from dew.nn.kernels.grouped_rows import (
     gather_rows,
     gradient_groups,
     group_offsets,
+    grouped_call as _grouped,
     grouped_shape,
     grouped_spec,
-    layer_matrices,
-    product_sizes,
+    held_sizes as _held,
+    matrices_grouped as _matrices_grouped,
     routed_rows,
     rows_gathered_wide,
     scattered,
@@ -1953,14 +1954,15 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                          rest[count:count + len(epilogue_arrays)], epilogue_axes, dtypes, several=several,
                          transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
                          dense=dense, first=rest[-1], summed_as=summed_as, stages=stages, derived=derived,
-                         bound=programs)
+                         bound=programs, unreduced=unreduced)
 
         return device_rows(local, lhs, rhs, group_sizes, (*prologue_arrays, *epilogue_arrays),
                            (*prologue_axes, *epilogue_axes), dense=dense, extra=(first,))
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  beside, *, direct_bf16: bool = False):
-        config = XlaConfig(transpose_rhs, precision, dense=dense, direct_bf16=direct_bf16, unreduced=unreduced)
+        config = XlaConfig(transpose_rhs, precision, dense=dense, direct_bf16=direct_bf16,
+                           unreduced=unreduced)
         return xla_mainloop(config, lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
                             prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                             epilogue_axes, dtypes, several, paired=paired, first=first, beside=beside,
@@ -1974,7 +1976,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
             dense=dense, paired=paired, summed_as=summed_as, selected=selected, stages=stages,
-            derived=derived)
+            derived=derived, unreduced=unreduced)
 
     scoped_kernel = tuning.one_call(kernel)
     native_batched = functools.partial(
@@ -2158,28 +2160,37 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     from dew.mesh import explicit_placement
     from dew.nn.kernels.gemm_route import Consumer, _keeps_launch, prologue_pulled
 
+    from .grouped_rows import align_cotangent_pair, compatible_added, cotangent_aval
+
     # The reverse pass's role on every probe and launch these options reach (`GroupedCase.derived`).
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
                'transpose_rhs': not plain['transpose_rhs'], 'dense': plain['dense'], 'first': plain['first'],
                'gather': plain['gather'], 'derived': True}
-    ct_placed = (explicit_placement(jax.typeof(lhs).to_ct_aval())
-                 if plain['dense'] and prologue is None and plain['gather'] is None else None)
-    unreduced = ct_placed.spec.unreduced if ct_placed is not None else frozenset()
     reached = [(d, matrix.astype(compute)) for d, matrix in zip(d_products, matrices, strict=True)
                if d is not None]
     entrywise = _entrywise(lhs, prologue, prologue_arrays, prologue_axes, plain)
-    # The forward's operand: the prologue's, or a widened read's rows at the compute dtype; its routes wide.
     at_compute = prologue is not None or float_bits.dtype_lossless_in(lhs.dtype, compute)
     operand_dtype = jnp.dtype(compute if at_compute else lhs.dtype)
+    target_ct = None
+    if plain['gather'] is None and any(
+            explicit_placement(jax.typeof(a)) is not None for a in (lhs, *prologue_arrays)):
+        if prologue is None:
+            target_ct = cotangent_aval(lhs)
+        else:
+            meaning = _meaning_of(prologue)
+            out_sds = jax.eval_shape(
+                lambda x, *s: meaning(
+                    x.astype(operand_dtype),
+                    *hook_sides.rows(s, prologue_axes, group_sizes, lhs.shape[0]),
+                ).astype(operand_dtype),
+                lhs, *prologue_arrays,
+            )
+            target_ct = cotangent_aval(out_sds)
+    ct_placed = explicit_placement(target_ct) if target_ct is not None else None
+    unreduced = ct_placed.spec.unreduced if ct_placed is not None else frozenset()
     wide = at_least_fp32(lhs.dtype, operand_dtype, *(d.dtype for d, _ in reached if wide_rows))
     rounded, d_operand = wide if wide_rows else jnp.dtype(lhs.dtype), None
-    stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
-    # Where its rows are gathered, or the last product's epilogue pulls an entrywise prologue back, a paired
-    # product's first product, wide, is added in the second's epilogue (`_added`): the same sum, rounded
-    # once; where that hook would move the second product off its plain product's launch (a family whose
-    # register model counts no hooks: mma.sync's, tcgen05's), in XLA. Summed in the portable program's
-    # transpose order, its last product's first (XLA's reverse pass's for a fan-out): 2^127, 2^127 and
-    # -2^127 summed in the forward's order overflow where the plain program's sum holds 2^127.
+    stored = rounded if prologue is None else operand_dtype
     for at, (d, matrix) in enumerate(reached[::-1]):
         last = at == len(reached) - 1
         if last and entrywise:
@@ -2188,23 +2199,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
             if pulled is not None:
                 return pulled
         out = stored if last else wide
-        def _unreduced_of(array: jax.Array) -> frozenset[str]:
-            placed = explicit_placement(jax.typeof(array))
-            return placed.spec.unreduced if placed is not None else frozenset()
-
-        def _keeps_partial(d_part: jax.Array, m_part: jax.Array) -> bool:
-            if not unreduced:
-                return False
-            from dew.mesh import mesh_axes, spec_partitions
-
-            dp, mp = explicit_placement(jax.typeof(d_part)), explicit_placement(jax.typeof(m_part))
-            if dp is None or mp is None:
-                return False
-            d_axes = set(mesh_axes(spec_partitions(dp.spec, d_part.ndim)[-1]))
-            m_axes = set(mesh_axes(spec_partitions(mp.spec, m_part.ndim)[-1 if options['transpose_rhs'] else -2]))
-            return bool(unreduced & d_axes & m_axes)
-
-        if (d_operand is not None and not _unreduced_of(d_operand) and not _keeps_partial(d, matrix)
+        if (d_operand is not None
+                and compatible_added(d_operand, d, matrix,
+                                     transpose_rhs=options['transpose_rhs'], unreduced=unreduced)
                 and _keeps_launch(d, matrix, group_sizes, _added, (d_operand,), (out,),
                                   (operand_dtype,), options, consumer=Consumer.PRIOR_ADD)):
             d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), _added, (d_operand,),
@@ -2217,22 +2214,15 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
         if d_operand is None:
             d_operand = product
         else:
-            if _unreduced_of(d_operand) != _unreduced_of(product):
-                from .grouped_rows import as_cotangent_placement
-
-                d_operand = as_cotangent_placement(d_operand, lhs)
-                product = as_cotangent_placement(product, lhs)
+            if target_ct is not None:
+                d_operand, product = align_cotangent_pair(d_operand, product, target_ct)
             d_operand = (d_operand + product).astype(out)
     if d_operand is None:
         return jnp.zeros_like(lhs), tuple(_as_cotangent(jnp.zeros_like(a, dtype=wide), a)
-                                                      for a in prologue_arrays), None
+                                          for a in prologue_arrays), None
     if prologue is None:
         d_lhs = d_operand.astype(rounded if wide_rows else lhs.dtype)
         return d_lhs, (), None
-    # A gathered call's rows taken wide (exactly) into the prologue, run at its own dtype as the forward ran
-    # it: each route's cotangent the prologue's VJP gives, widened, not rounded to the rows' dtype. A narrow
-    # prologue's VJP takes its operand's cotangent in its own dtype first (reverse mode's: a value's
-    # cotangent is its dtype), each route rounded there before the sum (row 13508, open).
     rows = lhs.astype(wide) if wide_rows else lhs
     d_lhs, d_prologue = _prologue_cotangents(prologue, rows, prologue_arrays, prologue_axes, group_sizes,
                                              d_operand, compute, plain)
@@ -2426,11 +2416,14 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
                                             axes_of, strict=True))
         return prologue(x.astype(dtype), *sides).astype(dtype)
 
-    _, pull = jax.vjp(multiplied, *inputs)
-    d_lhs, *d_sides = pull(jnp.where(routed[:, None], d_operand.astype(dtype), 0))
+    from .grouped_rows import as_cotangent_placement, masked_cotangent
+
+    out, pull = jax.vjp(multiplied, *inputs)
+    d_in = as_cotangent_placement(d_operand.astype(dtype), out)
+    d_lhs, *d_sides = pull(masked_cotangent(routed[:, None], d_in))
     mask = routed[:, None] & nonempty if independent else nonempty
-    d_lhs = jnp.where(mask, d_lhs, 0)
-    d_sides = [d if d.dtype == jax.dtypes.float0 else jnp.where(nonempty, d, 0) for d in d_sides]
+    d_lhs = masked_cotangent(mask, d_lhs)
+    d_sides = [d if d.dtype == jax.dtypes.float0 else masked_cotangent(nonempty, d) for d in d_sides]
     return d_lhs, tuple(d_sides)
 
 
@@ -2491,36 +2484,3 @@ def _epilogue_vjp(epilogue, count: int, acc: jax.ShapeDtypeStruct, sides: tuple)
     outs = jax.eval_shape(epilogue, *accs, *sides)
     closed = jax.make_jaxpr(pulled)(accs, sides, outs)
     return closed, list(closed.jaxpr.invars[count + len(jax.tree.leaves(sides)):])
-
-
-def _grouped(lhs, rhs, paired, group_sizes, layer=None, *, groups_read: bool = True) -> tuple:
-    """A call's matrix and its pair's as its launches read them, its group sizes (a dense product's one group
-    of every row) and the matrix of its matrices (`as_groups`, `rhs` held as given across its derivative) the
-    first group reads, None for the first: a stack's at `layer` (`gemm`) the layer's first, its stored groups
-    a layer apart; a layer of one matrix its groups share the layer's matrix itself (`layer_matrices`). Spread
-    over every layer's groups, a launch tiled the stack's, most empty: Qwen3-30B-A3B's 128 experts over 8
-    layers on an H100 took a decode step longer over 1024 groups than summing offsets. Groups sharing one
-    matrix (`shares_matrix`) that no hook reads (`groups_read`) are one group of their routed rows, the plain
-    product every kernel takes (`routed_group`, row 17875)."""
-    rhs, paired, layer = layer_matrices(rhs, paired, group_sizes, layer)
-    sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
-    if group_sizes is not None:
-        sizes = product_sizes(sizes, grouped_shape(rhs.shape)[0], stacked=layer is not None, read=groups_read)
-    stored = 1 if group_sizes is None else rhs.shape[1]
-    return rhs, paired, sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
-
-
-def _held(group_sizes) -> Callable:
-    """The sizes a call's launches read of the traced ones they are given: NumPy's where the call's are,
-    known as it traces (a batched product's equal groups), past the binder and the batching wrappers that
-    take every operand traced, so its launches make their tables on the host (`row_tiles.static`); traced, a
-    batched training step's tables took a prefix sum, a sort and three more fusions beside its products.
-    Else the traced ones."""
-    if isinstance(group_sizes, np.ndarray):
-        return lambda traced: group_sizes
-    return lambda traced: traced
-
-
-def _matrices_grouped(rhs, paired, beside: tuple) -> tuple:
-    """A `gemm` call's matrices as its launches read them (`as_groups`): its own, its pair's, those beside."""
-    return as_groups(rhs), None if paired is None else as_groups(paired), tuple(map(as_groups, beside))

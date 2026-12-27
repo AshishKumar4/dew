@@ -1465,7 +1465,9 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
         raise compiling.CompiledOnDevice(lowerings[0][0], at_run)
     with (compiling.read_offline() if memory_only else compiling.for_devices() if topology is not None
           else contextlib.nullcontext()):
-        tuned = compiling.autotuned(gpus[:1])
+        tuned = (all(compiling.autotuned(gpus[:1], compiling.overrides(low, opts))
+                     for low, opts, _ in lowerings)
+                 if lowerings else compiling.autotuned(gpus[:1]))
         try:
             executables = compiling.compiled_at_once(lowerings)
         except compiling.Untuned as untuned:
