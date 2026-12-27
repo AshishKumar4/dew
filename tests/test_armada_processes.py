@@ -241,7 +241,8 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
     hanging = [sys.executable, "-c", "import os, signal, sys, time\n"
                "with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))\n"
                "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
-               "print(sys.argv[2], file=sys.stderr, end='', flush=True)\ntime.sleep(600)", str(marker), report]
+               "print(sys.argv[2], file=sys.stderr, end='', flush=True)\ntime.sleep(600)",
+               str(marker), report]
     began = time.monotonic()
     status = ci.stopped_at_deadline(hanging, dict(os.environ), 1.0, "3.12")
     assert status != 0 and time.monotonic() - began < ci.session.GRACE

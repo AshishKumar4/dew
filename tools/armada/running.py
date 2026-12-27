@@ -380,7 +380,8 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     return status, output, expired, dump, None if left else closed, wrote
 
 
-def _pipe_output(pipe: io.FileIO, finished: int, output: bytearray, console: queue.SimpleQueue[bytes]) -> None:
+def _pipe_output(pipe: io.FileIO, finished: int, output: bytearray,
+                 console: queue.SimpleQueue[bytes]) -> None:
     """Keep the pipe independent of console backpressure and of a descendant holding its writer.
 
     Closing the finish pipe requests a final snapshot. One nonblocking read of the pipe's capacity
@@ -404,7 +405,6 @@ def _pipe_output(pipe: io.FileIO, finished: int, output: bytearray, console: que
                 break
     finally:
         os.close(finished)
-        console.put(b"")
 
 
 def _forward(console: queue.SimpleQueue[bytes]) -> None:
@@ -440,12 +440,16 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
         spent = time.monotonic() - reading
     # Past the deadline ^C first, so pytest reports what ran; a test stuck in C ignores it. Then the group is
     # killed, what pytest's tests left running with it, and given `SETTLE` to be gone.
-    if left := ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
-                                    interrupt=signal.SIGINT, settle=ci.SETTLE):
-        print(f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL", flush=True)
+    left = ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
+                                interrupt=signal.SIGINT, settle=ci.SETTLE)
     os.close(signal_end)
     reader.join()
     done.stdout.close()
+    if left:
+        message = f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL"
+        dump += f"\n{message}"
+        console.put(f"{message}\n".encode())
+    console.put(b"")
     if not expired:
         writer.join(10)
     return done.returncode, output.decode(errors="replace"), expired, dump, bool(left)
