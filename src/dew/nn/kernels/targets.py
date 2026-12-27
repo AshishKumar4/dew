@@ -504,7 +504,21 @@ def sku_target(identifier: str) -> GpuTarget | None:
     target = _SKU_BY_ID[sku_id]
     if identifier == target.device_kind or identifier.lower() == sku_id:
         return target
-    return target.replace(device_kind=identifier)
+    # A host can report a different name for the same compute part. Use its own
+    # link and any name-specific rates, and carry the SKU's other rates with it
+    # into the native handle used for pricing and serialization.
+    part = target._rime_handle
+    named = part.replace(device_kind=identifier)
+    inherited = {}
+    for field, key in (("dense_peaks", _facts.TargetHandle.peaks_key),
+                       ("measured", _facts.TargetHandle.measured_key),
+                       ("clocked", _facts.TargetHandle.clocked_key)):
+        if key(named) is None and (source := key(part)) is not None:
+            rates = getattr(part, field)
+            inherited[field] = {**rates, identifier: rates[source]}
+    if inherited:
+        named = part.replace(device_kind=identifier, **inherited)
+    return GpuTarget._from_handle(named)
 
 
 def tpu(target: GpuTarget) -> bool:
