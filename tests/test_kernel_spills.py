@@ -739,6 +739,34 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
             called()
     enclosing = owned_program(lambda x: unknown(x) + 1.0)
     np.testing.assert_array_equal(np.asarray(enclosing(rows)), np.full((2, 3), 3.0))
+    # Prebuilt program called under a late `compiled_with` scope must honor it directly and under
+    # eager transforms (vmap/grad), and conflicting ambient overrides must agree across `taken`,
+    # `collecting`, background `compiling`, `compiled_passes`, and `Keeping.heard` (row 20544).
+    with compiled_with({"xla_dew_no_such_option": True}):
+        for called in (lambda: plain(rows), lambda: jax.vmap(plain)(rows),
+                       lambda: jax.grad(lambda x: jnp.sum(plain(x)))(rows)):
+            with pytest.raises(jax.errors.JaxRuntimeError):
+                called()
+    np.testing.assert_array_equal(np.asarray(jax.vmap(plain)(rows)), np.full((2, 3), 2.0))
+    built_true = owned_program(double, step={"xla_cpu_enable_fast_math": True})
+    true_exe = built_true.compiled(rows)
+    true_digest = program_digest(built_true.lower(rows), None)
+    with compiled_with({"xla_cpu_enable_fast_math": False}):
+        false_digest = program_digest(built_true.lower(rows), None)
+        assert false_digest != true_digest
+        with taking({true_digest: lambda: true_exe}):
+            assert built_true.compiled(rows) is not true_exe
+            assert options.compiling(built_true, rows).attempt.result().executable is not true_exe
+            assert options.compiled_passes([lambda: built_true(rows)])[0][0].executable is not true_exe
+        with options.collecting() as collected_false:
+            built_true(rows)
+        assert false_digest in collected_false and true_digest not in collected_false
+        from dew.training.ahead import Keeping
+
+        keeper = Keeping()
+        with options.keeping(keeper.heard):
+            built_true.compiled(rows)
+        assert false_digest in keeper.kept and true_digest not in keeper.kept
 
 
 def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read():

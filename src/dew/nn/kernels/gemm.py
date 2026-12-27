@@ -2188,7 +2188,11 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
             if pulled is not None:
                 return pulled
         out = stored if last else wide
-        if (d_operand is not None and not unreduced
+        def _unreduced_of(array: jax.Array) -> frozenset[str]:
+            placed = explicit_placement(jax.typeof(array))
+            return placed.spec.unreduced if placed is not None else frozenset()
+
+        if (d_operand is not None and not _unreduced_of(d_operand)
                 and _keeps_launch(d, matrix, group_sizes, _added, (d_operand,), (out,),
                                   (operand_dtype,), options, consumer=Consumer.PRIOR_ADD)):
             d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), _added, (d_operand,),
@@ -2198,11 +2202,15 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
         product = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), None, (), (),
                                     (out if d_operand is None else wide,), several=False,
                                     summed_as=(operand_dtype,), unreduced=unreduced, **options))
-        if unreduced:
-            from .grouped_rows import as_cotangent_placement
+        if d_operand is None:
+            d_operand = product
+        else:
+            if _unreduced_of(d_operand) != _unreduced_of(product):
+                from .grouped_rows import as_cotangent_placement
 
-            product = as_cotangent_placement(product, lhs)
-        d_operand = product if d_operand is None else (d_operand + product).astype(out)
+                d_operand = as_cotangent_placement(d_operand, lhs)
+                product = as_cotangent_placement(product, lhs)
+            d_operand = (d_operand + product).astype(out)
     if d_operand is None:
         return jnp.zeros_like(lhs), tuple(_as_cotangent(jnp.zeros_like(a, dtype=wide), a)
                                                       for a in prologue_arrays), None

@@ -1201,7 +1201,7 @@ class Keeping:
             # Stated before it is serialized: a tree of a node no process names (a class made inside a
             # function) is a program no file holds, which pickling its trees refuses by no error of its own
             # (an AttributeError on Python 3.12).
-            fingerprint = program_digest(lowered, program.options)
+            fingerprint = program_digest(lowered, None)
         except Unestablished as refusal:
             self.refused[named] = str(refusal)
             return

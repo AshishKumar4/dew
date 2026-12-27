@@ -557,7 +557,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     offline = compiling.offline(compiling.devices_of(lowered) or ())
     policy = compiler_policy(compiling.overrides(lowered, None))
     options_key = compiling.option_key(lowered, None)
-    if (ahead := taken(lowered, program.options if isinstance(program, OuterProgram) else None)) is not None:
+    if (ahead := taken(lowered, None)) is not None:
         attempt.set_running_or_notify_cancel()
         attempt.set_result(compiling.Attempt(ahead()))
         return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
@@ -1130,10 +1130,11 @@ class OuterProgram:
         return jax.jit(functools.wraps(self.function)(function), **arguments)
 
     @contextlib.contextmanager
-    def _captured_options(self):
-        """Expose this jit's options to its planners, including nested traces.
-        The outer program owns those answers even when lowered in a different scope."""
-        options = self.arguments.get("compiler_options")
+    def _captured_options(self, ambient: Mapping[str, Option] | None = None):
+        """Expose this jit's effective options (construction options merged with active
+        `compiled_with`) to its planners, including nested traces."""
+        current = compiler_options() if ambient is None else ambient
+        options = merged(self.arguments.get("compiler_options"), current)
         captured = (options,) if options else ()
         with _facts.answering(compiler_setting), _records.scoped(_COMPILED_WITH, captured):
             yield
@@ -1217,10 +1218,13 @@ class OuterProgram:
                 raise
             return refused
 
-    def _eager(self) -> jax.stages.Wrapped:
+    def _eager(self, ambient: Mapping[str, Option] | None = None) -> jax.stages.Wrapped:
         """A jit of it called under an eager transformation, which traces it where no trace of it can be read
         first, one program as its compiles'."""
-        return jax.jit(_fresh(self.function), **self.arguments)
+        if not ambient:
+            return jax.jit(_fresh(self.function), **self.arguments)
+        arguments = {**self.arguments, "compiler_options": merged(self.options, ambient)}
+        return jax.jit(_fresh(self.function), **arguments)
 
     def _nested(self) -> jax.stages.Wrapped:
         """A jit of it within another trace, compiling under the enclosing program's options (JAX takes
@@ -1267,8 +1271,12 @@ class OuterProgram:
         if staged():
             return self._held_call(("nested",), self._nested, args, kwargs)
         if not jax_core.trace_state_clean():
-            with self._captured_options():
-                return self._held_call(("eager",), self._eager, args, kwargs)
+            ambient = effective_compiler_options(gpu=True)
+            mode: Hashable = ("eager",) if not ambient else (
+                "eager", tuple(sorted((k, repr(v)) for k, v in ambient.items())),
+            )
+            with self._captured_options(ambient):
+                return self._held_call(mode, functools.partial(self._eager, ambient), args, kwargs)
         if (lowering := _LOWERING.get()) is not None:
             platforms, lowerings = lowering
             traced = self.trace(*args, **kwargs)
@@ -1553,7 +1561,7 @@ class OuterProgram:
                     traced, refused, reads = self._snapshot_trace(args, kwargs)
                     lowered = _lowered_for(restart, traced)
                 outputs = _visible_outputs(lowered)
-                ahead = taken(lowered, self.options)
+                ahead = taken(lowered, None)
         except BaseException as failure:
             self._released(key, pending, failure)
             raise
