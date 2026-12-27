@@ -301,8 +301,9 @@ document entering its slot of them or of the held. The output in the values' dty
 
 
 def _whole_fragment(x, axis: int = -1):
-    """Complete the 16 coordinates of a chunk product's MMA tile on this axis."""
-    return zero_padded(x, x.ndim + axis, -(-x.shape[axis] // 16) * 16)
+    """Complete the coordinates of a chunk product's tensor-core tile on this axis (`chunked.DIM_QUANTUM`)."""
+    quantum = chunked.DIM_QUANTUM
+    return zero_padded(x, x.ndim + axis, -(-x.shape[axis] // quantum) * quantum)
 
 
 def local_rule(query, key, value, g, beta, state, starts=None, reads=None, firsts=None, loads=None,

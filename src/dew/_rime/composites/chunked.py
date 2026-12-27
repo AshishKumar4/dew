@@ -38,6 +38,10 @@ from .common import _emit, _take_optional
 CHUNK: int = _rime.RECURRENCE_CHUNK
 """The tokens of a chunk, Rime's chunked launches' as Rime states it."""
 
+DIM_QUANTUM: int = _rime.xla_composite_schema()["recurrence_dim_quantum"]
+"""The multiple a chunked launch's key and value widths take, its products' tensor-core tiles' as Rime
+states it."""
+
 _MASK_WORDS = _rime.CHUNK_TABLE_WORDS - 2
 """The words after the first token and length, one bit per document start, low word first."""
 
