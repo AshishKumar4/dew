@@ -146,33 +146,6 @@ def cublaslt(sizes, out_dtype: str, epilogue: str = "none") -> callable:
     return run
 
 
-def cublaslt_shares(rows, matrices, row_scales, column_scales):
-    """The receipt reference, one expert's equally sized share of rows at a time. Only its current
-    128-deep block goes to cuBLASLt; no change of layout copies the bank of E4M3 bytes. Scale each fp32
-    partial by its row and column scales, then add it to the running sum in depth order."""
-    groups, width, depth = matrices.shape
-    count, blocks = rows.shape[0], row_scales.shape[0]
-    share, per = count // groups, width // column_scales.shape[-1]
-
-    def expert(operands):
-        codes, matrix, by_rows, by_columns = operands
-
-        def scaled(block):
-            def slab(bits):
-                current = jax.lax.dynamic_slice_in_dim(bits, block * 128, 128, axis=1)
-                return jax.lax.bitcast_convert_type(current, jnp.float8_e4m3fn)
-
-            partial = jnp.dot(slab(codes), slab(matrix).T, precision=CUBLASLT_PRECISION,
-                              preferred_element_type=jnp.float32)
-            return partial * by_rows[block, :, None] * jnp.repeat(by_columns[block], per)[None, :]
-
-        return jax.lax.fori_loop(1, blocks, lambda block, out: out + scaled(block), scaled(0))
-
-    row_blocks = row_scales.reshape(blocks, groups, share).swapaxes(0, 1)
-    return jax.lax.map(expert, (rows.reshape(groups, share, depth), matrices, row_blocks,
-                                column_scales)).reshape(count, width)
-
-
 def truth(sizes, epilogue: str = "none") -> callable:
     """The dequantized blocks' scaled sum in float64, each group's rows and each 128-deep block apart (the
     product's definition, written out), through the case's `epilogue` (`epilogued`): `run(rows, matrices,

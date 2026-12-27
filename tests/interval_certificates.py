@@ -44,11 +44,6 @@ def point(x) -> Iv:
     return Iv(x, x)
 
 
-def held_iv(x) -> Iv:
-    """`x` as an interval: an enclosure as it is, a record as its point."""
-    return x if isinstance(x, Iv) else point(x)
-
-
 def outward(lo, hi) -> Iv:
     return Iv(np.nextafter(lo, -np.inf), np.nextafter(hi, np.inf))
 
@@ -216,18 +211,6 @@ def staged(iv: Iv, lane: Lane) -> Iv:
         reach = two_parts_reach(np.maximum(np.abs(iv.lo), np.abs(iv.hi)), lane)
         return outward(iv.lo - reach, iv.hi + reach)
     return iv
-
-
-def held_cell(x, lane: Lane) -> Iv:
-    """The fp32 values a stored record `x` holds as the call holds it (`staged`): those rounding to it in
-    bf16, those its two parts sum within 2^-16 of, or itself."""
-    if lane.held == 1 and not lane.wide:
-        return cell(x, BFLOAT16)
-    if lane.held == 2:
-        x = np.asarray(x, np.float64)
-        reach = two_parts_reach(np.abs(x) * (1 + 2.0 ** -7), lane)
-        return outward(x - reach, x + reach)
-    return point(x)
 
 
 def out(iv: Iv, lane: Lane) -> Iv:

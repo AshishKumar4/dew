@@ -5,7 +5,6 @@ requirements and kernel identities from XLA's executable, including typed launch
 import contextlib
 import functools
 import importlib.util
-import json
 import re
 import tempfile
 from collections import Counter
@@ -286,28 +285,6 @@ def _record_key(lowered, generation: str, mesh: Mesh | None,
     kinds = None if devices is None else [device.device_kind for device in devices]
     shape = None if mesh is None else dict(mesh.shape)
     return compile_records.key(lowered, options, (kinds, shape), _native_ptxas(generation), _arch(generation))
-
-
-def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> list[tuple[int, list | None]]:
-    """Each custom call of `lowered` (of the call target `target`, every one where None), in the order JAX
-    lowered them, a call no run reaches among them (`_read`'s `unrun`: XLA compiles it all the same): the
-    outputs it defines (its results less those aliasing an operand, a ref it writes in place) and the
-    dimensions it states them by (`outputs.OUTPUT_DIMS`, parsed: a list an output, its every dimension's
-    `[operand, axis]` pairs; None where it states none), as XLA's compiler reads its frontend attribute."""
-    from jax.extend.mlir import ir
-
-    from dew.nn.kernels import lowered as reading
-    from dew.nn.kernels.outputs import OUTPUT_DIMS
-
-    def read(called: str, operation) -> tuple[int, list | None] | None:
-        if target is not None and called != target:
-            return None
-        aliased = (len(ir.ArrayAttr(operation.attributes["output_operand_aliases"]))
-                   if "output_operand_aliases" in operation.attributes else 0)
-        stated = reading._frontend(operation.attributes).get(OUTPUT_DIMS)
-        return len(operation.results) - aliased, None if stated is None else json.loads(stated)
-
-    return [call for call, _ in reading._read_calls(lowered, read, unrun=True, weighted=False)]
 
 
 def gate_generations(*, by_facts: bool = False) -> tuple[str, ...]:

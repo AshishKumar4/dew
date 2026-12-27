@@ -344,13 +344,6 @@ def full_step(dtype, draw: int = 0):
     return (x, scale), jnp.broadcast_to(seed, x.shape)
 
 
-def swiglu_operands(shape, dtype, draw: int = 0):
-    """SwiGLU's gate and up projections and a cotangent in `dtype`, at a draw."""
-    keys = jax.random.split(jax.random.fold_in(jax.random.key(31), draw), 3)
-    gate, up, seed = (jax.random.normal(key, shape).astype(dtype) for key in keys)
-    return (gate, up), seed
-
-
 def assert_gated_norm_holds(draw, activation, output, name, seeds, form: str = "gate after"):
     """The fused gated norm of `form` keeps XLA's output and gradient dtypes on `draw(0)`, and holds check 1
     for its output and its input, gate and weight gradients, in `output`, over `seeds` draws."""
@@ -888,12 +881,6 @@ def test_a_packed_swiglu_splits_the_rows_left_after_an_explicit_split():
             if e.primitive.name == "shard_map"]
     assert rows and all(set(mesh_axes(entry)) == {"tensor", "data"} for entry in rows)
     assert rime_rows(program, "swiglu") == {(1, 512)}, program
-
-
-def _spec(x) -> tuple:
-    """`x`'s placement's partitions, one a dimension."""
-    spec = tuple(jax.typeof(x).sharding.spec)
-    return (*spec, *(None,) * (x.ndim - len(spec)))
 
 
 def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_shard_on_whole_rows():

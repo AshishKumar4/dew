@@ -189,9 +189,6 @@ LOST_SHARE = 0.95
 the call's products is separated from that on the products the kernel was given (`assert_refused`): 99.4%
 of a forward's bf16 outputs, 99.9% of a kernel gradient's fp32 ones, and 99.98% of the exact-sums step that
 loses them, on an A100 and an H100 alike."""
-MOVED_SHARE = 0.95
-"""The same of the elements a row read under its neighbour group reaches: all of the forward's row, 99.8% of
-both groups' kernel gradients, and 99.85% of both groups' first exact-sums steps."""
 NARROW_SHARE = 0.65
 """The same of an fp32 forward's elements where a partial sum over half the depth is rounded to bf16 before
 the rest is added, on Gaussian draws, whose partials sometimes cancel to a bf16 value's neighbourhood:
@@ -217,37 +214,9 @@ def spans(sizes) -> list[tuple[int, int]]:
     return list(itertools.pairwise(np.cumsum((0, *sizes)).tolist()))
 
 
-def forward_products(x, w, sizes, fmt: Format = BFLOAT16) -> Terms:
-    """`[rows, width, depth]`: each output element's exact products of operands of `fmt` (`terms`),
-    its row times its group's column."""
-    return terms(lambda x, w: x[:, None, :] * np.swapaxes(w[groups(sizes)], 1, 2), x, w, fmt=fmt)
-
-
-def input_gradient_products(dy, w, sizes, fmt: Format = BFLOAT16) -> Terms:
-    """`[rows, depth, width]`: each input gradient element's exact products, the row's cotangent times its
-    group's matrix row."""
-    return terms(lambda dy, w: dy[:, None, :] * w[groups(sizes)], dy, w, fmt=fmt)
-
-
 def rows_products(x, dy, fmt: Format = BFLOAT16) -> Terms:
     """`[depth, width, rows]`: the exact products of rows of `x` and of the cotangent `dy` a kernel gradient
     sums, each element's its rows' column of `x` times theirs of `dy`."""
     return terms(lambda x, dy: x.T[:, None, :] * dy.T[None, :, :], x, dy, fmt=fmt)
 
 
-def kernel_gradient_products(x, dy, sizes, fmt: Format = BFLOAT16) -> list[Terms]:
-    """Each group's kernel gradient's exact products (`rows_products` of its rows)."""
-    return [rows_products(x[start:end], dy[start:end], fmt) for start, end in spans(sizes)]
-
-
-def kernel_gradient_holds(native, products: list, out) -> np.ndarray:
-    """`[groups, depth, width]`: whether each element of a native kernel gradient is a value its group's exact
-    `products` admit (`native_dot_holds`)."""
-    return np.stack([native_dot_holds(each, group, out, flushes=False)
-                     for each, group in zip(native, products, strict=True)])
-
-
-PTX_EX2 = 2
-"""PTX ISA 9.4 §9.7.3.21: "The maximum ulp error is 2 ulp from correctly rounded result across the full
-range of inputs" of ex2.approx.f32, Mosaic GPU's `exp2` under `approx_math`, which the recurrence and
-attention mainloops' launches compile with."""
