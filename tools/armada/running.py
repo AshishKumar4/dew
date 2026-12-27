@@ -850,8 +850,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                                                reported, returncode, deadline if expired else None,
                                                running, pid.is_file(), running,
                                                processes.first_selected if processes.segments > 1 else None,
-                                               [reason for node, reason in processes.import_skips.items()
-                                                if node == owner or ci.grading.holds(name, node)])
+                                               {node: reason for node, reason in processes.import_skips.items()
+                                                if node == owner or ci.grading.holds(name, node)})
         unobserved, seconds = name not in shares, shares.get(name, 0.0)
         ran.append({"name": ci.row(python, name, group), "exitCode": 1 if red else 0, "seconds": seconds,
                     "output": "\n".join(red + ([dump[:12000]] if dump else [])

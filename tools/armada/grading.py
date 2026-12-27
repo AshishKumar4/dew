@@ -74,6 +74,11 @@ def red_as(kind: str, nodes: list[str]) -> dict:
     return {"kind": kind, "failed": nodes}
 
 
+def import_causes(skips: Mapping[str, str]) -> list[dict]:
+    """The precise collector or test responsible for each dependency skip."""
+    return [{"node": node, "kind": "import", "message": reason} for node, reason in skips.items()]
+
+
 def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], deselected: bool,
              name: str, reached: str | None = None) -> list[str]:
     """Why pytest's exit `code` reddens file `name`'s row, whose own cases are `own` among the process's
@@ -97,7 +102,7 @@ def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], d
 def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: Mapping[str, int],
            reported: bool, returncode: int | None, expired: float | None, running: str | None,
            started: bool = True, reached: str | None = None, first_selected: Sequence[str] | None = None,
-           import_skips: Sequence[str] = ()
+           import_skips: Mapping[str, str] | None = None
            ) -> tuple[list[str], list[tuple[ET.Element, str, ET.Element]], dict]:
     """Test file `name`'s grade in its task (ci.py's `tested`): what makes its row red, its failed cases, and
     what turned it red (`red_as`). `own` contains the file's cases across all processes. Only the last
@@ -115,7 +120,7 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     failed = [(case, node.tag, node) for case in own for node in case if node.tag in ("failure", "error")]
     red = [f"{kind.upper()} {case.get('classname')}::{case.get('name')}: {node.get('message')}"
            for case, kind, node in failed]
-    skipped = list(import_skips)
+    skipped = import_causes(import_skips or {})
     deselected = bool(counted) and counted["collected"] == counted["deselected"]
     # The executed log's visits name files: a test node's row is spent where its file's test was running.
     spent = expired is not None and (owning(name) == running or running is None)
@@ -143,7 +148,7 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
                    else [f"no evidence {name} ran: " + ("pytest wrote no report" if not reported
                                                         else "pytest reported none of its tests, and its "
                                                              "collection shows them not all deselected")])
-    red += skipped + exited + unaccounted
+    red += [f"{item['node']}: {item['message']}" for item in skipped] + exited + unaccounted
     if missing:
         red.append("unreported tests after recycling: " + ", ".join(missing))
     if spent:
@@ -159,16 +164,17 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
         red.append(f"not graded: pytest never began (its runner exited {returncode} before pytest loaded its "
                    "plugins: the environment, the launch or an install before it); it runs again")
     # A failed case with no class path is a file that did not collect, no test of it.
-    nodes = sorted({node_of(case) for case, _, _ in failed if case.get("classname")})
-    whole = missing or skipped or exited or unaccounted or not nodes or any(not case.get("classname")
-                                                                  for case, _, _ in failed)
+    causes = [{"node": node_of(case), "kind": kind, "message": node.get("message") or ""}
+              for case, kind, node in failed if case.get("classname")] + skipped
+    nodes = sorted({item["node"] for item in causes})
+    whole = missing or exited or unaccounted or not nodes or any(not case.get("classname")
+                                                                 for case, _, _ in failed)
     cause = ({} if not red else red_as(STALE, []) if unreached or unstarted or partial
              else red_as("deadline", []) if spent
-             else red_as("whole", []) if whole else red_as("nodes", nodes))
+             else red_as("whole", []) if whole else red_as("group" if skipped else "nodes", nodes))
     if nodes:
         # A failing call and a fixture error can be two JUnit cases with the same node id.
-        cause["failure_causes"] = [{"node": node_of(case), "kind": kind, "message": node.get("message") or ""}
-                                   for case, kind, node in failed if case.get("classname")]
+        cause["failure_causes"] = causes
         if not cause["failed"]:
             cause["failed_cases"] = nodes
     return red, failed, cause
