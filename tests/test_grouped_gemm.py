@@ -257,8 +257,8 @@ def test_routed_expert_projections_accumulate_their_input_gradient_in_place():
                 and element_type(op.proto.shape) == "f32"
                 and any(tuple(entry[name].proto.shape.dimensions) == bank.shape for name in op.operands)]
     # Follow the actual producer edge. Aliasing a copy would still allocate a second full buffer.
-    reused = {op.operands[alias.operand_index] for op in partials for alias in op.proto.output_operand_aliasing}
-    assert reused & {op.name for op in partials}, [(op.name, op.operands) for op in partials]
+    reused = {op.operands[a.operand_index] for op in partials for a in op.proto.output_operand_aliasing}
+    assert reused & {op.name for op in partials}, (reused, [(op.name, op.operands) for op in partials])
 
 
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
