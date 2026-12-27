@@ -2198,3 +2198,145 @@ def _assert_nonleading_rows_paired_and_vmapped_squeeze(rng):
                      np.asarray(want_sq, np.float64).reshape(-1, 128),
                      "vmapped squeeze bias + non-leading rows", scaled=2e-2)
 
+
+@COMPILES_ON_CPU
+def test_tgmm_ragged_decomp_inplace_residual_and_sharded_logical_locality():
+    """Three GEMM lowering contracts verified together:
+    1. `rime.grouped_tgmm` decomposes via `ragged_dot_general` (`CONTRACTED_ROWS`) rather than dense
+       `vmap` broadcast, handling leading skipped rows, empty groups and trailing unread rows accurately.
+    2. Pure `acc + side0` (and `side0 + acc`) float32 residual-add epilogues lower directly to Rime's
+       in-place `accumulate=True` without an epilogue hook on both dense and grouped GEMMs.
+    3. `gemm_t` on an Explicit column-sharded cotangent proves shard locality via the live translated
+       logical program (`locality.local_hook`), running local per-shard `grouped_tgmm` with zero
+       collectives for entrywise casts and shape-dependent whole-domain constants (`sums / sums.shape[-1]`),
+       while preserving whole-output execution for reductions and column-coordinate-dependent hooks."""
+    from jax._src.lib.mlir import ir
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.hooks import Hook, Side
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    rng = np.random.default_rng(20730)
+
+    # 1. `grouped_tgmm` ragged decomposition: leading skip (2), group 0 (3 rows), empty group 1,
+    # group 2 (4 rows), trailing unread rows (3 rows).
+    a_t = jnp.asarray(rng.standard_normal((12, 16)) / 4, jnp.bfloat16)
+    b_t = jnp.asarray(rng.standard_normal((12, 24)) / 4, jnp.bfloat16)
+    offs = jnp.asarray([2, 5, 5, 9], jnp.int32)
+    tgmm_decomp_low = jax.jit(
+        lambda a, b, o: composites.grouped_tgmm(a, b, o, output_dtype=jnp.float32)
+    ).lower(a_t, b_t, offs)
+    (tgmm_mod,) = hlo.compiled_modules(tgmm_decomp_low.compile())
+    assert any(inst.opcode == "ragged-dot" for inst in hlo.instructions(tgmm_mod)), [
+        inst.opcode for inst in hlo.instructions(tgmm_mod)
+    ]
+    got_tgmm = np.asarray(jax.jit(
+        lambda a, b, o: composites.grouped_tgmm(a, b, o, output_dtype=jnp.float32)
+    )(a_t, b_t, offs), np.float64)
+    a64, b64 = np.asarray(a_t, np.float64), np.asarray(b_t, np.float64)
+    want_tgmm = np.stack([a64[2:5].T @ b64[2:5], np.zeros((16, 24)), a64[5:9].T @ b64[5:9]])
+    assert_rows_near(got_tgmm.reshape(-1, 24), want_tgmm.reshape(-1, 24),
+                     "grouped_tgmm ragged decomp", scaled=1e-2)
+
+    # 2. Pure f32 residual-add lowers to in-place `accumulate=True` with no `hook` attr.
+    x = jnp.asarray(rng.standard_normal((128, 128)) / 4, jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((128, 128)) / 4, jnp.bfloat16)
+    w_grp = jnp.asarray(rng.standard_normal((2, 128, 128)) / 4, jnp.bfloat16)
+    sizes = jnp.asarray([64, 64], jnp.int32)
+    res = jnp.asarray(rng.standard_normal((128, 128)) / 4, jnp.float32)
+
+    def _add_lr(acc, r):
+        return acc + r
+
+    def _add_rl(acc, r):
+        return r + acc
+
+    def _acc_and_hook(lowered):
+        def read(op):
+            name = rime_launch(op)
+            if name not in ("rime.gemm", "rime.grouped_gmm"):
+                return None
+            stated = ir.DictAttr(op.attributes["composite_attributes"])
+            attrs = {stated[i].name: stated[i].attr for i in range(len(stated))}
+            acc = bool(ir.BoolAttr(attrs["accumulate"]).value) if "accumulate" in attrs else False
+            return name, acc, "hook" in attrs
+
+        return reached_operations(lowered, read)
+
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime")):
+        dense_low = jax.jit(lambda a, b, r: gemm.gemm(
+            a, b, epilogue=Hook(_add_lr, (Side(r, ("rows", "columns")),)),
+            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT)).lower(x, w, res)
+        grp_low = jax.jit(lambda a, b, s, r: gemm.gemm(
+            a, b, s, epilogue=Hook(_add_rl, (Side(r, ("rows", "columns")),)),
+            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT)).lower(x, w_grp, sizes, res)
+    assert _acc_and_hook(dense_low) == [("rime.gemm", True, False)], _acc_and_hook(dense_low)
+    assert _acc_and_hook(grp_low) == [("rime.grouped_gmm", True, False)], _acc_and_hook(grp_low)
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
+        got_d = np.asarray(jax.jit(lambda a, b, r: gemm.gemm(
+            a, b, epilogue=Hook(_add_lr, (Side(r, ("rows", "columns")),)),
+            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(x, w, res), np.float64)
+        got_g = np.asarray(jax.jit(lambda a, b, s, r: gemm.gemm(
+            a, b, s, epilogue=Hook(_add_rl, (Side(r, ("rows", "columns")),)),
+            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(x, w_grp, sizes, res), np.float64)
+    want_d = np.asarray(x, np.float64) @ np.asarray(w, np.float64) + np.asarray(res, np.float64)
+    wg64 = np.asarray(w_grp, np.float64)
+    want_g = np.concatenate([np.asarray(x[:64], np.float64) @ wg64[0],
+                             np.asarray(x[64:], np.float64) @ wg64[1]]) + np.asarray(res, np.float64)
+    assert_rows_near(got_d, want_d, "dense inplace residual add", scaled=2e-2)
+    assert_rows_near(got_g, want_g, "grouped inplace residual add", scaled=2e-2)
+
+    # 3. `gemm_t` on Explicit column-sharded cotangent proves shard locality via live logical program.
+    gpu_mesh = Mesh(generation.compile_only_gpus("sm103", 2), ("tp",), axis_types=(AxisType.Explicit,))
+    rep_g = NamedSharding(gpu_mesh, P(None, None))
+    col_g = NamedSharding(gpu_mesh, P(None, "tp"))
+    gx = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16, sharding=rep_g)
+    gdy = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=col_g)
+    collectives = ("all-gather", "all-reduce", "reduce-scatter", "all-to-all", "collective-permute")
+
+    def _cast_ep(sums):
+        return sums.astype(jnp.bfloat16)
+
+    def _width_ep(sums):
+        return sums / jnp.float32(sums.shape[-1])
+
+    def _mean_ep(sums):
+        return sums - jnp.mean(sums)
+
+    def _coord_ep(sums):
+        return sums + jnp.arange(sums.shape[-1], dtype=jnp.float32)[None, :]
+
+    for label, fn in (("cast", _cast_ep), ("width", _width_ep)):
+        with jax.set_mesh(gpu_mesh), generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
+            low = jax.jit(lambda a, b, ep=fn: gemm.gemm_t(
+                a, b, None, epilogue=ep, out_dtype=jnp.float32,
+                precision=jax.lax.Precision.DEFAULT)).lower(gx, gdy)
+            (mod,) = hlo.compiled_modules(low.compile())
+        rime_calls = [c for c in kernel_calls(low) if c.kind == "rime"]
+        assert [c.name.split("__")[0] for c in rime_calls] == ["grouped_tgmm"], (label, rime_calls)
+        exchanges = [inst.opcode for inst in hlo.instructions(mod) if inst.opcode.startswith(collectives)]
+        assert not exchanges, (label, exchanges)
+
+    cpu_devs = jax.devices("cpu")
+    assert len(cpu_devs) >= 2, cpu_devs
+    cpu_mesh = Mesh(np.array(cpu_devs[:2]), ("tp",), axis_types=(AxisType.Explicit,))
+    cx = jax.device_put(jnp.asarray(rng.standard_normal((64, 64)) / 4, jnp.bfloat16),
+                        NamedSharding(cpu_mesh, P(None, None)))
+    cdy = jax.device_put(jnp.asarray(rng.standard_normal((64, 128)) / 4, jnp.bfloat16),
+                         NamedSharding(cpu_mesh, P(None, "tp")))
+    raw = np.asarray(cx, np.float64).T @ np.asarray(cdy, np.float64)
+    refs = (
+        ("cast", _cast_ep, np.asarray(jnp.asarray(raw, jnp.bfloat16), np.float64)),
+        ("width", _width_ep, raw / 128.0),
+        ("mean", _mean_ep, raw - raw.mean()),
+        ("coord", _coord_ep, raw + np.arange(128, dtype=np.float64)[None, :]),
+    )
+    for label, fn, want in refs:
+        with jax.set_mesh(cpu_mesh):
+            got = np.asarray(jax.jit(lambda a, b, ep=fn: gemm.gemm_t(
+                a, b, None, epilogue=ep, out_dtype=jnp.float32,
+                precision=jax.lax.Precision.DEFAULT))(cx, cdy)[0], np.float64)
+        assert_rows_near(got, want, f"sharded gemm_t {label}", scaled=2e-2)
+

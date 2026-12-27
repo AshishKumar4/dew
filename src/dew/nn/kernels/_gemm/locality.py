@@ -1,43 +1,26 @@
-"""Construct a grouped GEMM hook from its whole-array program, not a second call on a tile.
+"""Hook locality and pullback independence for GEMM launches and sharded cell mapping.
 
-Ragged tiles can start at arbitrary rows. Prove that one logical row and one output-form unit
-can be pulled through the complete program. Every live operand must come from the corresponding
-coordinate and the resulting computation must not need the tile origin. Emit that same program
-at the actual fragment, whether a rewritten prologue, an accumulator chunk or a Triton block.
+Cell-level locality and block extent come directly from the live translated logical program
+(`dew._rime.hooks.program` / `hooks.info`) rather than a separate fragment binder, preserving
+whole-domain constants when a sharded `gemm_t` maps a hook across device cells.
 """
 from __future__ import annotations
 
 import dataclasses
-import functools
-import logging
 import math
-from collections.abc import Callable
-from typing import Protocol, runtime_checkable
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.core import ShapedArray
 from jax.experimental import pallas as pl
-from jax.experimental.pallas import fuser
 from jax.extend import core
 
 from dew.nn import programs
 from dew.nn.derivative_kinds import FieldHook
 from dew.nn.kernels import tuning
 from dew.nn.kernels.axes import blocks_of
-
-_log = logging.getLogger(__name__)
-
-
-@runtime_checkable
-class _PulledBlock(Protocol):
-    """The scalar index inputs of the block body returned by the fork's pull_block_spec."""
-    scalar_prefetch: tuple
-
-
-def _coordinate(row, column):
-    return row, column
 
 
 def follows(spec, axes, shape) -> bool:
@@ -83,315 +66,82 @@ def restored(tile, axes: tuple, rows: int, columns: int):
     return jax.lax.broadcast_in_dim(tile, shape, tuple(i for i, a in enumerate(axes) if a is not None))
 
 
-def _unplaced(jaxpr: core.Jaxpr) -> core.Jaxpr:
-    """`jaxpr` without its value-preserving placements (`_preserves`), each read of one's results reading its
-    operands: the program a fragment restricts (`RowProgram`), its arithmetic as its caller's mesh traced it,
-    where an Explicit mesh's trace interleaves reshards no block spec pulls through
-    (`fuser.pull_block_spec`). A placement that sums (a reshard of an unreduced operand) stays, which no
-    block spec pulls through, so no fragment holds."""
-    renamed: dict = {}
-
-    def value(atom):
-        return renamed.get(atom, atom) if isinstance(atom, core.Var) else atom
-
-    kept = []
-    for eqn in jaxpr.eqns:
-        if _preserves(eqn):
-            renamed.update(zip(eqn.outvars, map(value, eqn.invars), strict=True))
-            continue
-        kept.append(eqn.replace(invars=[value(atom) for atom in eqn.invars]))
-    return jaxpr.replace(eqns=kept, outvars=[value(atom) for atom in jaxpr.outvars])
-
-
-def _preserves(eqn: core.JaxprEqn) -> bool:
-    """Whether `eqn` hands its operands on as they are (`programs.MOVES`: a name, a reshard, a sharding
-    constraint, a mesh cast, a device put, a varying mark): one for one, each result unreduced over its
-    operand's axes alone. A placement that removes unreduced axes sums its partials, and one that adds them
-    zero-fills the replicas past their owner (the pinned JAX's reshard lowering), so neither keeps a value's
-    payload."""
-    def unreduced(atom) -> frozenset:
-        return frozenset(atom.aval.sharding.spec.unreduced)
-
-    return (eqn.primitive.name in programs.MOVES and len(eqn.invars) == len(eqn.outvars)
-            and all(unreduced(out) == unreduced(given)
-                    for given, out in zip(eqn.invars, eqn.outvars, strict=True)))
-
-
 @dataclasses.dataclass(frozen=True)
-class RowProgram[Function: Callable](FieldHook):
-    """The logical domain belongs to the callable, including across rebinding and serialization.
-    Two products padding to the same launch shape may take different branches in the original hook."""
-    function: Function
-    inputs: tuple
-    axes: tuple
-    unit: int
-    placed: tuple = ()
-    """The operands' own abstract values (`programs.typed`: their placements, an Explicit split's, the axes a
-    map's body varies them over, their weak types), which the whole program is traced on so its branches read
-    them as its caller's do (`whole`); `inputs` where none."""
+class LogicalProgram(FieldHook):
+    """A hook translated once on its call's whole logical domain (`dew._rime.hooks.program`), owning its
+    proven cell extent (`row_unit`, `col_unit`) and shard-safe evaluation so device-sharded cells preserve
+    whole-domain constants without retracing shape-dependent Python at a shard's width."""
 
-    def __reduce__(self):
-        return type(self), (self.function, self.inputs, self.axes, self.unit, self.placed)
+    text: str
+    read: tuple[bool, ...]
+    out_dtype: jnp.dtype
+    row_unit: int
+    col_unit: int
 
-    @functools.cached_property
-    def whole(self):
-        from dew.nn.kernels.fused_gemm import _evaluated
+    def __call__(self, lane: jax.Array, *sides: jax.Array) -> jax.Array:
+        from dew._rime import hooks as rime_hooks
 
-        closed, outputs = jax.make_jaxpr(self.function, return_shape=True)(*(self.placed or self.inputs))
-        flat = _unplaced(programs.flattened(closed.jaxpr)[0])
-        tree = jax.tree.structure(outputs)
-        def inlined(*args):
-            return jax.tree.unflatten(tree, _evaluated(flat, closed.consts, args))
-        return inlined, flat, outputs
-
-    @functools.cached_property
-    def _fragments(self):
-        # A small per-bound-program cache, released with its binding. No global reference to a tracer.
-        return {}
-
-    def _pull(self, rows, columns):
-        from jax._src import config
-        key = (rows, columns, config.trace_context())
-        if key not in self._fragments:
-            self._fragments[key] = self._restriction(rows, columns)
-        return self._fragments[key]
-
-    def _restriction(self, rows, columns):
-        whole, flat, outputs = self.whole
-        full_rows, full_cols = self.inputs[0].shape
-        if not full_rows or not full_cols or flat.effects or any(jnp.ndim(c) for c in flat.consts):
-            return None
-        for out in jax.tree.leaves(outputs):
-            if (out.ndim != 2 or out.shape[0] != full_rows or not out.shape[1] or full_cols % out.shape[1]
-                    or columns % (full_cols // out.shape[1])):
-                return None
-        specs = jax.tree.map(lambda out: pl.BlockSpec((rows, columns*out.shape[1]//full_cols), _coordinate),
-                             outputs)
-        # Only block propagation is fallible here. The user's original program already traced above.
-        # This fork may also raise TypeError after a third use of an incompatible input-block map.
-        try:
-            tiled, ins, _ = fuser.pull_block_spec(whole, specs, grid_len=2)(*self.inputs)
-            if not isinstance(tiled, _PulledBlock) or tiled.scalar_prefetch:
-                return None
-            return self._checked(tiled, ins, flat, rows, columns)
-        except (NotImplementedError, ValueError, TypeError) as error:
-            _log.debug("Cannot pull grouped hook to %s x %s: %s", rows, columns, str(error))
-            return None
-
-    def _checked(self, tiled, ins, flat, rows, columns):
-        needed = programs.read_by(flat, flat.outvars)
-        def sizes(dims):
-            return tuple(1 if a is None else (rows, columns)[a] for a in dims)
-        for var, spec, dims in zip(flat.invars, ins, self.axes, strict=True):
-            if var in needed and not follows(spec, dims, sizes(dims)):
-                return None
-        body = tiled_body(tiled, *(jax.ShapeDtypeStruct(sizes(dims), full.dtype)
-                                   for dims, full in zip(self.axes, self.inputs, strict=True)))
-        return None if body.effects or reads_position(body) else tiled
-
-    @functools.cached_property
-    def cell(self):
-        return self._pull(1, self.unit)
-
-    def __call__(self, *tiles):
-        tiles = tuple(jax.tree.leaves(tiles))
-        rows, columns = tiles[0].shape
-        cell = self.cell
-        if cell is None or columns % self.unit:
-            raise ValueError('the hook does not restrict to this grouped fragment')
-        # The launch squeezed the singleton dimensions recorded in axes, keeping each real vector in
-        # its layout. Broadcast its block to the shape the whole function accepted, not to a full tile.
-        tiled = self._pull(rows, columns)
-        if tiled is not None:
-            return tiled((0, 0), (), *(restored(x, dims, rows, columns)
-                                       for x, dims in zip(tiles, self.axes, strict=True)))
-        # A proven unit program also covers partial/padded tiles the fuser cannot pull as one block.
-        # Evaluate independent units; do not retry the original Python callback on a different shape.
-        unit = self.unit
-        axes = [tuple(a for a in dims if a is not None) for dims in self.axes]
-        def blocks(value, dims):
-            if 1 not in dims:
-                return value
-            at = dims.index(1)
-            return value.reshape(*value.shape[:at], columns//unit, unit, *value.shape[at+1:])
-        def point(*parts):
-            args = tuple(p.reshape(tuple(unit if a==1 else 1 for a in dims))
-                         for p, dims in zip(parts, self.axes, strict=True))
-            return jax.tree.map(lambda v:v.reshape(-1), cell((0, 0), (), *args))
-        row_axes = tuple(a.index(0) + int(1 in a and a.index(1)<a.index(0)) if 0 in a else None for a in axes)
-        col_axes = tuple(tuple(i for i in a if i!=0).index(1) if 1 in a else None for a in axes)
-        mapped = jax.vmap(jax.vmap(point, in_axes=col_axes), in_axes=row_axes)
-        return jax.tree.map(lambda v:v.reshape(rows,-1), mapped(*map(blocks, tiles, axes)))
+        placements = rime_hooks.info(self.text)["sides"]
+        live_sides: list[jax.Array] = []
+        live_iter = iter(placements)
+        for side, live in zip(sides, self.read, strict=True):
+            if not live:
+                continue
+            _, _, row_ax, col_ax = next(live_iter)
+            want_rank = int(row_ax[0] != "broadcast") + int(col_ax[0] != "broadcast")
+            if side.ndim != want_rank:
+                side = side.reshape(()) if want_rank == 0 else side.reshape(-1)
+            live_sides.append(side)
+        rows = jnp.arange(lane.shape[0], dtype=jnp.int32)[:, None]
+        cols = jnp.arange(lane.shape[1], dtype=jnp.int32)[None, :]
+        (made,) = rime_hooks.apply(self.text, [lane], live_sides, rows=rows, cols=cols)
+        return made.astype(self.out_dtype)
 
 
+def _axis_cell_unit(axis: tuple[str, int, int, int]) -> int | None:
+    """Minimum contiguous extent along one axis that a program side index aligns to, or None when the side
+    depends on whole-axis part/slot counts."""
+    kind, span, _, _ = axis
+    if kind == "broadcast":
+        return 1
+    if kind in ("block", "periodic"):
+        return span
+    return None
 
-@dataclasses.dataclass(frozen=True)
-class DenseProgram(FieldHook):
-    """Use the row/block proof when it succeeds. Any other dense hook requires its complete
-    logical input tile: then and only then its *original* implementation has the same domain."""
-    row: RowProgram
 
-    def __reduce__(self):
-        # Its row program alone: what it checked is this process's, under its contexts.
-        return type(self), (self.row,)
+def _program_units(text: str, *, split_rows: bool, split_cols: bool) -> tuple[int, int] | None:
+    """`(row_unit, col_unit)` for which `text` computes each device shard independently without changing
+    coordinates or crossing block/part boundaries, or None when any sharded axis is not cell-local."""
+    from dew._rime import hooks as rime_hooks
 
-    @functools.cached_property
-    def _checked_shapes(self):
-        # Per invocation: never retain a tracer, or reuse an answer across precision/mesh contexts.
-        return {}
-
-    def fits(self, shape):
-        if self.row.cell is not None:
-            return shape[1] % self.row.unit == 0
-        if shape == self.row.inputs[0].shape:
-            return True
-        if self.row_whole is None or shape[1] != self.row.inputs[0].shape[1]:
-            return False
-        # Check the materialized extents of the specialized graph before letting this geometry reach
-        # the issuer. Unsupported combinations hand off here rather than raising from a device trace.
-        def well_shaped():
-            inputs = [jax.ShapeDtypeStruct(tuple(shape[i] for i in axes if i is not None), arg.dtype)
-                      for axes, arg in zip(self.row.axes, self.row.inputs, strict=True)]
-            try:
-                outputs = jax.eval_shape(self._row_block, *inputs)
-            except (TypeError, ValueError) as error:
-                _log.debug("Dense hook cannot run at %s: %s", shape, str(error))
-                return False
-            return all(out.shape == shape for out in jax.tree.leaves(outputs))
-        from jax._src import config
-        key = (shape, config.trace_context())
-        if key not in self._checked_shapes:
-            self._checked_shapes[key] = well_shaped()
-        return self._checked_shapes[key]
-
-    @functools.cached_property
-    def row_whole(self):
-        """Coordinates in a row-local program which needs the whole feature axis. Track which
-        broadcast extents shrink with its row axis when a complete row runs in a smaller block."""
-        flat = self.row.whole[1]
-        if flat.effects or any(jnp.ndim(c) for c in flat.consts):
-            return None
-        rows, width = self.row.inputs[0].shape
-        axes = dict(zip(flat.invars, self.row.axes, strict=True))
-        extents = {v: {i for i, a in enumerate(ds) if a == 0} for v, ds in axes.items()}
-        for eq in flat.eqns:
-            # Runtime extents and values are separate: broadcasting an invariant bias onto every
-            # logical row materializes its row extent without making its values row-dependent.
-            dims = [() if isinstance(v, core.Literal) else axes.get(v, ()) for v in eq.invars]
-            if programs.entrywise(eq.primitive):
-                aval = eq.outvars[0].aval
-                if not isinstance(aval, ShapedArray):
-                    return None
-                aligned = [(None,)*(len(aval.shape)-len(d)) + d for d in dims]
-                merged = []
-                for group in zip(*aligned, strict=True):
-                    actual = set(group) - {None}
-                    if len(actual) > 1:
-                        return None
-                    merged.append(next(iter(actual), None))
-                output_axes = tuple(merged)
-            elif eq.primitive is jax.lax.broadcast_in_dim_p:
-                mapping = eq.params['broadcast_dimensions']
-                mapped = dict(zip(mapping, dims[0], strict=True))
-                output_axes = tuple(mapped.get(i) for i in range(len(eq.params['shape'])))
-            elif eq.primitive in (jax.lax.reduce_sum_p, jax.lax.reduce_max_p, jax.lax.reduce_min_p):
-                gone = eq.params['axes']
-                if any(dims[0][i] == 0 for i in gone):
-                    return None
-                output_axes = tuple(a for i, a in enumerate(dims[0]) if i not in gone)
-            else:
-                return None
-            first = eq.invars[0]
-            prior = extents.get(first, ()) if isinstance(first, core.Var) else ()
-            dynamic = {i for i, a in enumerate(output_axes) if a == 0}
-            if eq.primitive is jax.lax.broadcast_in_dim_p:
-                mapping = eq.params['broadcast_dimensions']
-                dynamic.update(mapping[i] for i in prior)
-                # These hooks map rows on axis zero. An unreferenced leading output dimension of
-                # that extent is an expansion into the product's logical rows.
-                if len(output_axes) == 2 and 0 not in mapping and eq.params['shape'][0] == rows:
-                    dynamic.add(0)
-            elif programs.entrywise(eq.primitive):
-                for v, d in zip(eq.invars, dims, strict=True):
-                    if isinstance(v, core.Var):
-                        dynamic.update(i + len(output_axes)-len(d) for i in extents.get(v, ()))
-            else:
-                if any(i in eq.params['axes'] for i in prior):
-                    return None
-                dynamic.update(i-sum(k<i for k in eq.params['axes']) for i in prior)
-            axes.update((v, output_axes) for v in eq.outvars)
-            extents.update((v, dynamic) for v in eq.outvars)
-        if all(isinstance(v, core.Var) and isinstance(v.aval, ShapedArray) and v.aval.shape == (rows, width)
-               and axes.get(v) == (0, 1) for v in flat.outvars):
-            return extents
+    meta = rime_hooks.info(text)
+    if len(meta["outputs"]) != 1:
         return None
-
-    def __call__(self, *tiles):
-        if self.row.cell is not None:
-            return self.row(*tiles)
-        tiles = tuple(jax.tree.leaves(tiles))
-        rows, columns = tiles[0].shape
-        if not self.fits((rows, columns)):
-            raise ValueError('the dense hook requires axes absent from this fragment')
-        return self._row_block(*tiles)
-
-    def _row_block(self, *tiles):
-        rows, columns = tiles[0].shape
-        actual = tuple(restored(t, ds, rows, columns) for t, ds in zip(tiles, self.row.axes, strict=True))
-        if rows == self.row.inputs[0].shape[0]:
-            return self.row.function(*actual)
-        # Evaluate the whole-shape branch; only an independent row extent in a broadcast changes.
-        _, flat, outputs = self.row.whole
-        shapes = self.row_whole
-        if shapes is None:
-            raise ValueError('the dense hook needs its full rows')
-        env = dict(zip(flat.invars, actual, strict=True))
-        env.update(zip(flat.constvars, flat.consts, strict=True))
-        def get(v):
-            return v.val if isinstance(v, core.Literal) else env[v]
-        for eq in flat.eqns:
-            params = eq.params
-            if eq.primitive is jax.lax.broadcast_in_dim_p:
-                dynamic = shapes[eq.outvars[0]]
-                params = {**params, 'shape': tuple(rows if i in dynamic else size
-                                                   for i,size in enumerate(params['shape']))}
-            # Rebound in its equation's context, as the jaxpr's evaluator rebinds it (a no-contract mark
-            # among it); `row_whole` admits no equation of a nested program.
-            with eq.ctx.manager:
-                out = eq.primitive.bind(*map(get, eq.invars), **params)
-            env.update(zip(eq.outvars, out if eq.primitive.multiple_results else (out,), strict=True))
-        return jax.tree.unflatten(jax.tree.structure(outputs), list(map(get, flat.outvars)))
-
-
-def _program(hook):
-    from .hooks import ColumnLocal
-    from .quantized import QuantizedRows
-
-    if isinstance(hook, tuning.Prepared):
-        hook = hook.source
-    if isinstance(hook, ColumnLocal):
-        hook = hook.hook
-    if isinstance(hook, QuantizedRows):
-        return hook if hook.activation is None or isinstance(hook.activation, DenseProgram) else None
-    return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
-
-
-def proven(rule) -> int | None:
-    """The columns `rule`, a hook's whole program restricted to a fragment (`RowProgram`, a dense one's
-    `DenseProgram`), computes on its own in whole multiples of where it computes each cell of a row and its
-    unit of columns alone (`RowProgram.cell`): its unit, None where no cell restricts. At one column any slice
-    of a tile's columns computes its own, column-local by proof as a declared hook is (`hooks.ColumnLocal`);
-    at an output form's blocks (`quantized.Form`'s sums of three, 24 or 32 columns) a slice of whole blocks
-    does, a launch's read-out chunked only at multiples of them (`hooks.local_unit`, `pricing.hook_stagings`):
-    a plain epilogue's (`bound`) and a recipe codec's activation (`quantized.QuantizedRows`)."""
-    row = rule.row if isinstance(rule, DenseProgram) else rule
-    return row.unit if isinstance(row, RowProgram) and row.cell is not None else None
+    for op, _, tag_name in meta["nodes"]:
+        if op in ("coord", "at"):
+            if (split_rows and tag_name == "row") or (split_cols and tag_name == "col"):
+                return None
+    row_unit, col_unit = 1, 1
+    for _, _, row_ax, col_ax in meta["sides"]:
+        if split_rows:
+            r = _axis_cell_unit(row_ax)
+            if r is None:
+                return None
+            row_unit = math.lcm(row_unit, r)
+        if split_cols:
+            c = _axis_cell_unit(col_ax)
+            if c is None:
+                return None
+            col_unit = math.lcm(col_unit, c)
+    (_, _, out_span) = meta["outputs"][0]
+    if split_cols and out_span is not None:
+        col_unit = math.lcm(col_unit, out_span)
+    return row_unit, col_unit
 
 
 def _declared_local(hook) -> bool:
     """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
-    `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`, and `BlockCodec`), whose any fragment
-    computes that fragment of its whole program, bound as it is."""
+    `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`, and `BlockCodec`)."""
     from .hooks import ColumnLocal
     from .quantized import BlockCodec
 
@@ -399,12 +149,58 @@ def _declared_local(hook) -> bool:
     return isinstance(source, (ColumnLocal, BlockCodec)) and source.rows_local
 
 
-def admitted(hooks, *, epilogue: bool = True) -> bool:
-    """Whether every bound hook of `hooks` restricts to a fragment (its prologue's alone where not
-    `epilogue`: a grouped call's epilogue is handed its whole output after its route is chosen,
-    `grouped_matmul._output_launch`, which keeps that route's pins and row tables)."""
-    return all(not isinstance(rule, RowProgram) or rule.cell is not None
-               for rule in map(_program, (hooks.prologue, hooks.epilogue if epilogue else None)))
+def local_hook(
+    hook: Callable,
+    sides: Sequence,
+    side_axes: Sequence[Sequence[str | None]],
+    tile_axes: tuple[str, str],
+    in_dtype,
+    out_dtype,
+    shape: tuple[int, int],
+    *,
+    split_rows: bool = False,
+    split_cols: bool = False,
+) -> tuple[Callable, int, int] | None:
+    """Prove shard locality on the hook's whole logical `shape`, returning `(shard_hook, row_unit, col_unit)`
+    or None if the hook cannot run independently per shard. Declared local hooks (`ColumnLocal`/`BlockCodec`)
+    and `QuantizedRows` with local activations keep their declared unit; any other hook translates once on
+    the logical domain through `dew._rime.hooks.program` so whole-domain constants are baked in."""
+    from dew._rime import hooks as rime_hooks
+
+    from .hooks import local_unit
+    from .quantized import QuantizedRows
+
+    if isinstance(hook, LogicalProgram):
+        return hook, hook.row_unit, hook.col_unit
+    if _declared_local(hook):
+        return hook, 1, local_unit(hook) or 1
+    source = hook.source if isinstance(hook, tuning.Prepared) else hook
+    if isinstance(source, QuantizedRows):
+        if source.activation is None or _declared_local(source.activation):
+            return hook, 1, source.unit
+        return None
+    row_name, col_name = tile_axes
+    tile_sides: list[tuple[jax.ShapeDtypeStruct, tuple[str | None, ...]]] = []
+    for side, axes in zip(sides, side_axes, strict=True):
+        # Strip `'groups'` when translating a per-group tile hook (e.g. `gemm_t` epilogue).
+        stripped = tuple(ax for ax in axes if ax != "groups")
+        dims = tuple(
+            shape[0] if ax == row_name else shape[1] if ax == col_name
+            else (shape[1] // span if (span := blocks_of(ax)) is not None else 1)
+            for ax in stripped
+        )
+        tile_sides.append((jax.ShapeDtypeStruct(dims, side.dtype), stripped))
+    try:
+        prog = rime_hooks.program(
+            hook, 1, tile_sides, tile_axes, jnp.dtype(in_dtype), (jnp.dtype(out_dtype),), tile=shape,
+        )
+    except rime_hooks.Untranslatable:
+        return None
+    units = _program_units(prog.text, split_rows=split_rows, split_cols=split_cols)
+    if units is None:
+        return None
+    row_unit, col_unit = units
+    return LogicalProgram(prog.text, prog.read, jnp.dtype(out_dtype), row_unit, col_unit), row_unit, col_unit
 
 
 _SUMMED_ROWS = -1
@@ -615,212 +411,4 @@ def independent_pullback(prologue, lhs, arrays, axes_of, dtype) -> bool:
         graph = jax.make_jaxpr(reverse)(*inputs, jax.eval_shape(formed, *inputs)).jaxpr
         return _same_rows(graph, row_axes)
     return tuning.once_a_call(prologue, ('row-local pullback', inputs, row_axes), build)
-
-
-def bound(hooks, ba, *, epilogue: bool | None = None):
-    """`hooks` as a tiled launch of the call `ba` (its arguments) runs them: its prologue, and its
-    epilogue where `epilogue` (default a dense call's: a grouped call's epilogue is bound once its route is
-    chosen, keeping that route's exact pins), each its whole program's restriction
-    to a fragment (`RowProgram`, a dense one's `DenseProgram`) unless its maker declares it local."""
-    from dew.nn.kernels.axes import entries, is_whole, run_of
-
-    from .hooks import ColumnLocal, column_local, local_unit
-    from .quantized import forms_of
-
-    gather = ba.get('gather')
-    tables = gather if isinstance(gather, tuple) else (gather,)
-    routed = next((a.shape[0] for a in tables if a is not None), ba['tokens'].shape[0])
-    def bind(name, rows, columns, dtype, accumulators, unit):
-        hook = getattr(hooks, name)
-        restored, named = getattr(hooks, name + '_broadcast'), getattr(hooks, name + '_axes')
-        # Restrict the whole program with the side's own singleton dimensions. Spreading it
-        # across rows before the call changes both shape-dependent branches and reductions.
-        if (hook is None or _program(hook) is not None
-                or (_declared_local(hook) and not any(restored or ()))):
-            return hook
-        if any(run_of(axis) is not None for side_axes in named for axis in side_axes):
-            raise ValueError("an epilogue reading each run of a side (`axes.RUNS`) declares each row and "
-                             "run of columns of its output its own (`wide.Narrowed`)")
-        if any(is_whole(axis) for side_axes in named for axis in side_axes) and _declared_local(hook):
-            # Beside a side held whole, a declared hook's other sides' dimensions of one restored as
-            # dimensions of one, never across the tile's rows (row 15229), its whole sides' entries as
-            # they are.
-            return ColumnLocal(functools.partial(_ones_restored, hook, restored, accumulators),
-                               rows_local=True, unit=local_unit(hook) or 1)
-        axes: list[tuple] = [(0, 1)] * accumulators
-        arguments: list = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
-        # Rows in column ranges (`Hooks.ranges`): the prologue's first sides its rows' further ranges, each
-        # a range's `[rows, columns]`.
-        ranged = hooks.ranges - 1 if name == 'prologue' else 0
-        for i, (side, names, taken) in enumerate(zip(ba.get(name+'_operands', ()), named,
-                                                     hooks.side_axes(name), strict=True)):
-            # Each side as its hook takes its tile (`Hooks.side_axes`: a kernel gradient's epilogue's at its
-            # tile's one group).
-            held = [(n, s) for n, s in zip(names, side.shape, strict=True) if n in taken and not is_whole(n)]
-            dims: list[int | None] = [0 if n in ('rows', 'groups') else 1 for n, _ in held]
-            extents = ([rows, columns] if i < ranged else [rows if n == 'groups' else s for n, s in held])
-            for position in restored[i] if restored else ():
-                dims.insert(position, None)
-                extents.insert(position, 1)
-            # Each entry of a whole side has the same placement. Keep the tuple boundary in the
-            # program key, since a single entry and an ordinary side have the same flat types.
-            entry = jax.ShapeDtypeStruct(tuple(extents), side.dtype)
-            shaped = entries(jax.ShapeDtypeStruct(side.shape, side.dtype), names)
-            if isinstance(shaped, tuple):
-                arguments.append((entry,) * len(shaped))
-                axes.extend([tuple(dims)] * len(shaped))
-            else:
-                arguments.append(entry)
-                axes.append(tuple(dims))
-        inputs, structure = jax.tree.flatten(arguments)
-        program = (functools.partial(_entries_regrouped, hook, structure)
-                   if any(isinstance(arg, tuple) for arg in arguments) else hook)
-        def make():
-            from .hooks import StatedEpilogue
-            from .quantized import QuantizedRows
-            source = hook.source if isinstance(hook, tuning.Prepared) else hook
-            # A stated epilogue's own function (`StatedEpilogue.fn`: a fused region's quantizing stage).
-            source = source.fn if isinstance(source, StatedEpilogue) else source
-            if ba.get('dense') and isinstance(source, QuantizedRows):
-                recipe = source.fragment(rows, columns, inputs)
-                if recipe is not None:
-                    return tuning.prepared(recipe)
-            rule = RowProgram(program, tuple(inputs), tuple(axes), unit)
-            # Column-local as declared, or an epilogue's at the unit its restriction proves (`proven`); a
-            # prologue's pullback reads its declaration alone (`gemm_route._pulled_launch`).
-            local = 1 if column_local(hook) else proven(rule) if name == 'epilogue' else None
-            if ba.get('dense'):
-                rule = DenseProgram(rule)
-            held = rule if local is None else ColumnLocal(rule, rows_local=True, unit=local)
-            return tuning.prepared(held)
-        return tuning.once_a_call(hook, ('grouped fragment', tuple(arguments), tuple(axes), unit), make)
-
-    before = bind('prologue', routed, ba['tokens'].shape[-1] // hooks.ranges, ba['tokens'].dtype, 1, 1)
-    after, handed = hooks.epilogue, hooks.handed
-    if after is not None and (bool(ba.get('dense')) if epilogue is None else epilogue):
-        # A product's output its routed rows by its matrix's columns; a kernel gradient's (`gemm.gemm_t`'s)
-        # its tokens' depth (one range's, of rows in column ranges) by its cotangent's columns, as XLA's
-        # program stores it.
-        kernel = 'kernel' in ba
-        extent = routed if kernel else ba['tokens'].shape[-1] // hooks.ranges
-        first, *beside = (each.shape[-2 if ba.get('trans_rhs') else -1] if kernel else each.shape[-1]
-                          for each in (ba['kernel' if kernel else 'cotangent'], *(ba.get('beside') or ())))
-        forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
-        unit = math.lcm(*(form.unit for form in forms if form is not None))
-        after = bind('epilogue', extent, first, jnp.float32, hooks.accumulators, unit)
-        # Matrices side by side (`beside`), each its own output of its own width, the logical domain its
-        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding runs
-        # the first's program (`_alike`: a hook declared local, bound as it is at every width, or one cell's
-        # program at every width, the same values captured), sideless; another width's own domain binds
-        # another program (a hook reading its width), which no launch shares, so none runs it.
-        widths = set(beside) - {first}
-        if widths and (ba.get('epilogue_operands') or not all(
-                _alike(after, bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit))
-                for width in widths)):
-            after, handed = None, hooks.epilogue
-        elif not ba.get('dense') and not _restricts_whole(after):
-            # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
-            after, handed = None, hooks.epilogue
-    return dataclasses.replace(
-        hooks, prologue=before, epilogue=after, handed=handed, prologue_broadcast=()
-        if before is not hooks.prologue else hooks.prologue_broadcast, epilogue_broadcast=()
-        if after is not hooks.epilogue else hooks.epilogue_broadcast)
-
-
-def _entries_regrouped(hook, structure, *flat):
-    """Present each whole side as the tuple of entries the launch hands its hook."""
-    return hook(*structure.unflatten(flat))
-
-
-def _ones_restored(hook, positions: tuple, tiles: int, *arguments):
-    """`hook` on its first `tiles` arguments and its side tiles after them, each ordinary side's dimensions
-    of one back at its `positions` as dimensions of one (`bound`'s declared hook beside a side held whole),
-    a side held whole the tuple of its entries as it is."""
-    sides = tuple(side if not where or isinstance(side, tuple) else jnp.expand_dims(side, where)
-                  for side, where in zip(arguments[tiles:], positions, strict=True))
-    return hook(*arguments[:tiles], *sides)
-
-
-def _alike(first, other) -> bool:
-    """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
-    every tile: the same binding (a hook declared local), or restrictions each computed by a cell
-    (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are one
-    (`_keys.same_closed_program`), so any tile of either is that cell's map (row 17883: a grouped-query
-    projection's round trip through bf16 at 128 query and 64 key columns)."""
-    from dew._keys import same_closed_program
-
-    if other is first:
-        return True
-    mine, theirs = _cell(first), _cell(other)
-    if mine is None or theirs is None:
-        return False
-    (context, closed), (other_context, other_closed) = mine, theirs
-    return context == other_context and same_closed_program(closed, other_closed)
-
-
-def _cell(binding) -> tuple[tuple, core.Jaxpr] | None:
-    """A binding's cell (`RowProgram.cell`, at traced block indices and its unit's operands) as `_alike`
-    compares it: its context beside its closed cell program; None where no cell computes it."""
-    rule = _program(binding)
-    rule = rule.row if isinstance(rule, DenseProgram) else rule
-    if not isinstance(rule, RowProgram) or rule.cell is None:
-        return None
-    cell = rule.cell
-    shapes = tuple(jax.ShapeDtypeStruct(tuple(1 if axis is None else (1, rule.unit)[axis] for axis in dims),
-                                        full.dtype)
-                   for dims, full in zip(rule.axes, rule.inputs, strict=True))
-    index = jax.ShapeDtypeStruct((), jnp.int32)
-
-    def cell_of(row, column, *tiles):
-        return cell((row, column), (), *tiles)
-
-    closed = jax.make_jaxpr(cell_of)(index, index, *shapes)
-    return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes)), closed
-
-
-def cell_columns(epilogue) -> int | None:
-    """The columns of each cell an epilogue as bound (`bound`) computes from that cell's values alone, so it
-    runs alike on any whole cells of the domain it was bound on (a map over each device's rows and columns,
-    `gemm_route.cells_mapped`: a cell its own rows' too): a hook its maker declares local, at its declared
-    unit (`hooks.local_unit`:
-    a block-wise hook's 32), or a restriction with a cell (`RowProgram.cell`, a dense program's row
-    program's), at its unit, a quantizer's by its activation's; None for a dense program that needs its rows
-    whole, or a user's hook unbound."""
-    from .hooks import local_unit
-    from .quantized import QuantizedRows
-
-    rule = _program(epilogue)
-    if rule is None:
-        return (local_unit(epilogue) or 1) if _declared_local(epilogue) else None
-    if isinstance(rule, QuantizedRows):
-        rule = rule.activation
-    rule = rule.row if isinstance(rule, DenseProgram) else rule
-    if not isinstance(rule, RowProgram):
-        return 1
-    return None if rule.cell is None else rule.unit
-
-
-def prologue_unit(prologue) -> int | None:
-    """The columns a launch's prologue as bound (`bound`) computes its own slices of in whole multiples of:
-    its maker's declared unit (`hooks.local_unit`), else the unit its whole program's restriction proves of a
-    cell (`proven`: a cast, a scale a column); None where neither holds (a prologue reading across its rows'
-    columns)."""
-    from .hooks import local_unit
-
-    declared = local_unit(prologue)
-    if declared is not None:
-        return declared
-    rule = _program(prologue)
-    return None if rule is None else proven(rule)
-
-
-def _restricts_whole(epilogue) -> bool:
-    """Whether a grouped epilogue as bound (`bound`) computes each fragment of its output: a declared hook
-    or a restriction with a cell (`RowProgram.cell`), a quantizer's by its activation's."""
-    from .quantized import QuantizedRows
-
-    rule = _program(epilogue)
-    if isinstance(rule, QuantizedRows):
-        rule = rule.activation
-    return not isinstance(rule, RowProgram) or rule.cell is not None
 
