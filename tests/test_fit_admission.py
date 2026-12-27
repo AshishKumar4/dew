@@ -173,19 +173,19 @@ def test_a_split_steps_device_steps_trace_once_for_all_its_parts():
             return {**batch, "text": batch["text"] * 2}
 
     class Below:
-        def __init__(self, limit):
-            self.limit = limit
-
         def admit_device(self, batch):
-            return jnp.all(batch["text"] < self.limit)
+            return jnp.all(batch["text"] >= 0)
+
+        def admit_at(self, batch, updates, prior):
+            return prior & jnp.all(batch["text"] < updates)
 
     rows = np.arange(32, dtype=np.int32).reshape(8, 4)
-    prepared, admitted = prepare_split_batch((Doubled(),), Below(64), {"text": jnp.asarray(rows)}, 4)
+    prepared, admitted = prepare_split_batch((Doubled(),), Below(), {"text": jnp.asarray(rows)}, 64, 4)
     assert traced == [(2, 4)] and bool(admitted), traced
     assert [np.asarray(part["text"]).tolist() for part in prepared] == [
         (rows[index::4] * 2).tolist() for index in range(4)]
     # The last part's last row doubles to 62: below 62 none of the step is admitted.
-    assert not bool(prepare_split_batch((Doubled(),), Below(62), {"text": jnp.asarray(rows)}, 4)[1])
+    assert not bool(prepare_split_batch((Doubled(),), Below(), {"text": jnp.asarray(rows)}, 62, 4)[1])
 
 
 def test_a_stream_with_no_batch_ends_its_run_where_it_starts_its_final_checkpoint_written(tmp_path):

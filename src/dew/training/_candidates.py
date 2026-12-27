@@ -535,18 +535,14 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     sampled = commit = prepare = None
     prep_micro_aval = prep_admitted_aval = None
     prep_micro_sharding = prep_admitted_sharding = None
-    prepares_apart = bool(stepping.device) and split > 1
+    prepares_apart = candidate.prepare_signature is not None
     given = placed_shapes(batch, placement)
-    if prepares_apart:
-        prep_prog = prepare_program(stepping, placement, split)
-        if candidate.prepare_signature is not None:
-            prep_micro_aval, prep_admitted_aval = candidate.prepare_signature
-        else:
-            prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given)
-            prep_micro_aval = prep_micros_aval[0]
+    if candidate.prepare_signature is not None:
+        prep_prog = prepare_program(stepping, placement, replicated, split)
+        prep_micro_aval, prep_admitted_aval = candidate.prepare_signature
         prep_micro_sharding = jax.tree.map(lambda leaf: leaf.sharding, prep_micro_aval)
         prep_admitted_sharding = None if prep_admitted_aval is None else replicated
-        prepare = companion(prep_prog, given)
+        prepare = companion(prep_prog, given, candidate.prepared.updates)
     if stepping.settings.inspection is not None:
         watched = step_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
                                placement, replicated, split, sampled=True, once=candidate.once,
@@ -671,16 +667,16 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         held, built = allocation((made, fresh))
         queued = prefetched_bytes(batch, placement, stepping.shape.prefetch)
     given = placed_shapes(batch, placement)
-    prepares_apart = bool(stepping.device) and split > 1
+    prepares_apart = split > 1 and split_preparation(stepping.device, settings.objective)
     prep_micro_aval = prep_admitted_aval = None
     prep_micro_sharding = prep_admitted_sharding = None
     if prepares_apart:
-        prep_prog = prepare_program(stepping, placement, split)
-        prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given)
-        prep_micro_aval = prep_micros_aval[0]
+        prep_prog = prepare_program(stepping, placement, replicated, split)
+        prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given, prepared.updates)
+        prep_micro_aval = None if prep_micros_aval is None else prep_micros_aval[0]
         prep_micro_sharding = jax.tree.map(lambda leaf: leaf.sharding, prep_micro_aval)
         prep_admitted_sharding = None if prep_admitted_aval is None else replicated
-        if mesh is None:
+        if mesh is None and prep_micro_aval is not None:
             # Sibling prepared microbatches stay live while one part trains; exclude the active part
             # already counted in `step_prepared`'s arguments (row 18942).
             with bound_rules(settings.layout.axis_rules):
@@ -901,29 +897,38 @@ def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
             and pooled_by_mean(shapes[0]) and not holds_back(shardings.opt_state))
 
 
-def prepare_split_batch(device: tuple[DeviceStep, ...], objective, batch: Batch,
-                        split: int) -> tuple[tuple[Batch, ...], jax.Array | None]:
+def split_preparation(device, objective) -> bool:
+    """Whether a part depends on the other parts' transforms or on a whole-step clocked verdict."""
+    return bool(device) or objective.clocked_admission is not None
+
+
+def prepare_split_batch(device: tuple[DeviceStep, ...], objective, batch: Batch, updates,
+                        split: int) -> tuple[tuple[Batch, ...] | None, jax.Array | None]:
     """Transform each of `batch`'s `split` microbatches once through `device` and compute one logical
-    step admission verdict across all parts (`Objective.admit_device`, row 18804): one body mapped over the
+    step admission verdict at the opening update count across all parts: one body mapped over the
     parts (`jax.lax.map`, each its own rows, `microbatch`), traced, lowered and compiled once, where a
     part apiece traced the device steps and the admission `split` times over for the plan and again for
     the lowering."""
+    if not device:
+        # A clocked check alone needs no second copy of the untransformed batch.
+        return None, objective.admit_at(model_inputs(device, batch), updates)
+
     def part(index: jax.Array) -> tuple[Batch, jax.Array | None]:
         micro = model_inputs(device, microbatch(batch, index, split))
-        return micro, objective.admit_device(micro)
+        return micro, objective.admit_at(micro, updates, objective.admit_device(micro))
 
     parts, verdicts = jax.lax.map(part, jnp.arange(split))
     prepared = tuple(jax.tree.map(lambda leaf, at=index: leaf[at], parts) for index in range(split))
     return prepared, None if verdicts is None else jnp.all(verdicts)
 
 
-def prepare_program(stepping: Stepping, placement, split: int):
+def prepare_program(stepping: Stepping, placement, replicated, split: int):
     """Compiled companion transforming `batch` into `(prepared_micros, step_admitted)` once per logical
     split step (`prepare_split_batch`, row 18804)."""
     objective = stepping.settings.objective
     return owned_program(
-        lambda batch: prepare_split_batch(stepping.device, objective, batch, split),
-        in_shardings=(placement,),
+        lambda batch, updates: prepare_split_batch(stepping.device, objective, batch, updates, split),
+        in_shardings=(placement, replicated),
     )
 
 
@@ -968,13 +973,12 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
         whole = model_inputs(stepping.device, batch) if has_batch_stats else None
-        if pre_micro is not None:
-            transformed = pre_micro
+        transformed = model_inputs(stepping.device, micro) if pre_micro is None else pre_micro
+        if prepares_apart:
             admitted = pre_admitted
         else:
-            transformed = model_inputs(stepping.device, micro)
             admitted = settings.objective.admit_device(transformed) if stepping.device else None
-        admitted = settings.objective.admit_at(transformed, current.updates, admitted)
+            admitted = settings.objective.admit_at(transformed, current.updates, admitted)
         advanced, loss, aux, committed = body(stepping.fetched(current, shardings),
                                               transformed, part, batch_tokens(micro),
                                               micro.get(CLOSES_WINDOW), whole, admitted)

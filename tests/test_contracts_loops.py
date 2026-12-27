@@ -792,34 +792,39 @@ def test_distillations_columns_score_beside_the_proximal_policy_under_the_record
     # three passes. Compare to two independent full vocabulary scores.
     from rl_split_support import nudged_tree
 
-    from dew.objectives.rl.sessions import IDS_KEY, packed_coordinates
-
     short = objective.substituted((model.with_passes(1),))
     frozen = nudged_tree(variables, 5)
     plain = {name: value for name, value in packed.items()
              if name not in (LOOP_PASSES, ROUTED_EXPERTS_KEY, ROUTED_KEY)}
-    inputs = jnp.asarray(plain[IDS_KEY], jnp.int32)
-    layout = packed_coordinates(plain)
-
-    def logits(actor, params):
-        return actor.token_scores(params, inputs, coordinates=layout, logits=True).logits
-
-    _, expected = jax.lax.top_k(logits(short, variables), 4)
-    live = trained[:, 1:]
     # A shorter teacher is an explicit choice, independent of the student phase.
     same = GRPOObjective(model, 7, oprd_lambda=0.1, oprd_top_k=4, oprd_teacher_passes=1,
                          variables=variables).substituted((short.model,))
     for student, teacher in ((short, objective), (same, short)):
-        _, ids, log_probs = scored_rows_with_oprd(student, variables, frozen, plain, updates)
-        np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
-        selected = jnp.take_along_axis(logits(teacher, frozen), expected, axis=-1)
-        assert_rows_near(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
-                         "teacher log-probabilities on the shorter student's support", scaled=2e-5)
+        assert_distilled_logits(student, teacher, variables, frozen, plain, updates)
     rounded = Session("t0", "g0", 0, 0, first.calls, Status.COMPLETED, 1.0 + 1e-8)
     assert not varies([first, rounded]) and varies([first, second])
     with pytest.raises(ValueError):
         GRPOObjective(model, seq_len=7, oprd_lambda=0.1, oprd_top_k=4, oprd_teacher_passes=4,
                       variables=variables)
+
+
+def assert_distilled_logits(student, teacher, variables, frozen, batch, progress):
+    """Top IDs from the full student head and the full teacher head normalized over those IDs."""
+    from dew.objectives.rl.scheduler import scored_rows_with_oprd
+    from dew.objectives.rl.sessions import IDS_KEY, RESPONSE_MASK_KEY, packed_coordinates
+
+    inputs, layout = jnp.asarray(batch[IDS_KEY], jnp.int32), packed_coordinates(batch)
+
+    def logits(actor, params):
+        return actor.token_scores(params, inputs, coordinates=layout, logits=True).logits
+
+    _, expected = jax.lax.top_k(logits(student, variables), student.oprd_top_k)
+    live = batch[RESPONSE_MASK_KEY][:, 1:] != 0
+    _, ids, log_probs = scored_rows_with_oprd(student, variables, frozen, batch, progress)
+    np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
+    selected = jnp.take_along_axis(logits(teacher, frozen), expected, axis=-1)
+    assert_rows_near(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
+                     "teacher log-probabilities on the student's support", scaled=2e-5)
 
 
 def test_distillations_columns_scored_a_chunk_at_a_time_score_as_the_whole_batch():

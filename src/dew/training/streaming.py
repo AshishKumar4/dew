@@ -216,7 +216,7 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
                                   gathered=layer_gathers(trainer.objective, abstract.variables,
                                                          mesh.devices.size),
                                   split=split)
-        prepare_exe, prepared_micro = execution.compiled_prepare(whole_batch)
+        prepare_exe, prepared_micro = execution.compiled_prepare(whole_batch, abstract.updates)
         if prepared_micro is not None:
             batch = prepared_micro
         window = split * trainer.accumulation

@@ -763,54 +763,74 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
 
     one_mesh = MeshSpec().build(jax.devices()[:1])
     toks = {"text": np.ones((4, 8), np.int32)}
-    tr = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=2,
-                 advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
-    tr.phase_passes.read(((_NoopDeviceStep(),),))
-    st, _, _ = tr.place()
-    with tr._compiler.recording_pretrace():
-        planned = tr._compiled_plan(st, toks, None)
-    assert planned.prepare is not None and tr._compiler._last_pretrace is not None
-    info = tr._compiler._last_pretrace
-    devs = list(one_mesh.devices.flat)
-    links = tr._compiler.links(one_mesh)
-    key = pretrace_key_for(
-        info.digest, target=cpu_target, devices=devs, mesh_shape=one_mesh.shape, links=links,
-        gathered=info.gathered, inspection=info.inspection, sampled_passes=info.sampled_passes,
-        staging_sites=info.staging_sites, split=planned.split, rung=info.rung, examples=info.examples)
-    prep_ahead = _companion_ahead(planned.prepare, planned.options, "a prepare companion")
-    assert prep_ahead is not None
-    ahead_split = AheadOfTime(
-        cpu_target.generation, len(devs), dict(one_mesh.shape), "synthetic-split",
-        Executable.of(planned.executable), flops=tr.step_flops, argument_bytes=0, output_bytes=0,
-        alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(links), target=cpu_target, plan=tr.plan,
-        built=BuildTarget.of(devs), prepare=prep_ahead, pretrace_key=key, copies=())
-    assert ahead_split.pretrace_admits(key, devices=devs, has_sampled=False, has_prepare=True)
-    assert not ahead_split.pretrace_admits(key, devices=devs, has_sampled=False, has_prepare=False)
-    assert not dataclasses.replace(ahead_split, prepare=None).pretrace_admits(
-        key, devices=devs, has_sampled=False, has_prepare=True)
+    def restart(batch, make):
+        tr = make(None)
+        st, _, _ = tr.place()
+        with tr._compiler.recording_pretrace():
+            planned = tr._compiled_plan(st, batch, None)
+        assert planned.prepare is not None and tr._compiler._last_pretrace is not None
+        info = tr._compiler._last_pretrace
+        devs = list(one_mesh.devices.flat)
+        links = tr._compiler.links(one_mesh)
+        key = pretrace_key_for(
+            info.digest, target=cpu_target, devices=devs, mesh_shape=one_mesh.shape, links=links,
+            gathered=info.gathered, inspection=info.inspection, sampled_passes=info.sampled_passes,
+            staging_sites=info.staging_sites, split=planned.split, rung=info.rung, examples=info.examples)
+        prep_ahead = _companion_ahead(planned.prepare, planned.options, "a prepare companion")
+        assert prep_ahead is not None
+        ahead_split = AheadOfTime(
+            cpu_target.generation, len(devs), dict(one_mesh.shape), "synthetic-split",
+            Executable.of(planned.executable), flops=tr.step_flops, argument_bytes=0, output_bytes=0,
+            alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(links), target=cpu_target, plan=tr.plan,
+            built=BuildTarget.of(devs), prepare=prep_ahead, pretrace_key=key, copies=())
+        assert ahead_split.pretrace_admits(key, devices=devs, has_sampled=False, has_prepare=True)
+        assert not ahead_split.pretrace_admits(key, devices=devs, has_sampled=False, has_prepare=False)
+        assert not dataclasses.replace(ahead_split, prepare=None).pretrace_admits(
+            key, devices=devs, has_sampled=False, has_prepare=True)
 
-    # Row 18939 + 18941: pre-trace load delegates to `AheadOfTime.load_pretraced`, restores `prepare`,
-    # and runs the 6-arg split step without tracing `candidate_for`.
-    load_pretraced_calls = 0
+        # Row 18939 + 18941: pre-trace load delegates to `AheadOfTime.load_pretraced`, restores `prepare`,
+        # and runs the 6-arg split step without tracing `candidate_for`.
+        load_pretraced_calls = 0
 
-    def spy_lp(self, *, devices, has_sampled, has_prepare=False, load_exe=None):
-        nonlocal load_pretraced_calls
-        load_pretraced_calls += 1
-        return {"step": planned.executable, "prepare": planned.prepare.executable}
+        def spy_lp(self, *, devices, has_sampled, has_prepare=False, load_exe=None):
+            nonlocal load_pretraced_calls
+            load_pretraced_calls += 1
+            return {"step": planned.executable, "prepare": planned.prepare.executable}
 
-    runner = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=2,
-                     advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead_split))
-    runner.phase_passes.read(((_NoopDeviceStep(),),))
-    st2, _, _ = runner.place()
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(AheadOfTime, "load_pretraced", spy_lp)
-        mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
-        mp.setattr(compiler_mod, "candidate_for", lambda *a, **kw: (_ for _ in ()).throw(AssertionError()))
-        step_fn = runner.compile(st2, toks)
-    assert load_pretraced_calls == 1
-    assert runner._compiled is not None and runner._compiled.prepare_executable is not None
-    st2_after, *_ = step_fn(st2, toks)
-    assert int(st2_after.step) == 1
+        runner = make(ahead_split)
+        st2, _, _ = runner.place()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(AheadOfTime, "load_pretraced", spy_lp)
+            mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
+            mp.setattr(compiler_mod, "candidate_for", lambda *a, **kw: pytest.fail("replanned on restart"))
+            step_fn = runner.compile(st2, batch)
+        assert load_pretraced_calls == 1
+        assert runner._compiled is not None and runner._compiled.prepare_executable is not None
+        st2_after, *_ = step_fn(st2, batch)
+        assert int(st2_after.step) == 1
+        return tr, st, planned, ahead_split
+
+    def train(ahead):
+        tr = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=2,
+                     advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead))
+        tr.phase_passes.read(((_NoopDeviceStep(),),))
+        return tr
+
+    from test_grpo import BEHAVIOR_LOG_PROBS_KEY, OLD_LOG_PROBS_KEY, _distilled_batch
+
+    from dew.objectives.rl import GRPOObjective
+
+    def policy(ahead):
+        objective = GRPOObjective(_model(), 11, oprd_lambda=0.5, oprd_decay_steps=2)
+        return Trainer(objective, optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=3,
+                       advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead))
+
+    # The policy needs a whole-step verdict although its packed rows need no device transform.
+    old = np.zeros((3, 12), np.float32)
+    batch = {**_distilled_batch(0), OLD_LOG_PROBS_KEY: old, BEHAVIOR_LOG_PROBS_KEY: old}
+    _, _, verdict, _ = restart(batch, policy)
+    assert verdict.candidate.prepared_live == verdict.candidate.prepared_arg == 0
+    tr, st, planned, ahead_split = restart(toks, train)
 
     # Row 18949: `lowered_for` includes named `prepare` lowering beside `step`, and `_step_programs` prices
     # `prepare` with the full resident state external and `built=0`.
@@ -993,11 +1013,11 @@ def _check_prepare_code_pretrace_and_streaming(
     prep_compiled = 0
     real_compiled_prepare = streaming_mod.HostExecution.compiled_prepare
 
-    def spy_compiled_prepare(self, batch_arg):
+    def spy_compiled_prepare(self, batch_arg, updates):
         nonlocal prep_compiled
         prep_compiled += 1
         assert self.split == 2
-        compiled = real_compiled_prepare(self, batch_arg)
+        compiled = real_compiled_prepare(self, batch_arg, updates)
         # A language model's split admits no whole-step device verdict: its transforms stay inside the step,
         # no `host_prepare` program compiled (row 19177).
         assert compiled == (None, None) and not self._pre_transformed

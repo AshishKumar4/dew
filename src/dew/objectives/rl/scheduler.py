@@ -341,7 +341,7 @@ def real_rows(batch: Batch, tasks: Sequence[Task]) -> tuple[bool, ...]:
     but none is admitted or trained on (ledger 4408)."""
     if VALID_ROWS not in batch:
         return (True,) * len(tasks)
-    marked = tuple(bool(valid) for valid in np.asarray(batch[VALID_ROWS], bool).reshape(-1))
+    marked = tuple(bool(valid) for valid in np.asarray(local_rows(batch[VALID_ROWS]), bool).reshape(-1))
     if len(marked) != len(tasks):
         raise ValueError(f"a batch marking its real rows ({len(marked)}) maps each row to a task, not "
                          f"{len(tasks)}")
