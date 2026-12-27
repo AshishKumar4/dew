@@ -23081,7 +23081,7 @@ null,
 "task"
 ],
 "tests/test_gpu_training.py::test_a_runs_training_reads_this_gpu": [
-0.002,
+0.001,
 null,
 416030720,
 "task"
@@ -23098,6 +23098,7 @@ null,
 416030720,
 "task"
 ],
+"tests/test_gpu_training.py::test_two_gpus_repeat_and_resume_the_same_training_state": 0.0,
 "tests/test_gpu_unplaced_room.py::test_a_lora_start_keeping_its_base_compiles_in_the_room_its_admission_reads": [
 0.001,
 null,
@@ -45570,25 +45571,25 @@ null,
 "tests/test_release_parity.py::test_each_release_answers_as_its_own_engine[joint fla]": [
 0.28,
 null,
-6211354624,
+1494720512,
 "task"
 ],
 "tests/test_release_parity.py::test_each_release_answers_as_its_own_engine[joint joint]": [
 17.403,
 38.597,
-6211354624,
+1494720512,
 "task"
 ],
 "tests/test_release_parity.py::test_each_release_answers_as_its_own_engine[joint joint_head]": [
 4.709,
 3.193,
-6211354624,
+1494720512,
 "task"
 ],
 "tests/test_release_parity.py::test_each_release_answers_as_its_own_engine[joint joint_images]": [
 19.346,
 53.123,
-6211354624,
+1494720512,
 "task"
 ],
 "tests/test_release_parity.py::test_each_release_answers_as_its_own_engine[slot block head]": [
