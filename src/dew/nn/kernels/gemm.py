@@ -172,9 +172,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     `compute` rounds both operands before multiplication, passing tangents through unrounded.
     The input cotangent accumulates in fp32 before rounding to the input dtype.
     A traced `layer` selects matrices in place from stacked weights. Its gradient fills that layer
-    and is zero everywhere else.
-    `paired` supplies a second matrix of the same shape. Its accumulator is either a second output
-    or the second argument of `epilogue(acc, paired_acc, *sides)`.
+    and is zero everywhere else. `paired` supplies a second matrix of the same shape. Its accumulator is
+    either a second output or the second argument of `epilogue(acc, paired_acc, *sides)`.
     `gather` indexes rows of `lhs`. Row sides follow the gathered order. The reverse pass sums routes
     per token in FP32, after the prologue's rounding. `gathered` gives those routes as `[tokens, k]`.
     `scatter` permutes output rows. The pullback gathers through the same table.
@@ -249,10 +248,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         config = XlaConfig(transpose_rhs, precision, compute if straight else None, plain['dense'])
         lhs = lhs if gather is None else rows_gathered_wide(lhs, gather)
-        out = xla_mainloop(config, lhs if straight else lhs.astype(compute), rhs, group_sizes,
-                           before, prologue_arrays, prologue_axes, after, epilogue_arrays,
-                           epilogue_axes, dtypes, several, paired=paired, first=first,
-                           beside=beside, scatter=scatter)
+        out = xla_mainloop(config, lhs if straight else lhs.astype(compute), rhs, group_sizes, before,
+                           prologue_arrays, prologue_axes, after, epilogue_arrays, epilogue_axes, dtypes,
+                           several, paired=paired, first=first, beside=beside, scatter=scatter)
         return tuple(out[residuals:]) if residuals else out
 
     selected_value = _grouped_bound(value)

@@ -197,7 +197,8 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
     return wrapped, (*arrays, *extra_arrays), (*axes_of, *extra_axes)
 
 
-def lifted(prologue: tuple, epilogue: tuple, shape: tuple[int, int, int], read, accumulators: int) -> tuple:
+def lifted(prologue: tuple[Callable | None, tuple, tuple], epilogue: tuple[Callable | None, tuple, tuple],
+           shape: tuple[int, int, int], read, accumulators: int) -> tuple:
     """A GEMM's two hooks, each its function, its sides' arrays and their axes, with the arrays the functions
     close over made sides too (`lift_captured`): the prologue's over its tile of `read`, the epilogue's over
     its `accumulators`, for a product of `shape` rows, depth and width."""
