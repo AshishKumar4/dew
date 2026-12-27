@@ -260,11 +260,21 @@ def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct | np.ndarray) -> jax.Sh
 
 
 def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
-    """A kernel gradient of `as_groups(matrix)` in `matrix`'s own shape and Explicit placement."""
-    from ..sharding import holds_sum, placed_like
+    """A kernel gradient of `as_groups(matrix)` in `matrix`'s own shape and Explicit cotangent placement."""
+    from dew.mesh import explicit_placement
+
+    from ..sharding import placed_like
 
     if matrix.ndim == 2:
         shaped = jnp.squeeze(gradient, 0)
     else:
         shaped = gradient if matrix.ndim == 3 else gradient.reshape(matrix.shape)
-    return shaped if holds_sum(matrix) else placed_like(shaped, matrix)
+    ct_aval = jax.typeof(matrix).to_ct_aval()
+    target = explicit_placement(ct_aval)
+    if target is None:
+        return shaped
+    if target.spec.unreduced:
+        cur = explicit_placement(jax.typeof(shaped))
+        if cur is None or not (target.spec.unreduced <= cur.spec.unreduced):
+            return shaped
+    return placed_like(shaped, ct_aval)

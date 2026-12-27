@@ -184,17 +184,17 @@ def _xla_norm[T](implementation: str, call: Callable[..., T],
     return call(*operands)
 
 
-def _xla_bound_norm(implementation: str, portable: Callable, data: tuple, epsilon, scale):
+def _xla_bound_norm(implementation: str, portable: Callable, inputs: tuple, epsilon, scale):
     """Bind and dispatch an XLA norm keeping `scale` as the last operand (`derivatives.bind`'s
     parameter barrier) and keeping scalar `epsilon` static so base HLO and cache keys stay
     unchanged while passing traced/array `epsilon` before `scale` so `xla_passthrough` closes
     over no tracer."""
     if isinstance(epsilon, jax.Array | np.ndarray):
-        body, operands = portable, (*data, epsilon, scale)
+        body, operands = portable, (*inputs, epsilon, scale)
     else:
         def body(*args):
             return portable(*args[:-1], epsilon, args[-1])
-        operands = (*data, scale)
+        operands = (*inputs, scale)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=body),
                 Realization(body, launch=True))
     return _xla_norm(implementation, call, *operands)
@@ -270,8 +270,8 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     # The weight's gradient, a reduction over every row, through the rule (a launch of its meaning,
     # `derivatives.bind`): XLA otherwise put it off to the step's end, each layer's normalized rows held to it
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027).
-    data = (x, output) if injection is None else (x, output, injection)
-    return _xla_bound_norm(implementation, portable, data, epsilon, scale)
+    inputs = (x, output) if injection is None else (x, output, injection)
+    return _xla_bound_norm(implementation, portable, inputs, epsilon, scale)
 
 
 @rows_weighed_first

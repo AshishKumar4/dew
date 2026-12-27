@@ -201,26 +201,36 @@ def xla_contracted_dot(
     operands under forced `grouped_matmul="xla"`, runs the local dot inside `shard_map` with its
     non-manual output placement and emits `jax.lax.psum` outside `rime.xla_passthrough` so post51
     preserves composite identity on the local dot (row 20502)."""
-    from ..sharding import contracted_placement, explicit_placement, mapped_part
+    from dew.mesh import contracted_placement
+
+    from ..sharding import explicit_placement, mapped_part
     from . import selection
 
     forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == "xla"
     lhs, rhs, contracted_placed, summed = contracted_placement(
         lhs, rhs, dimension_numbers, separate_collectives=forced_xla)
     out_placed = contracted_placed if contracted_placed is not None else placed
+    keep_unreduced = (frozenset(placed.spec.unreduced) & set(summed)
+                      if placed is not None and summed else frozenset())
+    if keep_unreduced and out_placed is not None:
+        out_placed = jax.sharding.NamedSharding(
+            out_placed.mesh, out_placed.spec.update(unreduced=keep_unreduced))
     if forced_xla and summed and out_placed is not None:
         left, right = explicit_placement(jax.typeof(lhs)), explicit_placement(jax.typeof(rhs))
         if left is not None and right is not None:
+            reduce_axes = tuple(ax for ax in summed if ax not in keep_unreduced)
+
             def run_local(a: jax.Array, b: jax.Array) -> jax.Array:
                 local_out = jax.sharding.NamedSharding(
-                    jax.sharding.get_abstract_mesh(), out_placed.spec)
+                    jax.sharding.get_abstract_mesh(), out_placed.spec.update(unreduced=frozenset()))
                 return accumulated(
                     functools.partial(jax.lax.dot_general, dimension_numbers=dimension_numbers,
                                       precision=precision, out_sharding=local_out),
                     a, b, preferred_element_type=preferred_element_type)
 
             def partitioned(a: jax.Array, b: jax.Array) -> jax.Array:
-                return jax.lax.psum(_forced_xla_product(run_local, a, b), summed)
+                local = _forced_xla_product(run_local, a, b)
+                return jax.lax.psum(local, reduce_axes) if reduce_axes else local
 
             return jax.shard_map(
                 partitioned, mesh=out_placed.mesh,
