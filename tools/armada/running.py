@@ -137,17 +137,16 @@ def task(python: str, tests: list[str], split: str, out: Path, deadline: float, 
     # Every reuse found before any of them starts: a process may leave the checkout changed, and a later
     # key read after it would hash what it left (row 3924's review).
     reading = ci.run_keys.Reading()
-    found = [ci.unrun(python, files, public, site, cache, common, network=False, kept=held,
-                      deadline=deadline, reading=reading, afford=False)
-             for files, group, held in runs for site, public in [ci.split_site(group)]]
-    rows = [each for reused, _ in found for each in reused]
+    rows, pending = [], []
+    for files, group, held in runs:
+        site, public = ci.split_site(group)
+        reused, missing = ci.unrun(python, files, public, site, cache, common, network=False, kept=held,
+                                   reading=reading)
+        rows.extend(reused)
+        pending.append((group, missing))
     code, spent, written = 0, "", []
-    for index, ((_, group, held), (_, left_tests)) in enumerate(zip(runs, found, strict=True)):
-        # A kept row whose record was not found runs where its cold cost fits what is left now (`afforded`).
-        spare = deadline - (time.monotonic() - began)
-        stale_rows: list[dict] = []
-        if held:
-            left_tests, stale_rows = ci.afforded(python, left_tests, group, held, spare)
+    work = ci.afforded(python, pending, kept, reading, began + deadline)
+    for index, (group, left_tests, stale_rows) in enumerate(work):
         rows += stale_rows
         if not left_tests:
             continue
@@ -535,13 +534,11 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
 
 
 def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None, cache: str, common: str,
-          network: bool, kept: Mapping[str, tuple[str, str]] | None,
-          deadline: float, reading: "Reading | None" = None, afford: bool = True,
+          network: bool, kept: Mapping[str, tuple[str, str]] | None = None, reading: "Reading | None" = None,
           publish_by: float | None = None, held_class: str | None = None) -> tuple[list[dict], list[str]]:
-    """`tested`'s rows it need not run (reused, no site's map task; kept, `afforded` where `afford`), and
+    """`tested`'s rows it need not run (reused, no site's map task), and
     the tests it must, from `reading`; a reused row named the commit's, its writes within `publish_by` where
     one is given (`tested`)."""
-    began = time.monotonic()
     named: dict[str, tuple[str, str]] = {}
     # A check-1 site's judge or map task reuses no row of its own: its draws are judged afresh beside
     # them. Only a judge row its plan kept whole (`kept`: found green at its key, every draw's inputs
@@ -551,9 +548,6 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
                                 inline=bool(site and site["inline"]),
                                 held_class=held_class, until=publish_by))
     tests = [name for name in tests if ci.row(python, name, group) not in {found["name"] for found in rows}]
-    if kept and afford:
-        tests, stale_rows = ci.afforded(python, tests, group, kept, deadline - (time.monotonic() - began))
-        rows += stale_rows
     # Reused rows publish through the result outbox only where the run keeps records.
     if os.environ.get("DEW_XLA_CACHE_TOKEN") and os.environ.get(ci.RECORDS) != "off":
         for found in rows:
@@ -788,7 +782,7 @@ def row_tests(name: str, own: list[ET.Element],
 
 def tested(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str, grace: float,
            common: str, environ: Mapping[str, str], coverage: Path | None = None,
-           network: bool = False, kept: Mapping[str, tuple[str, str]] | None = None, recorded: bool = True,
+           network: bool = False, recorded: bool = True,
            variant: str = "", written: list[set[str]] | None = None, recycle_at: int | None = None,
            publish_by: float | None = None, held_class: str | None = None,
            on_local_verdict: Callable[[], None] | None = None) -> int:
@@ -804,7 +798,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     ends = began + deadline  # The task's one end: its reuse's lookups, its epochs and its pytest within it.
     site, group = ci.split_site(ci.varied(split, variant))
     recycle_at = None if site is not None else recycle_at  # A site's task: one test, its draws its artifacts.
-    rows, tests = ci.unrun(python, tests, group, site, cache, common, network, kept, deadline,
+    rows, tests = ci.unrun(python, tests, group, site, cache, common, network,
                            publish_by=publish_by, held_class=held_class)
     if not tests:
         _emit_verdict(out, rows, on_local_verdict)

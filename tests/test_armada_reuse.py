@@ -298,9 +298,8 @@ def test_a_row_green_on_a_runner_class_ci_lands_on_is_reused_where_no_class_is_p
 
 def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest_stale_not_run(
         ci, tmp_path, monkeypatch, cache_worker):
-    """A kept task whose kept groups' green runs it cannot read runs each only where its recorded seconds fit
-    what is left of its deadline: every other is said stale, not run (ci.py's `STALE`), never a deadline red;
-    groups that fit run and pass."""
+    """Misses fit both a task's cold budget together and its remaining deadline individually.
+    A larger set replays in parallel while the hits stay green."""
     verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     _, _, seen = cache_worker
     names = "cde"
@@ -320,10 +319,16 @@ def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest
         assert graded_exit(code, rows)
         return [(row["name"], row["exitCode"], row.get("kind")) for row in rows]
 
-    assert kept_task(250.0, 60) == [(f"3.12:tests/test_c.py#{index}/3", 1, ci.STALE) for index in (1, 2, 3)]
+    stale = [(f"3.12:tests/test_c.py#{index}/3", 1, ci.STALE) for index in (1, 2, 3)]
+    assert kept_task(100.0, 60) == stale
+    assert kept_task(ci.planning.wall_budget() / 2, int(ci.session.DEADLINE)) == stale
     assert not any((tmp_path / f"runs-{name}").exists() for name in names)
     assert any("tests/test_c.py/1-of-3" in path for path in seen)
-    assert kept_task(0.5, 600) == [(f"3.12:tests/test_c.py#{index}/3", 0, None) for index in (1, 2, 3)]
+    # A hit in the same bundle takes no cold budget. The two remaining misses fit exactly.
+    assert ci.task("3.12", groups.split()[:1], "", verdict, 600) == 0
+    assert kept_task(ci.planning.wall_budget() / 2, 600) == [
+        (f"3.12:tests/test_c.py#{index}/3", 0, None) for index in (1, 2, 3)]
+    assert sum("cached" in row for row in json.loads(verdict.read_text())["rows"]) == 1
     assert all((tmp_path / f"runs-{name}").exists() for name in names)
     # A test the record lacks keys with its group: failing it runs red; passing, it runs once then is kept.
     source = (test_c := tmp_path / "tests/test_c.py").read_text()
