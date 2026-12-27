@@ -65,7 +65,7 @@ from ..programs import holes
 from ..protocols import fixed_remat
 from ..scoped import applied_in_scope, with_rngs
 from ..sharding import explicit_placement
-from .loop_stopping import eval_avals, sown_switch
+from .loop_stopping import converted_with_avals, sown_switch
 from .spanned import in_recomputed, offloads, recomputed_pass
 
 
@@ -650,8 +650,7 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
         row_0 = None if rows is None else jax.tree.map(lambda leaf: leaf[0], rows)
         base_sample = (active_params, static_params, others, rng_0, x, bank, buffers, row_0, steps[0], cut,
                        op_arrays)
-        fwd_prog, hoist_fwd = jax.closure_convert(fwd_fn, *base_sample)
-        _, sown_avals, extra_avals = eval_avals(fwd_prog, *base_sample, *hoist_fwd)
+        fwd_prog, hoist_fwd, (_, sown_avals, extra_avals) = converted_with_avals(fwd_fn, *base_sample)
         plain_prog, hoist_plain = jax.closure_convert(plain_fn, *base_sample)
         replay_prog, hoist_rep = jax.closure_convert(
             replay_fn, *base_sample, _window_offsets(bank).endpoints, extra_avals)

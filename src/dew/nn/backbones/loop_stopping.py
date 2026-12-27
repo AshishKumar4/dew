@@ -1151,19 +1151,32 @@ def _shaped_like(value, shape):
     return jax.tree.map(zero_like, shape)
 
 
-def eval_avals(fn: Callable, *args):
-    """Abstract outputs of `fn(*args)` as `ShapeDtypeStruct`s, preserving Explicit `sharding` on mixed
-    Auto/Explicit meshes (where `jax.eval_shape` drops sharding whenever any axis is Auto) and Manual
-    varying axes (`manual_axis_type`)."""
+def _output_spec(aval):
+    """Keep Explicit sharding on mixed Auto/Explicit meshes and variation over Manual axes."""
     from jax.core import ShapedArray
 
+    if isinstance(aval, ShapedArray):
+        return jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat)
+    return aval
+
+
+def eval_avals(fn: Callable, *args):
+    """The abstract output tree of `fn(*args)` with its full placement."""
     closed, out_shape = jax.make_jaxpr(fn, return_shape=True)(*args)
-    structs = [
-        jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat)
-        if isinstance(aval, ShapedArray) else aval
-        for aval in closed.out_avals
-    ]
-    return jax.tree.unflatten(jax.tree.structure(out_shape), structs)
+    return jax.tree.unflatten(jax.tree.structure(out_shape), map(_output_spec, closed.out_avals))
+
+
+def converted_with_avals(fn: Callable, *args):
+    """Return JAX's closure conversion and the output specs from that same trace."""
+    outputs: list = []
+
+    def traced(*operands):
+        values = fn(*operands)
+        outputs.append(jax.tree.map(lambda value: _output_spec(jax.typeof(value)), values))
+        return values
+
+    converted, hoisted = jax.closure_convert(traced, *args)
+    return converted, hoisted, outputs[0]
 
 
 def traced_once(stepped: Callable, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:

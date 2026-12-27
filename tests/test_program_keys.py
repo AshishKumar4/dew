@@ -7,8 +7,9 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
-from dew import _keys
+from dew import _keys, _stated
 
 
 def test_like_bodies_reading_and_writing_refs_digest_alike():
@@ -43,6 +44,29 @@ def test_closed_programs_are_one_program_by_their_captured_constants_bits_and_li
     live, other = jnp.zeros((4, 8), jnp.float32), jnp.zeros((4, 8), jnp.float32)
     assert _keys.same_closed_program(nested(live), nested(live))
     assert not _keys.same_closed_program(nested(live), nested(other))
+
+
+def test_a_plain_key_probe_does_not_cache_a_partial_digest_of_a_callback():
+    """A nested callback needs its local identity. The full digest must still see the work after it."""
+    seen = []
+
+    @jax.jit
+    def observed(value):
+        jax.debug.callback(seen.append, value)
+        return value
+
+    def traced(factor):
+        return jax.make_jaxpr(lambda value: observed(value) * factor)(1.0)
+
+    first, second = traced(2), traced(3)
+    with pytest.raises(_stated.Unestablished):
+        _stated.stated(first, "a program with a callback")
+    digest, identities = _keys.jaxpr_digest(first)
+    assert identities and digest != _keys.jaxpr_digest(second)[0]
+    with pytest.raises(_stated.Unestablished):
+        _stated.stated(first, "the program after a full digest")
+    pure = jax.make_jaxpr(lambda value: value * 2)(1.0)
+    assert _keys.stated_program(pure) == _keys.parameter_key(pure)
 
 
 def test_a_partition_spec_with_unreduced_axes_keys_apart_from_one_without():

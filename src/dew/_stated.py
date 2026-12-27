@@ -670,6 +670,12 @@ def _library_value(cur, cur_at: str, entry: _Entry
         parts = (cur.__reduce__()[1] if isinstance(cur, jax.sharding.NamedSharding)
                  else (cur.axis_names, cur.axis_types, cur.devices.shape, *cur.devices.flat))
         return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in (type(cur), *parts)])
+    if isinstance(cur, jax.extend.core.Jaxpr):
+        try:
+            body = _keys.stated_program(cur)
+        except _keys.Unstated as error:
+            raise Unestablished(f"{cur_at}: {error}") from error
+        return _rime.StatedLeaf(_NK.NATIVE, _plain_check(body, cur_at))
     key = _keys.parameter_key(cur)
     if isinstance(key, tuple) and key[0] != "object":
         return _rime.StatedLeaf(_NK.NATIVE, _plain_check(key, cur_at))

@@ -1292,7 +1292,9 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     # A held span's pullbacks by their identity; any other stated by its content, as any value is: by its
     # identity, a pullback of its own trace alone would key the span afresh at each call, traced in a
     # recording of its own, its launches lowered again (two Mamba layers' scans).
-    pullbacks = tuple(program for program in _pullbacks(function, structure) if program in _HELD_PULLBACKS)
+    # A program that has saved no pullbacks need not walk the span's trees looking for them.
+    pullbacks = (tuple(program for program in _pullbacks(function, structure) if program in _HELD_PULLBACKS)
+                 if _HELD_PULLBACKS else ())
     known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
     try:
         statement = stated(function, f"a marked span of {type(kind).__name__}", known)
