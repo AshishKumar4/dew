@@ -379,10 +379,10 @@ def cells_of(check, generation: str | None = None, *, native: Callable[..., Mapp
         at_run = next((mark.kwargs["reason"] for mark in marks if mark.name == "compiles_at_run"), None)
         # A parameter can need a specific GPU even when the rest of its grid does not.
         pins = [gpu for mark in marks if mark.name == "generations" for gpu in mark.args]
-        for target in pins or [under]:
-            cells.append(Cell(f"{name}: {label}" if label else name, run, target,
-                              native=dict(native(**given)) if native else {},
-                              fault=fault(**given) if fault else None, at_run=at_run, required=bool(pins)))
+        cells.extend(Cell(f"{name}: {label}" if label else name, run, target,
+                          native=dict(native(**given)) if native else {},
+                          fault=fault(**given) if fault else None, at_run=at_run, required=bool(pins))
+                     for target in pins or [under])
     return cells
 
 

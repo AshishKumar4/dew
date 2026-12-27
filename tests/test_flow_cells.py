@@ -100,7 +100,8 @@ def test_the_library_attention_parts_run_packed_and_wide_heads_on_hopper(monkeyp
         seen.add((axes["check"], axes.get("implementation"), axes.get("width") or axes.get("head_dim")))
 
     monkeypatch.setattr(generation_support, "here", lambda: "sm90")
-    parts = [gpu_flow.parted(attention._fused_cells(), part, attention.FUSED_PARTS)
+    cells = attention._fused_cells()
+    parts = [gpu_flow.parted(cells, part, attention.FUSED_PARTS)
              for part in range(attention.FUSED_PARTS)]
     runs = [dataclasses.replace(cell, run=lambda cell=cell: exercise(cell))
             for part in parts for cell in part if cell.generation is not None]
