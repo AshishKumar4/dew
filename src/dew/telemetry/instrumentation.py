@@ -645,6 +645,36 @@ class HloInstruction:
     arrays: tuple[str, ...] = ()
     """A collective's or a custom call's result, each array's element type, as `shapes` holds its
     dimensions: a cuBLAS call's `s8` workspace beside its product."""
+    family: str | None = None
+    """A native Rime launch's operation family, decoded from its installed kernel plan."""
+    arithmetic: str | None = None
+    """Product arithmetic issued by the kernel, where its plan or typed operands establish it."""
+    model_flops: float | None = None
+    """Model work of one invocation, excluding recomputation. None for unsized or bounded work."""
+
+
+def _issue(op: _Instruction, elements: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """Identify the product actually issued. A quantized weight can be decoded before multiplication."""
+    if op.target == _RIME_KERNEL:
+        import rime
+
+        try:
+            config = json.loads(op.config or "{}")
+        except json.JSONDecodeError:
+            # A truncated profile has no trustworthy plan. Keep the launch explicitly unpriced.
+            return "rime", None
+        call = config.get("custom_call_backend_config") if isinstance(config, dict) else None
+        attrs = call.get("attributes") if isinstance(call, dict) else None
+        plan = rime.describe_custom_call_attributes(attrs) if isinstance(attrs, str) else None
+        return ("rime", None) if plan is None else (plan["family"], plan["arithmetic"])
+    if op.op not in ("dot", "convolution") and not (
+            op.target and custom_call_kind(op.target) in ("gemm", "convolution", "attention")):
+        return None, None
+    # A library product's result and workspace types do not determine its input precision.
+    # In particular an f32 input alone says nothing about TF32 versus IEEE multiplication.
+    types = {"bf16": "bf16", "f16": "fp16", "f8e4m3fn": "fp8", "f8e5m2": "fp8"}
+    modes = {types.get(elements.get(name, "")) for name in op.operands[:2]}
+    return None, modes.pop() if len(op.operands) >= 2 and len(modes) == 1 else None
 
 
 class Reported(NamedTuple):
@@ -715,13 +745,16 @@ def hlo_instructions(source: str | Iterable[str] | bytes | hlo.Module | jax.stag
             ops = called[0][0] if len(called) == 1 else frozenset().union(*(each for each, _, _ in called))
             names = frozenset(instruction.traced).union(*(each for _, each, _ in called))
             reads = frozenset().union(*(parameters(computation, each) for each in instruction.operands))
-            flops = _summed([_hardware(_instruction_flops(instruction, computation.shapes)),
-                             *(each for _, _, each in called)])
+            work = _instruction_flops(instruction, computation.shapes)
+            flops = _summed([_hardware(work), *(each for _, _, each in called)])
+            family, arithmetic = _issue(instruction, computation.elements)
+            model = None if work is None or work.bounded or called else (
+                0.0 if instruction.recomputed else work.model)
             found[name] = HloInstruction(instruction.op, instruction.target,
                                          tuple(instruction.operands), ops, instruction.recomputed, names,
                                          reads, flops, weights.get(called_as, 0.0), instruction.buffers,
                                          instruction.shapes, instruction.groups, computation.elements[name],
-                                         instruction.dims, instruction.arrays)
+                                         instruction.dims, instruction.arrays, family, arithmetic, model)
     computations.clear()
     return found
 

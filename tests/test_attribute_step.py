@@ -218,6 +218,15 @@ def test_the_peak_is_dews_dense_bf16_figure_for_a_named_device(tmp_path):
             time["gemm_lost_ms"], time["gemm_fraction_of_peak"]) == (None, None, None, None, None)
     assert time["device_busy_ms_per_step"] == 1.0
 
+    # The original BF16 utilization also holds under mixed accounting when both inputs are known.
+    captured(tmp_path, [("15", "custom-call", "custom-call.1589", GEMM, "", "1", 1000.0, "")])
+    work = 2 * 1024 * 4096 * 3584
+    config = {"gemm_backend_config": {"dot_dimension_numbers": {"lhs_contracting_dimensions": ["1"]}}}
+    module = MODULE.replace('custom_call_target="__cublas$lt$matmul"',
+                            'custom_call_target="__cublas$lt$matmul", backend_config=' + json.dumps(config))
+    time = attributed(tmp_path, module, entry={**BENCHMARK, "model_flops_per_step": work})
+    assert time["mfu_mixed_of_device_time"] == time["mfu_bf16_of_device_time"] == round(work / 5e11, 4)
+
 
 @RIME_LAUNCHES
 def test_a_step_with_native_scaled_products_charges_each_issues_own_peak(tmp_path):
