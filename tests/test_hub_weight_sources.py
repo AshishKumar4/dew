@@ -139,8 +139,7 @@ def test_a_gguf_headers_shapes_are_its_tensors(tmp_path, monkeypatch):
         with monkeypatch.context() as undecoded:
             undecoded.setattr(gguf, "dequantize", None)
             stated = stated_by(path)
-        if sys.platform == "linux":
-            assert "header.gguf" not in Path("/proc/self/maps").read_text()
+        assert "header.gguf" not in Path("/proc/self/maps").read_text()
         shapes, loaded = ({name: (held.shape, held.dtype) for name, held in tree.items()}
                           for tree in (stated, values_of(path)))
         assert shapes == loaded and (".experts.1." in "".join(shapes)) == moe

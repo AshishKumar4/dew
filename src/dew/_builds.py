@@ -241,9 +241,8 @@ def gnu_build_id_from_notes(note_payload: bytes, *, align: int = 4) -> str | Non
 def _elf_build_id_for_address(address: int) -> str | None:
     """In-memory ELF GNU build-id of the shared object owning `address`, via `dladdr` + `dl_iterate_phdr`."""
     import ctypes
-    import sys
 
-    if sys.platform != "linux" or ctypes.sizeof(ctypes.c_void_p) != 8 or not address:
+    if not address:
         return None
 
     class _DlInfo(ctypes.Structure):
