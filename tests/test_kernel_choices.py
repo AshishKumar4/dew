@@ -446,7 +446,8 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     assert any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(override_mod))
 
     # Multi-device Explicit mesh preserves both call-scoped XLA choice and shard-local lowering
-    # with zero cross-device collectives.
+    # with zero cross-device collectives, and separates Explicit TP contraction reductions outside
+    # `rime.xla_passthrough` so `P(None, 'tp') @ P('tp', None)` stays on XLA too (row 20502).
     from jax.sharding import AxisType
     from sharded import collective_axes
 
@@ -461,3 +462,103 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     (exp_mod,) = hlo.compiled_modules(exp_compiled)
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
     assert not collective_axes(exp_compiled, exp_mesh), collective_axes(exp_compiled, exp_mesh)
+
+    tp_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("tp",),
+                   axis_types=(AxisType.Explicit,))
+    x_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(tp_mesh, PartitionSpec(None, "tp")))
+    w_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(tp_mesh, PartitionSpec("tp", None)))
+    with generation.assumed("sm103"), jax.set_mesh(tp_mesh):
+        tp_compiled = jax.jit(inner_xla_only).lower(x_tp, w_tp).compile()
+        tp_grad_compiled = jax.jit(jax.grad(inner_xla_grad, argnums=(0, 1))).lower(x_tp, w_tp).compile()
+    for compiled in (tp_compiled, tp_grad_compiled):
+        (tp_mod,) = hlo.compiled_modules(compiled)
+        assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(tp_mod))
+    assert collective_axes(tp_compiled, tp_mesh) == {("all-reduce", ("tp",))}
+
+
+def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
+    """Covers rows 20504, 20505, and 20506:
+    - Operand-sharded `compile_only_gpus('sm103')` direct `jax.jit` (with no ambient `assumed()` /
+      `compiling_for`) still protects call-scoped XLA ops, while CPU lowering stays composite-free.
+    - Effective Stage 5 pass exclusions enter `compiling.option_key`, `options.program_digest`, and
+      `CompiledOnce.key` so `options.taking` never replays an unforced `__rime$kernel` executable
+      under `kernels.use(grouped_matmul='xla')`.
+    - Dynamic traced `eps` on `norms.residual_rmsnorm`, `unweighted_rmsnorm`, `stream_rms_normalized`,
+      and `gated_rms_normalized` under XLA passthrough lowers and compiles without `UnexpectedTracerError`."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.nn import norms
+    from dew.nn.kernels import compiling, gemm, lowered as lowered_mod, options
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    whole = NamedSharding(mesh, PartitionSpec())
+    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
+    s = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=whole)
+    eps_sds = jax.ShapeDtypeStruct((), jnp.float32, sharding=whole)
+
+    def inner_xla(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
+
+    # Row 20504: no `assumed()` or `compiling_for` — target comes strictly from operand sharding.
+    op_compiled = jax.jit(inner_xla).lower(x, x).compile()
+    (op_mod,) = hlo.compiled_modules(op_compiled)
+    assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(op_mod))
+
+    # Plain CPU lowering stays composite-free.
+    cpu_x = jax.ShapeDtypeStruct((16, 16), jnp.bfloat16)
+    cpu_lowered = jax.jit(inner_xla).lower(cpu_x, cpu_x)
+    assert "stablehlo.composite" not in lowered_mod.operations(cpu_lowered)
+
+    # Row 20505: ambient `kernels.use(...="xla")` changes `option_key`, `program_digest`, and
+    # `CompiledOnce.key` so `options.taking` never replays an unforced `__rime$kernel` executable.
+    with compiling_for("sm103", mesh):
+        dot_prog = options.program(lambda a, b: a @ b)
+        dot_lowered = jax.jit(lambda a, b: a @ b).lower(x, x)
+        unforced_key = compiling.option_key(dot_lowered, None)
+        unforced_digest = options.program_digest(dot_lowered, None)
+        unforced_once = compiling.CompiledOnce.key(dot_lowered, None)
+        unforced_exe = dot_prog.compiled(x, x)
+        with kernels.use(grouped_matmul="xla"):
+            forced_key = compiling.option_key(dot_lowered, None)
+            forced_digest = options.program_digest(dot_lowered, None)
+            forced_once = compiling.CompiledOnce.key(dot_lowered, None)
+            with options.taking({unforced_digest: lambda: unforced_exe}):
+                taken_exe = dot_prog.compiled(x, x)
+    assert forced_key != unforced_key
+    assert forced_digest != unforced_digest
+    assert forced_once != unforced_once
+    assert any(op.custom_call_target == "__rime$kernel"
+               for op in hlo.instructions(hlo.compiled_modules(unforced_exe)[0]))
+    assert not any(op.custom_call_target == "__rime$kernel"
+                   for op in hlo.instructions(hlo.compiled_modules(taken_exe)[0]))
+
+    # Row 20506: traced `eps` across `residual_rmsnorm`, `unweighted_rmsnorm`, `stream_rms_normalized`,
+    # and `gated_rms_normalized` lowers and compiles cleanly on CUDA without `UnexpectedTracerError`.
+    def gated_xla(a, g, sc, eps):
+        return norms.gated_rms_normalized(a, g, sc, eps, jnp.bfloat16, "silu", implementation="xla")
+
+    def stream_xla(a, sc, eps):
+        return norms.stream_rms_normalized(a, None, sc, eps, jnp.bfloat16, scale_offset=False,
+                                           scale_after_cast=False, fp32_statistics=True,
+                                           implementation="xla")
+
+    with compiling_for("sm103", mesh):
+        norm_compiled = {
+            "residual": jax.jit(norms.residual_rmsnorm).lower(x, eps_sds).compile(),
+            "unweighted": jax.jit(
+                lambda a, e: norms.unweighted_rmsnorm(a, e, implementation="xla")
+            ).lower(x, eps_sds).compile(),
+            "stream": jax.jit(stream_xla).lower(x, s, eps_sds).compile(),
+            "gated": jax.jit(gated_xla).lower(x, x, s, eps_sds).compile(),
+        }
+    for name, compiled in norm_compiled.items():
+        (nmod,) = hlo.compiled_modules(compiled)
+        assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(nmod)), name

@@ -510,6 +510,7 @@ class Compiling:
     attempt: Future
     offline: bool
     policy: tuple
+    options_key: str = ""
     taken: threading.Event = dataclasses.field(default_factory=threading.Event, compare=False)
     refused: tuple | None = None
     """The launches refused as its trace traced (`refusals.refusal_snapshot`), a Dew program's; None for
@@ -549,10 +550,12 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
     offline = compiling.offline(compiling.devices_of(lowered) or ())
     policy = compiler_policy(compiling.overrides(lowered, None))
+    options_key = compiling.option_key(lowered, None)
     if (ahead := taken(lowered, program.options if isinstance(program, OuterProgram) else None)) is not None:
         attempt.set_running_or_notify_cancel()
         attempt.set_result(compiling.Attempt(ahead()))
-        return Compiling(program, abstract, lowered, attempt, offline, policy, refused=refused, reads=reads)
+        return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
+                         refused=refused, reads=reads)
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
 
@@ -582,7 +585,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     thread = threading.Thread(target=attempted, name="dew-compile-ahead", daemon=True)
     withdraw = finish_at_exit(thread, said)
     thread.start()
-    return Compiling(program, abstract, lowered, attempt, offline, policy, refused=refused, reads=reads)
+    return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
+                     refused=refused, reads=reads)
 
 
 _ATTEMPTING: contextvars.ContextVar[Compiling | None] = _cache.untraced(
@@ -1687,6 +1691,7 @@ class OuterProgram:
         first = None
         if (begun is not None and begun.offline == compiling.offline(compiling.devices_of(lowered) or ())
                 and begun.policy == compiler_policy(compiling.overrides(begun.lowered, None))
+                and begun.options_key == compiling.option_key(lowered, None)
                 and (lowered is begun.lowered or compiling.CompiledOnce.key(begun.lowered, None)
                      == compiling.CompiledOnce.key(lowered, None))):
             first = begun.attempt.result()

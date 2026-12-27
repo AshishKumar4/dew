@@ -348,12 +348,18 @@ def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
 
 def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> dict:
     """XLA receives the jit's options followed by the compile's, last value per key
-    (pxla.MeshComputation.compile). A lowered module alone omits the jit's options."""
+    (pxla.MeshComputation.compile), plus any ambient Rime XLA:GPU pass exclusions active on GPU
+    targets (`options.rime_passes_disabled`). A lowered module alone omits both."""
     from jax._src.interpreters import pxla
 
+    from dew.nn.kernels import options as kernel_options
+
     lowering = lowered._lowering
-    embedded = lowering._compiler_options_kvs if isinstance(lowering, pxla.MeshComputation) else ()
-    return {**dict(embedded), **(options or {})}
+    embedded = dict(lowering._compiler_options_kvs) if isinstance(lowering, pxla.MeshComputation) else {}
+    values = kernel_options.merged(embedded, options)
+    if target_devices(lowered) is not None and (disabled := kernel_options.rime_passes_disabled()) is not None:
+        values = kernel_options.without_pass(values, disabled)
+    return values
 
 
 def option_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> str:
@@ -762,10 +768,11 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
         return options
     from dew.nn.kernels import options as kernel_options
 
-    if (disabled := kernel_options.rime_passes_disabled()) is not None:
-        embedded = overrides(lowered, None).get(kernel_options.DISABLED_PASSES)
-        base = {kernel_options.DISABLED_PASSES: embedded} if isinstance(embedded, str) and embedded else None
-        options = kernel_options.without_pass(kernel_options.merged(base, options), disabled)
+    if kernel_options.rime_passes_disabled() is not None:
+        options = {
+            **(options or {}),
+            kernel_options.DISABLED_PASSES: overrides(lowered, options)[kernel_options.DISABLED_PASSES],
+        }
     if xla_flag(CUDNN_DEVICELESS) is None:
         options = {**(options or {}), CUDNN_DEVICELESS: CUDNN_DEVICELESS_WHERE_NONE}
     device = next(iter(devices))
