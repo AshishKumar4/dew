@@ -366,18 +366,35 @@ def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
                     and call.signature[0][1] == call.signature[0][2]]
     assert paired_calls, kernel_calls(lowered)
 
-    def fused_run(r, g, u, d):
-        with generation.assumed(generation_name, interpreted=True), generation.chosen(gated_mlp="fused"):
-            return fused_products(r, (g, u, d), activation, limit=limit)
+    def draw_layer(seed):
+        rng = np.random.default_rng(seed)
+        arr = jax.tree.map(lambda s: jnp.asarray(rng.standard_normal(s.shape) * 0.1, s.dtype), params)
+        inp = jnp.asarray(rng.standard_normal(x.shape) * 0.1, x.dtype)
+        cot = jnp.asarray(rng.standard_normal(x.shape) * 0.1, x.dtype)
+        return arr, inp, cot
 
-    def apart_run(r, g, u, d):
+    def fused_run(p, inp):
+        with (generation.assumed(generation_name, interpreted=True),
+              generation.chosen(gated_mlp="fused", grouped_matmul="rime"),
+              generation.routes() as run_routes):
+            out = layer.apply(p, inp)
+        assert ("gated_mlp", "fused") in {(r.choice.value, r.kernel) for r in run_routes}, run_routes
+        return out
+
+    def apart_run(p, inp):
         with (generation.assumed(generation_name, interpreted=True),
               generation.chosen(gated_mlp="apart", swiglu="xla")):
-            return _apart(activation, limit)(r, g, u, d)
+            return layer.apply(p, inp)
 
-    assert_as_exact(with_gradients(fused_run), jax.jit(with_gradients(apart_run)), _draw,
-                    f"fused {activation} limit={limit}", seeds=SEEDS,
-                    truth_fn=with_gradients(_apart(activation, limit, truth=True)))
+    truth_layer = layer.clone(dtype=jnp.float64)
+
+    def truth_run(p, inp):
+        p64 = jax.tree.map(lambda v: jnp.asarray(v, jnp.float64), p)
+        return truth_layer.apply(p64, jnp.asarray(inp, jnp.float64))
+
+    assert_as_exact(with_gradients(fused_run), jax.jit(with_gradients(apart_run)), draw_layer,
+                    f"fused {activation} limit={limit} bias={bias}", seeds=SEEDS,
+                    truth_fn=with_gradients(truth_run))
 
 
 

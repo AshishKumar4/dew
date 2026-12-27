@@ -37,11 +37,13 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
     into one takes them, where the hook may be called at the folded rows: none, or one its maker declares
     row- and column-local (`ColumnLocal(rows_local=True)`). Unbatched column-only sides stay shared; mapped
     column-only sides become `'groups'`-leading sides when `grouped` (`rhs` is batched)."""
-    from .hooks import ColumnLocal
+    from .hooks import ColumnLocal, StatedEpilogue, StatedPrologue
 
     if hook is None:
         return arrays, axes_of
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
+    if isinstance(source, (StatedEpilogue, StatedPrologue)):
+        source = source.fn
     if not (isinstance(source, ColumnLocal) and source.rows_local):
         return None
     folded, folded_axes = [], []
@@ -52,8 +54,14 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
             if mapped:
                 if not grouped:
                     return None
-                folded.append(array)
-                folded_axes.append(('groups', *axes))
+                if axes and axes[0] is None:
+                    if array.shape[1] != 1:
+                        return None
+                    folded.append(array[:, 0])
+                    folded_axes.append(('groups', *axes[1:]))
+                else:
+                    folded.append(array)
+                    folded_axes.append(('groups', *axes))
                 continue
             folded.append(array)
             folded_axes.append(tuple(axes))
@@ -126,9 +134,19 @@ def _each_element(one: Callable, mapped: list, fixed: list):
     return local(mapped, fixed)
 
 
+def _unfold_output(y: jax.Array, form, axis_size: int, rows_each: int) -> jax.Array:
+    """Restore the batch axis of a folded GEMM output according to its declared form."""
+    from . import quantized
+
+    if form is not None and quantized._form(form).transposed:
+        return jnp.moveaxis(y.reshape(*y.shape[:-1], axis_size, rows_each), -2, 0)
+    return y.reshape(axis_size, rows_each, *y.shape[1:])
+
+
 def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,
                  hooks: tuple = (None, (), None, ()), named: bool = False,
-                 required: bool = False, native_batched: Callable | None = None) -> Callable:
+                 required: bool = False, native_batched: Callable | None = None,
+                 out_forms: tuple | None = None) -> Callable:
     """Wrap `_gemm`'s dispatched call with `custom_vmap` so a dense `vmap` runs native `rime.batched_gemm`
     (`native_batched`) or folds into one dense or grouped GEMM launch (row 6104) where its `hooks` (prologue
     and its sides' axes, epilogue and its sides' axes) may be called at the folded rows (`_folded_hook`); any
@@ -143,14 +161,14 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
         settled = derivatives.settled_through(dispatch_fn, args)
         return _with_committed(_vmapped_gemm(settled, run_gemm, portable_fn, dense=dense, hooks=hooks,
                                              named=named, required=required,
-                                             native_batched=native_batched), *args)
+                                             native_batched=native_batched, out_forms=out_forms), *args)
 
     return called
 
 
 def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,
                   hooks: tuple, named: bool, required: bool,
-                  native_batched: Callable | None = None) -> Callable:
+                  native_batched: Callable | None = None, out_forms: tuple | None = None) -> Callable:
     """`batched_gemm`'s `custom_vmap` of `dispatch_fn` and its batching rule."""
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
     @jax.custom_batching.custom_vmap
@@ -199,7 +217,15 @@ def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callab
                 flat_out = run_gemm(lhs_flat, rhs_in, sizes_in, before_arrs, after_arrs,
                                     dense=not batched_w, prologue_axes=before_ax, epilogue_axes=after_ax,
                                     paired=paired_in)
-                batched_out = jax.tree.map(lambda y: y.reshape(axis_size, rows_each, *y.shape[1:]), flat_out)
+                if isinstance(flat_out, tuple):
+                    forms = out_forms if out_forms is not None else (None,) * len(flat_out)
+                    batched_out = tuple(
+                        _unfold_output(y, form, axis_size, rows_each)
+                        for y, form in zip(flat_out, forms, strict=True)
+                    )
+                else:
+                    form0 = out_forms[0] if out_forms else None
+                    batched_out = _unfold_output(flat_out, form0, axis_size, rows_each)
                 return batched_out, jax.tree.map(lambda _: True, batched_out)
         return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched,
                               named=named or required, dense=dense)
@@ -246,13 +272,13 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
             before = _folded_hook(hook, prologue_arrays, hook_axes, tuple(pro_b), axis_size, rows_each,
                                   grouped=True)
             if before is not None:
-                before_arrs, _ = before
+                before_arrs, before_ax = before
                 lhs_flat = _broadcast_rows(lhs, axis_size, rows_each, bool(lhs_b))
                 rhs_flat = _broadcast_rows(rhs, axis_size, rows_each, bool(rhs_b))
                 sizes_in = np.full((axis_size,), rows_each, np.int32)
                 after = _folded_sides(epilogue_arrays, epilogue_axes, tuple(epilogue_b))
                 return run_gemm_t(lhs_flat, rhs_flat, sizes_in, before_arrs, after,
-                                  dense=False)[:, None, :, :], True
+                                  dense=False, prologue_axes=before_ax)[:, None, :, :], True
         return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched,
                               named=required, dense=dense)
 

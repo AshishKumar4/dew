@@ -70,7 +70,14 @@ def _drawing(dtype):
     return draw
 
 
-CASES: tuple[tuple[str, ...], ...] = ()
+CASES: tuple[tuple[str, ...], ...] = (
+    ("sm90", "swiglu", "none", "bfloat16", "fused"),
+    ("sm90", "geglu", "clamped", "float16", "fused"),
+    ("sm100", "swiglu", "clamped", "float16", "fused"),
+    ("sm100", "geglu", "none", "bfloat16", "fused"),
+    ("sm90", "swiglu", "none", "float16", "fused"),
+    ("sm100", "geglu", "clamped", "bfloat16", "fused"),
+)
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("gated_mlp")`, regenerated where the axes or the route's support change)."""
 

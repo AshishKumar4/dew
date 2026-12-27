@@ -135,13 +135,16 @@ def _drawn(case: GroupedCase) -> bool:
         bool(_cache.EXPERT_WIRE.value) and case.kind.made is Made.INPUT_GRADIENT)
 
 
-def _rime_gemv(case: GroupedCase) -> bool:
-    """A single-row draw (`rows == 1`) by one plain 16-bit matrix lying depth-contiguous (`trans_rhs`), no
-    hook on either side: Rime's decode GEMV (`rime.splitk_gemv`) streams the matrix once with zero tensor-core
-    row padding, while multi-row draws (`rows >= 2`) use `rime.gemm` so weights are read once across rows."""
-    if (case.extents[0] != 1 or case.paired or not bool(_cache.EXPERT_WIRE.value)
-            or not case.kind.dense or not _drawn(case) or case.kind.fp8 or case.kind.promoted
-            or not case.whole or case.product.refusal
+def _is_gradient(case: GroupedCase) -> bool:
+    """Whether `case` is any kernel-gradient call (`KERNEL_GRADIENT` or `EXACT_KERNEL_GRADIENT`)."""
+    return case.kind.made in (Made.KERNEL_GRADIENT, Made.EXACT_KERNEL_GRADIENT)
+
+
+def _rime_gemv_candidate(case: GroupedCase) -> bool:
+    """Whether `case` is structurally eligible for Rime's multi-row decode GEMV (`rime.splitk_gemv`): a
+    plain dense 16-bit draw reading a depth-contiguous matrix (`trans_rhs`) with no hooks."""
+    if (case.paired or not bool(_cache.EXPERT_WIRE.value) or not case.kind.dense or not _drawn(case)
+            or case.kind.fp8 or case.kind.promoted or not case.whole or case.product.refusal
             or case.product.compute not in (jnp.float16, jnp.bfloat16) or case.required):
         return False
     args, options = case.stated
@@ -150,10 +153,32 @@ def _rime_gemv(case: GroupedCase) -> bool:
             and not hooks.out_dtypes and args[0].dtype == args[1].dtype)
 
 
+def _gemv_beats_gemm(case: GroupedCase) -> bool:
+    """Derived bandwidth-and-padding comparison between Rime's `splitk_gemv` (1/16/32-row tile) and dense
+    `rime.gemm` (64-row minimum tensor-core tile) on `case.target`."""
+    from dew._rime import facts as cost
+
+    rows, depth, width = case.extents
+    rates = cost.rates(case.target, device=True)
+    if not rates.hbm or not rates.tensor:
+        return rows == 1
+    elem_bytes = float(jnp.dtype(case.product.compute).itemsize)
+    w_bytes = float(depth * width) * elem_bytes
+    # `splitk_gemv` uses 1-row FMA for M==1 and 16/32-row mma.sync blocks for dense 16-bit M>1 (`gemv_rows`).
+    gemv_tile = 1 if rows == 1 else (16 if rows <= 16 else 32)
+    gemv_passes = -(-rows // gemv_tile)
+    gemm_passes = -(-rows // 64)
+    gemv_flops = 2.0 * float(gemv_passes * gemv_tile * depth * width)
+    gemm_flops = 2.0 * float(gemm_passes * 64 * depth * width)
+    gemv_time = max((gemv_passes * w_bytes) / rates.hbm, gemv_flops / rates.tensor)
+    gemm_time = max((gemm_passes * w_bytes) / rates.hbm, gemm_flops / rates.tensor)
+    return gemv_passes == 1 and gemv_time <= gemm_time
+
+
 def _two_part(case: GroupedCase) -> bool:
     """Whether `case` is a two-part gated pair (`gmm_call`'s `paired`, no `beside` matrices), which Rime's
     `b_parts=2` dense and grouped GEMMs execute in one kernel with a two-lane element program."""
-    if case.kind.made is Made.KERNEL_GRADIENT:
+    if _is_gradient(case):
         return False
     args, _ = case.stated
     return (len(args) > 5 and args[5] is not None and not (len(args) > 9 and args[9])
@@ -167,7 +192,7 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     its matrix's orientation (`b_layout`) and its groups' rows, routed or not, are the planner's to judge. A
     kernel gradient is `rime.grouped_tgmm`'s, its rows' groups summed apart (a dense one's one group,
     `[1, K, N]`), each operand's rows a table gathers gathered before it (`_rime_launch`)."""
-    gradient = case.kind.made is Made.KERNEL_GRADIENT
+    gradient = _is_gradient(case)
     if not case.placed or targets.tpu(case.target):
         return "no CUDA GPU of sm80 or later runs the call"
     if not case.whole:
@@ -221,7 +246,7 @@ def _rime_epilogue(case: GroupedCase) -> Program | None:
     two_part = _two_part(case)
     if options['hooks'].epilogue is None and not two_part:
         return None
-    if case.kind.made is Made.KERNEL_GRADIENT:
+    if _is_gradient(case):
         if options['hooks'].out_dtypes and len(options['hooks'].out_dtypes) > 1:
             raise rime_hooks.Untranslatable("a kernel gradient's multi-output epilogue")
         _, depth, width = case.extents
@@ -232,8 +257,9 @@ def _rime_epilogue(case: GroupedCase) -> Program | None:
     rows, _, width = case.extents
     if two_part and options['hooks'].epilogue is None:
         out_dt = jnp.dtype(options['out_dtype'])
+        out_dtypes = tuple(jnp.dtype(dt) for dt in options['hooks'].out_dtypes) or (out_dt, out_dt)
         return rime_hooks.program(lambda gate, up: (gate, up), 2, (), ('rows', 'columns'), jnp.float32,
-                                  (out_dt, out_dt), tile=(rows, width))
+                                  out_dtypes, tile=(rows, width))
     return epilogue_program(options['hooks'], _epilogue_operands(case), options['out_dtype'], (rows, width),
                             lanes=2 if two_part else None)
 
@@ -242,7 +268,7 @@ def _epilogue_operands(case: GroupedCase) -> tuple:
     """`case`'s epilogue side operands as its product's call states them (`gmm_call`'s fifth argument,
     `tgmm_call`'s seventh)."""
     args, _ = case.stated
-    if case.kind.made is Made.KERNEL_GRADIENT:
+    if _is_gradient(case):
         return tuple(args[6]) if len(args) > 6 else ()
     return tuple(args[4])
 
@@ -254,13 +280,15 @@ def epilogue_program(hooks: Hooks, sides: tuple, out_dtype, shape: tuple[int, in
     `hooks.out_dtypes`, else one in `out_dtype`, summed outputs via `output_summed`). `hooks.Untranslatable`
     where Rime's programs do not say it."""
     from dew._rime import hooks as rime_hooks
+    from dew.nn.kernels.templates.gemm import quantized
 
     if hooks.epilogue is None:
         return None
+    out_dtypes = hooks.out_dtypes or (out_dtype,)
     out_spans: tuple[int | None, ...] | None = None
     if hooks.out_forms is not None:
         spans: list[int | None] = []
-        for form in hooks.out_forms:
+        for form in quantized.forms_of(hooks.out_forms, out_dtypes):
             if form is None:
                 spans.append(None)
             elif form.summed and shape[1] % form.divisor == 0:
@@ -270,7 +298,7 @@ def epilogue_program(hooks: Hooks, sides: tuple, out_dtype, shape: tuple[int, in
         out_spans = tuple(spans)
     inputs = _side_tiles(hooks, 'epilogue', sides, shape)
     return rime_hooks.program(hooks.epilogue, hooks.accumulators if lanes is None else lanes, inputs,
-                              ('rows', 'columns'), jnp.float32, hooks.out_dtypes or (out_dtype,), tile=shape,
+                              ('rows', 'columns'), jnp.float32, out_dtypes, tile=shape,
                               out_spans=out_spans)
 
 
@@ -286,7 +314,7 @@ def _rime_prologue(case: GroupedCase) -> Program | None:
     hooks = options['hooks']
     if hooks.prologue is None:
         return None
-    if case.kind.made is Made.KERNEL_GRADIENT:
+    if _is_gradient(case):
         raise rime_hooks.Untranslatable("a kernel gradient's prologue")
     depth = args[0].shape[1]
     if any(side.shape[at] * span != depth for side, axes in zip(args[3], hooks.prologue_axes, strict=True)
@@ -334,11 +362,15 @@ def _rime_admitted(case: GroupedCase) -> RimeLaunch | selection.Refusal:
     (`rows_dispatch.plan_refused`: a decline under the row tracking the GEMM's plan). Asked once a call
     (`GroupedCase.rime`): the Rime selector's needs, its refusal and the launch read the one answer (row
     19505)."""
-    if _rime_gemv(case):
-        return RimeLaunch(_rime_composites.splitk_gemv, *_rime_gemv_launch(case))
     if (unfit := _rime_unfit(case)) is not None:
         return selection.Refusal('rime', f"Rime's GEMMs do not take {unfit}", INHERENT)
-    plan = (_rime_composites.grouped_tgmm if case.kind.made is Made.KERNEL_GRADIENT
+    if _rime_gemv_candidate(case) and _gemv_beats_gemm(case):
+        gemv_launch, gemv_ops = _rime_gemv_launch(case)
+        gemv_refused = rows_dispatch.plan_refused(
+            lambda sm: _rime_composites.verdict(sm, gemv_launch, gemv_launch, *gemv_ops), "GEMM")
+        if gemv_refused is None:
+            return RimeLaunch(_rime_composites.splitk_gemv, gemv_launch, gemv_ops)
+    plan = (_rime_composites.grouped_tgmm if _is_gradient(case)
             else _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm)
     taken: list[RimeLaunch] = []
 

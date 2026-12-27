@@ -1102,28 +1102,41 @@ def test_an_amax_history_is_a_whole_number_of_steps(history):
 
 
 def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
-    """Decode-sized grouped `_rime_packed` routes through Rime's weight-only `scale_mode='nvfp4_w'` launch
-    on Blackwell and Hopper, and its decomposition matches float64 truth."""
+    """Public decode-sized grouped `nvfp4_product` and `MxFp8Bank` calls emit Rime's weight-only
+    `scale_mode='nvfp4_w'` and `'mxfp8_w'` launches on Blackwell and Hopper, matching float64 truth."""
     from reference_error import assert_rows_near
 
-    from dew._rime.composites import common
+    from dew.nn.kernels.lowered import kernel_calls
 
     bank, values = nvfp4_bank(19, 4, 256, 32)
     rows = _ints(23, 24, 256, dtype=jnp.bfloat16)
     sizes = jnp.asarray([5, 0, 11, 8], jnp.int32)
     gather = jnp.asarray([(i * 5 + 1) % 24 for i in range(24)], jnp.int32)
-    for sm in ("sm_103a", "sm_90a"):
-        with common.planned(sm) as verdicts:
-            jax.eval_shape(
-                lambda x, w, s, sz, g: gemm._rime_packed(x, w, s, sz, g, None, dense=False),
-                rows, bank.words, bank.scales, sizes, gather,
-            )
-        assert verdicts and all(name == "rime.grouped_gmm" and reason is None for name, reason in verdicts), (
-            sm, verdicts
-        )
-    got = jax.jit(lambda x, w, s, sz, g: gemm._rime_packed(x, w, s, sz, g, None, dense=False)
-                  * jnp.float32(bits.NVFP4_OWED))(rows, bank.words, bank.scales, sizes, gather)
-    want = grouped_truth(rows[gather], values / np.asarray(bank.scale, np.float64)[:, None, None],
-                         np.asarray(sizes))
-    assert_rows_near(np.asarray(got, np.float64), want, "nvfp4_w decode", scaled=1e-3)
+    mx_values = jnp.asarray(values, jnp.bfloat16)
+    mx_bank = formats.MxFp8Bank.quantized(mx_values)
+    for sm in ("sm103", "sm90"):
+        with (generation.assumed(sm), jax.default_device(generation.compile_only_gpus(sm)[0]),
+              generation.chosen(nvfp4="packed", grouped_matmul="rime")):
+            nv_lowered = jax.jit(
+                lambda x, sz, g: gemm.nvfp4_product(x, bank, sz, g, out_dtype=jnp.bfloat16)
+            ).lower(rows, sizes, gather)
+            mx_lowered = jax.jit(
+                lambda x, sz, g: gemm.gemm(x, mx_bank, sz, gather=g, out_dtype=jnp.bfloat16)
+            ).lower(rows, sizes, gather)
+        nv_text = nv_lowered.as_text("hlo")
+        mx_text = mx_lowered.as_text("hlo")
+        assert any(c.name.split("__")[0] == "grouped_gmm" for c in kernel_calls(nv_lowered)), (sm, nv_text)
+        assert any(c.name.split("__")[0] == "grouped_gmm" for c in kernel_calls(mx_lowered)), (sm, mx_text)
+        assert "nvfp4_w" in nv_text and "prologue_b" not in nv_text, (sm, nv_text)
+        assert "mxfp8_w" in mx_text and "prologue_b" not in mx_text, (sm, mx_text)
+    with generation.assumed("sm103", interpreted=True), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
+        got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(x, bank, sz, g, out_dtype=jnp.float32))(
+            rows, sizes, gather)
+        got_mx = jax.jit(lambda x, sz, g: gemm.gemm(x, mx_bank, sz, gather=g, out_dtype=jnp.float32))(
+            rows, sizes, gather)
+    want_nv = grouped_truth(rows[gather], values, np.asarray(sizes))
+    want_mx = grouped_truth(rows[gather], np.asarray(mx_bank.decoded(jnp.float32), np.float64),
+                            np.asarray(sizes))
+    assert_rows_near(np.asarray(got_nv, np.float64), want_nv, "nvfp4_w decode", scaled=1e-3)
+    assert_rows_near(np.asarray(got_mx, np.float64), want_mx, "mxfp8_w decode", scaled=1e-3)
 

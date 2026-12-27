@@ -789,10 +789,10 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
 
     call = batched.batched_gemm_t(
         lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
-        lambda lf, rf, s, pa, ep, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
-                                                    out_dtype=out_dtype, precision=precision,
-                                                    interpret_on_cpu=interpret_on_cpu, epilogue=epilogue,
-                                                    epilogue_sides=ep, summed_as=summed_as, stages=stages),
+        lambda lf, rf, s, pa, ep, *, dense, prologue_axes=prologue_axes: _gemm_t(
+            lf, rf, None if dense else s, prologue, pa, prologue_axes,
+            out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu,
+            epilogue=epilogue, epilogue_sides=ep, summed_as=summed_as, stages=stages),
         portable, dense=dense, prologue=(prologue, prologue_axes), epilogue_axes=epilogue_axes,
         required=bool(grouped_matmul.required(stages)))
     # Its `custom_vmap` dispatch bound by its meaning, so reverse-mode higher orders differentiate `portable`
@@ -910,32 +910,51 @@ NVFP4_READ = RimeRead(NVFP4_PACKING, _nvfp4_read)
 block scales the read's one side."""
 
 
-def _decode_sized_grouped(count: int, matrices: int) -> bool:
-    """Whether a grouped packed call multiplies at most `NVFP4_DECODE_ROWS` rows per matrix on average."""
-    return count <= NVFP4_DECODE_ROWS * matrices
+def _weight_only_preferred(count: int, matrices: int, *, weight_bits: float) -> bool:
+    """Derived bandwidth-and-padding preference between weight-only grouped GEMM (`nvfp4_w`/`mxfp8_w`,
+    16/32/64-row tiles reading packed weights directly) and `rime_read` (`NVFP4_READ`/`MXFP8_READ`, 128-row
+    tensor-core tiles decoding into SMEM), accounting for each format's bits per weight and target rates."""
+    from dew._rime import facts as cost
+
+    groups = max(1, matrices)
+    rows_per = count / groups
+    w_bytes = weight_bits / 8.0
+    wo_tile = 16 if rows_per <= 16 else (32 if rows_per <= 32 else 64)
+    wo_passes = max(1, math.ceil(rows_per / wo_tile))
+    tc_passes = max(1, math.ceil(rows_per / 128))
+    rates = cost.rates(generation.gpu_target(), device=True)
+    if not rates.hbm or not rates.tensor:
+        return wo_passes == 1
+    wo_time = max((wo_passes * w_bytes) / rates.hbm, (2.0 * wo_passes * wo_tile) / rates.tensor)
+    tc_time = max((tc_passes * w_bytes) / rates.hbm, (2.0 * tc_passes * 128) / rates.tensor)
+    return wo_time <= tc_time
 
 
 def _rime_packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
                  dense: bool) -> jax.Array:
-    """The NVFP4 product's launch at its operands (`nvfp4_product`'s order): decode-sized grouped calls use
-    Rime's weight-only W4A16 NVFP4 grouped GEMM (`scale_mode='nvfp4_w'`), divided by `bits.NVFP4_OWED` so
-    `nvfp4_product`'s deferred factor cancels identically; dense and large-batch calls read the packed words
-    through `NVFP4_READ`."""
+    """The NVFP4 product's launch at its operands (`nvfp4_product`'s order): grouped decode calls where
+    weight-only pricing wins and Rime's planner accepts `scale_mode='nvfp4_w'` run weight-only W4A16 grouped
+    GEMM (divided by `bits.NVFP4_OWED` so `nvfp4_product`'s deferred factor cancels identically); dense and
+    large-batch calls read the packed words through `NVFP4_READ`."""
     count = rows.shape[0] if gather is None else gather.shape[0]
-    if not dense and _decode_sized_grouped(count, sizes.shape[0]) and (words.shape[-1] * 8) % 32 == 0:
+    if not dense and _weight_only_preferred(count, sizes.shape[0], weight_bits=4.5):
         from dew._rime import composites as rime
 
-        rows = rows.astype(jnp.bfloat16)
-        words, scales = (jax.lax.stop_gradient(as_groups(each)) for each in (words, scales))
-        codes = jax.lax.bitcast_convert_type(words, jnp.uint8).reshape(*words.shape[:-1], words.shape[-1] * 4)
-        scales = jax.lax.bitcast_convert_type(scales, jnp.uint8)
-        tables = () if gather is None else (gather.astype(jnp.int32),)
-        made = rime.grouped_gmm(rows, codes, group_offsets(sizes), scales, *tables,
-                                scale_mode="nvfp4_w", output_dtype=jnp.dtype(jnp.float32),
-                                gather_mode='gathered_rows' if tables else 'none',
-                                first=None if first is None else jnp.reshape(first, (1,)))
-        assert isinstance(made, jax.Array), "an unpaired product has one output"
-        return made * jnp.float32(1.0 / bits.NVFP4_OWED)
+        def _wo_launch(r, w, sc, sz, g, f):
+            r_bf = r.astype(jnp.bfloat16)
+            w_g, sc_g = (jax.lax.stop_gradient(as_groups(each)) for each in (w, sc))
+            codes = jax.lax.bitcast_convert_type(w_g, jnp.uint8).reshape(*w_g.shape[:-1], w_g.shape[-1] * 4)
+            scales_u8 = jax.lax.bitcast_convert_type(sc_g, jnp.uint8)
+            tables = () if g is None else (g.astype(jnp.int32),)
+            made = rime.grouped_gmm(r_bf, codes, group_offsets(sz), scales_u8, *tables,
+                                    scale_mode="nvfp4_w", output_dtype=jnp.dtype(jnp.float32),
+                                    gather_mode='gathered_rows' if tables else 'none',
+                                    first=None if f is None else jnp.reshape(f, (1,)))
+            assert isinstance(made, jax.Array), "an unpaired product has one output"
+            return made * jnp.float32(1.0 / bits.NVFP4_OWED)
+
+        if rime.declined_here(_wo_launch, *_abstract(rows, words, scales, sizes, gather, first)) is None:
+            return _wo_launch(rows, words, scales, sizes, gather, first)
     return rime_read(rows, words, sizes, scales, read=NVFP4_READ, dense=dense, gather=gather, first=first)
 
 
@@ -960,23 +979,27 @@ block scales the read's one native `float8_e8m0fnu` side."""
 
 def _rime_mxfp8(rows: jax.Array, codes: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
                 dense: bool) -> jax.Array:
-    """The MXFP8 product's launch at its operands (`_rime_packed`'s order): decode-sized grouped calls use
-    Rime's weight-only W8A16 MXFP8 grouped GEMM (`scale_mode='mxfp8_w'`); large-batch prefill and dense calls
-    read the codes through `MXFP8_READ`."""
+    """The MXFP8 product's launch at its operands (`_rime_packed`'s order): grouped decode calls where
+    weight-only pricing wins and Rime's planner accepts `scale_mode='mxfp8_w'` run weight-only W8A16 grouped
+    GEMM; dense and large-batch calls read the codes through `MXFP8_READ`."""
     count = rows.shape[0] if gather is None else gather.shape[0]
-    if not dense and _decode_sized_grouped(count, sizes.shape[0]) and codes.shape[-1] % 32 == 0:
+    if not dense and _weight_only_preferred(count, sizes.shape[0], weight_bits=8.25):
         from dew._rime import composites as rime
 
-        rows = rows.astype(jnp.bfloat16)
-        codes, scales = (jax.lax.stop_gradient(as_groups(each)) for each in (codes, scales))
-        scales = jax.lax.bitcast_convert_type(scales, jnp.uint8)
-        tables = () if gather is None else (gather.astype(jnp.int32),)
-        made = rime.grouped_gmm(rows, codes, group_offsets(sizes), scales, *tables,
-                                scale_mode="mxfp8_w", output_dtype=jnp.dtype(jnp.float32),
-                                gather_mode='gathered_rows' if tables else 'none',
-                                first=None if first is None else jnp.reshape(first, (1,)))
-        assert isinstance(made, jax.Array), "an unpaired product has one output"
-        return made
+        def _wo_launch(r, c, sc, sz, g, f):
+            r_bf = r.astype(jnp.bfloat16)
+            c_g, sc_g = (jax.lax.stop_gradient(as_groups(each)) for each in (c, sc))
+            scales_u8 = jax.lax.bitcast_convert_type(sc_g, jnp.uint8)
+            tables = () if g is None else (g.astype(jnp.int32),)
+            made = rime.grouped_gmm(r_bf, c_g, group_offsets(sz), scales_u8, *tables,
+                                    scale_mode="mxfp8_w", output_dtype=jnp.dtype(jnp.float32),
+                                    gather_mode='gathered_rows' if tables else 'none',
+                                    first=None if f is None else jnp.reshape(f, (1,)))
+            assert isinstance(made, jax.Array), "an unpaired product has one output"
+            return made
+
+        if rime.declined_here(_wo_launch, *_abstract(rows, codes, scales, sizes, gather, first)) is None:
+            return _wo_launch(rows, codes, scales, sizes, gather, first)
     return rime_read(rows, codes, sizes, scales, read=MXFP8_READ, dense=dense, gather=gather, first=first)
 
 
@@ -1007,7 +1030,7 @@ class PackedCase:
         """Whether each of its matrices multiplies `NVFP4_DECODE_ROWS` rows or fewer on average: its packed
         bytes, read once, its time, where a matrix decoded whole once a call writes and reads it again in
         bfloat16 (a served step of 4096 routed rows over 128 experts is 32 a matrix, row 19912)."""
-        return _decode_sized_grouped(self.rows, self.matrices)
+        return self.rows <= NVFP4_DECODE_ROWS * self.matrices
 
 
 PACKED = selection.Kernel[PackedCase]('packed', (
@@ -1311,7 +1334,7 @@ def _summed_on(route: generation.Route, program: str | None, read: Callable) -> 
 
 
 def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes: tuple,
-                    out_forms: tuple | None, shape: tuple[int, int]
+                    out_forms: tuple | None, shape: tuple[int, int], *, group_tiles: bool = False
                     ) -> tuple[str | None, Callable[[tuple], tuple], str | None]:
     """A scaled product's `epilogue` of its fp32 sums and `sides` (each on its `axes` of the launch's), its
     outputs in `dtypes` stored as `out_forms` state, as Rime's element program in its launch
@@ -1324,7 +1347,7 @@ def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes
     from dew.nn.kernels import grouped_matmul
 
     hooks = Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
-                  out_forms=out_forms)
+                  out_forms=out_forms, group_tiles=group_tiles)
     try:
         program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0], shape)
     except rime_hooks.Untranslatable as untranslatable:
@@ -1543,7 +1566,7 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
     shape = (lhs.codes.shape[0], rhs.codes.shape[0])
     program, read, untranslated = (
         (*NO_PROGRAM, None) if epilogue.fn is None
-        else _scaled_program(epilogue.fn, _abstract(*sides), axes, (stored,), None, shape)
+        else _scaled_program(epilogue.fn, _abstract(*sides), axes, (stored,), None, shape, group_tiles=True)
     )
 
     def finished(summed, values, *, in_kernel: bool):
@@ -1681,8 +1704,6 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
     (`_scaled_program`), else on its fp32 sums in XLA; else the decoded operands' product in XLA. A joined
     NVFP4 bank supplies its members' individual tensor scales as a column side. The selected route is
     published only when used."""
-    from jax.core import Tracer
-
     tables = () if gather is None else (gather_rows(gather),)
     dtypes = tuple(map(jnp.dtype, dtypes))
     tensor_scaled = block_format(lhs.codes.dtype) == NVFP4_BLOCKS
@@ -1691,9 +1712,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
         decoded = jnp.float32 if op is MXFP8 else jnp.bfloat16
     rows = tables[0].shape if tables else lhs.codes.shape[:1]
     out_forms = quantized.forms_of(forms, dtypes) or None
-    static_whole = (not isinstance(group_blocks, (Tracer, jax.ShapeDtypeStruct))
-                    and group_blocks.shape == (1,) and int(group_blocks[0]) * SCALE_DEPTH == rows[0])
-    use_dense = not tables and matrices.codes.shape[0] == 1 and (dense or static_whole)
+    use_dense = dense and not tables and matrices.codes.shape[0] == 1
     native_scales = (tensor_scaled and (epilogue is None or epilogue is SUMMED) and not scalars
                      and out_forms is None and len(dtypes) == 1 and weight_factors is None
                      and generation.numerics().forms != "accurate")
@@ -1946,7 +1965,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         run_folded,
         portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
         named=selected is not None, required=bool(grouped_matmul.required(stages)),
-        native_batched=native_batched)
+        native_batched=native_batched,
+        out_forms=quantized.forms_of(stated_forms(epilogue), dtypes) or None)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                 beside)
 

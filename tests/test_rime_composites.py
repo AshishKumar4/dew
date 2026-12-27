@@ -1850,10 +1850,14 @@ def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
 
 @NATIVE_RIME
 def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_step_scales():
-    """Dense single-group MXFP8/NVFP4 projections dispatch to `rime.gemm` (passing NVFP4 tensor scales
-    natively without hook broadcasts in fast mode), and blockwise FP8 passes 128-column tiled step scales
-    without 128x repetition."""
-    from dew.nn.kernels import gemm, generation, projections
+    """Dense single-group MXFP8/NVFP4 recipe projections and chains dispatch to `rime.gemm` (passing NVFP4
+    tensor scales natively in fast mode, with zero device-to-host transfer under `transfer_guard`), partial
+    blocks on rank-2 weights keep exact zero tail outputs/gradients, blockwise FP8 passes 128-column tiled
+    step scales without repetition, and Rime decompositions match forced XLA on nonuniform scales."""
+    from dew.nn.kernels import formats, fused_gemm, gemm, generation, grouped_matmul, projections
+    from dew.nn.kernels.hooks import Hook, Side
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, StatedEpilogue
+    from dew.nn.numerics import LowPrecision, in_role
 
     rng = np.random.default_rng(20391)
     x = jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16)
@@ -1861,28 +1865,71 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
     blocks = jnp.asarray([1], jnp.int32)
 
     def mx_fn(a, b):
-        return projections.mxfp8_projection(a, b, blocks, out_dtype=jnp.bfloat16)
+        with generation.run_precision(LowPrecision(recipe="mxfp8")), in_role("mlp"):
+            return projections.recipe_projection(a, b, out_dtype=jnp.bfloat16)
 
     def nv_fn(a, b):
-        return projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
+        with generation.run_precision(LowPrecision(recipe="nvfp4")), in_role("mlp"):
+            return projections.recipe_projection(a, b, out_dtype=jnp.bfloat16)
 
-    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0])):
+    def mx_chain_fn(a, g, u, d, names=None):
+        with generation.run_precision(LowPrecision(recipe="mxfp8")), in_role("mlp"):
+            return projections.recipe_chain(a, u, d, lambda ga, ua: jax.nn.silu(ga) * ua,
+                                            out_dtype=jnp.bfloat16, gate=g, names=names)
+
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          jax.transfer_guard("disallow")):
         mx_lowered = jax.jit(mx_fn).lower(x, w)
         nv_lowered = jax.jit(nv_fn).lower(x, w)
+        chain_lowered = jax.jit(lambda a, g, u, d: mx_chain_fn(a, g, u, d)).lower(x, w, w, w)
+        kept_lowered = jax.jit(
+            lambda a, g, u, d: mx_chain_fn(a, g, u, d, names=("gate", "up", "hidden"))
+        ).lower(x, w, w, w)
+        chain_bwd_lowered = jax.jit(
+            jax.grad(lambda a, g, u, d: jnp.sum(mx_chain_fn(a, g, u, d).astype(jnp.float32)), argnums=(0, 1, 2, 3))
+        ).lower(x, w, w, w)
+        # Closed-over JAX `group_blocks` under `jax.jit` + `transfer_guard("disallow")` never reads host.
+        closed_lowered = jax.jit(
+            lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
+        ).lower(x, w)
+    assert kernel_calls(closed_lowered)
     mx_rime = {call.name.split("__")[0] for call in kernel_calls(mx_lowered) if call.kind == "rime"}
     nv_calls = [call for call in kernel_calls(nv_lowered)
                 if call.kind == "rime" and call.name.split("__")[0] == "gemm"]
     nv_rime = {call.name.split("__")[0] for call in kernel_calls(nv_lowered) if call.kind == "rime"}
+    chain_gemms = [call.name.split("__")[0] for call in kernel_calls(chain_lowered) if call.kind == "rime"]
+    kept_gemms = [call.name.split("__")[0] for call in kernel_calls(kept_lowered) if call.kind == "rime"]
+    bwd_gemms = [call.name.split("__")[0] for call in kernel_calls(chain_bwd_lowered) if call.kind == "rime"]
     assert "gemm" in mx_rime and "grouped_gmm" not in mx_rime, mx_rime
     assert nv_calls and "grouped_gmm" not in nv_rime, nv_rime
+    assert chain_gemms.count("gemm") == 3 and "grouped_gmm" not in chain_gemms, chain_gemms
+    assert kept_gemms.count("gemm") == 2 and "grouped_gmm" not in kept_gemms, kept_gemms
+    assert "gemm" in bwd_gemms and "grouped_gmm" not in bwd_gemms, bwd_gemms
     nv_in_shapes = [shape for shape, _ in nv_calls[0].signature[0]]
     assert nv_in_shapes.count((1,)) == 2 and (128,) not in nv_in_shapes, nv_calls[0].signature
+
+    # Partial single-group `blocks=[1]` on 256 rows with rank-2 weight keeps tail rows 128:256 zero.
+    x256 = jnp.asarray(rng.standard_normal((256, 256)) / 8, jnp.bfloat16)
+    dy256 = jnp.asarray(rng.standard_normal((256, 256)) / 8, jnp.bfloat16)
+    with generation.assumed("sm103", interpreted=True):
+        with generation.chosen(nvfp4_block="rime"):
+            y_part, pull_part = jax.vjp(
+                lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16), x256, w)
+            dx_part, _ = pull_part(dy256)
+        with generation.chosen(nvfp4_block="xla"):
+            y_xla, pull_xla = jax.vjp(
+                lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16), x256, w)
+            dx_xla, _ = pull_xla(dy256)
+    np.testing.assert_array_equal(np.asarray(y_part[128:]), np.zeros((128, 256), np.float32))
+    np.testing.assert_array_equal(np.asarray(dx_part[128:]), np.zeros((128, 256), np.float32))
+    np.testing.assert_array_equal(np.asarray(y_part), np.asarray(y_xla))
+    np.testing.assert_array_equal(np.asarray(dx_part), np.asarray(dx_xla))
 
     lhs_fp8 = jnp.asarray(rng.standard_normal((128, 256)) / 4, jnp.float8_e4m3fn)
     w_fp8 = jnp.asarray(rng.standard_normal((1, 256, 256)) / 4, jnp.float8_e4m3fn)
     sizes = jnp.asarray([128], jnp.int32)
-    row_s = jnp.ones((2, 128), jnp.float32) * 0.5
-    col_s = jnp.ones((1, 2, 2), jnp.float32) * 0.25
+    row_s = jnp.asarray(rng.uniform(0.25, 1.5, (2, 128)), jnp.float32)
+    col_s = jnp.asarray(rng.uniform(0.25, 1.5, (1, 2, 2)), jnp.float32)
     with (generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0])):
         bw_lowered = jax.jit(
             lambda a, b, rs, cs: gemm.blockwise_fp8_product(a, b, sizes, rs, cs, out_dtype=jnp.bfloat16)
@@ -1892,13 +1939,97 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
     assert bw_calls, kernel_calls(bw_lowered)
     assert any(shape == (1, 2, 2) for shape, _ in bw_calls[0].signature[0]), bw_calls[0].signature
 
-    # Verify decomp/XLA numerical agreement for native NVFP4 tensor scales and tiled step scales.
-    nv_got = projections.nvfp4_projection(x, w, blocks, out_dtype=jnp.bfloat16)
-    with generation.chosen(nvfp4_block="xla"):
-        nv_ref = projections.nvfp4_projection(x, w, blocks, out_dtype=jnp.bfloat16)
-    np.testing.assert_array_equal(nv_got, nv_ref)
-    bw_got = gemm.blockwise_fp8_product(lhs_fp8, w_fp8, sizes, row_s, col_s, out_dtype=jnp.bfloat16)
-    bw_rep = gemm.blockwise_fp8_product(lhs_fp8, w_fp8, sizes, row_s, jnp.repeat(col_s, 128, axis=-1),
-                                        out_dtype=jnp.bfloat16)
-    np.testing.assert_array_equal(bw_got, bw_rep)
+    # Compare Rime decomposition against forced XLA inside GPU context with distinct nonuniform scales.
+    with generation.assumed("sm103", interpreted=True):
+        with generation.chosen(nvfp4_block="rime"):
+            nv_got = jax.jit(nv_fn)(x, w)
+        with generation.chosen(nvfp4_block="xla"):
+            nv_ref = jax.jit(nv_fn)(x, w)
+    np.testing.assert_array_equal(np.asarray(nv_got), np.asarray(nv_ref))
+    with generation.assumed("sm90", interpreted=True):
+        with generation.chosen(blockwise_fp8="rime"):
+            bw_got = jax.jit(
+                lambda a, b, rs, cs: gemm.blockwise_fp8_product(a, b, sizes, rs, cs, out_dtype=jnp.bfloat16)
+            )(lhs_fp8, w_fp8, row_s, col_s)
+        with generation.chosen(blockwise_fp8="xla"):
+            bw_ref = jax.jit(
+                lambda a, b, rs, cs: gemm.blockwise_fp8_product(a, b, sizes, rs, cs, out_dtype=jnp.bfloat16)
+            )(lhs_fp8, w_fp8, row_s, col_s)
+    np.testing.assert_array_equal(np.asarray(bw_got), np.asarray(bw_ref))
+
+    # Vmapped biased `(1, N)` hook, vmapped `gemm_t` with mapped prologue side, and vmapped paired SUMMED.
+    b_x = jnp.asarray(rng.standard_normal((3, 16, 64)) / 8, jnp.bfloat16)
+    b_w = jnp.asarray(rng.standard_normal((3, 64, 128)) / 8, jnp.bfloat16)
+    b_bias = jnp.asarray(rng.standard_normal((3, 1, 128)) / 8, jnp.bfloat16)
+    bias_hook = ColumnLocal(lambda acc, b: acc + b.astype(jnp.float32), rows_local=True)
+    with generation.assumed("sm103", interpreted=True):
+        got_b = jax.vmap(lambda a, m, bi: gemm.gemm(
+            a, m, epilogue=Hook(bias_hook, (Side(bi, (None, "columns")),)), out_dtype=jnp.bfloat16))(
+                b_x, b_w, b_bias)
+    want_b = (jnp.einsum("bmk,bkn->bmn", b_x.astype(jnp.float32), b_w.astype(jnp.float32))
+              + b_bias.astype(jnp.float32)).astype(jnp.bfloat16)
+    assert got_b.shape == (3, 16, 128)
+    np.testing.assert_allclose(np.asarray(got_b, np.float32), np.asarray(want_b, np.float32), atol=5e-2)
+
+    pro_s = jnp.asarray(rng.uniform(0.5, 1.5, (3, 64)), jnp.float32)
+    pro_hook = ColumnLocal(lambda v, s: (v.astype(jnp.float32) * s).astype(jnp.bfloat16), rows_local=True)
+    b_dy = jnp.asarray(rng.standard_normal((3, 16, 128)) / 8, jnp.bfloat16)
+    with generation.assumed("sm103", interpreted=True):
+        got_dw = jax.vmap(lambda a, dy, sc: gemm.gemm_t(
+            a, dy, prologue=Hook(pro_hook, (Side(sc, ("depth",)),)), out_dtype=jnp.float32))(b_x, b_dy, pro_s)
+    want_dw = jnp.einsum("bmk,bk,bmn->bkn", b_x.astype(jnp.float32), pro_s, b_dy.astype(jnp.float32))
+    assert got_dw.shape == (3, 64, 128)
+    np.testing.assert_allclose(np.asarray(got_dw), np.asarray(want_dw), atol=5e-2)
+
+    sq_ep = ColumnLocal(StatedEpilogue(
+        lambda g, u: ((jax.nn.silu(g) * u).astype(jnp.bfloat16), jnp.square(jax.nn.silu(g) * u)),
+        (), out_forms=(None, fused_gemm.SUMMED)), rows_local=True)
+    p_x = jnp.asarray(rng.standard_normal((4, 64, 64)) / 8, jnp.bfloat16)
+    p_w1 = jnp.asarray(rng.standard_normal((64, 128)) / 8, jnp.bfloat16)
+    p_w2 = jnp.asarray(rng.standard_normal((64, 128)) / 8, jnp.bfloat16)
+    with generation.assumed("sm103", interpreted=True):
+        sq_out, sq_part = jax.vmap(lambda a: gemm.gemm(
+            a, p_w1, paired=p_w2, epilogue=Hook(sq_ep, ()),
+            out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.float32)))(p_x)
+    assert sq_out.shape == (4, 64, 128) and sq_part.shape == (4, 4, 64)
+    np.testing.assert_allclose(
+        np.asarray(sq_part.sum(axis=1)),
+        np.asarray(jnp.square(sq_out.astype(jnp.float32)).sum(axis=-1)),
+        atol=5e-2, rtol=2e-2)
+
+    # Exact TGMM beside cotangents, mixed out_dtypes identity pair, tuple out_forms, and group_tiles binding.
+    with generation.assumed("sm103"):
+        tg_call = grouped_matmul.tgmm_call(
+            jax.ShapeDtypeStruct((64, 64), jnp.bfloat16), jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1,), jnp.int32), out_dtype=jnp.float32, interpret=False, promoted=True,
+            dense=True, beside=(jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),))
+        tg_case = grouped_matmul.grouped_case(
+            *tg_call, product=grouped_matmul.Product(jnp.bfloat16, jax.lax.Precision.HIGHEST, promoted=True),
+            whole=True)
+        assert not grouped_matmul._two_part(tg_case)
+        assert grouped_matmul._rime_unfit(tg_case) is not None
+
+        id_hooks = grouped_matmul.Hooks(out_dtypes=("bfloat16", "float32"))
+        id_call = grouped_matmul.gmm_call(
+            jax.ShapeDtypeStruct((64, 64), jnp.bfloat16), jax.ShapeDtypeStruct((1, 64, 64), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+            paired=jax.ShapeDtypeStruct((1, 64, 64), jnp.bfloat16),
+            out_dtype=jnp.bfloat16, trans_rhs=False, hooks=id_hooks, interpret=False, dense=True)
+        id_case = grouped_matmul.grouped_case(
+            *id_call, product=grouped_matmul.Product(jnp.bfloat16, jax.lax.Precision.DEFAULT), whole=True)
+        id_prog = grouped_matmul._rime_epilogue(id_case)
+        assert id_prog is not None and "f32" in id_prog.text
+
+        tup_ep = ColumnLocal(lambda acc: (acc.astype(jnp.bfloat16), jnp.square(acc)), rows_local=True)
+        tup_hooks = grouped_matmul.Hooks(
+            epilogue=tup_ep, out_dtypes=("bfloat16", "float32"),
+            out_forms=(None, tuple(fused_gemm.SUMMED)))
+        assert grouped_matmul.epilogue_program(tup_hooks, (), jnp.bfloat16, (64, 128)) is not None
+
+        t_a = formats.MxFp8.quantized(jnp.asarray(rng.standard_normal((256, 128)), jnp.float32), transpose=True)
+        t_b = formats.MxFp8.quantized(jnp.asarray(rng.standard_normal((256, 128)), jnp.float32), transpose=True)
+        g_side = Side(jnp.asarray(rng.uniform(0.5, 1.5, (2, 128)), jnp.float32), ("groups", "columns"))
+        g_hook = Hook(ColumnLocal(lambda acc, s: acc * s, rows_local=True), (g_side,))
+        g_plan = gemm.gradient_plan(t_a, t_b, jnp.asarray([1, 1], jnp.int32), gemm.MXFP8, jnp.float32, g_hook)
+        assert g_plan.route.kernel == "rime", g_plan.route
 

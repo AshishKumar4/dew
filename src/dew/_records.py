@@ -330,7 +330,7 @@ ATTENTION_KERNEL_HOLDERS = (
 RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
     "blockwise_fp8": frozenset({"mosaic"}), "delta_decode": frozenset({"step"}),
     "diagonal_scan": frozenset({"mosaic_gpu"}), "gated_delta_rule": frozenset({"mosaic_gpu"}),
-    "generated": None, "gated_read": frozenset({"pallas"}),
+    "gated_mlp": frozenset({"wide"}), "generated": None, "gated_read": frozenset({"pallas"}),
     "grouped_matmul": frozenset({"cutlass", "mosaic", "vector"}), "linear_ce": frozenset({"mosaic"}),
     "memory_blend": frozenset({"pallas"}), "mx_quantize": frozenset({"pallas"}),
     "mxfp8": frozenset({"mosaic"}), "nvfp4_block": frozenset({"mosaic"}),
