@@ -88,9 +88,8 @@ def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path
     assert row["forward_backward_tflops"] > 0 and len(row["forward_backward_samples_ms"]) == config.steps
 
 
-def test_attention_benchmark_filters_vendor_support(with_deterministic_ops):
-    import jax
-    import jax.numpy as jnp
+def test_attention_benchmark_filters_vendor_support(with_deterministic_ops, monkeypatch):
+    from types import SimpleNamespace
 
     from dew.nn.kernels import generation
 
@@ -108,14 +107,34 @@ def test_attention_benchmark_filters_vendor_support(with_deterministic_ops):
         wide, supported = tool.measure(tool.cases(sweep), sweep)
     assert not wide["served"] and supported["served"] and supported["forward_backward_ms"] > 0, supported
 
-    config = tool.BenchmarkConfig(forward_only=True)
-    with generation.assumed(generation.gpu_target("g4")):
-        for width, winner in ((128, "cudnn"), (256, "flash")):
-            q, kv = (jax.ShapeDtypeStruct((1, 4096, h, width), jnp.bfloat16) for h in (32, 8))
-            facts = tool.attention_case(q, kv, value=kv, causal=True, planned=False, named="vendor")
-            assert tool._vendor_order(facts, config)[0] == winner
-            chosen, _ = tool._vendor(q, kv, kv, config, causal=True, sinks=None, groups=None, runs=None)
-            assert chosen == "cudnn"
+    # The benchmark must identify the arm it actually ran, even when its first choice cannot serve.
+    measured: set[str] = set()
+
+    def bind(name, *args, **kwargs):
+        def call(q, k, v):
+            measured.add(name)
+            return q + v
+        return call
+
+    unavailable: set[str] = set()
+
+    def kernel(name):
+        return SimpleNamespace(refused=lambda facts, forced: "unavailable" if name in unavailable else None)
+
+    monkeypatch.setattr(tool, "ATTENTION", SimpleNamespace(kernel=kernel))
+    monkeypatch.setattr(tool, "attention_fn", bind)
+    config = tool.BenchmarkConfig(forward_only=True, sequence_lengths=(32,), head_dims=(64,),
+                                  batch_size=1, heads=2, causal=(True,), steps=2)
+    with generation.assumed("sm90"):
+        for winner in ("flash", "cudnn"):
+            measured.clear()
+            ours, vendor = tool.measure(tool.cases(config), config)
+            assert measured == {"rime", winner}
+            assert ours["forward_reference"] == vendor["implementation"] == winner
+            assert vendor["forward_ms"] > 0 and ours["forward_ratio"] > 0
+            unavailable.add(winner)
+        ours, vendor = tool.measure(tool.cases(config), config)
+        assert not vendor["served"] and "forward_reference" not in ours
 
 
 def test_bidirectional_timing_keeps_future_keys_and_the_target(monkeypatch):

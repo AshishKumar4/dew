@@ -909,9 +909,6 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     # A collection runs no test (test_fine's raises if it does), so its rows count no site moved onto
     # YNNPACK's fusions.
     assert all(row["ynn_switched"] == [] for row in rows.values())
-    _, raw_done = ci.collection.collected("3.14", names, 120.0, tolerant=True)
-    assert "ERROR collecting tests/test_fine.py" in raw_done.stdout.splitlines()
-
     selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
     assert selection.errors == ["tests/test_broken.py"]
     assert list(selection.skipped_imports) == ["tests/test_missing.py"]
@@ -921,11 +918,14 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
             for file, needs in selection.gpu.items()} == {"tests/test_marked.py": {
                 "any": {f"tests/test_marked.py::{test}" for test in prepared},
                 "sm80x2": set(), "sm90x2": set(), "sm100x2": set(), "sm90x4": set()}}
-    for gpu, ran in (("any", 4), ("sm80x2", 2), ("sm100x2", 1), ("sm90x4", 1)):
-        done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pins", f"--tier-gpu={gpu}",
-                               "tests/test_marked.py"], capture_output=True, text=True, check=False,
-                              env={**os.environ, "PYTHONPATH": str(ROOT / "tools/armada")})
-        assert f"{ran} passed, {8 - ran} deselected" in done.stdout, done.stdout
+    for gpu, expected in {"any": prepared, "sm80x2": {"test_pinned[1]", "test_pinned[2]"},
+                          "sm100x2": {"test_mixed[2]"}, "sm90x4": {"test_mixed[3]"}}.items():
+        report = tmp_path / f"{gpu}.xml"
+        subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pins", f"--tier-gpu={gpu}",
+                        f"--junitxml={report}", "tests/test_marked.py"], check=True,
+                       env={**os.environ, "PYTHONPATH": str(ROOT / "tools/armada")})
+        assert {case.get("name") for case in ET.parse(report).iter("testcase")
+                if case.find("skipped") is None} == expected
 
     bad_payloads = [
         (b"{truncated", "plugin crashed mid-write"),

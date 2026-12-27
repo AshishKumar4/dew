@@ -114,7 +114,8 @@ def test_a_row_run_past_a_recycle_is_keyed_by_what_each_of_its_processes_ran(ci,
         assert reusable_now(ci, ["tests/test_plain.py"]) == [held], ran
 
 
-def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail", [(), ("a",), ("a", "b")])
+def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path, monkeypatch, fail):
     """A later process of one row (past its recycle bound) runs on the commit's checkout, not on
     what the process before it left: a tracked file it changed checked out again and a file it made removed
     (`restored`), so the row's green never ran on a checkout the commit does not hold (row 13000)."""
@@ -122,9 +123,11 @@ def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path
     (tmp_path / "data/state.txt").write_text("good")
     written(tmp_path, {"test_recycled.py": (
         "from pathlib import Path\ndef test_a():\n    Path('data/state.txt').write_text('bad')\n"
-        "    Path('left.txt').write_text('x')\ndef test_b():\n"
+        "    Path('left.txt').write_text('x')\n"
+        f"    assert 'a' not in {fail!r}\ndef test_b():\n"
         "    assert Path('data/state.txt').read_text() == 'good'\n"
-        "    assert not Path('left.txt').exists()\n")})
+        "    assert not Path('left.txt').exists()\n"
+        f"    assert 'b' not in {fail!r}\n")})
     commit(tmp_path, "the commit")
     interpreter(tmp_path, "3.12")
     monkeypatch.delenv("DEW_RECORDS", raising=False)
@@ -133,7 +136,10 @@ def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path
     ci.tested("3.12", ["tests/test_recycled.py"], "", out, 600.0, "off", 5.0, "", {}, recycle_at=1,
               recorded=True)
     [row] = json.loads(out.read_text())["rows"]
-    assert row["exitCode"] == 0, row["output"]
+    assert row["exitCode"] == int(bool(fail)), row["output"]
+    if fail:
+        assert row["kind"] == "nodes"
+        assert set(row["failed"]) == {f"tests/test_recycled.py::test_{node}" for node in fail}
 
 
 def test_a_restored_modules_cached_bytecode_goes_with_its_rewrite(ci, tmp_path):

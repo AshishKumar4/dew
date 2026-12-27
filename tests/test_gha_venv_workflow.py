@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -177,6 +178,17 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
     given = {"mainline": "", "ends": 1000, "runners": 3, "shards": [
         {"id": number, "seconds": took, "tasks": [{"idx": number, "python": "3.12"}]}
         for number, took in seconds.items()]}
+    # The initial eligibility check has only the workflow payload and a runner clock.
+    workflow = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())
+    room = next(s for s in workflow["jobs"]["shards-run"]["steps"] if s.get("id") == "room")
+    for left in (0, 250):
+        window = {**given, "ends": time.time() + left}
+        output = tmp_path / f"window-{left}"
+        subprocess.run(["bash", "-ec", room["run"]], check=True, cwd=tmp_path, env={
+            "PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output),
+            "INPUT_SHARDS_JSON": base64.b64encode(gzip.compress(json.dumps(window).encode())).decode()})
+        decision = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert (decision.get("expired") == "true") == (left == 0)
     # `gh api --paginate URL ...`: every artifact, or those of the name asked for.
     (tmp_path / "gh").write_text(
         f'#!/bin/sh\n[ ! -e "{silent}" ] || exit 1\ncase "$3" in\n'
