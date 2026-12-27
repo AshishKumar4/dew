@@ -293,14 +293,27 @@ def test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it(monkeypatch, 
     `NoKernels`, `dew.telemetry.benchmark`) after its forward was timed: its row keeps the forward's time
     and names the stage that failed, written before the run exits nonzero (row 17192: the error escaped past
     the row, the forward's time lost)."""
+    import dataclasses
+
+    from dew.nn.kernels.short_conv import xla_conv1d
     from dew.telemetry import benchmark
 
     bench = load("benchmark_recurrence")
+    name = "qwen3.5-9b-conv"
+    shape = dataclasses.replace(bench.SHAPES[name], length=64)
+    _, _, inputs, cotangent = bench.jax_parts(shape)
+
+    @jax.jit
+    def reference(x, taps, seed):
+        output, backward = jax.vjp(xla_conv1d, x, taps)
+        return output, backward(seed)
+
+    expected = reference(*inputs, cotangent)
     forward, trained = [], []
 
     class Timed:
         def kernels(self, compiled, *operands):
-            result = jax.eval_shape(compiled, *operands)
+            result = jax.device_get(compiled(*operands))
             if isinstance(result, tuple):
                 trained.append(result)
                 raise benchmark.NoKernels("no kernel of the call was read")
@@ -309,13 +322,19 @@ def test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it(monkeypatch, 
 
     monkeypatch.setattr(benchmark, "device_time", lambda: contextlib.nullcontext(Timed()))
     with pytest.raises(SystemExit) as ended:
-        bench.main(["jax", "--shape", "qwen3.5-9b-conv", "--arm", "hand", "--length", "64", "--warmup", "1",
+        bench.main(["jax", "--shape", name, "--arm", "hand", "--length", str(shape.length), "--warmup", "1",
                     "--repeats", "2"])
     assert ended.value.code, "a failed arm's run exits nonzero"
     (row,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
     assert row["fwd_ms"] == 1.5 and row["fwd_bwd_ms"] is None, row
     assert row["failed_stage"] == "fwd_bwd_ms" and row["error"], row
-    (output, (dx, dtaps)), = trained
-    assert forward and all(result == output for result in forward)
-    assert dx == output and dx.shape[1] == 64
-    assert dtaps == S((dx.shape[-1], 1, bench.SHAPES[row["shape"]].taps), BF)
+    assert forward
+    for result in forward:
+        np.testing.assert_array_equal(result, expected[0])
+    (training,) = trained
+
+    def matches(actual, target):
+        assert actual.dtype == target.dtype and np.any(actual)
+        np.testing.assert_array_equal(actual, target)
+
+    jax.tree.map(matches, training, expected)

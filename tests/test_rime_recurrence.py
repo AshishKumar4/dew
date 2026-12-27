@@ -362,6 +362,73 @@ def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
     _compiled_selective(lowered, forked=False)
 
 
+def _staged(calls) -> list:
+    return [call.signature for call in calls
+            if call.kind == "rime" and call.name == "recurrence_step_staged"]
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+def test_a_gated_delta_layer_verifies_and_commits_a_wave_through_two_staged_steps():
+    """The layer offers its conv, gates and norm together. A full wave takes the convolved pieces instead
+    on a single token. A speculative wave verifies and folds the accepted prefixes with the conv fused."""
+    from kernel_compile import lowered_for
+    from test_linear_attention import fused_prefill
+
+    from dew.nn import kv_cache
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kernels import assembled
+    from dew.nn.staged_steps import committed
+
+    layer, prefilled = fused_prefill(16, 128, jnp.bfloat16)
+    step = MixerCall(decode=True)
+
+    def decode(variables, cache, token):
+        return layer.apply({**variables, "cache": cache}, token, step, mutable=["cache"])
+
+    def accepted(variables, cache, proposed, kept):
+        with kv_cache.staged():
+            tokens, left = layer.apply({**variables, "cache": cache}, proposed, step,
+                                       mutable=["cache", kv_cache.STAGED])
+        return tokens, committed(cache, left["cache"], left[kv_cache.STAGED], kept)
+
+    def wave(batch, length):
+        hidden = jax.ShapeDtypeStruct((batch, 5, layer.emb_features), jnp.bfloat16)
+        variables, cache = jax.eval_shape(prefilled, jax.random.key(0), hidden)
+        return variables, cache, hidden.update(shape=(batch, length, layer.emb_features))
+
+    for batch in (1, 32):
+        variables, cache, next_token = wave(batch, 1)
+        lowered = lowered_for(decode, (variables, cache, next_token), "sm103")
+        ((reads, writes),) = _staged(kernel_calls(lowered))
+        assert cache["recurrent_state"].shape in {shape for shape, _ in writes}
+        mixed = ((batch, 1, layer.conv_features), "bf16")
+        if batch == 1:
+            assert mixed in reads
+        else:
+            assert mixed not in reads
+            assert (batch, 1, layer.num_v_heads, layer.head_v_dim) in {shape for shape, _ in reads}
+        steps = [binary for binary in assembled.binaries(lowered.compile())
+                 if binary.kind == "rime" and "rec_staged" in binary.kernel]
+        assert steps and all(binary.frame == 0 for binary in steps)
+
+    # Verify a real wave and commit a different accepted prefix on each
+    # row. Only verification reads the output gate and returns token values.
+    rows = 2
+    variables, cache, proposed = wave(rows, 3)
+    prefixes = jax.ShapeDtypeStruct((rows,), jnp.int32)
+    lowered = lowered_for(accepted, (variables, cache, proposed, prefixes), "sm103")
+    pair = _staged(kernel_calls(lowered))
+    gate = ((rows, 3, layer.num_v_heads, layer.head_v_dim), "bf16")
+    assert sorted(gate in writes for _, writes in pair) == [False, True], pair
+    for reads, writes in pair:
+        assert (gate in reads) == (((layer.head_v_dim,), "f32") in reads) == (gate in writes)
+        assert {cache[name].shape for name in ("conv_state", "recurrent_state")} <= {
+            shape for shape, _ in writes}
+    native = [binary for binary in assembled.binaries(lowered.compile())
+              if binary.kind == "rime" and "rec_staged" in binary.kernel]
+    assert len(native) == 2 and all(binary.frame == 0 for binary in native), native
+
+
 @NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_and_a_fold():
@@ -378,10 +445,6 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
 
     from dew.nn.kernels import assembled, recurrence
 
-    def staged(calls) -> list:
-        return [call.signature for call in calls
-                if call.kind == "rime" and call.name == "recurrence_step_staged"]
-
     def launches(compiled) -> list[str]:
         """Each GPU launch the compiled program's entry makes: every instruction of its entry computation but
         those that run nothing (its parameters, constants, tuples and their elements, bitcasts)."""
@@ -397,7 +460,7 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
             (lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16), call, 3, (3, *token.state.shape))):
         lowered = lowered_for(stepped, (operands,), "sm103")
         calls = kernel_calls(lowered)
-        ((reads, writes),) = staged(calls)
+        ((reads, writes),) = _staged(calls)
         assert ((rows, count, channels), "bf16") in reads, reads
         assert state in {shape for shape, _ in writes}, writes
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
@@ -413,7 +476,7 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
 
         lowered = lowered_for(kept, (call,), "sm103")
         calls = kernel_calls(lowered)
-        ((reads, writes),) = staged(calls)
+        ((reads, writes),) = _staged(calls)
         assert (call.state.shape, "f32") in writes and (call.held.shape, "bf16") in writes
         # Only verification needs the norm gate and scale, and writes
         # a token output. A fold commits just the two live cache leaves.
@@ -422,35 +485,6 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
         assert (gate in reads) == (scale in reads) == outputs, reads
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         assert len(launched := launches(lowered.compile())) == 1, launched
-
-    # Offer the full layer's conv, gates and norm to the selector. For
-    # a filled wave, the state step takes the convolved operands instead.
-    from test_linear_attention import fused_prefill
-
-    from dew.nn.inputs import MixerCall
-
-    layer, prefilled = fused_prefill(16, 128, jnp.bfloat16)
-    step = MixerCall(decode=True)
-
-    def decode(variables, cache, token):
-        return layer.apply({**variables, "cache": cache}, token, step, mutable=["cache"])
-
-    for batch in (1, 32):
-        hidden = jax.ShapeDtypeStruct((batch, 5, layer.emb_features), jnp.bfloat16)
-        variables, cache = jax.eval_shape(prefilled, jax.random.key(0), hidden)
-        next_token = hidden.update(shape=(batch, 1, layer.emb_features))
-        lowered = lowered_for(decode, (variables, cache, next_token), "sm103")
-        ((reads, writes),) = staged(kernel_calls(lowered))
-        assert cache["recurrent_state"].shape in {shape for shape, _ in writes}
-        mixed = ((batch, 1, layer.conv_features), "bf16")
-        if batch == 1:
-            assert mixed in reads
-        else:
-            assert mixed not in reads
-            assert (batch, 1, layer.num_v_heads, layer.head_v_dim) in {shape for shape, _ in reads}
-        steps = [binary for binary in assembled.binaries(lowered.compile())
-                 if binary.kind == "rime" and "rec_staged" in binary.kernel]
-        assert steps and all(binary.frame == 0 for binary in steps)
 
     # Mamba-2's fused token (`mixers.mamba2.FUSED` with its gates): its conv of x, B and C with their bias,
     # its step `dt` in fp32 through the softplus to an open upper limit, the step its write gate without the
@@ -471,7 +505,7 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
         log_a=shaped((heads,), jnp.float32), bias=shaped((heads,), jnp.float32),
         skip=shaped((heads,), jnp.float32))
     lowered = lowered_for(lambda o: recurrence.step(mamba2, o, dtype=jnp.bfloat16), (token,), "sm103")
-    assert staged(kernel_calls(lowered)), kernel_calls(lowered)
+    assert _staged(kernel_calls(lowered)), kernel_calls(lowered)
     assert len(launched := launches(lowered.compile())) == 1, launched
 
 
