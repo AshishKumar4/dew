@@ -14,6 +14,7 @@ from dew.data import Loading, Memory
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.lm import LMObjective
 from dew.training import Layout, Trainer, TrainerAdvanced
+from dew.training.memory import least_limit
 
 VOCAB = 8192
 
@@ -33,7 +34,8 @@ def data():
 
 
 def main(mode: str) -> dict:
-    limit = jax.devices()[0].memory_stats()["bytes_limit"]
+    device = jax.devices()[0]
+    limit = device.memory_stats()["bytes_limit"]
     if mode == "needs":
         needs = {}
         for name, layout in (("device", None), ("spilled", Layout(host=("opt_state",)))):
@@ -42,11 +44,13 @@ def main(mode: str) -> dict:
             probe = next(probe for probe in fitted.plan["probes"] if probe["fits"])
             # The bytes its fit check admitted the step by (`room.admission`): its own, where the pool's
             # headroom also reads what the process holds beside it (the earlier fit's programs and state).
-            needs[name] = sum(probe["admitted"])
+            needs[name] = least_limit(device, [probe["admitted"]])
         return {"limit": limit, **needs}
     chosen = trainer(None)
     state = chosen.fit(data(), steps=2, log_every=100)
     assert chosen.layout_choice is not None
+    assert {leaf.sharding.memory_kind for leaf in jax.tree.leaves(state.opt_state) if leaf.ndim} == {
+        "pinned_host"}
     return {"limit": limit, "host": list(chosen.layout.host),
             "spilled": [list(each) for each in chosen.layout_choice.spilled], "step": int(state.step)}
 
