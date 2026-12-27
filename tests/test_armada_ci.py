@@ -195,8 +195,9 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
     assert {name: (row["kind"], row["failed"]) for name, row in rows.items() if row["exitCode"]} == {
         "3.12:tests/test_fail.py": ("nodes", ["tests/test_fail.py::test_wrong"]),
         "3.12:tests/test_setup.py": ("nodes", ["tests/test_setup.py::test_case"]),
-        "3.12:tests/test_missing.py": ("whole", []), "3.12:tests/test_broken.py": ("whole", []),
-        "3.12:tests/test_dropped.py": ("whole", []), "3.12:tests/test_runtime.py": ("whole", [])}
+        "3.12:tests/test_missing.py": ("group", ["tests/test_missing.py"]),
+        "3.12:tests/test_broken.py": ("whole", []), "3.12:tests/test_dropped.py": ("whole", []),
+        "3.12:tests/test_runtime.py": ("group", ["tests/test_runtime.py::test_dependency"])}
     causes = rows["3.12:tests/test_fail.py"]["failure_causes"]
     assert {(cause["node"], cause["kind"]) for cause in causes} == {
         ("tests/test_fail.py::test_wrong", "failure"), ("tests/test_fail.py::test_wrong", "error")}
@@ -873,7 +874,9 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     tier's run on one of them runs those that need it (`pins.Tier`)."""
     files = {
         "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
-        "test_class.py": ("import pytest\ndef test_other(): pass\nclass TestCases:\n"
+        "test_class.py": ("import pytest\ndef test_other(): pass\n"
+                          "def test_runtime(): pytest.importorskip('absent_2', reason='runtime')\n"
+                          "class TestCases:\n"
                           "    def pytest_generate_tests(self, metafunc):\n"
                           "        pytest.importorskip('no_such_module_anywhere')\n"
                           "    def test_item(self): pass\n"),
@@ -922,19 +925,25 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         "3.14:tests/test_missing.py#collect": 1,
         "3.14:tests/test_class.py#collect": 1,
     }
-    assert {(rows[f"3.14:tests/test_{n}.py#collect"]["kind"],
-             tuple(rows[f"3.14:tests/test_{n}.py#collect"]["failed"]))
-            for n in ("broken", "missing")} == {(ci.COLLECT, ())}
+    class_id = "tests/test_class.py::TestCases"
+    for file, failed in (("broken", "tests/test_broken.py"), ("missing", "tests/test_missing.py"),
+                         ("class", class_id)):
+        row = rows[f"3.14:tests/test_{file}.py#collect"]
+        assert row["kind"] == ci.COLLECT and row["failed"] == [failed]
     # A collection runs no test (test_fine's raises if it does), so its rows count no site moved onto
     # YNNPACK's fusions.
     assert all(row["ynn_switched"] == [] for row in rows.values())
     ci.task("3.14", ["tests/test_ordinary_skip.py", "tests/test_missing.py", "tests/test_class.py"],
             "", out, 120.0, cache="off")
-    assert {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]} == {
+    executed = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
+    assert {name: row["exitCode"] for name, row in executed.items()} == {
         "3.14:tests/test_ordinary_skip.py": 0, "3.14:tests/test_missing.py": 1, "3.14:tests/test_class.py": 1}
+    class_row = executed["3.14:tests/test_class.py"]
+    assert set(class_row["failed"]) == {class_id, "tests/test_class.py::test_runtime"}
+    assert rows["3.14:tests/test_class.py#collect"]["failure_causes"][0] in class_row["failure_causes"]
     selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
     assert selection.errors == ["tests/test_broken.py"]
-    assert set(selection.skipped_imports) == {"tests/test_missing.py", "tests/test_class.py"}
+    assert set(selection.skipped_imports) == {"tests/test_missing.py", class_id}
     assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
     prepared = {"test_mixed[1]", "test_mixed[2]", "test_every", "test_native"}
     assert {file: {gpu: set(nodes) for gpu, nodes in needs.items()}
