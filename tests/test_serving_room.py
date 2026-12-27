@@ -249,6 +249,22 @@ def test_a_server_prepares_a_prompt_alike_whatever_prompts_its_pages_hold(monkey
     assert asked[0] == asked[1]
 
 
+def test_a_prepared_chunk_can_part_from_a_prefix_at_an_intermediate_page(crossover):
+    """The second prompt parts from the first at 256, with no recurrent state kept there. Its
+    second piece spans 192 to 256, shorter and earlier than the piece ending the first prompt."""
+    task = flow_task("hybrid depths")
+    lone = dataclasses.replace(task, model=task.model.clone(max_seq_len=2 * crossover))
+    server = Server.from_task(lone, slots=1, capacity=2 * crossover, repeatable=True, chunk=192,
+                              cache=PagedKV(page_size=128, pages=8, prefix_cache=True))
+    prompt = np.arange(448, dtype=np.int32) % 11 + 1
+    requests = [(prompt, 5), (np.where(np.arange(len(prompt)) < 320, prompt, 12), 5)]
+    server.prepare([len(prompt)])
+    with server.batch(), compiled_while(Server, "step") as compiled:
+        answers = [served(server, [request], first=key)[0] for key, request in enumerate(requests)]
+    assert not compiled, compiled
+    assert_drawn_alone(answers, lone, requests)
+
+
 # --- the pool's size, and what compiles behind the steps ----------------------------------------------------
 
 @pytest.fixture
@@ -381,8 +397,9 @@ def test_a_server_pages_long_rows_itself_and_a_repeatable_ones_batches_run_alike
     left its prefixes and after a release (rows 19700 and 19701), its requests reading each other's prefixes
     within a `Server.batch` alone. A stack of recurrent mixers alone, which keeps no keys to page, holds its
     rows whole."""
-    lone, rounds = task(GREEDY, capacity=1024), [(200, 200), (800, 800)] * (2 if repeatable else 1)
-    server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1,
+    # The first pieces read fewer slots than any of the named prompts reaches.
+    lone, rounds = task(GREEDY, capacity=1024), [(400, 400), (800, 800)] * (2 if repeatable else 1)
+    server = Server.from_task(lone, slots=2, capacity=1024, decode_steps=4, admission=1, chunk=128,
                               cache=PagedKV(prefix_cache=True) if repeatable else None, repeatable=repeatable)
     assert paged_rows(server).count == 32
     server.prepare({length for lengths in rounds for length in lengths})
@@ -1516,10 +1533,10 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
                         for price in (0.3, 0.9, 0.0))
     assert paid[0] == 5 and paid[1] == 1 and dear[2] < paid[2] < 5 and (free == 5).all()
 
-    def pricing(price: float) -> TextGeneration:
+    def pricing(price: float, **options) -> TextGeneration:
         lone = flow_task("depths")
         return dataclasses.replace(lone, sampling=dataclasses.replace(lone.sampling, strategy=Speculative(
-            block=3, price=price)))
+            block=3, price=price, **options)))
 
     lone = pricing(0.3)
     server = Server.from_task(lone, slots=2, capacity=64,
@@ -1530,7 +1547,7 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
         served(server, [(prompt, 2)])
     left, hits = [(prompts[1], 16)], server.prefix_hits
 
-    def timed_depths(server) -> dict[int, list]:
+    def timed_depths(server, *, kept=False) -> dict[int, list]:
         """The tokens each row drafts in every block of the steps `server` times, by the steps' width."""
         ran, depths = server.programs.run, {}
 
@@ -1539,7 +1556,8 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
             failed, (*state, told) = ran(call, variables, resident, carried)
             _, drawn = told.read(np.asarray(told.words))
             blocks = np.concatenate([first, drawn.acceptance[:-1]])
-            depths[call.placement.width or 3] = blocks[..., 2].tolist()
+            counts = drawn.drawn.sum(axis=-1) if kept else blocks[..., 2]
+            depths[call.placement.width or 3] = counts.tolist()
             return failed, (*state, told)
 
         server.programs.run = watched
@@ -1555,9 +1573,18 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
     assert (reached > 64 - server.sizes.written).all(), reached
     assert_drawn_alone(served(server, left), lone, left)
     assert server.prefix_hits > hits
-    # Two blocks a step, the second as deep as the first, at a price that pays for no draft.
-    costly = Server.from_task(pricing(1.2), slots=1, capacity=64, decode_steps=2)
-    assert timed_depths(costly) == {1: [[1], [1]], 3: [[3], [3]]}
+    # No candidate is worth drafting at this price. Timing still feeds every slot of both blocks,
+    # even where the two-row schedule allows none. Identical logits make every offered candidate stick.
+    dear = pricing(1.2, schedule=((2, 1),))
+    dear = dear.bind(jax.tree.map(np.zeros_like, dear.variables))
+    costly = Server.from_task(dear, slots=2, capacity=64, decode_steps=2, repeatable=True)
+    requests = [((1, 2, 3), 7)]
+    costly.prepare([3])
+    assert_drawn_alone(served(costly, requests), dear, requests)
+    assert {call.placement.width for call in costly.programs.calls.values()} == {1}
+    pool = costly.programs.over
+    assert {held.tokens for held in pool.decodes.union(*pool.admits.values())} == {1}
+    assert timed_depths(costly, kept=True) == {1: [[1, 1], [1, 1]], 3: [[3, 3], [3, 3]]}
     timed, took = server.programs.seconds, {1: 1.0, server.sizes.block: 1.5}
     server.programs.seconds = lambda held, variables, resident, carried: (
         took[held.tokens], resident, carried, checkify.checkify(int)()[0])
@@ -1568,7 +1595,6 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
         server.draft_price()
     assert server.released
     server.reload(lone.variables)
-    requests = [((1, 2, 3), 7)]
     tickets = submitted(server, requests)
     with pytest.raises(ValueError):
         server.draft_price()

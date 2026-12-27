@@ -356,9 +356,11 @@ def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leav
     decoding step as wide as that many rows are scheduled, and every request draws the greedy tokens the lone
     call draws, whose one row takes the longest blocks. Pairs that name no order of counts, or a block past
     the plan's, are refused."""
+    from process_support import compiled_while
+
     lone = flow_task("depths")
     lone = dataclasses.replace(lone, sampling=dataclasses.replace(
-        lone.sampling, temperature=0.0, strategy=Speculative(block=4, schedule=((2, 2), (4, 1)))))
+        lone.sampling, temperature=0.0, strategy=Speculative(block=4, schedule=((2, 2), (4, 1), (8, 3)))))
     requests = [((5, 6, 7), 100), ((9, 8, 1), 8), ((1, 2, 3), 8), ((4, 4, 2), 20)]
     server = narrowing(Server.from_task(lone, slots=4, capacity=128, cache=DenseKV()))
 
@@ -374,6 +376,18 @@ def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leav
         stepped(server)
     assert widths() == {4, 2, 1}
     assert_drawn_alone(tickets, lone, requests)
+
+    # The same schedule in a pool that holds only two rows. Preparing it should compile no step
+    # for four or eight rows, nor a one-row decode narrowed for two.
+    small = Server.from_task(lone, slots=2, capacity=128, cache=unshared(64), repeatable=True)
+    small.prepare([3])
+    with compiled_while(Server, "step") as compiled:
+        tickets = served(small, requests[:2])
+    assert not compiled, compiled
+    assert_drawn_alone(tickets, lone, requests[:2])
+    programs = small.programs.over
+    assert {(h.rows, h.tokens) for h in programs.decodes | {small.sizes.whole}} == {(1, 4), (2, 2), (2, 4)}
+    assert {h.tokens for held in programs.admits.values() for h in held} == {2, 4}
 
     # Steps as wide as the plan's block, over weights whose every draft is kept: each block feeds a row as
     # many tokens as the schedule gives the rows that draw in it, one more drawn as the row begins.

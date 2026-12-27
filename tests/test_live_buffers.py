@@ -731,13 +731,17 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
                tensor("temporary", 96, 0, 3, f"{forward}/while/body/dynamic_update_slice"),
                tensor("temporary", 8, 0, 0, None),
                # An input the compile keeps that no step reads (`keep_unused`): Rime states no steps of it.
-               tensor("parameter", 16, None, None, number=2)]
+               tensor("parameter", 16, None, None, number=2),
+               # Both passes read h through a view. A slice of an entry argument shares its storage too.
+               tensor("temporary", 128, 1, 3, shape=(4, 8)),
+               tensor("temporary", 32, 2, 2, shape=(2, 4))]
     for index, each in enumerate(tensors):
         each["storage"] = index
+    tensors[10]["storage"], tensors[11]["storage"] = 2, 0
     steps = [{"kind": "kernel", "reads": [0, 1], "writes": [2, 7, 8]},
-             {"kind": "kernel", "reads": [2], "writes": [3]},
-             {"kind": "library", "reads": [2, 0], "writes": [4, 5]},
-             {"kind": "kernel", "reads": [4, 2, 7], "writes": [6]}]
+             {"kind": "kernel", "reads": [10], "writes": [3]},
+             {"kind": "library", "reads": [10, 11], "writes": [4, 5]},
+             {"kind": "kernel", "reads": [4, 10, 7], "writes": [6]}]
     plan = {"format": 1, "temporary_bytes": 2048, "tensors": tensors, "steps": steps,
             "loops": [{"start": 0, "end": 0, "stacked": [7]}]}
     read = RimePlan(json.loads(json.dumps(plan)))

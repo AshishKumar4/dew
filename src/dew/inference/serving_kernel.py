@@ -2161,6 +2161,8 @@ class PoolPrograms(NamedTuple):
     formats: Formats
     state: tuple[Slots, Slots]
     """The state's shapes in `formats`, as a step takes it (`state_shapes`)."""
+    initial: Placement
+    """The placement that chose the layout, including the widest reachable draft."""
     chosen: Step | None
     """The decoding step whose compile chose `formats`, where it takes the state as it leaves it
     (`resident_formats`): the step of no reach and no count of passes."""
@@ -2198,8 +2200,7 @@ class PoolPrograms(NamedTuple):
         """The step a call of `placement` and `admission` runs."""
         if admission is not None:
             return self.admitting
-        plain = not placement.counted and {placement.reach, placement.width, placement.rows} == {None}
-        return self.chosen if plain and self.chosen is not None else self.decoding
+        return self.chosen if self.chosen is not None and placement == self.initial else self.decoding
 
 
 class Call(NamedTuple):

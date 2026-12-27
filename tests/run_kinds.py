@@ -251,12 +251,18 @@ def state_then_question() -> tuple[QuestionSegment, ...]:
     return begin, state, header, separator, lines, end
 
 
-BESIDE = {"layout.framing": {"rows": RowBudgets(segments=built_in(None, "question_first"), max_len=256)},
-          "layout.unit": {"rows": RowBudgets(segments=state_then_question(), max_len=256)},
+def beside(root: Path, drawn: bool) -> RunConfig:
+    """The same release with explicit segments and room for a framed conversation.
+    Both framing and token reads can be changed on this row. Parallel options prescribe
+    their own reads, so the run that witnesses those cannot also witness `rows.reads`."""
+    return dataclasses.replace(decision(root, drawn),
+                               rows=RowBudgets(segments=built_in(None, "question_first"), max_len=256))
+
+
+BESIDE = {"layout.unit": {"rows": RowBudgets(segments=state_then_question(), max_len=256)},
           "context_encoder": {"context": CrossContext(layers=(0,), length=64)}}
-"""What an option's reader takes it only beside, by the run's path, set with it: a framing frames a row of
-its own segments (`_budgeted`), here the question layout's own row as segments (`built_in`), in a row long
-enough for its conversation's turns; a unit encodes a row of segments, the built-in row piece by piece,
+"""What an option's reader takes it only beside, by the run's path, set with it: a unit encodes
+a row of segments, the built-in row piece by piece,
 here one whose state's text abuts its question's (`state_then_question`), where a tokenizer that merges
 "n" and "c" (`merged`'s) reads a row encoded whole as other tokens;
 a context's encoder encodes it for context layers, which read a row's context."""

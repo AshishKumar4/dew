@@ -107,13 +107,13 @@ On a machine with an NVIDIA GPU, a run stops with `dew.training.CPUOnlyJax` if J
 ### Dew's JAX build
 
 <!-- BEGIN JAX requirement (site/scripts/gen_install.py) -->
-Dew requires `jax>=0.12.2.post51,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'`.
+Dew requires `jax>=0.12.2.post52,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'`.
 <!-- END JAX requirement -->
 
 Dew runs on its own build of JAX: upstream JAX's main branch plus fixes that Dew's kernels and compile path need and no JAX release has yet. The source is [AshishKumar4/jax](https://github.com/AshishKumar4/jax), and Dew's package index serves `jax`, `jaxlib` and the CUDA and PJRT plugins that the `cuda12` and `cuda13` extras install, all built from it. The index also serves Dew's releases, [Rime](https://rime.dewml.dev) and Dew's builds of Flax, Qwix and tokamax.
 
 <!-- BEGIN Dew's JAX builds (site/scripts/gen_install.py) -->
-Dew's CUDA and PJRT plugins are post51's on x86_64 and post31's on aarch64 (a GH200's Grace), and the `kernel-compile` extra's (x86_64 only) are post51's. Dew ships jaxlib post51 on Linux x86_64 and post31 on Linux aarch64. The plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
+Dew's CUDA and PJRT plugins are post52's on x86_64 and post31's on aarch64 (a GH200's Grace), and the `kernel-compile` extra's (x86_64 only) are post52's. Dew ships jaxlib post52 on Linux x86_64 and post31 on Linux aarch64. The plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
 <!-- END Dew's JAX builds -->
 
 The build is upstream JAX main of 2026-12-09 (`11e69865ff`) on XLA `4816cb7877`. It adds:
@@ -124,6 +124,8 @@ The build is upstream JAX main of 2026-12-09 (`11e69865ff`) on XLA `4816cb7877`.
 - XLA fixes for rounding, fusion, ragged all-to-alls and out-of-memory errors, and faster fusion of long training steps.
 - A persistent compilation cache whose keys agree across processes and change with the plugin build, and programs larger than 2 GiB.
 - Fixes to staged custom derivatives, `shard_map` and `vmap` over mesh axes.
+
+On Linux x86_64, post52 preserves GPU operations when a program also reads host tables. It keeps reduced and unreduced axes through `vmap`, preserves memory placement in DLPack transfers, and lets an active CUPTI reader finish before detaching.
 
 Each commit on the release branch (`release/<version>`) says what it fixes and why Dew needs it. A fix leaves the build once a JAX release has it.
 
