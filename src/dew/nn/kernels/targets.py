@@ -377,10 +377,6 @@ class GpuTarget(_facts.TargetView):
         return self.architecture.multiprocessor
 
     @property
-    def device_kind_prefixes(self) -> tuple[str, ...]:
-        return tuple(self.dense_peaks)
-
-    @property
     def peaks(self) -> Mapping[str, float]:
         key = self._rime_handle.peaks_key()
         return self.dense_peaks[key] if key is not None else {}
@@ -495,30 +491,22 @@ def pricing_key(target: GpuTarget) -> GpuTarget:
     return target if target.memory is None else target.replace(memory=None)
 
 
-def sku_target(identifier: str) -> GpuTarget | None:
-    """Resolves a target-qualified SKU directly from the unified Rust `SKU_TARGETS` catalog by
-    exact device kind, case-insensitive SKU id, or longest SKU `device_kind` prefix."""
-    sku_id = _facts.sku_for_device(identifier)
-    if sku_id is None:
-        return None
-    target = _SKU_BY_ID[sku_id]
-    if identifier == target.device_kind or identifier.lower() == sku_id:
+def named_target(identifier: str) -> GpuTarget:
+    """Resolve SKU and generation names at the same token boundaries as native pricing.
+    Aliases select the catalog part. A driver name keeps its own host and peer links."""
+    if identifier in TARGETS:
+        return TARGETS[identifier]
+    sku = _facts.sku_for_device(identifier)
+    if sku is not None:
+        target = _SKU_BY_ID[sku]
+    elif (generation := _facts.resolve_generation(identifier)) is not None:
+        target = TARGETS[generation]
+    else:
+        return GpuTarget(identifier, identifier, host_links={})
+    name = identifier.lower()
+    if identifier == target.device_kind or name == sku or name in target.aliases:
         return target
-    # A host can report a different name for the same compute part. Use its own
-    # link and any name-specific rates, and carry the SKU's other rates with it
-    # into the native handle used for pricing and serialization.
-    part = target._rime_handle
-    named = part.replace(device_kind=identifier)
-    inherited = {}
-    for field, key in (("dense_peaks", _facts.TargetHandle.peaks_key),
-                       ("measured", _facts.TargetHandle.measured_key),
-                       ("clocked", _facts.TargetHandle.clocked_key)):
-        if key(named) is None and (source := key(part)) is not None:
-            rates = getattr(part, field)
-            inherited[field] = {**rates, identifier: rates[source]}
-    if inherited:
-        named = part.replace(device_kind=identifier, **inherited)
-    return GpuTarget._from_handle(named)
+    return target.replace(device_kind=identifier)
 
 
 def tpu(target: GpuTarget) -> bool:
@@ -555,8 +543,8 @@ __all__ = [
     "architecture",
     "capability",
     "family",
+    "named_target",
     "register_bundles",
     "shared_budget",
-    "sku_target",
     "tpu",
 ]
