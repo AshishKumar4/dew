@@ -307,6 +307,74 @@ def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions
             assert actual[name]["kernel"].shape == shape
 
 
+    # A doubled four-head projection fits the very same stage as an
+    # ordinary eight-head one. A zero tail even makes their bytes equal.
+    from dew.checkpoints._packed import _unstored
+
+    shapes = {"q_proj": (64, 256), "k_proj": (64, 64), "v_proj": (64, 64)}
+    kernels = {name: {"kernel": NvFp4.quantized(jnp.ones(shape))} for name, shape in shapes.items()}
+    for depth in (128, 256):
+        output = jnp.arange(depth)[:, None] < 128
+        kernels["o_proj"] = {"kernel": NvFp4.quantized(jnp.broadcast_to(output, (depth, 64)))}
+        template = {QUANTIZATION: {"self_attn": kernels}}
+        raw = ocp.tree.serialize_tree(_stored(template))
+        restored = typed_tree(raw, {}, root=("variables", "teacher"))
+        bound = _unstored(restored, template)
+        assert jax.tree.structure(bound) == jax.tree.structure(template)
+        raw["params"] = {"self_attn": {"o_proj": {"lora_A": jnp.ones((depth, 4))}}}
+        adapted = typed_tree(raw, {}, root=("variables", "teacher"))
+        assert adapted[QUANTIZATION]["self_attn"]["o_proj"]["kernel"].shape == (depth, 64)
+
+
+@attending("reference")
+@pytest.mark.parametrize("native", [True, False], ids=["native", "hf"])
+def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, native):
+    """A native release keeps the codes and projection depths. A Hugging Face
+    release writes the embedding its decoder reads, including a tied head.
+    """
+    from dew._cli.main import main
+    from dew.checkpoints import Checkpoints
+    from dew.interop.drawn import initialized
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.formats import NvFp4
+    from dew.objectives.lm import LMObjective
+    from dew.quantization import QUANTIZATION, coded_tables
+    from dew.state import TrainState
+
+    if native:
+        model = CausalTransformer(emb_features=16, num_layers=1, num_heads=2, vocab_size=96,
+                                  max_seq_len=16, mlp_features=32, mlp="swiglu", attention_bias=False,
+                                  dtype="bfloat16", parallel_residual=True, shared_parallel_norm=True,
+                                  head_bias=True, position_embedding="learned")
+        variables = initialized(model, jax.random.key(0))
+        kernel = variables["params"]["layers_0"]["mlp"].pop("down_proj")["kernel"]
+        down = {"kernel": NvFp4.quantized(kernel)}
+        variables[QUANTIZATION] = {"layers_0": {"mlp": {"down_proj": down}}}
+    else:
+        decoder = Pretrained.load(CODECS.parent / "hf/qwen3-tiny", dtype="float32")
+        model, variables = decoder.model, decoder.variables
+    coded = coded_tables(variables, sites=("embed_tokens",))
+    objective = LMObjective(model, seq_len=8, variables=coded)
+    one = jnp.asarray(1, jnp.int32)
+    state = TrainState(step=one, microstep=one, updates=one, variables=coded, opt_state=(),
+                       ema=None, key=jax.random.key(0), scale=None, window_size=one)
+    source, export = tmp_path / "run", tmp_path / "release"
+    with Checkpoints(str(source)) as checkpoints:
+        checkpoints.save(1, state, artifact=objective.inference_record())
+    assert main(["export", str(source), str(export)]) == 0
+
+    released = Pretrained.load(export, dtype=model.dtype)
+    if native:
+        shapes = Pretrained.load(export, dtype=model.dtype, weights=False)
+        assert jax.tree.structure(shapes.variables) == jax.tree.structure(coded)
+        jax.tree.map(np.testing.assert_array_equal, released.variables, coded)
+    else:
+        table = coded[QUANTIZATION]["embed_tokens"]["embedding"]
+        np.testing.assert_array_equal(read_weights(export)["model.embed_tokens.weight"], table.decoded())
+    ids = jnp.asarray([[2, 7, 4, 3, 2]], jnp.int32)
+    np.testing.assert_array_equal(released.model.apply(released.variables, ids), model.apply(coded, ids))
+
+
 def _decoded_truth(model, dense):
     """`model`'s float64 twin over the `dense` variables (a packed load's banks decoded), widened: the truth a
     packed model and its decoded twin are judged against."""
@@ -557,6 +625,7 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     finally:
         SOURCE_SHAPES.reset(token)
     assert jax.tree.structure(ahead.variables) == jax.tree.structure(wide.variables)
+    _direct_shapes(tmp_path, wide)
     np.testing.assert_array_equal(
         wide.variables["params"]["layers_0"]["mlp"]["experts"]["gate_proj"]["kernel"][0, :32, 0],
         tensors[gates[0]][0, :32].astype(np.float32) * 3)
@@ -593,6 +662,15 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     expected = logits(coded, tokens)
     for tree in (plain["variables"], placed["variables"]):
         np.testing.assert_array_equal(logits(tree, tokens), expected)
+
+
+def _direct_shapes(source, wide):
+    """An expert projection with even one non-power scale stays dense at either product dtype."""
+    for dtype in ("bfloat16", "float32"):
+        shapes = Pretrained.load(source, dtype=dtype, packed_weights=True, weights=False)
+        live = wide if dtype == "float32" else Pretrained.load(source, dtype=dtype, packed_weights=True)
+        assert jax.tree.map(lambda x: (x.shape, x.dtype), shapes.variables) == jax.tree.map(
+            lambda x: (x.shape, x.dtype), live.variables)
 
 
 def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stores():

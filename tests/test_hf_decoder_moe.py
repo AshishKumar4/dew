@@ -172,6 +172,9 @@ def test_an_mxfp4_gpt_oss_loaded_packed_without_its_weights_holds_the_banks_its_
     dense = Pretrained.load(source, dtype="float32", packed_weights=True)
     decoded = Pretrained.load(source, dtype="float32")
     jax.tree.map(np.testing.assert_array_equal, dense.variables, decoded.variables)
+    shapes = Pretrained.load(source, dtype="float32", packed_weights=True, weights=False)
+    assert jax.tree.map(lambda x: (x.shape, x.dtype), shapes.variables) == jax.tree.map(
+        lambda x: (x.shape, x.dtype), dense.variables)
 
 
 def _spread_powers(source: Path, *, all_banks: bool = True) -> None:
