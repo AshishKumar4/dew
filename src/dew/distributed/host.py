@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import itertools
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from typing import Protocol, runtime_checkable
@@ -387,6 +388,54 @@ class Held:
 
     def release(self) -> None:
         """Keep the copy for the next placement."""
+
+
+@dataclasses.dataclass(frozen=True)
+class StackedRows:
+    """A run's rows on the host as the one leaf whose `leading` shape they fill, in its order, a `HostSource`:
+    a read stacks each row's part of the index, each row read as it is read (a `HostSource` itself, a
+    memory-mapped array's view), so `place_leaf` holds one device shard of the stack at a time and never the
+    stack, and `release` gives back what each row's reads left resident."""
+
+    rows: tuple[HostSource | np.ndarray, ...]
+    leading: tuple[int, ...]
+    cast: np.dtype | None = None
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (*self.leading, *self.rows[0].shape)
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def stored(self) -> np.dtype:
+        first = self.rows[0]
+        return first.stored if isinstance(first, HostSource) else first.dtype
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self.stored if self.cast is None else self.cast
+
+    def read(self, index: tuple[slice, ...] | None) -> np.ndarray:
+        index = (*(index or ()), *(slice(None),) * (self.ndim - len(index or ())))
+        lead, rest = index[:len(self.leading)], index[len(self.leading):]
+        ranges = [range(*part.indices(size)) for part, size in zip(lead, self.leading, strict=True)]
+        pieces = [self.rows[int(np.ravel_multi_index(at, self.leading))] for at in itertools.product(*ranges)]
+        read = np.stack([row.astype(self.dtype).read(rest) if isinstance(row, HostSource)
+                         else np.asarray(row[rest], self.dtype) for row in pieces])
+        return read.reshape((*map(len, ranges), *read.shape[1:]))
+
+    def astype(self, dtype: np.dtype) -> StackedRows:
+        return dataclasses.replace(self, cast=np.dtype(dtype))
+
+    def release(self) -> None:
+        for row in self.rows:
+            if isinstance(row, HostSource):
+                row.release()
+            else:
+                evict(row)
 
 
 def released(trees) -> None:

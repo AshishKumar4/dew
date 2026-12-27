@@ -2200,6 +2200,13 @@ def _cpu_fit(path, count, *, build):
                             dataclasses.replace(saved, probes={unbound.digest: unbound})):
                 with pytest.raises(ValueError):
                     ahead.AheadOfTime.read(ahead.filed(earlier), path)
+            # So are a programs file's probes, which its load handed no device (`probes_handed`).
+            probed = os.path.join(os.path.dirname(path), "probes.dew-aot")
+            with open(probed, "wb") as file:
+                file.write(ahead.filed(ahead.AheadPrograms(saved.built, {}, tuned=True, at_run=(),
+                                                           probes={unbound.digest: unbound})))
+            with pytest.raises(ValueError):
+                ahead.AheadPrograms.load(probed)
         probes = record(trainer.plan, "plan")["probes"]
         first, *_ = listed(probes, "probes", read=record, what="probes")
         assert "compiled" not in record(first["spent"], "spent")

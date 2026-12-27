@@ -788,3 +788,104 @@ def test_a_trainers_second_fit_on_the_examples_clock_reads_its_update_as_that_cl
     run.fit(Pipeline(Memory(documents)).read("streamed").pack(SEQ + 1).batch(BATCH), examples=4 * BATCH,
             log_every=1)
     assert run.plan["layers_whole_for"]
+
+
+def _placed(run: Trainer):
+    """`run`'s state placed as a one-step fit would hold it (`Trainer.place`)."""
+    run.validate(steps=1)
+    return run.place()
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_one_stage_start_takes_its_held_runs_over_stacked_where_the_state_keeps_them():
+    """A one-stage stage-local run handed its weights on the host stacks each run its state keeps stacked
+    once, where the state places it, a device shard at a time (`execution.staged_held`), and its start takes
+    those banks over: the state holds the weights handed, its average its own copy, and the start's program
+    aliases every parameter it is handed and holds no copy of the run, where each layer placed whole on
+    every device beside the stack the start made of them fragmented a forty-layer start out of memory (row
+    20730). A run's host rows, arrays or a checkpoint's leaves read as they are read, stack as `np.stack`
+    stacks them, shard by shard; rows of two stacked leaves cut in one trace and stacked together are no one
+    leaf restacked."""
+    from flax.traverse_util import flatten_dict
+
+    from dew.interop.streaming import SourceLeaf
+    from dew.nn.kernels.options import shapes_of
+    from dew.training.distributed import start_compiled
+    from dew.training.execution import host_bank
+
+    model = decoder()
+    held = jax.tree.map(np.asarray, nn.unbox(model.init(jax.random.key(7), jnp.zeros((1, SEQ), jnp.int32))))
+    run = trainer(model, ADAM, MeshSpec(), 1, variables=held, ema=0.99)
+    state, _, _ = _placed(run)
+    handed = flatten_dict(held["params"])
+    for path, leaf in flatten_dict(run.stored(state).variables["params"]).items():
+        np.testing.assert_array_equal(np.asarray(leaf), handed[path])
+
+    def buffers(tree) -> set[int]:
+        return {leaf.unsafe_buffer_pointer() for leaf in jax.tree.leaves(tree)}
+
+    assert not buffers(state.ema) & buffers(state.variables["params"])
+
+    start = run._started(resume="never")
+    compiled = start_compiled(start.placing, start.initializer, shapes_of(start.key), start.abstract,
+                              start.shardings, run.device_mesh)
+    memory = compiled.memory_analysis()
+    size = sum(np.asarray(leaf).nbytes for leaf in handed.values())
+    assert memory.alias_size_in_bytes >= size, (memory.alias_size_in_bytes, size)
+    assert memory.temp_size_in_bytes < size // 10, (memory.temp_size_in_bytes, size)
+
+    rows = [np.arange(12, dtype=np.float32).reshape(3, 4) + 100 * index for index in range(4)]
+    split = jax.sharding.NamedSharding(MeshSpec(fsdp=2).build(jax.devices()[:2]),
+                                       jax.sharding.PartitionSpec(None, None, None, "fsdp"))
+    bank = host_bank([*rows[:3], SourceLeaf((rows[3],), np.dtype(np.float32))], split, None, (1, 4))
+    np.testing.assert_array_equal(np.asarray(bank), np.stack(rows).reshape(1, 4, 3, 4))
+
+    from dew.nn.backbones.layer_names import array_rows, restacking
+
+    def interleaved(first, second):
+        with restacking():
+            return stacked_rows([array_rows((), first, (1, 2))[0], array_rows((), second, (1, 2))[1]], (1, 2))
+
+    first = jnp.arange(12, dtype=jnp.float32).reshape(1, 2, 6)
+    mixed = jax.jit(interleaved)(first, first + 100.0)
+    np.testing.assert_array_equal(np.asarray(mixed), np.stack([first[0, 0], first[0, 1] + 100.0])[None])
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_one_stage_residual_read_loop_holds_its_alike_sub_blocks_stacked_and_reads_them_in_place():
+    """A one-stage stage-local run of a residual-read loop whose sub-blocks repeat (`block_size=2` over a
+    four-layer block) holds the block as one run of their period, which its passes read in place, where each
+    pass stacked every layer of the block again each step: its step holds fewer temporaries than the run
+    keeping its layers apart, it validates over the runs a validation pass cuts (`decoder_stages._unread`),
+    and it trains on par with that run (check 1). A decode over the state so stored, whose residual reads run
+    a layer at a time, reads every layer of the run as the layers handed it."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    def looped(core_read: bool, steps: int):
+        rule = ResidualReads(block_size=2, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
+                             adapter_rank=4, memory_lanes=1, identity_keys=True, core_read=core_read)
+        return decoder(loop=Loop(steps=steps, layers=(0, 4), step_norm=False, remat=steps > 1,
+                                 backprop_steps=steps, gathered=False, rule=rule, sampler="exp"))
+
+    model = looped(core_read=True, steps=2)
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32)))
+    validation = {"val": token_rows(VOCAB, BATCH, SEQ + 1, seed=99)}
+    temporaries = {}
+    for local in (True, False):
+        run = trainer(model, ADAM, MeshSpec(), 1, variables=variables, ema=None, stage_local=local)
+        run.fit(stream(), validation=validation, steps=2, eval_every=2, log_every=1)
+        temporaries[local] = run.executable.memory_analysis().temp_size_in_bytes
+    assert temporaries[True] < temporaries[False], temporaries
+    held, _, _ = _placed(trainer(model, ADAM, MeshSpec(), 1, variables=variables, ema=None))
+    assert set(held.variables["params"]["stages"]["layers_0_3"]) == {"layers_0", "layers_1"}
+    assert_trains_as_unstaged(model, ADAM, "a residual-read block stacked at its period")
+
+    decoding = looped(core_read=False, steps=1)
+    variables = nn.unbox(decoding.init(jax.random.key(1), jnp.zeros((1, SEQ), jnp.int32)))
+    state, _, _ = _placed(trainer(decoding, ADAM, MeshSpec(), 1, variables=variables, ema=None))
+    assert "stages" in state.variables["params"]
+    tokens = jnp.arange(1, 3, dtype=jnp.int32).reshape(1, 2)
+    (read, _), (want, _) = (decoding.apply(tree, tokens, train=False, decode=True, mutable=["cache"])
+                            for tree in (state.variables, variables))
+    np.testing.assert_array_equal(np.asarray(read), np.asarray(want))
