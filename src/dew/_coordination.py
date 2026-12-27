@@ -868,6 +868,17 @@ _BEGINNING = threading.Lock()
 """Held while work begins behind (`begun_behind`) and while a release holds it (`work_held`)."""
 
 
+def _begin_anew() -> None:
+    """A forked child's own `_BEGINNING`: one its parent's other thread held as it forked stays held in the
+    child, whose first `begun_behind` would wait for ever."""
+    global _BEGINNING
+    _BEGINNING = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_begin_anew)
+
+
 def work_finished() -> None:
     """Wait for every thread the program's end would (`begun_behind`), the last begun first, those begun
     meanwhile among them, without the notice each gives there."""
