@@ -566,7 +566,7 @@ class AheadOfTime:
                 _same_fields(path, companion, label)
                 companions.append(companion.executable)
         _current(path, "step", [step.executable, *companions])
-        _assigned(path, [step.executable, *(step.probes or {}).values()])
+        _bound(path, [step.executable, *(step.probes or {}).values()])
         return step
 
     def loaded(self, devices: Sequence | None = None) -> jax.stages.Compiled:
@@ -1065,7 +1065,7 @@ class AheadPrograms:
             )
         _current(path, "programs", [*programs.programs.values(),
                                     *(each.executable for each in (programs.kept or {}).values())])
-        _assigned(path, (programs.probes or {}).values())
+        _bound(path, (programs.probes or {}).values())
         return programs
 
     def loaded(self) -> dict[str, jax.stages.Compiled]:
@@ -1165,7 +1165,7 @@ def _current(path: str | Path, what: str, held: Sequence[object]) -> None:
                          "load: compile them ahead again")
 
 
-def _assigned(path: str | Path, held: Iterable[Executable]) -> None:
+def _bound(path: str | Path, held: Iterable[Executable]) -> None:
     """Refuse the file at `path` where an executable it loads onto its recorded devices (a step, a runtime
     probe, `held`) was saved without them, by an earlier Dew: it is compiled again (`probes_handed`)."""
     if any(executable.device_ids is None for executable in held):

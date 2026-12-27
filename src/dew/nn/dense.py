@@ -129,10 +129,18 @@ def packed_ternary(module: nn.Module, name: str = "kernel") -> bool:
 def watched_or_owned(module: nn.Module) -> bool:
     """Whether `module`'s calls must run as Flax and a wrapper see them, no rule of Dew's standing in for its
     computation (`dew.nn.derivatives.bind`'s launch arm, which differentiates a function of arrays apart from
-    the module's scope): a quantization scope of Dew's (`INTERCEPTED`) or a direct Qwix provider's
-    (`providing`: any of its ops, at any path its rules name, may be a rule's), a Flax method interceptor
-    installed (`intercepting`: a watch's), or its caller capturing its calls' outputs (`observed`)."""
-    return INTERCEPTED.value or providing() or intercepting(module) or observed(module)
+    the module's scope): a rule's owner (`owned`), a Flax method interceptor installed (`intercepting`: a
+    watch's), or its caller capturing its calls' outputs (`observed`)."""
+    return owned() or intercepting(module) or observed(module)
+
+
+def owned() -> bool:
+    """Whether a rule's owner runs the call: a quantization scope of Dew's (`INTERCEPTED`, an adapted model's
+    among them) or a direct Qwix provider's (`providing`: any of its ops, at any path its rules name, may be
+    a rule's). The model's own `apply` enters both, so they hold alike wherever it runs, its training passes
+    and a stage-local store's layout read through it (`dew.nn.scoped.read_over`), where a watch's interceptor
+    or a caller's capture (`watched_or_owned`'s other parts) holds in the pass alone."""
+    return INTERCEPTED.value or providing()
 
 
 def providing() -> bool:
