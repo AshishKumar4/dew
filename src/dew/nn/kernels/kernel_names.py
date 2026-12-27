@@ -76,11 +76,12 @@ def kernel_of(name: str) -> tuple[str, str | None, str | None]:
     return kernel, None, None
 
 
-def native(name: str, named: Collection[str] = ()) -> bool:
-    """Whether the device kernel `name` is a Rime or Pallas-Triton launch's, not one XLA compiled of its own
-    fusions: Rime's prefix, a launch's digest, or a Triton kernel without one that `named` lists."""
-    return (name.startswith("rime_") or LAUNCH_SUFFIX.search(name) is not None
-            or kernel_of(name)[0] in named)
+def native_kind(name: str, named: Collection[str] = ()) -> str | None:
+    """Whose launch the device kernel `name` is: 'rime' by Rime's prefix, 'triton' by a launch's digest or, a
+    Pallas-Triton kernel without one, by `named` listing it; None for one XLA compiled of its own fusions."""
+    if name.startswith("rime_"):
+        return "rime"
+    return "triton" if LAUNCH_SUFFIX.search(name) is not None or kernel_of(name)[0] in named else None
 
 
 def launch_name(kernel: str, launch: str | None, index: str | None = None) -> str:
