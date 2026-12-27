@@ -367,22 +367,10 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     chosen = norm_swiglu.gated_rms_kernel(implementation, x, gate, scale, dtype, activation, axes=axes,
                                           form=form, epsilon=epsilon)
     if chosen == 'rime':
-<<<<<<< HEAD
-        return norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation, portable, axes=axes,
-                                          form=form)
-    from jax.core import Tracer
-
-    if isinstance(epsilon, Tracer):
-        return _xla_norm(implementation, portable, x, gate, scale)
-    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
-                Realization(portable, launch=True))
-    return _xla_norm(implementation, call, x, gate, scale)
-=======
         return norm_swiglu.gated_rms_norm(
             x, gate, scale, epsilon, dtype, activation,
             lambda x, gate, scale: portable(x, gate, epsilon, scale), axes=axes, form=form)
     return _xla_bound_norm(implementation, portable, (x, gate), epsilon, scale)
->>>>>>> origin/main
 
 
 @functools.partial(normalized_in_fp32, static_argnums=(3, 4, 5, 6, 7))
@@ -472,13 +460,7 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
         return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False,
                                     portable=lambda x, scale, e=eps: _unweighted_rms(x, e), axes=axes,
                                     inverse_rounded=True)
-<<<<<<< HEAD
-    from jax.core import Tracer
-
-    if isinstance(eps, Tracer):
-=======
     if isinstance(eps, jax.Array | np.ndarray):
->>>>>>> origin/main
         return _xla_norm(implementation, _unweighted_rms, x, eps)
     return _xla_norm(implementation, lambda v: _unweighted_rms(v, eps), x)
 
