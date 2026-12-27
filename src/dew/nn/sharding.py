@@ -2286,9 +2286,18 @@ def factor_axes(kernel: LogicalAxes, factor: str, ndim: int, *, batch: int = 0) 
 
 
 def dense_entry[T](read: Callable[[Suffix], T | None], path: Suffix) -> T | None:
-    """A packed weight's original entry, including an adapter's frozen base."""
-    held = read(("params", *path))
-    return read((FROZEN, *path)) if held is None else held
+    """The dense entry under the weight's own variables root. A teacher
+    owns a separate set of collections. A policy names a subtree within
+    each collection. Both locations survive the change of collection.
+    """
+    from dew.nn.dense import QUANTIZATION
+
+    at = next((i for i, part in enumerate(path) if part in (QUANTIZATION, "params", FROZEN)), None)
+    if at is None:
+        return None
+    owner, weight = path[:at], path[at + 1:]
+    held = read((*owner, "params", *weight))
+    return read((*owner, FROZEN, *weight)) if held is None else held
 
 
 def looked_up(path, ndim: int) -> bool:
@@ -2297,7 +2306,7 @@ def looked_up(path, ndim: int) -> bool:
     keys = tuple(jax.tree_util.DictKey(entry) if isinstance(entry, str) else entry for entry in path)
     stored = stored_path(keys)
     if keys and isinstance(keys[-1], jax.tree_util.GetAttrKey) and len(stored) > 1:
-        axes = dense_entry(boxed_at, parameter_path(stored)[1:-1]) or ()
+        axes = dense_entry(boxed_at, parameter_path(stored)[:-1]) or ()
     else:
         axes = declared_axes(stored, ndim) or ()
     return next((axis for axis in axes[:-1] if axis is not None), None) == "vocab"

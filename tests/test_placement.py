@@ -274,7 +274,7 @@ def test_coded_policy_and_adapter_inputs_split_their_codes_and_scales_by_vocabul
         with objective.boxes():
             held = trainer.place()[0].variables
         if objective is distilling:
-            rows = HeldRows.placed(held, lambda: jax.eval_shape(lambda: objective.init(jax.random.key(0), {})))
+            rows = HeldRows.placed(held, lambda: jax.eval_shape(lambda: distilling.init(jax.random.key(0), {})))
             own = rows.trimmed(held)["teacher"][QUANTIZATION]
             jax.tree.map(np.testing.assert_array_equal, own, coded[QUANTIZATION])
         for key in location:

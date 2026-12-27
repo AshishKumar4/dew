@@ -800,18 +800,16 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     from dew.nn.kernels.formats import PACKED_BANKS
 
     held = dict(table)
-    for path, bank in flatten_dict(dict(variables.get(QUANTIZATION, {}))).items():
+    for path, bank in flatten_dict(dict(variables)).items():
+        if not isinstance(bank, (*PACKED_BANKS, CodedRows)) or QUANTIZATION not in path:
+            continue
         dense = dense_entry(table.get, path)
         if dense is None:
             continue
-        if isinstance(bank, PACKED_BANKS):
-            planes = bank.leaf_axes(dense)
-        elif isinstance(bank, CodedRows):
-            planes = {"codes": dense, "scales": (*dense[:-1], None)}
-        else:
-            continue
+        planes = ({"codes": dense, "scales": (*dense[:-1], None)}
+                  if isinstance(bank, CodedRows) else bank.leaf_axes(dense))
         for name, axes in planes.items():
-            held[(QUANTIZATION, *path, name)] = axes
+            held[(*path, name)] = axes
     return held
 
 

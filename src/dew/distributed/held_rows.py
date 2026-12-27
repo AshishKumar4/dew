@@ -101,7 +101,7 @@ class HeldRows:
                     source = (FROZEN if names[0] == "params" else "params", *names[1:])
                 # A coded table's fields have the dense parameter's row dimensions.
                 # Its last dimension is a feature or scale, never a vocabulary.
-                original = (dense_entry(own.get, source[1:-1]) if source[:1] == (QUANTIZATION,)
+                original = (dense_entry(own.get, source[:-1]) if QUANTIZATION in source
                             else own.get(source))
                 keys = path if source == names else tuple(jax.tree_util.DictKey(name) for name in source)
                 if original is not None and len(original) == len(shape) and looked_up(keys, len(shape)):

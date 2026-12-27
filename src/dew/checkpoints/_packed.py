@@ -54,26 +54,85 @@ def _stored(tree):
     return jax.tree.map(lambda node: stored(node) if _packed(node) else node, tree, is_leaf=_packed)
 
 
-def packed_fields(tree: Mapping) -> dict:
-    """The tree of packed nodes before Orbax serializes them as mappings.
-    Each terminal holds a registered type and the static fields absent
-    from the arrays. Keep path components separate, including nested
-    variables trees, lists and names containing a slash.
-    """
+def _descriptors(tree):
+    """The logical type and static fields a storage record describes."""
     from dew.nn.kernels.formats import RECORDS, CodedRows
 
     kinds = {record.type: (kind.__name__, record.static) for kind, record in RECORDS.items()}
     kinds[CodedRows] = (CodedRows.__name__, ())
-    fields = {}
     for path, node in jax.tree_util.tree_leaves_with_path(tree, is_leaf=lambda x: type(x) in kinds):
         if type(node) in kinds:
             name, static = kinds[type(node)]
-            *parents, key = _names(path)
-            at = fields
-            for parent in parents:
-                at = at.setdefault(parent, {})
-            at[key] = [name, {field: getattr(node, field) for field in static}]
+            yield _names(path), [name, {field: getattr(node, field) for field in static}]
+
+
+def packed_fields(tree: Mapping) -> dict:
+    """The packed nodes before Orbax serializes them as mappings. Keep
+    path components separate, including lists and names containing a slash.
+    """
+    fields = {}
+    for (*parents, key), descriptor in _descriptors(tree):
+        at = fields
+        for parent in parents:
+            at = at.setdefault(parent, {})
+        at[key] = descriptor
     return fields
+
+
+def check_packed(template, stored, custom: Mapping, *, root: tuple[str, ...] = ()) -> None:
+    """Compare the requested records at their storage paths, after expanding
+    any layer banks. Equal physical planes can hold different logical shapes.
+    A supplied value absent from the checkpoint is kept by the caller.
+    """
+    from dew.checkpoints._state_trees import _at
+
+    if "packed" not in custom:
+        return
+    for path, requested in _descriptors(template):
+        found = _at(custom["packed"], (*root, *path))
+        if found != requested and _at(stored, path) is not None:
+            name = "/".join((*root, *path))
+            raise ValueError(f"{name} was saved as {found}, but the restore requests {requested}")
+
+
+def _inputs_of(names: tuple[str, ...]):
+    """Outputs supplying a legacy decoder matrix's input dimension.
+    The path is relative to the owning collection. GPT-OSS stores
+    gate and up interleaved at the expert scope, without a kernel key.
+    """
+    module = names[:-1] if names[-1:] == ("kernel",) else names
+    if not module:
+        return
+    prefix, projection, suffix = module[:-1], module[-1], names[len(module):]
+    if projection == "lm_head":
+        yield (*prefix, "embed_tokens", "embedding"), 1
+        return
+    partners = {
+        "down_proj": (("up_proj", 1), ("gate_proj", 1), ("gate_up_proj", 2)),
+        "gate_proj": (("down_proj", 1),),
+        "up_proj": (("down_proj", 1),),
+        "gate_up_proj": (("down_proj", 1),),
+        "q_proj": (("o_proj", 1),),
+        "k_proj": (("o_proj", 1),),
+        "v_proj": (("o_proj", 1),),
+        "o_proj": (("q_proj", 1),),
+    }
+    for name, parts in partners.get(projection, ()):
+        yield (*prefix, name, *suffix), parts
+
+
+def _paired_depth(tree, root, owner, names, width) -> int | None:
+    """A projection's unpadded width, using only its own model's arrays."""
+    from dew.batch import FROZEN
+    from dew.checkpoints._state_trees import _at
+    from dew.nn.dense import QUANTIZATION
+
+    for relative, parts in _inputs_of(names):
+        for collection in (QUANTIZATION, "params", FROZEN):
+            peer = (*owner, collection, *relative)
+            if peer[:len(root)] == root and (matrix := _at(tree, peer[len(root):])) is not None:
+                return width(matrix) // parts
+    return None
 
 
 def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bool = False):
@@ -113,6 +172,30 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
         return {(*prefix, *_names(path)): leaf.shape[-2]
                 for path, leaf in jax.tree_util.tree_leaves_with_path(params) if leaf.ndim >= 2}
 
+    def matrix(kind, fields, **static):
+        return kind(**{key: fields[key] for key in RECORDS[kind].leaves}, **static)
+
+    def width(node):
+        if isinstance(node, Mapping):
+            name = forms[frozenset(node)]
+            node = CodedRows(**node) if name == CodedRows.__name__ else matrix(kinds[name], node)
+        return node.shape[-1]
+
+    def legacy_depth(path: tuple[str, ...]) -> int | None:
+        from dew.state import VARIABLE_FIELDS
+
+        at = path.index(QUANTIZATION)
+        owner, names = path[:at], path[at + 1:]
+        # The inference artifact describes only the primary variables
+        # and their averages. Earlier steps recorded no teacher model.
+        holder = owner[1:] if owner[:1] == ("inner",) else owner
+        if not holder or (len(holder) == 1 and holder[0] in VARIABLE_FIELDS):
+            dense = tuple(f"layers_{run.start}" if (run := group_layers(name)) else name
+                          for name in names if name != "stages")
+            if (depth := declared_depths().get(dense)) is not None:
+                return depth
+        return _paired_depth(tree, root, owner, names, width)
+
     def visit(node, fields, path):
         if isinstance(fields, list):
             name, static = fields
@@ -136,15 +219,10 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
         if _packed(node):
             return node
         kind = kinds[name]
-        record = RECORDS[kind]
         fields = node if isinstance(node, Mapping) else vars(node)
-        bank = kind(**{key: fields[key] for key in record.leaves}, **static)
+        bank = matrix(kind, fields, **static)
         if legacy and isinstance(bank, NvFp4) and not static:
-            # An old bank of identical layers stores one leading layer axis.
-            names = path[path.index(QUANTIZATION) + 1:]
-            dense_path = tuple(f"layers_{run.start}" if (run := group_layers(name)) else name
-                               for name in names if name != "stages")
-            depth = declared_depths().get(dense_path)
+            depth = legacy_depth(path)
             if depth is not None and depth != bank.shape[-2]:
                 bank = dataclasses.replace(bank, depth=depth)
         record = record_of(bank, fields["form"]) if isinstance(node, Mapping) else node
