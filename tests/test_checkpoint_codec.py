@@ -195,8 +195,8 @@ def test_arrays_larger_than_the_memory_a_transfer_may_hold_move_in_tiles(tmp_pat
     staged, live, decoded = [], [0], _planes._PlaneRead.decoded
 
     async def decoding(read, index):
-        held = read.need(math.prod(stop - start for start, stop in _planes._slice_bounds(index, read.shape))
-                         * read.dtype.itemsize)
+        cells = math.prod(len(range(n)[sl]) for sl, n in zip(index, read.shape, strict=True))
+        held = read.need(cells * read.dtype.itemsize)
         live[0] += held
         staged.append((held, live[0]))
         try:
@@ -342,19 +342,29 @@ def test_a_coded_teacher_restores_through_its_frozen_collection(tmp_path):
         # even though Orbax describes those fields as plain mapping keys.
         @struct.dataclass
         class Stats:
+            variance: jax.Array
             mean: jax.Array
 
         class Lookup(NamedTuple):
             stats: Stats
             table: object
 
-        lookup = Lookup(Stats(normal(2)), coded["quantization"]["embed_tokens"]["embedding"])
+        lookup = Lookup(Stats(normal(3), normal(2)), coded["quantization"]["embed_tokens"]["embedding"])
         variables = {**state.variables, "base": {"lookup": lookup}}
         held = dataclasses.replace(state, step=jnp.int32(2), variables=variables)
         checkpoints.save(2, held)
         checkpoints.wait()
         restored, _ = checkpoints.restore(held, 2)
         jax.tree.map(np.testing.assert_array_equal, restored.variables["base"]["lookup"], lookup)
+        # A reader without the dataclass uses mappings. Their iteration order
+        # differs from the dataclass's, as do their keys for the same fields.
+        for tree in (checkpoints.restore(None, 2)[0]["variables"],
+                     checkpoints.variables(ema=False, on_host=True),
+                     checkpoints.variables(ema=False, mesh=one_device())):
+            plain = tree["base"]["lookup"]
+            np.testing.assert_array_equal(plain["stats"]["mean"], lookup.stats.mean)
+            np.testing.assert_array_equal(plain["stats"]["variance"], lookup.stats.variance)
+            jax.tree.map(np.testing.assert_array_equal, plain["table"], lookup.table)
 
 
 def test_a_frozen_references_weights_are_stored_once(tmp_path):

@@ -30,7 +30,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from dew import _cache
 from dew._coordination import agreed
 from dew.batch import FROZEN, Variables, unboxed
-from dew.distributed.regions import Region, host_read, joined, local_parts, local_source
+from dew.distributed.regions import bounds, host_read, joined, local_parts, local_source
 from dew.nn.kernels.options import program
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import (
@@ -396,21 +396,21 @@ def held_past(leaf, own: tuple[int, ...], *, rows: Collection[tuple[int, ...]] =
     each brought to the host whole, a host-memory shard being sliced on the device otherwise.
     A selection of a bank's `rows` checks just those rows, including on a split leading axis."""
     blocks = ([(shard.index, shard.data) for shard in leaf.addressable_shards] if isinstance(leaf, jax.Array)
-              else [(tuple(slice(None) for _ in own), leaf)])
+              else [(None, leaf)])
     for index, block in blocks:
-        bounds = _bounds(index, np.shape(leaf))
-        reaching = [(axis, size - start) for axis, ((start, stop), size) in enumerate(zip(bounds, own,
+        region = bounds(index, np.shape(leaf))
+        reaching = [(axis, size - start) for axis, ((start, stop), size) in enumerate(zip(region, own,
                                                                                            strict=True))
                     if stop > size]
         if not reaching:
             continue
         held = None
         for row in rows:
-            if not all(start <= at < end for at, (start, end) in zip(row, bounds, strict=False)):
+            if not all(start <= at < end for at, (start, end) in zip(row, region, strict=False)):
                 continue
             if held is None:
                 held = host_read(block)
-            part = held[tuple(at - start for at, (start, _) in zip(row, bounds, strict=False))]
+            part = held[tuple(at - start for at, (start, _) in zip(row, region, strict=False))]
             for axis, first in reaching:
                 if np.any(part[(slice(None),) * (axis - len(row)) + (slice(max(0, first), None),)]):
                     return True
@@ -438,9 +438,9 @@ def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None, *, present: 
                 not leaf.committed and sharding.is_fully_addressable))):
         return program(_padded, static_argnums=(1, 2), out_shardings=sharding)(leaf, shape, dtype)
     parts = (local_parts(leaf, sharding, shape, local=local, phase="resizing a host table")
-             if isinstance(leaf, jax.Array) else {tuple((0, n) for n in np.shape(leaf)): np.asarray(leaf)})
+             if isinstance(leaf, jax.Array) else {bounds(None, np.shape(leaf)): np.asarray(leaf)})
     return jax.make_array_from_callback(
-        shape, sharding, lambda index: joined(parts, _bounds(index, shape), dtype), dtype=dtype)
+        shape, sharding, lambda index: joined(parts, bounds(index, shape), dtype), dtype=dtype)
 
 
 def _padded(leaf: jax.Array, shape: tuple[int, ...], dtype: np.dtype) -> jax.Array:
@@ -449,9 +449,3 @@ def _padded(leaf: jax.Array, shape: tuple[int, ...], dtype: np.dtype) -> jax.Arr
     cut = tuple(slice(0, min(own, held)) for own, held in zip(leaf.shape, shape, strict=True))
     widths = [(0, held - part.stop) for part, held in zip(cut, shape, strict=True)]
     return jnp.pad(leaf[cut], widths).astype(dtype)
-
-
-def _bounds(index: tuple[slice, ...] | None, shape: tuple[int, ...]) -> Region:
-    """The region a shard at `index` of an array of `shape` holds."""
-    assert index is not None, "JAX hands each addressable shard its index"
-    return tuple(part.indices(extent)[:2] for part, extent in zip(index, shape, strict=True))
