@@ -445,9 +445,51 @@ def flash_attention(query, key, value, causal: bool, sliding_window=None, sinks=
                                        ("activation_batch", None)))
 
 
+def _triton_tile(query, resident, streamed, stages, *, backward):
+    """Fit tokamax's power-of-two tiles to one block's shared memory.
+
+    Both VJP sweeps hold two operand panels on each axis (K/V and Q/dO), a transposed
+    probability tile and three pipelined fp32 row statistics. Forward holds Q beside
+    the staged K/V panels. The Pallas loads pad the head width to a power of two.
+    Keep the resident axis a multiple of the inner one on the causal VJP diagonal.
+    """
+    from jax.experimental import pallas as pl
+
+    budget = generation.shared_budget(generation.gpu_target())
+    size = query.dtype.itemsize
+    panel = pl.next_power_of_2(query.shape[-1]) * size
+    while resident > 1 or streamed > 1:
+        if backward:
+            panels = 2 * (resident + streamed * max(1, stages - 1))
+            stats = 3 * streamed * (stages - 1) * jnp.dtype(jnp.float32).itemsize
+        else:
+            panels = resident + streamed * stages
+            stats = resident * (stages - 1) * size
+        if panels * panel + resident * streamed * size + stats <= budget:
+            break
+        if resident > streamed:
+            resident //= 2
+        else:
+            streamed //= 2
+    return resident, streamed
+
+
+def _triton_pullback(residuals, out, dout, query, key, value, **options):
+    """Select the backward's own config at the operands and precision tokamax passes to it."""
+    from tokamax._src.ops.attention.pallas_triton_vjp import PallasTritonFlashAttentionVjp
+
+    backward = PallasTritonFlashAttentionVjp()
+    operands = residuals, out, dout, query, key, value
+    config = backward.bind(*operands, **options).default_config
+    n1, m1 = _triton_tile(query, config.block_n1, config.block_m1, config.num_stages, backward=True)
+    m2, n2 = _triton_tile(query, config.block_m2, config.block_n2, config.num_stages, backward=True)
+    tile = dataclasses.replace(config, block_m1=m1, block_n1=n1, block_m2=m2, block_n2=n2)
+    return backward.replace(config=tile)(*operands, **options)
+
+
 def triton_attention(query, key, value, causal: bool):
-    """tokamax's Pallas-Triton flash kernel over `[B, S, H, D]` arrays, at
-    tokamax's heuristic config, with jax.nn's default scale of 1/sqrt(D).
+    """tokamax's Pallas-Triton flash kernel over `[B, S, H, D]` arrays, with the selected
+    forward and backward tiles fitted to the GPU and jax.nn's default scale of 1/sqrt(D).
 
     It takes grouped key heads and any length itself. A Pallas call has no
     partitioning rule, so on a mesh it runs per shard (`on_attention_shards`).
@@ -458,11 +500,18 @@ def triton_attention(query, key, value, causal: bool):
     from the forward's and the weights it rebuilds from the forward's
     residuals diverge exponentially at large logits.
     """
-    import tokamax
+    from tokamax._src.ops.attention.pallas_triton import PallasTritonFlashAttention
 
-    return on_attention_shards(lambda query, key, value: tokamax.dot_product_attention(
-        query * query.shape[-1] ** -0.5, key, value, scale=1.0, is_causal=causal,
-        implementation='triton'), query, key, value)
+    def local(query, key, value):
+        forward = PallasTritonFlashAttention()
+        query = query * query.shape[-1] ** -0.5
+        bound = forward.bind(query, key, value, logits_scale=1., is_causal=causal, precision=None)
+        config = bound.default_config
+        q, k = _triton_tile(query, config.block_q, config.block_k, config.num_stages, backward=False)
+        run = forward.replace(config=dataclasses.replace(config, block_q=q, block_k=k), vjp=_triton_pullback)
+        return run(query, key, value, logits_scale=1., is_causal=causal, precision=None)
+
+    return on_attention_shards(local, query, key, value)
 
 
 def products_precision(dtype, precision) -> str:
