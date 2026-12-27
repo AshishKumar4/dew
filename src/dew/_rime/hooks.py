@@ -179,7 +179,7 @@ class Program:
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
-            unsigned: Sequence[int] = (), tile: tuple[int, int] = TILE,
+            unsigned: Sequence[int] = (), tile: tuple[int, ...] = TILE,
             out_spans: Sequence[int | None] | None = None) -> Program:
     """The program and live sides of `fn` over `lanes` tiles of `tile_dtype` (each `TILE`; those
     `unsigned` names uint32, a packed operand's codes of each stream, `Packing`'s) and of each side's
@@ -249,7 +249,7 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
 
 
 def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
-            tile_dtype, unsigned: Sequence[int], tile: tuple[int, int] = TILE):
+            tile_dtype, unsigned: Sequence[int], tile: tuple[int, ...] = TILE):
     """`fn` traced at `lanes` tiles (`tile`) of `tile_dtype` (those `unsigned` names uint32) then each side's
     tile, its outputs' work alone (`programs.pruned`): a value no output reads (the primal a pullback's
     forward forms) is no node of its program, nor a side only it reads one the program reads."""

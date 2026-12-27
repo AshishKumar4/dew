@@ -302,37 +302,46 @@ def recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: j
     `rounded_to`, the dtype the matrix's values are taken in (a wider master's compute values,
     `precision.rounded_operand`'s, its gradient the master's dtype): rounded as MXFP8's quantization reads
     them, no copy of them made; every other recipe's quantization reads them rounded first."""
-    return _recipe_projection(rows, matrix, group_sizes, out_dtype=out_dtype, bias=bias,
-                              tensor_scale=tensor_scale, weight_scale=weight_scale, rounded_to=rounded_to,
-                              split=stated_row_axes())
-
-
-def _recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
-                       out_dtype, bias: jax.Array | None = None, tensor_scale: jax.Array | None = None,
-                       weight_scale: jax.Array | None = None, rounded_to: DTypeLike | None = None,
-                       split: tuple[str, ...] = ()) -> jax.Array | None:
-    """`recipe_projection`'s body, each device's share of rows a recipe's map splits over the manual `split`
-    axes (`_projected_apart`, `recipe_general`'s): a current-scaled NVFP4 recipe's tensor scales of the
-    shares the whole tensors' (`bits.nvfp4_own_scale`'s peak over every share), forward and reverse."""
-    from dew.nn.numerics import recipe_role
-
-    held, refusal = recipe_role(), recipe_refusal(*matrix.shape[-2:])
-    if held is None or refusal is not None:
-        if held is not None:  # a run's recipe that leaves this projection: its route reported
-            generation.route(RECIPES[held[0].recipe].choice, kernel="unquantized", preferred=held[0].recipe,
-                             refusal=refusal)
+    recipe = _admitted_recipe(*matrix.shape[-2:])
+    if recipe is None:
         return None
-    recipe = held[0]
-    if (recipe.tensor_scaling == "delayed") != (tensor_scale is not None):
-        raise ValueError("a delayed-scaling NVFP4 recipe's projection takes its rows' tensor scale, and only "
-                         "it does (`LowPrecision.tensor_scaling`)")
-    taken = RECIPES[recipe.recipe]
     # Quantization and its zero padding see complete values, including a projection's
     # input formed from partial sums on an Explicit mesh. Decide the recipe first.
     rows, matrix, bias, tensor_scale, weight_scale = reductions_dropped(
         sums_taken((rows, matrix, bias, tensor_scale, weight_scale)))
+    return _recipe_projection_normalized(
+        rows, matrix, group_sizes, recipe, out_dtype=out_dtype, bias=bias,
+        tensor_scale=tensor_scale, weight_scale=weight_scale, rounded_to=rounded_to,
+        split=stated_row_axes(), allow_map=True)
+
+
+def _admitted_recipe(depth: int, width: int):
+    """Return the active recipe if it admits `(depth, width)`, else report refusal and return `None`."""
+    from dew.nn.numerics import recipe_role
+
+    held, refusal = recipe_role(), recipe_refusal(depth, width)
+    if held is None or refusal is not None:
+        if held is not None:
+            generation.route(RECIPES[held[0].recipe].choice, kernel="unquantized", preferred=held[0].recipe,
+                             refusal=refusal)
+        return None
+    return held[0]
+
+
+def _recipe_projection_normalized(rows: jax.Array | MxFp8, matrix: jax.Array,
+                                  group_sizes: jax.Array | None, recipe, *, out_dtype,
+                                  bias: jax.Array | None = None, tensor_scale: jax.Array | None = None,
+                                  weight_scale: jax.Array | None = None,
+                                  rounded_to: DTypeLike | None = None,
+                                  split: tuple[str, ...] = (), allow_map: bool = False) -> jax.Array:
+    """Already-normalized body of `recipe_projection`, called once from `recipe_projection` and
+    `_recipe_general` without repeating `reductions_dropped(sums_taken(...))`."""
+    if (recipe.tensor_scaling == "delayed") != (tensor_scale is not None):
+        raise ValueError("a delayed-scaling NVFP4 recipe's projection takes its rows' tensor scale, and only "
+                         "it does (`LowPrecision.tensor_scaling`)")
+    taken = RECIPES[recipe.recipe]
     edge = SCALE_DEPTH
-    spec = _recipe_map(rows.codes if isinstance(rows, MxFp8) else rows)
+    spec = _recipe_map(rows.codes if isinstance(rows, MxFp8) else rows) if allow_map else None
     if isinstance(rows, MxFp8) and (recipe.recipe != "mxfp8" or spec is not None):
         rows = rows.decoded(out_dtype)
     if weight_scale is not None and not taken.tensor_scaled:
@@ -343,8 +352,16 @@ def _recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: 
     rounding = {} if rounded_to is None else {"rounded_to": rounded_to}
     if spec is not None:
         assert not isinstance(rows, MxFp8)
-        return _projected_apart(rows, matrix, group_sizes, out_dtype=out_dtype, bias=bias, spec=spec,
-                                tensor_scale=tensor_scale, weight_scale=weight_scale, **rounding)
+        names, local_split = mesh_axes(spec[0]), _row_domain(spec)
+
+        def projected(local_rows, mat, sizes_in, b, t_scale, w_scale):
+            local_g = None if sizes_in is None else local_sizes(sizes_in, local_rows.shape[0], names)
+            return _recipe_projection_normalized(
+                local_rows, mat, local_g, recipe, out_dtype=out_dtype, bias=b, tensor_scale=t_scale,
+                weight_scale=w_scale, split=local_split, allow_map=False, **rounding)
+
+        return on_shards(projected, spec, (rows, matrix, group_sizes, bias, tensor_scale, weight_scale),
+                         whole=(1, 2, 3, 4, 5))
     groups, count = (1 if matrix.ndim == 2 else matrix.shape[0]), _row_count(rows)
     # A biased product's sums stay fp32 through the bias, as the template's epilogue adds it (moe's
     # `_biased`): one rounding of the whole.
@@ -565,32 +582,6 @@ def _grouped_chain(recipe, rows, up, down, gate, activation, group_sizes, *, out
                    live=layout.source.size, interpret=False, names=names, group_blocks=layout.blocks,
                    rounded=rounded, grouped=True)
     return layout.restored(out)
-
-
-def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, spec, tensor_scale=None,
-                     weight_scale=None, rounded_to=None) -> jax.Array:
-    """`recipe_projection` of rows placed at `spec` (`_recipe_map`), split by Explicit axes (rows 4854, 4859)
-    or automatic ones alone (row 6719): each device's rows its own projection (`on_shards`, whose map is
-    unchecked as a Pallas launch's must be), laid in whole 128-row blocks of its own as a data-parallel recipe
-    quantizes them, the matrix, the groups' sizes and the bias whole on every device and the matrix's and
-    bias's gradients summed over the devices (the map's transpose). Experts' sizes count every device's rows
-    together, each group's after the last's: a device's groups are its share of each (`local_sizes`). A
-    delayed recipe's `tensor_scale` whole on every device too: the run's one scale, every device's rows
-    quantized under it; and the matrix's `weight_scale` (`kept_columns`) whole as the matrix is; its values
-    `rounded_to` as each device's quantization reads them, no rounded copy of it made."""
-
-    names, split = mesh_axes(spec[0]), _row_domain(spec)
-
-    def projected(rows, matrix, group_sizes, bias, tensor_scale, weight_scale):
-        sizes = None if group_sizes is None else local_sizes(group_sizes, rows.shape[0], names)
-        out = _recipe_projection(rows, matrix, sizes, out_dtype=out_dtype, bias=bias,
-                                 tensor_scale=tensor_scale, weight_scale=weight_scale, rounded_to=rounded_to,
-                                 split=split)
-        assert out is not None, "the recipe takes the projection on every device as on the whole"
-        return out
-
-    return on_shards(projected, spec, (rows, matrix, group_sizes, bias, tensor_scale, weight_scale),
-                     whole=(1, 2, 3, 4, 5))
 
 
 def local_sizes(group_sizes: jax.Array, count: int, names: tuple) -> jax.Array:
@@ -2002,7 +1993,7 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         with generation.probing():
             consumes = norm_swiglu.consumes_supplied_total(
                 norm.norm.implementation, source, norm.scale, norm.norm.result_dtype(dtype),
-                fp32_statistics=True)
+                fp32_statistics=True, dynamic_epsilon=norm.dynamic_epsilon)
         if not consumes:
             # Only a supplied-total norm consumer uses the GEMM sum-of-squares epilogue.
             return False
@@ -2351,11 +2342,12 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
     rows lie. `tensor_scale`, the rows' tensor scale under the run's delayed scaling, an operand of the
     product as `recipe_projection` takes it (a traced value: a scale held in no trace's key would serve a
     later scale's call the first one's program). `weight_scale`, `recipe_projection`'s (`kept_columns`)."""
-    from dew.nn.numerics import recipe_role
-
     # An empty product is its layer's plain dot, whatever the recipe: no quantizer takes zero work, and no
     # empty operand lays out as matrices (row 13328).
-    if recipe_role() is None or lhs.size == 0 or rhs.size == 0:
+    if lhs.size == 0 or rhs.size == 0:
+        return None
+    recipe = _admitted_recipe(*extents(lhs.shape, rhs.shape, dimension_numbers))
+    if recipe is None:
         return None
     # Complete operands, once, before a scale reads them or a map splits them (an input formed from partial
     # sums on an Explicit mesh, `recipe_projection`'s).
@@ -2363,32 +2355,33 @@ def recipe_general(lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_dtype,
         sums_taken((lhs, rhs, tensor_scale, weight_scale)))
     (contracted, _), (batch, _) = dimension_numbers
     if (not batch and tuple(contracted) == (lhs.ndim - 1,)
-            and recipe_refusal(*extents(lhs.shape, rhs.shape, dimension_numbers)) is None
             and (spec := _recipe_map(lhs)) is not None):
         # A layer's tokens placed as they lie (a sequence axis's beside the rows'), each device's laid out as
         # matrices and multiplied in its own map, the matrix and the scales whole (`_recipe_map`).
         split = _row_domain(spec)
 
         def local(lhs, rhs, tensor_scale, weight_scale):
-            out = _recipe_general(lhs, rhs, dimension_numbers, out_dtype, tensor_scale, weight_scale, split)
-            assert out is not None, "the recipe takes the product on every device as on the whole"
-            return out
+            return _recipe_general(lhs, rhs, dimension_numbers, recipe, out_dtype, tensor_scale,
+                                   weight_scale, split, allow_map=False)
 
         return on_shards(local, spec, (lhs, rhs, tensor_scale, weight_scale), whole=(1, 2, 3))
-    return _recipe_general(lhs, rhs, dimension_numbers, out_dtype, tensor_scale, weight_scale,
-                           stated_row_axes())
+    return _recipe_general(lhs, rhs, dimension_numbers, recipe, out_dtype, tensor_scale, weight_scale,
+                           stated_row_axes(), allow_map=True)
 
 
-def _recipe_general(lhs, rhs, dimension_numbers, out_dtype, tensor_scale, weight_scale, split
-                    ) -> jax.Array | None:
-    """`recipe_general`'s product laid out as matrices (`grouped_rows`), each device's share's where its map
-    splits the rows over `split` (`_recipe_projection`'s)."""
+def _recipe_general(lhs, rhs, dimension_numbers, recipe, out_dtype, tensor_scale, weight_scale, split, *,
+                    allow_map: bool) -> jax.Array:
+    """`recipe_general`'s already-normalized product laid out as matrices (`grouped_rows`), each device's
+    share's where its map splits the rows over `split` (`_recipe_projection_normalized`)."""
     rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
     batched = bool(dimension_numbers[1][0])
     sizes = jnp.full((matrices.shape[0],), count, jnp.int32) if batched else None
-    out = _recipe_projection(rows, matrices, sizes, out_dtype=out_dtype, tensor_scale=tensor_scale,
-                             weight_scale=weight_scale, split=split)
-    return None if out is None else out.reshape(shape)
+    out = _recipe_projection_normalized(rows, matrices, sizes, recipe, out_dtype=out_dtype,
+                                        tensor_scale=tensor_scale, weight_scale=weight_scale, split=split,
+                                        allow_map=allow_map)
+    return out.reshape(shape)
+
+
 def grouped_rows(lhs: jax.Array, rhs: jax.Array, dimension_numbers
                  ) -> tuple[jax.Array, jax.Array, int, tuple]:
     """A layer's product (`jax.lax.dot_general`'s `dimension_numbers`) laid out as a grouped GEMM's operands:
