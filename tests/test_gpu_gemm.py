@@ -163,7 +163,7 @@ def _encode_cells() -> tuple[Cell, ...]:
     return (
         Cell("an NVFP4 launch writes its quantizer's bytes, div.rn.f32 holding them",
              gemm_nvfp4.an_nvfp4_launch_writes_its_quantizers_bytes,
-             "sm90", at_run=EXACT_CODES, native={"launch": "nvfp4 quantize", "division": "div.rn.f32"}),)
+             "sm100", at_run=EXACT_CODES, native={"launch": "nvfp4 quantize", "division": "div.rn.f32"}),)
 
 
 def _syrk_and_tail_cells():

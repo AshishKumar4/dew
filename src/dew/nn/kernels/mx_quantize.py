@@ -53,6 +53,8 @@ class QuantizeCase:
     transpose: bool
     whole: bool
     gated: tuple | None = None
+    slices: tuple[int, ...] = ()
+    accurate: bool = False
 
 
 def supports(format: str) -> tuple[Requirement[QuantizeCase], ...]:
@@ -95,19 +97,22 @@ def _untranslatable(case: QuantizeCase) -> str | None:
     return None if isinstance(program, str) else str(program)
 
 
-def _quantized(x, *scale, format: str, transpose: bool):
+def _quantized(x, *scale, format: str, transpose: bool, slices: tuple[int, ...] = (),
+               accurate: bool = False):
     """A source's quantization as its launch makes it (`rime.block_quantize`), an NVFP4 one's tensor scale
     beside it."""
     return composites.block_quantize(x, format=format, transpose=transpose,
-                                     tensor_scale_buf=scale[0] if scale else None)
+                                     tensor_scale_buf=scale[0] if scale else None, slices=slices,
+                                     accurate=accurate)
 
 
 def declined(case: QuantizeCase, format: str, sm: str) -> str | None:
     """Why Rime's planner on `sm` declines `format`'s quantization of `case`'s source, a `[rows, depth]`
     source of its dtype (`composites.Launch.declined`); None where it takes it."""
     scale = (jax.ShapeDtypeStruct((), jnp.float32),) if format == "nvfp4" else ()
-    return composites.launch(_quantized, jax.ShapeDtypeStruct((case.rows, case.depth), case.dtype), *scale,
-                             format=format, transpose=case.transpose).declined(sm)
+    return composites.launch(
+        _quantized, jax.ShapeDtypeStruct((case.rows, case.depth), case.dtype), *scale,
+        format=format, transpose=case.transpose, slices=case.slices, accurate=case.accurate).declined(sm)
 
 
 SUPPORTS = supports("mxfp8")
@@ -149,7 +154,7 @@ def quantized_both(x: jax.Array, *, live: jax.Array | None = None, rounded_to=No
 
 
 def launched(op: Op[QuantizeCase], x, *, transpose: bool, whole: bool | None = None,
-             gated: tuple | None = None) -> bool:
+             gated: tuple | None = None, slices: tuple[int, ...] = ()) -> bool:
     """Whether `op` (`QUANTIZE`, `nvfp4_quantize.QUANTIZE`) runs its launch on `x` (blocked along its rows
     with `transpose`, each group's), as its selector decides (`QuantizeCase`); `whole`, whether the launch
     reads its source whole where `x` is a spec of what it quantizes (`launched_whole` of `x` where None);
@@ -157,8 +162,10 @@ def launched(op: Op[QuantizeCase], x, *, transpose: bool, whole: bool | None = N
     if transpose and x.ndim < 2:
         return False
     rows = x.shape[-2] if transpose else math.prod(x.shape[:-1])
+    norm_slices = tuple(int(i) for i in slices)
+    norm_slices = () if (not norm_slices or norm_slices == (0,)) else norm_slices
     case = QuantizeCase(jnp.dtype(x.dtype), rows, x.shape[-1] if x.ndim else 0, transpose,
-                        launched_whole(x) if whole is None else whole, gated)
+                        launched_whole(x) if whole is None else whole, gated, norm_slices, _accurate())
     return select(op, case).kernel == 'rime'
 
 
@@ -168,11 +175,13 @@ def _accurate() -> bool:
 
 
 def rime_quantized(x: jax.Array, *sides: jax.Array, **attrs) -> tuple[jax.Array, ...]:
-    """`composites.block_quantize`'s outputs over `x` (`[..., rows, depth]`) at `attrs`, laid as Dew reads
-    them: the launch takes a matrix or a batch of them (`[B, rows, depth]`, `x`'s leading axes one), each
-    output laid back at `x`'s leading axes, and a batch's scales in their block-scale tiles (`tiled_scales`,
-    `tiled_scales_col`; the launch's 512 bytes a tile, in their order) as `formats.scales_tiled`'s
-    `[..., rows / 128, depth / 128, 32, 16]`."""
+    """`composites.block_quantize`'s outputs over `x` (`[..., rows, depth]`, or a 1D vector `[depth]`
+    launched as `[1, depth]`) at `attrs`, laid as Dew reads them: the launch takes a matrix or a batch of
+    them (`[B, rows, depth]`, `x`'s leading axes one), each output laid back at `x`'s leading axes, and a
+    batch's scales in their block-scale tiles (`tiled_scales`, `tiled_scales_col`; the launch's 512 bytes a
+    tile, in their order) as `formats.scales_tiled`'s `[..., rows / 128, depth / 128, 32, 16]`."""
+    if x.ndim == 1:
+        return tuple(each[0] for each in composites.block_quantize(x[None, :], *sides, **attrs))
 
     lead = x.shape[:-2]
     batch = x.reshape(-1, *x.shape[-2:]) if len(lead) > 1 else x

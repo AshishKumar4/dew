@@ -783,20 +783,24 @@ def row_map(*sides: jax.Array, program: str, outputs: str | None = None, aliases
 
 
 def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array | float | None,
-                         tiled_scales: bool, accurate: bool, scale_group_blocks: int = 1
-                         ) -> tuple[jax.Array, jax.Array]:
+                         tiled_scales: bool, accurate: bool, scale_group_blocks: int = 1,
+                         slices: tuple[int, ...] = ()) -> tuple[jax.Array, jax.Array]:
     """fp32 `src`'s codes and scale bytes (uint8) blocked along its last axis by Dew's one rule of each
     format: MXFP8's (`mx_quantize.coded`, four blocks a power-of-two scale where `scale_group_blocks` is
-    4, `mx_quantize.grouped_coded`), NVFP4's at `tensor_scale` (`nvfp4_quantize.coded`, Transformer
-    Engine's arithmetic unless `accurate`); the scales in their block-scale tiles where `tiled_scales`."""
+    4, `mx_quantize.grouped_coded`), NVFP4's at `tensor_scale` (`nvfp4_quantize.coded`, or
+    `nvfp4_quantize.sliced_coded` for multi-term residual `slices`, Transformer Engine's arithmetic unless
+    `accurate`); the scales in their block-scale tiles where `tiled_scales`."""
     from dew.nn.kernels import formats, mx_quantize, nvfp4_quantize
 
     if format == "mxfp8":
         grouped = scale_group_blocks == 4
         codes, scales = mx_quantize.grouped_coded(src) if grouped else mx_quantize.coded(src)
     else:
-        codes, scales = nvfp4_quantize.coded(src, jnp.asarray(tensor_scale, jnp.float32).reshape(()),
-                                             fast=not accurate)
+        ts = jnp.asarray(tensor_scale, jnp.float32).reshape(())
+        if slices and tuple(slices) != (0,):
+            codes, scales = nvfp4_quantize.sliced_coded(src, ts, tuple(slices), fast=not accurate)
+        else:
+            codes, scales = nvfp4_quantize.coded(src, ts, fast=not accurate)
     if tiled_scales:
         scales = formats.scales_tiled(scales)
         if src.ndim == 3:
@@ -813,7 +817,8 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
                            rounded_to: str | None = None, dynamic_tensor_scale: bool = False,
                            prologue: str | None = None, input_parts: int = 1,
                            decoded_dtype: str | None = None, kept_dtype: str | None = None,
-                           scale_group_blocks: int = 1) -> tuple[jax.Array, ...]:
+                           scale_group_blocks: int = 1,
+                           slices: tuple[int, ...] = ()) -> tuple[jax.Array, ...]:
     """`rime.block_quantize`: the source `x` (its rows past `live` zeros, each value first rounded to
     `rounded_to`) through its `prologue` where given (an element program of its `input_parts` column parts
     side by side, its sides the operands after the tensor scale; its output kept in `kept_dtype`), or a
@@ -837,7 +842,7 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
     if rounded_to is not None:
         xf = xf.astype(_dtype_from_tag(rounded_to)).astype(jnp.float32)
     quantize = functools.partial(_quantize_blocks_f32, format=format, tensor_scale=ts_eff, accurate=accurate,
-                                 scale_group_blocks=scale_group_blocks)
+                                 scale_group_blocks=scale_group_blocks, slices=slices)
     if dual_orientation:
         return (*quantize(xf, tiled_scales=tiled_scales),
                 *quantize(jnp.swapaxes(xf, -2, -1), tiled_scales=tiled_scales_col))
@@ -877,9 +882,11 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
                    fused_gated_swiglu: bool = False, keep_activation: bool = False,
                    prologue: str | None = None, input_parts: int = 1, decoded_dtype: DTypeLike | None = None,
                    kept_dtype: DTypeLike | None = None, scale_group_blocks: int = 1,
+                   slices: tuple[int, ...] = (),
                    accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.block_quantize` (`format='mxfp8'|'nvfp4'`, 2D/3D, single or dual orientation, a prologue
-    program's output of its `sides` where given, decoded where `decoded_dtype`)."""
+    program's output of its `sides` where given, decoded where `decoded_dtype`, single-pass residual NVFP4
+    terms where `slices` is non-default)."""
     ops: list[jax.Array] = [x]
     if live is not None:
         ops.append(jnp.asarray(live, dtype=jnp.int32).reshape(1))
@@ -887,6 +894,7 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
         ops.append(jnp.asarray(tensor_scale_buf, dtype=jnp.float32).reshape(1))
     rt_tag = (rounded_to if isinstance(rounded_to, str)
               else (_dtype_tag(rounded_to) if rounded_to is not None else None))
+    norm_slices = tuple(int(i) for i in slices)
     return _emit(
         "rime.block_quantize", _block_quantize_decomp, *ops, *sides, format=format,
         tensor_scale=float(tensor_scale) if (tensor_scale is not None and tensor_scale_buf is None) else None,
@@ -901,6 +909,7 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
         decoded_dtype=None if decoded_dtype is None else _dtype_tag(jnp.dtype(decoded_dtype)),
         kept_dtype=None if kept_dtype is None else _dtype_tag(jnp.dtype(kept_dtype)),
         scale_group_blocks=scale_group_blocks if scale_group_blocks > 1 else None,
+        slices=norm_slices if (norm_slices and norm_slices != (0,)) else None,
         accurate=accurate, uses_pdl=uses_pdl)
 
 
