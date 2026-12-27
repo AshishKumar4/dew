@@ -737,31 +737,10 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
     return ci.Processes(last, earlier, outputs, recycles + 1, first_selected, first_elig)
 
 
-def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element],
-                  processes: Processes) -> tuple[list[str], list, list[ET.Element]]:
-    """Row `name`'s grade (`red`, `failed`) by its last process's own cases (`own`), joined by its earlier
-    processes' (`ran_in_processes`, run past a recycle): red unless every test its first process selected
-    (recycle.py's `SELECTED`) was reported by one of them, whatever a later collection found (a test a later
-    import no longer defines, or one a later collection dropped unreported, never ran); each earlier one's
-    failures its too, and their cases its tests, timings and cells beside the last's."""
-    file = ci.grading.owning(name)
-    before = [case for case in processes.earlier if ci.grading.of(case, name)]
-    chosen = {node for node in processes.first_selected if ci.grading.owning(node) == file}
-    never_ran = sorted(chosen - {ci.grading.node_of(case) for case in [*before, *own]})
-    if not chosen or never_ran:
-        red = [*red, "its processes, run past a recycle, reported not every test its first selected: "
-               + (", ".join(never_ran[:6]) if chosen else "its first process's selection unread")]
-    if not before:
-        return red, failed, own
-    red_before, failed_before, _ = ci.grading.graded(
-        name, before, processes.earlier, {}, reported=True, returncode=0, expired=None, running=None)
-    return red_before + red, failed_before + failed, before + own
-
-
 def row_tests(name: str, own: list[ET.Element],
               collection_info: Mapping[str, Any] = MappingProxyType({})) -> dict:
     """Row `name`'s tests, each by its node with its seconds (`tests`): its cases `own`, a run past a
-    recycle's earlier ones among them (`graded_across`); those of them pytest skipped (`skipped`); that they
+    recycle's earlier ones among them (`ran_in_processes`); those pytest skipped (`skipped`); that they
     are the whole attempt's (`attempt_scope`), as trainci's timings read it; and the post-deselection
     `cpu_eligible`/`device_only` node IDs recorded during collection so fresh and cached rows alike carry
     skip eligibility without re-collecting (rows 14313, 18996)."""
@@ -850,13 +829,12 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     # A row named by a test node (`file::test`) is graded by its own cases (`grading.of`), its file's
     # collection and visits its own: a GPU lane runs each such row in a task of its own (`lane_units`).
     for name in tests:
-        own = [case for case in terminal if ci.grading.of(case, name)]
+        own = [case for case in cases if ci.grading.of(case, name)]
         owner = ci.grading.owning(name)
         red, failed, cause = ci.grading.graded(name, own, terminal, counts.get(owner, {}),
                                                reported, returncode, deadline if expired else None,
-                                               running, pid.is_file(), running)
-        if processes.segments > 1:
-            red, failed, own = ci.graded_across(name, red, failed, own, processes)
+                                               running, pid.is_file(), running,
+                                               processes.first_selected if processes.segments > 1 else None)
         unobserved, seconds = name not in shares, shares.get(name, 0.0)
         ran.append({"name": ci.row(python, name, group), "exitCode": 1 if red else 0, "seconds": seconds,
                     "output": "\n".join(red + ([dump[:12000]] if dump else [])

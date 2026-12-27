@@ -88,9 +88,8 @@ def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path
     assert row["forward_backward_tflops"] > 0 and len(row["forward_backward_samples_ms"]) == config.steps
 
 
-def test_attention_benchmark_filters_vendor_support(with_deterministic_ops):
-    import jax
-    import jax.numpy as jnp
+def test_attention_benchmark_filters_vendor_support(with_deterministic_ops, monkeypatch):
+    from types import SimpleNamespace
 
     from dew.nn.kernels import generation
 
@@ -108,14 +107,41 @@ def test_attention_benchmark_filters_vendor_support(with_deterministic_ops):
         wide, supported = tool.measure(tool.cases(sweep), sweep)
     assert not wide["served"] and supported["served"] and supported["forward_backward_ms"] > 0, supported
 
-    config = tool.BenchmarkConfig(forward_only=True)
+    # The benchmark must identify the arm it actually ran, even when its first choice cannot serve.
+    import jax
+    import numpy as np
+
+    unavailable: set[str] = set()
+    measured: list[str] = []
+    tags = ("rime", "flash", "cudnn")
+
+    def kernel(name):
+        return SimpleNamespace(refused=lambda facts, forced: "unavailable" if name in unavailable else None)
+
+    def samples(call, *, warmup, repeats):
+        if repeats:
+            measured.append(tags[int(call())])
+        return [0.001] * repeats
+
+    # Use the production G4 shapes for selection without allocating or timing their tensors on CPU.
+    monkeypatch.setattr(tool, "ATTENTION", SimpleNamespace(kernel=kernel))
+    monkeypatch.setattr(jax.random, "normal",
+                        lambda key, shape, dtype: np.broadcast_to(np.array(0, dtype), shape))
+    monkeypatch.setattr(tool, "attention_fn", lambda name, *args, **kw: lambda q, k, v: tags.index(name))
+    monkeypatch.setattr(tool, "samples", samples)
     with generation.assumed(generation.gpu_target("g4")):
-        for width, winner in ((128, "cudnn"), (256, "flash")):
-            q, kv = (jax.ShapeDtypeStruct((1, 4096, h, width), jnp.bfloat16) for h in (32, 8))
-            facts = tool.attention_case(q, kv, value=kv, causal=True, planned=False, named="vendor")
-            assert tool._vendor_order(facts, config)[0] == winner
-            chosen, _ = tool._vendor(q, kv, kv, config, causal=True, sinks=None, groups=None, runs=None)
-            assert chosen == "cudnn"
+        for width, winner in ((128, "cudnn"), (256, "flash"), (256, "cudnn")):
+            config = tool.BenchmarkConfig(forward_only=True, sequence_lengths=(4096,), head_dims=(width,),
+                                          batch_size=1, heads=32, kv_groups=4, causal=(True,), steps=2)
+            measured.clear()
+            ours, vendor = tool.measure(tool.cases(config), config)
+            assert measured.count(winner) == measured.count("rime") == config.steps
+            assert ours["forward_reference"] == vendor["implementation"] == winner
+            if winner == "flash":
+                unavailable.add("flash")
+        unavailable.add("cudnn")
+        ours, vendor = tool.measure(tool.cases(config), config)
+        assert not vendor["served"] and "forward_reference" not in ours
 
 
 def test_bidirectional_timing_keeps_future_keys_and_the_target(monkeypatch):
@@ -199,4 +225,4 @@ def test_a_step_compiled_ahead_for_an_absent_gpu_is_a_sample_of_its_planners_sec
     assert isinstance(seconds, float) and seconds > 0
     assert set(plan) == set(gate.SELECTED) and plan["split"] == 1
     # Its seconds by their parts: JAX's traces, lowerings and compiles, and the algebra's passes.
-    assert set(parts) == {"traced", "lowered", "compiled", "start"} and parts["compiled"] > 0
+    assert parts and set(parts) == {"traced", "lowered", "compiled", "start"} and parts["compiled"] > 0

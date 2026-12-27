@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -177,6 +178,19 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
     given = {"mainline": "", "ends": 1000, "runners": 3, "shards": [
         {"id": number, "seconds": took, "tasks": [{"idx": number, "python": "3.12"}]}
         for number, took in seconds.items()]}
+    # The initial eligibility check has only the workflow payload and a runner clock.
+    workflow = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())
+    setup = [step if step.get("id") == "room" else
+             {"if": step.get("if", ""), "run": "echo reached >> setup"}
+             for step in workflow["jobs"]["shards-run"]["steps"] if "contains(" not in step.get("if", "")]
+    for left in (0, 250):
+        window = {**given, "ends": time.time() + left}
+        runner = tmp_path / f"window-{left}"
+        runner.mkdir()
+        acted(setup, {}, runner, {
+            "PATH": os.environ["PATH"],
+            "INPUT_SHARDS_JSON": base64.b64encode(gzip.compress(json.dumps(window).encode())).decode()})
+        assert (runner / "setup").exists() == (left > 0)
     # `gh api --paginate URL ...`: every artifact, or those of the name asked for.
     (tmp_path / "gh").write_text(
         f'#!/bin/sh\n[ ! -e "{silent}" ] || exit 1\ncase "$3" in\n'
@@ -240,7 +254,8 @@ def test_each_bundle_is_run_by_one_runner_that_ends_it_in_time_and_the_rest_by_n
     assert sum(map(bool, ran.values())) >= 5
     assert all(now + seconds[number] > 1000 for number in ran if not ran[number] for now in left.values())
     silent.touch()
-    assert len(ran[step(6, 0)]) == 2
+    taken = step(6, 0)
+    assert taken is not None and len(ran[taken]) == 2
 
 
 def acted(steps: list[dict], given: dict[str, str], temp: Path, env: dict[str, str]) -> dict[str, dict]:
@@ -382,6 +397,7 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
         for archive in glob.glob(uploading["with"]["path"].replace("${{ runner.temp }}", str(work))):
             shutil.copy(archive, left)
     [naming] = [step["run"] for step in running["steps"] if step.get("id") == "compiled-for"]
+    work = tmp_path / "work-0"
     for name in ("src", "tests"):
         (work / name).symlink_to(ROOT / name)
     for isa in ("AVX2", "AVX2", "AVX"):
@@ -499,14 +515,15 @@ def test_a_lint_shards_gates_run_beside_each_other_and_each_answers(tmp_path: Pa
         '[ -e one.began ] && [ -e two.began ] || exit 9\n'
         'echo "$2 read $BASE"; [ "$2" = one ] || exit 3\n')})
     every, *_ = json.loads(workflow[True]["workflow_dispatch"]["inputs"]["lint_shards"]["default"])
+    common = {**os.environ, "RUNNER_TEMP": str(tmp_path), "INPUT_BASE": "abc", "INPUT_LINT_SCOPE": "",
+              "SHARD_PYTHON": ""}
     for name, gates in (("pair", ["one", "two"]), (every["name"], every["gates"])):
-        env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "INPUT_BASE": "abc", "INPUT_LINT_SCOPE": "",
-               "SHARD_NAME": name, "SHARD_GATES_JSON": json.dumps(gates), "SHARD_PYTHON": ""}
+        env = {**common, "SHARD_NAME": name, "SHARD_GATES_JSON": json.dumps(gates)}
         assert subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env).returncode == 1
         kept = json.loads((tmp_path / f"shard-out/{name}.json").read_text())
         assert [(each["gate"], each["exit"], each["tail"]) for each in kept] == [
             ("one", 0, "one read abc"), ("two", 3, "two read abc")]
-    green = {**env, "SHARD_GATES_JSON": '["one"]'}  # The other has begun already.
+    green = {**common, "SHARD_NAME": "one", "SHARD_GATES_JSON": '["one"]'}  # The other has begun already.
     assert subprocess.run(["bash", "-c", script], cwd=tmp_path, env=green).returncode == 0
 
 
