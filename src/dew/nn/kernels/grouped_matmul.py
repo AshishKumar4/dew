@@ -350,7 +350,7 @@ def _rime_admitted(case: GroupedCase) -> RimeLaunch | selection.Refusal:
     def declined(sm: str) -> str | None:
         best = RimeLaunch.planned(sm, *_rime_launch(case, plan, sm))
         if _rime_gemv_candidate(case):
-            gemv = RimeLaunch.planned(sm, *_rime_gemv_launch(case))
+            gemv = _rime_gemv(case, sm)
             if gemv.quote.beats(best.quote):
                 best = gemv
         taken.append(best)
@@ -360,13 +360,28 @@ def _rime_admitted(case: GroupedCase) -> RimeLaunch | selection.Refusal:
     return taken[0] if refused is None else refused
 
 
-def _rime_gemv_launch(case: GroupedCase) -> tuple[Callable, tuple]:
-    """The decode GEMV's launch at `case`'s operands (`splitk_gemv`), `(launch, operands)`: its tokens times
-    its one matrix, a function of the call's array operands as `_rime_launch`'s is."""
+def _rime_gemv(case: GroupedCase, sm: str) -> RimeLaunch:
+    """Compare the unsplit GEMV with the proposed split and its actual merge launch."""
     args, options = case.stated
     out_dtype = jnp.dtype(options['out_dtype'])
-    return ((lambda tokens, other: _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype)),
-            tuple(args[:2]))
+    operands = tuple(args[:2])
+
+    def direct(tokens, other):
+        return _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype)
+
+    single = RimeLaunch.planned(sm, direct, operands)
+    if single.quote.reason is not None:
+        return single
+    parts = _rime_composites.gemv_parts(sm, args[0], case.extents[2], out_dtype)
+    if parts == 1:
+        return single
+
+    def split(tokens, other):
+        sums = _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype, requested_splits=parts)
+        return _rime_composites.splitk_gemv_merge(sums, io_dtype=tokens.dtype, output_dtype=out_dtype)
+
+    paired = RimeLaunch.planned(sm, split, operands)
+    return paired if paired.quote.beats(single.quote) else single
 
 
 def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, tuple]:

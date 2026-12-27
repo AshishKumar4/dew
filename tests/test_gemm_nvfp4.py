@@ -560,7 +560,7 @@ def _routed_on_an_h100(rows: int, matrix: formats.NvFp4, sizes, mesh: AbstractMe
     return {route.kernel for route in routes if route.choice == "nvfp4"}
 
 
-@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "xla")])
+@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (4096, "xla")])
 def test_an_nvfp4_banks_route_reads_the_rows_each_of_its_experts_multiplies(each, kernel):
     """Hopper decode reads the bank in place. Prefill can instead amortize one BF16 decode."""
     experts = 4
@@ -1208,16 +1208,18 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
         mx_modes = composite_modes(mx_lowered)
         assert nv_modes == [("nvfp4_w", False, "gathered_rows")], (sm, nv_modes)
         assert mx_modes == [("mxfp8_w", False, "gathered_rows")], (sm, mx_modes)
-    # Larger groups can amortize tensor-core tiles. Automatic selection must price the
-    # prologue read alongside native weight-only and decoding all four matrices.
-    large, large_values = nvfp4_bank(19, 4, 512, 128)
-    large_mx = formats.MxFp8Bank.of(jnp.asarray(large_values, jnp.bfloat16))
-    tokens = jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
-    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
-        for matrix in (large, large_mx):
-            lowered = jax.jit(lambda x, b, sz: gemm.gemm(x, b, sz, out_dtype=jnp.bfloat16)).lower(
-                tokens, matrix, jax.ShapeDtypeStruct((4,), jnp.int32))
-            assert composite_modes(lowered) == [("none", True, "none")]
+    # At 128 rows per matrix the native weight-only tiles win. Larger groups here amortize
+    # the prologue. Charging only the weight-only alternative would decode the entire bank.
+    for each, depth in ((128, 512), (4096, 256)):
+        large, large_values = nvfp4_bank(19, 4, depth, 128)
+        large_mx = formats.MxFp8Bank.of(jnp.asarray(large_values, jnp.bfloat16))
+        tokens = jax.ShapeDtypeStruct((4 * each, depth), jnp.bfloat16)
+        with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+            for matrix, mode in ((large, "nvfp4_w"), (large_mx, "mxfp8_w")):
+                lowered = jax.jit(lambda x, b, sz: gemm.gemm(x, b, sz, out_dtype=jnp.bfloat16)).lower(
+                    tokens, matrix, jax.ShapeDtypeStruct((4,), jnp.int32))
+                expected = (mode, False, "none") if each == 128 else ("none", True, "none")
+                assert composite_modes(lowered) == [expected]
 
     with generation.assumed("sm103"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
         got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(

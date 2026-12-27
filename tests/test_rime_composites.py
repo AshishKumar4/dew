@@ -1300,20 +1300,19 @@ def _named_step(rows: int, depth: int, width: int, *, transposed: bool = True):
 
 
 @NATIVE_RIME
-@pytest.mark.parametrize(("rows", "expected_call"), [(1, "splitk_gemv"), (4, "splitk_gemv"), (64, "gemm")])
-def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(rows, expected_call):
-    """A draw's rows (`moe.inference_exchanges`) by a matrix lying depth-contiguous (`gemm`'s
-    `transpose_rhs`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) across
-    1-row and small multi-row decode batches where derived pricing prefers it, and `rime.gemm` once
-    batch rows outgrow GEMV's 32-row tile, reading the matrix where it lies with no matrix-sized copy
-    (no pad, no transpose), its value the product's (sm103, compile-only; its sums interpreted on CPU)."""
+@pytest.mark.parametrize(("rows", "width", "depth", "calls"), [
+    (1, 2080, 1024, {"gemm"}), (4, 2080, 1024, {"gemm"}), (64, 2080, 1024, {"gemm"}),
+    (64, 1024, 16384, {"splitk_gemv", "splitk_gemv_merge"}),
+])
+def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(rows, width, depth, calls):
+    """At width 2080 a GEMM beats both GEMVs once the merge is charged. A deep projection
+    amortizes a split and its FP32 merge. Check the emitted launches, storage and product together.
+    """
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
     from dew.nn import moe
     from dew.nn.kernels import gemm, generation
-
-    width, depth = 2080, 1024
 
     def step(x, matrix):
         return gemm.gemm(x, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16)
@@ -1326,7 +1325,7 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(rows,
         lowered = jax.jit(step).lower(*specs)
         compiled = lowered.compile()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
-    assert expected_call in {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+    assert {call.name for call in kernel_calls(lowered) if call.kind == "rime"} == calls
     # A matrix-sized array the step writes is the matrix copied: padded, transposed or merged.
     (module,) = hlo.compiled_modules(compiled)
     written = [each.name for each in hlo.instructions(module)

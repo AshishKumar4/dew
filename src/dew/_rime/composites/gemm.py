@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -581,6 +582,25 @@ def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
     return _dequantize_gemm_operand(x, scales, scale_mode).T
 
 
+def _product_parts(target_sm: str, kind: str, m: int, n: int, k: int, dtype, output_dtype: str,
+                   *, gather_mode: str = "none", groups: int = 1) -> int:
+    """Ask the planner for a partition count with the same device facts as composite admission."""
+    from dew._rime.rows_dispatch import target_facts
+
+    sms, shared = target_facts(target_sm)
+    plan = _rime.codegen_plan_gemm_launch(
+        target_sm, m, n, k, kind=kind, dtype=_dtype_tag(dtype), output_dtype=output_dtype,
+        gather_mode=gather_mode, groups=groups, persistent=kind != "splitk_gemv", allow_split_k=True,
+        sm_count=sms, smem_per_block_optin=shared)
+    return cast(int, plan["splits"])
+
+
+def gemv_parts(target_sm: str, x, width: int, output_dtype: jnp.dtype) -> int:
+    """Proposed partial count for the dense draw. Its explicit FP32 merge has a fixed sum order."""
+    return _product_parts(target_sm, "splitk_gemv", x.shape[0], width, x.shape[1],
+                          x.dtype, _dtype_tag(output_dtype))
+
+
 def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
     """The parts Rime's plan of `grouped_tgmm`'s FP32 sums of `a` (`[M, N]`) and `b` (`[M, K]`) over `groups`
     groups splits their rows into at `target_sm` (`codegen_plan_gemm_launch`), or those `grouped_tgmm`
@@ -588,13 +608,8 @@ def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
     several takes its sums as FP32 and rounds them once after."""
     if (asked := _parts_asked()) is not None:
         return asked
-    plan = _rime.codegen_plan_gemm_launch(target_sm, a.shape[0], a.shape[1], b.shape[1], kind="tgmm",
-                                          dtype=_dtype_tag(a.dtype), output_dtype="f32",
-                                          gather_mode=gather_mode, groups=groups, allow_split_k=True)
-    # The binding's plan states its splits as its planner's u32 (its stub types the dict's values `object`).
-    splits = plan["splits"]
-    assert isinstance(splits, int), plan
-    return splits
+    return _product_parts(target_sm, "tgmm", a.shape[0], a.shape[1], b.shape[1], a.dtype, "f32",
+                          gather_mode=gather_mode, groups=groups)
 
 
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
@@ -667,6 +682,17 @@ def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "
         accumulate=accumulate, round_pre_act=round_pre_act,
         requested_splits=requested_splits, uses_pdl=uses_pdl, accurate=accurate,
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
+
+
+def _merge_gemv(partials: jax.Array, *, output_dtype: str, io_dtype: str) -> jax.Array:
+    del io_dtype
+    return jnp.sum(partials, axis=1).astype(_dtype_from_tag(output_dtype))
+
+
+def splitk_gemv_merge(partials: jax.Array, *, io_dtype: jnp.dtype, output_dtype: jnp.dtype) -> jax.Array:
+    """Sum a dense GEMV's [rows, splits, width] FP32 partials and round once to the output type."""
+    return _emit("rime.splitk_gemv_merge", _merge_gemv, partials,
+                 io_dtype=_dtype_tag(io_dtype), output_dtype=_dtype_tag(output_dtype))
 
 
 def _syrk_decomp(*operands: jax.Array, accumulate: bool, uses_pdl: bool, requested_tile: int = 0,
