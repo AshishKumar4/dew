@@ -397,17 +397,33 @@ def _variable_path(path) -> str:
     return jax.tree_util.keystr(path, simple=True, separator="/")
 
 
-def _within_variables(path) -> tuple | None:
-    """`path` inside the variables tree its leaf belongs to: as it is in a
-    variables tree, past the field in a train state's (`VARIABLE_FIELDS`), and
-    None in another field of one, which mirrors the parameters (the optimizer's
-    state, the accumulation) or holds none (the counters, the key)."""
-    if path and isinstance(path[0], jax.tree_util.GetAttrKey) and path[0].name in VARIABLE_FIELDS:
+@dataclasses.dataclass(frozen=True)
+class _Variable:
+    path: KeyPath
+    collection: str
+
+
+def _within_variables(path: KeyPath) -> _Variable | None:
+    """A Flax collection and its variable are named scopes. Inside the
+    variable any pytree can hold the value. A tuple or optimizer state
+    before that boundary instead holds mirrors of parameter paths."""
+    from dew.nn.dense import collection_index
+
+    if path and isinstance(path[0], jax.tree_util.GetAttrKey):
+        if path[0].name not in VARIABLE_FIELDS:
+            return None
         path = path[1:]
-    # A variable is a path of named scopes, optionally ending in a
-    # packed field. A suffix past any optimizer container mirrors a
-    # parameter without belonging to the collection it was drawn in.
-    return path if path and len(parameter_path(path)) == len(path) else None
+    names = []
+    for key in path:
+        if not isinstance(key, jax.tree_util.DictKey):
+            break
+        names.append(key.key)
+    # A teacher can own its own collections. A group named after a
+    # collection alone (e.g. {"frozen": adam}) holds no named variable.
+    at = collection_index(tuple(names)) or 0
+    if not names or (len(names) == at + 1 and len(names) < len(path)):
+        return None
+    return _Variable(path, names[at])
 
 
 def host_selected(patterns: tuple[str, ...], path: str) -> bool:
@@ -692,13 +708,8 @@ class Layout:
         whole: `FROZEN` heads a variables tree, the tree placed or one of a
         train state's (`VARIABLE_FIELDS`). The optimizer's state mirrors the
         trained parameters' paths, so a module or a group named so is none."""
-        from dew.nn.dense import collection_index
-
-        if not self.frozen_whole or (within := _within_variables(path)) is None:
-            return False
-        names = parameter_path(within)
-        at = collection_index(names)
-        return at is not None and names[at] == FROZEN
+        variable = _within_variables(path) if self.frozen_whole else None
+        return variable is not None and variable.collection == FROZEN
 
     def offloaded[TreeT](self, mesh: Mesh, tree: TreeT) -> Placement[TreeT]:
         """Return `shardings`, with the memory kind each leaf's path asks for.
@@ -726,8 +737,8 @@ class Layout:
         (row 19475); every other leaf as it is."""
         within = _within_variables(path)
         if (not self.host_parameters or within is None
-                or not host_selected(self.host_parameters, _variable_path(within))
-                or not looked_up(within, len(shape))):
+                or not host_selected(self.host_parameters, _variable_path(within.path))
+                or not looked_up(within.path, len(shape))):
             return shape
         return vocabulary_held(shape, self._axes(path, len(shape)) or (), rules=self.axis_rules, mesh=mesh)
 
@@ -736,7 +747,7 @@ class Layout:
         names (`_within_variables`) in pinned host memory, every pattern naming one."""
         def named(path) -> str | None:
             within = _within_variables(path)
-            return None if within is None else _variable_path(within)
+            return None if within is None else _variable_path(within.path)
 
         paths = [path for at, _ in jax.tree_util.tree_flatten_with_path(placed)[0]
                  if (path := named(at)) is not None]
@@ -930,9 +941,9 @@ class Layout:
 def _by_shape(paths: list[KeyPath], stated: list[LogicalAxes | None]) -> tuple[str, ...]:
     """The parameters at `paths` whose modules declared no logical axes (`stated` None), which `shardings`
     places by the shape heuristic, by their paths."""
-    return tuple(_variable_path(inner) for path, axes in zip(paths, stated, strict=True)
+    return tuple(_variable_path(inner.path) for path, axes in zip(paths, stated, strict=True)
                  if axes is None and (inner := _within_variables(path))
-                 and _variable_path(inner[:1]) == "params")
+                 and _variable_path(inner.path[:1]) == "params")
 
 
 def _implied_collectives(mesh: Mesh, rows: tuple[str, ...], split: set[str]) -> dict[str, tuple[str, ...]]:
