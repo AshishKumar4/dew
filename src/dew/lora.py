@@ -652,10 +652,14 @@ class Adapter:
         A pipeline source, whose weights are named under several components, gets the
         Diffusers file with each component's PEFT config in its header.
         """
+        from dew.interop.drawn import export_rows
+
         # Its factors by their layers' names, a banked store's rows and a stage-stacked one's read home as
         # they are written (the base's never), each factor sized by its layer's projection's shape
         # (`layer_shapes`).
         base = unadapted(self.model)
+        # A table trained whole (`trained`) at its own rows, where a live state holds it padded.
+        variables = export_rows(base, variables, hosted_only=True)
         shapes = layer_shapes(base, variables, banks=True)
         variables = thaw(stored_layers(base, variables, banks=True, lazily=True,
                                        planned_from=_bare(variables)))

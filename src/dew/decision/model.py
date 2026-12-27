@@ -7,8 +7,9 @@ from typing import ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
+from flax import linen as nn
 
-from dew.batch import COORDINATES_FIELD, Variables, part, sows_appended, thaw
+from dew.batch import COORDINATES_FIELD, FROZEN, Variables, part, sows_appended, thaw
 from dew.decision.head import Head, answer_states
 from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import HOWS, ContextReader
@@ -118,6 +119,15 @@ class DecisionModel(HeadedModel):
         built once, the one every reader of the context takes (`dew.decision.layout.context_tokens`); None,
         the decision's tokenizer."""
         return None if self.context is None else ContextReader(self.context.encoder)
+
+    def token_parts(self, boxed: Callable[[nn.Module], Variables]) -> dict[str, Variables]:
+        """The backbone, and a configured context encoder's own draw, in either collection a run holds it in
+        (`DecisionObjective.complete_variables`)."""
+        parts = super().token_parts(boxed)
+        if self.context is not None:
+            drawn = self.context.encoder.drawn()
+            parts["context"] = {"params": drawn, FROZEN: drawn}
+        return parts
 
     def context_condition(self, spans_in_context: bool) -> Condition:
         """The condition a row's context is (decision-inputs.md section 2): a schema read as the row's

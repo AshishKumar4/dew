@@ -171,7 +171,7 @@ def run_plan(run: SavedRun, *, ema: bool | None = None, mesh: MeshSpec | Mesh | 
     records = step_records(json_value(run.record, "artifact"), run.directory, run.step)
     if restored is None:
         restored = run.variables(ema=ema, mesh=mesh, layout=layout)
-    return native_plan(restored, run.record, run.step,
+    return native_plan(None, restored, run.record, run.step,
                        why=plan.reason, averaged=run.averaged(ema),
                        records=[(path, path.relative_to(run.directory)) for path in records])
 

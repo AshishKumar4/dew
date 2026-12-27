@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -16,6 +17,9 @@ from dew.distributed.held_rows import HeldRows
 from dew.nn.kernels.options import owned_program
 from dew.nn.sharding import abstract_draw
 
+if TYPE_CHECKING:
+    from dew.nn.wrapping import HeadedModel
+
 
 def held_tables(model: nn.Module, variables: Variables) -> HeldRows:
     """The host tables `variables` (a placed tree of `model`'s, or its placed shapes) holds, padded past the
@@ -24,13 +28,16 @@ def held_tables(model: nn.Module, variables: Variables) -> HeldRows:
     return HeldRows.placed(variables, lambda: boxed(model))
 
 
-def export_rows(model: nn.Module, variables: Variables) -> Variables:
+def export_rows(model: nn.Module | HeadedModel, variables: Variables, *,
+                hosted_only: bool = False) -> Variables:
     """The model's own vocabulary rows, before a writer binds its shapes or decodes a lookup.
-    Validate each host's padding together. A table stays on its shards until the writer reads it."""
+    Validate each host's padding together. A table stays on its shards until the writer reads it.
+    With `hosted_only`, `model` is drawn only for a tree that holds a leaf in host memory, so a model
+    whose draw reads no tokens may be given (`HeldRows.placed`)."""
     from dew.collective import agreed_reading
     from dew.nn.backbones.layer_names import StoredRow
 
-    tables = HeldRows.placed(variables, lambda: boxed(model), hosted_only=False)
+    tables = HeldRows.placed(variables, lambda: boxed(model), hosted_only=hosted_only)
     if not any(rows != held for _, _, rows, held in tables.entries):
         return variables
     agreed_reading(lambda: tables.check_padding(variables))
@@ -81,8 +88,15 @@ def declared(model: nn.Module) -> Variables:
     return unboxed(boxed(model))
 
 
-def boxed(model: nn.Module, *, tokens: int = 1) -> Variables:
-    """The shapes and logical axes of a decoder draw over `tokens` plus its prediction depths."""
+def boxed(model: nn.Module | HeadedModel, *, tokens: int = 1) -> Variables:
+    """The shapes and logical axes of a decoder draw over `tokens` plus its prediction depths; a headed
+    model's, each part's that reads tokens under its name (`HeadedModel.token_parts`)."""
+    from dew.nn.wrapping import HeadedModel
+
+    if isinstance(model, HeadedModel):
+        from dew.objectives.base import joined
+
+        return joined(model.token_parts(functools.partial(boxed, tokens=tokens)))
     return abstract_draw(functools.partial(_drawn, model, tokens=tokens))
 
 

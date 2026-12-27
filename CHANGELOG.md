@@ -31,6 +31,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A server's step that admits a prompt reads its drawing rows as a step that only draws does, by a launch
   of their own. They shared one with the prompts' tokens, each row's one query padded to a prompt tile's,
   so a few tokens admitted beside many drawing rows cost a step far more than the tokens did.
+- A decision task saved from a live state (`objective.pipeline(state).save_pretrained`) loads again where the
+  run's devices do not divide its vocabulary and hold its token table in host memory: the release holds the
+  table's own rows. It held the padding too, in a release no model could read. An adapter that trains such a
+  table whole (`LoRA.trained`) saves it alike, where the save raised.
 - A server weighs every number of waiting prompts a step could read, at every width, before it takes one. It
   stopped at the first number that lost more than the one before it and missed a better one past that.
 - A weight push (`NCCLPush`, `SafetensorsReload`) casts each tensor as it sends it, once an adapter is merged.
