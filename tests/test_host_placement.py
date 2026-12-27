@@ -1391,14 +1391,13 @@ def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen)
     if frozen:
         from dew.objectives import DistillationObjective
 
-        student = model.clone(vocab_size=113)
-        objective = DistillationObjective(LMObjective(student, 7), LMObjective(model, 7, variables=donor))
+        objective = DistillationObjective(LMObjective(model, 7), LMObjective(model, 7, variables=donor))
         nested = dataclasses.replace(layout, host_parameters=("/".join(("teacher", *table)),))
-        trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=MeshSpec(fsdp=5),
-                          advanced=TrainerAdvanced(layout=nested))
+        mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+        trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh, advanced=TrainerAdvanced(layout=nested))
         placed_tree = trainer.place()[0].variables
         held_split(placed_tree["teacher"], table, 130, np.asarray(value(variables)))
-        assert placed_tree["params"]["embed_tokens"]["embedding"].shape[0] == student.vocab_size
+        assert objective.student_variables(placed_tree)["params"]["embed_tokens"]["embedding"].shape[0] == 129
     bad = jax.tree.map(lambda x: np.array(x, copy=True), donor)
     value(bad)[-1] = 1
     with pytest.raises(ValueError):
