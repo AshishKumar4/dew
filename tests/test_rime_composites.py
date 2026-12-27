@@ -1308,8 +1308,9 @@ def _named_step(rows: int, depth: int, width: int, *, transposed: bool = True):
 def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
         request, rows, width, depth, deterministic):
     """A draw can split the depth inside a GEMM. When deterministic ops exclude its atomic
-    sum, the deep projection amortizes a separate GEMV and fixed-order merge. Check the
-    emitted launches, storage and product together.
+    sum, the deep projection takes Rime's GEMM summing its depth in one part or a separate
+    GEMV and fixed-order merge, whichever Rime's quotes price lower. Check the emitted
+    launches, storage and product together.
     """
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
@@ -1318,7 +1319,7 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
     from dew.nn.kernels import gemm, generation
 
     request.getfixturevalue("with_deterministic_ops" if deterministic else "without_deterministic_ops")
-    calls = {"splitk_gemv", "splitk_gemv_merge"} if deterministic else {"gemm"}
+    taken = ({"gemm"}, {"splitk_gemv", "splitk_gemv_merge"}) if deterministic else ({"gemm"},)
 
     def step(x, matrix):
         return gemm.gemm(x, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16)
@@ -1331,7 +1332,8 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
         lowered = jax.jit(step).lower(*specs)
         compiled = lowered.compile()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
-    assert {call.name for call in kernel_calls(lowered) if call.kind == "rime"} == calls
+    calls = {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+    assert calls in taken, calls
     # A matrix-sized array the step writes is the matrix copied: padded, transposed or merged.
     (module,) = hlo.compiled_modules(compiled)
     written = [each.name for each in hlo.instructions(module)
