@@ -69,7 +69,7 @@ from dew.nn.inputs import (
 )
 from dew.nn.inspection import QK
 from dew.nn.joined import members_apart, side_by_side, squared_dense
-from dew.nn.kernels import band, generation
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.kernels.selection import select
@@ -1223,7 +1223,7 @@ class CausalSelfAttention(nn.Module):
         if spec.temperature:
             states = self._tuned(states, places)
         if bias is None and (masking.listed or (
-                (in_turn or decode) and not self._sows and band.band_width(spec.extent) < keys)):
+                (in_turn or decode) and not self._sows and spec.extent < keys)):
             return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
         relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
         return relative if bias is None else bias + relative
@@ -1791,7 +1791,7 @@ class CausalSelfAttention(nn.Module):
                 and store.tile(masking.query, self.ctx.attn_logit_softcap, sinks) == queries))):
             return False
         ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
-        width = None if self.relative_bias is None else band.band_width(self.relative_bias.extent)
+        width = None if self.relative_bias is None else self.relative_bias.extent
         return (ordinary and masking.kept is None and not self._sows
                 and (metadata is None or metadata.position_bias is None)
                 and not (self._reads_places or self.ctx.kv_cache.documents)

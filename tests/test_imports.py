@@ -82,7 +82,6 @@ SHARED_KERNEL_MODULES = (
     "dew.nn.kernels.assembled",
     "dew.nn.kernels.assemblers",
     "dew.nn.kernels.axes",
-    "dew.nn.kernels.band",
     "dew.nn.kernels.compiling",
     "dew.nn.kernels.hooks",
     "dew.nn.kernels.kept_lowerings",
