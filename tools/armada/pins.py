@@ -86,9 +86,10 @@ class Selected:
 
     def pytest_collection_finish(self, session):
         nodes: dict[str, dict[str, list[str]]] = {}
-        # The GPUs each file's GPU-marked tests need (`gpus`): whether the run of one there reads
-        # what its prepare made (`prepares`).
-        gpu: dict[str, dict[str, bool]] = {}
+        # A prepare and its run see the same file on the same GPU. Keep every test
+        # selected there, including unmarked siblings of a test that needs a prepare.
+        gpu: dict[str, dict[str, list[str]]] = {}
+        prepared: set[tuple[str, str]] = set()
         for item in session.items:
             name = grading.owning(item.nodeid)
             if name in self.errors:
@@ -97,8 +98,16 @@ class Selected:
             nodes.setdefault(name, {}).setdefault(mode, []).append(item.nodeid)
             if item.get_closest_marker("gpu") is None:
                 continue
-            held, prepares = gpu.setdefault(name, {}), item.get_closest_marker("prepares") is not None
-            held.update({on: held.get(on, False) or prepares for on in gpus(item)})
+            held = gpu.setdefault(name, {})
+            prepares = item.get_closest_marker("prepares") is not None
+            for on in gpus(item):
+                held.setdefault(on, []).append(item.nodeid)
+                if prepares:
+                    prepared.add((name, on))
+        for name, needs in gpu.items():
+            for on, members in needs.items():
+                if (name, on) not in prepared:
+                    members.clear()
         payload = json.dumps({
             "nodes": nodes,
             "errors": sorted(self.errors),

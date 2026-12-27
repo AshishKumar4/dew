@@ -13,7 +13,7 @@ ci: Any = __spec__.loader_state
 
 class Selection(NamedTuple):
     nodes: dict[str, dict[str, list[str]]]
-    gpu: dict[str, dict[str, bool]]
+    gpu: dict[str, dict[str, list[str]]]
     errors: list[str]
     diagnostics: Mapping[str, str] = MappingProxyType({})
     skipped_imports: Mapping[str, str] = MappingProxyType({})
@@ -51,15 +51,6 @@ def _nodes_map(value: object) -> dict[str, dict[str, list[str]]] | None:
     return value
 
 
-def _gpu_map(value: object) -> dict[str, dict[str, bool]] | None:
-    if not isinstance(value, dict):
-        return None
-    for needed in value.values():
-        if not isinstance(needed, dict) or not all(isinstance(each, bool) for each in needed.values()):
-            return None
-    return value
-
-
 def _parsed(path: Path) -> Selection | str:
     if not path.is_file():
         return "selection report was not written"
@@ -70,7 +61,7 @@ def _parsed(path: Path) -> Selection | str:
     if not isinstance(raw, dict) or not set(raw).issubset(_FIELDS):
         return "malformed selection report"
     nodes = _nodes_map(raw.get("nodes"))
-    gpu = _gpu_map(raw.get("gpu"))
+    gpu = _nodes_map(raw.get("gpu"))
     errors = _str_list(raw.get("errors"))
     diagnostics = _str_map(raw.get("diagnostics", {}))
     skipped_imports = _str_map(raw.get("skipped_imports", {}))
