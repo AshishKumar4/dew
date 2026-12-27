@@ -238,9 +238,11 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
     # A watchdog can write a report longer than a row's summary with pytest capture disabled.
     report = "\n".join(f"stream {n} waits for event {n + 1} on device {n % 4}" for n in range(512))
     marker = tmp_path / "test.pid"
-    hanging = [sys.executable, "-c", "import os, sys, time\n"
+    hanging = [sys.executable, "-c", "import os, signal, sys, time\n"
                "with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))\n"
-               "print(sys.argv[2], file=sys.stderr, flush=True)\ntime.sleep(600)", str(marker), report]
+               "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+               "print(sys.argv[2], file=sys.stderr, end='', flush=True)\ntime.sleep(600)",
+               str(marker), report]
     began = time.monotonic()
     status = ci.stopped_at_deadline(hanging, dict(os.environ), 1.0, "3.12")
     assert status != 0 and time.monotonic() - began < ci.session.GRACE
@@ -254,7 +256,21 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
     assert ci.stopped_at_deadline([sys.executable, "-c", "raise SystemExit(5)"], dict(os.environ), 60.0,
                                   "3.12") == 5
 
-    _, _, expired, _, _, _, evidence = ci.watched_pytest(
-        hanging, dict(os.environ), 1.0, ci.session.GRACE, marker, "3.12", "streamed", time.monotonic())
+    # Another session inherited the child's output. Keep a writer open beyond the worker's exit
+    # without leaving a child process behind in the test itself.
+    writers = []
+
+    def inherited(command, **options):
+        process = start(command, **options)
+        writers.append(os.open(f"/proc/{process.pid}/fd/2", os.O_WRONLY))
+        return process
+
+    monkeypatch.setattr(ci.child_groups, "start", inherited)
+    try:
+        _, _, expired, _, _, _, evidence = ci.watched_pytest(
+            hanging, dict(os.environ), 1.0, ci.session.GRACE, marker, "3.12", "streamed", time.monotonic())
+    finally:
+        for writer in writers:
+            os.close(writer)
     [path] = evidence["artifacts"]
     assert expired and report in (tmp_path / "artifacts" / path).read_text()
