@@ -622,6 +622,25 @@ def test_a_staged_runs_state_handed_to_a_run_keeping_every_layer_whole_frees_its
 
 
 @pytest.mark.usefixtures("scanned_stacks")
+def test_a_fresh_runs_start_traces_its_objectives_draw_once():
+    """A fresh run's start (`Trainer.place`) traces its objective's draw once: its stage-local layout reads
+    the shapes and axes that draw records (`Objective.drawn_shapes`), where the layout drew the objective
+    apart first (row 20727: 8.4 of a 12-layer decoder's 31 s start)."""
+    draws = []
+
+    class Counted(LMObjective):
+        def fresh_variables(self, key, held=None):
+            draws.append(key)
+            return super().fresh_variables(key, held)
+
+    run = Trainer(Counted(decoder(), SEQ), optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
+                  advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)), tracker=None)
+    run.device_mesh = MeshSpec().build(jax.devices()[:1])
+    run.place()
+    assert len(draws) == 1
+
+
+@pytest.mark.usefixtures("scanned_stacks")
 def test_a_scanned_saves_rows_leave_the_devices_while_its_write_is_pending(tmp_path, monkeypatch):
     """A one-stage scanned run's state after a step, saved as its fit saves it (its runs cut into their
     stored layers' rows on the devices, `StageLocal.saved`), its write held from landing: while it is held,

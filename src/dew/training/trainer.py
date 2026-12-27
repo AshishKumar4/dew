@@ -904,7 +904,7 @@ class Trainer(Generic[Loss, Effects]):
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
         from dew.training.execution import held_initializer
 
-        initializer, _ = held_initializer(self.objective, self.objective.initializer, self._staging)
+        initializer, _ = held_initializer(self.objective, self.objective.initializer, lambda: self._staging)
         key = self.key
         self._handed_ahead()
         if self.host_master:
@@ -967,8 +967,8 @@ class Trainer(Generic[Loss, Effects]):
             if self.host_master:
                 from dew.training.execution import held_initializer, placed_host
 
-                initializer, _ = held_initializer(self.objective, self.objective.initializer, start.staging,
-                                                  shardings.variables, shared=True)
+                initializer, _ = held_initializer(self.objective, self.objective.initializer,
+                                                  lambda: start.staging, shardings.variables, shared=True)
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
