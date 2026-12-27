@@ -20,6 +20,7 @@ from dew._rime.op_work import eight
 from dew.nn.kernels.product import SCALE_DEPTH
 
 from ... import _facts
+from ..contracted import kept_partial, partial_contraction, without_reduced
 from ..derivative_kinds import KernelGlue, Protected
 from ..derivatives import Realization, Statement, bind, held_together
 from ..precision import (
@@ -34,7 +35,6 @@ from ..precision import (
     scaled_partial,
     stated_algorithm,
 )
-from ..contracted import kept_partial, partial_contraction, without_reduced
 from ..sharding import explicit_spec
 from . import generation, targets
 
