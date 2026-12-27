@@ -1288,8 +1288,7 @@ def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: H
     cache's own bound. Two threads missing one key at once each make it, the later kept: a held value is a
     function of its key and its facts, so either is the same. The one owner of what a process decides and
     derives once and the facts it read (rows 7167, 12296: a held value its facts did not hold kept a choice
-    an enclosing trace's key alone answered): the algebra's kernel decisions, written programs, recognitions,
-    window derivations and scan forms (`dew.algebra`), a declared walk's forms (`derive.derived`), a marked
+    an enclosing trace's key alone answered): a scan's forms and carry splits (`dew.algebra.scan`), a marked
     span (`dew.nn.derivatives`), a launch's derived config and its decision (`templates.base`,
     `projections`), a module's counted work (`dew.nn.flops`) and a keyed objective's traced work
     (`objectives.base.traced_update_flops`). A value whose facts answer otherwise here is kept beside the one

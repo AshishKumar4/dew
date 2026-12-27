@@ -556,7 +556,9 @@ def test_a_code_digest_covers_the_rime_names_it_takes(monkeypatch) -> None:
 
     monkeypatch.delenv("DEW_CODE_ID", raising=False)
     targets_mods = _code.closure("dew.nn.kernels.targets")[0]
-    scan_mods = _code.closure("dew.algebra.linear_scan")[0]
+    # The algebra's and its Rime bridge's modules a scan's derivation runs, apart from the kernels it reaches.
+    scan_mods = [m for m in _code.closure("dew.algebra.linear_scan")[0]
+                 if m.startswith(("dew.algebra.", "dew._rime."))]
     pure_mods = _code.closure("dew._records")[0]
     parts = _code._rime_parts()
 
