@@ -25,9 +25,14 @@ class LowerFor:
     target:check --target.generation sm80`): the run built as it would, its first step traced as on that GPU,
     with every kernel choice and refusal it makes, and lowered for CUDA, each Pallas kernel to Triton. A
     kernel that would fail the GPU's first compile fails here, in seconds and without the GPU; XLA's compile
-    of the whole step still needs one (`AheadTarget`). It opens no W&B run."""
+    of the whole step still needs one (`AheadTarget`). It lowers on the CUDA platform the run's own step
+    would compile on (`dew._devices.cuda_lowering`): Rime's PJRT plugin's where the process runs on it
+    (`JAX_PLATFORMS=rime_cuda,...`), with its routes and composites, else XLA's. It opens no W&B run."""
 
     generation: str
+    path: str | None = None
+    """Where the step's programs are written as JAX hands them to its PJRT client, StableHLO bytecode, each
+    `<name>.mlirbc` (`Lowered.write`): what an offline compiler compiles for the GPU (rime-pjrt's `steps`)."""
 
 
 @dataclasses.dataclass(frozen=True)
