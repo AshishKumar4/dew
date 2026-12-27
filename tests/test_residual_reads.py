@@ -298,7 +298,7 @@ def _streamed_memory_loop() -> CausalTransformer:
 
 
 RIME = composites.rime_composites_supported()
-"""Whether this jaxlib lowers Rime's composites, its Sinkhorn launch's (an aarch64 host's lowers none)."""
+"""Whether this jaxlib lowers Rime's composites, its Sinkhorn launch's (post31, off Linux, lowers none)."""
 
 FUSED_MIXES = {"sinkhorn": "rime" if RIME else "xla", "memory_blend": "rime" if RIME else "xla"}
 """The fused Sinkhorn normalization's and memory blend's launches chosen (`norm_swiglu.softmax_sinkhorn`,

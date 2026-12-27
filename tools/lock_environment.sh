@@ -112,8 +112,8 @@ lock() {
 # own CUDA extra holds its plugin, and two CUDA plugins in one environment would both claim 'cuda'.
 lock cpu --universal --torch-backend cpu --extra kernel-compile
 # Each GPU lock resolves for every machine at once, so it holds the pins each machine's markers pick: Dew's CUDA
-# plugins differ by machine (x86_64's are newer than aarch64's until aarch64's are built: pyproject.toml), which
-# a lock resolved for one machine and compared with the other's could not hold.
+# plugins differ by machine (pyproject.toml), which a lock resolved for one machine and compared with the other's
+# could not hold.
 lock cuda12 --universal --extra cuda12 --torch-backend cpu
 lock cuda13 --universal --extra cuda13 --torch-backend cpu
 # The site's managed container's own (site/live/container/setup-managed.sh): what its extras need, at the versions

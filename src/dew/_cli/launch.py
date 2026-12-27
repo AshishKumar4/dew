@@ -692,7 +692,7 @@ def _relay(rank: int, stream: TextIO, tail: collections.deque[str], watch: Stack
 def _structured_stall_supported() -> bool:
     """Whether this machine's JAX/XLA runtime emits structured rendezvous stalls on `XLA_RENDEZVOUS_STALL_FD`.
 
-    Non-x86_64 builds stay on `post31` until rebuilt, so keep XLA's `STUCK` log warning active there.
+    Hosts other than Linux's stay on `post31`, so keep XLA's `STUCK` log warning active there.
     """
     if not hasattr(socket, "AF_UNIX"):
         return False
