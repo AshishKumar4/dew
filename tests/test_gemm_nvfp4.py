@@ -1104,16 +1104,27 @@ def test_an_amax_history_is_a_whole_number_of_steps(history):
 def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
     """Public decode-sized grouped `nvfp4_product` and `MxFp8Bank` calls emit Rime's weight-only
     `scale_mode='nvfp4_w'` and `'mxfp8_w'` launches on Blackwell and Hopper, matching float64 truth."""
+    from jaxlib.mlir import ir
     from reference_error import assert_rows_near
 
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    def composite_modes(lowered):
+        def read(op):
+            if rime_launch(op) != "rime.grouped_gmm":
+                return None
+            stated = ir.DictAttr(op.attributes["composite_attributes"])
+            attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
+            mode = ir.StringAttr(attrs["scale_mode"]).value if "scale_mode" in attrs else None
+            return mode, "prologue_b" in attrs
+
+        return reached_operations(lowered, read)
 
     bank, values = nvfp4_bank(19, 4, 256, 32)
     rows = _ints(23, 24, 256, dtype=jnp.bfloat16)
     sizes = jnp.asarray([5, 0, 11, 8], jnp.int32)
     gather = jnp.asarray([(i * 5 + 1) % 24 for i in range(24)], jnp.int32)
-    mx_values = jnp.asarray(values, jnp.bfloat16)
-    mx_bank = formats.MxFp8Bank.quantized(mx_values)
+    mx_bank = formats.MxFp8Bank.of(jnp.asarray(values, jnp.bfloat16))
     for sm in ("sm103", "sm90"):
         with (generation.assumed(sm), jax.default_device(generation.compile_only_gpus(sm)[0]),
               generation.chosen(nvfp4="packed", grouped_matmul="rime")):
@@ -1123,13 +1134,12 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
             mx_lowered = jax.jit(
                 lambda x, sz, g: gemm.gemm(x, mx_bank, sz, gather=g, out_dtype=jnp.bfloat16)
             ).lower(rows, sizes, gather)
-        nv_text = nv_lowered.as_text("hlo")
-        mx_text = mx_lowered.as_text("hlo")
-        assert any(c.name.split("__")[0] == "grouped_gmm" for c in kernel_calls(nv_lowered)), (sm, nv_text)
-        assert any(c.name.split("__")[0] == "grouped_gmm" for c in kernel_calls(mx_lowered)), (sm, mx_text)
-        assert "nvfp4_w" in nv_text and "prologue_b" not in nv_text, (sm, nv_text)
-        assert "mxfp8_w" in mx_text and "prologue_b" not in mx_text, (sm, mx_text)
-    with generation.assumed("sm103", interpreted=True), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
+        nv_modes = composite_modes(nv_lowered)
+        mx_modes = composite_modes(mx_lowered)
+        assert nv_modes == [("nvfp4_w", False)], (sm, nv_modes)
+        assert mx_modes == [("mxfp8_w", False)], (sm, mx_modes)
+    with (generation.assumed("sm103", interpreted=True),
+          generation.chosen(nvfp4="packed", grouped_matmul="rime")):
         got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(x, bank, sz, g, out_dtype=jnp.float32))(
             rows, sizes, gather)
         got_mx = jax.jit(lambda x, sz, g: gemm.gemm(x, mx_bank, sz, gather=g, out_dtype=jnp.float32))(

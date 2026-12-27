@@ -152,6 +152,9 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
     and its sides' axes, epilogue and its sides' axes) may be called at the folded rows (`_folded_hook`); any
     other runs unfolded, its hooks at each call's own signature (row 15226), as does a call whose route was
     selected for it (`named`), which keeps that route (`_unfolded_vmap`)."""
+    from dew.nn.kernels import grouped_matmul
+
+    @grouped_matmul.GROUPED.bound
     def called(*args):
         # Imported where it is read: a dense layer's import loads no launch body (Mosaic GPU's among them).
         from dew.nn import derivatives
@@ -170,14 +173,18 @@ def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callab
                   hooks: tuple, named: bool, required: bool,
                   native_batched: Callable | None = None, out_forms: tuple | None = None) -> Callable:
     """`batched_gemm`'s `custom_vmap` of `dispatch_fn` and its batching rule."""
+    from dew.nn.kernels import grouped_matmul
+
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
     @jax.custom_batching.custom_vmap
+    @grouped_matmul.GROUPED.bound
     def dispatched(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                    beside):
         return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                            scatter, beside)
 
     @dispatched.def_vmap
+    @grouped_matmul.GROUPED.bound
     def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays,
                   paired, first, gather, scatter, beside):
         args = (lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -258,12 +265,16 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
     grouped `gemm_t` launch (row 6104) where its `prologue` (and its sides' axes) may be called at the
     folded rows (`_folded_hook`, `batched_gemm`'s rule), its epilogue's sides (`epilogue_axes`) folded too:
     one a mapped matrix's each group's, one shared whole (`_folded_sides`, row 17738); unfolded otherwise."""
+    from dew.nn.kernels import grouped_matmul
+
     hook, hook_axes = prologue
     @jax.custom_batching.custom_vmap
+    @grouped_matmul.GROUPED.bound
     def dispatched(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays):
         return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
 
     @dispatched.def_vmap
+    @grouped_matmul.GROUPED.bound
     def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, tables,
                   epilogue_arrays):
         args = (lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)

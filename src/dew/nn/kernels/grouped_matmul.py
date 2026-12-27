@@ -160,7 +160,7 @@ def _gemv_beats_gemm(case: GroupedCase) -> bool:
 
     rows, depth, width = case.extents
     rates = cost.rates(case.target, device=True)
-    if not rates.hbm or not rates.tensor:
+    if not rates.device or not rates.tensor:
         return rows == 1
     elem_bytes = float(jnp.dtype(case.product.compute).itemsize)
     w_bytes = float(depth * width) * elem_bytes
@@ -170,8 +170,8 @@ def _gemv_beats_gemm(case: GroupedCase) -> bool:
     gemm_passes = -(-rows // 64)
     gemv_flops = 2.0 * float(gemv_passes * gemv_tile * depth * width)
     gemm_flops = 2.0 * float(gemm_passes * 64 * depth * width)
-    gemv_time = max((gemv_passes * w_bytes) / rates.hbm, gemv_flops / rates.tensor)
-    gemm_time = max((gemm_passes * w_bytes) / rates.hbm, gemm_flops / rates.tensor)
+    gemv_time = max((gemv_passes * w_bytes) / rates.device, gemv_flops / rates.tensor)
+    gemm_time = max((gemm_passes * w_bytes) / rates.device, gemm_flops / rates.tensor)
     return gemv_passes == 1 and gemv_time <= gemm_time
 
 

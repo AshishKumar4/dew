@@ -88,7 +88,8 @@ def blockwise_fp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array
     (`blockwise_fp8_kernel_gradient`), a surrogate of the quantized product's derivative (straight through
     each rounding). Group `g` holds `group_blocks[g]` whole 128-row blocks, in order: `rows` is 128 times
     their sum (a recipe pads each group's rows)."""
-    return _blockwise_projection(x, w, group_blocks, jnp.dtype(out_dtype), interpret_on_cpu, False)
+    return _blockwise_projection_call(x, w, group_blocks, out_dtype=out_dtype,
+                                      interpret_on_cpu=interpret_on_cpu, dense=False)
 
 
 def recipe_refusal(depth: int, width: int) -> selection.Refusal | None:
@@ -1231,7 +1232,8 @@ def _transposed_rows_tiled(x, matrices: tuple, group_blocks, out_dtype) -> bool:
 
 
 def _both_coded(matrices: tuple, rows: int, group_blocks, out_dtype, in_dtype, rounded,
-                forward_tiled: bool, *, joined: bool = False, dense: bool = False) -> tuple[MxFp8, tuple[MxFp8, ...]]:
+                forward_tiled: bool, *, joined: bool = False,
+                dense: bool = False) -> tuple[MxFp8, tuple[MxFp8, ...]]:
     """`matrices`' MX codes in both orientations, one launch each reading it once (`MxFp8.quantized_both`,
     their values rounded to `rounded` where given): blocked along their depth and joined side by side
     (`MxFp8.concatenated`) as a forward product laid `forward_tiled` reads them, and each along its width

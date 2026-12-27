@@ -38,6 +38,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import math
 import types
 import weakref
 from collections.abc import Callable, Hashable, Sequence
@@ -923,10 +924,10 @@ def _weight_only_preferred(count: int, matrices: int, *, weight_bits: float) -> 
     wo_passes = max(1, math.ceil(rows_per / wo_tile))
     tc_passes = max(1, math.ceil(rows_per / 128))
     rates = cost.rates(generation.gpu_target(), device=True)
-    if not rates.hbm or not rates.tensor:
+    if not rates.device or not rates.tensor:
         return wo_passes == 1
-    wo_time = max((wo_passes * w_bytes) / rates.hbm, (2.0 * wo_passes * wo_tile) / rates.tensor)
-    tc_time = max((tc_passes * w_bytes) / rates.hbm, (2.0 * tc_passes * 128) / rates.tensor)
+    wo_time = max((wo_passes * w_bytes) / rates.device, (2.0 * wo_passes * wo_tile) / rates.tensor)
+    tc_time = max((tc_passes * w_bytes) / rates.device, (2.0 * tc_passes * 128) / rates.tensor)
     return wo_time <= tc_time
 
 
