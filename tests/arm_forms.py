@@ -354,7 +354,10 @@ def dew_path(fn):
     if isinstance(fn, _Windowed):
         return _Windowed(dew_path(fn.fn))
 
-    @functools.wraps(fn)
+    # Declaring another Dew path changes only the comparison. Preserve
+    # a jit's lowering method, which lives on its type, so a NumPy draw
+    # does not force another trace of a program already staged by JAX.
+    @functools.wraps(fn, assigned=(*functools.WRAPPER_ASSIGNMENTS, "lower"))
     def path(*inputs, **options):
         return fn(*inputs, **options)
     path.dew_path = True
