@@ -1468,8 +1468,10 @@ class Objective(ABC, Generic[Loss, Effects]):
             # The draw `parameter_axes` reads, its boxes' names and dispatches static under any trace.
             self.__dict__.setdefault("_drawn_axes", boxed_axes(tree))
             self.__dict__.setdefault("_drawn_dispatches", boxed_dispatches(tree))
-        # The draw's shapes, static under any trace (`drawn_shapes`).
-        self.__dict__.setdefault("_drawn_shapes", _shapes_of(tree))
+        # An empty mapping asks for the declaration draw. Its dense parameters
+        # do not describe the physical tree a held initializer supplies.
+        if held is None or held:
+            self.__dict__.setdefault("_drawn_shapes", _shapes_of(tree))
         return tree
 
     def drawn_shapes(self) -> Variables:
