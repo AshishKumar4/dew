@@ -38,7 +38,6 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import math
 import types
 import weakref
 from collections.abc import Callable, Hashable, Sequence
@@ -82,7 +81,6 @@ from dew.nn.kernels.formats import (
     NvFp4Block,
     TernaryWeights,
 )
-from dew.nn.kernels.gemm_route import packed_decode_sized, weight_only_preferred
 from dew.nn.kernels.gemm_xla import (
     Transposed,
     XlaConfig,
@@ -913,6 +911,8 @@ block scales the read's one side."""
 
 def _weight_only_preferred(count: int, width: int, depth: int, matrices: int, *,
                            scale_mode: str, weight_bits: float) -> bool:
+    from dew.nn.kernels.gemm_route import weight_only_preferred
+
     return weight_only_preferred(count, width, depth, matrices, scale_mode=scale_mode,
                                  weight_bits=weight_bits)
 
@@ -1021,6 +1021,8 @@ class PackedCase:
     @property
     def decode_sized(self) -> bool:
         """Whether in-place packed reads beat decoding the bank once to bfloat16 (`packed_decode_sized`)."""
+        from dew.nn.kernels.gemm_route import packed_decode_sized
+
         return packed_decode_sized(self.rows, self.matrices, self.dense, self.operands)
 
 

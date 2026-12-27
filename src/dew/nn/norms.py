@@ -263,7 +263,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     # The weight's gradient, a reduction over every row, through the rule (a launch of its meaning,
     # `derivatives.bind`): XLA otherwise put it off to the step's end, each layer's normalized rows held to it
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027). Dynamic closures (`activation` or
-    # traced `epsilon`) skip `bind` so JAX differentiates captured operands directly under `normalized_in_fp32`.
+    # traced `epsilon`) skip `bind` so JAX differentiates them directly under `normalized_in_fp32`.
     operands = (x, output, scale) if injection is None else (x, output, injection, scale)
     if isinstance(epsilon, Tracer) or _rime_rows.captures_tracer(activation):
         return _xla_norm(implementation, portable, *operands)

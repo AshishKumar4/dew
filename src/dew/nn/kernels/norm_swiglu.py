@@ -209,14 +209,14 @@ class NormCase:
     _make_launch: Callable[[], composites.Launch | None] | None = dataclasses.field(
         default=None, compare=False, repr=False)
 
-    @functools.cached_property
+    @property
     def untranslated(self) -> str | None:
         """Why Rime's element programs state no program of the activation after the norm
         (`rows_dispatch.epilogue_programs`), the whole norm then XLA's; None where they state one, or it has
         none."""
         return None if self._epilogue is None else _rime_rows.epilogue_programs(self._epilogue).untranslated
 
-    @functools.cached_property
+    @property
     def launch(self) -> composites.Launch | None:
         return None if self._make_launch is None else self._make_launch()
 
@@ -252,10 +252,10 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
         collapsed=branch is None and inject is not None,
         static_epsilon=not traced_eps or dynamic_total,
         _epilogue=epilogue,
-        _make_launch=lambda: _norm_launch(
+        _make_launch=functools.cache(lambda: _norm_launch(
             x, scale, dtype, branch, gate, epilogue, inject, activation=activation, form=form,
             weight_offset=weight_offset, after_cast=after_cast, inverse_rounded=inverse_rounded,
-            weight_first=weight_first, supplied_total=supplied_total or dynamic_total))
+            weight_first=weight_first, supplied_total=supplied_total or dynamic_total)))
 
 
 def _norm_launch(x, scale, dtype, branch, gate, epilogue, inject, *, activation, form: str,

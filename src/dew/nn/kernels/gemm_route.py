@@ -297,6 +297,12 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
     return hooks, summed
 
 
+def _plan_int(plan: dict, key: str) -> int:
+    value = plan[key]
+    assert isinstance(value, int), f"expected int for {key}, got {value!r}"
+    return value
+
+
 def plan_roofline_seconds(plan: dict, rows: int, width: int, depth: int, *, groups: int = 1,
                           w_bytes: float, a_bytes: float, out_bytes: float, rates, sms: int,
                           is_gemv: bool = False) -> float:
@@ -304,10 +310,10 @@ def plan_roofline_seconds(plan: dict, rows: int, width: int, depth: int, *, grou
     split-K count, SM occupancy, HBM traffic (including split-K partial reduction), and compute rates."""
     import math
 
-    tm = max(1, int(plan["tile_m"]))
-    tn = max(1, int(plan["tile_n"]))
-    splits = max(1, int(plan["splits"]))
-    ctas = max(1, int(plan["active_ctas"]))
+    tm = max(1, _plan_int(plan, "tile_m"))
+    tn = max(1, _plan_int(plan, "tile_n"))
+    splits = max(1, _plan_int(plan, "splits"))
+    ctas = max(1, _plan_int(plan, "active_ctas"))
     g = max(1, groups)
     m_tiles_per_g = max(1, math.ceil((rows / g) / tm))
     m_tiles = g * m_tiles_per_g
@@ -350,7 +356,7 @@ def weight_only_preferred(count: int, width: int, depth: int, matrices: int, *,
     target = generation.gpu_target()
     rates = cost.rates(target, device=True)
     if not rates.device or not rates.tensor:
-        return count <= max(1, int(wo_plan["tile_m"])) * groups
+        return count <= max(1, _plan_int(wo_plan, "tile_m")) * groups
     w_bytes = weight_bits / 8.0
     sms = max(1, target.multiprocessors or 1)
     wo_s = plan_roofline_seconds(wo_plan, max(1, count), width, depth, groups=groups,
