@@ -12,7 +12,7 @@ from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, tuning
 from dew.nn.kernels.hooks import Hook, Side
-from dew.nn.kernels.templates.gemm.hooks import Parted
+from dew.nn.kernels._gemm.hooks import Parted
 from dew.nn.programs import held_bytes
 
 pytestmark = pytest.mark.kernel

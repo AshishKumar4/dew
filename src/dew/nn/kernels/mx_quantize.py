@@ -290,7 +290,7 @@ def grouped_coded(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     `quantized.blockwise_tile`): `rime.block_quantize`'s meaning at four blocks a scale."""
     from dew.nn.kernels.product import SCALE_DEPTH
     from dew.nn.kernels.projections import _mx_scale_bytes
-    from dew.nn.kernels.templates.gemm.quantized import blockwise_tile
+    from dew.nn.kernels._gemm.quantized import blockwise_tile
 
     codes, scales = blockwise_tile(x.reshape(-1, SCALE_DEPTH), e4m3)
     rows = math.prod(x.shape[:-1])

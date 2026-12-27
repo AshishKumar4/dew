@@ -15,8 +15,8 @@ from reference_error import with_gradients
 
 from dew.nn.kernels import bits, formats, gemm, generation, projections
 from dew.nn.kernels.hooks import Hook
-from dew.nn.kernels.templates.gemm import quantized
-from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+from dew.nn.kernels._gemm import quantized
+from dew.nn.kernels._gemm.hooks import ColumnLocal
 
 
 @ColumnLocal

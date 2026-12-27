@@ -23,8 +23,8 @@ from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_pr
 from dew.nn.kernels.gemm import _UNBUILT, _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
 from dew.nn.kernels.grouped_rows import Gather, routed_rows
 from dew.nn.kernels.product import bf16_part_count, declared
-from dew.nn.kernels.templates.gemm import sides as hook_sides
-from dew.nn.kernels.templates.gemm.hooks import (
+from dew.nn.kernels._gemm import sides as hook_sides
+from dew.nn.kernels._gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
     Hooks,
@@ -32,7 +32,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     column_local,
     launch_parts,
 )
-from dew.nn.kernels.templates.gemm.locality import RowProgram
+from dew.nn.kernels._gemm.locality import RowProgram
 from dew.nn.norms import RmsRead
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in
@@ -191,7 +191,7 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
     its `kept` dimensions: None where their axes are not the mesh's or held manual already, or no cell
     computes the bound epilogue, or a device's columns hold no whole cells of it."""
     from dew.mesh import mesh_axes
-    from dew.nn.kernels.templates.gemm.locality import cell_columns
+    from dew.nn.kernels._gemm.locality import cell_columns
     from dew.nn.sharding import manual_map
 
     lhs, rhs, group_sizes = operands[:3]
@@ -255,7 +255,7 @@ def _prologue_follows(held: Hooks, depth: int, shards: int) -> bool:
     maker declares it so or its whole program's restriction proves it (`locality.prologue_unit`: a cast, a
     scale a column), at a unit dividing each share, its rows in one range (a parted prologue's ranges lie
     across the shares, `Hooks.ranges`)."""
-    from dew.nn.kernels.templates.gemm.locality import prologue_unit
+    from dew.nn.kernels._gemm.locality import prologue_unit
 
     unit = prologue_unit(held.prologue)
     return held.ranges == 1 and unit is not None and depth % (shards * unit) == 0
@@ -269,7 +269,7 @@ def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple
     which reads and rounds them in their own (as the portable program's: `prologue(lhs).astype(lhs.dtype)`,
     then the product). `(hooks, prologue sides, (function, axes, broadcast, ranges))`."""
     from dew.nn.kernels.gemm import _in_dtype
-    from dew.nn.kernels.templates.gemm.hooks import launch_parts
+    from dew.nn.kernels._gemm.hooks import launch_parts
 
     fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
     sides, axes, broadcast = hook_sides.launchable(ops, along)
@@ -297,8 +297,35 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
     return hooks, summed
 
 
+def plan_roofline_seconds(plan: dict, rows: int, width: int, depth: int, *, groups: int = 1,
+                          w_bytes: float, a_bytes: float, out_bytes: float, rates, sms: int,
+                          is_gemv: bool = False) -> float:
+    """Roofline duration (seconds) of a planned Rime GEMM/GEMV launch from its actual tile geometry,
+    split-K count, SM occupancy, HBM traffic (including split-K partial reduction), and compute rates."""
+    import math
+
+    tm = max(1, int(plan["tile_m"]))
+    tn = max(1, int(plan["tile_n"]))
+    splits = max(1, int(plan["splits"]))
+    ctas = max(1, int(plan["active_ctas"]))
+    g = max(1, groups)
+    m_tiles_per_g = max(1, math.ceil((rows / g) / tm))
+    m_tiles = g * m_tiles_per_g
+    n_tiles = -(-width // tn)
+    hbm_bytes = (
+        float(m_tiles_per_g * g * depth * width) * w_bytes
+        + float(n_tiles * rows * depth) * a_bytes
+        + float(rows * width) * out_bytes
+        + (2.0 * float(splits * rows * width) * 4.0 if splits > 1 else 0.0)
+    )
+    padded_flops = 2.0 * float(m_tiles * tm * n_tiles * tn * depth)
+    compute_rate = (rates.cuda or rates.tensor) if (is_gemv and tm == 1) else rates.tensor
+    occ = min(1.0, float(ctas) / float(max(1, sms)))
+    return max(hbm_bytes / rates.device, padded_flops / (compute_rate * occ))
+
+
 def device_rows(run: Callable, lhs, matrix, group_sizes, sides: tuple, side_axes: tuple, *, dense: bool,
-                extra: tuple = ()):
+                extra: tuple = (), out_specs=None):
     """`run(lhs, matrix, sizes, *sides, *extra)` on each device's rows where a mesh splits `lhs`'s rows alone
     (`projections.rows_split`): each device's call its own (`sharding.on_shards`) over its share of each
     group (`projections.local_sizes`: a group crossing a device's edge its rows on each side, an empty group
@@ -324,7 +351,7 @@ def device_rows(run: Callable, lhs, matrix, group_sizes, sides: tuple, side_axes
     rowless = tuple(at for at, axes in enumerate(side_axes, start=start) if 'rows' not in axes)
     extras = tuple(range(start + len(sides), start + len(sides) + len(extra)))
     return on_shards(local, split, (lhs, matrix, *table, *sides, *extra),
-                     whole=(1, *range(2, start), *rowless, *extras))
+                     whole=(1, *range(2, start), *rowless, *extras), out_specs=out_specs)
 
 
 def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tuple], summed_as: tuple,

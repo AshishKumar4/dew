@@ -14,7 +14,7 @@ import numpy as np
 
 from dew.nn import derivatives, precision
 from dew.nn.kernels import bits, formats, product
-from dew.nn.kernels.templates.gemm import quantized
+from dew.nn.kernels._gemm import quantized
 from tools.algebra.generate import (
     Cases,
     ComponentForm,

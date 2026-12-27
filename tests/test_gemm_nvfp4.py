@@ -1139,11 +1139,11 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
         assert nv_modes == [("nvfp4_w", False)], (sm, nv_modes)
         assert mx_modes == [("mxfp8_w", False)], (sm, mx_modes)
     with generation.assumed("sm103"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
-        got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(x, bank, sz, g, out_dtype=jnp.float32))(
-            rows, sizes, gather)
+        got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(
+            x, bank, sz, g, out_dtype=jnp.float32, interpret_on_cpu=True))(rows, sizes, gather)
         got_mx = jax.jit(lambda x, sz, g: gemm.gemm(
-            x, mx_bank, sz, gather=g, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(
-                rows, sizes, gather)
+            x, mx_bank, sz, gather=g, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT,
+            interpret_on_cpu=True))(rows, sizes, gather)
     want_nv = grouped_truth(rows[gather], values, np.asarray(sizes))
     want_mx = grouped_truth(rows[gather], np.asarray(mx_bank.decoded(jnp.float32), np.float64),
                             np.asarray(sizes))

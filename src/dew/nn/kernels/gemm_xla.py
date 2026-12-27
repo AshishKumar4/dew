@@ -12,7 +12,7 @@ from flax.typing import PrecisionLike
 
 from dew.nn.kernels import xla_products
 from dew.nn.kernels.grouped_rows import gather_rows, routed_rows, scattered
-from dew.nn.kernels.templates.gemm import hooks, quantized, sides
+from dew.nn.kernels._gemm import hooks, quantized, sides
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.precision_values import effective_precision, precision_names
 from dew.nn.sharding import explicit_spec

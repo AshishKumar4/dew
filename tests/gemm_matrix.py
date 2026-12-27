@@ -40,7 +40,7 @@ from dew.mesh import DEFAULT_RULES
 from dew.nn.kernels import gemm, generation, grouped_matmul, selection, targets
 from dew.nn.kernels.formats import Bf16Window, TernaryWeights
 from dew.nn.kernels.hooks import Hook, Side
-from dew.nn.kernels.templates.gemm import ternary, window
+from dew.nn.kernels._gemm import ternary, window
 from dew.nn.sharding import placing
 
 ROWS, DEPTH, WIDTH = 256, 256, 384

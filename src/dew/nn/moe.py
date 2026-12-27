@@ -731,8 +731,9 @@ def _streamed(x: jax.Array | Gathered, compute, *, hooked: bool = True
     (`gathered`), no scatter of their cotangent."""
     if not isinstance(x, Gathered):
         return x, None, {}
-    back = {} if x.by_token is None else {'gathered': x.by_token}
-    if x.scales is None and (hooked or x.by_token is None):
+    inference = bool(_cache.EXPERT_WIRE.value)
+    back = {} if x.by_token is None or inference else {'gathered': x.by_token}
+    if x.scales is None and (hooked or not back):
         return x.tokens, x.rows, back
     if x.scales is None or x.tokens.dtype != compute or not hooked:
         return gathered(x), None, {}

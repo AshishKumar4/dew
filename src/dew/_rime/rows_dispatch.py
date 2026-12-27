@@ -388,12 +388,32 @@ class Epilogue(NamedTuple):
     untranslated: str | None
 
 
+def captures_tracer(fn: Callable | None) -> bool:
+    """Whether `fn` closes over a live JAX tracer (directly or via `functools.partial`)."""
+    if fn is None:
+        return False
+    from jax.extend import core as jax_core
+
+    def has_tracer(obj) -> bool:
+        return any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(obj))
+
+    while isinstance(fn, functools.partial):
+        if has_tracer(fn.args) or has_tracer(fn.keywords):
+            return True
+        fn = fn.func
+    closure = getattr(fn, "__closure__", None)
+    if closure:
+        for cell in closure:
+            try:
+                if has_tracer(cell.cell_contents):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
 @functools.lru_cache(maxsize=256)
-def epilogue_programs(fn: Callable[[jax.Array], jax.Array]) -> Epilogue:
-    """A norm's elementwise activation as Rime's row norm takes it (`RowNormDesc.epilogue`): its program on
-    the fp32 normalized rows and its slope's (`jax.jvp` of it, entrywise); none, and why, where either is none
-    of Rime's element programs: it reads something else than its entry (`hooks.Untranslatable`), or its rows'
-    shape (`y / y.shape[-1]`), its program at another tile another program."""
+def _epilogue_programs_cached(fn: Callable[[jax.Array], jax.Array]) -> Epilogue:
     from dew._rime import hooks
 
     def slope(rows: jax.Array) -> jax.Array:
@@ -409,6 +429,16 @@ def epilogue_programs(fn: Callable[[jax.Array], jax.Array]) -> Epilogue:
     if programs != elsewhere:
         return Epilogue(None, "it reads its rows' shape, which no one program at every tile states")
     return Epilogue(programs, None)
+
+
+def epilogue_programs(fn: Callable[[jax.Array], jax.Array]) -> Epilogue:
+    """A norm's elementwise activation as Rime's row norm takes it (`RowNormDesc.epilogue`): its program on
+    the fp32 normalized rows and its slope's (`jax.jvp` of it, entrywise); none, and why, where either is none
+    of Rime's element programs: it reads something else than its entry (`hooks.Untranslatable`), captures a
+    dynamic traced operand, or reads its rows' shape (`y / y.shape[-1]`)."""
+    if captures_tracer(fn):
+        return Epilogue(None, "activation captures a traced array, which a static element program does not hold")
+    return _epilogue_programs_cached(fn)
 
 
 def norm_rime_desc(x: _ArrayLike, scale: _ArrayLike | None, branch: _ArrayLike | None = None,

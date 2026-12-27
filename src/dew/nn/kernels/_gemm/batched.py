@@ -52,16 +52,10 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
             return None
         if 'rows' not in axes:
             if mapped:
-                if not grouped:
+                if not grouped or not axes or axes[0] is not None or array.shape[1] != 1:
                     return None
-                if axes and axes[0] is None:
-                    if array.shape[1] != 1:
-                        return None
-                    folded.append(array[:, 0])
-                    folded_axes.append(('groups', *axes[1:]))
-                else:
-                    folded.append(array)
-                    folded_axes.append(('groups', *axes))
+                folded.append(array[:, 0])
+                folded_axes.append(('groups', *axes[1:]))
                 continue
             folded.append(array)
             folded_axes.append(tuple(axes))

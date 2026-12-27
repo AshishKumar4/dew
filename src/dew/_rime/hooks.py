@@ -339,6 +339,8 @@ def _constant(builder, value) -> int:
     """A constant the program holds: one value, broadcast however its function laid it, a number of any
     width (a bfloat16's or an fp8's among them, which NumPy's own types do not count) or a predicate; an
     unsigned word's an unsigned constant (`int`)."""
+    if isinstance(value, jax_core.Tracer):
+        raise Untranslatable("a hook captures a traced array, which a static element program does not hold")
     values = np.unique(np.asarray(value))
     if values.size != 1:
         raise Untranslatable("a constant array of several values, which an element's program does not hold")

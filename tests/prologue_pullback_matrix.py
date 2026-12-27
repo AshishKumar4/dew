@@ -24,7 +24,7 @@ from dew.nn.activations import gated_hook
 from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.combined import Combined
 from dew.nn.kernels.hooks import Hook, Side
-from dew.nn.kernels.templates.gemm.pulled import PULLED
+from dew.nn.kernels._gemm.pulled import PULLED
 
 CHOICES = frozenset({PULLED.choice})
 """The generation.CHOICES entries the family's cells run (row 184): the pullback selector's."""
