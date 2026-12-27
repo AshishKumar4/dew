@@ -15,7 +15,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 14190, 14493, 19611]
 - The kernel challenge's lessons in the templates. [5271]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19914, 19967, 20007, 20389, 20390, 20400, 20607, 20611, 20612, 20614, 20672, 20729, 20731, 20736]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19914, 19967, 20007, 20389, 20390, 20400, 20607, 20611, 20612, 20614, 20672, 20729, 20731, 20736, 20748]
 - P0 findings. [16706, 20045, 20046, 20063]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20645, 20742]
 - The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20394, 20609, 20665, 20689, 20728, 20732]
