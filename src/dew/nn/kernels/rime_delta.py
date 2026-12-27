@@ -18,7 +18,7 @@ from dew._rime import composites as _rime_composites
 from dew._rime.composites import chunked
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import recurrence_algebra
-from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked
+from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, zero_padded
 from dew.nn.residuals import Residual, recomputed_memory
 from dew.nn.sharding import varying_like
 
@@ -291,6 +291,11 @@ document entering its slot of them or of the held. The output in the values' dty
 (unrounded, its caller rounding it once), the final state fp32 (a forked call's row's last document's)."""
 
 
+def _whole_fragment(x, axis: int = -1):
+    """Complete the 16 coordinates of a chunk product's MMA tile on this axis."""
+    return zero_padded(x, x.ndim + axis, -(-x.shape[axis] // 16) * 16)
+
+
 def local_rule(query, key, value, g, beta, state, starts=None, reads=None, firsts=None, loads=None,
                stores=None, entries=None, own=None, turns=None, *, scale: float, held: int = 0,
                delta: bool = True, readout: tuple[str, int] = ("after", 1), wide: bool = False,
@@ -322,6 +327,15 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
     reads = None if reads is None else reads.astype(key.dtype)
     entries = None if entries is None else entries.astype(jnp.float32)
     own = None if own is None else varying_like(own.astype(jnp.float32), value)
+    dk, dv = key.shape[-1], value.shape[-1]
+    # Complete partial MMA tiles here, where planning and execution share the same local operands.
+    # Zero key coordinates and value columns stay zero through the walk. A padded log decay of zero
+    # leaves the extra coordinates unchanged. The scale and the rotated pairs use the original width.
+    query, key, value, reads, own, state, entries = jax.tree.map(
+        _whole_fragment, (query, key, value, reads, own, state, entries))
+    state, entries = jax.tree.map(functools.partial(_whole_fragment, axis=-2), (state, entries))
+    if decay == "per_key_dim":
+        g = _whole_fragment(g)
     # Keep the original queries for the current-write dot and its weight gradient. Rounding each
     # scaled query to bf16 before that dot can change a near-cancelling sum by more than its value.
     weigh = own is not None
@@ -333,6 +347,7 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
                                    independent=independent and lane == chunked.CHUNK)
     else:
         out, final = rule(*args, not recomputed_memory(), held, delta, readout, wide or weigh)
+    out = out[..., :dv]
     if weigh:
         out = (out * scale).astype(jnp.float32 if wide else value.dtype)
-    return out, final
+    return out, final[..., :dk, :dv]

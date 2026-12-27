@@ -522,9 +522,10 @@ def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
     assert kernels == {"rime"}, found
 
 
-def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_reference():
-    """GDN-2's and Comba's untied erase (`UNTIED`) named onto Rime's chunked launches at an H100's facts, its
-    tokens and erase vectors 16-bit and its values 16 wide: on par from float64 with its two tokens a token
+@pytest.mark.parametrize("widths", [(16, 16), (11, 9)], ids=["whole", "partial"])
+def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_reference(widths):
+    """GDN-2's and Comba's untied erase (`UNTIED`) on Rime with whole or partial key and value tiles.
+    Its tokens and erase vectors are 16-bit, on par from float64 with its two tokens a token
     (the erase, keys `a` read along `b` under its decay and gate, then the write, no decay or read, its
     query on the second) chunked as the upstream's kernels round them (`sixteen_bit_chunked`, an
     implementation of its own), the truth its recurrence a token at a time (check 1): its output, final
@@ -535,7 +536,7 @@ def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_refer
     sixteen = functools.partial(jnp.asarray, dtype=jnp.bfloat16)
 
     def drawn(seed):
-        (operands,) = draw(UNTIED, packed=False, seed=seed, value_width=16)
+        (operands,) = draw(UNTIED, packed=False, seed=seed, key_width=widths[0], value_width=widths[1])
         laid = transitioned(UNTIED, operands, seed)
         laid = dataclasses.replace(laid, **{name: sixteen(getattr(laid, name))
                                             for name in ('query', 'key', 'value', 'erase_key', 'erase_read')})
@@ -1187,21 +1188,20 @@ def documents_alone(hooks, run, documents):
     return laid_alone
 
 
-@pytest.mark.parametrize("layout", ["one sequence", "packed"])
-def test_rwkv6_on_rime_is_as_exact_as_fla(layout):
-    """RWKV6's output, final memory and pullback including the current-write weight. One compiled
-    call per layout on Rime's fast bf16 route, judged against fla-core's chunk_rwkv6 and the
-    independent float64 token recurrence at every recorded seed."""
-    from fla_sites import RECORDED, ruled, sites
+@pytest.mark.parametrize("name", ["rwkv6/bf16/one sequence", "rwkv6/bf16/packed", "lightning"])
+def test_the_linear_walk_on_rime_is_as_exact_as_fla(name):
+    """Lightning attention and RWKV6 on Rime's fast bf16 route. Compare the output, final memory
+    and every gradient with recorded fla-core and the independent float64 token recurrence."""
+    from fla_sites import RECORDED, SIMPLE_RECORDED, ruled, simple_gla, sites
     from generation_support import interprets
     from reference_error import as_given, declared_seeds, indexed_recording, recording
 
-    name = f"rwkv6/bf16/{layout}"
     site = sites()[name]
-    seeds = declared_seeds(RECORDED)[name]
+    source = SIMPLE_RECORDED if simple_gla(site.hooks) else RECORDED
+    seeds = declared_seeds(source)[name]
     exact = functools.partial(token_by_token, site.hooks)
     inputs, reference, truth = indexed_recording(
-        recording(RECORDED), name, seeds, inputs_of=site.arrays, leaves=site.leaves,
+        recording(source), name, seeds, inputs_of=site.arrays, leaves=site.leaves,
         truth_fn=jax.jit(lambda arrays: ruled(exact, arrays, site.leaves)))
     walk = functools.partial(chunk_on, "rime", site.hooks)
 
