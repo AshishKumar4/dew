@@ -17,6 +17,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew._rime import composites as _rime_composites
 from dew._rime.composites import chunked
 from dew.nn import derivative_kinds, derivatives
+from dew.nn.kernels import recurrence_algebra
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked
 from dew.nn.residuals import Residual, recomputed_memory
 from dew.nn.sharding import varying_like
@@ -156,6 +157,21 @@ def _forward(query, key, value, g, beta, state, reads, chunks, forks, turns, ent
     return (out, final), residual
 
 
+def _initial_decays(dg, state, dh0, begins, scaled, dout, readout):
+    """The first decay in a row scales just the state entering it."""
+    batch, length = dg.shape[:2]
+    rows = jnp.arange(batch, dtype=jnp.int32)
+    if readout[0] == "before":
+        # The first query reads the incoming state before its decay.
+        q = chunked._grouped(scaled[:, :1], state.shape[1])[:, 0]
+        dh0 = dh0 - q.astype(dh0.dtype)[..., None] * dout[:, 0, :, None, :]
+    live = jnp.ones_like(rows, dtype=jnp.bool_)
+    takes = live if begins is None else ~begins[:, 0]
+    flat = dg.reshape(batch * length, *dg.shape[2:])
+    initial = recurrence_algebra.first_decays(flat, state, dh0, rows * length, rows, takes, live)
+    return initial.reshape(dg.shape)
+
+
 def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, readout: tuple[str, int],
               wide: bool, residual, cotangent):
     (query, key, value, gates, exps, begins, reset, state, reads, chunks, forks, turns, entries,
@@ -222,6 +238,19 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     dk = _by_key_heads(dk, key_heads).astype(key.dtype)
     dg = (None if exps is None else
           _cumulated(dexps[0], begins, reverse=True, aligned=forks is None, reset=reset, addend=addend))
+    if dg is not None and dg.ndim == 4 and state is not None:
+        if forks is None:
+            dg = _initial_decays(dg, state, dh0, begins, scaled, dout, readout)
+        else:
+            # Several children can load one slot, whose adjoint sums
+            # them. The tape holds each child's own memory after its
+            # rotation and entry write. A zero key row scales nothing.
+            loaded = (forks[..., 0] >= 0) & (chunks[..., 1] > 0)
+            first = jnp.where(loaded, chunks[..., 0], dg.shape[1])
+            active = jnp.swapaxes(jnp.any(states != 0, axis=-1), 1, 2)
+            placed = dg.at[jnp.arange(dg.shape[0])[:, None], first]
+            values = placed.get(mode="fill", fill_value=0)
+            dg = placed.set(jnp.where(active, values, 0), mode="drop")
     # The outer turned rule differentiates angles in the crossing form.
     # This pullback changes the cotangent basis only on edges of the document tree.
     dstate = None if state is None else dh0.astype(state.dtype)

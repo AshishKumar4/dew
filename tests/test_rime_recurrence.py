@@ -124,6 +124,58 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         assert_computes_the_oracle(np.asarray(got), np.asarray(want), label, roundings=4 * CHUNK)
 
 
+def test_a_key_decay_scales_only_the_memory_entering_its_document():
+    """The first token writes on a zero state, including one explicitly
+    supplied. A child of a nonempty parent still differentiates its load.
+    """
+    from dew.nn.kernels import rime_delta
+
+    width = 16
+    length = 2 * CHUNK + 1
+    tokens = jnp.zeros((1, length, 1, width), jnp.bfloat16)
+    beta = jnp.full(tokens.shape[:3], 0.5, jnp.float32)
+    initial = jnp.zeros((1, 1, width, width), jnp.float32)
+
+    def pull(q, k, v, dy, state, **layout):
+        def run(g, memory):
+            return rime_delta.local_rule(q, k, v, g, beta, memory, scale=1.0, **layout)[0]
+        return jax.vjp(run, jnp.zeros_like(tokens, jnp.float32), state)[1](dy)
+
+    def writing(at):
+        # Nontrivial token products that do not cancel exactly in the WY pullback.
+        return tuple(tokens.at[:, at, :, 0].set(x) for x in (91 / 128, 129 / 256, 129 / 128, 129 / 256))
+
+    inputs = writing(0)
+    first = jax.jit(pull)
+    for memory in (initial, initial.at[0, 0, 0, 0].set(0.25)):
+        gradient, entering = first(*inputs, memory)
+        np.testing.assert_array_equal(gradient[:, 0], jnp.sum(memory * entering, axis=-1))
+        assert np.any(entering)
+
+    # The same zero state can be supplied as a document's source slot.
+    # Its gradient is live even though the first decay scales only zeros.
+    slot = jax.jit(functools.partial(pull, firsts=jnp.asarray([[0]]), loads=jnp.asarray([[1]]),
+                                     stores=jnp.asarray([[0]])))
+    gradient, entering = slot(*inputs, initial[:, None])
+    np.testing.assert_array_equal(gradient[:, 0], jnp.zeros_like(gradient[:, 0]))
+    assert np.any(entering)
+
+    # A document starts at 63 and crosses the physical scan boundary.
+    # Its sibling at 127 reads the first document's held memory.
+    starts = jnp.asarray([[0, CHUNK - 1, 2 * CHUNK - 1]], jnp.int32)
+    q, k, v, dy = writing(CHUNK - 1)
+    q, dy = (x.at[:, 2 * CHUNK - 1, :, 0].set(1) for x in (q, dy))
+    forked = jax.jit(functools.partial(pull, firsts=starts, stores=jnp.asarray([[1, 0, 0]]), held=1))
+    slots = jnp.stack([initial.at[0, 0, 0, 0].set(0.25), initial], axis=1)
+    additions = jnp.zeros((1, 3, 1, width, width), jnp.float32).at[0, 2, 0, 0, 0].set(0.25)
+    for empty, entries in ((0, None), (2, None), (0, additions)):
+        gradient, entering = forked(q, k, v, dy, slots, loads=jnp.asarray([[1, empty, 3]]), entries=entries)
+        np.testing.assert_array_equal(gradient[:, CHUNK - 1], jnp.zeros_like(gradient[:, 0]))
+        child = 0.25 if entries is None else 0.5
+        np.testing.assert_array_equal(gradient[0, [0, 2 * CHUNK - 1], 0, 0], [0.25, child])
+        assert entering[0, 0, 0, 0, 0] == 1
+
+
 def _fused_decode_operands(tokens: int | None) -> tuple:
     """A gated delta net's fused decode form (`linear.GatedDeltaNet._fused_hooks`': its conv and silu, the
     queries' and keys' l2 norm, the gates from their pre-activations, the delta rule and the silu-gated
