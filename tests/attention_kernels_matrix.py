@@ -145,10 +145,10 @@ CASES = (
     ('sm90', 'rime', '128', 'mha', 'causal', 'float16'),
     ('v5e', 'tpu', '64', 'mha', 'full', 'float32'),
     ('sm90', 'cudnn', '256', 'mha', 'causal', 'bfloat16'),
-    ('sm90', 'flash', '128', 'mha', 'full', 'bfloat16'),
     ('sm90', 'triton', '64', 'mha', 'causal', 'bfloat16'),
-    ('sm90', 'flash_inference', '256', 'mha', 'full', 'bfloat16'),
+    ('sm90', 'flash', '128', 'mha', 'full', 'bfloat16'),
     ('sm90', 'cudnn_inference', '128', 'mha', 'documents', 'bfloat16'),
+    ('sm90', 'flash_inference', '256', 'mha', 'full', 'bfloat16'),
     ('v5e', 'tpu', '256', 'mha', 'documents', 'bfloat16'),
     ('sm80', 'rime', '64', 'mha', 'causal', 'bfloat16'),
 )

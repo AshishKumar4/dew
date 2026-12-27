@@ -22,6 +22,9 @@ from dew.nn.kernels.generation import bf16_dot_runs
 pytestmark = pytest.mark.gpu(reason="each route's GPU kernel: Triton, flash, cuDNN and the band")
 
 FUSED_PARTS = 2
+MATRIX_PARTS = 4
+"""Keep each Hopper FlashAttention compilation in a separate process, including split forwards."""
+
 FLASH_SEEDS = 8
 
 
@@ -142,11 +145,11 @@ def test_the_fused_kernels_hold_on_this_gpu(without_deterministic_ops, part):
     run_cells(parted(_fused_cells(without_deterministic_ops), part, FUSED_PARTS))
 
 
-@kernel_matrix.on_its_gpus("attention_kernels")
-def test_the_attention_kernels_matrix_holds_on_this_gpu():
+@kernel_matrix.in_parts_on_its_gpus("attention_kernels", MATRIX_PARTS)
+def test_the_attention_kernels_matrix_holds_on_this_gpu(part):
     """The attention kernels' check-1 matrix (`attention_kernels_matrix`): each kernel's training step on
     par with XLA's attention from float64 truth, every cell on its own GPU."""
-    run_cells(kernel_matrix.cells_on("attention_kernels", "gpu"))
+    run_cells(parted(kernel_matrix.cells_on("attention_kernels", "gpu"), part, MATRIX_PARTS))
 
 
 @kernel_matrix.on_its_gpus("sparse_attention")
