@@ -34,7 +34,7 @@ LAYOUT = fitted(brief_joint_row(), TOKENIZER, SPECIALS, [NEGATED, *EXAMPLES])
 
 
 @attending("xla")
-def test_a_looped_backbones_exit_gate_trains_under_ouros_exit_objective_over_each_passs_answers():
+def test_a_looped_backbones_exit_gate_trains_under_ouros_exit_objective_and_steps_at_one_sampled_pass():
     """A decision over a backbone whose loop has an exit gate trains the gate under Ouro's exit objective
     (`exit_entropy`): each question's label loss at each pass, its answers read off that pass's states by
     the same head, weighted by the chance it exits there at the token its answer is read from, less β times
@@ -42,8 +42,17 @@ def test_a_looped_backbones_exit_gate_trains_under_ouros_exit_objective_over_eac
     expectation equals the same weighting of the label losses of the backbone stopped at each pass
     (`with_passes`), each of which holds that pass's states. The gate takes a gradient from the term, and
     none without it, where it stays at its draw (the train review of trains 734-740: a decision run's gate
-    trained under no objective)."""
+    trained under no objective).
+
+    A run training it under a sampled pass count (`SampledPasses`) whose law draws one pass plans and steps
+    (row 9691: the step of one pass held no `exit_ce` or `exit_entropy`, other than its cap's, and planning
+    refused it): at one pass the loss's metrics are its cap's tree, `exit_ce` the one pass's label loss and
+    `exit_entropy` none, one pass exiting surely."""
+    import optax
+
     from dew.nn.backbones.decoder_stack import Loop
+    from dew.training import Trainer
+    from dew.training.phase_passes import SampledPasses
 
     backbone = tiny_backbone().clone(max_seq_len=LAYOUT.max_len, loop=Loop(steps=3, exit_gate=True))
     head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
@@ -94,6 +103,22 @@ def test_a_looped_backbones_exit_gate_trains_under_ouros_exit_objective_over_eac
     assert all(np.any(np.asarray(leaf) != 0) for leaf in gate_gradient(gated))
     assert all(not np.any(np.asarray(leaf)) for leaf in gate_gradient(plain))
 
+    # The one pass's loss one compiled program: applied op by op, each of a looped loss's operations compiles
+    # on its own (row 12804).
+    once = DecisionObjective(backbone.with_passes(1), tokenizer=TOKENIZER, specials=SPECIALS, layout=LAYOUT,
+                             head=head, exit_entropy=0.1)
+    loss, once_aux = jax.jit(once.loss)(variables, batch, step)
+    assert jax.tree.structure(once_aux.metrics) == jax.tree.structure(aux.metrics)
+    assert [(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(once_aux.metrics)] == [
+        (leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(aux.metrics)]
+    assert float(once_aux.metrics["exit_ce"]) == float(loss.mean()[0])
+    assert float(once_aux.metrics["exit_entropy"]) == 0.0
+    data = decision_rows(EXAMPLES, 8, objective=gated.data())
+    # A law of mean 1.2 over at most three passes draws one pass at most of its steps.
+    law = SampledPasses(mean=1.2, dispersion=0.5, cap=3)
+    trainer = Trainer(gated, optax.adam(1e-3), key=0, advanced=TrainerAdvanced(sampled_passes=law))
+    assert int(trainer.fit(data, steps=3, log_every=100).step) == 3
+
 
 PARAPHRASED = GroupedExamples(
     (Example("the customer was charged twice", {"billing": Noul("Is this about billing?")},
@@ -132,44 +157,3 @@ def test_a_unit_no_window_holds_trains_its_examples_apart_and_one_without_a_labe
     unlabelled = dataclasses.replace(PARAPHRASED, examples=tuple(
         dataclasses.replace(example, answers={}) for example in PARAPHRASED.examples))
     assert fit.map({"example": unlabelled}) == Rejected("unlabelled")
-
-
-@attending("xla")
-def test_a_decision_run_training_an_exit_gate_steps_at_one_pass_of_a_sampled_count():
-    """A decision run training a looped backbone's exit gate (`exit_entropy`) under a sampled pass count
-    (`SampledPasses`) whose law draws one pass plans and steps (row 9691: the step of one pass held no
-    `exit_ce` or `exit_entropy`, other than its cap's, and planning refused it): at one pass the loss's
-    metrics are its cap's tree, `exit_ce` the one pass's label loss and `exit_entropy` none, one pass
-    exiting surely."""
-    import optax
-
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.training import Trainer
-    from dew.training.phase_passes import SampledPasses
-
-    backbone = tiny_backbone().clone(max_seq_len=LAYOUT.max_len, loop=Loop(steps=3, exit_gate=True))
-    head = JointSchemaHead(32, width=16, routing_layers=1, layers=1, heads=2, feedforward=32)
-
-    def gated(model):
-        return DecisionObjective(model, tokenizer=TOKENIZER, specials=SPECIALS, layout=LAYOUT, head=head,
-                                 exit_entropy=0.1)
-
-    capped, once = gated(backbone), gated(backbone.with_passes(1))
-    reader = decision_rows([NEGATED, NEGATED], None, objective=capped.data(), tokens=LAYOUT.max_len)
-    [batch] = list(itertools.islice(reader.train(DataPartition()), 1))
-    variables = capped.init(jax.random.key(0))
-    step = Step(jnp.asarray(0), jax.random.key(1), None)
-    # Each loss one compiled program: applied op by op, each of a looped loss's operations compiles on its
-    # own (row 12804).
-    loss, aux = jax.jit(once.loss)(variables, batch, step)
-    _, capped_aux = jax.jit(capped.loss)(variables, batch, step)
-    assert jax.tree.structure(aux.metrics) == jax.tree.structure(capped_aux.metrics)
-    assert [(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(aux.metrics)] == [
-        (leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(capped_aux.metrics)]
-    assert float(aux.metrics["exit_ce"]) == float(loss.mean()[0])
-    assert float(aux.metrics["exit_entropy"]) == 0.0
-    data = decision_rows(EXAMPLES, 8, objective=capped.data())
-    # A law of mean 1.2 over at most three passes draws one pass at most of its steps.
-    law = SampledPasses(mean=1.2, dispersion=0.5, cap=3)
-    trainer = Trainer(capped, optax.adam(1e-3), key=0, advanced=TrainerAdvanced(sampled_passes=law))
-    assert int(trainer.fit(data, steps=3, log_every=100).step) == 3
