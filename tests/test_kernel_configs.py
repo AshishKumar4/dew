@@ -83,15 +83,19 @@ def test_triton_attention_trains_wide_heads_within_each_gpus_block(target):
     """Compile the public attention call with its pullback at both mma.sync scratch budgets."""
     import attention_kernels_matrix as matrix
 
-    def wide(dtype, heads, mask):
+    def training(width, dtype, heads, mask):
         case = dict(zip(matrix.AXES["attention_kernels"],
-                        (target, "triton", "256", heads, mask, dtype), strict=True))
+                        (target, "triton", width, heads, mask, dtype), strict=True))
         return matrix._step(case, "triton"), matrix._spec(case)
 
-    cases = [support.KernelCase("causal fp32", lambda: wide("float32", "mha", "causal")),
-             support.KernelCase("grouped bf16", lambda: wide("bfloat16", "gqa-8-2", "full"))]
+    cases = [support.KernelCase("causal fp32", lambda: training("256", "float32", "mha", "causal")),
+             support.KernelCase("grouped bf16", lambda: training("256", "bfloat16", "gqa-8-2", "full")),
+             support.KernelCase("grouped fp32", lambda: training("128", "float32", "gqa-8-2", "full"))]
     found = compile_kernels(cases, target)
     assert not failures(found), found
+    for record in found:
+        kernels = record["resources"]
+        assert len(kernels) >= 2 and all(frame == 0 for _, frame in kernels.values()), record
 
 
 def test_a_vmapped_triton_pullback_reuses_the_vendors_tuning_for_shared_keys():
