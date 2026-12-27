@@ -372,8 +372,13 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
             return decomposition(*args, **clean)
         # Its results as the planner's probe reads them, their types alone: the decomposition traced once
         # for every call alike (`_results_of`, as the plan's), never again for each launch a probe traces.
+        # Each varying over its operands' manual axes, as the decomposition's own output does (no composite
+        # holds a collective): a carry, branch or pullback in a manual region reads its type.
+        from dew.nn.sharding import varying_like
+
         tree, typed = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
-        return jax.tree.unflatten(tree, [lax.full(output.shape, 0, output.dtype) for output in typed])
+        return jax.tree.unflatten(tree, [varying_like(lax.full(output.shape, 0, output.dtype), *args)
+                                         for output in typed])
     if _MEANING.get():
         return decomposition(*args, **clean)
     composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
