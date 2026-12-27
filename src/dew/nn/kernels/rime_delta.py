@@ -117,7 +117,7 @@ def _written(v, beta):
 
 
 def _walk(k, v, beta, exps, h0, reads, chunks, forks, turns, entries, held: int, decay: str, delta: bool,
-          *, token_tape: bool, leaves: bool = False, independent: bool = False):
+          *, leaves: bool = False, independent: bool = False):
     """The WY form and the state walk: `(W, inverse, H_c, V_new, final)`, a forked call's documents each from
     its slot of `h0`'s given memories and the `held` its documents leave, plus its entry write where `entries`
     gives them, `final` those left `[B, held, Hv, Dk, Dv]` where it `leaves` them; the linear rule's (`delta`
@@ -130,8 +130,7 @@ def _walk(k, v, beta, exps, h0, reads, chunks, forks, turns, entries, held: int,
         w, u, inverse = None, v, None
     states, *updates = _rime_composites.recurrence_chunk_h(
         k, w, u, exps, h0, chunks=chunks, forks=forks, turns=turns, entries=entries, held=held,
-        beta=None if delta else beta, decay=decay, has_state_out=not leaves, independent=independent,
-        token_tape=token_tape)
+        beta=None if delta else beta, decay=decay, has_state_out=not leaves, independent=independent)
     corrected, final = updates[:2] if delta else (_written(v, beta), updates[0])
     return w, inverse, states, corrected, final
 
@@ -151,7 +150,7 @@ def _forward(query, key, value, g, beta, state, reads, chunks, forks, turns, ent
     scaled = (query.astype(jnp.float32) * scale).astype(query.dtype)
     w, inverse, states, corrected, final = _walk(
         key, value, beta, exps, state, reads, chunks, forks, turns, entries, held, decay, delta,
-        token_tape=not keep, leaves=leaves, independent=independent)
+        leaves=leaves, independent=independent)
     # Each value stripe needs the same keywise Gram. The readout already
     # computed it. A rematerialized walk retains no extra token rows.
     save_scores = keep and decay == "per_key_dim"
@@ -194,8 +193,7 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
         (key, value, gates, exps, state, reads, entries), dout = jax.lax.optimization_barrier(
             ((key, value, gates, exps, state, reads, entries), dout))
         w, inverse, states, corrected, _ = _walk(
-            key, value, gates, exps, state, reads, chunks, forks, turns, entries, held, decay, delta,
-            token_tape=False)
+            key, value, gates, exps, state, reads, chunks, forks, turns, entries, held, decay, delta)
         scores = None
     else:
         w, inverse, states, corrected, scores = memory
