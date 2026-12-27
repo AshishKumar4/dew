@@ -7,14 +7,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew._facts import x64 as x64
+from dew._keys import held_bits
+
 LAYOUT_SEEDS = 8
 """Check 1's declared seeds for a run under one layout against the same run under another."""
-
-
-def x64() -> bool:
-    """Whether the calling context computes in float64: a check-1 truth runs under `jax.enable_x64`,
-    a thread's own setting, which `jax.config.read` does not see."""
-    return jnp.zeros(()).dtype == jnp.float64
 
 
 _STARTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -56,9 +53,11 @@ def assert_same_leaf(mine, theirs, err_msg: str = "") -> None:
     one tag, `rbg` and `unsafe_rbg`), then their words, a key's its key data
     (`dew._keys.held_bits`), word for word, so neither stands for the other: a zero's sign and a
     NaN's payload apart too."""
-    from dew._keys import held_bits
+    _same_bits(held_bits(mine), held_bits(theirs), err_msg)
 
-    (mine_dtype, mine_bits), (their_dtype, their_bits) = held_bits(mine), held_bits(theirs)
+
+def _same_bits(mine, theirs, err_msg: str) -> None:
+    (mine_dtype, mine_bits), (their_dtype, their_bits) = mine, theirs
     assert mine_dtype == their_dtype, (err_msg, mine_dtype, their_dtype)
     if mine_bits.shape != their_bits.shape or mine_bits.tobytes() != their_bits.tobytes():
         # The values that differ, where they do; where none does, the words still do (row 13061).
@@ -71,19 +70,33 @@ def layouts_agree(run, draw, label: str, layout, reference, seeds: int = LAYOUT_
     `seeds` draws (check 1, the site's declared count where `LAYOUT_SEEDS` does not resolve it), the truth
     the reference layout's run in float64 on the draw widened; their other leaves (counts, steps, keys)
     exact at the first draw."""
-    from arm_arithmetic import summed_as_run
     from reference_error import as_given, assert_as_exact, widened
 
     def arm(placed):
-        return as_given(lambda *inputs: floats(run(placed, *inputs)))
+        first = []
 
-    assert_as_exact(arm(layout), arm(reference), draw, label, seeds=seeds,
+        @as_given
+        def measure(*inputs):
+            state = run(placed, *inputs)
+            # Capture the first measured step itself. A replay may have a warmed cache or
+            # a different key, and a floating-only replay would dispatch work no one reads.
+            if not first:
+                leaves, tree = jax.tree_util.tree_flatten_with_path(state)
+                exact = {}
+                for path, x in leaves:
+                    if not jnp.issubdtype(x.dtype, jnp.floating):
+                        dtype, bits = held_bits(x)
+                        exact[path] = dtype, bits.copy()
+                first.append((tree, exact))
+            return floats(state)
+
+        return measure, first
+
+    mine, ran = arm(layout)
+    theirs, held = arm(reference)
+    assert_as_exact(mine, theirs, draw, label, seeds=seeds,
                     truth_fn=as_given(lambda *inputs: floats(run(reference, *widened(inputs)))))
-    # Replay the arms with the same arithmetic and compile footprint as check 1.
-    with summed_as_run():
-        ran, held = (run(placed, *draw(0)) for placed in (layout, reference))
-    assert jax.tree.structure(ran) == jax.tree.structure(held)
-    leaves = zip(jax.tree_util.tree_leaves_with_path(ran), jax.tree.leaves(held), strict=True)
-    for (path, mine), theirs in leaves:
-        if not jnp.issubdtype(mine.dtype, jnp.floating):
-            assert_same_leaf(mine, theirs, err_msg=jax.tree_util.keystr(path))
+    for (tree, exact), (other, expected) in zip(ran, held, strict=True):
+        assert tree == other and exact.keys() == expected.keys()
+        for path, bits in exact.items():
+            _same_bits(bits, expected[path], jax.tree_util.keystr(path))
