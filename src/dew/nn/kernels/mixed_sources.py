@@ -41,7 +41,7 @@ from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.norm_swiglu import DTYPES
 from dew.nn.kernels.row_maps import whole_rows, whole_rows_plan
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.precision import rms_statistics
+from dew.nn.precision import rms_statistics, widened
 from dew.nn.sharding import (
     Replicas,
     automatic_axes,
@@ -93,7 +93,7 @@ def _whole(source) -> jax.Array:
     if isinstance(source, Partial):
         return partial_offset(source.state, source.anchor, source.state.dtype,
                               jnp.promote_types(source.state.dtype, jnp.float32))
-    return _wide(source)
+    return widened(source)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -600,11 +600,6 @@ def _prepared(values, at, queries, starts, bias, known, valid, *, kind: str, eps
     return read, operands, lead
 
 
-def _wide(x) -> jax.Array:
-    """`x` in at least float32 (a float64 truth's own)."""
-    return x.astype(jnp.promote_types(x.dtype, jnp.float32))
-
-
 def _count(shape: tuple[int, ...]) -> int:
     total = 1
     for extent in shape:
@@ -869,7 +864,7 @@ def _reference(read: _Read, sources, weights, queries, starts, bias, known, vali
                               norm_eps=read.eps, scaled=read.scaled)
     out = _portable_departure_from_shares(values, starts[0], shares, mix, bias=bias)
     if read.shifted:
-        out = _wide(sources[-1].state) + out
+        out = widened(sources[-1].state) + out
     if not read.stream:
         return (out.astype(read.dtype),)
     return out.astype(read.dtype), _weighed(starts[0], values).astype(read.dtype)

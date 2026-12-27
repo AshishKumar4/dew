@@ -67,7 +67,7 @@ from dew.newton_schulz import (
 )
 from dew.nn.host_memory import clipped, held_norm, shifted
 from dew.nn.inspection import QK
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened
 from dew.nn.sharding import boxed, declared_axes, layer_norms, layers_of, parameter_path
 from dew.optim_schedules import (
     Peaked,
@@ -437,7 +437,7 @@ def scale_by_neuron_norm(beta2: float = 0.95, eps: float = 1e-10, per_head: Mapp
         for leaf, axes, moment, width in zip(leaves, numbers, moments, widths, strict=True):
             matrices, back = as_matrices(leaf, axes)
             # In float32 at least, so a neuron's guard and a block's squared sums hold in a half dtype.
-            working = matrices.astype(jnp.promote_types(matrices.dtype, jnp.float32))
+            working = widened(matrices)
             flat = moment.reshape(matrices.shape[0], matrices.shape[2])
             # Each entry's squared magnitude, `z conj(z)`'s real part (`|z|^2`) of a complex one, whose
             # `square` (`z^2`) would turn its imaginary part onto the real axis; a real one's own square.
@@ -2042,10 +2042,7 @@ def widens(transformation: optax.GradientTransformation) -> bool:
     functions among them, `declaring`), so a step hands it a bfloat16 gradient of a float32 parameter as it
     arrived: each reader widens it in its own read, where a float32 copy of it stood beside them, a reduce-
     scattered expert bank's 128 MiB on a B300 (`dew.training.transaction`)."""
-    try:
-        return _WIDENING.get(transformation.update) is transformation.init
-    except TypeError:
-        return False
+    return _built_into(_WIDENING, transformation)
 
 
 def _widened(leaf: jax.Array, parameter: jax.Array) -> jax.Array:
@@ -2079,12 +2076,15 @@ def layerwise(transformation: optax.GradientTransformation) -> bool:
     built before the trainer was handed it kept its layers on their own, its scan stacking its runs within
     each step, a copy of the decoder's weights a step). One it wraps, or any other, is read as
     `whole_reading` reads it."""
+    return _built_into(_LAYERWISE, transformation)
+
+
+def _built_into(built: weakref.WeakKeyDictionary, transformation: optax.GradientTransformation) -> bool:
+    """Whether `built` records `transformation` whole, both its functions the build's (row 14192: a pair
+    keeping the update beside another init, `_replace`, may build its state otherwise); a builtin's none."""
     try:
-        # Both its functions the build's: a pair that keeps the update beside another init (`_replace`) may
-        # build its state otherwise over a stacked tree (row 14192).
-        return _LAYERWISE.get(transformation.update) is transformation.init
+        return built.get(transformation.update) is transformation.init
     except TypeError:
-        # An update no weak reference names (a builtin's) is none `build` made.
         return False
 
 

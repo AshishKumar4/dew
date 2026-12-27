@@ -38,7 +38,7 @@ from dew.nn.derived import tangents
 from . import derivative_kinds
 from .derivative_kinds import Protected
 from .derivatives import Realization, Statement, bind, bound_kind, contracted, marked
-from .precision import at_least_fp32, capped_logits, logistic_value, rounded_to, softplus
+from .precision import at_least_fp32, capped_logits, logistic_value, rounded_to, softplus, widened
 
 
 def gelu_exact(x: jax.Array) -> jax.Array:
@@ -95,7 +95,7 @@ def logistic_meaning(x):
     """`1 / (1 + e^-x)` in at least float32, rounded once to `x`'s dtype: the one logistic's meaning, whose
     JAX derivative the engine derives `logistic`'s tangent from (`tools.algebra.tangent_cases`'
     `logistic`)."""
-    wide = x.astype(jnp.promote_types(x.dtype, jnp.float32))
+    wide = widened(x)
     return jax.nn.sigmoid(wide).astype(x.dtype)
 
 

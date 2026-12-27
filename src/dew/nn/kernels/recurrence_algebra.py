@@ -44,6 +44,7 @@ from dew.nn.precision import (
     power2,
     softplus,
     two_sum,
+    widened,
 )
 from dew.nn.precision_values import effective_precision
 from dew.nn.sharding import unbroadcast
@@ -121,7 +122,7 @@ def suffix_sums(x: jax.Array) -> jax.Array:
     by zero, a nonfinite one NaN in every sum (a turned gradient's entering-memory term of 2^126 times its
     cotangent, `recurrence_turned`). Kimi delta attention's decay gradient's sums run in its own
     pairs' launch (`own_pairs._suffix_summed`)."""
-    x = _wide(x)
+    x = widened(x)
     return jnp.flip(jnp.cumsum(jnp.flip(x, -2), axis=-2), -2)
 
 
@@ -132,13 +133,8 @@ def sums_before(x: jax.Array) -> jax.Array:
     its own term lost a small sum beside a large term to its rounding (a chunk's last writer's whole weight
     beside its earlier ones' exp(-30) each, Mamba-3's turns' gradient's worst row 3.75 from float64 over its
     size)."""
-    summed = jnp.cumsum(_wide(x), axis=-2)
+    summed = jnp.cumsum(widened(x), axis=-2)
     return jnp.concatenate([jnp.zeros_like(summed[..., :1, :]), summed[..., :-1, :]], axis=-2)
-
-
-def _wide(x: jax.Array) -> jax.Array:
-    """`x` in at least float32, a float64 truth's own."""
-    return x.astype(at_least_fp32(x.dtype))
 
 
 LOG2_E = math.log2(math.e)

@@ -78,6 +78,7 @@ from dew.nn.precision import (
     running_total,
     scaled_logits,
     weighted_total,
+    widened,
     widened_reduction,
 )
 from dew.nn.programs import narrower
@@ -366,7 +367,7 @@ def _contracted_whole() -> bool:
 
 def _widened(raw: jax.Array) -> jax.Array:
     """Whole logits as their readers compute over them: at least fp32 (`_whole_logits`' bf16 widened)."""
-    return raw.astype(jnp.promote_types(raw.dtype, jnp.float32))
+    return widened(raw)
 
 
 def _online_softmax(first, second):
@@ -1653,8 +1654,7 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     # The temperature at its own width, at least fp32: a float64 one under x64 kept whole, as the whole
     # logits' KL divides by it (row 10978's review: one cast to fp32 states turned 1e-50 into 0). A scalar
     # one goes into a mesh's map whole and is spread over each device's own tokens there (row 17396).
-    temperature = jnp.asarray(temperature)
-    temperature = temperature.astype(at_least_fp32(temperature.dtype))
+    temperature = widened(temperature)
 
     def scored(hidden, table, read, excluded, cap, columns, reference_table, *,
                table_axes=((), ()), ref_axes=((), ()), vocab_group=(), vocab_group_size: int = 1,

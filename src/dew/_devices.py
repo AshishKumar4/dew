@@ -194,7 +194,7 @@ def xla_flag(name: str) -> str | None:
     once, so this reports what the run asked for, not what a live backend was
     built with (`flags_hold`).
     """
-    return _flag(os.environ.get('XLA_FLAGS', ''), name)
+    return _xla_flags.flag(os.environ.get('XLA_FLAGS', ''), name)
 
 
 def run_flag(name: str) -> str | None:
@@ -206,14 +206,8 @@ def run_flag(name: str) -> str | None:
     value = xla_flag(name)
     policy = _POLICY.get(name)
     applied = (name in (_environment.read(APPLIED) or "").split() and policy is not None
-               and _flag(policy, name) == value)
+               and _xla_flags.flag(policy, name) == value)
     return None if value is None or applied else value
-
-
-def _flag(flags: str, name: str) -> str | None:
-    """The value `--<name>` carries in `flags`, as `xla_flag` reads it: as XLA does (`dew._xla_flags`), a
-    quoted value naming another flag no flag of its own."""
-    return _xla_flags.flag(flags, name)
 
 
 def keep_roundings() -> None:
