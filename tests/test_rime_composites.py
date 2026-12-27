@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
+from jax.core import ShapedArray
 from reference_error import assert_rows_near
 
 from dew._rime import composites
@@ -1708,7 +1709,7 @@ def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
         return launch
 
     logits = jax.ShapeDtypeStruct((64, 4, 4), jnp.float32)
-    aval = jax.core.ShapedArray(logits.shape, logits.dtype)
+    aval = ShapedArray(logits.shape, logits.dtype)
     with generation.assumed("sm90"):
         first = launch_of(4)
         verdicts = [composites.verdict("sm_90a", first, first, logits)]
