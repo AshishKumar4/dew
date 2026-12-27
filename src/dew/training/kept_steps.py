@@ -19,8 +19,7 @@ import jax
 from dew import _facts
 from dew._facts import Facts
 from dew._records import JSON
-from dew.nn.kernels import generation, restarts
-from dew.nn.kernels.templates import refusals
+from dew.nn.kernels import generation, refusals, restarts
 from dew.telemetry.instrumentation import compiled_memory
 from dew.training.ahead import AheadOfTime, AheadProgram, BuildTarget, Executable, filed
 

@@ -11,10 +11,10 @@ import numpy as np
 from jax._src import config as jax_config
 from jax.sharding import AxisType, NamedSharding, PartitionSpec, UnreducedKind
 
-from dew.nn.kernels.templates import refusals
+from dew.nn.kernels import refusals
 
 if TYPE_CHECKING:
-    from dew.nn.kernels.templates.lowering_workers import Certifying
+    from dew.nn.kernels.lowering_workers import Certifying
 
 
 def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
@@ -50,7 +50,7 @@ def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     if found is not None:
         return found if found.axis_types == kinds else jax.sharding.Mesh(
             found.devices, found.axis_names, axis_types=kinds)
-    from dew.nn.kernels.templates.lowering_workers import Placement
+    from dew.nn.kernels.lowering_workers import Placement
 
     devices = (np.array([device]) if abstract.size == 1 else
                Placement.mapped(device, abstract, checked=False).mesh().devices)

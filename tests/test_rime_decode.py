@@ -327,8 +327,7 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
     from kernel_compile import Expected, lowered_for
     from sharded import collective_axes
 
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled, generation
 
     shard = delta_decode_matrix.per_shard("delta_decode", "rime")["gated delta net-data"]
     args = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), shard.draw(0))

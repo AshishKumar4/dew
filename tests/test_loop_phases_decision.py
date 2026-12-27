@@ -150,8 +150,8 @@ def test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed_and_refu
     resume takes it and trains on through the phase from the checkpoint's θ, where a change of what the run
     computes (its phases' passes) it refuses (row 5558). One stopped run serves both: its resume's lowering is
     refused before it trains."""
+    from dew.nn.kernels import compiling
     from dew.nn.kernels.options import program_digest
-    from dew.nn.kernels.templates import compiling
     from dew.training.targets import AheadTarget
 
     _, topology, data, _, untuned = ahead

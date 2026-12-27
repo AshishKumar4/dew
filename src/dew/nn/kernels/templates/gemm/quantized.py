@@ -17,8 +17,7 @@ from flax.typing import PrecisionLike
 
 from dew.nn.division import correctly_rounded_divide
 from dew.nn.float_bits import largest_magnitude
-from dew.nn.kernels import bits, launches
-from dew.nn.kernels.templates import product as product_formats
+from dew.nn.kernels import bits, launches, product as product_formats
 
 if TYPE_CHECKING:
     from dew.nn.kernels.formats import MxFp8, NvFp4Block
@@ -538,7 +537,7 @@ def gemm_quantized(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None
     12160)."""
     from dew.nn.kernels.formats import MxFp8, NvFp4Block
     from dew.nn.kernels.gemm import gemm
-    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.kernels.hooks import Hook, Side
 
     width = rhs.shape[-2] if transpose_rhs else rhs.shape[-1]
     # Each launch stores its codes and scales as their bytes (`encode_tile`, row 14235), viewed as their

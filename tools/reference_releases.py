@@ -36,6 +36,11 @@ def tested(distribution: str) -> str:
 
 MODELOPT = {"nvidia-modelopt": "0.47.0"}
 """ModelOpt's release, which its codec reader's cohort and the NVFP4 tools' share."""
+MEGATRON_WHEEL = (
+    "https://files.pythonhosted.org/packages/f5/7c/80fa3726cef258d08b51a9ce879dbe5186e822e99863d55c7a7dd6fbdd62/"
+    "megatron_core-0.19.2-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl"
+    "#sha256=8e3e486f13f559450415b9b9dc0ff3331a0bb83dd154553f7f350a75ff9c42b5")
+"""PyPI's Linux x86-64 CPython 3.12 wheel for the Megatron-Core training reference."""
 RELEASES: Mapping[str, Mapping[str, str]] = {
     "transformers": {"transformers": tested("transformers")},
     # MiniMax-M2's rotary fix (transformers PR 48486) landed in 5.18.0.

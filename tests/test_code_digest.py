@@ -37,7 +37,7 @@ from dew._code import closure, code_digest, whole_digest
 from dew.algebra.stored import DERIVING
 APART = ("dew._apart_package",)
 print(json.dumps({name: code_digest(*roots) for name, roots in (
-    ("certification", ("dew.nn.kernels.templates.report",)), ("communicators", ("dew.communicators",)),
+    ("certification", ("dew.nn.kernels.report",)), ("communicators", ("dew.communicators",)),
     ("derivation", ("dew.algebra.derive",)), ("reader", ("dew._reader",)), ("computed", ("dew._computed",)))}
     | {"stored": code_digest("dew.algebra.derive", within=DERIVING), "whole": whole_digest(),
        "logged": logged, "sites": closure("dew._computed")[1],
@@ -51,7 +51,7 @@ import json
 import jax.numpy as jnp
 
 from dew._code import code_digest
-from dew.nn.kernels.templates import launch_names
+from dew.nn.kernels import launch_names
 from dew.nn.kernels.witnessed import Witnessed
 
 op = Witnessed()
@@ -61,7 +61,7 @@ with launch_names.launching(op, bound, 1):
 
 keys = {"lowering": launch_names.kernel_identity(named)}
 assert None not in keys.values(), keys
-print(json.dumps({**keys, "certification": code_digest("dew.nn.kernels.templates.report")}))
+print(json.dumps({**keys, "certification": code_digest("dew.nn.kernels.report")}))
 """
 """Identity of a held native lowering beside the certification digest."""
 WITNESSED = """from dew.nn.kernels import tuning
@@ -177,14 +177,14 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
         assert (now["stored"] == kept["stored"]) == read, parts
         assert not read or now["reader"] != kept["reader"], parts
         kept = now
-    now = digests(package / "nn" / "kernels" / "templates" / "assembled.py")
+    now = digests(package / "nn" / "kernels" / "assembled.py")
     assert now["certification"] != kept["certification"] and now["derivation"] == kept["derivation"]
     assert digests(package / "nn" / "precision.py")["stored"] == now["stored"]
     kernels = package / "nn" / "kernels"
     (kernels / "witnessed.py").write_text(WITNESSED)
     stores = _edited_run(STORES, tree, tmp_path, ())
     certified = _edited_run(STORES, tree, tmp_path, (kernels / "tuning_run.py", *(
-        kernels / "templates" / name for name in ("report.py", "assembled.py", "lowering_workers.py"))))
+        kernels / name for name in ("report.py", "assembled.py", "lowering_workers.py"))))
     assert certified.pop("certification") != stores.pop("certification")
     assert certified == stores
     launched = _edited_run(STORES, tree, tmp_path, (kernels / "tuning.py",))
@@ -236,7 +236,7 @@ def test_a_digest_reads_its_closures_files_alone(tmp_path):
 TREES_LEFT = """
 import ast, gc, json
 from dew._code import closure
-closure("dew.nn.kernels.templates.report")
+closure("dew.nn.kernels.report")
 gc.collect()
 # A tree's own nodes, not the operator and context singletons every parse shares.
 print(json.dumps(sum(isinstance(each, (ast.mod, ast.stmt, ast.expr)) for each in gc.get_objects())))

@@ -59,7 +59,8 @@ def _present(fields: tuple) -> tuple[jax.Array, ...]:
 class Spans(NamedTuple):
     """Which keys each query sees beside the static mask (`rime.attention`'s `spans`): per batch row and
     query, the `runs` intervals `[start, end)` (int32 `[B, Sq]`, or `[B, Sq, runs]`), a key seen in any of
-    them; with `query_ids` and `key_ids` (int32 `[B, Sq]`, `[B, Skv]`), the document id a key has to share;
+    them; with `query_ids` and `key_ids` (int32 `[B, Sq]`, `[B, Skv]` or the blockwise walk's
+    `[B, Hq, Skv]`), the document id a key has to share;
     with `bits` (int32 `[B, ceil(Skv / 32), Sq]`), the packed words whose bit `k % 32` of word `k // 32` a
     key has to have set."""
 
@@ -79,14 +80,18 @@ class Spans(NamedTuple):
 
     def seen(self, key: jax.Array) -> jax.Array:
         """Whether each query sees each of the keys at positions `key` (int32 `[K]`, each within the call's),
-        `[B, Sq, K]`."""
+        `[B, Hq or 1, Sq, K]`."""
         start, end = (bound if bound.ndim == 3 else bound[..., None] for bound in (self.start, self.end))
         seen = jnp.any((key >= start[..., None]) & (key < end[..., None]), axis=-2)
-        if self.query_ids is not None and self.key_ids is not None:
-            seen = seen & (self.query_ids[:, :, None] == jnp.take(self.key_ids, key, axis=1)[:, None, :])
         if self.bits is not None:
             words = jnp.moveaxis(jnp.take(self.bits, key // 32, axis=1), 1, 2)  # [B, Sq, K]
             seen = seen & (((words >> (key % 32)) & 1) != 0)
+        seen = seen[:, None]
+        if self.query_ids is not None and self.key_ids is not None:
+            ids = jnp.take(self.key_ids, key, axis=-1)
+            if ids.ndim == 2:
+                ids = ids[:, None]
+            seen = seen & (self.query_ids[:, None, :, None] == ids[:, :, None, :])
         return seen
 
 
@@ -271,7 +276,7 @@ class _Walk(NamedTuple):
         q_pos = jnp.arange(self.queries.shape[1], dtype=jnp.int32)[None, None, :, None]
         seen = _visible(self.mask, self.window_size, q_pos, key[None, None, None, :])
         if self.spans is not None:
-            seen = seen & self.spans.seen(held)[:, None]
+            seen = seen & self.spans.seen(held)
         real = (key < self.length)[None, None, None, :]
         hidden = jnp.float32(-jnp.inf if self.fill is None else self.fill)
         logits = jnp.where(real, jnp.where(seen, logits, hidden), jnp.float32(-jnp.inf))
@@ -830,15 +835,29 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
         if gated is not None and out_u is None:
             raise ValueError("a gated delta reads its ungated output: the products form takes no gate")
         pulled = () if gated is None or out_u is None else _gate_pulled(cotangent, out_u, gated)
+        # D and the backward read the same rounded gate pullback, including a one-key row.
+        effective = pulled[0].astype(dout.dtype) if pulled else cotangent
         delta = _surface_delta_f32(
-            walk, pulled[0] if pulled else cotangent, None if products else out_u,
+            walk, effective.astype(jnp.float32),
+            None if products else out_u,
             _stats_bhs(lse, layout, heads), _stats_bhs(tail, layout, heads), _stats_bhs(terms, layout, heads))
         return (_stats(delta, layout),
-                *(() if not pulled else (_laid(pulled[0].astype(dout.dtype), layout), pulled[1])), *counters)
+                *(() if not pulled else (_laid(effective, layout), pulled[1])), *counters)
     return _surface_backward_decomp(operands, reverse, walk, rotary, layout, heads, hkv, counters,
                                     in_key=in_key, keys_too=grads != "dq", bias_grads=bias_grads)
 
 
+
+
+def _bias_taken(operands, at: int, form: str | None) -> tuple[Bias | None, int]:
+    """All attention walks use the same terms and optional band origin."""
+    if form is None:
+        return None, at
+    stop = at + _BIAS_TERMS[form]
+    terms = tuple(operands[at:stop])
+    if form == "band":
+        return Bias(form, terms, operands[stop]), stop + 1
+    return Bias(form, terms), stop
 
 
 def _walked_parts(operands: tuple[jax.Array, ...], at: int, layout: str, heads: int, *, spans: bool,
@@ -851,14 +870,7 @@ def _walked_parts(operands: tuple[jax.Array, ...], at: int, layout: str, heads: 
         (start, end), at = operands[at:at + 2], at + 2
         (query_ids, key_ids, words), at = _take_optional(operands, at, ids, ids, bits)
         taken = Spans(start, end, query_ids, key_ids, words)
-    biased = None
-    if bias is not None:
-        count = _BIAS_TERMS[bias]
-        terms, at = tuple(operands[at:at + count]), at + count
-        origins = None
-        if bias == "band":
-            origins, at = operands[at], at + 1
-        biased = Bias(bias, terms, origins)
+    biased, at = _bias_taken(operands, at, bias)
     dropping = None
     if dropout is not None:
         (seed, rows, heads_at), at = operands[at:at + 3], at + 3
@@ -1241,7 +1253,8 @@ class DecodeCache(NamedTuple):
         return dequantize(laid, per, jnp.dtype(jnp.float32))
 
 
-def _decode_attributes(cache: DecodeCache, *, scale: float, spans: Spans | None, sinks: jax.Array | None,
+def _decode_attributes(cache: DecodeCache, *, scale: float, spans: Spans | None, bias: Bias | None,
+                       sinks: jax.Array | None,
                        carried: Carried | None, softcap: float | None, accurate: bool, precision: str,
                        uses_pdl: bool) -> dict:
     """The attributes `rime.attention_decode_direct` and `_split_kv` state alike (none where unset): its
@@ -1257,6 +1270,7 @@ def _decode_attributes(cache: DecodeCache, *, scale: float, spans: Spans | None,
         "ids": True if spans is not None and spans.query_ids is not None else None,
         "bits": True if spans is not None and spans.bits is not None else None,
         "sinks": None if sinks is None else ("head" if sinks.ndim == 1 else "query"),
+        "bias": None if bias is None else bias.form,
         "initial": _initial(carried), "kv_scales": cache.scale_form, "codes": cache.codes,
         "values": "key" if cache.value_dim is not None else None, "value_dim": cache.value_dim,
         "softcap": sc_on, "softcap_val": sc_val, "accurate": accurate,
@@ -1271,7 +1285,8 @@ def _initial(carried: Carried | None) -> str | None:
 @_at_its_precision
 def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_head_major_pages: bool = False,
                    sources: bool = False, spans: bool = False, ids: bool = False, bits: bool = False,
-                   sinks: str | None = None, initial: str | None = None, kv_scales: str | None = None,
+                   bias: str | None = None, sinks: str | None = None, initial: str | None = None,
+                   kv_scales: str | None = None,
                    codes: str | None = None, values: str | None = None, value_dim: int | None = None,
                    softcap: bool = False, softcap_val: float | None = None,
                    requested_splits: int | None = None, **unread: AttrInput) -> tuple[jax.Array, jax.Array]:
@@ -1294,8 +1309,10 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
         taken = Spans(start, end, query_ids, key_ids, words)
     kv_lens, at = operands[at], at + 1
     (table, rows), at = _take_optional(operands, at, page_size > 0, sources)
-    (k_scale, v_scale, sink), at = _take_optional(
-        operands, at, kv_scales is not None, kv_scales is not None and not in_key, sinks is not None)
+    scaled = kv_scales is not None
+    (k_scale, v_scale), at = _take_optional(operands, at, scaled, scaled)
+    terms, at = _bias_taken(operands, at, bias)
+    (sink,), at = _take_optional(operands, at, sinks is not None)
     carried = None
     if initial is not None:
         acc = operands[at + 2] if initial == "carried_values" else None
@@ -1310,8 +1327,9 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
         taken = Spans(jnp.zeros(q.shape[:2], jnp.int32), jnp.broadcast_to(bound, q.shape[:2]))
     else:
         taken = taken._replace(end=jnp.minimum(taken.end, bound if taken.end.ndim == 2 else bound[..., None]))
-    walk = _walk(q, keys, vals, (), scale=scale, mask="full", window_size=0,
-                 softcap=softcap_val if softcap else None, spans=taken, bias=None, fill=None, dropout=None)
+    walk = _walk(q, keys, vals, () if terms is None else terms.terms, scale=scale, mask="full",
+                 window_size=0, softcap=softcap_val if softcap else None, spans=taken, bias=terms,
+                 fill=None, dropout=None)
     split = requested_splits is not None
     out, lse, _ = _surface_forward_f32(walk, sinks=None if split else sink,
                                        carried=None if split else carried)
@@ -1326,17 +1344,21 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
 
 
 def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans: Spans | None,
-                     sinks: jax.Array | None, carried: Carried | None) -> list[jax.Array]:
+                     bias: Bias | None, sinks: jax.Array | None, carried: Carried | None) -> list[jax.Array]:
     """A direct or split decode's operands in `rime.attention_decode_*`'s order: the query, the cache's keys
-    and values, the spans, the lengths, the table or sources, the scales, sinks and carried state."""
-    return [q, *cache.operands(), *_taken(spans), kv_lens, *cache.reads(), *(cache.scales or ()),
+    and values, spans, lengths, table or sources, scale pair, logit bias, sinks and carried state."""
+    scales = cache.scales or ()
+    if cache.values is None and len(scales) == 1:
+        # The ABI reserves both slots even when the values are columns of the keys.
+        scales = scales * 2
+    return [q, *cache.operands(), *_taken(spans), kv_lens, *cache.reads(), *scales, *_taken(bias),
             *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried))]
 
 
 def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
-                            spans: Spans | None = None, sinks: jax.Array | None = None,
-                            carried: Carried | None = None, softcap: float | None = None,
-                            accurate: bool = False, precision: str = "default",
+                            spans: Spans | None = None, bias: Bias | None = None,
+                            sinks: jax.Array | None = None, carried: Carried | None = None,
+                            softcap: float | None = None, accurate: bool = False, precision: str = "default",
                             uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_direct`, one launch: `q` `[B, T, H, D]` over each batch row's first
     `kv_lens` (int32 `[B]`) keys of its `cache` (`DecodeCache`), within `spans` where given, from `sinks`
@@ -1344,21 +1366,23 @@ def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array
     `[B, T, H, Dv]` values): its output in `q`'s dtype and its base-2 log-sum-exp `[B, H, T]`."""
     # Its work its walk's over every key the cache holds, the most its rows' cached lengths take.
     return _emit_working("rime.attention_decode_direct", _decode_decomp, bounded_products_work,
-                         *_decode_operands(q, kv_lens, cache, spans, sinks, carried),
-                         **_decode_attributes(cache, scale=scale, spans=spans, sinks=sinks, carried=carried,
+                         *_decode_operands(q, kv_lens, cache, spans, bias, sinks, carried),
+                         **_decode_attributes(cache, scale=scale, spans=spans, bias=bias, sinks=sinks,
+                                              carried=carried,
                                               softcap=softcap, accurate=accurate, precision=precision,
                                               uses_pdl=uses_pdl))
 
 
 def attention_decode_split_kv(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
-                              splits: int, spans: Spans | None = None, softcap: float | None = None,
+                              splits: int, spans: Spans | None = None, bias: Bias | None = None,
+                              softcap: float | None = None,
                               accurate: bool = False, precision: str = "default",
                               uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_split_kv` at `splits` (Rime's plan's, `attention_decode_merge` folding the
     sinks and carried state): `attention_decode_direct`'s call's partials `[B * H, T, splits, Dv]` f32 and
     their base-2 log-sum-exps `[B * H, T, splits]`."""
-    return _split_kv(_decode_operands(q, kv_lens, cache, spans, None, None), splits,
-                     _decode_attributes(cache, scale=scale, spans=spans, sinks=None, carried=None,
+    return _split_kv(_decode_operands(q, kv_lens, cache, spans, bias, None, None), splits,
+                     _decode_attributes(cache, scale=scale, spans=spans, bias=bias, sinks=None, carried=None,
                                         softcap=softcap, accurate=accurate, precision=precision,
                                         uses_pdl=uses_pdl))
 
@@ -1372,7 +1396,8 @@ def _split_kv(operands: Sequence[jax.Array], splits: int,
 
 
 def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
-                           splits: int, spans: Spans | None = None, sinks: jax.Array | None = None,
+                           splits: int, spans: Spans | None = None, bias: Bias | None = None,
+                           sinks: jax.Array | None = None,
                            softcap: float | None = None, accurate: bool = False, precision: str = "default",
                            uses_pdl: bool = False) -> jax.Array:
     """A decode step of `q` `[B, T, H, D]` over each batch row's first `kv_lens` keys of its `cache` in
@@ -1385,13 +1410,13 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
 
-    given = {"scale": scale, "spans": spans, "carried": None, "softcap": softcap, "accurate": accurate,
-             "precision": precision, "uses_pdl": uses_pdl}
+    given = {"scale": scale, "spans": spans, "bias": bias, "carried": None, "softcap": softcap,
+             "accurate": accurate, "precision": precision, "uses_pdl": uses_pdl}
     split_attrs = _decode_attributes(cache, sinks=None, **given)
     # The attributes the composite states, its unset ones left at the decomposition's defaults.
     whole = {name: value for name, value in _decode_attributes(cache, sinks=sinks, **given).items()
              if value is not None}
-    inputs = _decode_operands(q, kv_lens, cache, spans, None, None)
+    inputs = _decode_operands(q, kv_lens, cache, spans, bias, None, None)
     count = len(inputs)
     rows, queries, heads, _ = q.shape
 

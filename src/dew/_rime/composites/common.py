@@ -33,7 +33,6 @@ _log = logging.getLogger(__name__)
 COMPOSITE_VERSION: int = 1
 DEFAULT_SCAN_THREADS: int = 256
 SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
-DEFAULT_NORM_BWD_GROUPS: int = 128
 
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
 
@@ -344,7 +343,7 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
     from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
-    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+    from dew.nn.kernels.outputs import OUTPUT_DIMS
 
     clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
     planning = _PLANNING.get()
@@ -445,7 +444,7 @@ def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[s
     once for each composite, attributes, operand types and device."""
     from dew._rime.rows_dispatch import target_facts
 
-    return _plan_of(sm, target_facts(), name, decomposition, tuple(sorted(attrs.items())),
+    return _plan_of(sm, target_facts(sm), name, decomposition, tuple(sorted(attrs.items())),
                     tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
 
 
@@ -515,6 +514,66 @@ def rime_composites_supported() -> bool:
         composite_p in batching.fancy_primitive_batchers
         and composite_p in checkify.error_checks
     )
+
+
+XLA_PASSTHROUGH = "rime.xla_passthrough"
+"""Unadmitted `stablehlo.composite` name wrapping forced-XLA calls on CUDA targets so Stage 5
+`RimeFusionRewriter` treats them as opaque even under direct `jax.jit().compile()`, while
+`RimeCompositeRewriter` silently declines them (no `output_dims`), `CallInliner` restores the plain
+XLA op, and Dew's own `lowered.rime_launch` / FLOP accounting walks their decomposition body."""
+
+
+@functools.lru_cache(maxsize=1)
+def _xla_passthrough_primitive():
+    """Call primitive lowering to `XLA_PASSTHROUGH` while inheriting full JAX autodiff, batching,
+    remat, sharding, and checkify rules from `eval_jaxpr` (unlike bare `lax.composite`)."""
+    from jax._src import core
+    from jax._src.interpreters import mlir
+    from jax._src.lax import eval_jaxpr, lax as lax_internal
+
+    prim = core.Primitive("rime_xla_passthrough")
+    eval_jaxpr.register_call_primitive_rules(prim)
+    core.collective_rules[prim] = functools.partial(eval_jaxpr._eval_jaxpr_partition_rule, prim)
+
+    def lowering(ctx, *args, call_jaxpr):
+        return lax_internal._composite_lowering(
+            ctx, *args, name=XLA_PASSTHROUGH, attributes=(), version=COMPOSITE_VERSION,
+            call_jaxpr=call_jaxpr)
+
+    mlir.register_lowering(prim, lowering, cacheable=False)
+    return prim
+
+
+def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None) -> T:
+    """Wrap a forced-XLA call in `_xla_passthrough_primitive()` on XLA CUDA targets so Stage 5
+    fusion never rewrites it (including under direct `jax.jit`, `jax.grad`, and `jax.vmap`), while
+    leaving Rime PJRT (`rime_cuda`), CPU/TPU, interpreted, `planned()`, and `_MEANING` traces
+    untouched."""
+    from jax._src import api_util, core
+    from jax._src.lax import lax as lax_internal
+
+    from dew.nn.kernels import generation
+
+    if (generation.lowering_capability() is None or _PLANNING.get() is not None or _MEANING.get()
+            or not rime_composites_supported()):
+        return fn(*args)
+    flat_args, in_tree = jax.tree_util.tree_flatten(args)
+    if not flat_args:
+        return fn(*args)
+    in_avals = tuple(core.typeof(x) for x in flat_args)
+    # Shardy has no propagation rule for `stablehlo.composite` across multi-device `Auto` axes
+    # and would all-gather Auto-sharded operands; skip wrapping on Auto-sharded meshes (single-GPU,
+    # `Manual`, and `Explicit` meshes carry explicit shardings and partition without collectives).
+    meshes = [jax.sharding.get_abstract_mesh(),
+              *(aval.sharding.mesh for aval in in_avals if isinstance(aval, core.ShapedArray))]
+    if any(mesh.shape[axis] > 1 for mesh in meshes for axis in mesh.auto_axes):
+        return fn(*args)
+    debug_info = api_util.debug_info("xla_passthrough", fn, args, {})
+    closed_jaxpr, consts, out_tree = lax_internal._trace_composite_to_jaxpr(
+        fn, in_tree, in_avals, XLA_PASSTHROUGH, debug_info)
+    flat_consts_and_args = core.auto_insert_reshard(*consts, *flat_args)
+    out_flat = _xla_passthrough_primitive().bind(*flat_consts_and_args, call_jaxpr=closed_jaxpr)
+    return jax.tree_util.tree_unflatten(out_tree, out_flat)
 
 
 def _logistic_f32(x: jax.Array) -> jax.Array:

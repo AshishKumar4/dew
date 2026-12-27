@@ -302,6 +302,25 @@ def test_an_untied_heads_table_gradient_is_its_products_fp32_sum_however_the_hea
     expected = np.pad(summed, ((0, 0), (0, vocab - width))).astype(np.float32)
     np.testing.assert_array_equal(np.asarray(gradient["lm_head"]["kernel"]), expected)
 
+    if read == "scored columns":
+        # A decode must not copy the whole table to drop the last few columns.
+        from dew.nn import programs
+
+        kernel = jnp.asarray(rng.integers(-32, 33, (features, vocab)) / 8, jnp.float32)
+        weights = {**params, "lm_head": {"kernel": kernel}}
+        cache = model.apply({"params": weights}, tokens[0], method="init_cache", mutable=["cache"])[1]
+
+        def score(params, cache):
+            return model.apply({"params": params, **cache}, hidden[:, :1], method="head_logits")
+
+        assert jnp.shape(score(weights, cache)) == (tokens[0], 1, width)
+        np.testing.assert_array_equal(score(weights, cache), score(weights, {}))
+        decoded = jax.make_jaxpr(score)(weights, cache)
+        cuts = [eq for eq in programs.equations(decoded.jaxpr)
+                if eq.primitive in (jax.lax.slice_p, jax.lax.dynamic_slice_p, jax.lax.gather_p)
+                and programs.shape_of(eq.invars[0]) == kernel.shape]
+        assert not cuts, cuts
+
 
 def test_an_expert_layer_over_no_tokens_steps_to_no_rows():
     """An expert layer handed no tokens (an empty row of a batch) combines its slots on its own device as

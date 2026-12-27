@@ -295,12 +295,10 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
     query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals
     dout, dlse = cotangents
-    # The output's cotangent in the call's dtype, as the launches take it (their dO), where it reaches the
-    # launch's f32 output through the caller's cast to that dtype alone (`Statics.rounded`), so the cast
-    # rounds nothing. Any other stays f32: a gated call's pullback through the gate (`dO_eff`, in `dout`'s
-    # dtype) and one through a hook or arithmetic after the launch would round past check 1 in a 16-bit
-    # one, so Rime's plan admits its reverse only where its launches take an f32 dO.
-    if statics.gate is None and statics.rounded:
+    # A caller that rounds the output already hands back a cotangent of that dtype.
+    # The gated delta and backward consume the same effective cotangent. Keep the
+    # gate pullback wide under accurate arithmetic and for unrounded callers.
+    if statics.rounded and (statics.gate is None or not statics.accurate):
         dout = dout.astype(prologued.dtype)
     given = {"scale": statics.scale, "mask": statics.mask, "window_size": statics.window_size,
              "softcap": statics.softcap, "spans": parts.spans,
@@ -403,7 +401,7 @@ def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_
                     value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
                     spans: bool, sources: bool = False, in_key: bool = False,
                     quantized: KVDtype | None = None, query_sinks: bool = False,
-                    precision: str) -> str | None:
+                    precision: str, band_width: int | None = None) -> str | None:
     """Why Rime's planner declines on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
     length, or within `spans` of its own, their values the keys' leading columns where `in_key`, or codes and
@@ -414,14 +412,15 @@ def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_
     a kernel for these heads may take one of those forms and not another. None where it takes them."""
     return _decode_declined(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim, value_dim,
                             dtype, page_size, softcap, sinks, accurate, spans, sources, in_key, quantized,
-                            query_sinks, precision)
+                            query_sinks, precision, band_width)
 
 
 @functools.lru_cache(maxsize=512)
 def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
                      kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, softcap: bool,
                      sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
-                     quantized: KVDtype | None, query_sinks: bool, precision: str) -> str | None:
+                     quantized: KVDtype | None, query_sinks: bool, precision: str,
+                     band_width: int | None) -> str | None:
     """Hold the verdict by the multiprocessors and opt-in shared memory `composites.common._plan_of`
     reads. Two devices of one SM tag can admit different launches."""
     _, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype, page_size,
@@ -435,20 +434,24 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
         lead, owner = (rows, keys, kv_heads), (rows,)
     held, whole = jax.ShapeDtypeStruct, functools.partial(jax.ShapeDtypeStruct, dtype=jnp.int32)
     form = None if quantized is None else format_of(quantized)
-    pools = [(*lead, width) for width in (head_dim, value_dim)]
+    pools = [(*lead, width) for width in ((head_dim,) if in_key else (head_dim, value_dim))]
     scales = () if form is None else tuple(
         held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
+    band = (() if band_width is None else
+            (held((rows, heads, queries, band_width), jnp.float32), whole((rows, queries))))
     operands = (held((rows, queries, heads, head_dim), dtype),
-                *(held(pool, dtype if form is None else form.code_dtype) for pool in pools), whole(owner),
+                tuple(held(pool, dtype if form is None else form.code_dtype) for pool in pools),
+                whole(owner) if page_size or sources else None,
                 whole((rows, queries)), whole((rows, queries)), whole((rows,)),
-                held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales)
+                held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band)
 
-    def launch(query, key, value, owner, start, end, lengths, sink, scales):
-        cache = composites.DecodeCache(key, None if in_key else value, table=owner if page_size else None,
+    def launch(query, pools, owner, start, end, lengths, sink, scales, band):
+        bias = None if not band else composites.Bias("band", (band[0],), band[1])
+        cache = composites.DecodeCache(*pools, table=owner if page_size else None,
                                        sources=owner if sources else None, scales=scales or None,
                                        value_dim=value_dim if in_key else None)
         seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
-        return _decoded(sm, accurate, query, cache, seen, sinks=sink if sinks else None,
+        return _decoded(sm, accurate, query, cache, seen, sinks=sink if sinks else None, bias=bias,
                         softcap=1.0 if softcap else None, scale=None, precision=precision)
 
     with meshless():
@@ -463,7 +466,8 @@ def furthest(ends: jax.Array) -> jax.Array:
 
 def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
            reach: jax.Array | None = None, sinks: jax.Array | None = None, softcap: float | None = None,
-           scale: float | None = None, precision: jax.lax.PrecisionLike = None) -> jax.Array:
+           scale: float | None = None, precision: jax.lax.PrecisionLike = None,
+           bias: composites.Bias | None = None) -> jax.Array:
     """A decode step on Rime's launches: `query` `[B, T, H, D]` over each batch row's keys of `cache`
     (`composites.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans` (`KeySpans`,
     each query's interval as the step aligns it), from the layer's `sinks` (a head's `[H]`, or each query's
@@ -479,13 +483,13 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans,
-                    reach=reach, sinks=sinks, softcap=softcap, scale=scale,
+                    reach=reach, sinks=sinks, bias=bias, softcap=softcap, scale=scale,
                     precision=products_precision(query.dtype, precision))
 
 
 def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans,
-             *, sinks: jax.Array | None, softcap: float | None, scale: float | None,
-             reach: jax.Array | None = None, precision: str) -> jax.Array:
+             *, sinks: jax.Array | None, softcap: float | None, scale: float | None, precision: str,
+             reach: jax.Array | None = None, bias: composites.Bias | None = None) -> jax.Array:
     """`decode`'s launches for `sm` (none for a host targeting no GPU), in their `accurate` form or fast,
     their products at `precision`."""
     held = spans.per_query()
@@ -503,7 +507,7 @@ def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites
         sm, rows, queries, cache.length, heads, cache.kv_heads, head_dim, cache.width,
         jnp.dtype(query.dtype).name, cache.page_size, softcap=softcap is not None, sinks=sinks is not None,
         ids=visible is not None and visible.query_ids is not None, accurate=accurate)
-    given = {"scale": scale, "spans": visible, "softcap": softcap, "accurate": accurate,
+    given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "accurate": accurate,
              "precision": precision}
     if splits == 1:
         return composites.attention_decode_direct(query, cache, lengths, sinks=sinks, **given)[0]

@@ -14,7 +14,6 @@ asks.
 
 import dataclasses
 import functools
-import math
 
 import jax
 import jax.numpy as jnp
@@ -225,12 +224,8 @@ def routed(logits: jax.Array, bias: jax.Array | None = None, *, form: RouterForm
            counted: bool = False) -> tuple[jax.Array, ...]:
     """A router's choice by `form` over `[..., E]` float32 logits (and its balancing `bias` `[E]` where the
     form chooses on one) on Rime's launch: `(weights, indices, scores)`, the first two `[..., top_k]`, the
-    scores `[..., E]`; with `counted` (one token row), then each expert's count of the row's chosen slots
-    `[E]` int32."""
+    scores `[..., E]`. With `counted`, also return the int32 histogram of chosen slots across token rows."""
     *leading, experts = logits.shape
-    if counted and math.prod(leading) != 1:
-        raise ValueError(f"the router counts one token row's choices, and these logits hold "
-                         f"{math.prod(leading)} rows")
     flat = logits.reshape(-1, experts)
     biased = () if bias is None else (bias,)
     weights, indices, scores, *counts = _differentiated(form, counted)(flat, *biased)

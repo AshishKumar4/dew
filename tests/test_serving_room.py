@@ -1163,7 +1163,7 @@ def refused_for_memory(monkeypatch, refuses) -> tuple[type[Exception], dict]:
     """XLA's compiler refusing each lowering that `refuses` says for the devices' memory, as a TPU's does
     before the program runs, and after the votes its process takes with a pool's others to compile it: the
     error, and what it states of its cause."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     compiled = jax.stages.Lowered.compile
     failure = compiling.payload_type(compiling.MEMORY_ALLOCATION_FAILURE)(

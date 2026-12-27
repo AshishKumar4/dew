@@ -13,7 +13,6 @@ from jax import lax
 from jax.typing import DTypeLike
 
 from .common import (
-    DEFAULT_NORM_BWD_GROUPS,
     DEFAULT_SCAN_THREADS,
     AttrInput,
     CompositeOut,
@@ -25,15 +24,40 @@ from .common import (
     _logistic_f32,
     _silu_f32,
     _take_optional,
+    planning_target,
 )
 
 
-def _norm_bwd_groups(rows: int, weight_period: int = 1) -> int:
-    """Derive partial-reduction CTA count (`dw.shape[0]`) for norm backward kernels."""
+@functools.lru_cache(maxsize=512)
+def _planned_norm_bwd_groups(sm: str, sm_count: int, smem_limit: int, rows: int, cols: int,
+                             io_tag: str, weight_period: int, gated: bool) -> int:
+    plan = _rime.codegen_plan_row_launch(
+        sm, io_tag, width_hint=cols, staged_rows_count=1, gated=gated,
+        rows=rows, weight_period=weight_period,
+        sm_count=sm_count, smem_per_block_optin=smem_limit,
+    )
+    persistent_ctas = plan["persistent_ctas"]
+    assert isinstance(persistent_ctas, int) and persistent_ctas > 0, plan
+    return persistent_ctas
+
+
+def _norm_bwd_groups(rows: int, cols: int, io_dtype: jnp.dtype, *,
+                     weight_period: int = 1, gated: bool = False) -> int:
+    """Derive partial-reduction CTA count (`dw.shape[0]`) from Rime's target launch plan."""
     period = max(1, int(weight_period))
-    row_groups = max(1, rows // period)
-    per_period = min(row_groups, max(1, DEFAULT_NORM_BWD_GROUPS // period))
-    return period * per_period
+    if rows <= 0 or cols <= 0:
+        return period
+    from dew._rime.rows_dispatch import io_dtype_tag, target_facts, target_sm
+
+    sm = planning_target() or target_sm()
+    if sm is None:
+        return period
+    io_tag = io_dtype_tag(io_dtype)
+    if io_tag is None:
+        return period
+    sm_count, smem_limit = target_facts(sm)
+    return _planned_norm_bwd_groups(sm, sm_count, smem_limit, int(rows), int(cols), io_tag, period,
+                                    bool(gated))
 
 
 def _strided_partial_sum(values: jax.Array, groups: int, weight_period: int = 1) -> jax.Array:
@@ -226,7 +250,7 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
                          weight_first: bool, weight_period: int, inject_group_size: int,
                          has_stream_cotangent: bool, accurate: bool, uses_pdl: bool,
                          eps: float, epilogue_hook: str | None = None,
-                         _wide: bool = False) -> tuple[jax.Array, ...]:
+                         _wide: bool = False, _groups: int | None = None) -> tuple[jax.Array, ...]:
     del accurate, uses_pdl, eps
     x, dy, stat0 = operands[:3]
     is_ln, has_gate, has_inject = kind == "layernorm", gate_form != "none", residual == "injected"
@@ -316,12 +340,17 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
               if inject_group_size > 1 else branch)
         rets.append(jnp.sum(dx_f * br.astype(jnp.float32), axis=-1))
 
-    groups = _norm_bwd_groups(rows, weight_period)
-    if dw_row is not None:
-        rets.append(_strided_partial_sum(dw_row, groups, weight_period))
-    if db_row is not None:
-        rets.append(_strided_partial_sum(db_row, groups, weight_period))
+    groups = (_norm_bwd_groups(rows, cols, io_dtype, weight_period=weight_period, gated=has_gate)
+              if _groups is None else _groups)
+    rets.extend(_strided_partial_sum(part, groups, weight_period)
+                for part in (dw_row, db_row) if part is not None)
     return tuple(rets)
+
+
+@functools.cache
+def _row_norm_bwd_of(groups: int) -> Callable[..., tuple[jax.Array, ...]]:
+    """`_row_norm_bwd_decomp` of one partial-reduction CTA count (`_mixed_sources_of`'s reason)."""
+    return functools.partial(_row_norm_bwd_decomp, _groups=groups)
 
 
 def row_norm_bwd(x: jax.Array, dy: jax.Array, stat0: jax.Array, *, stat1: jax.Array | None = None,
@@ -336,8 +365,14 @@ def row_norm_bwd(x: jax.Array, dy: jax.Array, stat0: jax.Array, *, stat1: jax.Ar
     """Emit `rime.row_norm_bwd` over 2D `[R, C]` rows: the output's cotangent `dy` in the output's dtype,
     taken back through an activation's slope program (`epilogue_hook`) where the forward applied one."""
     ops = [a for a in (x, dy, stat0, stat1, weight, gate, d_stream, branch) if a is not None]
+    groups = (
+        _norm_bwd_groups(x.shape[0], x.shape[1], x.dtype, weight_period=weight_period,
+                         gated=gate_form != "none")
+        if (weight is not None or has_bias)
+        else 1
+    )
     return _emit(
-        "rime.row_norm_bwd", _row_norm_bwd_decomp, *ops,
+        "rime.row_norm_bwd", _row_norm_bwd_of(groups), *ops,
         kind=kind, residual=residual, gate_form=gate_form, gate_activation=gate_activation,
         has_weight=weight is not None, has_bias=has_bias, weight_offset=weight_offset,
         after_cast=after_cast, inverse_rounded=inverse_rounded, weight_first=weight_first,
@@ -443,7 +478,8 @@ def _mhc_collapsed_norm_decomp(*operands: jax.Array, streams: int, backward: boo
                                weight_offset: bool, after_cast: bool, has_read_cotangent: bool,
                                weight_first: bool, inverse_rounded: bool, eps: float, accurate: bool,
                                uses_pdl: bool, epilogue_hook: str | None = None,
-                               _out_dtype: jnp.dtype | None = None) -> tuple[jax.Array, ...]:
+                               _out_dtype: jnp.dtype | None = None,
+                               _groups: int | None = None) -> tuple[jax.Array, ...]:
     """`rime.mhc_collapsed_norm`: a hyper-connection's read (its `streams` `[R, n * D]` summed at their
     weights `pre` `[R, n]` in fp32, rounded to theirs) and that read's RMSNorm (`_row_norm_fwd_decomp`'s,
     the weight `[D]` in its own dtype, the output in `_out_dtype`, an activation's `epilogue_hook` after it);
@@ -468,15 +504,17 @@ def _mhc_collapsed_norm_decomp(*operands: jax.Array, streams: int, backward: boo
                                                _out_dtype=_out_dtype)
         return y, read, msq
     dread, *partials = normed(_row_norm_bwd_decomp)(
-        read, *operands[2:], has_stream_cotangent=has_read_cotangent, epilogue_hook=epilogue_hook, _wide=True)
+        read, *operands[2:], has_stream_cotangent=has_read_cotangent, epilogue_hook=epilogue_hook,
+        _wide=True, _groups=_groups)
     dstreams = (dread[:, None, :] * pref[:, :, None]).astype(st.dtype).reshape(st.shape)
     return dstreams, jnp.einsum("rd,rsd->rs", dread, st_3d), *partials
 
 
 @functools.cache
-def _collapsed_of(out_dtype: jnp.dtype | None) -> Callable[..., tuple[jax.Array, ...]]:
-    """`_mhc_collapsed_norm_decomp` of one output dtype: one function a dtype (`_stream_mix_of`'s reason)."""
-    return functools.partial(_mhc_collapsed_norm_decomp, _out_dtype=out_dtype)
+def _collapsed_of(out_dtype: jnp.dtype | None,
+                  groups: int | None = None) -> Callable[..., tuple[jax.Array, ...]]:
+    """`_mhc_collapsed_norm_decomp` of one output dtype and partial-reduction CTA count."""
+    return functools.partial(_mhc_collapsed_norm_decomp, _out_dtype=out_dtype, _groups=groups)
 
 
 def mhc_collapsed_norm(streams_in: jax.Array, pre: jax.Array, *rest: jax.Array, streams: int,
@@ -487,8 +525,14 @@ def mhc_collapsed_norm(streams_in: jax.Array, pre: jax.Array, *rest: jax.Array, 
                        uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.mhc_collapsed_norm` (forward or backward): the forward's output in `out_dtype` (the
     streams' where None), the backward's that of its cotangent `rest[0]`."""
+    groups = (
+        _norm_bwd_groups(streams_in.shape[0], streams_in.shape[1] // streams, streams_in.dtype)
+        if (backward and has_weight)
+        else (1 if backward else None)
+    )
     return _emit(
-        "rime.mhc_collapsed_norm", _collapsed_of(None if out_dtype is None else jnp.dtype(out_dtype)),
+        "rime.mhc_collapsed_norm",
+        _collapsed_of(None if out_dtype is None else jnp.dtype(out_dtype), groups),
         streams_in, pre, *rest, streams=streams, backward=backward, has_weight=has_weight,
         weight_offset=weight_offset, after_cast=after_cast, has_read_cotangent=has_read_cotangent,
         weight_first=weight_first, inverse_rounded=inverse_rounded, epilogue_hook=epilogue_hook,

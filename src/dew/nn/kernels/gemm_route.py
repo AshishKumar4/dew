@@ -22,6 +22,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import _UNBUILT, _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
 from dew.nn.kernels.grouped_rows import Gather, routed_rows
+from dew.nn.kernels.product import bf16_part_count, declared
 from dew.nn.kernels.templates.gemm import sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
@@ -32,7 +33,6 @@ from dew.nn.kernels.templates.gemm.hooks import (
     launch_parts,
 )
 from dew.nn.kernels.templates.gemm.locality import RowProgram
-from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.norms import RmsRead
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in

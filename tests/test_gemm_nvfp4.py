@@ -20,9 +20,8 @@ from low_precision_support import grouped_truth, nvfp4, routed
 
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
-from dew.nn.kernels import bits, formats, gemm, generation, mx_quantize, projections
-from dew.nn.kernels.templates import axes
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels import axes, bits, formats, gemm, generation, mx_quantize, projections
+from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.numerics import DTYPE_PRESETS, FP8, NVFP4, LowPrecision, Numerics, projection_role
 from dew.quantization import QUANTIZATION, packed_values
 

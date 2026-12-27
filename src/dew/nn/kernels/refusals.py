@@ -3,7 +3,7 @@ reads them whether or not a launch is traced: the configs its compiles refused (
 `refusal_snapshot`) and what a trace reads of them (`reading`), the misses it recorded (`misses`,
 `recording`), the launches it traced (`traced`) by their identity (`_identity`), and the blocks that certify
 aside and settle (`certifying_aside`, `lowered_aside`, `settled_trace`). Certification itself
-(`dew.nn.kernels.templates.report`: a launch's kernels compiled alone, their binaries read, a spilling
+(`dew.nn.kernels.report`: a launch's kernels compiled alone, their binaries read, a spilling
 config refused) loads where a launch traces: a block no launch was certified in settles here, none of it
 read, so a program of no kernels neither imports nor executes it."""
 
@@ -19,16 +19,15 @@ import re
 import threading
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
 
 from dew import _cache, _facts, _records
 from dew._devices import deterministic_ops_requested
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import lowerings
-from dew.nn.kernels.templates.kernel_names import kernel_of
+from dew.nn.kernels import generation, lowerings
+from dew.nn.kernels.kernel_names import kernel_of
 from dew.telemetry import derivations
 from dew.telemetry.derivations import RECORDS_HELD
 from dew.telemetry.instrumentation import LAUNCH
@@ -38,11 +37,11 @@ if TYPE_CHECKING:
     from jax.extend import core as jax_core
 
     from dew.nn.kernels import targets
+    from dew.nn.kernels.assembled import Binary, BlockNeed
+    from dew.nn.kernels.launch_names import _Pending
     from dew.nn.kernels.lowered import KernelCall
     from dew.nn.kernels.options import KernelContext, PriceContext
-    from dew.nn.kernels.templates.assembled import Binary, BlockNeed
-    from dew.nn.kernels.templates.launch_names import _Pending
-    from dew.nn.kernels.templates.report import _AsideLaunch
+    from dew.nn.kernels.report import _AsideLaunch
 
 _log = logging.getLogger("dew.kernels")
 
@@ -60,6 +59,8 @@ class Launch:
     """The portable context under which the call traced its kernels."""
     provenance: frozenset[str] | None = dataclasses.field(default=None, compare=False)
     """The modules of Dew's whose code its records key on (`_provenance`), None for the whole package's."""
+    shared: str | None = None
+    """Identity as emitted across ranks, present for a traced launch."""
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
@@ -399,13 +400,21 @@ def certifying(device) -> Iterator[None]:
         yield
 
 
+class _Certificate(NamedTuple):
+    """A local verdict key. Only the emitted launch and device identify a retry across traces."""
+    identity: str
+    config: Hashable
+    launch: tuple[str, int, str]
+    context: PriceContext | None
+
+
 @dataclasses.dataclass
 class Aside:
     """The launches a block certified aside (`certifying_aside`), by `report.certified`'s key, compiling on
     its pool (`report._submitted`, opened at the first launch it certifies, so a block capturing none reads
     no CPU quota and starts no thread)."""
     opened: ThreadPoolExecutor | None = None
-    pending: dict[tuple, _AsideLaunch] = dataclasses.field(default_factory=dict)
+    pending: dict[_Certificate, _AsideLaunch] = dataclasses.field(default_factory=dict)
     closed: bool = False
     """Whether its block has ended (`_aside_block`), its pool shut: a launch submitted after (a settle's past
     the block, `lowered_aside`) is certified on the submitting thread."""
@@ -468,7 +477,7 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     assert settlement is not None
     if not aside.pending:
         return frozenset()
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels import report
 
     return report.settled_aside(aside, settlement)
 
@@ -541,10 +550,12 @@ class _Settlement:
 
     scope: tuple
     contexts: set[KernelContext] = dataclasses.field(default_factory=set)
-    deferred: list[tuple[tuple, Launch, tuple[Binary, ...], tuple]] = dataclasses.field(
+    deferred: list[tuple[_Certificate, Launch, tuple[Binary, ...], tuple]] = dataclasses.field(
         default_factory=list)
+    refused: set[tuple] = dataclasses.field(default_factory=set)
+    """Tiles a previous trace refused. A new alias certifies these inline, under its own local key."""
 
-    def record(self, certified: tuple | None = None) -> None:
+    def record(self, certified: _Certificate | None = None) -> None:
         """A passing config steps past earlier refusals of that launch in this registry.
         When the settle closes, record all remaining misses as unstepped."""
         registry = _SCOPE.get()
@@ -553,13 +564,13 @@ class _Settlement:
             pending, self.deferred = self.deferred, []
             for entry in pending:
                 key, _, _, reporting = entry
-                stepped = (certified is None or (reporting[0] is registry and key[0] == certified[0]
-                           and key[1] != certified[1] and key[2:] == certified[2:]))
+                stepped = (certified is None or (reporting[0] is registry and key.launch == certified.launch
+                                                  and key.config != certified.config))
                 (ready if stepped else self.deferred).append(entry)
         if not ready:
             return
         # Deferred by certification alone (`report.settled_aside`), whose records they are.
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels import report
 
         for _, launch, kernels, reporting in ready:
             with _reported_in(reporting):
@@ -826,13 +837,17 @@ def _program_calls(program: jax.stages.Lowered) -> Iterator[tuple[int, KernelCal
             yield index, call, launch
 
 
-def _launches(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
-    return {(launch.identity, launch.config) for _, _, launch in _program_calls(program)}
+def _launches(program: jax.stages.Lowered) -> dict[tuple[str, Hashable], tuple[str | None, Hashable]]:
+    """This program's local launch keys and the physical tile each names."""
+    return {(launch.identity, launch.config): (launch.shared, launch.config)
+            for _, _, launch in _program_calls(program)}
 
 
-def refused_in(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
+def refused_in(program: jax.stages.Lowered) -> set[tuple[str | None, Hashable]]:
     """The launches `program` makes at a config refused in this context (`refusal_snapshot`): a refusal
     committed after its trace took the config, past which it is lowered afresh before it compiles (row 8603);
     none its derivation offers again (`keep_refusal`), which a lowering afresh launches again."""
     refused = {(identity, config) for identity, config, _ in _snapshot()} - _kept()
-    return _launches(program) & refused if refused else set()
+    # Refusals stay private to the caller. Only the physical tile tells the relowering
+    # loop whether it saw this same refusal before, even across opaque caller contexts.
+    return {tile for key, tile in _launches(program).items() if key in refused} if refused else set()

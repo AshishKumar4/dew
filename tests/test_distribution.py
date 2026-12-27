@@ -192,7 +192,7 @@ prepare_process()
 import jax, jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 from dew import _cache
-from dew.nn.kernels.templates import report, compiling
+from dew.nn.kernels import report, compiling
 from dew.telemetry.compiles import Compiles
 rank, mesh = jax.process_index(), jax.make_mesh((jax.device_count(),), ('data',))
 ROWS = {'a': 2, 'b': 3}

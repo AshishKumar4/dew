@@ -222,18 +222,21 @@ class Stepping[LossT, EffectsT]:
     inside the search, and each call's after, whatever the caller holds then, so its verdict's program is
     compiled once."""
 
+    def resting(self, shardings: Placement[TrainState] | None) -> Mapping[str, object]:
+        """The host fields a commit fetches and stores, by their actual leaf placements."""
+        return {} if shardings is None else {
+            name: getattr(shardings, name) for name in COMMIT_FIELDS if name in self.settings.layout.host}
+
     def transaction(self, shapes, split: int, *, sampled: bool = False, separate: bool = False,
                     copies: dict | None = None, shardings: Placement[TrainState] | None = None,
                     once: frozenset[tuple[str, ...]] = frozenset()) -> Transaction:
         """The host, device and separate commit all apply one update policy. `once` are the copies one
         narrowing read reads once (`Reads.once`), whose gradients the step takes at them (`at_copies`)."""
         settings = self.settings
-        resting = {} if shardings is None else {
-            field: getattr(shardings, field) for field in COMMIT_FIELDS if field in settings.layout.host}
         return Transaction(settings.objective, settings.optimizer, split * settings.accumulation, shapes,
                            copies, split=split, record=settings.record, examples=self.shape.examples,
                            inspection=settings.inspection if sampled else None, skip=settings.skip_nonfinite,
-                           apart=separate, resting=resting, calls=self.sampled_passes,
+                           apart=separate, resting=self.resting(shardings), calls=self.sampled_passes,
                            placed=None if shardings is None else shardings.variables["params"],
                            handed=None if shardings is None else handed_in(shardings.compute),
                            copy_gradients=at_copies(once, copies or {}, window=split * settings.accumulation,
@@ -1032,7 +1035,9 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
         # the candidate's canonical per-leaf narrow copy dtypes (`candidate.copies`, row 18762).
         variables = candidate.prepared.variables
         gathered = layer_gathers(objective, variables, mesh.size, copies=candidate.copies)
-        own = None if xla_defaults else step_options(objective, candidate.micro, variables, mesh, gathered)
+        own = None if xla_defaults else step_options(
+            objective, candidate.micro, variables, mesh, gathered,
+            hosted=stepping.resting(candidate.shardings))
         options = compiler_options() or None if xla_defaults else at_effort(own, pipelined=pipelined)
         programs = [("step", candidate.lowered)]
         if candidate.prepare is not None:

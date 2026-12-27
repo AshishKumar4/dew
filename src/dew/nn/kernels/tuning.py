@@ -50,10 +50,10 @@ from dew._files import Publisher, is_uri, publisher
 from dew._records import JSON
 from dew._rime import facts as _rime_facts
 from dew.nn import programs
+from dew.nn.kernels import refusals
 
 from ..derivative_kinds import FieldHook
 from . import generation, targets, tuning_evidence
-from .templates import refusals
 
 _log = logging.getLogger(__name__)
 
@@ -603,7 +603,7 @@ class KernelOp(tokamax.Op):
         # One path for every config (row 1866): bound once, the op's own config, a pin or a pick checked
         # against the call (`pinnable`: a template's legality), else the heuristic. The launch's key traces
         # its hooks, so build it only where a collector, pin or tuning run reads it.
-        from dew.nn.kernels.templates import launch_names
+        from dew.nn.kernels import launch_names
 
         ba = self.bind(*args, **kwargs)
         config = self.config
@@ -632,7 +632,7 @@ class KernelOp(tokamax.Op):
                   capture: Callable | None = None):
         """Name hooked kernels and certify the same program the launch executes."""
         from dew.nn import derivatives
-        from dew.nn.kernels.templates import launch_names
+        from dew.nn.kernels import launch_names
 
         if capture is None and not hooked:
             return self._fwd(*args, config=config, **kwargs)[0]
@@ -680,7 +680,7 @@ class KernelOp(tokamax.Op):
 
     def _certified(self, ba: tokamax.BoundArguments) -> tuple[Hashable, Callable | None]:
         """Take the launch's next legal config. A deferred certification consumes this call's trace."""
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels import report
 
         config = self.remaining(ba)
         seen = set()
@@ -846,7 +846,7 @@ class KernelOp(tokamax.Op):
         (`programs.manual_spec`), which a certification's map casts it to (`report.lowered_launch`);
         compiled, not interpreted, where the launch takes `interpret`."""
         from dew.nn import derivatives
-        from dew.nn.kernels.templates import launch_names
+        from dew.nn.kernels import launch_names
 
         dynamic, fill = programs.holes((ba.args, ba.kwargs), traced_operand)
 

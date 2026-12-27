@@ -53,7 +53,7 @@ from ..sharding import (
 from . import generation
 from .generation import INHERENT, Choice
 from .row_maps import shard_spec, whole_rows
-from .selection import Kernel, Op, Requirement, select
+from .selection import Kernel, Op, Requirement, forced, select
 
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
@@ -207,11 +207,6 @@ class NormCase:
     (`rows_dispatch.epilogue_programs`), the whole norm then XLA's; None where they state one, or it has
     none."""
 
-    @property
-    def received(self) -> bool:
-        """Whether the fused norm is default for bf16/fp16 rows (`NORM`)."""
-        return jnp.dtype(self.dtypes[0]) in RECEIVED
-
 
 GATED_FORMS = ('gate after', 'gate after, rounded', 'gate first', 'gate first, rounded')
 """A gated norm's forms (`dew.nn.norms.OutputNorm`): its gate after the weighted norm
@@ -311,13 +306,6 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
 """The fused norms' requirements: a plain, stream and gated RMSNorm over fp32, bf16 or fp16 rows, with fp32
 statistics, a vector weight, and operands placed as the launch reads them."""
 
-RECEIVED = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
-"""The dtypes whose rows the fused norm and SiLU product measured faster than XLA's fusions of the same math,
-or on par, on every generation timed (a small model's rows in bf16 and fp16 on an A100 and an H100, forward
-and reverse; a 4B step's in bf16 on a B200). A generation no receipt timed takes the same rule (a default
-route lands on the receipts held; only a speed claim waits on its own)."""
-
-
 RIME_NORM = _rime_rows.rime_kernel(
     (*NORM_SUPPORTS,
      Requirement('program', lambda case: case.untranslated is None,
@@ -327,9 +315,8 @@ RIME_NORM = _rime_rows.rime_kernel(
 
 NORM: Op[NormCase] = Op(
     Choice.RMS_NORM, (RIME_NORM, Kernel('xla', (), generic=True, portable=True)),
-    lambda case: 'xla' if not case.received or _rime_rows.target_sm() is None else RIME_NORM.name)
-"""The norm selector: Rime's launches on a GPU for bf16 and fp16 rows (`RECEIVED`), else XLA's arithmetic; a
-GPU's call Rime's launch declines XLA's with that refusal on its route."""
+    lambda case: RIME_NORM.name if _rime_rows.target_sm() is not None else 'xla')
+"""The active GPU planner considers every supported input dtype and both directions."""
 
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *, branch=None, axes=None,
@@ -736,6 +723,10 @@ def swiglu(gate, up, portable, *, axes=None, implementation=None):
     product promoted and each gradient its operand's), where `implementation` resolves it (`swiglu_kernel`;
     None, the launch itself), else `portable(gate, up)`, its arithmetic in XLA."""
     if implementation is not None and swiglu_kernel(implementation, gate, up, axes=axes) == 'xla':
+        if implementation == 'xla' or forced(Choice.SWIGLU) == 'xla':
+            from dew._rime.composites.common import xla_passthrough
+
+            return xla_passthrough(portable, gate, up)
         return portable(gate, up)
 
     def rows(value):  # each shard's `[..., H]` as the launch's `[rows, H]`
@@ -759,6 +750,10 @@ def packed_swiglu(gate_up, portable, *, axes=None, implementation=None):
     """`swiglu` of one packed projection's `[..., 2, H]` output, read and written in its packed layout."""
     specs = _packed_specs(axes, gate_up)
     if implementation is not None and _packed_choice(implementation, gate_up, specs) == 'xla':
+        if implementation == 'xla' or forced(Choice.SWIGLU) == 'xla':
+            from dew._rime.composites.common import xla_passthrough
+
+            return xla_passthrough(portable, gate_up)
         return portable(gate_up)
 
     def rows(gate_up):  # each shard's `[..., 2, H]` as the launch's `[rows, 2 * H]`

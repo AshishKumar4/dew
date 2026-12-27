@@ -21,11 +21,10 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvidia_gpus
-from dew.nn.kernels import verdict_store
+from dew.nn.kernels import assembled, compiling, refusals, report, verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
-from dew.nn.kernels.templates import assembled, compiling, refusals, report
 
 
 def resource_failures(binaries: list[assembled.Binary], shared_limit: int) -> list[str]:
@@ -298,7 +297,7 @@ def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> li
     from jax.extend.mlir import ir
 
     from dew.nn.kernels import lowered as reading
-    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+    from dew.nn.kernels.outputs import OUTPUT_DIMS
 
     def read(called: str, operation) -> tuple[int, list | None] | None:
         if target is not None and called != target:
@@ -349,7 +348,7 @@ def installed_ptxas(build: str) -> Path | None:
 @functools.cache
 def ptxas_of(build: str) -> Path:
     """Use the nvcc version locked for this GPU build."""
-    from dew.nn.kernels.templates import assemblers as providers
+    from dew.nn.kernels import assemblers as providers
 
     package, wheel = BUILD_NVCC[build]
     lock = Path(__file__).resolve().parents[1] / 'locks' / f'{build}.txt'

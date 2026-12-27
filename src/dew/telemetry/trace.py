@@ -277,10 +277,13 @@ def busy_time[Time: (int, float)](intervals: Sequence[tuple[Time, Time]]) -> Tim
     return length(union(intervals))
 
 
-def _host_to_device(name: str) -> bool:
-    """JAX's `MemcpyH2D`, torch's `Memcpy HtoD (Pinned -> Device)`."""
-    lowered = name.lower()
-    return "memcpyh2d" in lowered or "htod" in lowered
+def _host_copy(name: str) -> str | None:
+    """Directions in JAX's CUDA events and torch's Kineto events."""
+    if name.startswith(("MemcpyH2D", "Memcpy HtoD")):
+        return "h2d"
+    if name.startswith(("MemcpyD2H", "Memcpy DtoH")):
+        return "d2h"
+    return None
 
 
 def window_split[Time: (int, float)](events: Sequence[tuple[str, Time, Time]]) -> dict[str, Time]:
@@ -298,6 +301,8 @@ def window_split[Time: (int, float)](events: Sequence[tuple[str, Time, Time]]) -
     host-to-device copy (`idle_input`, the device waited on a batch) or
     anything else (`idle_host`, it waited on dispatch or host work). So the
     window is compute + exposed_communication + idle_input + idle_host.
+    Within compute, `host_copy` counts the union of both directions and `exposed_host_copy`
+    the part during which no other kind of work ran, including no collective.
 
     A collective's kernel spans its wait for the slowest peer as well as the
     transfer, so communication includes the skew between devices."""
@@ -305,16 +310,21 @@ def window_split[Time: (int, float)](events: Sequence[tuple[str, Time, Time]]) -
         raise ValueError("no device kernels to split")
     ordered = sorted(events, key=lambda event: event[1])
     idle: dict[str, list[tuple[Time, Time]]] = {"idle_input": [], "idle_host": []}
-    high = ordered[0][2]
-    for name, start, end in ordered[1:]:
+    high = ordered[0][1]
+    copies, other = [], []
+    for name, start, end in ordered:
+        direction = _host_copy(name)
+        (copies if direction else other).append((start, end))
         if start > high:
-            idle["idle_input" if _host_to_device(name) else "idle_host"].append((high, start))
+            idle["idle_input" if direction == "h2d" else "idle_host"].append((high, start))
         high = max(high, end)
     collectives = [(name, start, end) for name, start, end in ordered if communicates(name)]
     compute = union([(start, end) for name, start, end in ordered if not communicates(name)])
     every = union([(start, end) for _, start, end in collectives])
+    busy = busy_time([(start, end) for _, start, end in ordered])
     figures = {
-        "window": high - ordered[0][1], "busy": busy_time([(start, end) for _, start, end in ordered]),
+        "window": high - ordered[0][1], "busy": busy,
+        "host_copy": busy_time(copies), "exposed_host_copy": busy - busy_time(other) if copies else 0,
         "compute": length(compute), "communication": length(every),
         "exposed_communication": length(every) - overlap(every, compute),
         **{key: length(spans) for key, spans in idle.items()}}

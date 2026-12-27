@@ -19,8 +19,8 @@ from jax.sharding import Mesh
 from dew.batch import Batch
 from dew.distributed.host import released, snapshot
 from dew.distributed.placement import placed_bytes
+from dew.nn.kernels import compiling
 from dew.nn.kernels.options import OuterProgram, running, shapes_of
-from dew.nn.kernels.templates import compiling
 from dew.state import TrainState, WindowCount, apart, local_count, together
 from dew.telemetry.profile import Profiler, active_profile
 from dew.training.profiling import PGLE_CAPTURE

@@ -30,7 +30,7 @@ from dew.distributed.host import released
 from dew.distributed.placement import Validation, allocation, placed_shapes
 from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.backbones.loop_gathering import stream_axes
-from dew.nn.kernels import restarts
+from dew.nn.kernels import compiling, restarts
 from dew.nn.kernels.generation import assumed, device_target, gpu_mesh, gpu_target
 from dew.nn.kernels.options import (
     OuterProgram,
@@ -42,7 +42,6 @@ from dew.nn.kernels.options import (
     trace_context,
 )
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective
@@ -1021,8 +1020,11 @@ class StepCompiler[L, E](Ladder[L, E]):
         states its own reading (`Loop.gathered`, gathered or "sharded"), which its passes read as stated
         whatever a checkpoint's or a saved plan's rung recorded; the plan chooses only for a loop that
         leaves it the choice (`FitSearch.gathered_copy`)."""
-        return (self.loop_gathered and not stepping.staging.sites
-                and gathering_planned(self.objective, variables))
+        return self.loop_gathered and self._may_gather(stepping, variables)
+
+    def _may_gather(self, stepping: Stepping, variables) -> bool:
+        return gathering_planned(self.objective, variables, stepping.staging.mesh,
+                                 layout=stepping.settings.layout) is not None
 
     def at_base_rung(self, batch: Batch) -> JSON:
         """Start each new layout at its own saved rung or the run's original settings.
@@ -1310,7 +1312,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             with stepping.traced_on(mesh, links):
                 record_path, key, recorded, source, policy = self._search_start(
                     state, batch, candidates, mesh, settings, examples=stepping.shape.examples)
-                recorded = self._replayable(recorded, str(source), staged=bool(stepping.staging.sites))
+                recorded = self._replayable(recorded, str(source), stepping, state.variables)
                 self.climb_to(recorded)
                 self.loop_gathered = self.stated_gathering(stepping, state.variables)
                 first = None if recorded is None else record(recorded, 'recorded plan').get('split', 1)
@@ -1827,7 +1829,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         origin = Rung.of(self.objective, self.xla_defaults, self.narrow, self.ns_group,
                          pipelined=self.pipelined)
         stated = self.remat_stated
-        recorded = self._replayable(recorded, str(source), staged=bool(stepping.staging.sites))
+        recorded = self._replayable(recorded, str(source), stepping, state.variables)
         self.climb_to(recorded)
         # A checkpoint's or a saved plan's gathered block, which a state holding its runs stacked or a loop
         # stating its own reading reads none of.
@@ -1851,7 +1853,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         search = FitSearch(
             lower, lambda candidate: step_options(
                 self.objective, candidate.micro, candidate.prepared.variables, mesh,
-                gathered_for(candidate.copies)),
+                gathered_for(candidate.copies), hosted=stepping.resting(candidate.shardings)),
             self.objective, mesh, self.xla_defaults, self.narrow, self.ns_group,
             None if self._base_rung is None else self._base_rung[0].tile, resumed,
             remat=self.remat, ahead=self.ahead,
@@ -2128,11 +2130,11 @@ class StepCompiler[L, E](Ladder[L, E]):
                 "pre-trace ahead load", load_admitted, lambda bundle: bundle is not None)
         return loaded_bundle if loaded_bundle is not None and all(loaded_ok) else None
 
-    def _replayable(self, recorded: JSON, source: str, *, staged: bool) -> JSON:
+    def _replayable(self, recorded: JSON, source: str, stepping: Stepping, variables) -> JSON:
         """`recorded`, a saved plan (an ahead step's, a checkpoint's), where this run may take it; None, its
         search afresh from where the run was configured, where its recomputation contradicts the run's
         (`remat_admits`), or where it reads a looped block gathered that this run's state cannot, holding
-        its runs stacked (`staged`, `StageLocal.sites`; row 15418's review)."""
+        its runs stacked or reading every weight replicated."""
         if recorded is None:
             return None
         plan = record(recorded, 'plan')
@@ -2140,14 +2142,13 @@ class StepCompiler[L, E](Ladder[L, E]):
             _log.warning("the saved plan, from %s, recomputes otherwise than the run's remat %r asks; "
                          "searching its own", source, self.remat)
             return None
-        if staged and plan.get('loop_gathered') is True:
+        if plan.get('loop_gathered') is True and not self._may_gather(stepping, variables):
             if self.ahead is not None and recorded is self.ahead.plan:
                 # An executable given ahead, which no search of this run can take in its place.
-                raise ValueError("the step compiled ahead reads its looped block gathered, which this run's "
-                                 "state cannot, holding its runs stacked (dew.training.stages.StageLocal): "
-                                 "compile it ahead under this run's layout")
-            _log.warning("the saved plan, from %s, reads the looped block gathered, which this run's state "
-                         "cannot, holding its runs stacked; searching its own", source)
+                raise ValueError("the step compiled ahead gathers its looped block, which this run's "
+                                 "layout does not gather. Compile it ahead under this run's layout")
+            _log.warning("the saved plan from %s gathers a block this layout does not gather. "
+                         "Searching this run's own layout", source)
             return None
         return recorded
 

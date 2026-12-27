@@ -145,6 +145,31 @@ def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cach
     assert not any(q["list"][0].startswith(f"{root}{cpu}/") for q in lists for root in roots)
 
 
+def test_a_recut_uses_this_gpus_largest_run_unless_the_whole_file_was_incomplete(
+        ci, monkeypatch, cache_worker):
+    url, stored, _ = cache_worker
+    cached(monkeypatch, url)
+    python, held, file = ci.PYTHONS[0], "NVIDIA-A10-GenuineIntel-6-106", "tests/test_a.py"
+    monkeypatch.setenv("DEW_SPLIT_DURATIONS", "durations.json")
+    gib = 2 ** 30
+    cuts = {f"{file}#{group}": (file, group, "") for group in ("1/2", "2/2")}
+
+    def record(group, **values):
+        key = ci.record_key(python, ci.row(python, file, group), held)
+        stored["/" + key] = json.dumps({"depends": [file], "peak": gib, **values}).encode()
+
+    def reservations():
+        runs = ci.lane_measures(python, cuts, held, os.environ["DEW_XLA_CACHE_TOKEN"])
+        return [ci.gpu_needs(runs[name], 20 * gib)[1] for name in cuts]
+
+    record("", arena=20 * gib)
+    record("1/2", gpu_pools=0, gpu_arena=8 * gib)
+    record("2/2", gpu_pools=0, gpu_arena=10 * gib)
+    assert reservations() == [10 * gib, 10 * gib]
+    record("", depends=None, gpu_pools=0)
+    assert reservations() == [20 * gib, 20 * gib]
+
+
 def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_files(
         ci, tmp_path, monkeypatch, cache_worker):
     url, stored, _ = cache_worker
@@ -152,18 +177,18 @@ def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_f
     interpreter(tmp_path, "3.12")
     fetcher(tmp_path)
     gib = 2 ** 30
-    for name in names:
-        key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
-        record = {"key": None, "depends": [name], "peak": gib, "shares": 0, "gpu_pools": 0}
-        stored["/" + key] = json.dumps(record).encode()
-    # The first file's runs are another GPU class's alone, its lane borrowing the most of them: a red one of
-    # the larger peak, which records no arena, and a green one's arena.
-    key = ci.record_key("3.12", ci.row("3.12", names[0], ""), ci.run_keys.device_class())
-    record = json.loads(stored.pop("/" + key))
-    for held, measured in (("NVIDIA-H100-GenuineIntel-6-106", {"peak": 2 * gib, "gpu_arena": None}),
-                           ("NVIDIA-A100-GenuineIntel-6-106", {"gpu_arena": 10 * gib}),
-                           # An older run's on two GPUs, its pools their sum.
-                           ("NVIDIA-B200-GenuineIntel-6-106", {"gpu_pools": None, "arena": 20 * gib})):
+    key = ci.record_key("3.12", ci.row("3.12", names[1], ""), ci.run_keys.device_class())
+    record = {"key": None, "depends": [names[1]], "peak": gib, "shares": 0, "gpu_pools": 0}
+    stored["/" + key] = json.dumps(record).encode()
+    # The first file's runs are another GPU class's, its lane borrowing the most of them: a red one of the
+    # larger peak, which records no arena, and a green one's arena. Older records, whose pools are their two
+    # GPUs' sum, stand on this class and another, and size nothing.
+    record = {"key": None, "depends": [names[0]], "peak": gib, "shares": 0}
+    older = {"pools": 0, "arena": 20 * gib}
+    for held, measured in (
+            ("NVIDIA-H100-GenuineIntel-6-106", {"peak": 2 * gib, "gpu_pools": 0, "gpu_arena": None}),
+            ("NVIDIA-A100-GenuineIntel-6-106", {"gpu_pools": 0, "gpu_arena": 10 * gib}),
+            ("NVIDIA-B200-GenuineIntel-6-106", older), (ci.run_keys.device_class(), older)):
         stored["/" + ci.record_key("3.12", ci.row("3.12", names[0], ""), held)] = json.dumps(
             {**record, **measured}).encode()
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 25 * gib] for name in names}))

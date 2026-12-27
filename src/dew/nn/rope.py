@@ -32,8 +32,8 @@ from .precision import at_least_fp32, rounding_alone
 
 if TYPE_CHECKING:
     from dew._rime import composites
+    from dew.nn.kernels.hooks import Hook
 
-    from .kernels.templates.hooks import Hook
     from .norms import RowNorm
 
 
@@ -436,7 +436,7 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
     the angles at their own `P` columns, which a kernel holds beside its row tile, not padded to the head's
     width; a row's every head reading its own row's). Plain jnp, so a kernel taking it where it loads its
     operand runs it as written and JAX differentiates it."""
-    from .kernels.templates.hooks import Hook, Kind, Side
+    from dew.nn.kernels.hooks import Hook, Kind, Side
 
     count = cos.shape[-1]
 
@@ -509,8 +509,8 @@ def rime_prologues(query_hook: "Hook", key_hook: "Hook", query: jax.Array, key: 
     as given. A hook that changes dtype for the rotation or uses another function runs in full
     before the launch (`hooks.prologued`)."""
     from dew._rime import composites
+    from dew.nn.kernels.hooks import prologued
 
-    from .kernels.templates.hooks import prologued
     from .norms import rms_gain
 
     def weight(fn: _RotatedRows, hook: "Hook") -> jax.Array | None:

@@ -19,9 +19,8 @@ import jax.numpy as jnp
 
 from dew.nn import categorical
 from dew.nn.derivative_kinds import FieldHook
-from dew.nn.kernels import gemm, generation, selection
+from dew.nn.kernels import gemm, generation, hooks, selection
 from dew.nn.kernels.gemm import _abstract
-from dew.nn.kernels.templates import hooks
 from dew.nn.precision import exact_products
 
 BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32

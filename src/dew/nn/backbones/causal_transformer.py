@@ -129,7 +129,15 @@ from .decoder_stack import (
     split_stages,
 )
 from .embeddings import prepared_embeddings
-from .layer_names import Depth, group_layers, layer_index, stacked_by_stage, stacks_run, stage_count
+from .layer_names import (
+    Depth,
+    group_layers,
+    layer_index,
+    layer_structures,
+    stacked_by_stage,
+    stacks_run,
+    stage_count,
+)
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
 from .loop_gathering import gathered_reads, gathered_span, loop_gathers, summed_reads
 from .looping import per_entry, refined, routed_physical, run_loop, walks_fixed
@@ -868,7 +876,7 @@ class CausalTransformer(LinearProducts):
         # outputs (`capture_intermediates`, whatever its filter keeps: a submodule a method returns among
         # them) are no stored variable (row 11882).
         stored = {name: tree for name, tree in self.variables.items() if name != _INTERMEDIATES}
-        structures = StackView.layer_structures(stored, self.num_layers)
+        structures = layer_structures(stored, self.num_layers)
         self.scan_keys = tuple(self.scanned_like(index, key)
                                for index, key in enumerate(zip(specs, structures, strict=True)))
         self.block = block
@@ -1757,7 +1765,7 @@ class CausalTransformer(LinearProducts):
         if self.loop is not None and stages > 1:
             return ()
         held = stacks_run(dict(store).get('params', {}))
-        scans = decoder_stages.stored_scanned(self) or (stages == 1 and held)
+        scans = decoder_stages.stored_scanned() or (stages == 1 and held)
         with generation.chosen(layer_scan="scanned" if scans else "plain"):
             view = read_over(self, store, lambda module: decoder_stages.stage_view(module, stages),
                              placed=True)
