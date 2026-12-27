@@ -57,11 +57,13 @@ def chunk_table(lengths, chunk_len: int, overlap: int) -> tuple[np.ndarray, np.n
     return documents, (np.arange(len(documents), dtype=np.int64) - first) * (chunk_len - overlap)
 
 
-def chunk_counts(lengths, chunk_len: int, overlap: int) -> np.ndarray:
-    """How many chunks `chunk_table` cuts each document of `lengths` into, an int64 array of their shape (a
-    0-d one for one length): none for a document of no tokens."""
-    lengths = np.asarray(lengths, np.int64)
-    return np.where(lengths > 0, -(-np.maximum(lengths - overlap, 1) // (chunk_len - overlap)), 0)
+def chunk_counts(lengths, chunk_len: int, overlap: int):
+    """One chunk per nonempty document, then one per stride past its first full window.
+    A streaming read uses integer arithmetic. A plan applies the same rule to its length column."""
+    if not isinstance(lengths, int):
+        lengths = np.asarray(lengths, np.int64)
+    stride = chunk_len - overlap
+    return (lengths > 0) + (lengths > chunk_len) * ((lengths - overlap - 1) // stride)
 
 
 def chunk_lengths(lengths, chunk_len: int, overlap: int) -> np.ndarray:
@@ -78,7 +80,8 @@ def _dtype(value) -> np.dtype:
 def entries(value) -> int:
     """How many entries of a window a document's field takes: its length, or one for a scalar, as
     grain's packer counts it (`PackedBatch._get_element_lengths_flat`)."""
-    return 1 if np.ndim(value) == 0 else len(value)
+    shape = np.shape(value)
+    return shape[0] if shape else 1
 
 
 def column_dtype(values: Sequence) -> np.dtype:

@@ -99,6 +99,10 @@ class BestFit(FirstFit):
                 continue
             if used > fullest:
                 chosen, fullest = window, used
+            # Open windows form a prefix. Once the first empty window
+            # fits, no later one can beat it or win a tie.
+            if not self.held[window]:
+                break
         return chosen
 
 

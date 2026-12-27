@@ -839,7 +839,7 @@ class Chunks:
     def flat_map(self, element: Batch) -> Sequence[Batch]:
         count = len(element[self.fields[0]])
         stride = self.length - self.overlap
-        starts = range(0, int(chunk_counts(count, self.length, self.overlap)) * stride, stride)
+        starts = range(0, chunk_counts(count, self.length, self.overlap) * stride, stride)
         return tuple(
             {
                 key: value[start : start + self.length] if key in self.fields else value
