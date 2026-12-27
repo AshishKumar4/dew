@@ -933,6 +933,33 @@ def test_an_adapter_served_quantized_adds_its_float_update_to_its_quantized_base
     np.testing.assert_array_equal(served.apply(served_tree, x), base.apply(base_tree, x) + update)
 
 
+def test_an_adapted_dense_moves_its_offloaded_factor_once_on_the_selected_route(monkeypatch):
+    from dew.nn.kernels import generation
+
+    base = _BranchHost(Dense(6))
+    x = jnp.arange(24, dtype=jnp.float32).reshape(3, 8)
+    tree = nn.unbox(base.init(jax.random.key(0), x))
+    _, adapted, weights, _ = _adapted(base, tree)
+    values = weights["params"]["proj"]
+    original = values["lora_A"]
+    hosted = jax.device_put(original, original.sharding.with_memory_kind("pinned_host"))
+    place = jax.device_put
+    moved = []
+
+    def copy(leaf, *args, **kwargs):
+        placed = place(leaf, *args, **kwargs)
+        if leaf is hosted and placed.sharding.memory_kind == "device":
+            moved.append(placed.nbytes)
+        return placed
+
+    monkeypatch.setattr(jax, "device_put", copy)
+    with generation.chosen(low_rank="xla"):
+        expected = adapted.apply(weights, x)
+        values["lora_A"] = hosted
+        np.testing.assert_array_equal(adapted.apply(weights, x), expected)
+    assert sum(moved) == original.nbytes
+
+
 def test_an_adapted_dense_on_a_gpu_takes_its_inputs_forward_mode_derivative_through_the_fused_product():
     """On a GPU an adapted plain Dense takes the fused low-rank product (`low_rank.LOW_RANK`), its forward
     mode its meaning's, XLA's of the same joined product: a target's JVP through the adapted layer (a
