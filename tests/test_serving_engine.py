@@ -755,8 +755,39 @@ compiled_behind(contextlib.nullcontext, compiling, name="behind")
 def test_a_program_ending_waits_for_what_it_compiles_behind():
     """A program that ends with programs still compiling behind its steps (`compiled_behind`) exits once they
     end, and cleanly: a thread still inside XLA as Python finalizes aborts the process, and one whose compile
-    submits to a thread pool still may (`finish_at_exit`), where Python had closed every pool first."""
+    submits to a thread pool still may (`begun_behind`), where Python had closed every pool first."""
     assert fresh(ENDS) == "compiled"
+
+
+def test_a_tests_end_holds_the_work_dew_runs_behind():
+    """A release holding work (`work_held`, the suite's release's, tests/conftest.py) enters once every thread
+    the program's end would wait for (`begun_behind`) has ended, one begun meanwhile among them, as a compile
+    behind schedules the next, and no work begins until it ends: one still tracing as `jax.clear_caches`
+    walked JAX's caches raised "dictionary changed size during iteration"."""
+    from dew import _coordination
+
+    go, ended = threading.Event(), []
+
+    def begun(depth: int) -> None:
+        def work() -> None:
+            go.wait()
+            if depth:
+                begun(depth - 1)
+            ended.append(depth)
+
+        _coordination.begun_behind(work, name=f"behind-{depth}", waiting=lambda: None)
+
+    begun(1)
+    threading.Timer(0.1, go.set).start()
+    with _coordination.work_held():
+        assert sorted(ended) == [0, 1] and not _coordination._WORKING, (ended, _coordination._WORKING)
+        later = threading.Thread(target=begun, args=(0,), daemon=True)
+        later.start()
+        later.join(0.2)
+        assert later.is_alive() and sorted(ended) == [0, 1], ended
+    later.join()
+    _coordination.work_finished()
+    assert sorted(ended) == [0, 0, 1], ended
 
 
 SERVES = """
