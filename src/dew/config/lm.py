@@ -29,7 +29,6 @@ import tyro
 from dew._records import integer, text
 from dew.config import DecoderRunConfig, MetricConfig, ObjectiveConfig, Prepared
 from dew.data.text import HFTokenizer, tokenizer_for
-from dew.objectives.drawn import WHOLE, drawn_once
 from dew.objectives.lm.objective import LMObjective, Perplexity, Samples
 from dew.objectives.rl.rollout import Reward
 from dew.optim import AdamW, OptimConfig
@@ -303,11 +302,9 @@ class LMRunConfig(DecoderRunConfig):
         variables = own.shapes if own is not None else None if source is None else source.variables
         if self.lora is not None and own is None:
             if source is None:
-                key = jax.random.key(self.trainer.key)
-                # One program, not each operation's (row 8732).
-                base = drawn_once(lambda _, draw: model.init(draw, jnp.zeros((1, tokens.seq_len), jnp.int32)),
-                                  None, key, WHOLE)
-                adapter = self.lora.apply(model, base, key=jax.random.fold_in(key, 1))
+                base, key = self.trainer.adapter_draw(
+                    lambda _, draw: model.init(draw, jnp.zeros((1, tokens.seq_len), jnp.int32)))
+                adapter = self.lora.apply(model, base, key=key)
                 model, variables = adapter.model, adapter.variables
             else:
                 source = source.adapt(self.lora, key=self.trainer.key)

@@ -561,6 +561,22 @@ class TrainerConfig:
                     return PackedLayout(model if name is None else part(model, name))
         return PackedLayout() if SOURCE_SHAPES.get() else True
 
+    def adapter_draw(self, initialize, held=None):
+        """A fresh adapter's base and factor key. Pass held towers through the
+        draw as arguments so tracing the source never embeds their values."""
+        import jax
+
+        from dew.nn.sharding import abstract
+        from dew.objectives.drawn import WHOLE, drawn_once, fresh_draw
+
+        def draw(tree, key):
+            return initialize(tree, key), jax.random.fold_in(key, 1)
+
+        if SOURCE_SHAPES.get():
+            with fresh_draw():
+                return abstract(lambda tree: draw(tree, jax.random.key(self.key)), held)
+        return drawn_once(draw, held, jax.random.key(self.key), WHOLE)
+
     def source_placement(self, *, frozen: bool) -> SourcePlacement:
         """Where a run that starts from a source (`Pretrained.load`) reads it: the load's keywords,
         `frozen` where the run keeps the source as it is (an adapter trained over it). Preparing an

@@ -302,19 +302,22 @@ class LoRA:
         targets: dict[Path, Target] = {}
         leaves: dict = {}
         experts = _bound_experts(bound, variables)
-        keys = jax.random.split(request_key(key), len(bound))
-        for name, factor_key in zip(sorted(bound), keys, strict=True):
+        # A layout-only source has no factor values to draw. A real
+        # start still assigns keys in source-name order, including aliases.
+        shaped = any(isinstance(x, jax.ShapeDtypeStruct) for x in jax.tree.leaves(source))
+        keys = None if shaped else jax.random.split(request_key(key), len(bound))
+        for position, name in enumerate(sorted(bound)):
             held = experts.get(bound[name].paths[0][:-1])
             factors = _factors(name, bound[name], variables, self.rank, held)
             if factors.module in targets:
                 # Another expert's name of a bank whose factor pair one draw makes, at its first name's key.
                 continue
-            shape_a, shape_b = factors.shapes(self.rank)
             targets[factors.module] = Target(self.rank, scaling, held)
-            _insert_factors(leaves, factors.module,
-                            (INIT_A_EXPERTS if factors.experts else INIT_A)(factor_key, shape_a,
-                                                                            FACTOR_DTYPE),
-                            INIT_B(factor_key, shape_b, FACTOR_DTYPE))
+            initializers = (INIT_A_EXPERTS if factors.experts else INIT_A, INIT_B)
+            for factor, shape, initialize in zip(FACTORS, factors.shapes(self.rank), initializers, strict=True):
+                value = (jax.ShapeDtypeStruct(shape, FACTOR_DTYPE) if keys is None else
+                         initialize(keys[position], shape, FACTOR_DTYPE))
+                _insert(leaves, (*factors.module, factor), value)
         bases = {} if base is None else dict.fromkeys(_components(bound) or {""}, base)
         trained = _trained(layouts or _own_layouts(variables), self.trained, variables)
         return Adapter.bound(model, overlay(source, leaves), targets, self.rslora, self.dropout, bound,
