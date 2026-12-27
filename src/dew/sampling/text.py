@@ -1152,8 +1152,9 @@ def _validated(model: nn.Module, ids: np.ndarray, fields: dict[str, np.ndarray],
     Already resident conditioning stays on its devices."""
     valid = check_inputs(model, ids, fields, max_new_tokens, sampling, n)
     token_fields = with_validity(fields, None if valid.all() else valid)
-    prepared = ModelInputs(*jax.tree.map(np.asarray, (ids.astype(np.int32, copy=False), token_fields)),
-                           conditioning=conditioning)
+    prepared = ModelInputs(*jax.tree.map(
+        lambda value: value if isinstance(value, jax.Array) else np.asarray(value),
+        (ids.astype(np.int32, copy=False), token_fields, conditioning)))
     prepared.validate()
     return prepared
 
