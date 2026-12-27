@@ -560,14 +560,6 @@ class GRPOObjective(TokenScorer):
         The policy's log-probabilities are recomputed from the rollout's own
         ids, so every term uses the tokens that were actually sampled.
         """
-        # A compiled step checks this same verdict against its committed
-        # clock outside the gradient. Keep the staged loss free of effects.
-        if (valid := self.admit_at(batch, step.updates)) is not None:
-            from jax.core import Tracer
-            from jax.experimental import checkify
-
-            check = checkify.debug_check if isinstance(valid, Tracer) else checkify.check
-            check(valid, "empty teacher support before its decay")
         terms = self._terms(variables, batch, qk_stats=step.qk_stats, watched=step.watched is not None,
                             progress=self.progress(step), amax=step.amax)
         mask = terms.mask
@@ -634,6 +626,21 @@ class GRPOObjective(TokenScorer):
                                                                     importance)
                 metrics.update({"oprd": Ratio(distilled, mass), **distillation})
                 objective = Ratio(objective.total + weight * distilled, mass)
+            elif (valid := self.admit_at(batch, step.updates)) is not None:
+                from jax.core import Tracer
+                from jax.experimental import checkify
+
+                check = checkify.debug_check if isinstance(valid, Tracer) else checkify.check
+                check(valid, "empty teacher support before its decay")
+
+                # A plain jit drops diagnostics. Even when every sequence
+                # was rejected, propagate invalidity through the unmasked
+                # policy so its derivative cannot look like a valid update.
+                def invalid(scores):
+                    return jnp.sum(scores, dtype=objective.total.dtype) * jnp.nan
+
+                total = jax.lax.cond(valid, lambda _: objective.total, invalid, terms.policy)
+                objective = Ratio(total, jnp.where(valid | (mass > 0), mass, 1))
         statistics, effects = objective, None
         if self.balance is not None:
             # The router positions that count are the response tokens the policy's forward reads: a token's

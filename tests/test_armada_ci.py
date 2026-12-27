@@ -886,7 +886,8 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     interpreter(tmp_path, "3.14")
     names = [f"tests/{name}" for name in files]
     out = tmp_path / "verdict.json"
-    monkeypatch.setenv("PYTEST_ADDOPTS", "-s")
+    # Keep module output visible through this checkout's own pytest configuration.
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = -s\n")
     ci.collect("3.14", names, out, 120.0)
     rows = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
     assert {name: row["exitCode"] for name, row in rows.items()} == {
@@ -905,7 +906,6 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     assert all(row["ynn_switched"] == [] for row in rows.values())
     _, raw_done = ci.collection.collected("3.14", names, 120.0, tolerant=True)
     assert "ERROR collecting tests/test_fine.py" in raw_done.stdout.splitlines()
-    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
 
     selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
     assert selection.errors == ["tests/test_broken.py"]
