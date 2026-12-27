@@ -55,7 +55,9 @@ def split(sides: tuple[Side, ...], hook: str,
             raise ValueError(f"a side operand's axis held whole ({WHOLE_AXIS!r}) is an epilogue's leading "
                              f"one, beside no groups, runs or dimension of one, not {hook} axes {axes}")
         named = [launch_axis(axis, hook) for axis in axes if axis not in (None, GROUPS, RUNS, WHOLE_AXIS)]
-        if (len(axes) != array.ndim or not named or any(axis not in LAUNCH_AXES[hook] for axis in named)
+        scalar_broadcast = axes == (None,) and array.shape == (1,)
+        if (len(axes) != array.ndim or (not named and not scalar_broadcast)
+                or any(axis not in LAUNCH_AXES[hook] for axis in named)
                 or any(extent != 1 for axis, extent in zip(axes, array.shape, strict=True) if axis is None)):
             raise ValueError(f"a {hook} side operand of shape {array.shape} does not take axes {axes}: one "
                              f"per dimension, each one of {LAUNCH_AXES[hook]}, {GROUPS!r} beside one, or "
@@ -117,9 +119,82 @@ def launchable(arrays: tuple, axes_of: tuple) -> tuple[tuple, tuple, tuple]:
                 if isinstance(array, jax.ShapeDtypeStruct) else array.reshape(rows, runs * columns))
         expanded.extend((flat, ('rows', side_axes_of.run_axis(run, runs))) for run in range(runs))
     positions = tuple(tuple(i for i, axis in enumerate(axes) if axis is None) for _, axes in expanded)
-    squeezed = tuple(_squeezed(array, where) for (array, _), where in zip(expanded, positions, strict=True))
     named = tuple(tuple(axis for axis in axes if axis is not None) for _, axes in expanded)
+    squeezed = tuple(
+        _squeezed(array, where if kept else ())
+        for (array, _), where, kept in zip(expanded, positions, named, strict=True)
+    )
     return squeezed, named, positions if any(positions) else ()
+
+
+def _side_avals(arrays: tuple, axes_of: tuple, rows_n: int) -> list:
+    """Abstract shapes matching what `rows()` hands a hook for its explicit side operands."""
+    out: list = []
+    for array, axes in zip(arrays, axes_of, strict=True):
+        shape = list(array.shape)
+        for at, axis in enumerate(axes):
+            if (span := side_axes_of.blocks_of(axis)) is not None:
+                shape[at] *= span
+        if GROUPS in axes:
+            shape[axes.index(GROUPS)] = rows_n
+        if RUNS in axes:
+            at = axes.index(RUNS)
+            sub = tuple(d for i, d in enumerate(shape) if i != at)
+            out.extend(jax.ShapeDtypeStruct(sub, array.dtype) for _ in range(shape[at]))
+        elif WHOLE_AXIS in axes:
+            at = axes.index(WHOLE_AXIS)
+            sub = tuple(d for i, d in enumerate(shape) if i != at)
+            out.append(tuple(jax.ShapeDtypeStruct(sub, array.dtype) for _ in range(shape[at])))
+        else:
+            out.append(jax.ShapeDtypeStruct(tuple(shape), array.dtype))
+    return out
+
+
+def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
+                  tile_shape: tuple[int, int], lanes: int, tile_dtype) -> tuple:
+    """Lift dynamic/device array captures from a GEMM hook callable into explicit typed `Side` operands
+    through `dew._rime.hooks.lift_captures` before `derivatives.bind` so neither `_stated` nor Rime ever
+    copies captured device arrays to host."""
+    import dataclasses
+
+    from dew._rime import hooks as rime_hooks
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels._gemm.hooks import (
+        ColumnLocal,
+        Formed,
+        Parted,
+        Residualized,
+        StatedEpilogue,
+        StatedPrologue,
+    )
+
+    if fn is None or isinstance(fn, Parted | Formed | Residualized | tuning.Prepared):
+        return fn, arrays, axes_of
+    if isinstance(fn, ColumnLocal):
+        inner = fn.hook
+    elif isinstance(fn, StatedEpilogue | StatedPrologue):
+        inner = fn.fn
+    else:
+        inner = fn
+    in_avals = [jax.ShapeDtypeStruct(tile_shape, jnp.dtype(tile_dtype))] * lanes
+    in_avals.extend(_side_avals(arrays, axes_of, tile_shape[0]))
+    lifted = rime_hooks.lift_captures(inner, in_avals, tile_axes=LAUNCH_AXES[hook])
+    if not lifted.operands or any(layout is None for layout in lifted.layouts):
+        return fn, arrays, axes_of
+    extra_arrays: list = []
+    extra_axes: list[tuple[str | None, ...]] = []
+    for operand, layout in zip(lifted.operands, lifted.layouts, strict=True):
+        assert layout is not None
+        target_shape, side_axes = layout
+        extra_arrays.append(operand if operand.shape == target_shape else operand.reshape(target_shape))
+        extra_axes.append(side_axes)
+    if isinstance(fn, ColumnLocal):
+        wrapped: Callable = dataclasses.replace(fn, hook=lifted.fn)
+    elif isinstance(fn, StatedEpilogue | StatedPrologue):
+        wrapped = dataclasses.replace(fn, fn=lifted.fn)
+    else:
+        wrapped = lifted.fn
+    return wrapped, (*arrays, *extra_arrays), (*axes_of, *extra_axes)
 
 
 def _squeezed(array, where: tuple[int, ...]):
