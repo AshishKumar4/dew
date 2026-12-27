@@ -454,6 +454,24 @@ def _composites(program, *, include_decode=False) -> list[dict]:
     return launches
 
 
+@pytest.mark.parametrize("target, length, width", [
+    ("sm103", 64, 64), ("sm100", 64, 128), ("sm103", 64, 256), ("sm100", 256, 64),
+])
+def test_a_one_token_window_compiles_the_attention_pullback(target, length, width, with_deterministic_ops):
+    """A single visible key exercises the short key walk in both deterministic passes."""
+    from kernel_compile import lowered_for
+
+    from dew.telemetry.instrumentation import declined_launches
+
+    call = functools.partial(attention.scaled_dot_product_attention, implementation="rime",
+                             causal=True, sliding_window=1)
+    operand = jax.ShapeDtypeStruct((1, length, 2, width), jnp.bfloat16)
+    with generation.routes() as routes:
+        compiled = lowered_for(with_gradients(call), (operand,) * 4, target).compile()
+    assert any(r.choice == generation.Choice.ATTENTION and r.kernel == "rime" for r in routes), routes
+    assert not declined_launches(compiled)
+
+
 def test_one_visible_key_can_still_have_a_score_gradient():
     """Only a single-key softmax differentiated through its output alone has a constant weight."""
     from dew.nn import attention_rime
