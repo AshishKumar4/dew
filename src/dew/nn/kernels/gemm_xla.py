@@ -213,7 +213,7 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     if not call.dense:
         # A row past the routed ones multiplies nothing. A dense call routes every row, and its mask
         # was a select XLA kept, the rows read and written again before the product.
-        from ..sharding import select_placed
+        from ..contracted import select_placed
 
         lhs = select_placed(routed_rows(group_sizes, lhs.shape[0])[:, None], lhs)
     compute, precision, stored = call.compute, call.precision, (epilogue_arrays, call.epilogue_axes)

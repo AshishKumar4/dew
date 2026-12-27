@@ -34,7 +34,8 @@ from ..precision import (
     scaled_partial,
     stated_algorithm,
 )
-from ..sharding import explicit_spec, kept_partial, partial_contraction, without_reduced
+from ..contracted import kept_partial, partial_contraction, without_reduced
+from ..sharding import explicit_spec
 from . import generation, targets
 
 
@@ -197,7 +198,7 @@ def xla_contracted_dot(
     operands under forced `grouped_matmul="xla"`, or keeps some of them partial and sums the others, runs
     the local dot inside `shard_map` with its non-manual output placement and emits `jax.lax.psum` outside
     `rime.xla_passthrough`, so post51 preserves composite identity on the local dot
-    (`sharding.partial_contraction`)."""
+    (`contracted.partial_contraction`)."""
     from dew.mesh import contracted_placement, summed_over
 
     from . import selection
@@ -367,7 +368,7 @@ def contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, *
     16-bit operands at HIGHEST, row 7064), summed as `precision.ragged` sums it (`summed_wide` a CPU's wide
     sum where its arithmetic takes one). When Explicit axes split axis 0 (`rows`) on both operands and
     `unreduced` or `placed`'s own unreduced axes ask to keep any of those axes partial
-    (`sharding.partial_contraction`), clips `group_sizes` to each shard's contiguous row
+    (`contracted.partial_contraction`), clips `group_sizes` to each shard's contiguous row
     interval inside `shard_map`, sums only non-kept row axes, and returns the partial `[G, m, n]`."""
     from dew.mesh import align_contracted_pair, kept_axes, summed_over
 

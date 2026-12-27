@@ -11,7 +11,8 @@ import jax
 import numpy as np
 from jax import lax, numpy as jnp
 
-from dew.nn.sharding import as_cotangent_placement, explicit_spec
+from dew.nn.contracted import as_cotangent_placement
+from dew.nn.sharding import explicit_spec
 
 
 @functools.partial(jax.tree_util.register_dataclass, data_fields=['table'], meta_fields=['slots', 'in_range'])
