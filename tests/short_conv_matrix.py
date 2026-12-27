@@ -13,7 +13,7 @@ import functools
 import jax
 import jax.numpy as jnp
 from fla_gdn_support import CONV_SHAPES
-from kernel_matrix import AXES, matrix_cell
+from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import assert_as_exact
 from test_short_conv import documents, run, training_draw, truth
 
@@ -85,7 +85,7 @@ def _taken(case: tuple[tuple[str, str], ...]) -> bool:
             jax.eval_shape(_step(named, KERNEL), *_drawn(named)(0))
         except KernelRefused:
             return False
-    return any(route.kernel == KERNEL for route in found)
+    return any(route.choice == short_conv.CONV.choice and route.kernel == KERNEL for route in found)
 
 
 def supported(case: dict[str, str]) -> bool:
@@ -130,7 +130,7 @@ def a_short_convs_training_step_is_on_par(case: tuple[str, ...]) -> None:
         assert_as_exact(_step(named, KERNEL), _step(named, "xla"), _drawn(named), "-".join(case),
                         seeds=TRAINING_SEEDS[named["model"], named["dtype"], named["documents"] == "packed"],
                         truth_fn=functools.partial(_row_truth, parts))
-    assert {route.choice for route in found} <= CHOICES
+    ran_alone(found, (short_conv.CONV.choice, KERNEL), CHOICES, kept=())
 
 
 def per_shard(choice: str, kernel: str) -> dict:

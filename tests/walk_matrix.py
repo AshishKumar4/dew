@@ -12,7 +12,7 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
-from kernel_matrix import AXES, matrix_cell
+from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import diagonal, generation, rwkv4
@@ -146,7 +146,7 @@ def _taken(case: tuple[tuple[str, str], ...]) -> bool:
             jax.eval_shape(_step(named["op"], KERNEL[named["op"]]), *_drawn(named)(0))
         except KernelRefused:
             return False
-    return any(route.kernel == KERNEL[named["op"]] for route in found)
+    return any(route.choice == named["op"] and route.kernel == KERNEL[named["op"]] for route in found)
 
 
 def supported(case: dict[str, str]) -> bool:
@@ -172,8 +172,9 @@ def a_channel_walks_training_step_is_on_par(case: tuple[str, ...]) -> None:
     time in float64 the truth): its outputs and final state and every operand's gradient. Its routes are its
     family's (`CHOICES`)."""
     named = dict(zip(AXES["channel_walk"], case, strict=True))
+    op = named["op"]
     with generation.routes() as found:
-        assert_as_exact(_step(named["op"], KERNEL[named["op"]]), _step(named["op"], "xla"), _drawn(named),
-                        "-".join(case),
-                        seeds=SEEDS, truth_fn=jax.jit(differentiated(TRUTHS[named["op"]])))
-    assert {route.choice for route in found} <= CHOICES
+        assert_as_exact(_step(op, KERNEL[op]), _step(op, "xla"), _drawn(named), "-".join(case),
+                        seeds=SEEDS, truth_fn=jax.jit(differentiated(TRUTHS[op])))
+    # The portable diagonal scan uses a width-one gated delta rule on XLA.
+    ran_alone(found, (op, KERNEL[op]), {op})
