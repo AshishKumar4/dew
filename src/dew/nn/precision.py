@@ -133,7 +133,6 @@ __all__ = [
     "running_total",
     "scaled",
     "scaled_logits",
-    "scaled_partial",
     "span_means",
     "spread",
     "sqrt_or_zero",
@@ -1797,11 +1796,6 @@ def twice_scaled_operands(product: jax.Array, first: jax.Array,
     # scale also belongs here when the reversed order would multiply infinity by zero.
     join = ~normal(once) & (product != 0) & (normal(scales) | (first == 0))
     return jnp.where(join, product, once), jnp.where(join, scales, jnp.where(keep, second, first))
-
-
-def scaled_partial(partial: jax.Array, row: jax.Array, column: jax.Array) -> jax.Array:
-    """Apply each row and column scale to the step's partial, as in a tensor-scaled epilogue."""
-    return twice_scaled(partial, row, column)
 
 
 @_protected

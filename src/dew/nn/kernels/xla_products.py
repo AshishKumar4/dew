@@ -32,8 +32,8 @@ from ..precision import (
     fp32_sum,
     ragged,
     rounded_operand,
-    scaled_partial,
     stated_algorithm,
+    twice_scaled,
 )
 from ..sharding import explicit_spec
 from . import generation, targets
@@ -497,9 +497,9 @@ def step_scaled(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, ro
 
     def added(index, partial, owner, total, aligned):
         columns = aligned(jnp.repeat(column_scales[:, index][owner], width // scaled, axis=1))
-        # Each scale in the order that keeps the intermediate normal (`scaled_partial`, ledger 2715).
-        return total + scaled_partial(partial, row_scales[index][:, None].astype(jnp.float32),
-                                      columns.astype(jnp.float32))
+        # Each scale in the order that keeps the intermediate normal (`twice_scaled`, ledger 2715).
+        return total + twice_scaled(partial, row_scales[index][:, None].astype(jnp.float32),
+                                    columns.astype(jnp.float32))
 
     def start(zeros):
         return zeros

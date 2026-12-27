@@ -26,7 +26,7 @@ def _every_block(code: float) -> np.ndarray:
 def _edge_product(row_codes, column_codes, scales: tuple[float, float], dtype, interpret_on_cpu: bool
                   ) -> np.ndarray:
     """The blockwise FP8 product through the template, named by its routes: an XLA fallback scaling each
-    partial in `precision.scaled_partial`'s orders reads the same exact value of no kernel (row 13292)."""
+    partial in `precision.twice_scaled`'s orders reads the same exact value of no kernel (row 13292)."""
     blocks = blockwise_matrix.DEPTH // 128
     rows = np.broadcast_to(np.asarray(row_codes, np.float32), (blockwise_matrix.ROWS, blockwise_matrix.DEPTH))
     matrices = np.broadcast_to(np.asarray(column_codes, np.float32),
@@ -54,12 +54,12 @@ E5M2_EDGES = {
                   ((2.0 ** 23 + 3) * 2.0 ** 25, 9942050.0 * 2.0 ** 25)),
 }
 """An E5M2 step whose scaled partial is fp32's largest (row 13291) with the row scale first,
-`precision.scaled_partial`'s order; multiplying the scales first rounds past the overflow midpoint."""
+`precision.twice_scaled`'s order; multiplying the scales first rounds past the overflow midpoint."""
 
 
 def _e5m2_edge(edge: str) -> tuple[np.ndarray, np.ndarray, tuple[float, float], np.float32]:
     """`E5M2_EDGES[edge]`'s codes as rows of `blockwise_matrix.DEPTH` (every code past them zero), its scales,
-    and its one scaled partial, fp32's largest (the portable arm's, `precision.scaled_partial`'s)."""
+    and its one scaled partial, fp32's largest (the portable arm's, `precision.twice_scaled`'s)."""
     leading, columns, scales = E5M2_EDGES[edge]
     rows, matrix = np.zeros(blockwise_matrix.DEPTH, np.float32), np.zeros(blockwise_matrix.DEPTH, np.float32)
     rows[:len(leading)], matrix[:len(columns)] = leading, columns
