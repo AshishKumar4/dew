@@ -301,13 +301,12 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
     """An SSD shape's inputs, routed call, hand kernels, refusals and cotangents (`jax_parts`)."""
     import jax.numpy as jnp
 
-    from dew.nn.kernels import mamba_ssd
+    from dew.nn.kernels import generation
     from dew.nn.kernels.recurrence_chunk import SCAN, Chunk, chunk, scan_case
     from dew.nn.mixers.mamba2 import SSD
 
     x, B, C = (given[key].astype(jnp.bfloat16) for key in ('x', 'B', 'C'))
     inputs = (x, given['dt'], given['A'], B, C, given['D'])
-    state = jnp.zeros((shape.batch, shape.value_heads, shape.value_width, shape.key_width))
 
     def routed(x, dt, A, B, C, D):
         # The output in x's dtype, as the Mamba-2 layer (`mamba2._ssd`) and mamba_ssm's kernels return it.
@@ -315,12 +314,10 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
                            dtype=x.dtype)
         return out, jnp.swapaxes(final, -1, -2)
 
-    def hand(x, dt, A, B, C, D):
-        # The port's fp32 output rounded to x's dtype, the layer's boundary on its route (`SCAN` skips
-        # non-CUDA targets through `refusals` below).
-        interpret = False
-        out, final = mamba_ssd.ssd_scan(x, dt, A, B, C, D, state, None, shape.chunk, interpret)
-        return out.astype(x.dtype), final
+    def hand(*args):
+        # Use the same placement, padding, precision and output slicing as the layer.
+        with generation.chosen(ssd='pallas'):
+            return routed(*args)
 
     # What the kernels take, whatever this GPU's row prefers, the call on one device (its `shard` the whole
     # call's: rows, tokens, the keys' width, and the key heads beside the values' heads and width).

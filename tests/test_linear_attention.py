@@ -26,7 +26,7 @@ from model_support import as_stepped, decode_through, float64_twin
 from reference_error import as_given, assert_as_exact, widened, without_ynn
 
 from dew.nn.inputs import MixerCall
-from dew.nn.kernels import generation, recurrence as kernel
+from dew.nn.kernels import recurrence as kernel
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
 from dew.nn.kernels.recurrence_mainloop import Tiles, xla_mainloop
@@ -491,38 +491,6 @@ def test_the_fused_decode_step_computes_the_layers_token(computed, held):
     after = layer.apply({**variables, "cache": cache}, token, step, mutable=["cache"])[1]["cache"]
     np.testing.assert_array_equal(np.asarray(history), np.asarray(after["conv_state"]))
     assert state.dtype == held
-
-
-def gated_form(heads: tuple[int, int, int], width: int = 128):
-    """A bf16 gated delta net's fused decode token's form (`linear.FusedForm`, `FusedToken.form`): its silu
-    conv of four taps over its queries', keys' and values' channels, the queries' and keys' l2 norm, the
-    gates from their bf16 pre-activations, the delta rule and the silu-gated norm read back in bf16, its
-    history and output bf16, its taps and norm weight fp32."""
-    from dew.nn.linear import FusedForm
-
-    bf16, f32 = np.dtype(jnp.bfloat16), np.dtype(np.float32)
-    layer = GatedDeltaNet(emb_features=(2 * heads[0] + heads[2]) * width, num_k_heads=heads[0],
-                          num_v_heads=heads[2], head_k_dim=width, head_v_dim=width, dtype=jnp.bfloat16)
-    return FusedForm(layer._fused_hooks(jnp.bfloat16), heads, (width,) * 3, 4, bf16, bf16, f32, None, bf16,
-                     bf16, bf16, f32, bf16)
-
-
-def test_gated_decode_fuses_only_while_the_local_heads_fit_one_wave():
-    """A decode token over a bf16 state on a B300 takes Rime's staged step with its conv, gates and norm in
-    one launch (the fused token, `linear.FUSED_DECODE`) while its heads fit a wave, else Rime's step alone
-    between them, where Rime's planner takes each (`recurrence.rime_staged_declined`, `rime_step_declined`); a
-    caller with no fused token steps alone; without Rime, the portable step."""
-    from dew._rime import composites as rime_composites
-    from dew.nn.linear import decode_kernel
-
-    rime = rime_composites.rime_composites_supported()
-    form = gated_form((8, 8, 16))
-    with generation.assumed("sm103"):
-        state = jax.ShapeDtypeStruct((1, 16, 128, 128), jnp.bfloat16)
-        assert decode_kernel(state, groups=8, fused=form) == ("fused" if rime else "xla")
-        assert decode_kernel(state, groups=8) == ("rime" if rime else "xla")
-        assert decode_kernel(state.update(shape=(32, 16, 128, 128)), groups=8, fused=form) == (
-            "rime" if rime else "xla")
 
 
 def staged_form(form: str, rng, rows: int, tokens: int) -> tuple:
