@@ -46,10 +46,8 @@ AT_RUN = "a training run's behavior on this GPU, its steps steering what it comp
 
 
 @attending("xla")
-@pytest.mark.generations("sm90", beside=True)
 def test_a_runs_training_reads_this_gpu(tmp_path_factory):
-    """Every training cell above on this GPU (`gpu_flow.run_cells`), each run as the suite runs a test
-    (`gpu_flow.isolated`), each one's failure kept and all raised together."""
+    """Training properties common to every GPU, each with its own data, cache and records."""
     in_own = isolated(tmp_path_factory)
 
     saved, handed, split, clocked, watched, untuned = (
@@ -116,11 +114,17 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
         Cell("a staged commit holds two layers of host-resident moments at once",
              in_own(staging.a_staged_commit_holds_two_layers_of_host_resident_moments_at_once, "staged"),
              at_run=AT_RUN),
-        # A fast form is a fast kernel on sm90 alone: on sm80 the default route computes IEEE fp32.
-        Cell("the attention forms a run names reach its step",
-             in_own(option_witness.the_attention_forms_a_run_names_reach_its_step, "forms"),
-             generation="sm90", at_run=AT_RUN),
     ])
+
+
+@attending("xla")
+@pytest.mark.generations("sm90")
+@pytest.mark.compiles_at_run(reason=AT_RUN)
+def test_the_attention_forms_a_run_names_reach_its_step(tmp_path):
+    """Hopper distinguishes the two attention forms on the default route."""
+    run_cells([Cell("the attention forms a run names reach its step",
+                    lambda: option_witness.the_attention_forms_a_run_names_reach_its_step(tmp_path),
+                    generation="sm90", at_run=AT_RUN)])
 
 
 @kernel_matrix.on_its_gpus("narrow_copies")
