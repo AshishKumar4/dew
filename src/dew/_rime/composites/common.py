@@ -130,28 +130,35 @@ class Launch:
 
 def launch(run: Callable, *operands, **attrs) -> Launch:
     """`run(*operands, **attrs)`'s launches as Rime's planner is asked of them (`Launch`), each array operand
-    (a tracer, an abstract value) at its shape and dtype alone: a dispatch launches a shard's whole rows each
-    (a rows family's map), whose launches a planner reads at their rows' widths and dtypes, so they are
-    planned unplaced, never traced under a mesh's placement of the call's (an Explicit axis splitting its
-    rows, which a launch's flattening of them cannot keep)."""
-    def unplaced(operand):
-        return (jax.ShapeDtypeStruct(operand.shape, operand.dtype)
-                if isinstance(operand, (*_ARRAYS, jax.ShapeDtypeStruct)) else operand)
+    (a tracer, an abstract value) at its shape, dtype and weak type alone (`_unplaced`): a dispatch launches
+    a shard's whole rows each (a rows family's map), whose launches a planner reads at their rows' widths
+    and dtypes, so they are planned unplaced, never traced under a mesh's placement of the call's (an
+    Explicit axis splitting its rows, which a launch's flattening of them cannot keep)."""
+    return Launch(run, tuple(_unplaced(jax.typeof(operand) if isinstance(operand, _ARRAYS) else operand)
+                             for operand in operands), tuple(sorted(attrs.items())))
 
-    return Launch(run, tuple(unplaced(operand) for operand in operands), tuple(sorted(attrs.items())))
+
+def _unplaced(operand):
+    """An abstract value (`_ABSTRACT`: a struct, a tracer's aval) as Rime's planner is asked of it, a struct
+    at its shape, dtype and weak type alone; any other operand as it is."""
+    if isinstance(operand, _ABSTRACT):
+        return jax.ShapeDtypeStruct(operand.shape, operand.dtype, weak_type=operand.weak_type)
+    return operand
 
 
 def verdict(sm: str, asked, launch: Callable, *operands) -> str | None:
     """Why Rime's planner declines on `sm` the composites `launch` makes at `operands` (`declined`), None
     where it takes them: one trace of a call's launches for every call alike in a process (a model's layers
-    of one shape, its forward and its dispatch's own route; row 20216), by its key (`verdict_key`: `sm`, the
-    context a trace reads, `asked` and the operands' types), held beside the facts its trace read
-    (`_facts.recording`, a quantized model's rule at the layer among them), so it is taken again only where
-    each answers as it did (`_facts.still`, row 20275), and those facts read again where it is
-    (`_facts.replay`). The probe's routes are its own (`generation.routes(alone=True)`): its decisions (a
-    prologue's norm) no caller runs. The one cache of the planner's verdicts (row 20276)."""
+    of one shape, its forward and its dispatch's own route), by its key (`verdict_key`: `sm`, the context a
+    trace reads, `asked` and the operands' types, each abstract one probed as it is keyed, unplaced:
+    `_unplaced`), held beside the facts its trace read (`_facts.recording`, a quantized model's rule at the
+    layer among them), so it is taken again only where each answers as it did (`_facts.still`), and those
+    facts read again where it is (`_facts.replay`). The probe's routes are its own
+    (`generation.routes(alone=True)`): its decisions (a prologue's norm) no caller runs. The one cache of the
+    planner's verdicts."""
     from dew.nn.kernels import generation
 
+    operands = jax.tree.map(_unplaced, operands)
     place, held = verdict_key(sm, (asked, operands))
     for reason, reads, _ in _VERDICTS.get(place, ()):
         if _facts.still(reads):
@@ -496,7 +503,7 @@ def _first_split(whole: jax.Array, splits: int, axis: int, empty: float = 0.0) -
     """`whole` in f32 as the first of `splits` along a new `axis`, `empty` in the others: a split launch's
     partials, where its meaning computes them all in one. Chosen by the split's index, neither padded nor
     scattered: on a mesh, XLA inlines a composite that holds a pad as arithmetic of its own, and launches
-    nothing (row 20153)."""
+    nothing."""
     laid = jnp.expand_dims(whole.astype(jnp.float32), axis)
     first = jnp.arange(splits).reshape([splits if at == axis else 1 for at in range(laid.ndim)]) == 0
     return jnp.where(first, laid, jnp.float32(empty))
