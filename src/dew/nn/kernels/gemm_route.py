@@ -62,7 +62,7 @@ as its operands are, no array made (a compile-only GPU's client makes none: a co
 priced a dense launch)."""
 
 
-def _rime_route(case: grouped_matmul.GroupedCase) -> generation.Route | Literal[False]:
+def rime_route(case: grouped_matmul.GroupedCase) -> generation.Route | Literal[False]:
     """The route `grouped_matmul.GROUPED` selects Rime's GEMMs for the call as `case` states it
     (`_gemm_call`'s, `tgmm_call`'s: products in one launch, kernel gradients side by side) by, decided and
     reported nowhere (`selection.decided`: the dispatch that runs it publishes it), else False: XLA's program,
@@ -438,7 +438,7 @@ def stores_consumer(rows, matrix, epilogue, after, outputs, *, precision, interp
         with _cache.trial():
             case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options,
                          stages=(stage.choice,))
-            return bool(_rime_route(case))
+            return bool(rime_route(case))
     plain = (epilogue.fn, sides, axes)
     found = _launched(rows, bank, None, after, sides, ((rows.dtype,), outputs), (rows.dtype,), options,
                       side_axes=axes, plain=plain)
@@ -575,7 +575,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
             beside=tuple(each.astype(compute) for each in cotangents[1:]))
         case = grouped_matmul.grouped_case(*call, product=product,
                                            whole=launched_whole(lhs, sizes, table, *cotangents))
-        route = _rime_route(case)
+        route = rime_route(case)
         launched = route and grouped_matmul.case_launch(case, selected=route)
         if callable(launched) and not _UNBUILT.get():
             return tuple(launched())

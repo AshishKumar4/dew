@@ -545,7 +545,12 @@ def test_an_nvfp4_banks_route_reads_the_rows_each_of_its_experts_multiplies(each
     experts = 4
     bank, _ = nvfp4_bank(3, experts, 512, 128)
     whole = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,))
-    assert _routed_on_an_h100(each * experts, bank, jnp.full((experts,), each, jnp.int32), whole) == {kernel}
+    sizes = jnp.full((experts,), each, jnp.int32)
+    assert _routed_on_an_h100(each * experts, bank, sizes, whole) == {kernel}
+    if kernel == "xla":
+        # The ordinary product's Rime quote cannot price an explicitly portable product.
+        with generation.chosen(grouped_matmul="xla"):
+            assert _routed_on_an_h100(each * experts, bank, sizes, whole) == {"packed"}
 
 
 def _looped_temporaries(layers: int) -> int:

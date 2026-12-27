@@ -1025,7 +1025,7 @@ class PackedCase:
 
     def preferred(self) -> str:
         """Automatic NVFP4 also weighs forming the BF16 bank and multiplying by it."""
-        from dew.nn.kernels import grouped_matmul as grouped
+        from dew.nn.kernels import gemm_route, grouped_matmul as grouped
 
         if not self.whole:
             return 'xla'
@@ -1040,8 +1040,11 @@ class PackedCase:
                                 dense=self.dense, interpret=False)
         product = declared(jnp.bfloat16, jax.lax.Precision.DEFAULT, outputs=(jnp.float32,))
         case = grouped.grouped_case(*call, product=product, whole=self.whole)
-        ordinary = case.rime
-        if isinstance(ordinary, grouped.RimeLaunch) and ordinary.quote.seconds is not None:
+        # A forced ordinary XLA product or a named launch that cannot run has no Rime price.
+        if not gemm_route.rime_route(case):
+            return PACKED.name
+        ordinary = cast(grouped.RimeLaunch, case.rime)
+        if ordinary.quote.seconds is not None:
             decode = _decode_seconds(case.target, groups, words, scales, self.depth)
             if packed.seconds is None or ordinary.quote.seconds + decode < packed.seconds:
                 return 'xla'
