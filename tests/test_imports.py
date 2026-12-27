@@ -103,13 +103,13 @@ templates package's (`dew.nn.kernels.templates`): a leaf of facts loads none of 
 # The targets' facts are a leaf (`dew.nn.kernels.targets`): a derivation priced by them reads no device,
 # choice or report, so its code digest is the facts' and not the kernels' dispatch's (the derivation
 # store's, `dew._code`).
-FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
+FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation",
                                        *SHARED_KERNEL_MODULES, "dew.nn.kernels.tuning", "dew.nn.projections",
                                        "dew.nn.precision")}
 # Native Rust hardware facts and pricing (`dew._rime.facts`) stay JAX-free and independent of kernel
 # dispatch or templates; equation work and product modes (`dew._rime.op_work`) stay independent of the
 # counter, precision seams, division closures, and template emitters.
-FOREIGN |= {"dew._rime.facts": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
+FOREIGN |= {"dew._rime.facts": ("dew.nn.kernels.generation",
                                 *SHARED_KERNEL_MODULES, "dew.nn.kernels.tuning"),
             "dew._rime.op_work": ("dew.nn.kernels.generation",
                                   "dew.nn.division", "dew.nn.derivatives", "dew.nn.precision",

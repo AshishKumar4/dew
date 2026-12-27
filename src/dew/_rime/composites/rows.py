@@ -36,6 +36,8 @@ def _planned_norm_bwd_groups(sm: str, sm_count: int, smem_limit: int, rows: int,
         rows=rows, weight_period=weight_period,
         sm_count=sm_count, smem_per_block_optin=smem_limit,
     )
+    if not plan.get("admitted", True):
+        return weight_period
     persistent_ctas = plan["persistent_ctas"]
     assert isinstance(persistent_ctas, int) and persistent_ctas > 0, plan
     return persistent_ctas

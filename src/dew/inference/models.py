@@ -86,7 +86,7 @@ class SavedModel(SavedRunTask):
             raise TypeError(f"{objective.__name__} records {settings!r} as its task settings, not a "
                             "ModelSettings: it declares a task of its own")
         model = saved_model(run.record, dtype).build()
-        variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype)
+        variables = run.for_model(model, ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype)
         return cls(model, variables, saved_settings(run.record, settings), objective, run.precision,
                    run.kernels)
 

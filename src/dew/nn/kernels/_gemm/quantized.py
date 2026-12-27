@@ -158,8 +158,8 @@ def _scaled_sides(acc, sides, scale_axes):
 def nvfp4_finish(epilogue, scale_axes: tuple[int, ...]):
     """Scale the accumulator by the operands' tensor scales before applying the consumer. The
     same hook and side axes bind the preview on abstract codes and the executed product."""
-    from dew.nn.kernels.templates.gemm import sides as hook_sides
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, column_local
+    from dew.nn.kernels._gemm import sides as hook_sides
+    from dew.nn.kernels._gemm.hooks import ColumnLocal, column_local
 
     finish, tiles = hook_sides.finished(epilogue)
 

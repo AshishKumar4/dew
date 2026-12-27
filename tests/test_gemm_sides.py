@@ -108,7 +108,7 @@ def test_a_sharded_product_reads_the_live_side_at_its_logical_shape(whole):
     from generation_support import rime_routes
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+    from dew.nn.kernels._gemm.hooks import ColumnLocal
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,))
     rows = jnp.arange(256 * 128, dtype=jnp.int32).reshape(256, 128) % 7
@@ -286,7 +286,7 @@ def test_a_hook_reading_a_whole_side_and_its_whole_row_runs_as_its_program():
     and taking off each row's largest value (`_first_table_centred`), declaring nothing, on a B200 whose call
     names XLA's program: exactly the plain program's output, its scattered column sums and their pullback
     (row 18021)."""
-    from dew.nn.kernels.templates.gemm import hooks, quantized
+    from dew.nn.kernels._gemm import hooks, quantized
 
     draw = np.random.default_rng(18021)
     x = jnp.asarray(draw.integers(-2, 3, (256, 64)), jnp.bfloat16)

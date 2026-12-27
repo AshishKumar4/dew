@@ -239,19 +239,29 @@ class Executable:
     executable: bytes
     trees: tuple
     memory: CompiledMemory | None = None
+    device_ids: tuple[int, ...] | None = None
+    """Device IDs of a program using only part of the target, such as a local metric."""
 
     @functools.cached_property
     def digest(self) -> str:
         """Identity of the finished code, including XLA's selected algorithms."""
-        return _rime.blake3_domain_bytes("dew.ahead.executable.v1", self.executable)
+        digest = _rime.blake3_domain_bytes("dew.ahead.executable.v1", self.executable)
+        return options.placed(digest, self.device_ids)
 
     @staticmethod
-    def of(compiled: jax.stages.Compiled) -> Executable:
+    def of(compiled: jax.stages.Compiled, *, target: Sequence | None = None) -> Executable:
         """`compiled` serialized with its trees and its memory, as a file holds them (`filed`); refused
         (ValueError) where a tree holds what no file holds, so a file that would hold it is never written
         short."""
         executable, in_tree, out_tree = serialize_executable.serialize(compiled)
-        held = Executable(executable, (in_tree, out_tree), compiled_memory(compiled))
+        device_ids = None
+        if target is not None:
+            from dew.distributed.regions import in_order
+
+            shardings = jax.tree.leaves((compiled.input_shardings, compiled.output_shardings))
+            if shardings and shardings[0].num_devices < len(target):
+                device_ids = tuple(device.id for device in in_order(shardings[0]))
+        held = Executable(executable, (in_tree, out_tree), compiled_memory(compiled), device_ids)
         try:
             filed(held)
         except (TypeError, pickle.PicklingError) as refusal:
@@ -263,6 +273,8 @@ class Executable:
         `BuildTarget.held`) and admitted as a compiled one is (`dew.communicators.admit`), the installed
         Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`). Devices with no memory
         for it refuse it as they do one compiled (`compiling.OutOfDeviceMemory`)."""
+        if self.device_ids is not None:
+            devices = _program_devices(devices, self.device_ids)
         with measured("deserialized"):
             _wheel_targets_registered()
             in_tree, out_tree = self.trees
@@ -271,6 +283,14 @@ class Executable:
                     self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
         communicators.admit(loaded)
         return loaded
+
+
+def _program_devices(devices: Sequence, ids: Sequence[int]) -> list:
+    """Match the device identities JAX serialized with the program, in program order."""
+    held = {device.id: device for device in devices}
+    if missing := [number for number in ids if number not in held]:
+        raise ValueError(f"a program runs on devices {list(ids)}, and this process holds none of {missing}")
+    return [held[number] for number in ids]
 
 
 @functools.cache
@@ -1176,11 +1196,7 @@ class KeptProgram:
     def loaded(self, devices: Sequence) -> jax.stages.Compiled:
         """The executable, loaded onto those of `devices`, its file's target's own (`own_devices`), of the
         ids it was compiled for; refused, naming them, where `devices` hold none of an id."""
-        held = {device.id: device for device in devices}
-        if missing := [number for number in self.devices if number not in held]:
-            raise ValueError(f"a kept program runs on devices {list(self.devices)}, and this process holds "
-                             f"none of {missing}")
-        return self.executable.loaded([held[number] for number in self.devices])
+        return self.executable.loaded(_program_devices(devices, self.devices))
 
 
 class Keeping:
@@ -2239,7 +2255,8 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         built=dataclasses.replace(built, memory=need),
         refusals=refusals.refused_launches(), sampled=sampled, prepare=prepare,
         at_run=any(usage.at_run for usage in uses),
-        starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()},
+        starts={digest: Executable.of(executable, target=devices)
+                for digest, (executable, _) in starts.items()},
         pretrace_key=pretrace_key, copies=copies,
         probes=probes, calls=calls)
 
@@ -2454,10 +2471,14 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
     with _collected(programs, _arguments):
         if trainer.checkpoints is not None:
             saved_programs(trainer, returned)
+        returned = dataclasses.replace(returned, compute=None)
         if trainer._staging.stages == 1:
             # One stage's fit unstacks its returned state onto its stored layers (`Trainer.fit`, row 7322).
-            trainer._staging.stored(dataclasses.replace(returned, compute=None), consumed=True)
+            returned = trainer._staging.stored(returned, consumed=True)
     if plan is not None:
+        if plan.after_programs is not None:
+            with _collected(programs, _weights_among(trainer.objective._pipeline_weights(returned, None))):
+                plan.after_programs(returned)
         with _collected(programs, _weights_among(trainer.objective._pipeline_weights(placed, None))):
             trainer._evaluator().warmed_ahead(plan, placed, start.shardings,
                                               trainer._compiler.links(trainer.device_mesh))

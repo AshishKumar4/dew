@@ -548,8 +548,8 @@ def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None)
     operand-sharded `compile_only_gpus`, `jax.grad`, and `jax.vmap`), while non-CUDA platforms
     (`cpu`, `tpu`, `rocm`, `rime_cuda`), interpreted/`assumed` non-CUDA, `planned()`, and `_MEANING`
     traces lower the plain operation untouched."""
-    from jax._src import api_util, core
-    from jax._src.lax import lax as lax_internal
+    from jax._src import core
+    from jax._src.interpreters import partial_eval as pe
 
     from dew.nn.kernels import generation
 
@@ -557,7 +557,7 @@ def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None)
         return fn(*args)
     if generation.assumption() is not None and generation.lowering_capability() is None:
         return fn(*args)
-    flat_args, in_tree = jax.tree_util.tree_flatten(args)
+    flat_args, _ = jax.tree_util.tree_flatten(args)
     if not flat_args:
         return fn(*args)
     if not any(isinstance(x, core.Tracer) for x in flat_args) and generation.lowering_capability() is None:
@@ -570,12 +570,16 @@ def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None)
               *(aval.sharding.mesh for aval in in_avals if isinstance(aval, core.ShapedArray))]
     if any(mesh.shape[axis] > 1 for mesh in meshes for axis in mesh.auto_axes):
         return fn(*args)
-    debug_info = api_util.debug_info("xla_passthrough", fn, args, {})
-    closed_jaxpr, consts, out_tree = lax_internal._trace_composite_to_jaxpr(
-        fn, in_tree, in_avals, XLA_PASSTHROUGH, debug_info)
+    closed, out_shape = jax.make_jaxpr(fn, return_shape=True)(*args)
+    consts = closed.consts
+    const_avals = tuple(core.typeof(c) for c in consts)
+    if any(aval.sharding.mesh.shape[axis] > 1 for aval in const_avals
+           if isinstance(aval, core.ShapedArray) for axis in aval.sharding.mesh.auto_axes):
+        return fn(*args)
+    closed_jaxpr = type(closed)(pe.convert_constvars_jaxpr(closed.jaxpr), ())
     flat_consts_and_args = core.auto_insert_reshard(*consts, *flat_args)
     out_flat = _xla_passthrough_primitive().bind(*flat_consts_and_args, call_jaxpr=closed_jaxpr)
-    return jax.tree_util.tree_unflatten(out_tree, out_flat)
+    return jax.tree_util.tree_unflatten(jax.tree_util.tree_structure(out_shape), out_flat)
 
 
 def _logistic_f32(x: jax.Array) -> jax.Array:

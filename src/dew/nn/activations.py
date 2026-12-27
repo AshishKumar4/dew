@@ -302,7 +302,7 @@ def gated_hook(activation: str, limit: float | None = None) -> Callable[[jax.Arr
     the projections clamped by `limit` (`swiglu_clamped`), then `gated_product`'s arithmetic of
     `activation`'s gate ('swiglu', 'geglu', 'geglu_exact'), each rounding a cast pair (`cast_rounded`),
     declared column-local (`templates.gemm.hooks.ColumnLocal`)."""
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+    from dew.nn.kernels._gemm.hooks import ColumnLocal
 
     # Entrywise in its operands, so a GEMM reads its tile, or its derivative's, out a chunk of columns at a
     # time (`ColumnLocal`: the paired backward's pulled d_hidden, row 1958).
@@ -327,7 +327,7 @@ def rounded_gated(hook: Callable, dtype) -> Callable:
     (`dew.nn.gated_mlp.fused_products`, `dew.nn.moe.gated_experts`), declared column-local as `hook` is.
     Read out whole, the three outputs' registers put a paired launch's 128-column tile over an H100
     consumer's budget, so its launch took 64 columns, gathering its rows twice as often."""
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+    from dew.nn.kernels._gemm.hooks import ColumnLocal
 
     # Entrywise in its two accumulators, so a GEMM reads its tile out a chunk of columns at a time.
     return ColumnLocal(_RoundedPair(hook, jnp.dtype(dtype)), rows_local=True)

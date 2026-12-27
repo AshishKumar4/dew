@@ -38,6 +38,7 @@ from dew.data.dataset import (
 )
 from dew.data.ramp import RampedStream
 from dew.distributed.batches import Signature
+from dew.distributed.host import transfer, transferred
 from dew.distributed.placement import Layout, Placement, link_topology, placed_shapes
 from dew.mesh import STAGE_AXIS, LayoutRefused, batch_axes, bound_rules
 from dew.nn.kernels.options import Compiling, OuterProgram, Placements, compiling, owned_program
@@ -453,7 +454,7 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
 
     def placed(position: int, leaf, target, take: bool):
         if position in shared or not isinstance(leaf, jax.Array):
-            return jax.device_put(leaf, target)
+            return transfer(leaf, target)
         if take:
             # Donated to the state (`placed_start`): each its own buffers, as no buffer is donated twice.
             return leaf if position in owned else transferred_copy(leaf, target)
@@ -470,7 +471,7 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
             leaves, jax.tree.leaves(where), jax.tree.leaves(takes), strict=True))]))
 
 
-def transferred_copy(leaf: jax.Array, target: Sharding | None = None) -> jax.Array:
+def transferred_copy(leaf: jax.Array, target: NamedSharding | None = None) -> jax.Array:
     """A copy of `leaf` in buffers of its own, made by a transfer (`may_alias=False`), placed by `target`, or
     where `leaf` is as it is, committed to its devices or not, where None: `jax.device_put` otherwise reuses
     a buffer the target shares with the source, which a step's donation would free, and `jax.Array.copy`
@@ -479,7 +480,9 @@ def transferred_copy(leaf: jax.Array, target: Sharding | None = None) -> jax.Arr
     reshard path dropped the forced copy). The one copy a state takes of an array it does not own: a held
     array (`placed_held`; `Trainer.initial_state`, whose arrays a step then places as it places any
     uncommitted one), and the parameters its average starts from and the loss scale it is given."""
-    return jax.device_put(leaf, target, may_alias=False)
+    if target is None:
+        return jax.device_put(leaf, may_alias=False)
+    return transferred(leaf, target, borrow=False, phase="placing a held input")
 
 
 def held_shapes[Held](held: Held, variables: Variables, shardings: Placement[Variables], mesh: Mesh,

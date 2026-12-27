@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Container, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterator, Mapping, Sequence
 from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
@@ -975,8 +975,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
         sites, site_found = kept_sites(python, marked, common, proved)
-        # Ordinary kept rows can execute cold on a cache miss, so pack under both cold additive weight and
-        # any active unresolved-deadline bound (`19236`, `19259`). Kept check-1 site judges are lookup-only
+        # Export the possible cost of misses and active deadline bounds for scheduling. Only
+        # the task knows which rows missed and can price them together. Site judges are lookup-only
         # (`afforded` emits stale on miss), so keep them under lookup-count and byte budgets (`19255`).
         kept_cold = {row: max(weighed.get(row, 0.0), unresolved.get(row, 0.0)) for row in found}
         tasks: list[tuple[list[tuple[str, str]], float, float]] = [
@@ -1567,10 +1567,9 @@ def stale_cost(name: str, group: str, reading: "Reading") -> float:
     """What a kept row of test file `name` (in `group`'s group) costs a task that runs it, its record not
     found: its tests' recorded seconds, its check-1 sites' aside, which run apart (`own_tests`; a group's,
     `members`), each its recorded cost; a file the record does not name, nothing."""
-    reading.cut(name, 1)
-    own = ci.run_keys.own_tests(name, (reading.durations or {}).get(name, {}))
-    nodes = ci.run_keys.members(name, cut, reading) if (cut := ci.cut_of(group)) else own
-    return sum(own.get(node, 0.0) for node in nodes)
+    nodes = ci.run_keys.members(name, cut, reading) if (cut := ci.cut_of(group)) else reading.named(name)
+    seconds = (reading.durations or {}).get(name, {})
+    return sum(seconds[node] for node in nodes)
 
 
 def sited(group: str) -> bool:
@@ -1580,28 +1579,38 @@ def sited(group: str) -> bool:
     return site is not None and site["start"] is None
 
 
-def afforded(python: str, tests: list[str], group: str, kept: Mapping[str, tuple[str, str]],
-             left: float) -> tuple[list[str], list[dict]]:
-    """Of `tests` a task still has to run, those it runs and the rows of those it does not: a row its plan
-    kept (`kept`) that this task did not find (its record replaced since) runs here only where what it costs
-    run cold fits what is `left` of the task's deadline, in turn (`stale_cost`); any other is said stale, not
-    run (`grading.STALE`), which the queue runs again as a row of its own, neither a red of its tests nor
-    flaky (row 4468: 163 of a kept task's 165 rows ran out its deadline one after
-    another)."""
-    if ci.sited(group):
-        why = ci.KEPT_UNFOUND + "a check-1 site's judge runs only beside its maps"
-        return ([name for name in tests if name not in kept],
-                [ci.stale_row(python, name, group, why) for name in tests if name in kept])
-    fitting, stale_rows, reading = [], [], ci.run_keys.Reading()
-    for name in tests:
-        cost = ci.stale_cost(name, group, reading)
-        if name in kept and cost > left:
-            stale_rows.append(ci.stale_row(python, name, group,
-                                           f"{ci.KEPT_UNFOUND}its {cost:.0f} s past the {left:.0f} s left"))
-            continue
-        fitting.append(name)
-        left -= cost
-    return fitting, stale_rows
+def afforded(python: str, pending: list[tuple[str, list[str]]], kept: Container[tuple[str, str]],
+             reading: "Reading", ends: float) -> Iterator[tuple[str, list[str], list[dict]]]:
+    """For each process, the files to run here and the stale rows the queue runs in parallel.
+
+    A lookup task can hold hundreds of files. After every lookup, price just its misses
+    together against the same wall budget as a cold task. Even when they fit, each process
+    still needs time left on the clock when its turn comes.
+    """
+    costs = {(name, group): ci.stale_cost(name, group, reading)
+             for group, tests in pending for name in tests
+             if (name, group) in kept and not ci.sited(group)}
+    total = sum(costs.values())
+    budget = wall_budget()
+    for group, tests in pending:
+        fitting, stale = [], []
+        left = ends - time.monotonic()
+        for name in tests:
+            if (name, group) not in kept:
+                fitting.append(name)
+                continue
+            if ci.sited(group):
+                why = "a check-1 site's judge runs only beside its maps"
+            elif total > budget:
+                why = f"its task's misses total {total:.0f} s past the {budget:.0f} s cold budget"
+            elif (cost := costs[name, group]) > left:
+                why = f"its {cost:.0f} s past the {left:.0f} s left"
+            else:
+                fitting.append(name)
+                left -= cost
+                continue
+            stale.append(ci.stale_row(python, name, group, ci.KEPT_UNFOUND + why))
+        yield group, fitting, stale
 
 
 def collect(python: str, tests: list[str], out: Path, deadline: float) -> int:

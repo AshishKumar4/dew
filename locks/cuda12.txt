@@ -6114,9 +6114,9 @@ rich-rst==2.2.0 \
     --hash=sha256:1ea1c43813dc4a8d86475fce27ffb74e0ada3d4656c9f8130ba2a59868055fe9 \
     --hash=sha256:b1e6a67f8f694a6f36035624bf73e2b1a0a4be13edaf3ba5e654d9758b61073a
     # via cyclopts
-rime==0.2.23rc1 \
-    --hash=sha256:c478d411f2c2046efec97d89629df517d933c0b472704e8a2f89c745b3fe801c \
-    --hash=sha256:eb2fa226d4f13a0f43380a9fdc790dfaff6b25c025a5c5c1cce31aae83c7cce5
+rime==0.2.23rc5 \
+    --hash=sha256:08a6ee7db4784c19b69e4a073dffe7d33e5bae0dd7eca24ca7327f31b06ae2b0 \
+    --hash=sha256:548367c5d2dfc7b4e0869936e52707474cb28f3928f3cbdec7b3333c679301fd
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)

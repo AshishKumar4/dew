@@ -33,13 +33,13 @@ from dew.nn.dense import _rounds_once
 from dew.nn.derivative_kinds import FieldHook
 from dew.nn.joined import Leaves, Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections, selection
+from dew.nn.kernels._gemm import sides as hook_sides
+from dew.nn.kernels._gemm.hooks import ColumnLocal
 from dew.nn.kernels.generation import INHERENT, Choice, Route, gpu_target
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.product import declared
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget, pricing_key
-from dew.nn.kernels.templates.gemm import sides as hook_sides
-from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.norms import RmsRead
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, offer, retains
 from dew.nn.sharding import launched_whole, on_shards

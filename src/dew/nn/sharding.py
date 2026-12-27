@@ -1011,7 +1011,10 @@ def _moved_narrow(move: Callable[[jax.Array], jax.Array], operand: jax.Array, dt
     if copy is None:
         # The narrowing a step's copy of the operand would stand in for, marked on the cast itself where it
         # does.
-        with jax.named_scope(NARROW_READ) if copied else contextlib.nullcontext():
+        # A gathered copy replaces this conversion in the forward.
+        # The move's derivative acts on the master, skipping the cast.
+        with jax.named_scope(GATHERED_WEIGHTS), (
+                jax.named_scope(NARROW_READ) if copied else contextlib.nullcontext()):
             copy = operand.astype(dtype)
     return move(copy).astype(operand.dtype)
 
@@ -2048,14 +2051,8 @@ def per_shard(kernel: str) -> None:
 
 
 def parameter_path(path) -> Suffix:
-    """The parameter's own path: the trailing run of dict keys under a leaf, and where the leaf is a field
-    of a registered dataclass held in that run (a packed bank's, `dew.nn.kernels.formats.NvFp4`: its leaves
-    its fields), the field's name last.
-
-    An optimizer state nests a copy of the parameter tree inside its own
-    structure, so what identifies a parameter is where its path ends; an attribute before the run (a
-    train state's `params`, an optimizer state's `mu`) is the container's, not the parameter's.
-    """
+    """The trailing run of dict keys plus any final dataclass field of a packed weight.
+    Earlier attributes belong to containers, such as an optimizer's moment tree."""
     def named(entry) -> bool:
         return isinstance(entry, jax.tree_util.DictKey) and isinstance(entry.key, str)
 
@@ -2251,16 +2248,22 @@ def factor_axes(kernel: LogicalAxes, factor: str, ndim: int, *, batch: int = 0) 
     return (*kernel[:batch], ADAPTER_RANK, *kernel[len(kernel) - sides:])
 
 
+def dense_entry[T](read: Callable[[Suffix], T | None], path: Suffix) -> T | None:
+    """A packed weight's original entry, including an adapter's frozen base."""
+    held = read(("params", *path))
+    return read((FROZEN, *path)) if held is None else held
+
+
 def looked_up(path, ndim: int) -> bool:
-    """Whether the parameter at `path` (its whole path from its module's scope, a tree's keys, a packed bank's
-    field among them, or its names, read where it is stored: `stored_path`), of `ndim` dimensions, is a
-    table its module looks rows up in, an embedding's or a lookup layer's: the first axis it declares is
-    `vocab`. A row lookup reads its rows where they lie, on each shard, so a gathered region reads such a
-    table as placed (`dew.nn.backbones.looping`) and a plan sizing what it gathers counts none
-    (`dew.training.memory`), where gathering it whole would move the table for a few rows."""
+    """Lookups name vocabulary rows before their feature dimension. Read the original declaration:
+    a packed linear can transpose its output columns onto the first axis of its physical planes."""
     keys = tuple(jax.tree_util.DictKey(entry) if isinstance(entry, str) else entry for entry in path)
-    axes = declared_axes(stored_path(keys), ndim) or ()
-    return next((axis for axis in axes if axis is not None), None) == "vocab"
+    stored = stored_path(keys)
+    if keys and isinstance(keys[-1], jax.tree_util.GetAttrKey) and len(stored) > 1:
+        axes = dense_entry(boxed_at, parameter_path(stored)[1:-1]) or ()
+    else:
+        axes = declared_axes(stored, ndim) or ()
+    return next((axis for axis in axes[:-1] if axis is not None), None) == "vocab"
 
 
 def declared_axes(path, ndim: int) -> LogicalAxes | None:
@@ -2273,11 +2276,9 @@ def declared_axes(path, ndim: int) -> LogicalAxes | None:
     """
     names = parameter_path(path)
     stacked, keys = _declared_keys(path)
-    # A declaration of no axes, a scalar's `()`, is a declaration all the same.
-    found = [declared for key in keys if (declared := boxed_at(key)) is not None]
-    if not found:
+    axes = next((declared for key in keys if (declared := boxed_at(key)) is not None), None)
+    if axes is None:
         return None
-    axes = found[0]
     if ndim - stacked > len(axes):
         raise ValueError(f"{'/'.join(names)} has the axes {axes}, which cannot name its {ndim} dimensions")
     return (*(None,) * stacked, *axes[len(axes) - (ndim - stacked):])

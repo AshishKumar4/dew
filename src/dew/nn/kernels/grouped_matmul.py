@@ -25,10 +25,10 @@ from dew._rime.op_work import eight
 from dew.nn.kernels.product import Product
 
 from . import gemm_xla, generation, selection, targets
+from ._gemm.hooks import NO_HOOKS, Hooks
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
 from .grouped_rows import gather_rows, group_offsets
-from .templates.gemm.hooks import NO_HOOKS, Hooks
 
 
 def stage_choice(choice: generation.Choice) -> str | None:
@@ -154,25 +154,40 @@ def _rime_gemv_candidate(case: GroupedCase) -> bool:
 
 
 def _gemv_beats_gemm(case: GroupedCase) -> bool:
-    """Derived bandwidth-and-padding comparison between Rime's `splitk_gemv` (1/16/32-row tile) and dense
-    `rime.gemm` (64-row minimum tensor-core tile) on `case.target`."""
-    from dew._rime import facts as cost
+    """Price Rime's actual planned `splitk_gemv` vs dense `rime.gemm` from their planner-derived tile
+    geometries, SM occupancy, HBM traffic (including split-K partial reduction), and compute rates."""
+    import rime as _rime
 
+    from dew._rime import facts as cost
+    from dew.nn.kernels.gemm_route import plan_roofline_seconds
+
+    sm = rows_dispatch.target_sm()
+    if sm is None:
+        return False
     rows, depth, width = case.extents
+    dtype = "bf16" if jnp.dtype(case.product.compute) == jnp.bfloat16 else "f16"
+    out_dt = jnp.dtype(case.stated[1]['out_dtype'])
+    out_tag = "f32" if out_dt == jnp.float32 else ("bf16" if out_dt == jnp.bfloat16 else "f16")
+    try:
+        gemv = _rime.codegen_plan_gemm_launch(
+            sm, rows, width, depth, kind="splitk_gemv", dtype=dtype, output_dtype=out_tag, b_layout="nk",
+        )
+        dense = _rime.codegen_plan_gemm_launch(
+            sm, rows, width, depth, kind="dense", dtype=dtype, output_dtype=out_tag, b_layout="nk",
+        )
+    except ValueError:
+        return False
     rates = cost.rates(case.target, device=True)
     if not rates.device or not rates.tensor:
-        return rows == 1
-    elem_bytes = float(jnp.dtype(case.product.compute).itemsize)
-    w_bytes = float(depth * width) * elem_bytes
-    # `splitk_gemv` uses 1-row FMA for M==1 and 16/32-row mma.sync blocks for dense 16-bit M>1 (`gemv_rows`).
-    gemv_tile = 1 if rows == 1 else (16 if rows <= 16 else 32)
-    gemv_passes = -(-rows // gemv_tile)
-    gemm_passes = -(-rows // 64)
-    gemv_flops = 2.0 * float(gemv_passes * gemv_tile * depth * width)
-    gemm_flops = 2.0 * float(gemm_passes * 64 * depth * width)
-    gemv_time = max((gemv_passes * w_bytes) / rates.device, gemv_flops / rates.tensor)
-    gemm_time = max((gemm_passes * w_bytes) / rates.device, gemm_flops / rates.tensor)
-    return gemv_passes == 1 and gemv_time <= gemm_time
+        return False
+    elem = float(jnp.dtype(case.product.compute).itemsize)
+    out_elem = float(out_dt.itemsize)
+    sms = max(1, case.target.multiprocessors or 1)
+    gemv_s = plan_roofline_seconds(gemv, rows, width, depth, w_bytes=elem, a_bytes=elem,
+                                   out_bytes=out_elem, rates=rates, sms=sms, is_gemv=True)
+    dense_s = plan_roofline_seconds(dense, rows, width, depth, w_bytes=elem, a_bytes=elem,
+                                    out_bytes=out_elem, rates=rates, sms=sms, is_gemv=False)
+    return gemv_s <= dense_s
 
 
 def _two_part(case: GroupedCase) -> bool:
@@ -281,7 +296,7 @@ def epilogue_program(hooks: Hooks, sides: tuple, out_dtype, shape: tuple[int, in
     `hooks.out_dtypes`, else one in `out_dtype`, summed outputs via `output_summed`). `hooks.Untranslatable`
     where Rime's programs do not say it."""
     from dew._rime import hooks as rime_hooks
-    from dew.nn.kernels.templates.gemm import quantized
+    from dew.nn.kernels._gemm import quantized
 
     if hooks.epilogue is None:
         return None

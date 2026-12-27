@@ -963,16 +963,17 @@ class _Walked(NamedTuple):
 
 
 def narrowed_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
-                   taken: Callable[[jcore.JaxprEqn], bool] | None = None) -> list[NarrowRead]:
+                   taken: Callable[[jcore.JaxprEqn], bool] | None = None,
+                   at_master: Callable[[jcore.JaxprEqn], bool] | None = None) -> list[NarrowRead]:
     """For each of `invars`, how `jaxpr` reads it (`NarrowRead`): the dtype every read narrows it to and
     whether it is read once, through that narrowing, from one walk of its reads (row 16980: two walks of
     one read graph). Its reads are followed through what moves its elements unchanged (a rearrangement, a
     placement, a name: `MOVES`) and into the programs `jaxpr` runs: a call's, a loop's constants and inputs,
     a branch's operands, a per-shard map's, and out of what a call, a branch or a map returns into what
-    reads its result. A custom derivative's operand is read as its primal reads it (`called`): its rule
-    differentiates what its primal computes, so handed the rounded copy its primal reads it differentiates
-    that (a Dew product's declared tangent). Each program's reads are indexed once and each value's
-    followed once, however many inputs reach it (an unrolled block's layers)."""
+    reads its result. A custom derivative's primal determines which forward casts a copy replaces.
+    For a cast whose derivative acts on the original operand (`at_master`), its narrow value may
+    still be copied but its cotangent cannot stand for the gradient. Each program's reads are indexed
+    once and each value followed once, however many inputs reach it (an unrolled block's layers)."""
     @functools.cache
     def walk(body: jcore.Jaxpr, var: jcore.Var) -> _Walked:
         found: set = set()
@@ -991,7 +992,7 @@ def narrowed_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
                     part = within.counted
                 elif wide is not None and narrower(narrow, wide) and (taken is None or taken(equation)):
                     found.add(narrow)
-                    part = _Reads(1, frozenset())
+                    part = None if at_master is not None and at_master(equation) else _Reads(1, frozenset())
                 else:
                     found.add(None)
                     part = None

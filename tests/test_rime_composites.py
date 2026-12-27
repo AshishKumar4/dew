@@ -1801,8 +1801,8 @@ def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
     """Vmapped plain `[B, M, K] @ [B, N, K]^T` dispatches to `rime.batched_gemm`, while vmapped GEMM with
     unbatched or mapped column bias sides folds into a single Rime GEMM launch without dropping to XLA."""
     from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels._gemm.hooks import ColumnLocal
     from dew.nn.kernels.hooks import Hook, Side
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
     batch, rows, depth, width = 4, 64, 128, 128
     rng = np.random.default_rng(20386)
@@ -1853,8 +1853,8 @@ def _assert_vmapped_hooks_and_forms(rng):
     from reference_error import assert_rows_near
 
     from dew.nn.kernels import fused_gemm, gemm, generation
+    from dew.nn.kernels._gemm.hooks import ColumnLocal, StatedEpilogue
     from dew.nn.kernels.hooks import Hook, Side
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, StatedEpilogue
 
     b_x = jnp.asarray(rng.standard_normal((3, 16, 64)) / 8, jnp.bfloat16)
     b_w = jnp.asarray(rng.standard_normal((3, 64, 128)) / 8, jnp.bfloat16)
@@ -1901,9 +1901,9 @@ def _assert_vmapped_hooks_and_forms(rng):
 def _assert_exact_tgmm_and_group_tiles(rng):
     """Exact TGMM beside cotangents, mixed out_dtypes identity pair, tuple forms, and group_tiles."""
     from dew.nn.kernels import formats, fused_gemm, gemm, generation, grouped_matmul
+    from dew.nn.kernels._gemm.hooks import ColumnLocal
     from dew.nn.kernels.hooks import Hook, Side
     from dew.nn.kernels.product import declared
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
     with generation.assumed("sm103"):
         tg_call = grouped_matmul.tgmm_call(
@@ -2067,4 +2067,75 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
     _assert_partial_and_nonuniform_scaled(rng, x, w, blocks, nv_fn)
     _assert_vmapped_hooks_and_forms(rng)
     _assert_exact_tgmm_and_group_tiles(rng)
+
+
+@NATIVE_RIME
+def test_explicit_row_sharded_summed_paired_and_mapped_sides():
+    """Explicit 2-device row-sharded GEMMs preserve transposed `SUMMED` output specs and carry `paired`
+    matrices onto Rime, vmapped rank-1 bias and `depth_blocks(32)` sides preserve rank/group expansion, and
+    planner-derived decode pricing transitions cleanly between weight-only and `rime_read`."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.nn.kernels import axes, fused_gemm, gemm, gemm_route, generation
+    from dew.nn.kernels._gemm.hooks import ColumnLocal, StatedEpilogue
+    from dew.nn.kernels.hooks import Hook, Side
+
+    rng = np.random.default_rng(20528)
+    gpus = generation.compile_only_gpus("sm103", 2)
+    mesh = Mesh(np.array(gpus), ("data",), axis_types=(AxisType.Explicit,))
+    row_s = NamedSharding(mesh, P("data", None))
+    rep_s = NamedSharding(mesh, P(None, None))
+    x_s = jax.ShapeDtypeStruct((256, 64), jnp.bfloat16, sharding=row_s)
+    w_s = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16, sharding=rep_s)
+    sq_ep = ColumnLocal(StatedEpilogue(
+        lambda acc: (acc.astype(jnp.bfloat16), jnp.square(acc)),
+        (), out_forms=(None, fused_gemm.SUMMED)), rows_local=True)
+
+    with generation.assumed("sm103"), jax.set_mesh(mesh):
+        with generation.chosen(grouped_matmul="rime"):
+            sum_fn = jax.jit(lambda a, b: gemm.gemm(
+                a, b, epilogue=Hook(sq_ep, ()), out_dtype=jnp.bfloat16,
+                out_dtypes=(jnp.bfloat16, jnp.float32), precision=jax.lax.Precision.DEFAULT))
+            y_out, s_out = jax.eval_shape(sum_fn, x_s, w_s)
+            assert y_out.shape == (256, 128) and y_out.sharding.spec == P("data", None), y_out
+            assert s_out.shape == (4, 256) and s_out.sharding.spec == P(None, "data"), s_out
+            sum_low = sum_fn.lower(x_s, w_s)
+            assert any(c.kind == "rime" and c.name.split("__")[0] == "gemm" for c in kernel_calls(sum_low))
+
+            pair_fn = jax.jit(lambda a, b1, b2: gemm.gemm(
+                a, b1, paired=b2, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16)))
+            pair_low = pair_fn.lower(x_s, w_s, w_s)
+            assert any(c.kind == "rime" and c.name.split("__")[0] == "gemm" for c in kernel_calls(pair_low))
+        auto_low = jax.jit(lambda a, b1, b2: gemm.gemm(
+            a, b1, paired=b2, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16))).lower(
+                x_s, w_s, w_s)
+        assert any(c.kind == "rime" and c.name.split("__")[0] == "gemm" for c in kernel_calls(auto_low))
+
+    bx = jnp.asarray(rng.standard_normal((4, 16, 64)) / 8, jnp.bfloat16)
+    bw = jnp.asarray(rng.standard_normal((4, 64, 128)) / 8, jnp.bfloat16)
+    bias_1d = jnp.asarray(rng.standard_normal((4, 128)) / 4, jnp.float32)
+    b_scale = jnp.asarray(rng.uniform(0.5, 1.5, (4, 1, 2)), jnp.float32)
+    bias_ep = ColumnLocal(
+        lambda acc, b: acc + jax.lax.broadcast_in_dim(b, acc.shape, (1,)), rows_local=True)
+    pro_blk = ColumnLocal(lambda a, sc: a * sc, rows_local=True)
+    with generation.assumed("sm103"):
+        got_b = jax.vmap(lambda a, b, bi: gemm.gemm(
+            a, b, epilogue=Hook(bias_ep, (Side(bi, ("columns",)),)), out_dtype=jnp.float32,
+            precision=jax.lax.Precision.DEFAULT))(bx, bw, bias_1d)
+        got_s = jax.vmap(lambda a, b, sc: gemm.gemm(
+            a, b, prologue=Hook(pro_blk, (Side(sc, (None, axes.depth_blocks(32))),)),
+            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(bx, bw, b_scale)
+        assert gemm_route.weight_only_preferred(24, 128, 256, 4, scale_mode="nvfp4_w", weight_bits=4.5)
+        assert not gemm_route.weight_only_preferred(256, 128, 256, 4, scale_mode="nvfp4_w", weight_bits=4.5)
+        assert gemm_route.weight_only_preferred(24, 128, 256, 4, scale_mode="mxfp8_w", weight_bits=8.25)
+        assert not gemm_route.weight_only_preferred(256, 128, 256, 4, scale_mode="mxfp8_w", weight_bits=8.25)
+    want_b = jnp.einsum("bmk,bkn->bmn", bx.astype(jnp.float32), bw.astype(jnp.float32)) + bias_1d[:, None, :]
+    want_s = jnp.einsum("bmk,bkn->bmn",
+                        bx.astype(jnp.float32) * jnp.repeat(b_scale, 32, axis=-1),
+                        bw.astype(jnp.float32))
+    assert_rows_near(np.asarray(got_b, np.float64).reshape(-1, 128),
+                     np.asarray(want_b, np.float64).reshape(-1, 128), "vmapped rank-1 bias", scaled=2e-2)
+    assert_rows_near(np.asarray(got_s, np.float64).reshape(-1, 128),
+                     np.asarray(want_s, np.float64).reshape(-1, 128), "vmapped depth_blocks", scaled=2e-2)
 

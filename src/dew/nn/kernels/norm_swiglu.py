@@ -29,6 +29,7 @@ from typing import NamedTuple, Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import Tracer
 from jax.custom_derivatives import SymbolicZero
 from jax.extend import core
 
@@ -199,13 +200,25 @@ class NormCase:
     placed: bool
     fp32_statistics: bool
     activation: str | None
-    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
     collapsed: bool = False
     """Whether its rows are a hyper-connection's streams it reads collapsed (`collapsed_rms_norm`)."""
-    untranslated: str | None = None
-    """Why Rime's element programs state no program of the activation after the norm
-    (`rows_dispatch.epilogue_programs`), the whole norm then XLA's; None where they state one, or it has
-    none."""
+    static_epsilon: bool = True
+    """Whether epsilon is static or handled dynamically by the launch."""
+    _epilogue: Callable[[jax.Array], jax.Array] | None = dataclasses.field(
+        default=None, compare=False, repr=False)
+    _make_launch: Callable[[], composites.Launch | None] | None = dataclasses.field(
+        default=None, compare=False, repr=False)
+
+    @property
+    def untranslated(self) -> str | None:
+        """Why Rime's element programs state no program of the activation after the norm
+        (`rows_dispatch.epilogue_programs`), the whole norm then XLA's; None where they state one, or it has
+        none."""
+        return None if self._epilogue is None else _rime_rows.epilogue_programs(self._epilogue).untranslated
+
+    @property
+    def launch(self) -> composites.Launch | None:
+        return None if self._make_launch is None else self._make_launch()
 
 
 GATED_FORMS = ('gate after', 'gate after, rounded', 'gate first', 'gate first, rounded')
@@ -217,8 +230,11 @@ output's dtype."""
 def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, fp32_statistics=True,
               activation=None, inject=None, supplied_total: bool = False, form: str = 'gate after',
               weight_offset: bool = False, after_cast: bool = False, inverse_rounded: bool = False,
-              weight_first: bool = False) -> NormCase:
+              weight_first: bool = False, epsilon=None) -> NormCase:
     """Build `NormCase` for a plain, stream, injected, collapsed, or gated RMSNorm call."""
+    traced_eps = isinstance(epsilon, Tracer)
+    dynamic_total = (traced_eps and branch is None and gate is None and inject is None
+                     and not supplied_total and epilogue is None)
     return NormCase(
         dtypes=tuple(jnp.dtype(dtype_of) for dtype_of in (x.dtype, dtype, *(
             operand.dtype for operand in (scale, gate) if operand is not None))),
@@ -234,11 +250,12 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
         placed=rows_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
         fp32_statistics=fp32_statistics, activation=activation,
         collapsed=branch is None and inject is not None,
-        untranslated=None if epilogue is None else _rime_rows.epilogue_programs(epilogue).untranslated,
-        launch=_norm_launch(x, scale, dtype, branch, gate, epilogue, inject, activation=activation, form=form,
-                            weight_offset=weight_offset, after_cast=after_cast,
-                            inverse_rounded=inverse_rounded, weight_first=weight_first,
-                            supplied_total=supplied_total))
+        static_epsilon=not traced_eps or dynamic_total,
+        _epilogue=epilogue,
+        _make_launch=functools.cache(lambda: _norm_launch(
+            x, scale, dtype, branch, gate, epilogue, inject, activation=activation, form=form,
+            weight_offset=weight_offset, after_cast=after_cast, inverse_rounded=inverse_rounded,
+            weight_first=weight_first, supplied_total=supplied_total or dynamic_total)))
 
 
 def _norm_launch(x, scale, dtype, branch, gate, epilogue, inject, *, activation, form: str,
@@ -308,9 +325,17 @@ statistics, a vector weight, and operands placed as the launch reads them."""
 
 RIME_NORM = _rime_rows.rime_kernel(
     (*NORM_SUPPORTS,
-     Requirement('program', lambda case: case.untranslated is None,
-                 lambda case: f"Rime's element programs state no program of the activation after the norm, "
-                              f"so the norm runs with it in XLA: {case.untranslated}", row='ledger 19967')),
+     Requirement[NormCase](
+         'epsilon', lambda case: case.static_epsilon,
+         "a traced epsilon requires a plain RMSNorm without branch, gate, or activation hook",
+         row=INHERENT),
+     Requirement[NormCase](
+         'program', lambda case: case.untranslated is None,
+         lambda case: (
+             f"Rime's element programs state no program of the activation after the norm, "
+             f"so the norm runs with it in XLA: {case.untranslated}"
+         ),
+         row='ledger 19967')),
     _rime_rows.launch_declined, "row norm")
 
 NORM: Op[NormCase] = Op(
@@ -321,12 +346,13 @@ NORM: Op[NormCase] = Op(
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *, branch=None, axes=None,
                epilogue=None, inject=None, supplied_total: bool = False, weight_offset: bool = False,
-               after_cast: bool = False, inverse_rounded: bool = False, weight_first: bool = False) -> str:
+               after_cast: bool = False, inverse_rounded: bool = False, weight_first: bool = False,
+               epsilon=None) -> str:
     """Resolve RMSNorm (`rime` or `xla`) without changing its arithmetic."""
     case = norm_case(x, scale, dtype, axes, branch=branch, epilogue=epilogue,
                      fp32_statistics=fp32_statistics, inject=inject, supplied_total=supplied_total,
                      weight_offset=weight_offset, after_cast=after_cast,
-                     inverse_rounded=inverse_rounded, weight_first=weight_first)
+                     inverse_rounded=inverse_rounded, weight_first=weight_first, epsilon=epsilon)
     return _selected(NORM, case, implementation)
 
 
@@ -342,18 +368,18 @@ def consumes_supplied_total(implementation: str, x, scale, dtype, fp32_statistic
 
 def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_statistics: bool, *, axes=None,
                          epilogue=None, weight_offset: bool = False, after_cast: bool = False,
-                         weight_first: bool = False) -> str:
+                         weight_first: bool = False, epsilon=None) -> str:
     """Resolve a hyper-connection's read and its norm (`collapsed_rms_norm`) through `NORM`."""
     return rms_kernel(implementation, streams, scale, dtype, fp32_statistics, axes=_parted_axes(axes),
                       epilogue=epilogue, inject=pre, weight_offset=weight_offset,
-                      after_cast=after_cast, weight_first=weight_first)
+                      after_cast=after_cast, weight_first=weight_first, epsilon=epsilon)
 
 
 def gated_rms_kernel(implementation: str, x, gate, scale, dtype, activation: str, *, axes=None,
-                     form: str = 'gate after') -> str:
+                     form: str = 'gate after', epsilon=None) -> str:
     """Resolve the gated RMSNorm (`gated_rms_norm`), of any form (`GATED_FORMS`), through `NORM`."""
-    return _selected(NORM, norm_case(x, scale, dtype, axes, gate=gate, activation=activation, form=form),
-                     implementation)
+    return _selected(NORM, norm_case(x, scale, dtype, axes, gate=gate, activation=activation, form=form,
+                                     epsilon=epsilon), implementation)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -666,11 +692,17 @@ def _parted_axes(axes):
     return None if not axes else (*axes[:-1], None, axes[-1])
 
 
-def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,
-             inverse_rounded: bool = False, weight_first: bool = False, epilogue=None, total=None):
+def rms_norm(x, scale, epsilon: float | jax.Array, dtype, offset: bool, after_cast: bool, portable, *,
+             axes=None, inverse_rounded: bool = False, weight_first: bool = False, epilogue=None,
+             total=None):
     """The fused RMSNorm alone, Rime's launches: each row's sum of squares read from `total` (`[..., 1]`
-    fp32, a projection's epilogue's) where given."""
-    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(
+    fp32, a projection's epilogue's) where given; a traced scalar `epsilon` is carried dynamically through
+    `total` while keeping constant float `epsilon` static."""
+    if isinstance(epsilon, Tracer):
+        norm = _norm(0.0, dtype, offset, after_cast, scale)._replace(
+            inverse_rounded=inverse_rounded, weight_first=weight_first, epilogue=epilogue)
+        return _normed(norm, portable, axes, x, None, scale, total=total, dynamic_eps=epsilon)
+    norm = _norm(float(epsilon), dtype, offset, after_cast, scale)._replace(
         inverse_rounded=inverse_rounded, weight_first=weight_first, epilogue=epilogue)
     return _normed(norm, portable, axes, x, None, scale, total=total)
 
@@ -685,11 +717,54 @@ def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, porta
     return _normed(norm, portable, axes, x, gate, scale)
 
 
-def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None):
+def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_eps=None):
     """`norm`'s launch over `x` (gated by `gate`, None for none) and the weight `scale`, bound by its
     meaning, `portable` over the same operands (`x, scale` or `x, gate, scale`), each map's shard its own
     rows (`_per_shard`): its forward the norm and each row's mean square, its reverse every operand's
     cotangent in one pass."""
+    if dynamic_eps is not None:
+        operands = (x, dynamic_eps, scale)
+
+        def dyn_forward(x, eps_val, scale):
+            cols = x.shape[-1]
+            eps_f32 = jnp.asarray(eps_val, jnp.float32)
+            dyn_total = jnp.sum(jnp.square(x.astype(jnp.float32)), axis=-1, keepdims=True) + (
+                jnp.float32(cols) * eps_f32
+            )
+            (_, y), mean_square = _rms_with_mean_square(x, None, scale, None, norm, total=dyn_total)
+            return y, mean_square
+
+        def dyn_backward(mean_square, operands, dy):
+            x, eps_val, scale = operands
+            dx, _, dscale, _ = _rms_backward_call(x, scale, None, mean_square, dy, None, norm)
+            if dy is None:
+                return dx, jnp.zeros_like(eps_val), dscale
+            cols = x.shape[-1]
+            x_2d = x.reshape(-1, cols).astype(jnp.float32)
+            dy_2d = dy.reshape(-1, cols).astype(jnp.float32)
+            inv = jax.lax.rsqrt(mean_square.astype(jnp.float32))[:, None]
+            if scale is None:
+                x_scaled = x_2d
+            else:
+                stored = scale.astype(norm.stored)
+                wf = (
+                    (stored + jnp.asarray(1.0, stored.dtype)).astype(jnp.float32)
+                    if norm.offset else stored.astype(jnp.float32)
+                )
+                if wf.ndim == 2:
+                    wf = wf[jnp.arange(x_2d.shape[0], dtype=jnp.int32) % wf.shape[0]]
+                x_scaled = x_2d * wf
+            d_eps = -0.5 * jnp.sum(dy_2d * x_scaled * (inv * inv * inv))
+            return dx, jnp.broadcast_to(d_eps, eps_val.shape), dscale
+
+        def dyn_meaning(rows, eps_val, weight):
+            stored = None if weight is None else weight.astype(norm.stored)
+            return portable(rows, stored, eps_val)
+
+        local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=dyn_meaning),
+                     _realized(dyn_forward, _typed(dyn_backward, parameters=2)))
+        return _per_shard(local, axes, operands, (False, True, True), _norm_whole(x, scale, None))
+
     projected = total is not None
     operands = (x, total, scale) if projected else (x, scale) if gate is None else (x, gate, scale)
 

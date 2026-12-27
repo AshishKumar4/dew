@@ -92,7 +92,7 @@ from dew.checkpoints._legacy import (
     migrated_fields,
     migration,
 )
-from dew.checkpoints._packed import _stored, _stored_template, _unstored
+from dew.checkpoints._packed import _stored, _stored_template, _unstored, typed_tree
 from dew.checkpoints._payloads import (
     _NEEDS,
     MODEL,
@@ -1422,7 +1422,8 @@ class Checkpoints:
         identity = _save or generation()
         enc = DELTA_ENCODING if (deltas or profile_deltas) else None
         custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
-                                profile_deltas=profile_deltas, delta_encoding=enc),
+                                profile_deltas=profile_deltas, delta_encoding=enc,
+                                full_tree=snapshot.tree),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
                   "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping)}
@@ -1612,12 +1613,12 @@ class Checkpoints:
         with region("checkpoint.frozen"), ocp.Checkpointer(_handler(self.codec)) as checkpointer:
             checkpointer.save(path, args=ocp.args.PyTreeSave(value, save_args=save_args(value, held_apart)))
 
-    def _with_frozen(self, restored: dict, frozen: Mapping[str, Mapping[str, str]],
+    def _with_frozen(self, restored: dict, custom: Mapping,
                      held: Mapping[str, Mapping] | None, *, on_host: bool = False) -> dict:
         """`restored` with each collection the step records in the store read back into its tree, onto
         `held`'s templates (`_held_apart`) or, with none, as host arrays; `on_host`, the parts `held`'s
         templates name, as host arrays in their stored dtypes."""
-        for tree, names in frozen.items():
+        for tree, names in (custom.get("frozen") or {}).items():
             path = tuple(tree.split('/'))
             templates = None if held is None else held.get(tree, {})
             collections = _at(restored, path)
@@ -1626,12 +1627,12 @@ class Checkpoints:
             if isinstance(collections, Mapping):
                 wanted = names if templates is None else {name: names[name] for name in templates}
                 with HeldRows.read().under(path).reading():
-                    values = self._frozen_values(wanted, templates, on_host=on_host)
+                    values = self._frozen_values(wanted, templates, custom, path, on_host=on_host)
                 restored = _with(restored, path, {**collections, **values})
         return restored
 
-    def _frozen_values(self, digests: Mapping[str, str], templates: Mapping | None, *,
-                       on_host: bool = False) -> dict[str, Variables]:
+    def _frozen_values(self, digests: Mapping[str, str], templates: Mapping | None, custom: Mapping,
+                       owner: tuple[str, ...], *, on_host: bool = False) -> dict[str, Variables]:
         """Read each collection a step records from the store, onto its template's placement and dtype, or as
         host arrays in its stored dtypes (no template, or `on_host`: the part its template names), refusing
         one whose content no longer has the digest the step recorded."""
@@ -1645,6 +1646,7 @@ class Checkpoints:
                         f"{path} is gone: the step records its {name} collection there, so the run "
                         f"directory was copied or published without its {FROZEN_STORE}/ directory")
                 stored = dict(_item_metadata(checkpointer.metadata(path)))
+                stored = typed_tree(stored, custom, root=(*owner, name), records=True)
                 # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
                 template = (None if templates is None or name not in templates
                             else _stored_template(templates[name], stored))
@@ -1681,7 +1683,7 @@ class Checkpoints:
                     item=stored, restore_args=restore_args, partial_restore=not whole))
                 if whole:
                     tables = HeldRows.read().under((name,))
-                    found = _digest(tree, tables.source if (template is None or on_host)
+                    found = _digest(tree, tables.source if (template is None or on_host or not tables.entries)
                                     and tables.source is not None else tables)
                     if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
@@ -1832,7 +1834,8 @@ class Checkpoints:
                 force=True,
                 custom_metadata={
                     **step_record(state_tree, deltas, _laid, control, artifact, identity,
-                                  profile_deltas=profile_deltas, delta_encoding=enc),
+                                  profile_deltas=profile_deltas, delta_encoding=enc,
+                                  full_tree=snapshot.tree),
                     "profiles": profile_metadata,
                     "processes": jax.process_count(),
                     "placement": written,
@@ -1934,8 +1937,9 @@ class Checkpoints:
         host_or_placed(on_host, mesh, layout)
         if on_host:
             if step != self._local_latest():
-                return _host.host_variables(self, step, template, unread, param_dtype=param_dtype,
+                host = _host.host_variables(self, step, template, unread, param_dtype=param_dtype,
                                             parameter_roots=parameter_roots)
+                return typed_tree(host, self._custom_of(step), root=("variables",))
             if jax.process_count() > 1:
                 raise ValueError(f"step {step} is held locally, each process holding its own shards of it, "
                                  "so no process reads it whole onto its host. Read a persistent step, "
@@ -1970,7 +1974,9 @@ class Checkpoints:
         rows = {**template, "variables": {**template["variables"], **{
             name: spread(tree, shape_rows) for name, tree in frozen.items()}}}
         checked = rows["variables"] if kept is None else narrowed(rows["variables"], kept)
-        with sharding.boxed(self.boxed_axes(step)):
+        from dew.quantization import bank_axes
+
+        with sharding.boxed(bank_axes(self.boxed_axes(step), rows["variables"])):
             placement = {name: layout.shardings(mesh, tree) for name, tree in rows.items()}
             layout.check(checked, narrowed(placement["variables"], checked), mesh)
         placement["variables"] = {**placement["variables"], **{
@@ -2023,6 +2029,7 @@ class Checkpoints:
         params = values.pop("variables")
         return merge(params, values["ema"]) if "ema" in values else params
 
+
     def stored(self, step: int | str | None = None) -> Variables:
         """Return what the checkpoint at `step` holds, without reading its values, each host table its
         placement held padded at its own rows (`HeldRows`)."""
@@ -2045,7 +2052,9 @@ class Checkpoints:
                         for name, digest in names.items()}})
         assert isinstance(stored, Mapping)
         # Each host table at its own rows, which the step records (row 19475).
-        return HeldRows.recorded((snapshot.custom_metadata or {}).get('held')).trimmed(stored)
+        custom = snapshot.custom_metadata or {}
+        stored = HeldRows.recorded(custom.get('held')).trimmed(stored)
+        return typed_tree(stored, custom)
 
     def inside_update(self, step: int) -> bool:
         """Whether an earlier Dew saved `step` inside an update: with the update's start in place of its
@@ -2193,13 +2202,15 @@ class Checkpoints:
                     step, template, snapshot, metadata, checked_meta, stored, frozen, frozen_top,
                     where, share, from_local=from_local, mapping=mapping)
             # Each compacted leaf where the run's template places it, derived on the rows it holds (17320).
-            restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy,
-                                       _fields_of(placed, restored))
+            restored = self._with_frozen(dict(restored), snapshot.custom_metadata or {}, held)
+            restored = migrated_fields(restored, legacy, _fields_of(placed, restored))
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
         if typed is not None:
             named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
             restored = _unstored(restored, {name: named[name] for name in restored})
+        else:
+            restored = typed_tree(restored, snapshot.custom_metadata or {})
         if scalar_clock:
             low = restored["consumed"].astype(jnp.uint32)
             restored["consumed"] = jnp.stack((low, jnp.zeros_like(low)))

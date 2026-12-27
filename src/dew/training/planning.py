@@ -84,7 +84,6 @@ from dew.training.memory import (
     remat_topmost,
     remat_topped,
     rewrite_record,
-    step_fits,
     step_fits_admitted,
     unlimited,
 )
@@ -163,16 +162,23 @@ class Companion(NamedTuple):
 
 
 class Room(NamedTuple):
-    """Headroom of a step, its sampled variant when checked, and its optional window commit."""
+    """Admission of the step (its sampled variant when checked), preparation and window commit."""
 
     fit: bool
     headroom: int | None
     commit: int | None = None
+    prepare: int | None = None
+    admitted: tuple[int, int, int] | None = None
+
+    def margins(self) -> dict[str, JSON]:
+        return {"headroom": self.headroom, **({} if self.commit is None else {"commit": self.commit}),
+                **({} if self.prepare is None else {"prepare": self.prepare})}
 
     @property
     def tightest(self) -> int | None:
         """The least headroom of the programs checked: a refused plan's shortfall."""
-        return min((room for room in (self.headroom, self.commit) if room is not None), default=None)
+        return min((room for room in (self.headroom, self.prepare, self.commit) if room is not None),
+                   default=None)
 
 
 TRACING_COLLECTIONS = 50_000
@@ -457,20 +463,20 @@ class Planned:
 
     def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True,
              placed: bool = True) -> Room:
-        """`step_fits` over the shared role inventory (`inventory`/`role_memory`, 18939/18942/19021)."""
-        headroom, simulated = None, is_simulated_pool(mesh)
+        """Record the same role-specific measurements as a search of the live programs."""
+        measured, simulated = Room(fit=True, headroom=None), is_simulated_pool(mesh)
         for role, executable in self.inventory(sampled=sampled):
             role_held, role_built = role_memory(
                 role, held, built, self.candidate.prepared_live, state_resident=self.candidate.state_resident,
                 prepared_arg=self.candidate.prepared_arg, simulated=simulated, placed=placed)
-            fit, room = step_fits(executable, mesh, role_held, role_built, placed=placed)
-            if role == "commit":
-                return Room(fit, headroom, room)
+            fit, room, terms = step_fits_admitted(executable, mesh, role_held, role_built, placed=placed)
+            if role in ("prepare", "commit"):
+                measured = measured._replace(fit=fit, **{role: room})
+            else:
+                measured = measured._replace(fit=fit, headroom=room, admitted=terms)
             if not fit:
-                return Room(fit=False, headroom=room)
-            headroom = room if role == "sampled" or headroom is None else (
-                room if room is None else min(headroom, room))
-        return Room(fit=True, headroom=headroom, commit=None)
+                break
+        return measured
 
     def record(self) -> dict[str, JSON]:
         record: dict[str, JSON] = {"split": self.split, "rows": rows_of(self.candidate.micro), **self.rung}
@@ -1499,16 +1505,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if parting.estimate and self.peaks_in_update(named[0]) and (split := parted(start)) is not None:
             return split
         # Try the most promising place first. Every split left untried remains available below.
-        split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted)
+        split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted, resumed)
         if split is not None:
             return split
-        if resumed is not None:
-            # On from where the start's walk stopped: its next split, down past a fit to the one after its
-            # miss, as its walk would have gone on.
-            self.at(start)
-            if (split := walked(candidates, resumed[0], self.fits_here, after,
-                                coarsest=resumed[1] + 1)) is not None:
-                return split
         missed = self.short(named[0])
         if (split := parted(start)) is not None:
             return split
@@ -1676,17 +1675,30 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def jumps(self, start: Rung, narrow: bool, group: int | None,
               candidates: Sequence[int], named: list[str], ask: Ask,
-              parted: Parted) -> tuple[int | None, list[Rung]]:
+              parted: Parted, resumed: tuple[int, int] | None = None) -> tuple[int | None, list[Rung]]:
         """Price one jump from the starting miss, at the split and narrow copies it missed with, and ask it:
         its place walked past a fit (`asked_jump`), its Newton-Schulz stacks parted where its miss leaves
-        them so (`parted`); on a miss, one jump from that new schedule. A jump to the place priced closest
+        them so (`parted`). On a miss, price remaining places from its schedule. A jump priced closest
         where none cleared is the last the search asks (`asked_closest`). Past the jumps' misses, or where no
         jump reads a place, the place they reached at XLA's default effort (`at_default_effort`: an effort
         change only past the remat jump's miss, row 19657), then the climb (`climbed`)."""
         jumped: list[Rung] = []
         source = start
-        for _ in range(2):
+        # Each successful quote adds a previously unasked rung. The search is
+        # exhausted when the schedules have no common unasked candidate.
+        while True:
             jump = self.jumped(source, narrow, group, candidates, named[self.asked.index(source)])
+            if jump is None and resumed is not None:
+                # The deferred walk measures the missing product at the finer split.
+                # Use that schedule before changing XLA options or climbing every rung.
+                source = self.jumping = start
+                self.at(start)
+                split = walked(candidates, resumed[0], self.fits_here,
+                               functools.partial(self.after, candidates), coarsest=resumed[1] + 1)
+                self.jumping = resumed = None
+                if split is not None:
+                    return split, jumped
+                continue
             if jump is None:
                 break
             if jump.closest:
@@ -1756,8 +1768,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         split misses, what its assumption moved, recorded beside it (`moved`, `jump`'s `missed_by`), whatever
         compile follows."""
         self.jumping = jump.rung
+        # A closest probe starts at the finest possible split. If it fits
+        # despite the forecast, measure coarser splits just as for a cold walk.
         split = ask(jump.rung, "the step does not fit the devices; compiling it again at the place its "
-                    "schedule reads as fitting, %s", jump.first, jump.coarsest, once=jump.closest)
+                    "schedule reads as fitting, %s", jump.first, jump.coarsest)
         self.jumping = None
         at = named[self.asked.index(jump.rung)]
         if (missed := self.shortfall_at(at, candidates[jump.first])) is not None:
@@ -2241,7 +2255,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         common = sorted(set.intersection(*({(at, index) for at, index, _ in verdict} for verdict in read)))
         closest = not common
         if closest:
-            pair = self.nearest_place(start, places, nearest, missed)
+            pair = self.nearest_place(start, places, nearest, missed, candidates)
             if pair is None:
                 return None
             common, quotes = [pair], {pair: nearest[pair]}
@@ -2269,8 +2283,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         unasked = [(at, index) for at, index in common if places[at] not in self.asked]
         at, index = unasked[0] if unasked else common[0]
         # Below its split, the finest a process priced it short at, where a compile misses on that process.
-        below = sorted(split for place, split in nearest.keys() - quotes.keys()
-                       if place == at and split < index)
+        below = [] if closest else sorted(split for place, split in nearest.keys() - quotes.keys()
+                                          if place == at and split < index)
         coarsest = max((max(each, default=-1) for each in self.gather(below)), default=-1) + 1 if index else 0
         jump = places[at]
         self.at(jump)
@@ -2339,35 +2353,29 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return quotes, nearest
 
     def nearest_place(self, start: Rung, places: list[Rung], nearest: Quotes,
-                      missed: Mapping[str, JSON]) -> tuple[int, int] | None:
-        """The place and split a jump asks where no place clears the start's shortfall on every process
-        (`Jump.closest`): where each priced every place the ladder holds at the start's options, the one no
-        compile asked priced nearest clearing it on the process that reads it least, asked once, a miss of
-        it refusing (one compile measures what a refusal on the price alone would assume, a jump's miss
-        before it among the misses priced). None, the jump's record saying why, where a process priced some
-        place none (a remat no statement names, a tile no product prices): the climb asks on by its misses
-        (row 19633). A place at other options no schedule prices (`kept_at`): the closest's own at them is
-        asked after it (`Jump.defaults`)."""
-        margins = self.gather(sorted([at, index, frees - short]
-                                     for (at, index), (frees, _, short) in nearest.items()))
-        priced_by_each = set.intersection(*({at for at, *_ in each} for each in margins))
-        unpriced = sorted(at for at in set(range(len(places))) - priced_by_each
-                          if places[at].options == start.options)
-        pairs = set.intersection(*({(at, index) for at, index, _ in each} for each in margins))
-        if unpriced or not pairs:
-            why = ("a place some process's schedule prices none of" if unpriced
-                   else "no place and split every process prices")
+                      missed: Mapping[str, JSON], candidates: Sequence[int]) -> tuple[int, int] | None:
+        """Verify a predicted miss at the finest split the arguments permit. A head tile may have a
+        price only at the split that traced its product. A miss there cannot rule out the smaller
+        microbatches. Without a common price at the finest split, resume the ordinary walk."""
+        finest = max((i for i, split in enumerate(candidates) if not self.ruled_out(split)), default=None)
+        margins = self.gather(sorted([at, frees - short] for (at, i), (frees, _, short) in nearest.items()
+                                     if i == finest))
+        common = set.intersection(*({at for at, _ in each} for each in margins))
+        unpriced = sorted(at for at, place in enumerate(places)
+                          if place.options == start.options and at not in common)
+        if finest is None or unpriced or not common:
+            why = "incomplete prices at the finest legal split"
             self.jump = {"jumped": False, "why": why,
                          "unpriced": [self.stated_place(places[at]) for at in unpriced], **missed}
             _log.warning("the start's schedule prices no place for its next compile: %s", why)
             return None
-        least = {pair: min(margin for each in margins for *at, margin in each if tuple(at) == pair)
-                 for pair in pairs}
+        least = {at: min(dict(each)[at] for each in margins) for at in common}
         # Of places priced alike, the start's copies kept first, as `jumped` orders the places that fit: their
         # release frees no more than their casts' buffers (`priced`), the bank held again by the reads in
         # their place, so a place and its copy-free twin are often priced alike.
-        return max(sorted(pairs), key=lambda pair: (places[pair[0]] not in self.asked, least[pair],
-                                                    places[pair[0]].narrow == start.narrow))
+        at = max(sorted(common), key=lambda index: (places[index] not in self.asked, least[index],
+                                                     places[index].narrow == start.narrow))
+        return at, finest
 
     def stated_place(self, place: Rung) -> dict[str, JSON]:
         """`place` as a record states a rung (`current`), the search left where it stood."""
