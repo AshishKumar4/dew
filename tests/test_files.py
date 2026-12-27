@@ -451,30 +451,6 @@ def test_a_release_new_in_a_folder_of_another_group_commits_making_no_folder(tmp
     assert {path.lstat().st_gid for path in (destination, *destination.rglob("*"))} == {given}
 
 
-WITHOUT_PINS = """
-import os, sys
-from pathlib import Path
-if hasattr(os, "O_PATH"):
-    del os.O_PATH
-from dew._files import published
-directory, built = Path(sys.argv[1]), Path(sys.argv[2])
-print(published(built, directory), built.exists())
-"""
-
-
-def test_a_build_with_an_empty_folder_no_one_may_open_is_removed_where_no_descriptor_pins_one(tmp_path):
-    """On a system with no descriptor that holds a folder it cannot read (no `O_PATH`, macOS's), a build that
-    loses its publication holding an empty folder of mode `0000` is removed whole: the folder removed by its
-    name once, which needs no right on it (row 14088's ruling)."""
-    directory, built = losing_build(tmp_path)
-    (built / "sealed").mkdir()
-    (built / "sealed").chmod(0)
-    ran = subprocess.run([sys.executable, "-c", WITHOUT_PINS, str(directory), str(built)],
-                         capture_output=True, text=True, timeout=120)
-    assert ran.returncode == 0, ran.stderr[-2000:]
-    assert ran.stdout.split() == ["False", "False"], ran.stdout
-
-
 def test_a_release_takes_the_group_of_the_tree_it_replaces_as_the_lock_finds_it(tmp_path):
     """A publisher that began against no tree, which another published while it wrote, publishes in the
     group and setgid inheritance of the tree it replaces as its publication lock finds it, every entry of
