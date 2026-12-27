@@ -72,6 +72,7 @@ from .expert_exchange import (
     exchanged_rows,
     overflow_rounds,
     round_exchange,
+    rounds_taken,
     wired_round,
 )
 from .expert_parameters import (
@@ -1751,7 +1752,7 @@ def _exchange_shard[Parameters](
     # Every device's slots for every expert, `[sender, expert]` (a dropped slot's sentinel expert sorts last
     # and is sent to no shard), and its slots for every shard, `[sender, receiver]`.
     counts = jax.lax.all_gather(ordered.runs(num_experts)[1], axes, tiled=False)
-    rounds = -(-jnp.max(counts.reshape(shards, shards, per_shard).sum(-1)) // share)
+    rounds = rounds_taken(jnp.max(counts.reshape(shards, shards, per_shard).sum(-1)), share)
 
     def runs_of(start: int | jax.Array) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array]]:
         # A round's runs: each sender's next `share` rows of its run to every shard, from `start` into it, and
@@ -1816,7 +1817,7 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
                               landing_rows=landing_rows, slots=slots, axes=axes)
 
     return overflow_rounds(runs_of, read_projected, routed, rounds, leaves, wide,
-                           slots=slots, landing_rows=landing_rows, most_rounds=-(-most // share),
+                           slots=slots, landing_rows=landing_rows, most_rounds=rounds_taken(most, share),
                            share=share, axes=axes, wire=wire, wire_dtype=wire_dtype,
                            wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
 
@@ -1854,7 +1855,8 @@ def _exchange_combined[Parameters](
     # The most slots a token has on one shard, its top-k (a route may name an expert twice, a recorded one's),
     # and so the most a round's pairs to a peer hold past its share.
     reach = top_k
-    paired = _token_pairs(experts, per_shard, shards, share, -(-most // share))
+    most_rounds = rounds_taken(most, share)
+    paired = _token_pairs(experts, per_shard, shards, share, most_rounds)
 
     def routed() -> jax.Array:
         # Each pair's token row, the pairs peer by peer, each other slot's row past them sent by no run; its
@@ -1864,7 +1866,7 @@ def _exchange_combined[Parameters](
     # Each slot by its round, then by expert, as `_landed` moves a round's: its pair's peer, its pair's place
     # in the peer's run, and its weight.
     slot_order = expert_order((paired.slot_round * (num_experts + 1) + experts).ravel(),
-                              (-(-most // share) + 1) * (num_experts + 1)).slots
+                              (most_rounds + 1) * (num_experts + 1)).slots
     peer = jnp.minimum(experts.ravel()[slot_order] // per_shard, shards - 1)
     index = paired.in_run[paired.placed.ravel()[slot_order]]
     weights = _permute(input_weights.reshape(-1), slot_order, _inverted(slot_order))
