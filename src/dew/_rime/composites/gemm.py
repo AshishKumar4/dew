@@ -517,6 +517,8 @@ def batched_gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = 
 def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_mode: str, accumulate: bool,
                          uses_pdl: bool, accurate: bool, output_dtype: str | None = None,
                          hook: str | None = None, requested_splits: int = 0) -> jax.Array:
+    from dew.nn.kernels.xla_products import CONTRACTED_ROWS, ragged_placement
+
     del uses_pdl, accurate, requested_splits
     a, b, offsets = operands[0], operands[1], operands[2]
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
@@ -531,22 +533,30 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
     a_eff = rows_taken(a, gather_a) if gather_a is not None else a
     b_eff = rows_taken(b, gather_b) if gather_b is not None else b
     groups = offsets.shape[0] - 1
-    group_ids, routed = _row_groups(offsets, a_eff.shape[0])
-    # Weight gradient: dW[g, n, k] = sum_{m in g} A_eff[m, n] * B_eff[m, k], no row outside every group read.
-    def group_grad(g: jax.Array) -> jax.Array:
-        mask = ((group_ids == g) & routed).astype(jnp.float32)[:, None]
-        am = a_eff.astype(jnp.float32) * mask
-        return lax.dot_general(am, b_eff.astype(jnp.float32), (((0,), (0,)), ((), ())))
-
-    dw = jax.vmap(group_grad)(jnp.arange(groups, dtype=jnp.int32))
+    rows = a_eff.shape[0]
+    # Weight gradient: dW[g, n, k] = sum_{m in [offsets[g], offsets[g+1])} A_eff[m, n] * B_eff[m, k].
+    # Contract via `lax.ragged_dot_general` (`CONTRACTED_ROWS`) so memory stays O(1) instead of `vmap`'s
+    # O(G * M * N) masked broadcast; prepending `clamped[:1]` skips rows before `offsets[0]` and leaves rows
+    # past `clamped[-1]` unread.
+    clamped = jnp.clip(offsets.astype(jnp.int32), 0, rows)
+    sizes = jnp.concatenate([clamped[:1], jnp.maximum(jnp.diff(clamped), 0)])
+    same_wide = (a_eff.dtype == b_eff.dtype
+                 and a_eff.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)))
+    lhs = a_eff if same_wide else a_eff.astype(jnp.float32)
+    rhs = b_eff if same_wide else b_eff.astype(jnp.float32)
+    dw = lax.ragged_dot_general(
+        lhs, rhs, sizes, CONTRACTED_ROWS,
+        preferred_element_type=jnp.float32,
+        out_sharding=ragged_placement((None, (lhs, 1), (rhs, 1)), sizes),
+    )[1:]
     if hook is not None:
         from dew._rime import hooks
 
         # The epilogue program at each element of `[G, N, K]`, its sides the operands after every other.
-        _, rows, cols = dw.shape
+        _, rows_n, cols_k = dw.shape
         (dw,) = hooks.apply(hook, [dw], operands[cursor:],
-                            rows=jnp.arange(rows, dtype=jnp.int32)[None, :, None],
-                            cols=jnp.arange(cols, dtype=jnp.int32)[None, None, :],
+                            rows=jnp.arange(rows_n, dtype=jnp.int32)[None, :, None],
+                            cols=jnp.arange(cols_k, dtype=jnp.int32)[None, None, :],
                             groups=jnp.arange(groups, dtype=jnp.int32)[:, None, None])
     if accum is not None:
         dw = dw + accum.astype(jnp.float32)
