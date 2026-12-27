@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 import gc
 import hashlib
@@ -460,18 +461,18 @@ def release() -> None:
     and those Dew's own programs keep past jit's caches (`dew.nn.kernels.options.release`, where a test
     loaded the kernels: importing them here would make every file's run execute the kernel toolkit's
     modules, each file's cache key then moving with every edit to them; trains 1107 and 1108 kept 0 of
-    4,324 rows so). First, the work Dew still runs on its own threads ends (`dew._coordination.work_finished`:
-    a server compiling its next step behind, `engine.compiled_behind`), whose trace would add to the caches
+    4,324 rows so). No work Dew runs behind its caller runs meanwhile (`dew._coordination.work_held`: a
+    server compiling its next step, `engine.compiled_behind`), whose trace would add to the caches
     `jax.clear_caches` walks."""
-    if (coordination := sys.modules.get("dew._coordination")) is not None:
-        coordination.work_finished()
-    if (terms := sys.modules.get("float64_terms")) is not None:
-        terms.released()
-    if (options := sys.modules.get("dew.nn.kernels.options")) is not None:
-        options.release()
-    if (contracts := sys.modules.get("contract_support")) is not None:
-        contracts.released()
-    jax.clear_caches()
+    coordination = sys.modules.get("dew._coordination")
+    with contextlib.nullcontext() if coordination is None else coordination.work_held():
+        if (terms := sys.modules.get("float64_terms")) is not None:
+            terms.released()
+        if (options := sys.modules.get("dew.nn.kernels.options")) is not None:
+            options.release()
+        if (contracts := sys.modules.get("contract_support")) is not None:
+            contracts.released()
+        jax.clear_caches()
     gc.collect()
 
 

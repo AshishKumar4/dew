@@ -38,7 +38,7 @@ from dew._coordination import (
     agreed,
     agreed_values,
     agreeing_apart,
-    finish_at_exit,
+    begun_behind,
     from_every_process,
     participants,
     stop_at_exit,
@@ -603,7 +603,7 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     Over several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps
     agree beside it; every process starts a stream's work alike, and work that fails on one fails on each
     (`agreed`), so none serves by what its peers lack. The process's exit waits for work still running
-    (`finish_at_exit`), as for any program's compile begun beside its caller (`options.compiling`). The thread
+    (`begun_behind`), as for any program's compile begun beside its caller (`options.compiling`). The thread
     and the future its outcome settles."""
     from dew.nn.kernels.compiling import Behind, behind
 
@@ -622,13 +622,8 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
             settled_by.set_exception(failure)
         else:
             settled_by.set_result(outcome)
-        finally:
-            withdraw()
 
-    thread = threading.Thread(target=carried.run, args=(compiled,), name=name, daemon=True)
-    withdraw = finish_at_exit(thread, said)
-    thread.start()
-    return thread, settled_by
+    return begun_behind(functools.partial(carried.run, compiled), name=name, waiting=said), settled_by
 
 
 class Waiting[T]:
