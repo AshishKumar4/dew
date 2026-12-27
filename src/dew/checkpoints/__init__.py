@@ -706,15 +706,14 @@ def _from_table_record(recorded: JSON) -> dict[str, np.ndarray]:
 
 
 class _RankedSteps(preservation.PreservationPolicy):
-    """Orbax's retention of a run's steps: each step its rules give a reason to keep, the readers of its
-    items (`roles`), which `Checkpoints._project` cuts it to once the save that changed them has landed."""
+    """Plan the readers of each save. Orbax retains the steps and `_project` keeps the items they read."""
 
     def __init__(self, checkpoints):
         self.checkpoints = checkpoints
 
     def should_preserve(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo], *,
                         context: preservation.PreservationContext) -> Sequence[bool]:
-        held = self.roles(checkpoints, context)
+        held = self.plan(checkpoints, context)
         deleting = self.checkpoints._deleting
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
         # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
@@ -722,14 +721,12 @@ class _RankedSteps(preservation.PreservationPolicy):
         if deleting is not None and any(not held[checkpoint.step] and checkpoint.step in deleting[2]
                                         for checkpoint in checkpoints):
             deleting[0].join()
-        newest = max((checkpoint.step for checkpoint in checkpoints), default=None)
-        self.checkpoints._plan = None if newest is None else (newest, held)
         self.checkpoints._planned = checkpoints, context
         return [bool(held[checkpoint.step]) for checkpoint in checkpoints]
 
-    def roles(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
-              context: preservation.PreservationContext) -> dict[int, frozenset[str]]:
-        """Union all reasons to keep each step. Rankings and predicates see the same published scores."""
+    def plan(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
+             context: preservation.PreservationContext) -> dict[int, frozenset[str]]:
+        """Plan each step's items using the same scores for rankings and predicates."""
         owner, keep = self.checkpoints, self.checkpoints.keep
         records = published_records(owner, [checkpoint.step for checkpoint in checkpoints])
 
@@ -747,12 +744,10 @@ class _RankedSteps(preservation.PreservationPolicy):
                     roles[checkpoint.step].add(role)
 
         kept_whole = MODEL if keep.weights_only else RESUME
-        # Orbax's selectors over the steps in order: the latest among those a resume reads, and among those
-        # a model's reader reads, a weights-only snapshot's or average's (`Decide.save`), their models;
-        # and every `every`-th step.
-        for role in (RESUME, MODEL):
-            held_by = [checkpoint for checkpoint in ordered if role in owner._roles_held(checkpoint.step)]
-            if keep.latest:
+        available = {step: owner._roles_held(step) for step in roles}
+        if keep.latest:
+            for role in (RESUME, MODEL):
+                held_by = [checkpoint for checkpoint in ordered if role in available[checkpoint.step]]
                 chosen(held_by, preservation.LatestN(n=keep.latest), role)
         if keep.every:
             chosen(ordered, preservation.EveryNSteps(interval_steps=keep.every), kept_whole)
@@ -794,8 +789,10 @@ class _RankedSteps(preservation.PreservationPolicy):
                 roles[checkpoint.step].add(PROFILES)
             if checkpoint.step == owner._provisional:
                 roles[checkpoint.step].add(RESUME)
-        return {step: frozenset().union(*(_NEEDS[role] for role in held)) & owner._roles_held(step)
-                for step, held in roles.items()}
+        needed = {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
+                  for step, held in roles.items()}
+        owner._plan = (ordered[-1].step, needed) if ordered else None
+        return needed
 
 
 def _rmtrees(paths: Sequence[epath.Path], failures: list[OSError]) -> None:
@@ -1507,10 +1504,8 @@ class Checkpoints:
         return rules
 
     def _project(self) -> None:
-        """Cut each committed step to the items its readers read, as the retention that ran with the newest
-        save decided (`_RankedSteps.roles`, row 4311), once that save has landed: as Orbax deletes a step no
-        reader keeps only once the save that dropped it commits (its `_finalize`), so a save that fails leaves
-        every step as it was. Process 0 records a step's kept items beside them (`PROJECTED`), then deletes
+        """Cut retained steps to their readers' items once the newest save commits. A failed save leaves
+        every step as it was. Process 0 records each step's kept items (`PROJECTED`), then deletes
         the rest, and hands every process the steps it cut; a step whose deletion was cut short reads as cut,
         and its leftovers go at the first projection of a later process. It runs where every process of the
         pool does, in `save`, `wait` and `close`, before the store's collection reads the steps' references
@@ -1535,8 +1530,10 @@ class Checkpoints:
             steps = set(persistent.all_steps())
             swept(self, steps)
             for step, needed in roles.items():
+                if not needed or step not in steps or not self._complete(step):
+                    continue
                 payloads = self._payloads(step)
-                if not needed or step not in steps or ONE_ITEM in payloads or not self._complete(step):
+                if ONE_ITEM in payloads:
                     continue
                 root = epath.Path(self.path(step))
                 kept = [name for name in ROLES if name in needed and name in payloads]
@@ -2454,6 +2451,7 @@ class Checkpoints:
 
         def detached():
             self._manager, self._local_manager, self._pending, self._unlanded = None, None, None, None
+            self._planned = self._plan = None
             self._metadata = self._recovery = None
             self._committed.clear()
             self._staged.clear()
