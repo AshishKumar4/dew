@@ -298,6 +298,44 @@ def whole_along_placement(x, axis: int, onto: int | None = None) -> jax.sharding
     return jax.sharding.NamedSharding(placed.mesh, with_partitions(placed.spec, tuple(entries)))
 
 
+def align_contracted_pair(
+    lhs: jax.Array, rhs: jax.Array, dim_l: int, dim_r: int, *,
+    only_if: frozenset[str] = frozenset(),
+) -> tuple[jax.Array, jax.Array, tuple[str, ...]]:
+    """Align Explicit contracted axes `(dim_l, dim_r)` of `(lhs, rhs)` to one canonical `common` tuple
+    so `shard_map` over `common` always sees exact matching specs (and never a non-prefix subset)."""
+    left, right = explicit_placement(jax.typeof(lhs)), explicit_placement(jax.typeof(rhs))
+    if left is None or right is None or left.spec.unreduced or right.spec.unreduced:
+        return lhs, rhs, ()
+    explicit = set(left.mesh.explicit_axes)
+    unconstrained = jax.sharding.PartitionSpec.UNCONSTRAINED
+    lefts = list(spec_partitions(left.spec, lhs.ndim))
+    rights = list(spec_partitions(right.spec, rhs.ndim))
+    mine = () if lefts[dim_l] is unconstrained else tuple(
+        n for n in mesh_axes(lefts[dim_l]) if n in explicit)
+    theirs = () if rights[dim_r] is unconstrained else tuple(
+        n for n in mesh_axes(rights[dim_r]) if n in explicit)
+    common = tuple(n for n in mine if n in theirs)
+    if not common or (only_if and not (only_if & set(common))):
+        return lhs, rhs, ()
+
+    def _place(entry, assigned: tuple[str, ...]):
+        if entry is unconstrained:
+            return entry
+        combined = (*assigned, *(n for n in mesh_axes(entry) if n not in explicit))
+        return None if not combined else combined[0] if len(combined) == 1 else combined
+
+    lefts[dim_l] = _place(lefts[dim_l], common)
+    rights[dim_r] = _place(rights[dim_r], common)
+    if lefts != list(spec_partitions(left.spec, lhs.ndim)):
+        lhs = jax.sharding.reshard(lhs, jax.sharding.NamedSharding(
+            left.mesh, with_partitions(left.spec, tuple(lefts))))
+    if rights != list(spec_partitions(right.spec, rhs.ndim)):
+        rhs = jax.sharding.reshard(rhs, jax.sharding.NamedSharding(
+            right.mesh, with_partitions(right.spec, tuple(rights))))
+    return lhs, rhs, common
+
+
 def contracted_placement(
     lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, separate_collectives: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.sharding.NamedSharding | None, tuple[str, ...]]:

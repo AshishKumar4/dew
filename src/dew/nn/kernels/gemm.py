@@ -2159,7 +2159,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     (`_prologue_cotangents`), so its product stores it so. With `wide_rows`, `lhs`'s cotangent is left wide
     (fp32 or wider), through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums
     before it rounds once (row 12396)."""
-    from dew.mesh import explicit_placement
+    from dew.mesh import explicit_placement, summed_over
     from dew.nn.kernels.gemm_route import Consumer, _keeps_launch, prologue_pulled
 
     from .grouped_rows import align_cotangent_pair, compatible_added, cotangent_aval
@@ -2174,8 +2174,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     at_compute = prologue is not None or float_bits.dtype_lossless_in(lhs.dtype, compute)
     operand_dtype = jnp.dtype(compute if at_compute else lhs.dtype)
     target_ct = None
-    if plain['gather'] is None and any(
-            explicit_placement(jax.typeof(a)) is not None for a in (lhs, *prologue_arrays)):
+    if any(explicit_placement(jax.typeof(a)) is not None for a in (lhs, *prologue_arrays)):
         if prologue is None:
             target_ct = cotangent_aval(lhs)
         else:
@@ -2188,6 +2187,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                 lhs, *prologue_arrays,
             )
             target_ct = cotangent_aval(out_sds)
+        tp = explicit_placement(target_ct)
+        if plain['gather'] is not None and tp is not None and tp.spec.unreduced:
+            target_ct = target_ct.update(
+                sharding=jax.sharding.NamedSharding(tp.mesh, summed_over(tp.spec, frozenset())))
     ct_placed = explicit_placement(target_ct) if target_ct is not None else None
     unreduced = ct_placed.spec.unreduced if ct_placed is not None else frozenset()
     wide = at_least_fp32(lhs.dtype, operand_dtype, *(d.dtype for d, _ in reached if wide_rows))

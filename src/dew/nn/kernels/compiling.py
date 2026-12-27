@@ -346,27 +346,44 @@ def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
     return None if devices is None or next(iter(devices)).platform != "gpu" else devices
 
 
-def args_target_gpu(args: tuple, kwargs: dict, shardings: tuple = ()) -> bool:
-    """Whether a jit call over `(args, kwargs)` and optional `shardings` targets GPU devices."""
+def args_target_gpu(leaves: Sequence, shardings: tuple = ()) -> bool:
+    """Whether dynamic call `leaves` and `shardings` (already unwrapped via `unlaid`) target a GPU,
+    matching `restarts.place` (`uncommitted` arrays skipped, `Tracer` checked before `jax.Array`,
+    `AbstractMesh` and trace contexts routed through `generation.backend()`)."""
+    from jax import core as jax_core
+    from jax._src import mesh as mesh_lib
     from jax.sharding import AbstractMesh, NamedSharding
 
-    for leaf in jax.tree.leaves((args, kwargs, shardings)):
-        if isinstance(leaf, jax.sharding.Sharding):
-            sharding = leaf
-        elif isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct)):
+    saw_abstract = False
+    for leaf in leaves:
+        if isinstance(leaf, jax_core.Tracer):
+            sharding = jax.typeof(leaf).sharding
+        elif isinstance(leaf, jax.Array):
+            if not leaf.committed:
+                continue
+            sharding = leaf.sharding
+        elif isinstance(leaf, jax.ShapeDtypeStruct):
             sharding = leaf.sharding
         else:
             continue
-        if not isinstance(sharding, jax.sharding.Sharding):
-            continue
         if isinstance(sharding, NamedSharding) and isinstance(sharding.mesh, AbstractMesh):
+            saw_abstract = True
             continue
-        for dev in sharding.device_set:
-            return dev.platform == "gpu"
-    mesh = jax.sharding.get_mesh()
-    if not mesh.empty:
-        return next(iter(mesh.devices.flat)).platform == "gpu"
-    return jax.default_backend() == "gpu"
+        if isinstance(sharding, jax.sharding.Sharding):
+            for dev in sharding.device_set:
+                return dev.platform == "gpu"
+    for held in jax.tree.leaves(shardings):
+        if isinstance(held, NamedSharding) and isinstance(held.mesh, AbstractMesh):
+            saw_abstract = True
+            continue
+        if isinstance(held, jax.sharding.Sharding):
+            for dev in held.device_set:
+                return dev.platform == "gpu"
+    if not saw_abstract and jax_core.trace_state_clean():
+        around = mesh_lib.get_concrete_mesh()
+        if around is not None and not around.empty:
+            return next(iter(around.devices.flat)).platform == "gpu"
+    return generation.backend() == "gpu"
 
 
 def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> dict:

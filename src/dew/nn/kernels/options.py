@@ -1116,21 +1116,28 @@ class OuterProgram:
             self._compiles.clear()
             self._kept.clear()
 
-    def _effective_arguments(self, *, exported: bool = False, gpu: bool = False) -> dict:
+    def _targets_gpu(self, args: tuple, kwargs: dict) -> bool:
+        from dew.nn.kernels import compiling
+
+        _, dynamic, named = self._arguments(args, kwargs)
+        shardings = tuple(unlaid(self.arguments.get(k)) for k in ("in_shardings", "out_shardings"))
+        return compiling.args_target_gpu(jax.tree.leaves((dynamic, named)), shardings)
+
+    def _effective_arguments(self, *, exported: bool = False, gpu: bool | Callable[[], bool] = False) -> dict:
         if exported:
             return {name: unlaid(value) if name == "in_shardings" else value
                     for name, value in self.arguments.items() if name.startswith(("static_", "in_"))}
-        ambient = effective_compiler_options(gpu=gpu)
-        return (self.arguments if not ambient
-                else {**self.arguments, "compiler_options": merged(self.arguments.get("compiler_options"),
-                                                                   ambient)})
+        want_gpu = rime_passes_disabled() and (gpu() if callable(gpu) else gpu)
+        ambient = effective_compiler_options(gpu=True) if want_gpu else compiler_options()
+        if not ambient:
+            return self.arguments
+        return {**self.arguments, "compiler_options": merged(self.arguments.get("compiler_options"), ambient)}
 
-    def _jitted(self, *, gpu: bool = False) -> jax.stages.Wrapped:
-        """Its jit, of a callable of its own, past JAX's trace cache (a relowering's, `compiled`)."""
+    def _jitted(self, *, gpu: bool | Callable[[], bool] = False) -> jax.stages.Wrapped:
         return jax.jit(_fresh(self.function), **self._effective_arguments(gpu=gpu))
 
-    def jitted(self, function: Callable, *, exported: bool = False, gpu: bool = False) -> jax.stages.Wrapped:
-        """The jit of `function` under this program's arguments (or export-only arguments)."""
+    def jitted(self, function: Callable, *, exported: bool = False,
+               gpu: bool | Callable[[], bool] = False) -> jax.stages.Wrapped:
         return jax.jit(functools.wraps(self.function)(function),
                        **self._effective_arguments(exported=exported, gpu=gpu))
 
@@ -1195,11 +1202,7 @@ class OuterProgram:
         def traced_by(*, fresh: bool = False):
             nonlocal made
             if fresh:
-                from dew.nn.kernels import compiling
-
-                gpu = compiling.args_target_gpu(
-                    args, kwargs, (self.arguments.get("in_shardings"), self.arguments.get("out_shardings")))
-                made = self._jitted(gpu=gpu), refusals._snapshot()
+                made = (self._jitted(gpu=lambda: self._targets_gpu(args, kwargs)), refusals._snapshot())
             with refusals.reading(made[1], frozen=frozen and not fresh) as read:
                 reads.append(read)
                 return made[0].trace(*args, **kwargs)
@@ -1838,13 +1841,9 @@ class OuterProgram:
             key = None if unheld else self._held_key(args, kwargs)
             held = None if key is None else self._held_jit(key)
             marks = route_marks()
-            from dew.nn.kernels import compiling
-
-            gpu = compiling.args_target_gpu(
-                args, kwargs, (self.arguments.get("in_shardings"), self.arguments.get("out_shardings")))
+            jit = held if held is not None else self._jitted(gpu=lambda: self._targets_gpu(args, kwargs))
             outcome, reads = _read_by(functools.partial(
-                self._traced, (self._jitted(gpu=gpu) if held is None else held, snapshot),
-                args, kwargs, frozen=held is not None))
+                self._traced, (jit, snapshot), args, kwargs, frozen=held is not None))
             if isinstance(outcome, refusals.ReadingRefused):
                 # A held jit's trace recorded a refusal (its cached program dropped): it took nothing, and
                 # the next trace, under the refusals with it, takes a jit of its own.

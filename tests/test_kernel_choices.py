@@ -654,100 +654,104 @@ print(json.dumps({
 
 def test_explicit_reduced_paired_prologue_grouped_and_vmap_numerics(tmp_path):
     """Covers row 20543 F1-F4 on 8-device 3D Explicit `(fsdp, tp, sp)` and 2-device Explicit `fsdp`:
-    - F1: conflicting paired feature partitions `P('tp','fsdp')` + `P('sp','fsdp')` with gathered LHS.
-    - F2: gathered LHS with `Hook(jax.lax.neg)` prologue and `prologue_pullback='xla'`.
-    - F3: reduced grouped bank `[2,16,16]` gathered over `P(None,'fsdp',None)` and reduced grouped LHS.
-    - F4: `jax.vmap` folded batched pullback preserves `unreduced` without an extra `all_reduce`."""
+    paired conflicting partitions (with and without scatter), `Hook(neg)` prologue pullback, reduced
+    grouped banks/LHS (including straddling group sizes and compound `tp,fsdp`), and `vmap` pullback."""
     from process_support import fresh
 
     script = """
 import json, jax, jax.numpy as jnp, numpy as np
-from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 from dew import kernels
 from dew.nn import sharding
 from dew.nn.kernels import gemm, lowered
 from dew.nn.kernels.hooks import Hook
 
 devs = np.array(jax.devices()[:8])
-m3 = Mesh(devs.reshape(2, 2, 2), ("fsdp", "tp", "sp"),
-          axis_types=(AxisType.Explicit, AxisType.Explicit, AxisType.Explicit))
+m3 = Mesh(devs.reshape(2, 2, 2), ("fsdp", "tp", "sp"), axis_types=(AxisType.Explicit,) * 3)
+m2 = Mesh(devs[:4].reshape(2, 2), ("fsdp", "tp"), axis_types=(AxisType.Explicit,) * 2)
 m1 = Mesh(devs[:2], ("fsdp",), axis_types=(AxisType.Explicit,))
-rng = np.random.default_rng(19)
-a2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
-b2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
-c2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
-bank = jnp.asarray(rng.standard_normal((2, 16, 16), dtype=np.float32), jnp.bfloat16)
-a_bat = jnp.asarray(rng.standard_normal((2, 16, 16), dtype=np.float32), jnp.bfloat16)
-gs = jnp.array([8, 8], dtype=jnp.int32)
-put = lambda arr, m, *spec: jax.device_put(arr, NamedSharding(m, PartitionSpec(*spec)))
+rng, bf16, f32 = np.random.default_rng(19), jnp.bfloat16, jnp.float32
+mk = lambda *s: jnp.asarray(rng.standard_normal(s, dtype=np.float32), bf16)
+a2, b2, c2 = mk(16, 16), mk(16, 16), mk(16, 16)
+bank, bank2, a_bat = mk(2, 16, 16), mk(2, 16, 16), mk(2, 16, 16)
+gs, gs_s = jnp.array([8, 8], jnp.int32), jnp.array([5, 11], jnp.int32)
+perm = jnp.arange(15, -1, -1, jnp.int32)
+put = lambda arr, m, *spec: jax.device_put(arr, NamedSharding(m, P(*spec)))
 err = lambda x, y: float(np.max(np.abs(np.asarray(x, np.float32) - np.asarray(y, np.float32))))
+J, G, F, rd = jax.jit, jax.grad, lambda a: a.astype(f32), jax.lax.ragged_dot
 def f1_fn(p, q0, q1):
-    gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
+    gp = sharding.gathered_over(p, P("fsdp", None), "fsdp")
     with kernels.use(grouped_matmul="xla"):
-        y0, y1 = gemm.gemm(gp, q0, paired=q1, out_dtype=jnp.bfloat16,
-                           out_dtypes=(jnp.bfloat16, jnp.bfloat16))
-    return jnp.sum(y0.astype(jnp.float32) + y1.astype(jnp.float32))
+        y0, y1 = gemm.gemm(gp, q0, paired=q1, out_dtype=bf16, out_dtypes=(bf16, bf16))
+    return jnp.sum(F(y0) + F(y1))
+def f1_sc(p, w0, w1, sizes, sc):
+    gp = sharding.gathered_over(p, P("fsdp", None), "fsdp")
+    with kernels.use(grouped_matmul="xla"):
+        y0, y1 = gemm.gemm(gp, w0, group_sizes=sizes, paired=w1, scatter=sc,
+                           out_dtype=bf16, out_dtypes=(bf16, bf16))
+    return jnp.sum(F(y0) + F(y1))
 def f2_fn(p, q):
-    gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
+    gp = sharding.gathered_over(p, P("fsdp", None), "fsdp")
     with kernels.use(grouped_matmul="xla", prologue_pullback="xla"):
-        y = gemm.gemm(gp, q, prologue=Hook(jax.lax.neg), out_dtype=jnp.bfloat16)
-    return jnp.sum(y.astype(jnp.float32))
+        return jnp.sum(F(gemm.gemm(gp, q, prologue=Hook(jax.lax.neg), out_dtype=bf16)))
 def f3_bank(p, w, sizes):
-    gw = sharding.gathered_over(w, PartitionSpec(None, "fsdp", None), "fsdp")
+    gw = sharding.gathered_over(w, P(None, "fsdp", None), "fsdp")
     with kernels.use(grouped_matmul="xla"):
-        y = gemm.gemm(p, gw, group_sizes=sizes, out_dtype=jnp.bfloat16)
-    return jnp.sum(y.astype(jnp.float32))
-def f3_lhs(p, w, sizes):
-    gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
+        return jnp.sum(F(gemm.gemm(p, gw, group_sizes=sizes, out_dtype=bf16)))
+def f3_lhs(p, w, sizes, spec=P("fsdp", None)):
+    gp = sharding.gathered_over(p, spec, "fsdp")
     with kernels.use(grouped_matmul="xla"):
-        y = gemm.gemm(gp, w, group_sizes=sizes, out_dtype=jnp.bfloat16)
-    return jnp.sum(y.astype(jnp.float32))
-def f4_vmap(p_bat, q):
-    gp = sharding.gathered_over(p_bat, PartitionSpec(None, "fsdp", None), "fsdp")
-    def one(p):
-        with kernels.use(grouped_matmul="xla"):
-            return gemm.gemm(p, q, out_dtype=jnp.bfloat16)
-    return jnp.sum(jax.vmap(one)(gp).astype(jnp.float32))
-r1 = jax.grad(lambda p, q0, q1: jnp.sum(
-    p.astype(jnp.float32) @ q0.astype(jnp.float32) + p.astype(jnp.float32) @ q1.astype(jnp.float32)),
-    (0, 1, 2))(a2, b2, c2)
-r2 = jax.grad(lambda p, q: jnp.sum((-p.astype(jnp.float32)) @ q.astype(jnp.float32)), (0, 1))(a2, b2)
-r3 = jax.grad(lambda p, w: jnp.sum(jax.lax.ragged_dot(
-    p.astype(jnp.float32), w.astype(jnp.float32), gs)), (0, 1))(a2, bank)
-r4 = jax.grad(lambda pb, q: jnp.sum(
-    jax.vmap(lambda p: p.astype(jnp.float32) @ q.astype(jnp.float32))(pb)), (0, 1))(a_bat, b2)
+        return jnp.sum(F(gemm.gemm(gp, w, group_sizes=sizes, out_dtype=bf16)))
+def f4_vmap(pb, q):
+    gp = sharding.gathered_over(pb, P(None, "fsdp", None), "fsdp")
+    with kernels.use(grouped_matmul="xla"):
+        return jnp.sum(F(jax.vmap(lambda p: gemm.gemm(p, q, out_dtype=bf16))(gp)))
+r1 = G(lambda p, q0, q1: jnp.sum(F(p) @ F(q0) + F(p) @ F(q1)), (0, 1, 2))(a2, b2, c2)
+r1s = G(lambda p, w0, w1: jnp.sum(rd(F(p), F(w0), gs) + rd(F(p), F(w1), gs)), 0)(a2, bank, bank2)
+r2 = G(lambda p, q: jnp.sum((-F(p)) @ F(q)), (0, 1))(a2, b2)
+r3 = G(lambda p, w: jnp.sum(rd(F(p), F(w), gs)), (0, 1))(a2, bank)
+r3s = G(lambda p, w: jnp.sum(rd(F(p), F(w), gs_s)), (0, 1))(a2, bank)
+r4 = G(lambda pb, q: jnp.sum(jax.vmap(lambda p: F(p) @ F(q))(pb)), (0, 1))(a_bat, b2)
 with jax.set_mesh(m3):
-    g1 = jax.jit(jax.grad(f1_fn, (0, 1, 2)))(
-        put(a2, m3, "fsdp", None), put(b2, m3, "tp", "fsdp"), put(c2, m3, "sp", "fsdp"))
+    pa3 = put(a2, m3, "fsdp", None)
+    g1 = J(G(f1_fn, (0, 1, 2)))(pa3, put(b2, m3, "tp", "fsdp"), put(c2, m3, "sp", "fsdp"))
+    g1s = J(G(f1_sc, 0))(pa3, put(bank, m3, None, "tp", "fsdp"),
+                         put(bank2, m3, None, "sp", "fsdp"), put(gs, m3), put(perm, m3))
+with jax.set_mesh(m2):
+    g3c = J(G(lambda p, w, s: f3_lhs(p, w, s, P(("tp", "fsdp"), None)), (0, 1)))(
+        put(a2, m2, ("tp", "fsdp"), None), put(bank, m2, None, None, ("tp", "fsdp")), put(gs, m2))
 with jax.set_mesh(m1):
-    g2 = jax.jit(jax.grad(f2_fn, (0, 1)))(put(a2, m1, "fsdp", None), put(b2, m1, None, "fsdp"))
-    g3b = jax.jit(jax.grad(f3_bank, (0, 1)))(
-        put(a2, m1, "fsdp", None), put(bank, m1, None, "fsdp", None), put(gs, m1))
-    g3l = jax.jit(jax.grad(f3_lhs, (0, 1)))(
-        put(a2, m1, "fsdp", None), put(bank, m1, None, None, "fsdp"), put(gs, m1))
-    g4 = jax.jit(jax.grad(f4_vmap, (0, 1)))(
-        put(a_bat, m1, None, "fsdp", None), put(b2, m1, None, "fsdp"))
-    vmap_ops = lowered.operations(jax.jit(jax.grad(f4_vmap, (0, 1))).lower(
-        put(a_bat, m1, None, "fsdp", None), put(b2, m1, None, "fsdp")))
+    pa1, pb1 = put(a2, m1, "fsdp", None), put(bank, m1, None, "fsdp", None)
+    g2 = J(G(f2_fn, (0, 1)))(pa1, put(b2, m1, None, "fsdp"))
+    g3b = J(G(f3_bank, (0, 1)))(pa1, pb1, put(gs, m1))
+    g3bs = J(G(f3_bank, (0, 1)))(pa1, pb1, put(gs_s, m1))
+    f3b_ops = lowered.operations(J(G(f3_bank, (0, 1))).lower(pa1, pb1, put(gs_s, m1)))
+    g3l = J(G(f3_lhs, (0, 1)))(pa1, put(bank, m1, None, None, "fsdp"), put(gs, m1))
+    pbat, pq = put(a_bat, m1, None, "fsdp", None), put(b2, m1, None, "fsdp")
+    g4 = J(G(f4_vmap, (0, 1)))(pbat, pq)
+    vmap_ops = lowered.operations(J(G(f4_vmap, (0, 1))).lower(pbat, pq))
 print(json.dumps({
     "errs": {
-        "f1_0": err(g1[0], r1[0]), "f1_1": err(g1[1], r1[1]), "f1_2": err(g1[2], r1[2]),
+        "f1_0": err(g1[0], r1[0]), "f1_1": err(g1[1], r1[1]), "f1_2": err(g1[2], r1[2]), "f1s": err(g1s, r1s),
         "f2_0": err(g2[0], r2[0]), "f2_1": err(g2[1], r2[1]),
         "f3b_0": err(g3b[0], r3[0]), "f3b_1": err(g3b[1], r3[1]),
+        "f3bs_0": err(g3bs[0], r3s[0]), "f3bs_1": err(g3bs[1], r3s[1]),
         "f3l_0": err(g3l[0], r3[0]), "f3l_1": err(g3l[1], r3[1]),
+        "f3c_0": err(g3c[0], r3[0]), "f3c_1": err(g3c[1], r3[1]),
         "f4_0": err(g4[0], r4[0]), "f4_1": err(g4[1], r4[1]),
     },
-    "vmap_ar": vmap_ops.count("stablehlo.all_reduce"),
-    "specs": [list(x.sharding.spec) for x in (g1[0], g2[0], g3b[1], g3l[0], g4[0])],
+    "ars": [f3b_ops.count("stablehlo.all_reduce"), vmap_ops.count("stablehlo.all_reduce")],
+    "specs": [list(x.sharding.spec) for x in (g1[0], g1s, g2[0], g3b[1], g3bs[1], g3l[0], g3c[0], g4[0])],
 }))
 """
     got = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
                 variables={"CUDA_VISIBLE_DEVICES": ""},
                 flags="--xla_force_host_platform_device_count=8")
     assert all(v < 0.25 for v in got["errs"].values()), got
-    assert got["vmap_ar"] == 0, got
+    assert got["ars"] == [0, 0], got
     assert got["specs"] == [
-        ["fsdp", None], ["fsdp", None], [None, "fsdp", None], ["fsdp", None], [None, "fsdp", None],
+        ["fsdp", None], ["fsdp", None], ["fsdp", None], [None, "fsdp", None],
+        [None, "fsdp", None], ["fsdp", None], [["tp", "fsdp"], None], [None, "fsdp", None],
     ], got
 
 

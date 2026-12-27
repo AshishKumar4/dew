@@ -779,10 +779,22 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
     from dew.nn.kernels import compiling, generation
 
     assert compiling.overrides(false_lowered, None)["xla_cpu_enable_fast_math"] is False
+    # Tracing inside `jax.eval_shape` must not touch tracer `.sharding` or `get_mesh()`.
+    from dew import kernels
+
+    assert jax.eval_shape(lambda x: plain.trace(x).out_info, rows).shape == rows.shape
+    with generation.assumed("sm103"), kernels.use(grouped_matmul="xla"):
+        assert jax.eval_shape(lambda x: plain.trace(x).out_info, rows).shape == rows.shape
     gpus = generation.compile_only_gpus("sm103", 1)
     gpu_x = jax.ShapeDtypeStruct((16, 16), jnp.bfloat16,
                                  sharding=NamedSharding(Mesh(np.array(gpus), ("d",)), PartitionSpec()))
     gpu_low = owned_program(double).lower(gpu_x)
+    uncommitted_a = jnp.ones((16, 16), jnp.bfloat16)
+    mm_prog = owned_program(lambda a, b: a @ b)
+    with kernels.use(grouped_matmul="xla"):
+        mm_low = mm_prog.lower(uncommitted_a, gpu_x)
+    assert "rime-fusion-rewriter" in compiling.overrides(mm_low, None).get(
+        options.DISABLED_PASSES, "")
     disabled = "CUDNN_DEVICELESS_COMPILATION_DISABLED"
     assert compiling.targeted(gpu_low, {compiling.CUDNN_DEVICELESS: disabled})[
         compiling.CUDNN_DEVICELESS] == disabled
