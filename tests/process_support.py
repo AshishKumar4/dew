@@ -152,6 +152,19 @@ class _WorkerParser(argparse.ArgumentParser):
         return super().add_argument(*names, **options)
 
 
+def placement_axes(sharding) -> list:
+    """`sharding`'s partition spec as a worker reports it to its test in JSON: each of its dimensions' mesh
+    axes, None where none splits it, else their names in order."""
+    return [None if part is None else list(part) if isinstance(part, tuple) else [part]
+            for part in sharding.spec]
+
+
+def split_by(leaves) -> list[str]:
+    """The mesh axes that split any of `leaves`, each named once, in order."""
+    return sorted({name for leaf in leaves for part in placement_axes(leaf.sharding) if part
+                   for name in part})
+
+
 def worker_parser(modes: Mapping[str, Callable], doc: str | None) -> argparse.ArgumentParser:
     """A worker's command line: the `modes` it runs, the file its JSON result goes to, and its place in
     the pool (`prepare_worker`). A worker adds its modes' own options."""

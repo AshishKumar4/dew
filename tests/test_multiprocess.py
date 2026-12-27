@@ -698,7 +698,7 @@ def test_two_processes_train_the_step_one_process_trains_and_one_process_restore
     restored = run_worker("steps", tmp_path / "restored.json", fsdp_size=1, steps=0,
                           save=True, name="pool", run_dir=tmp_path / "written")
     assert restored["restored_step"] == steps
-    assert restored["sharding"]["specs"] == ["P()"], "a replicated run sharded something"
+    assert restored["sharding"]["split_by"] == [], "a replicated run sharded something"
     assert largest_difference(dumped_params(tmp_path / "restored.json"),
                               dumped_params(tmp_path / "pool" / "process0.json")) == 0.0
 
@@ -1731,6 +1731,14 @@ def test_a_pool_decides_its_frozen_fp8_sites_on_process_zero(tmp_path):
 
 
 @attending("reference")
+
+def request_rows(mesh_axes: list[str]) -> list[str]:
+    """The axes a request's rows split over on a mesh of `mesh_axes`: every one but the sequence's and the
+    stages', in the mesh's order."""
+    from dew.mesh import SEQUENCE_AXIS, STAGE_AXIS
+
+    return [axis for axis in mesh_axes if axis not in (SEQUENCE_AXIS, STAGE_AXIS)]
+
 @pytest.mark.distributed
 def test_the_front_door_answers_the_same_rows_on_a_pool(tmp_path):
     """Identical user code on one device and on a two-process pool: the run's
@@ -1747,12 +1755,12 @@ def test_the_front_door_answers_the_same_rows_on_a_pool(tmp_path):
 
     for report in reports:
         assert report["process_count"] == 2
-        requests = "P(('diloco', 'data', 'expert', 'fsdp', 'tensor'),)"
-        assert report["image_spec"] == report["token_spec"] == requests
+        # Each request's rows split over every axis of its mesh but the sequence's and the stages'.
+        assert report["image_axes"] == report["token_axes"] == [request_rows(report["mesh_axes"])]
         assert report["image_rows"] == report["rows"] == 3
         assert set(report["rejected"]) == {"prompts", "guidance", "steps", "row_count",
                                            "prepared", "prepared_rows", "request_kind", "budget"}
-        assert any("fsdp" in spec for spec in report["parameter_specs"])
+        assert "fsdp" in report["parameter_axes"]
     assert single["image_rows"] == single["rows"] == 6
     np.testing.assert_allclose(
         reports[0]["images"] + reports[1]["images"], single["images"], atol=2e-5, rtol=2e-5
@@ -1775,7 +1783,7 @@ def test_a_pool_draws_every_prompts_continuations_on_the_process_that_asked(tmp_
 
     for report in reports:
         assert report["process_count"] == 2
-        assert report["spec"] == "P(('diloco', 'data', 'expert', 'fsdp', 'tensor'),)"
+        assert report["axes"] == [request_rows(report["mesh_axes"])]
         # Four placed prompt rows per process, three of them real, times three
         # continuations: the padded prompt's group stays out of the result.
         assert report["global_rows"] == 24 and report["rows"] == 9
