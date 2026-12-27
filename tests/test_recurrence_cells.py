@@ -302,8 +302,13 @@ def test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it(monkeypatch, 
     name = "qwen3.5-9b-conv"
     shape = dataclasses.replace(bench.SHAPES[name], length=64)
     _, _, inputs, cotangent = bench.jax_parts(shape)
-    output, pull = jax.vjp(xla_conv1d, *inputs)
-    expected = output, pull(cotangent)
+
+    @jax.jit
+    def reference(x, taps, seed):
+        output, backward = jax.vjp(xla_conv1d, x, taps)
+        return output, backward(seed)
+
+    expected = reference(*inputs, cotangent)
     forward, trained = [], []
 
     class Timed:
@@ -325,8 +330,11 @@ def test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it(monkeypatch, 
     assert row["failed_stage"] == "fwd_bwd_ms" and row["error"], row
     assert forward
     for result in forward:
-        np.testing.assert_array_equal(result, output)
+        np.testing.assert_array_equal(result, expected[0])
     (training,) = trained
-    for actual, reference in zip(jax.tree.leaves(training), jax.tree.leaves(expected), strict=True):
-        assert actual.dtype == reference.dtype and np.any(actual)
-        np.testing.assert_array_equal(actual, reference)
+
+    def matches(actual, target):
+        assert actual.dtype == target.dtype and np.any(actual)
+        np.testing.assert_array_equal(actual, target)
+
+    jax.tree.map(matches, training, expected)
