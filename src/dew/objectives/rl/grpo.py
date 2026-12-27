@@ -637,10 +637,10 @@ class GRPOObjective(TokenScorer):
                 # was rejected, propagate invalidity through the unmasked
                 # policy so its derivative cannot look like a valid update.
                 def invalid(scores):
-                    total = jnp.sum(scores, dtype=objective.total.dtype) * jnp.nan
-                    return Ratio(total, jnp.ones_like(mass))
+                    return jnp.sum(scores, dtype=objective.total.dtype) * jnp.nan
 
-                objective = jax.lax.cond(valid, lambda _: objective, invalid, terms.policy)
+                total = jax.lax.cond(valid, lambda _: objective.total, invalid, terms.policy)
+                objective = Ratio(total, jnp.where(valid | (mass > 0), mass, 1))
         statistics, effects = objective, None
         if self.balance is not None:
             # The router positions that count are the response tokens the policy's forward reads: a token's
