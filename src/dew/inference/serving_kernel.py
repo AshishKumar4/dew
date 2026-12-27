@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-import logging
 import math
 from collections.abc import Callable, Hashable, Mapping
 from typing import ClassVar, NamedTuple
@@ -37,14 +36,12 @@ from dew.inference.tasks import merge_sized
 from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
 from dew.mesh import logical_spec
-from dew.nn import derivatives
 from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE
 from dew.nn.backbones.layer_names import DEPTHS, group_layers, layer_index
 from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import Admitted, ModelInputs, default_placement
-from dew.nn.kernels import compiling
 from dew.nn.kernels.options import (
     UNGRAPHED_OPTIONS,
     Option,
@@ -76,6 +73,7 @@ from dew.nn.kv_cache import (
     staged,
     with_rounding_keys,
 )
+from dew.nn.lanes import Lanes
 from dew.nn.moe import inference_exchanges
 from dew.nn.paged_entries import GroupedRows, grouped
 from dew.nn.progress import END, Progress, progressed
@@ -112,8 +110,6 @@ from dew.sampling.text import (
 )
 from dew.sampling.trees import TreeBlock
 from dew.telemetry.compiles import making
-
-_log = logging.getLogger(__name__)
 
 
 @struct.dataclass
@@ -499,7 +495,10 @@ def _seated(state: Slots, decoder: DecoderState, real: jax.Array, admission: Adm
                   - admission.steps[:, None]) % (2 * capacity)
         told, known = (jnp.take_along_axis(jnp.pad(held, ((0, 0), (0, capacity))), rolled, axis=1)
                        for held in (admission.history, admission.history_valid))
-        state = dataclasses.replace(state, tokens=place(state.tokens, told), valid=place(state.valid, known))
+        # A later piece can run in lanes and write only its own tokens. Keep the history
+        # of every admitted piece, including rows that are not ready to draw yet.
+        state = dataclasses.replace(state, tokens=_placed(state.tokens, told, admission.slots, groups),
+                                    valid=_placed(state.valid, known, admission.slots, groups))
 
     drawing = real & admission.final
     if decoder.pending is not None:
@@ -624,6 +623,8 @@ class AdmittedSize(NamedTuple):
     fields: tuple[str, ...] = ()
     counted: bool = False
     alone: bool = False
+    laned: bool = False
+    """Pieces laid end to end. Their inputs carry history offsets instead of whole histories."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -789,25 +790,24 @@ def lent_rows(groups: int, columns: int | None, narrow: tuple | None, resident: 
 
 @inference_exchanges()
 def _prefilled_apart(model: nn.Module, params: Variables, pad_id: int, placement: Placement, slots: int,
-                     admission: Admission, progress: Progress, lent: DecoderState | None,
-                     settled: bool = False) -> tuple[DecoderState, jax.Array]:
+                     admission: Admission, progress: Progress, lent: DecoderState | None
+                     ) -> tuple[DecoderState, jax.Array]:
     """The admitted rows' decoder state once their next prompt pieces ran on a mesh of their own, rows first,
     and their real slots, over caches of `slots` slots a row, in `placement`'s `groups` of that mesh: whole
     prompts over a fresh cache, as a dense admission's are (`rows_prefilled`), and pieces going on from what
     the decoding mesh `lent` of their rows (`lent_rows`, `placement.continuing`; none, each starts). Over
     pages, the rows' own make the pool the pieces read and write, and of it only those they wrote go back."""
-    with derivatives.settled(*(jax.tree.leaves(params) if settled else ())):
-        if isinstance(placement, Dense):
-            if lent is None:
-                left, real = rows_prefilled(model, params, pad_id, admission, placement.plan, placement.prng,
-                                            progress, placement.counted)
-                return _rows_first(left), real
-            rows = admission.slots.shape[0]
-            own = dataclasses.replace(admission, slots=jnp.arange(rows) % (rows // placement.groups))
-            left, real = _pieces_prefilled(merge_sized(model, slots), params, pad_id, placement, own,
-                                           progress, _rows_first(lent, back=True), None)
+    if isinstance(placement, Dense):
+        if lent is None:
+            left, real = rows_prefilled(model, params, pad_id, admission, placement.plan, placement.prng,
+                                        progress, placement.counted)
             return _rows_first(left), real
-        return _pages_prefilled_apart(model, params, pad_id, placement, slots, admission, progress, lent)
+        rows = admission.slots.shape[0]
+        own = dataclasses.replace(admission, slots=jnp.arange(rows) % (rows // placement.groups))
+        left, real = _pieces_prefilled(merge_sized(model, slots), params, pad_id, placement, own,
+                                       progress, _rows_first(lent, back=True), None)
+        return _rows_first(left), real
+    return _pages_prefilled_apart(model, params, pad_id, placement, slots, admission, progress, lent)
 
 
 def _pages_prefilled_apart(model: nn.Module, params: Variables, pad_id: int, placement: Paged, slots: int,
@@ -863,7 +863,7 @@ def lending_program(formats: Formats) -> OuterProgram:
 
 def apart_program() -> OuterProgram:
     """The program a server that prefills on a mesh of its own runs there (`_prefilled_apart`)."""
-    return outer_program(_prefilled_apart, static_argnums=(0, 2, 3, 4, 8))
+    return outer_program(_prefilled_apart, static_argnums=(0, 2, 3, 4))
 
 
 def _continuing(decoder: DecoderState, held: Variables, fresh: Variables, admission: Admission, groups: int,
@@ -1043,6 +1043,7 @@ def _mixed_forward(model: nn.Module, params: Variables, pad_id: int, placement: 
     admitted = Admitted(slots=admission.slots, cursors=admission.cursors,
                         tables=admission.tables if isinstance(placement, Paged) else None,
                         continuing=placement.continuing, fed=fed, groups=placement.groups,
+                        laned=admission.places is not None,
                         keys=rounding_keys(jax.random.wrap_key_data(admission.keys, impl=placement.prng)))
     layout = AdmittedRows(admitted, rows, prompts.shape[1])
     flat = layout.joined(jnp.where(live, tokens, pad_id), jnp.where(valid, prompts, pad_id))
@@ -1093,10 +1094,8 @@ class _Lanes(NamedTuple):
     @classmethod
     def of(cls, slots: jax.Array, group: int, groups: int) -> _Lanes:
         """Those of an admission of pieces at `slots`, over `groups` groups of `group` rows each."""
-        each, none = grouped(slots, 0, groups), jnp.zeros((groups, 1), bool)
-        follows = (each[:, 1:] == each[:, :-1]) & (each[:, 1:] < group)
-        last = jnp.where(jnp.concatenate([follows, none], axis=1), group, each)
-        return cls(jnp.concatenate([none, follows], axis=1).reshape(-1), last.reshape(-1), groups)
+        lanes = Lanes.of(slots, group, groups)
+        return cls(lanes.follows.reshape(-1), lanes.leaving(slots, group), groups)
 
     def chained(self, left: jax.Array, held: jax.Array) -> jax.Array:
         """What stands before each piece: what the one before it `left` where it follows that, else what its
@@ -1140,17 +1139,22 @@ def _mixed_verify(model: nn.Module, params: Variables, pad_id: int, placement: P
             states = ran.layout.apart(drafter_context(model, params, ran.updated))
         lanes = None if admission.places is None else _Lanes.of(
             admission.slots, tokens.shape[0] // placement.groups, placement.groups)
-        cache, seated = _drafting_admitted(model, params, pad_id, placement, admission, state, ran, states[1],
-                                           progress, lanes)
+        if ops.depths or ops.record is not None:
+            cache, seated = _drafting_admitted(model, params, pad_id, placement, admission, state, ran,
+                                               states[1], progress, lanes)
+            hidden, drafts = seated.hidden, seated.drafts
+        else:
+            # A drafter using the trunk's early passes has no cache or predecessors to seed.
+            cache, hidden, drafts = ran.updated["cache"], states[1][:, -1], ()
 
         def place(rows: jax.Array, prompted: jax.Array) -> jax.Array:
             return _placed(rows, prompted, admission.slots if lanes is None else lanes.last, placement.groups)
 
-        assert seated.hidden is not None, "a model that returns its states holds its last one"
+        assert hidden is not None, "a model that returns its states holds its last one"
         left = dataclasses.replace(
             state, cache=cache, logits=ran.logits[:, -1],
-            hidden=place(states[0][:, -1], seated.hidden),
-            drafts=tuple(map(place, state.drafts, seated.drafts)), staged=ran.updated.get(STAGED, {}),
+            hidden=place(states[0][:, -1], hidden),
+            drafts=tuple(map(place, state.drafts, drafts)), staged=ran.updated.get(STAGED, {}),
             rebuilt=ran.layout.seated(jnp.zeros(tokens.shape[0], bool), jnp.ones_like(admission.final)))
         return left, ran.logits, states[0]
 
@@ -1341,8 +1345,8 @@ def _put_back(state: Slots, ran: Slots, count: int | None, groups: int) -> Slots
 def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],
-             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress, head: int = 0,
-             settled: bool = False) -> tuple[checkify.Error, tuple[Slots, Slots, Told]]:
+             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress, head: int = 0
+             ) -> tuple[checkify.Error, tuple[Slots, Slots, Told]]:
     """Run `steps` iterations of `_advanced` over a split state, carrying their device checks as a value,
     at the run's `progress`, an input like the weights, so a server serves each version it loads at its
     own without a compile of its own.
@@ -1360,14 +1364,11 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     as JAX raises the last of several (`checkify.check_error`), so the host
     reads the earliest failure.
 
-    With `settled` the step states its weights settled (`derivatives.settled`): no launch of it or of the
-    step before it writes them, so a dependent launch reads its matrix ahead of its wait
-    (`settled_executable`), a static argument by its place (a jit placing its inputs takes none by name).
     Every read of the cache takes each row's first `placement.reach` slots (`reaching`), the bucket of the
     slots its rows hold once it runs. A placement that admits `alone` runs no iteration and draws None. One
     that runs `placement.rows` of each group draws those rows' alone, `[steps, groups * rows, emitted]`.
     """
-    with derivatives.settled(*(jax.tree.leaves(params) if settled else ())), reaching(placement.reach):
+    with reaching(placement.reach):
 
         def advanced(state: Slots, admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, Draws]]:
             def iterated(state: Slots, admission: Admission | None) -> tuple[Slots, Draws]:
@@ -1443,16 +1444,15 @@ type Bindings = dict[jax.stages.Compiled, jax.stages.Compiled]
 
 
 def _invoke(program: OuterProgram, compiled: jax.stages.Compiled, bindings: Bindings | None,
-            arguments: tuple, settled: bool):
+            arguments: tuple):
     """Share one bound call per executable across steps using this snapshot: the weights the first of
     `arguments` that are not static (`OuterProgram.numbers`)."""
     params, *dynamic = (given for at, given in enumerate(arguments) if at not in program.numbers)
-    given = (*arguments, settled)
     if bindings is None:
-        return program.invoked(compiled, given, {}, params, *dynamic)
+        return program.invoked(compiled, arguments, {}, params, *dynamic)
     if (bound := bindings.get(compiled)) is None:
         bound = bindings[compiled] = _bound_weights(compiled, params)
-    return program.invoke_with(compiled, given, {}, lambda: bound(*dynamic))
+    return program.invoke_with(compiled, arguments, {}, lambda: bound(*dynamic))
 
 
 def state_shardings(mesh: Mesh | None, state: Slots, *, offloaded: bool = False) -> Slots:
@@ -1532,7 +1532,7 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
     """
     # JAX places constants as a contiguous prefix. Keep unused weights in
     # the ABI even when one branch reads only some of a model's matrices.
-    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12, 13), donate_argnums=(5,),
+    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12), donate_argnums=(5,),
                          keep_unused=True,
                          in_shardings=(None, resident, carried, rows, None, None, None, None),
                          out_shardings=(None, (resident, carried, None)))
@@ -1542,8 +1542,8 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                       state: Slots, shardings: Slots, rows: NamedSharding | None,
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
                       grammar: Grammar | None, progress: Progress, head: int = 0, *,
-                      pooled: bool = False, bindings: Bindings | None = None,
-                      settling: Settling | None = None) -> tuple[Formats, Step | None, float]:
+                      pooled: bool = False, bindings: Bindings | None = None
+                      ) -> tuple[Formats, ResidentStep | None, float]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, the decode-only
     step that chose it where it takes the state in that layout, and the seconds making it took: here, or in
     the process that kept it for this one, which only reads it (`telemetry.compiles.making`).
@@ -1577,26 +1577,38 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
 
     # Compile the settled tuned lowering directly at the agreed boundary (`collective=pooled` so single-
     # process servers under jax.distributed never enter a pool-wide collective; row 18968).
-    with making() as program_made:
-        compiled, settled = settled_executable(
-            functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments,
-            settling=settling)
+    with making() as program_made, inference_exchanges():
+        compiled = tuning_run.tuned_compiled(program, *arguments, collective=pooled)
     formats = joined(*compiled.output_formats[1][:2])
-    return formats, _reusable(program, compiled, settled, formats, bindings), program_made.seconds
+    return formats, _reusable(program, compiled, formats, bindings), program_made.seconds
 
 
 type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Told]]]
 """A step program as a server calls it: `_stepped`'s arguments, the static ones among them."""
 
 
-def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: bool, formats: Formats,
-              bindings: Bindings | None = None) -> Step | None:
+@dataclasses.dataclass(frozen=True)
+class ResidentStep:
+    """The decode executable that chose the cache layout and consumes it without a conversion."""
+
+    program: OuterProgram
+    compiled: jax.stages.Compiled
+    bindings: Bindings | None
+
+    def __call__(self, model, params, pad_id, placement, steps, resident, carried, admission, transforms,
+                 stopping, grammar, progress, head=0):
+        arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
+                     stopping, grammar, progress, head)
+        return _invoke(self.program, self.compiled, self.bindings, arguments)
+
+
+def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, formats: Formats,
+              bindings: Bindings | None = None) -> ResidentStep | None:
     """`compiled`, `program`'s layout-choosing decode step, as a `Step`, where it reads every leaf of the
     state in `formats` (an input left at the default layout reads a row-major leaf as one), so it takes the
     state its own outputs leave; else None. An executable takes its jit's dynamic arguments alone, so
     the static ones, the same every call of one server, are dropped; each call runs inside the `running`
-    blocks it runs in, as `Dispatched`'s (`OuterProgram.ran`), `settled` whether it states its weights
-    settled (`settled_executable`)."""
+    blocks it runs in, as `Dispatched` does (`OuterProgram.ran`)."""
     resident, carried = compiled.input_formats[0][1:3]
 
     def read_as_left(taken: Format | None, left: Format | None) -> bool:
@@ -1614,56 +1626,7 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
     if len(taken) != len(left) or not all(map(read_as_left, taken, left)):
         return None
 
-    def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
-             grammar, progress, head=0):
-        arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
-                     stopping, grammar, progress, head)
-        return _invoke(program, compiled, bindings, arguments, settled)
-    return step
-
-
-@dataclasses.dataclass
-class Settling:
-    """Whether the next of a server's steps of a kind, decoding or admitting, compiles stating its weights
-    settled (`settled_executable`): each does until XLA writes a weight before some launch of one reads it.
-    The kind's steps launch the same products over the same weights, so what XLA lays or moves in one it does
-    in the next, and those after compile once, stating none: each compiled twice, its first program thrown
-    away. A server over several processes learns nothing (`learns`), as its compiles behind the steps end
-    sooner on one process than on another, which would then compile another program than its peers."""
-
-    learns: bool = True
-    stated: bool = True
-
-    def refused(self) -> None:
-        """A step's compile wrote a weight before a launch read it."""
-        self.stated = self.stated and not self.learns
-
-
-def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple, *,
-                       settling: Settling | None = None) -> tuple[jax.stages.Compiled, bool]:
-    """The executable `compiled_by` compiles of a server's step (`OuterProgram.executable`, `compiled`) at
-    `arguments` (`_stepped`'s), stating its weights settled
-    (`derivatives.settled`: each kernel reading one as its matrix copies its first stages before its launch's
-    wait, the step's projections' weight streams beside the launch before them, row 17550) where its compile
-    writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
-    weight); else, the refusal logged, its executable stating none, as does each of its kind the server
-    compiles from then on (`settling`). The executable and whether it states them, its experts' tokens
-    exchanged as inference does."""
-    settling = Settling() if settling is None else settling
-    # `_stepped`'s last static argument, whether its weights are stated settled.
-    stated, unstated = (*arguments, True), (*arguments, False)
-    with inference_exchanges():
-        if not settling.stated:
-            return compiled_by(*unstated), False
-        compiled = compiled_by(*stated)
-        try:
-            compiling.settled_reads(compiled)
-        except compiling.SettledWritten as written:
-            # Its text: a log that keeps its records would keep the exception's frames, and their arrays.
-            _log.warning("a serving step reads its weights after each launch's wait: %s", str(written))
-            settling.refused()
-            return compiled_by(*unstated), False
-        return compiled, True
+    return ResidentStep(program, compiled, bindings)
 
 
 def row_states(cache) -> Callable[[tuple[jax.tree_util.KeyEntry, ...]], bool]:
@@ -1804,6 +1767,7 @@ def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: 
     decoder = dataclasses.replace(
         decoder, cache=jax.tree_util.tree_map_with_path(filled, decoder.cache),
         positions=None if decoder.positions is None else jnp.full_like(decoder.positions, slots),
+        lengths=None if decoder.lengths is None else jnp.full_like(decoder.lengths, slots),
         pending=None if decoder.pending is None else jnp.zeros_like(decoder.pending),
         acceptance=None if decoder.acceptance is None else jnp.broadcast_to(
             jnp.asarray([0, HELD, tokens], decoder.acceptance.dtype),
@@ -2006,7 +1970,7 @@ def opened_in(formats: Formats) -> OuterProgram:
 
 class Dispatched:
     """`program`, one a server runs over its weights (its step, `decode_programs`; its prefill on a mesh of
-    its own, `apart_programs`), run through its executables (`settled_executable`): one for each value the
+    its own, `apart_program`), run through its executables (`prepared`): one for each value the
     arguments at `varying` take, a static one by itself and another as a lowering reads it
     (`options.abstract_signature`: its tree, and each leaf's shape, dtype and placement), and each trace
     context it runs in. The rest, a server's weights, cache and policies, keep their shapes and placements
@@ -2015,27 +1979,26 @@ class Dispatched:
     servers (`pooled=True`) settle every admission/count bucket's picks across the pool in lockstep. An
     executable compiles at its first call, or before it (`prepared`)."""
 
-    STEP: ClassVar[tuple[int, ...]] = (3, 7, 12)
+    STEP: ClassVar[tuple[int, ...]] = (3, 4, 7, 9, 12)
     """What varies of a step (`_stepped`): its placement (a decoding step's reach, `Dense.reach`; a count of
-    passes a row runs), its admission, and its head (`Sampling.head`)."""
+    passes a row runs), its iterations and stopping rules (a timing runs complete blocks without
+    request stops), its admission and its head (`Sampling.head`)."""
     APART: ClassVar[tuple[int, ...]] = (3, 4, 5)
     """What varies of a prefill on a mesh of its own (`_prefilled_apart`): its placement, which says whether
     its rows are lent any state, the slots it runs over, and its admission."""
 
     def __init__(self, program: OuterProgram, *, varying: tuple[int, ...] = STEP, read_picks: bool = False,
-                 pooled: bool = False, bindings: Bindings | None = None, settling: Settling | None = None):
+                 pooled: bool = False, bindings: Bindings | None = None):
         self.program, self.varying, self.read_picks, self.pooled = program, varying, read_picks, pooled
         self.bindings = bindings
-        self.settling = Settling(learns=not pooled) if settling is None else settling
-        self._executables: dict[Hashable, tuple[jax.stages.Compiled, bool]] = {}
+        self._executables: dict[Hashable, jax.stages.Compiled] = {}
 
     def _key(self, arguments: tuple) -> Hashable:
         return (*(arguments[at] if at in self.program.numbers else abstract_signature(arguments[at])
                   for at in self.varying), jax_config.trace_context())
 
-    def prepared(self, *arguments) -> tuple[jax.stages.Compiled, bool]:
-        """The executable a call with `arguments`, arrays or their shapes, runs, compiled where it is not yet,
-        and whether it states its weights settled."""
+    def prepared(self, *arguments) -> jax.stages.Compiled:
+        """Reuse the executable prepared for a call with these arguments or their shapes."""
         key = self._key(arguments)
         if (held := self._executables.get(key)) is None:
             held = self._executables[key] = self._compiled(arguments)
@@ -2046,10 +2009,9 @@ class Dispatched:
         compiled yet, as its lowering does within a block that compiles its calls at once
         (`options.compiled_together`), beside the block's others, else traced for them alone."""
         if (held := self._executables.get(self._key(arguments))) is not None:
-            return held[0].out_info
-        settled = (*arguments, self.settling.stated)
+            return held.out_info
         with self._reading(), inference_exchanges():
-            return self.program(*settled) if compiling_together() else self.program.shapes(*settled)
+            return self.program(*arguments) if compiling_together() else self.program.shapes(*arguments)
 
     def lowered(self, *arguments) -> None:
         """Within a block that compiles its calls at once (`options.compiled_together`), lower the step a call
@@ -2057,10 +2019,8 @@ class Dispatched:
         Nothing where it is compiled already. A pool's processes compile in turn (`Programs.compile`)."""
         if self._key(arguments) in self._executables:
             return
-        # Its weights stated settled or not, as `settled_executable` compiles it first.
-        settled = (*arguments, self.settling.stated)
         with self._reading(), inference_exchanges():
-            self.program(*settled)
+            self.program(*arguments)
 
     def _reading(self) -> contextlib.AbstractContextManager[None]:
         """The scope a server of one process lowers its steps in: under the picks stored for their launches,
@@ -2076,27 +2036,25 @@ class Dispatched:
 
         with (tuning_run.lowering(collective=True) if self.read_picks and self.pooled else self._reading(),
               inference_exchanges()):
-            return self.program.is_kept(*arguments, self.settling.stated)
+            return self.program.is_kept(*arguments)
 
     def dropped(self, *arguments) -> None:
         """Keep no executable for a call with `arguments`, which its next compiles again: one a peer process
         failed to compile, so that every process holds the same (`Programs.drained`)."""
         if (held := self._executables.pop(self._key(arguments), None)) is not None:
-            self.program.forgotten(held[0])
+            self.program.forgotten(held)
 
-    def _compiled(self, arguments: tuple) -> tuple[jax.stages.Compiled, bool]:
+    def _compiled(self, arguments: tuple) -> jax.stages.Compiled:
         from dew.nn.kernels import tuning_run
 
-        if self.read_picks and self.pooled:
-            return settled_executable(
-                functools.partial(tuning_run.tuned_compiled, self.program, collective=True), arguments,
-                settling=self.settling)
-        with self._reading():
-            return settled_executable(self.program.executable, arguments, settling=self.settling)
+        with inference_exchanges():
+            if self.read_picks and self.pooled:
+                return tuning_run.tuned_compiled(self.program, *arguments, collective=True)
+            with self._reading():
+                return self.program.executable(*arguments)
 
     def __call__(self, *arguments):
-        executable, settled = self.prepared(*arguments)
-        return _invoke(self.program, executable, self.bindings, arguments, settled)
+        return _invoke(self.program, self.prepared(*arguments), self.bindings, arguments)
 
 
 def compiled_for(program: OuterProgram, *arguments) -> Callable:

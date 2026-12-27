@@ -2215,8 +2215,11 @@ def _serving_parameters(parameters: Variables, shaped: Variables, saved: Variabl
         # A row read as it is read (`layer_names.StoredRow`) is where its bank is.
         host = isinstance(parameter.bank if isinstance(parameter, StoredRow) else parameter, np.ndarray)
         placed = parameter.sharding if isinstance(parameter, jax.Array | StoredRow) and not host else None
-        weight = (parameter if held is None else held[path] if placed is None
-                  else jax.device_put(held[path], placed))
+        weight = parameter
+        if held is not None:
+            weight = np.asarray(held[path])
+            if placed is not None:
+                weight = jax.device_put(weight, placed)
         converted = qwix.quantize_params(
             {"weight": weight if isinstance(weight, jax.Array) else jnp.asarray(weight)},
             {"weight": shapes[path]})["weight"]

@@ -75,6 +75,7 @@ from dew.training._candidates import (
     head_templated,
     lowered_for,
     objective_rung,
+    split_preparation,
 )
 from dew.training._lowering import KernelReport, Lowered, routed
 from dew.training._windows import allocated_window, window_shapes
@@ -527,7 +528,7 @@ class HostRun:
         prepared_micros = step_admitted = None
         if self.execution is not None and self.execution._pre_transformed:
             prepared_micros, step_admitted = self.execution.prepare_split(
-                batch, keep_on_device=not keeps_batches)
+                batch, current.updates, keep_on_device=not keeps_batches)
         outputs = []
         # Each microbatch an attempt of its own, its device work the accelerator's forward
         # (`HostExecution`), the step counted at its last.
@@ -1289,7 +1290,8 @@ class StepCompiler[L, E](Ladder[L, E]):
             ahead = self.ahead
             ready = ahead is not None and ahead.pretrace_key is not None and ahead.target is not None
             return {"ready": ready, "id": _ahead_identity(
-                ahead, stepping.settings.inspection is not None, bool(stepping.device))}
+                ahead, stepping.settings.inspection is not None,
+                split_preparation(stepping.device, stepping.settings.objective))}
 
         own, votes = agreed_values("the step compiled ahead", held, lambda vote: vote)
         if any(not isinstance(vote, dict) or vote.get("id") != own["id"] for vote in votes):
@@ -1988,7 +1990,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         held, built = allocation((made, fresh))
         queued = prefetched_bytes(batch, placement, stepping.shape.prefetch)
         prepared_live = prepared_arg = 0
-        if prepare_exe is not None and first > 1:
+        if prepare_exe is not None and stepping.device and first > 1:
             prep_mem = compiled_memory(prepare_exe)
             if prep_mem is not None:
                 prepared_arg = prep_mem.output // first
@@ -2022,7 +2024,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         devices = list(mesh.devices.flat)
         on_cpu = bool(devices) and devices[0].platform == "cpu"
         has_sampled = settings.inspection is not None
-        has_prepare = bool(stepping.device) and isinstance(first, int) and first > 1
+        has_prepare = (isinstance(first, int) and first > 1
+                       and split_preparation(stepping.device, settings.objective))
         resolved_links = self.links(mesh) if links is None else links
 
         def build_local_choice() -> dict[str, JSON] | None:
@@ -2313,7 +2316,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 device=stepping.device,
                 gathered=layer_gathers(self.objective, state.variables, accelerator.size),
                 split=split)
-            execution.admits_split_batch(cpu_batch)
+            execution.admits_split_batch(cpu_batch, state.updates)
         # The batch read in the split the run states (no plan chooses one: the step is the host's), its window
         # that many microbatches an update times the run's accumulation, as a device step's (`step_program`).
         window = split * settings.accumulation

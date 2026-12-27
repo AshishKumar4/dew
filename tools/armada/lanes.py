@@ -12,15 +12,17 @@ import threading
 import time
 from collections.abc import Callable, Container, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, TypedDict
 
 ci: Any = __spec__.loader_state
 """tools/armada/ci.py's names, read as each is used (`ci._Names`), which ci.py hands as this file's spec's
 loader state as it loads it (`ci._sibling`)."""
 
 
-if TYPE_CHECKING:
-    pass
+class GPUSelection(TypedDict):
+    nodes: list[str]
+    setups: int
+    prepared: bool
 
 
 def gpu_tier(python: str) -> dict[str, list[str]]:
@@ -63,19 +65,19 @@ def gpu_tier(python: str) -> dict[str, list[str]]:
     return {name: sorted(evidence[name]) for name in every if evidence.get(name)} | unrecorded
 
 
-def marked(python: str) -> tuple[dict[str, int], dict[str, dict[str, list[str]]]]:
+def marked(python: str) -> tuple[dict[str, int], dict[str, dict[str, GPUSelection]]]:
     """Each test file of this checkout with tests marked one of `invocation.MARKS`, and how many, as pytest
     collects it on the CPU: what a batch's GPU run holds, whatever the records say; and the GPUs each file's
-    marked tests need (pins.py's `gpus`). For a run that reads a prepare, give the tier one
-    representative per independent setup. A cut naming it holds its whole setup (`session.kept`).
-    Cold preparation takes much longer than a warm run or a failed compile could predict."""
+    marked tests need (pins.py's `gpus`). Keep the selected node IDs even on a GPU with no prepare.
+    The tier matches its measurements to these IDs and keeps shared setups together (`session.units`)."""
     found = ci.collection.selected(python, " or ".join(ci.invocation.MARKS), ci.test_files())
 
-    def prepares(nodes: list[str]) -> list[str]:
+    def selection(nodes: list[str]) -> GPUSelection:
         ordered = sorted(nodes)
-        return [ordered[group[0]] for group in ci.session.units(ordered)]
+        return {"nodes": ordered, "setups": len(ci.session.units(ordered)),
+                "prepared": not found.prepared.isdisjoint(ordered)}
 
-    return found.counts(), {name: {on: prepares(nodes) for on, nodes in needs.items()}
+    return found.counts(), {name: {on: selection(nodes) for on, nodes in needs.items()}
                             for name, needs in found.gpu.items()}
 
 

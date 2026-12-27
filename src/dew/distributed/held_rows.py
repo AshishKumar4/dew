@@ -19,7 +19,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -30,7 +30,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from dew import _cache
 from dew._coordination import agreed
 from dew.batch import FROZEN, Variables, unboxed
-from dew.distributed.regions import Region, host_read, joined, local_parts, local_source
+from dew.distributed.regions import bounds, host_read, joined, local_parts, local_source
 from dew.nn.kernels.options import program
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import (
@@ -132,15 +132,17 @@ class HeldRows:
         return cls(tuple(entries), ranks=tuple(ranks))
 
     @classmethod
-    def placed(cls, held: Variables, draw: Callable[[], Variables]) -> HeldRows:
-        """A served tree's host tables by their complete paths. Device-only trees need no draw."""
+    def placed(cls, held: Variables, draw: Callable[[], Variables], *, hosted_only: bool = True) -> HeldRows:
+        """Tables by their complete paths. A serving placement needs just its host tables. A
+        publication also reads tables a rollout has copied from host memory to its devices."""
         from dew.nn.dense import QUANTIZATION, dense_entry
         from dew.nn.host_memory import on_host
         from dew.quantization import bank_axes
 
         hosted = [(path, leaf.shape) for group in table_groups(held)
-                  if any(isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and on_host(leaf)
-                         for _, leaf in group) for path, leaf in group]
+                  if not hosted_only or any(isinstance(leaf, jax.Array | jax.ShapeDtypeStruct)
+                                            and on_host(leaf) for _, leaf in group)
+                  for path, leaf in group]
         if not hosted:
             return cls()
         drawn = draw()
@@ -150,19 +152,13 @@ class HeldRows:
         with boxed(bank_axes(boxed_axes(drawn), held)):
             for path, shape in hosted:
                 names = tuple(parameter_path(path))
-                # A policy can serve a frozen base merged into params, or keep it
-                # separate while its plain model declares the table under params.
-                source = names
-                if names not in own and names[:1] in (("params",), (FROZEN,)):
-                    source = (FROZEN if names[0] == "params" else "params", *names[1:])
-                # A coded table's fields have the dense parameter's row dimensions.
-                # Its last dimension is a feature or scale, never a vocabulary.
-                original = (dense_entry(own.get, source[:-1]) if QUANTIZATION in source
-                            else own.get(source))
-                keys = path if source == names else tuple(jax.tree_util.DictKey(name) for name in source)
-                if original is not None and len(original) == len(shape) and looked_up(keys, len(shape)):
+                # The original table supplies the row extent even when a
+                # nested module freezes it or stores its fields separately.
+                table = names[:-1] if QUANTIZATION in names else names
+                original = own[table] if table in own else dense_entry(own.get, table)
+                if original is not None and len(original) == len(shape) and looked_up(path, len(shape)):
                     entries.extend((names, axis, original[axis], shape[axis])
-                                   for axis, name in enumerate(declared_axes(keys, len(shape)) or ())
+                                   for axis, name in enumerate(declared_axes(path, len(shape)) or ())
                                    if name == "vocab")
         return cls(tuple(entries))
 
@@ -396,24 +392,30 @@ def _whole_along(leaf, shape: tuple[int, ...]):
                          memory_kind=sharding.memory_kind)
 
 
-def held_past(leaf, own: tuple[int, ...]) -> bool:
+def held_past(leaf, own: tuple[int, ...], *, rows: Collection[tuple[int, ...]] = ((),)) -> bool:
     """Whether `leaf` holds a value other than zero past its `own` shape, which a placement's padding holds
     zero: read where it lies, those of this process's shards of a placed array that reach past it alone,
-    each brought to the host whole, a host-memory shard being sliced on the device otherwise."""
+    each brought to the host whole, a host-memory shard being sliced on the device otherwise.
+    A selection of a bank's `rows` checks just those rows, including on a split leading axis."""
     blocks = ([(shard.index, shard.data) for shard in leaf.addressable_shards] if isinstance(leaf, jax.Array)
-              else [(tuple(slice(None) for _ in own), leaf)])
+              else [(None, leaf)])
     for index, block in blocks:
-        bounds = [part.indices(size)[:2] for part, size in zip(index, np.shape(leaf), strict=True)]
-        reaching = [(axis, size - start) for axis, ((start, stop), size) in enumerate(zip(bounds, own,
+        region = bounds(index, np.shape(leaf))
+        reaching = [(axis, size - start) for axis, ((start, stop), size) in enumerate(zip(region, own,
                                                                                            strict=True))
                     if stop > size]
         if not reaching:
             continue
-        held = host_read(block)
-        for axis, first in reaching:
-            if np.any(held[tuple(slice(max(0, first), None) if at == axis else slice(None)
-                                 for at in range(len(own)))]):
-                return True
+        held = None
+        for row in rows:
+            if not all(start <= at < end for at, (start, end) in zip(row, region, strict=False)):
+                continue
+            if held is None:
+                held = host_read(block)
+            part = held[tuple(at - start for at, (start, _) in zip(row, region, strict=False))]
+            for axis, first in reaching:
+                if np.any(part[(slice(None),) * (axis - len(row)) + (slice(max(0, first), None),)]):
+                    return True
     return False
 
 
@@ -438,9 +440,9 @@ def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None, *, present: 
                 not leaf.committed and sharding.is_fully_addressable))):
         return program(_padded, static_argnums=(1, 2), out_shardings=sharding)(leaf, shape, dtype)
     parts = (local_parts(leaf, sharding, shape, local=local, phase="resizing a host table")
-             if isinstance(leaf, jax.Array) else {tuple((0, n) for n in np.shape(leaf)): np.asarray(leaf)})
+             if isinstance(leaf, jax.Array) else {bounds(None, np.shape(leaf)): np.asarray(leaf)})
     return jax.make_array_from_callback(
-        shape, sharding, lambda index: joined(parts, _bounds(index, shape), dtype), dtype=dtype)
+        shape, sharding, lambda index: joined(parts, bounds(index, shape), dtype), dtype=dtype)
 
 
 def _padded(leaf: jax.Array, shape: tuple[int, ...], dtype: np.dtype) -> jax.Array:
@@ -449,9 +451,3 @@ def _padded(leaf: jax.Array, shape: tuple[int, ...], dtype: np.dtype) -> jax.Arr
     cut = tuple(slice(0, min(own, held)) for own, held in zip(leaf.shape, shape, strict=True))
     widths = [(0, held - part.stop) for part, held in zip(cut, shape, strict=True)]
     return jnp.pad(leaf[cut], widths).astype(dtype)
-
-
-def _bounds(index: tuple[slice, ...] | None, shape: tuple[int, ...]) -> Region:
-    """The region a shard at `index` of an array of `shape` holds."""
-    assert index is not None, "JAX hands each addressable shard its index"
-    return tuple(part.indices(extent)[:2] for part, extent in zip(index, shape, strict=True))

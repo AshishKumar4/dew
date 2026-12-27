@@ -500,8 +500,8 @@ class Planned:
         step_admitted = None
         if self.prepare is not None:
             prepared_tuple, step_admitted = communicators.called(
-                self.prepare.executable, functools.partial(self.prepare.executable, batch))
-            prepared_slots = list(prepared_tuple)
+                self.prepare.executable, functools.partial(self.prepare.executable, batch, moving.updates))
+            prepared_slots = None if prepared_tuple is None else list(prepared_tuple)
             del prepared_tuple
         out_last = self.executable.output_shardings[5]
         device_gated = self.commit is not None and (
@@ -512,6 +512,7 @@ class Planned:
             pre_micro = None
             if prepared_slots is not None:
                 pre_micro, prepared_slots[index] = prepared_slots[index], None
+            if self.prepare is not None:
                 args = (moving, frozen, batch, pre_micro, part, step_admitted)
             else:
                 args = (moving, frozen, batch, part)

@@ -11,6 +11,7 @@ import math
 
 import jax
 import numpy as np
+from arm_arithmetic import IDENTITIES, UNWRITTEN
 from float64_terms import PRODUCTS
 from jax.extend.core import jaxpr_as_fun, primitives
 from op_certificates import (
@@ -1382,10 +1383,10 @@ def _random_bits(params, operands, result, fmt):
 
 
 def _unset(params, operands, result, fmt):
-    """An uninitialized buffer (`empty2`, JAX's filler for the residual slots a `cond`'s other branch defines:
-    conditionals.py `_join_cond_outputs`): no arithmetic, and the taken branch never reads the other
-    branch's slots, so no value of it is any computation's."""
-    return np.ones(np.shape(result), bool)
+    """An allocation promises its shape and dtype. Its contents are unspecified until written, as by
+    a permutation whose scatter checks every bit (`_scattered`). A conditional's filler (`empty2`) is
+    always scalar."""
+    return result.shape == params.get("shape", ()) and result.dtype == params["dtype"]
 
 
 def _wrapped(params, operands, result, fmt):
@@ -1707,9 +1708,7 @@ CONTRACTS = {
     jax.lax.slice_p: _moved(lambda params, a: a[tuple(slice(start, limit, step) for start, limit, step in zip(
         params["start_indices"], params["limit_indices"], params["strides"] or (1,) * a.ndim, strict=True))]),
     jax.lax.concatenate_p: _moved(lambda params, *parts: np.concatenate(parts, axis=params["dimension"])),
-    jax.lax.copy_p: _moved(lambda params, a: a),
-    jax.lax.optimization_barrier_p: _moved(lambda params, a: a),
-    primitives.name_p: _moved(lambda params, a: a),
+    **dict.fromkeys(IDENTITIES, _moved(lambda params, a: a)),
     jax.lax.rev_p: _moved(lambda params, a: np.flip(a, tuple(params["dimensions"]))),
     jax.lax.split_p: _moved(lambda params, a: a),
     jax.lax.pad_p: _moved(_padded),
@@ -1745,7 +1744,7 @@ CONTRACTS = {
     primitives.random_seed_p: _seeded,
     primitives.random_fold_in_p: _folded,
     primitives.random_bits_p: _random_bits,
-    primitives.empty2_p: _unset,
+    **dict.fromkeys(UNWRITTEN, _unset),
     primitives.random_wrap_p: _wrapped,
     primitives.random_unwrap_p: _unwrapped,
 }

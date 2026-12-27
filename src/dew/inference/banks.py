@@ -101,15 +101,20 @@ class LayerBanks(Protocol):
 
 def _stored(source: LayerBanks, model: BankedStacks, mesh: MeshSpec | Mesh | None, layout: Layout | None,
             entry: Callable[[Placement], Variables], bank: Callable[..., Variables]) -> Variables:
-    """`LayerBanks.place` of `source`, its entries read by `entry` and each bank by `bank`."""
+    """`LayerBanks.place` of `source`. Resolve each bank's product representation and land its
+    transfers before reading the next so a wide model never holds the whole packed store too."""
+    from dew.interop.weights import for_products
+
     sites, shapes, _device_mesh, placement, entries = _bank_plan(model, source, mesh, layout)
 
-    entry_values = jax.block_until_ready(entry(entries)) if entries else {}
-    return merge(entry_values, assembled(sites, lambda site, first, count, _: bank(
-        range(first, first + count),
-        _bank_placement(one_layer(placement, first, namespace=site.namespace),
-                        one_layer(shapes, first, namespace=site.namespace), stacked=count > 1),
-        namespace=site.namespace)))
+    def loaded(site, first, count, _):
+        target = _bank_placement(one_layer(placement, first, namespace=site.namespace),
+                                 one_layer(shapes, first, namespace=site.namespace), stacked=count > 1)
+        values = bank(range(first, first + count), target, namespace=site.namespace)
+        return for_products(model, values)
+
+    entry_values = jax.block_until_ready(for_products(model, entry(entries))) if entries else {}
+    return merge(entry_values, assembled(sites, loaded))
 
 
 def one_layer(variables: Variables, index: int, *, namespace: tuple[str, ...] = ()) -> Variables:
@@ -233,16 +238,14 @@ class CheckpointBanks(LayerBanks):
               layout: Layout | None = None) -> Variables:
         """`LayerBanks.place`, every entry and bank of the load read through one reader of the run, so the
         checkpoint's metadata is read once a load, not once a layer."""
-        from dew.interop.weights import for_products
         from dew.nn.sharding import boxed
         from dew.quantization import bank_axes
 
         with self._reader() as checkpoints:
             axes = bank_axes(checkpoints.boxed_axes(self.step), self.shapes())
             with boxed(axes):
-                values = _stored(self, model, mesh, layout, functools.partial(self._restored, checkpoints),
-                                 functools.partial(self._bank, checkpoints))
-        return for_products(model, values)
+                return _stored(self, model, mesh, layout, functools.partial(self._restored, checkpoints),
+                               functools.partial(self._bank, checkpoints))
 
     def _reader(self) -> Checkpoints:
         from dew.checkpoints import Checkpoints

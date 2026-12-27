@@ -167,28 +167,45 @@ class Storage:
         return cls(param_dtype, None if compute is None else np.dtype(resolve_dtype(compute)))
 
 
-def for_products(model, variables: Variables, param_dtype=None) -> Variables:
+def decodes_products(model, variables: Variables) -> bool:
+    """Whether the model needs dense parameters in place of its packed products."""
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels.formats import PACKED_BANKS
+
+    if QUANTIZATION not in variables or Storage.decoded(model).decoding in (None, np.dtype(jnp.bfloat16)):
+        return False
+    return any(isinstance(leaf, PACKED_BANKS) for leaf in jax.tree.leaves(
+        variables[QUANTIZATION], is_leaf=lambda node: isinstance(node, PACKED_BANKS)))
+
+
+def for_products(model, variables: Variables, param_dtype=None, *, deferred: bool = False) -> Variables:
     """Restore a packed bank as a dense parameter when a saved model's
     chosen compute dtype cannot use a bfloat16 product. Decode on the
     device holding each plane or on the host for a host-only read.
     """
-    from dew.nn.dense import QUANTIZATION
-    from dew.nn.host_memory import fetched
+    from dew.nn.host_memory import fetched, placed_like
     from dew.nn.kernels.formats import PACKED_BANKS, placement_leaf
     from dew.quantization import PackedDecode, _decoded_matrices, packed_values
 
-    if QUANTIZATION not in variables or Storage.decoded(model).decoding in (None, np.dtype(jnp.bfloat16)):
+    if not decodes_products(model, variables):
         return variables
     storage = Storage.asked(param_dtype) or Storage()
+    memo: list = []
 
     def decoded(path, bank):
         dtype = storage(np.dtype(np.float32), ("params", *path))
         first = placement_leaf(bank)
         if isinstance(first, jax.ShapeDtypeStruct):
             return jax.ShapeDtypeStruct(bank.shape, dtype)
+        if deferred:
+            from dew.nn.backbones.layer_names import StoredRow
+
+            return StoredRow(PackedDecode(bank, memo), (), dtype)
         if isinstance(first, np.ndarray):
-            return np.asarray(PackedDecode(bank, []), dtype=dtype)
-        return packed_values(fetched(bank)).astype(dtype)
+            return np.asarray(PackedDecode(bank, memo), dtype=dtype)
+        # The matrix is depth-major, its words width-major. Keep the decoded axes and
+        # restore the host selection of any of the packed parameter's planes.
+        return placed_like(bank, packed_values(fetched(bank)).astype(dtype))
 
     return _decoded_matrices(variables, PACKED_BANKS, decoded)
 

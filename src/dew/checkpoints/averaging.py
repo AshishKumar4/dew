@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import math
 import os
+from collections import Counter
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -15,11 +16,15 @@ import jax.numpy as jnp
 import numpy as np
 from etils import epath
 
-from dew.batch import Variables
+from dew.batch import Path, Variables
 
 if TYPE_CHECKING:
+    from dew.distributed.host import Held
     from dew.inference.tasks import SavedRun
+    from dew.lora import AdapterRecord
     from dew.registry import ModelConfig
+
+type _Factors = tuple[jax.Array, jax.Array, float]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -27,7 +32,7 @@ class Averaged:
     """The fp32 mean of runs' weights (`averaged`).
 
     `variables` is the tree their model applies with, its frozen leaves back in `params`; `model` the
-    first run's model record with any LoRA adapter merged away, which builds the model the mean applies
+    first run's model record with linear LoRA updates merged, which builds the model the mean applies
     to: the runs' fields that say what it computes are one (`registry.computing_differences`), and the
     ones that say how it runs or trains (`dew._records.RUNS`: remat, dropout, dtype, kernels), in which
     runs on other devices differ, are the first run's; and `runs` each run's directory, step and whether
@@ -74,16 +79,20 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     mean rounds it where a device may flush it, and assembles its leaves as the first run's are
     placed: a pool averages runs no one process holds whole. An integer or boolean leaf must agree
     across the runs, including the codes of a ternary projection. Its scales average in place, keeping
-    the per-token int8 input quantization."""
+    the per-token int8 input quantization. Its LoRA updates remain linear in the original input, so
+    their mean is a single adapter beside the projection (`_Branches`)."""
     if len(runs) < 2:
         raise ValueError(f"an average is of two or more runs, got {len(runs)}")
     from dew._coordination import agreed, from_every_process
     from dew.distributed.host import place_leaf
+    from dew.inference.tasks import saved_model
 
     means: list = []
+    configs = [saved_model(run.record, None) for run in runs]
+    branches = _Branches(configs)
     structure, firsts, model, read = None, [], None, []
-    for count, run in enumerate(runs, start=1):
-        tree, base, entry = _effective_weights(run, ema, mesh, layout)
+    for count, (run, config) in enumerate(zip(runs, configs, strict=True), start=1):
+        tree, base, entry = _effective_weights(run, config, ema, mesh, layout, branches)
         if model is None:
             model = base
         else:
@@ -97,7 +106,7 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
                 firsts.append(getattr(value, "sharding", None))
                 means.append(_held(value, firsts[-1]))
                 leaves[index] = None
-                del value
+                del value, leaf
             del leaves
             read.append(entry)
             continue
@@ -114,6 +123,7 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
             if placement is not None and not (isinstance(leaf, jax.Array) and leaf.sharding == placement):
                 leaf = jax.device_put(leaf, placement)
             leaves[index] = _held(leaf, placement)
+            del leaf
         refused = agreed(f"averaging {entry[0]}", functools.partial(_taken_in, means, leaves, count,
                                                                     entry[0], read[0][0]))
         # A refusal one process's shards found, every process's: each raises it alike (`NotOneModel`), as a
@@ -126,7 +136,89 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     assert structure is not None and model is not None
     placed = [held if sharding is None else place_leaf(held, sharding)
               for held, sharding in zip(means, firsts, strict=True)]
-    return Averaged(jax.tree.unflatten(structure, placed), model, tuple(read))
+    variables, model = branches.finish(jax.tree.unflatten(structure, placed), model)
+    return Averaged(variables, model, tuple(read))
+
+
+class _Branches:
+    """Keep the final host shards of each packed projection's concatenated ranks.
+    Every contribution uses its own scale and the count of all runs, including
+    those with no adapter at this site. No donor device buffers survive its read."""
+
+    def __init__(self, configs: Sequence[ModelConfig]):
+        from dew.lora import recorded_adapter
+
+        self.count = len(configs)
+        self.ranks: Counter[str] = Counter()
+        for config in configs:
+            if (adapter := recorded_adapter(config.wrappers)) is not None:
+                self.ranks.update({site: target.rank for site, target in adapter.targets.items()})
+        self.offsets: Counter[str] = Counter()
+        self.fields: dict[Path, tuple[Held, jax.sharding.Sharding]] = {}
+        self.layouts = {}
+        self.owner: tuple[int, str | None] | None = None
+
+    def take(self, index: int, scope: str | None, adapter: AdapterRecord,
+             packed: dict[Path, _Factors]) -> None:
+        from dew.lora import FACTORS
+
+        if self.owner is not None and self.owner != (index, scope):
+            raise NotOneModel("the runs apply their packed adapters to different model layers")
+        self.owner = (index, scope)
+        for path, (a, b, scale) in packed.items():
+            site = "/".join(path)
+            if site in adapter.layouts:
+                self.layouts.setdefault(site, adapter.layouts[site])
+            prefix = path if scope is None else (path[0], scope, *path[1:])
+            start, rank = self.offsets[site], self.ranks[site]
+            self._write((*prefix, FACTORS[0]), a, a.ndim - 1, start, rank, 1.0)
+            self._write((*prefix, FACTORS[1]), b, 0, start, rank, scale / self.count)
+            self.offsets[site] += adapter.targets[site].rank
+
+    def _write(self, path: Path, value: jax.Array, axis: int, start: int, rank: int, scale: float) -> None:
+        from dew.distributed.host import Held
+        from dew.distributed.regions import bounds, deposit, local_parts, local_source
+        from dew.mesh import mesh_axes, spec_partitions, with_partitions
+
+        shape = (*value.shape[:axis], rank, *value.shape[axis + 1:])
+        if path not in self.fields:
+            target = value.sharding
+            if isinstance(target, jax.sharding.NamedSharding):
+                parts = list(spec_partitions(target.spec, value.ndim))
+                if rank % math.prod(target.mesh.shape[name] for name in mesh_axes(parts[axis])):
+                    parts[axis] = None
+                    spec = with_partitions(target.spec, tuple(parts))
+                    target = jax.sharding.NamedSharding(target.mesh, spec, memory_kind=target.memory_kind)
+            indices = set(target.addressable_devices_indices_map(shape).values())
+            shard_shape = target.shard_shape(shape)
+            shards = {key: np.empty(shard_shape, np.float32) for key in indices if key is not None}
+            self.fields[path] = Held(shape, shards, np.dtype(np.float32)), target
+        held, placement = self.fields[path]
+        if shape != held.shape:
+            raise NotOneModel(f"the runs have different adapter shapes for {'/'.join(path)}")
+        origin = tuple(start if i == axis else 0 for i in range(value.ndim))
+        parts_here = local_parts(value, placement, shape, local=local_source(value, present=False),
+                                 phase="averaging a packed adapter", origin=origin)
+        for key, shard in held.shards.items():
+            deposit(shard, bounds(key, shape), parts_here, scale=scale)
+
+    def finish(self, variables: Variables, model: ModelConfig) -> tuple[Variables, ModelConfig]:
+        from flax.traverse_util import unflatten_dict
+
+        from dew.batch import merge
+        from dew.distributed.host import place_leaf
+        from dew.lora import AdapterRecord, Target
+
+        if self.owner is None:
+            return variables, model
+        if any(self.ranks[name] != rank for name, rank in self.offsets.items()):
+            raise NotOneModel("the runs use different packed projections")
+        targets = {name: Target(rank, float(rank)) for name, rank in self.offsets.items()}
+        wrappers = list(model.wrappers)
+        combined = AdapterRecord(targets, rslora=False, dropout=0.0, layouts=self.layouts)
+        wrappers.insert(self.owner[0], combined)
+        leaves = {path: place_leaf(*field) for path, field in self.fields.items()}
+        return merge(variables, unflatten_dict(leaves)), dataclasses.replace(model, wrappers=tuple(wrappers))
 
 
 def _refuse_another(model: ModelConfig, base: ModelConfig, directory: str, first: str) -> None:
@@ -224,20 +316,18 @@ def _mean_of(mean, taken, count: int, directory: str, first: str):
     return dataclasses.replace(mean, shards=shards)
 
 
-def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
+def _effective_weights(run: SavedRun, config: ModelConfig, ema: bool | None, mesh, layout, branches: _Branches
                        ) -> tuple[Variables, ModelConfig, tuple[str, int, bool]]:
     """The pinned run's model tree as `averaged_pinned` takes it, its model record with any adapter
     merged away, and its directory, step and average read: the adapter's factors merged where the
     recorded model's tree is (`Objective._recorded_part`), beside any part its record leaves out, and
     the frozen leaves back in `params` (`thaw`). What the merge holds goes as this returns."""
     from dew.batch import part, thaw
-    from dew.inference.tasks import saved_model
     from dew.lora import Adapter, AdapterRecord, recorded_adapter
     from dew.objectives.base import joined
     from dew.quantization import LINEAR_FORMATS, _decoded_matrices, decoded_frozen_fp8, decoded_stored
 
     directory, pinned, objective = run.directory, run.step, run.objective
-    config = saved_model(run.record, None)
     tree = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=jnp.float32)
     adapter = recorded_adapter(config.wrappers)
     # Match runs by the effective parameter, not its physical representation.
@@ -249,7 +339,9 @@ def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
         name = objective._recorded_part
         own = tree if name is None else part(tree, name)
         own = jax.tree.map(_value, own, is_leaf=_encoded)
-        merged = Adapter.recorded(config.build(), own, adapter).merge(own)
+        merged, packed = Adapter.recorded(config.build(), own, adapter)._merged_weights(own)
+        if packed:
+            branches.take(config.wrappers.index(adapter), name, adapter, packed)
         if name is None:
             tree = merged
         else:

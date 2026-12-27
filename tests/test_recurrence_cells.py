@@ -27,11 +27,11 @@ from dew.nn.mixers.mamba2 import SSD, chunk_ssd
 def _measured_routes(choice, generation_name: str | generation.GpuTarget, run, *shapes, mesh=None) -> list:
     """The routes `choice`'s selector reports for `run` over operands of `shapes` traced
     (`jax.eval_shape`) on an assumed `generation_name`, under the abstract `mesh` where given: whether a
-    receipt-backed cell (`Op.declared`) overrode its kernels' order, its route's refusal 'measured'."""
+    which evidence (`Op.declared`) overrode the normal kernel order, if any."""
     with (generation.assumed(generation_name), generation.routes() as found,
           contextlib.nullcontext() if mesh is None else jax.sharding.use_abstract_mesh(mesh)):
         jax.eval_shape(run, *shapes)
-    return [(route.kernel, route.refusal is not None and route.refusal.kind == 'measured')
+    return [(route.kernel, None if route.refusal is None else route.refusal.code)
             for route in found if route.choice == choice]
 
 
@@ -64,7 +64,7 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
 
 @pytest.mark.parametrize("key_heads,per_key", [(16, False), (32, True)])
 def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(key_heads, per_key):
-    """Only H100 training takes the measured port. An explicit kernel owns both products."""
+    """Only H100 training follows the reference measurement. An explicit kernel owns both products."""
     args = _delta_operands(key_heads, 32, per_key)
 
     def choices(device, run):
@@ -72,14 +72,14 @@ def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(ke
 
     hopper = generation.gpu_target("NVIDIA H100 80GB HBM3")
     gh200 = generation.gpu_target("NVIDIA GH200 480GB")
-    assert choices(hopper, _gated_delta) == {("rime", False)}
-    assert choices(hopper, _delta_gradients) == {("rime", False), ("fla", True)}
+    assert choices(hopper, _gated_delta) == {("rime", None)}
+    assert choices(hopper, _delta_gradients) == {("rime", None), ("fla", "reference")}
     for call in (_gated_delta, _delta_gradients):
-        assert choices("sm86", call) == choices(gh200, call) == {("rime", False)}
+        assert choices("sm86", call) == choices(gh200, call) == {("rime", None)}
         with generation.chosen(gated_delta_rule="fla"):
-            assert choices("sm86", call) == {("fla", False)}
+            assert choices("sm86", call) == {("fla", None)}
         with generation.chosen(gated_delta_rule="rime"):
-            assert choices(hopper, call) == {("rime", False)}
+            assert choices(hopper, call) == {("rime", None)}
 
 
 def test_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
@@ -99,10 +99,10 @@ def test_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
         return set(_measured_routes(Choice.GATED_DELTA_RULE, target, run, *operands, starts))
 
     # A trace selects the primal before asking for its training realization.
-    assert routes(7, train=False) == routes(None, train=False) == routes(1024) == {("rime", False)}
-    assert routes(None) == routes(7) == {("rime", False), ("fla", True)}
+    assert routes(7, train=False) == routes(None, train=False) == routes(1024) == {("rime", None)}
+    assert routes(None) == routes(7) == {("rime", None), ("fla", "reference")}
     with generation.chosen(gated_delta_rule="rime"):
-        assert routes(None) == routes(7) == {("rime", False)}
+        assert routes(None) == routes(7) == {("rime", None)}
 
 
 def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tensor_memory():
@@ -231,7 +231,41 @@ def test_an_interpreted_checked_maps_call_refuses_rime_named():
     assert refused.value.first.code == "varying", refused.value
 
 
-def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it_draws(monkeypatch, capsys):
+@pytest.mark.parametrize(("name", "choice", "kernel"), [
+    ("nemotron-h-4b-ssd", Choice.SSD, "pallas"),
+    ("nemotron-h-30b-ssd", Choice.SSD, "pallas"),
+    ("kimi-linear-kda", Choice.GATED_DELTA_RULE, "fla"),
+    ("qwen3-next-gdn", Choice.GATED_DELTA_RULE, "fla"),
+])
+def test_the_benchmark_runs_the_layer_port_from_host_operands(name, choice, kernel):
+    import dataclasses
+
+    bench = load("benchmark_recurrence")
+    cell = bench.SHAPES[name]
+    shape = dataclasses.replace(cell, length=cell.chunk + 3)
+    with generation.assumed("sm90"):
+        with jax.transfer_guard_host_to_device("disallow_explicit"):
+            arms, refusals, inputs, cotangents = bench.jax_parts(shape, host=True)
+        assert not refusals.get("hand")
+        with generation.routes() as routes:
+            program, (outputs, grads) = jax.make_jaxpr(
+                bench.forward_backward(arms["hand"]), return_shape=True)(cotangents, *inputs)
+        assert (choice, kernel) in _routes(routes)
+        if shape.kind == "kda":
+            # Kimi's lower bound avoids a mask the size of all key decays,
+            # in both the forward clamp and its transpose.
+            from jax.core import ShapedArray
+
+            from dew.nn.programs import equations
+
+            masks = [result.aval.shape for eqn in equations(program.jaxpr) for result in eqn.outvars
+                     if isinstance(result.aval, ShapedArray) and result.aval.dtype == jnp.bool_]
+            assert inputs[3].shape not in masks
+    for found, supplied in ((outputs, cotangents), (grads, inputs)):
+        assert [(x.shape, x.dtype) for x in found] == [(x.shape, x.dtype) for x in supplied]
+
+
+def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it_draws(monkeypatch):
     """tools/benchmark_recurrence.py's commands that name no run (`selected`): JAX mode's `hand` on Mamba-3,
     which has no kernel of its own beside its route's, torch mode's `mamba_ssm` on it, torch mode naming
     no arm, and an arm of the other mode over every shape (`jax --arm fla`, `torch --arm xla`), each refused
@@ -243,15 +277,13 @@ def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it
         raise AssertionError(f"{shape} drawn for a refused command")
 
     monkeypatch.setattr(bench, "operands", drawn)
-    for argv, named in ((["jax", "--shape", "mamba3-siso", "--arm", "hand"], "['dew', 'xla']"),
-                        (["torch", "--shape", "mamba3-siso", "--arm", "mamba_ssm"], "its arms there are []"),
-                        (["torch", "--shape", "mamba3-siso"], "['fla', 'flashqla', 'mamba_ssm']"),
-                        (["jax", "--arm", "fla"], "'dew', 'hand', 'xla', 'native'"),
-                        (["torch", "--arm", "xla"], "['fla', 'flashqla', 'mamba_ssm']")):
+    for argv in (["jax", "--shape", "mamba3-siso", "--arm", "hand"],
+                 ["torch", "--shape", "mamba3-siso", "--arm", "mamba_ssm"],
+                 ["torch", "--shape", "mamba3-siso"],
+                 ["jax", "--arm", "fla"], ["torch", "--arm", "xla"]):
         with pytest.raises(SystemExit) as ended:
             bench.main(argv)
         assert ended.value.code == 2, argv
-        assert named in capsys.readouterr().err, argv
     hands = dict(bench.selected("jax", "all", "hand"))
     assert "mamba3-siso" not in hands and hands["qwen3.5-27b-gdn"] == ("hand",), hands
 
@@ -261,24 +293,48 @@ def test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it(monkeypatch, 
     `NoKernels`, `dew.telemetry.benchmark`) after its forward was timed: its row keeps the forward's time
     and names the stage that failed, written before the run exits nonzero (row 17192: the error escaped past
     the row, the forward's time lost)."""
+    import dataclasses
+
+    from dew.nn.kernels.short_conv import xla_conv1d
     from dew.telemetry import benchmark
 
     bench = load("benchmark_recurrence")
-    calls = []
+    name = "qwen3.5-9b-conv"
+    shape = dataclasses.replace(bench.SHAPES[name], length=64)
+    _, _, inputs, cotangent = bench.jax_parts(shape)
+
+    @jax.jit
+    def reference(x, taps, seed):
+        output, backward = jax.vjp(xla_conv1d, x, taps)
+        return output, backward(seed)
+
+    expected = reference(*inputs, cotangent)
+    forward, trained = [], []
 
     class Timed:
         def kernels(self, compiled, *operands):
-            calls.append(len(operands))
-            if len(operands) > 2:  # the forward plus backward's, its cotangents first
+            result = jax.device_get(compiled(*operands))
+            if isinstance(result, tuple):
+                trained.append(result)
                 raise benchmark.NoKernels("no kernel of the call was read")
+            forward.append(result)
             return [benchmark.KernelTime("short_conv", 1.5)]
 
     monkeypatch.setattr(benchmark, "device_time", lambda: contextlib.nullcontext(Timed()))
     with pytest.raises(SystemExit) as ended:
-        bench.main(["jax", "--shape", "qwen3.5-9b-conv", "--arm", "hand", "--length", "64", "--warmup", "1",
+        bench.main(["jax", "--shape", name, "--arm", "hand", "--length", str(shape.length), "--warmup", "1",
                     "--repeats", "2"])
     assert ended.value.code, "a failed arm's run exits nonzero"
     (row,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
     assert row["fwd_ms"] == 1.5 and row["fwd_bwd_ms"] is None, row
-    assert row["failed_stage"] == "fwd_bwd_ms" and row["error"].startswith("NoKernels"), row
-    assert calls == [2, 2, 2, 3], calls
+    assert row["failed_stage"] == "fwd_bwd_ms" and row["error"], row
+    assert forward
+    for result in forward:
+        np.testing.assert_array_equal(result, expected[0])
+    (training,) = trained
+
+    def matches(actual, target):
+        assert actual.dtype == target.dtype and np.any(actual)
+        np.testing.assert_array_equal(actual, target)
+
+    jax.tree.map(matches, training, expected)

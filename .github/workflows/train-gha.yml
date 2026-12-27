@@ -104,6 +104,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - &free-disk
+        if: &runnable steps.room.outputs.expired != 'true'
         name: Free runner disk space where it is short
         shell: bash
         # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
@@ -140,6 +141,7 @@ jobs:
           path: ~/.cache/dew-env/3.14.sqfs
           key: env-cpu-3.14-v2-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version', 'tools/armada/install.sh', 'tools/install_environment.sh', 'tools/armada/followed.py') }}
       - &mount-env
+        if: *runnable
         name: Mount the environments restored
         env:
           PYTHONS: ${{ steps.pythons.outputs.list }}
@@ -502,8 +504,21 @@ jobs:
       matrix:
         runner: ${{ fromJson(inputs.runners) }}
     steps:
+      - id: room
+        name: Check whether any bundle can finish before the suite ends
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import base64, gzip, json, os, time
+          plan = json.loads(gzip.decompress(base64.b64decode(os.environ["INPUT_SHARDS_JSON"])))
+          now = time.time()
+          ends = plan.get("ends", float("inf"))
+          if not any(now + bundle.get("seconds", 0) <= ends for bundle in plan["shards"]):
+              print("expired=true")
+          PY
       - *free-disk
       - uses: actions/checkout@v4
+        if: *runnable
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
@@ -511,6 +526,7 @@ jobs:
           filter: blob:none
           persist-credentials: false
       - name: Verify exact commit
+        if: *runnable
         env:
           INPUT_SHA: ${{ inputs.sha }}
           INPUT_BASE: ${{ inputs.base }}
@@ -528,6 +544,7 @@ jobs:
       # Checkout the Platform-owned shard runner from the trusted workflow ref
       # BEFORE any candidate code executes so candidate SHAs use the workflow's own runner.
       - uses: actions/checkout@v4
+        if: *runnable
         with:
           path: .gha-workflow-tools
           fetch-depth: 1
@@ -538,6 +555,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Stage workflow shard runner
+        if: *runnable
         shell: bash
         run: |
           set -euo pipefail
@@ -546,8 +564,10 @@ jobs:
           mkdir -p "$wtools"
           cp .gha-workflow-tools/tools/armada/{shard_task,compiled}.py "$wtools/"
       - uses: astral-sh/setup-uv@v6
+        if: *runnable
         with: *uv
       - id: pythons
+        if: *runnable
         name: Choose the bundles' Pythons
         shell: bash
         env:
@@ -565,12 +585,14 @@ jobs:
         with: *venv-314
       - *mount-env
       - uses: actions/cache/restore@v4
+        if: *runnable
         with:
           path: tests/fixtures/fetched
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
           restore-keys: |
             fixtures-
       - name: Install locked CPU environments for shard
+        if: *runnable
         env:
           ARMADA_INSTALL_PYTHONS: ${{ steps.pythons.outputs.list }}
           ARMADA_FIXTURES: absent
@@ -579,6 +601,7 @@ jobs:
         shell: bash
         run: *install-locked-env
       - id: runner-class
+        if: *runnable
         name: Name the runner's CPU class
         shell: bash
         run: |
@@ -587,6 +610,7 @@ jobs:
       # The programs the last trains' shards compiled for this runner's target (tools/armada/compiled.py),
       # read alone here: gha-compiled.yml keeps what this shard adds once its commit is main.
       - id: compiled-for
+        if: *runnable
         name: Name the machine its tests compile for
         shell: bash
         run: |
@@ -596,6 +620,7 @@ jobs:
           fi
           echo "target=$target" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
+        if: *runnable
         with:
           path: ~/.cache/dew-programs
           key: compiled-${{ steps.compiled-for.outputs.target }}-${{ inputs.sha }}
@@ -603,6 +628,7 @@ jobs:
             compiled-${{ steps.compiled-for.outputs.target }}-
       # A shard with none laid compiles its own, only slower: what a failure half wrote is removed, and it is said.
       - name: Lay the kept programs where the shard's tests read them
+        if: *runnable
         shell: bash
         run: |
           if ! .venv/bin/python "$RUNNER_TEMP/workflow-tools/compiled.py" lay ~/.cache/dew-programs ~/.cache/dew/xla "$RUNNER_TEMP/laid.json"; then
@@ -612,6 +638,7 @@ jobs:
           fi
       # As many bundles as end by the train's time, one a step: past the last a step takes none.
       - &bundle
+        if: *runnable
         uses: ./.gha-workflow-tools/.github/actions/bundle
         with:
           nonce: ${{ inputs.nonce }}
@@ -629,7 +656,7 @@ jobs:
       # The programs of the bundles that ended green, an archive each, which gha-compiled.yml fetches as the commit
       # lands. In the minutes this takes at most, and after every verdict: what cannot leave costs the next train its
       # compiling again.
-      - if: always()
+      - if: always() && steps.room.outputs.expired != 'true'
         continue-on-error: true
         timeout-minutes: 3
         uses: actions/upload-artifact@v4

@@ -72,15 +72,7 @@ class Site(NamedTuple):
         named = {"q": operands.query, "k": operands.key, "v": operands.value, "g": operands.log_decay,
                  "beta": operands.beta, "own": operands.own, "h0": operands.state, "dy": out, "dfinal": final,
                  "starts": operands.starts}
-        out_arrays: dict[str, np.ndarray | jax.Array] = {}
-        for name, value in named.items():
-            if value is None:
-                continue
-            try:
-                out_arrays[name] = np.asarray(value)
-            except jax.errors.TracerArrayConversionError:
-                out_arrays[name] = value
-        return out_arrays
+        return jax.device_get({name: value for name, value in named.items() if value is not None})
 
 
 def chunk_of(arrays: dict) -> tuple[Chunk, tuple]:

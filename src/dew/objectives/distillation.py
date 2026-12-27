@@ -621,6 +621,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             self.teacher.admit(view)
             _refuse_misaligned(batch, view)
 
+    @property
+    def clocked_admission(self):
+        return self.student.clocked_admission
+
     def admit_shapes(self, batch: Batch) -> None:
         """Delegate post-`DeviceStep` shape admission to the student objective, and refuse a teacher view
         whose stated positions (`TEACHER_POSITIONS`) do not place each of the student's tokens."""

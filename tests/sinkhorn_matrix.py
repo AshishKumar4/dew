@@ -73,8 +73,7 @@ CASES = (
     ('sm80', 'bfloat16', '4'),
     ('sm80', 'bfloat16', '5'),
 ) if composites.rime_composites_supported() else ()
-"""The cells' cases, each its axis values in `AXES`' order: every combination the route serves; none where
-this jaxlib lowers no Rime composite, the launch under test (an aarch64 host's)."""
+"""Each supported Rime launch, with its axis values in `AXES` order."""
 
 
 @matrix_cell("sinkhorn", CASES)

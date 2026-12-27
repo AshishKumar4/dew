@@ -695,16 +695,14 @@ def _typed(params) -> collections.Counter:
     return collections.Counter((leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(params))
 
 
-COUNTED_CASES = [pytest.param(name, remat, count, id=name if count is None else f"{name}, {count} of them"
-                              + (", recomputed" if remat else ""))
-                 for name, by_remat in COUNTS.items() for remat, counts in by_remat.items()
-                 for count in counts or (None,)]
-"""Each loop of `COUNTS` at each of its counts, its passes recomputed or not, a case of its own: a loop held
-to no count its program's structure alone."""
+COUNTED_CASES = [pytest.param(name, remat, counts, id=name + (", recomputed" if remat else ""))
+                 for name, by_remat in COUNTS.items() for remat, counts in by_remat.items()]
+"""Each loop of `COUNTS`, its passes recomputed or not, a case of its own held at each of its counts by its
+one program, traced once for all of them: a loop held to no count its program's structure alone."""
 
 
-@pytest.mark.parametrize(("name", "remat", "count"), COUNTED_CASES)
-def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, remat, count):
+@pytest.mark.parametrize(("name", "remat", "counts"), COUNTED_CASES)
+def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, remat, counts):
     """One program of a count of passes given per call, up to its loop's own, computes what a loop of that
     many does at each count: its logits, exits, gates, which passes ran, and the gradients its cut leaves; a
     first pass's exit scored alone run once after the passes and skipped at a count of one, its passes
@@ -731,9 +729,9 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, rema
         ran, stepped = (sum(_span_scan(eqn, reverse=False) for eqn in equations(each))
                         for each in (forward.jaxpr, program))
         assert ran and stepped == ran, (ran, stepped)
-    if count is not None:
+    for count in counts:
         assert_as_exact(counted, dew_path(_looped(name, count)),
-                        lambda seed: (*plain(seed), jnp.int32(count)),
+                        lambda seed, count=count: (*plain(seed), jnp.int32(count)),
                         f"{count} of {COUNTED_CAP} passes per call, recomputed {remat}, over {name}",
                         seeds=COUNTED_SEEDS, truth_fn=_looped(name, count, jnp.float64))
 
@@ -1491,47 +1489,48 @@ def _reading_blocks(size: int, *types: str):
 
 
 @attending("reference")
-@pytest.mark.parametrize("stack, spans, seeds", [
-    (functools.partial(_reading_hybrid, 2, shared=True), {None: {2}, 2: set()}, 8),
-    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), {6: {2}}, 8),
-    (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), {None: {3}}, 8),
-    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), {6: {3}}, 8),
+@pytest.mark.parametrize("stack, bound, expected, seeds", [
+    (functools.partial(_reading_hybrid, 2, shared=True), None, {2}, 8),
+    (functools.partial(_reading_hybrid, 2, shared=True), 2, set(), 8),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), 6, {2}, 8),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), None, {3}, 8),
+    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), 6, {3}, 8),
     # The adapter and query gradients of one-layer reads need more independent draws (seeds_for).
-    (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), {2: {2}}, 512)],
-    ids=["hybrid", "runs of two sub-blocks", "a run beside one unlike",
+    (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), 2, {2}, 512)],
+    ids=["hybrid", "hybrid in banks of two", "runs of two sub-blocks", "a run beside one unlike",
          "two-layer periods", "one-layer periods"])
-def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(stack, spans, seeds):
+def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(
+        stack, bound, expected, seeds):
     """A residual-read pass's sub-blocks run as one scan of their period (`_reading_hybrid`, its attention
-    reading its prelude's keys), as scans of as many as a run holds (`spans`), beside a last sub-block of
+    reading its prelude's keys), as scans of as many as a run holds (`bound`), beside a last sub-block of
     other layers by itself, or, where a run holds two layers at most, each sub-block's like layers as runs of
     two: its logits and gradients are its passes' traced apart (check 1; its own keys' are held in
     tests/test_contracts_loops.py's spans). No scan of a step holds more layers than the bound, which the
     passes' own scans dropped (row 20399)."""
     from test_residual_reads import moved_reads
 
-    # Share the abstract tree and the float64 program. Each layout keeps its own draws and float32
-    # reference: the prelude's runs affect both initialization and the rounding of its gradients.
-    model, ids = stack(), jax.ShapeDtypeStruct((2, 8), jnp.int32)
-    tree = jax.eval_shape(lambda x: model.init(jax.random.key(0), x), ids)
-    truth = _logits_and_gradients(model.clone(dtype=jnp.float64))
+    # Each layout has its own draws and float32 reference: the prelude's runs
+    # affect both initialization and the rounding of its gradients.
+    model = stack()
+    looped = model.clone(bank_layers=bound)
+    inputs = drawn(looped, 8, 2)
+    given = with_logit_cotangent(inputs, VOCAB, 0x200)
     move = jax.jit(moved_reads)
-    for bound, expected in spans.items():
-        looped = model.clone(bank_layers=bound)
-        program = jax.make_jaxpr(functools.partial(looped.apply, train=True))(tree, ids)
-        scans = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.scan_p]
-        assert {eqn.params["length"] for eqn in scans if _span_scan(eqn, reverse=False)} == expected
-        # The hybrid has three like layers per sub-block, more than a run of two holds.
-        assert bound != 2 or not any(eqn.params["length"] == 3 for eqn in scans)
-        given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
 
-        def draw(seed, given=given):
-            variables, tokens, cotangent = given(seed)
-            return move(variables, seed), tokens, cotangent
+    def draw(seed):
+        variables, tokens, cotangent = given(seed)
+        return move(variables, seed), tokens, cotangent
 
-        reference = dew_path(_logits_and_gradients(looped, train=False))
-        assert_as_exact(_logits_and_gradients(looped), reference, draw,
-                        f"a residual-read pass's sub-blocks scanned and traced apart, bank_layers={bound}",
-                        seeds=seeds, truth_fn=truth)
+    tree, ids = jax.eval_shape(inputs, 0)
+    program = jax.make_jaxpr(functools.partial(looped.apply, train=True))(tree, ids)
+    scans = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.scan_p]
+    assert {eqn.params["length"] for eqn in scans if _span_scan(eqn, reverse=False)} == expected
+    # The hybrid has three like layers per sub-block, more than a run of two holds.
+    assert bound != 2 or not any(eqn.params["length"] == 3 for eqn in scans)
+    reference = dew_path(_logits_and_gradients(looped, train=False))
+    assert_as_exact(_logits_and_gradients(looped), reference, draw,
+                    f"a residual-read pass's sub-blocks scanned and traced apart, bank_layers={bound}",
+                    seeds=seeds, truth_fn=_logits_and_gradients(model.clone(dtype=jnp.float64)))
 
 
 @pytest.mark.parametrize("rung, shared", [("full", False), ("saving", False), ("offloading", False),

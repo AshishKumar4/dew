@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -91,7 +92,18 @@ def _held_marks(leaves: list[jax.Array], own: tuple[tuple[int, ...], ...], pinne
     return np.asarray(jax.device_get(_marks(leaves, own).addressable_data(0)))
 
 
-def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False) -> str:
+type DigestPaths = Sequence[tuple[Sequence[str], str]]
+"""Orbax path components and the JAX spelling used at save, in the original pytree order."""
+
+
+def digest_paths(tree) -> DigestPaths:
+    """Record the order and key types a template-free read cannot recover from Orbax's mappings."""
+    return [(HeldRows.names(path), jax.tree_util.keystr(path))
+            for path, _ in jax.tree_util.tree_leaves_with_path(tree)]
+
+
+def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False,
+            paths: DigestPaths | None = None) -> str:
     """The SHA-256 of `tree`'s paths, shapes, dtypes and each leaf's marks (`_marks`), taken of the bytes as
     stored, whatever dtypes JAX allows now, each host table `rows` names at its own rows (`HeldRows`): one
     digest of a table however many devices held it padded. The device leaves are marked in one call a set of
@@ -100,7 +112,16 @@ def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False) -> str:
     device leaf in host memory is marked on the devices one leaf at a time, so no more than one is copied off
     the host at once. Every process of the job digests a tree together, but one a process holds `alone`, on
     its own devices, which it asks no other of."""
-    flat = jax.tree_util.tree_flatten_with_path(tree)[0]
+    flat = jax.tree_util.tree_leaves_with_path(tree)
+    if paths is None:
+        spelling = [jax.tree_util.keystr(path) for path, _ in flat]
+    else:
+        by_name = {rows.names(path): (path, leaf) for path, leaf in flat}
+        keys = [tuple(names) for names, _ in paths]
+        if len(keys) != len(flat) or len(set(keys)) != len(flat) or set(keys) != by_name.keys():
+            raise ValueError("the frozen collection differs from its recorded digest paths")
+        flat = [by_name[key] for key in keys]
+        spelling = [name for _, name in paths]
     own = [rows.own_shape(rows.names(path), np.shape(leaf)) if rows.entries else np.shape(leaf)
            for path, leaf in flat]
     # The plan: each set of devices' device-memory leaves marked in one call, each host-memory leaf alone.
@@ -124,9 +145,9 @@ def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False) -> str:
     marks = {index: np.asarray(mark, np.uint32) for (_, indices, _), read in zip(plan, reads, strict=True)
              for index, mark in zip(indices, read, strict=True)}
     digest = hashlib.sha256()
-    for index, (path, leaf) in enumerate(flat):
+    for index, (_, leaf) in enumerate(flat):
         if index not in marks:
             marks[index] = _host_marks(np.asarray(leaf)[tuple(slice(0, size) for size in own[index])])
-        digest.update(f"{jax.tree_util.keystr(path)}|{own[index]}|{np.dtype(leaf.dtype)}|".encode())
+        digest.update(f"{spelling[index]}|{own[index]}|{np.dtype(leaf.dtype)}|".encode())
         digest.update(marks[index].astype("<u4").tobytes())
     return digest.hexdigest()

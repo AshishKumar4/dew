@@ -5,6 +5,7 @@ float64 run is the recorder's cross-check of its oracle."""
 import jax
 import jax.numpy as jnp
 import numpy as np
+from recorded_inputs import mamba_cast
 from reference_error import with_gradients
 from tool_support import load
 
@@ -17,8 +18,7 @@ SEEDED_CASES = _recorder.SEEDED_CASES
 def selective_draw(seed: int, case: str) -> dict[str, np.ndarray]:
     """`case`'s inputs at `seed` as the recorder drew them, its narrow operands' values stored in fp32."""
     *shape, dtype, regime = SEEDED_CASES[case]
-    return _recorder.operands(np.random.default_rng(seed), *shape,
-                              lambda value: value.astype(jnp.dtype(dtype)).astype(np.float32), regime)
+    return _recorder.operands(np.random.default_rng(seed), *shape, mamba_cast(jnp.dtype(dtype)), regime)
 
 
 def stepwise(x, dt, A, B, C, D, state, starts=None):

@@ -194,7 +194,9 @@ class Capture:
         self.stacks_file = self.where / "stacks.txt"
         self.variables: dict[str, str] = {}
         self.collector: subprocess.Popen | None = None
-        self.signalled = self.recorded = self.read = 0
+        self.signalled: set[str] = set()
+        self.read: set[str] = set()
+        self.recorded: set[str] = set()
         library, self.why = built()
         spy = spy.resolve()
         if library is None:
@@ -235,14 +237,14 @@ class Capture:
         # Each process a signal ended, read or not: its handler marks it first (`SHIM`); and the collector's
         # record of each it took (`collect`), whose stacks it read or did not. Counted from those marks, never
         # from the text, which holds what each process wrote too (`captured`).
-        def marked(word: str) -> int:
-            return len(list(self.done.glob(f"{word}.*"))) if self.done.is_dir() else 0
+        def marked(word: str) -> set[str]:
+            return {path.name.partition(".")[2] for path in self.done.glob(f"{word}.*")}
         self.signalled, self.read = marked("seen"), marked("read")
-        self.recorded = self.read + marked("unread")
+        self.recorded = self.read | marked("unread")
         shutil.rmtree(self.where, ignore_errors=True)
         return read
 
-    def evidence(self) -> dict[str, str]:
+    def evidence(self, terminated_pid: str | None = None) -> dict[str, str]:
         """What a red row says of its capture, once `stacks` has ended it: `capture`, "armed", or why it was
         not; and where a signal ended a process of it, `natives`, "read" where the collector read every such
         process's stacks and closed its record, else "unread" (a process seen whose record the collector never
@@ -251,9 +253,27 @@ class Capture:
         "worker ended by signal 6" read as unread, and output could mimic a read). A mark says how the
         collector read a process, not that its stacks are kept: an exception that rests on them rests on the
         record itself. The land queue publishes a red that does not repeat only on both."""
-        ended = max(self.signalled, self.recorded)
+        # A signal without a handler (SIGKILL) leaves no mark. Reading a child of that interpreter
+        # cannot stand for the interpreter's own stacks.
+        ended = self.signalled | self.recorded
+        if terminated_pid is not None:
+            ended.add(terminated_pid)
+        complete = self.read == ended
         return {"capture": "armed" if self.variables else self.why or "not armed",
-                **({"natives": "read" if self.read == ended else "unread"} if ended else {})}
+                **({"natives": "read" if complete else "unread"} if ended else {})}
+
+
+def combined(captures: list[dict]) -> dict:
+    """A recycled task is armed only if every process was, with a record for every signalled process."""
+    evidence: dict = {"capture": next((part.get("capture", "not armed") for part in captures
+                                       if part.get("capture") != "armed"), "armed")}
+    signals = [part for part in captures if "natives" in part]
+    if signals:
+        read = all(part["natives"] == "read" and part.get("artifacts") for part in signals)
+        evidence["natives"] = "read" if read else "unread"
+    if paths := [path for part in captures for path in part.get("artifacts", [])]:
+        evidence["artifacts"] = paths
+    return evidence
 
 
 UNREAD = "no native stack was read"

@@ -40,7 +40,7 @@ from dew.interop import decoder_parts, gguf, hf_decoders as decoders, mamba2, qu
 from dew.interop.codecs import SourceQuantization, source_quantization
 from dew.interop.composite import CompositeSource, NativeComponent
 from dew.interop.config_records import NativeFields
-from dew.interop.drawn import declared, extension_drawn
+from dew.interop.drawn import declared, export_rows, extension_drawn
 from dew.interop.generation_config import (
     audit_masked,
     eos_ids,
@@ -820,7 +820,7 @@ class Pretrained(decoders.ReleaseRecord):
         if not inverse and (looped := unwritten_loop(model)) is not None:
             raise decoder_parts.ExportRefused(f"no layout Dew writes holds this loop: {looped.reason}")
         # Decode one row at a time under each layer's original name.
-        held = unboxed(deferred_packed(given))
+        held = deferred_packed(export_rows(self.model, unboxed(given)))
         values = model_tree(self.model, held, banks=True)
         # A split tree is written whole: an adapter's factors merged, any other frozen weight (a partly frozen
         # backbone's) beside the rest, read by its route under `params` (row 15718).

@@ -55,7 +55,7 @@ from jax.extend.core import primitives
 
 from dew import _cache
 from dew._rime import cost as algebra_cost, facts as cost, op_work, pricing
-from dew.nn import derivatives, programs
+from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import bits, gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
@@ -119,10 +119,9 @@ def product(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None
         out = xla_products.placed_ragged_dot(values, matrices, group_sizes, precision=precision,
                                              preferred_element_type=declared[1])
         return gemm.scattered(out, scatter)
-    settled_rhs = derivatives.is_settled(rhs)
     fusible = fuser.fusible(output_fusion_prefix=True)(
         functools.partial(_product, transpose_rhs, interpret_on_cpu, group_sizes is None,
-                          gather is not None, scatter is not None, declared, settled_rhs))
+                          gather is not None, scatter is not None, declared))
     args = (lhs, rhs, *(() if group_sizes is None else (group_sizes,)),
             *(() if gather is None else (gather,)), *(() if scatter is None else (scatter,)))
     with gemm.unbuilt() if _FUSING.get() else contextlib.nullcontext():
@@ -155,7 +154,7 @@ def _discover(region, inputs):
 def _fuse(region, inputs):
     fusing = _FUSING.set(True)
     try:
-        return fuser.fuse(derivatives.settled_through(region, inputs))(*inputs)
+        return fuser.fuse(region)(*inputs)
     finally:
         _FUSING.reset(fusing)
 
@@ -434,13 +433,8 @@ def _indexed_rows(sides: tuple[Side, ...], table: jax.Array) -> tuple[Side, ...]
                  if 'rows' in side.axes else side for side in sides)
 
 
-def _settled_gemm(settled: bool, lhs, rhs, *args, **kwargs):
-    with derivatives.settled(rhs) if settled else contextlib.nullcontext():
-        return gemm.gemm(lhs, rhs, *args, **kwargs)
-
-
 def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gather: bool, has_scatter: bool,
-             declared: tuple, settled_rhs: bool, *fusions):
+             declared: tuple, *fusions):
     """The fusible product: its operands from their fusions, its consumers (`fusions`' last) as the
     template's epilogue where the kernels take them tile by tile, after its product in XLA otherwise,
     reading it as `declared` (its precision and result dtype, `product`)."""
@@ -468,8 +462,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
 
     def bare(**hooks):
         # The product as its unfused path launches it, at its declared result, with `hooks`.
-        return _settled_gemm(
-            settled_rhs, lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
+        return gemm.gemm(
+            lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
             precision=precision, gather=gather, scatter=scatter, compute=compute,
             interpret_on_cpu=interpret_on_cpu,
             stages=stages if hooks or compute is not None else (), **hooks)
@@ -517,8 +511,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
 
     def hooked():
         # A last stage's stores (its codes, its partials) no product's: the launch sums as the product does.
-        return _settled_gemm(
-            settled_rhs, lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, epilogue=Hook(epilogue, sides),
+        return gemm.gemm(
+            lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, epilogue=Hook(epilogue, sides),
             out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
             out_dtypes=dtypes if several else None, precision=precision, compute=compute,
             gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,

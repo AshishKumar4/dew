@@ -22,38 +22,30 @@ def pad_rows(x, rows: int):
     return x if rows == 0 else jnp.pad(x, ((0, 0), (0, rows), (0, 0), (0, 0)))
 
 
-def stripe(x, shards: int, axis: int = 1):
-    """Reorder `axis` so every shard holds equal causal work.
+def stripe(x, shards: int, axis: int = 1, *, inverse: bool = False):
+    """Pair early and late queries to balance causal work across sequence shards.
 
-    The axis is cut into 2 * shards chunks and shard i takes chunks i and
-    2 * shards - 1 - i, MaxText's `reorder_sequence` order: for two shards
-    [0..7] becomes [0, 1, 6, 7, 2, 3, 4, 5]. Reshape, slice, flip and stack
-    lower to collective-permutes of the chunks that move; a gather along a split
-    axis lowers to an all-gather of the whole array
-    (tests/test_sequence_parallel.py measures both).
+    For two shards [0..7] becomes [0, 1, 6, 7, 2, 3, 4, 5]. With odd
+    rows per shard each pair has one more early row. An indivisible
+    dimension stays whole (`logical_spec`), so there is no work to move.
+    The same split puts results back in token order with `inverse`.
     """
     axis %= x.ndim
-    length = x.shape[axis]
-    if length % (2 * shards):
-        raise LayoutRefused(
-            f"sequence parallelism over {shards} shards pairs chunks of the "
-            f"sequence to balance the causal work, which needs the sequence "
-            f"length to be a multiple of {2 * shards}, got {length}")
-    chunk = length // (2 * shards)
-    chunks = x.reshape((*x.shape[:axis], 2 * shards, chunk, *x.shape[axis + 1:]))
-    first = jax.lax.slice_in_dim(chunks, 0, shards, axis=axis)
-    second = jnp.flip(jax.lax.slice_in_dim(chunks, shards, 2 * shards, axis=axis), axis=axis)
-    return jnp.stack([first, second], axis=axis + 1).reshape(x.shape)
-
-
-def unstripe(x, shards: int, axis: int = 1):
-    """The inverse of `stripe`: `axis` back in sequence order."""
-    axis %= x.ndim
-    chunk = x.shape[axis] // (2 * shards)
-    pairs = x.reshape((*x.shape[:axis], shards, 2, chunk, *x.shape[axis + 1:]))
-    first = jax.lax.index_in_dim(pairs, 0, axis=axis + 1, keepdims=False)
-    second = jnp.flip(jax.lax.index_in_dim(pairs, 1, axis=axis + 1, keepdims=False), axis=axis)
-    return jnp.concatenate([first, second], axis=axis).reshape(x.shape)
+    width, unsplit = divmod(x.shape[axis], shards)
+    late = width // 2
+    if unsplit or not late:
+        return x
+    early = width - late
+    prefix, suffix = x.shape[:axis], x.shape[axis + 1:]
+    if inverse:
+        pairs = x.reshape(*prefix, shards, width, *suffix)
+        first, last = jnp.split(pairs, [early], axis=axis + 1)
+        return jnp.concatenate((first.reshape(*prefix, shards * early, *suffix),
+                                jnp.flip(last, axis).reshape(*prefix, shards * late, *suffix)), axis=axis)
+    first, last = jnp.split(x, [shards * early], axis=axis)
+    first = first.reshape(*prefix, shards, early, *suffix)
+    last = last.reshape(*prefix, shards, late, *suffix)
+    return jnp.concatenate((first, jnp.flip(last, axis)), axis=axis + 1).reshape(x.shape)
 
 
 def sequence_parallel_attention(kernel, query, key, value, shards: int, *, causal,
@@ -164,7 +156,8 @@ def _striped_visibility(visibility: dict, shards: int, length: int, queries, row
         (`_batched_rank`), its `query_axis` as theirs."""
         axis = None if query_axis is None else query_axis % jnp.ndim(leaf)
         return P(*(_entry(queries, 0) if at == 0 and _row_leading(rank, leaf, rows)
-                   else _entry(queries, 1) if at == axis else None for at in range(jnp.ndim(leaf))))
+                   else _entry(queries, 1) if at == axis and leaf.shape[at] == length else None
+                   for at in range(jnp.ndim(leaf))))
 
     def query_side(rank: int, leaf, axis: int):
         return stripe(leaf, shards, axis=axis), split(rank, leaf, axis)
@@ -519,7 +512,7 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
     # arrives whole instead of gathered; so do no keys, whose all-gather
     # does not lower.
     queries, keys = logical_spec(HEADS, query.shape), logical_spec(KV_HEADS, key.shape)
-    if not kv_len:
+    if not kv_len or SEQUENCE_AXIS not in mesh_axes(_entry(queries, 1)):
         keys = P(_entry(keys, 0), None, *keys[2:])
     gathered = SEQUENCE_AXIS in mesh_axes(_entry(keys, 1))
     extras = {}
@@ -561,4 +554,4 @@ def gathered_keys_attention(kernel, query, key, value, shards: int, *, causal,
     attended = manual_map(
         local, (queries, keys, keys, *(spec for _, spec in extras.values())), queries)
     out = attended(query, key, value, *(x for x, _ in extras.values()))
-    return unstripe(out, shards) if reordered else out[:, :q_len]
+    return stripe(out, shards, inverse=True) if reordered else out[:, :q_len]

@@ -403,7 +403,23 @@ def _packed_run(source: Path, directory: Path, steps: int):
                     assert isinstance(words, jax.Array)
                     assert words.addressable_shards[0].data.shape[-3] * 2 == words.shape[-3]
         wide = Pretrained.from_saved(resumed.run, dtype="float32", ema=False)
-        jax.tree.map(np.testing.assert_array_equal, wide.variables, decoded_packed(host))
+        decoded = decoded_packed(host)
+        jax.tree.map(np.testing.assert_array_equal, wide.variables, decoded)
+        from dew.nn.backbones.layer_names import StoredRow, stored_layers
+
+        scales = Layout(host_parameters=("quantization/layers_*/scales",), min_shard=1, tolerance=1.0)
+        dense = CheckpointBanks(str(directory)).place(wide.model, mesh=mesh, layout=scales)
+        served = stored_layers(wide.model, dense, banks=True)
+        for path, leaf in jax.tree_util.tree_leaves_with_path(host[QUANTIZATION],
+                                                               is_leaf=lambda x: isinstance(x, NvFp4)):
+            if isinstance(leaf, NvFp4):
+                logical = served["params"]
+                for key in path:
+                    logical = logical[key.key]
+                bank = logical.bank if isinstance(logical, StoredRow) else logical
+                assert bank.sharding.memory_kind == "pinned_host"
+                assert bank.addressable_shards[0].data.shape[-3] * 2 == bank.shape[-3]
+        jax.tree.map(np.testing.assert_array_equal, served, decoded)
     objective = LMObjective(model, seq_len=8, ema_decay=None, variables=variables)
     rows = [{"text": (np.arange(9, dtype=np.int32) + index) % PACKED_CONFIG["vocab_size"]}
             for index in range(16)]

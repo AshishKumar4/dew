@@ -112,7 +112,7 @@ type Annotation = type | types.UnionType | types.GenericAlias | typing.TypeAlias
 # type its member declared before the member ever sees it.
 type Configured = (JSON | DTypeLike | Enum | np.ndarray | np.generic | datetime.timedelta
                    | types.FunctionType | types.BuiltinFunctionType | functools.partial
-                   | DataclassInstance | Mapping[str, object]
+                   | DataclassInstance | jax.Array | jax.ShapeDtypeStruct | Mapping[str, object]
                    | Mapping[RecordKey, object] | Sequence[Configured])
 
 # A config mapping's key as a record reads it back (`_key`): a name, a
@@ -865,7 +865,7 @@ def _rebuilt(annotation: Annotation, value: object, *, dtypes: bool, name: str =
         # A duration is recorded as its text (`_records.recorded_duration`), read back by its reader.
         return _records.duration(value)
     if (isinstance(annotation, type) and annotation in _SCALARS
-            and not isinstance(value, (np.generic, np.ndarray, jax.Array))):
+            and not isinstance(value, _ARRAYS)):
         # A field declaring a scalar holds one of its type (`dew._records`' readers), kept as written: a
         # null, a list or a record (a function's among them) is refused as a mistyped scalar is; a NumPy
         # or JAX value, which a module built in Python may hold, is the field's as built.
@@ -1705,6 +1705,9 @@ def _recorded(field: dataclasses.Field) -> bool:
     return field.init and field.metadata.get("record", True)
 
 
+_ARRAYS = (np.ndarray, np.generic, jax.Array, jax.ShapeDtypeStruct)
+
+
 def configured(value: object) -> Configured:
     """Return one value a record carried, as a field holds it.
 
@@ -1715,7 +1718,7 @@ def configured(value: object) -> Configured:
     if value is None or isinstance(value, (bool, int, float, str, bytes, type, Enum, np.dtype,
                                            datetime.timedelta)):
         return value
-    if isinstance(value, (np.ndarray, np.generic, jax.Array)):
+    if isinstance(value, _ARRAYS):
         return value
     if dataclasses.is_dataclass(value) or isinstance(value, (Mapping, Sequence)) or callable(value):
         return value

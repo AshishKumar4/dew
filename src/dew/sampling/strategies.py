@@ -1057,6 +1057,12 @@ def draft_depth(kept: ArrayLike, tested: ArrayLike, plan: Speculative, xp: Modul
     return depth
 
 
+def least_draft(plan: Speculative) -> int:
+    """The depth after rejecting every offer forever. Each block tests at most one more candidate
+    than it keeps (`_learned`), so even their discounted counts differ by at most this geometric sum."""
+    return int(draft_depth(0.0, 1 / (1 - RECALLED), plan, np))
+
+
 def opening_acceptance(strategy: Strategy | None) -> np.ndarray | None:
     """A row's `DecoderState.acceptance` before its first block `[3]`, on the host; None for a plan that
     prices no draft."""

@@ -84,6 +84,32 @@ def tracing() -> Callable[[], int]:
                         if program.span is not None and program.span.traced})
 
 
+def mode_submesh(args) -> dict:
+    """Serve on the last two ranks of a pool. The coordinator participates only in the final round."""
+    import jax
+    import numpy as np
+    from model_support import serving_task
+
+    from dew._coordination import from_every_process
+    from dew.inference.serving import Server
+    from dew.training import MeshSpec
+
+    result = {}
+    if jax.process_index():
+        mesh = MeshSpec().build([d for d in jax.devices() if d.process_index])
+        placement = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+        task = serving_task()
+        variables = jax.tree.map(lambda leaf: jax.make_array_from_callback(
+            leaf.shape, placement, lambda index: np.asarray(leaf)[index]), task.variables)
+        traced = tracing()
+        server = Server.from_task(task.bind(variables), slots=mesh.size, capacity=32)
+        ticket = server.submit((1, 2, 3), 4, key=jax.process_index())
+        server.run()
+        result = {"traced": traced(), "tokens": list(ticket.tokens)}
+    from_every_process(None)
+    return result
+
+
 def mode_pooled_server(args) -> dict:
     """`PROMPTS` served through one server over the pool's mesh, each draw keyed by its prompt's place in
     the list, the pool stepping it together (`Server.run`), in two rounds: three requests on the last
@@ -623,7 +649,8 @@ def mode_crossed_loads(args) -> dict:
     return found
 
 
-MODES = {"pooled_server": mode_pooled_server, "measured_server": mode_measured_server,
+MODES = {"submesh": mode_submesh, "pooled_server": mode_pooled_server,
+         "measured_server": mode_measured_server,
          "refused_server": mode_refused_server, "unread_server": mode_unread_server,
          "lone_store": mode_lone_store, "moved": mode_moved, "crossed_loads": mode_crossed_loads}
 

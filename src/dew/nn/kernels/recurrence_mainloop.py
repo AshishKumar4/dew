@@ -99,13 +99,14 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
     documents' first tokens, each entering a zero memory (the forms' reset, `scan.Scan.reset`). A forked call
     (`forked`, `Chunk.loads`) walks its documents in place, each taking its memory up at its first token from
     its table, `state` `[B, S', Hv, Dk, Dv]`'s given ones then those documents store at their last tokens
-    (`_walk`), the final memory the row's last. `bound`,
-    the layer's write gate's largest where its keys are of unit norm (`recurrence.Hooks.inverse_bound`), is
-    the declaration's range facts (`scan.Scan.ranges`). The readout reads the memory entering its token where
-    `reads` is 'before' (`recurrence.Hooks.reads`), or after its decay apart from every write of its `group`
-    where 'apart' (`scan.Scan.group`: Mamba-3's ranks), and `own` `[Hv, Dk]`, where given, weighs the token's
-    own write in it (`Hooks.own_weight`), each head's given every chunk. A turned call's turns are its
-    wrapper's (`recurrence_turned`), which launches this unturned. `correction` `[B, S, Hv, Dk]`,
+    (`_walk`), the final memory the row's last, or where the call returns them (`Forked.leaves`) the stored
+    ones `[B, held, Hv, Dk, Dv]`. `bound`, the layer's write gate's largest where its keys are of unit norm
+    (`recurrence.Hooks.inverse_bound`), is the declaration's range facts (`scan.Scan.ranges`). The readout
+    reads the memory entering its token where `reads` is 'before' (`recurrence.Hooks.reads`), or after its
+    decay apart from every write of its `group` where 'apart' (`scan.Scan.group`: Mamba-3's ranks), and `own`
+    `[Hv, Dk]`, where given, weighs the token's own write in it (`Hooks.own_weight`), each head's given every
+    chunk. A turned call's turns are its wrapper's (`recurrence_turned`), which launches this
+    unturned. `correction` `[B, S, Hv, Dk]`,
     where given, reads each token's correction of the decayed memory in place of its keys, `h = D h + beta k
     (v + c^T D h)^T` (an untied erase's laid tokens, `_erases_laid`), or with `erase_left` `[B, S, Hv, Dk]`
     each token's erase along it of the memory it enters beside its write, `h = D h + a (c^T h)^T + beta k v^T`
@@ -167,8 +168,9 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
                      for part in forked.turning)))
         walk = walk_once(transition, recomputed_memory(), setting.context(), held=forked.held,
                           documents=forked.loads.shape[1], added=forked.adds is not None,
-                          turned=forked.turning is not None)
+                          turned=forked.turning is not None, leaves=forked.leaves)
         outputs, final = _rows_local(walk, value)(operands, walked)
+        final = jnp.moveaxis(final, 1, 2) if forked.leaves else final
     else:
         if state is None:
             state = rows_like(jnp.zeros((rows, heads, *transition.state), work), value)
@@ -258,11 +260,11 @@ def _delta_forms(form: Transition):
 
 @functools.lru_cache(maxsize=FORMS_HELD)
 def walk_once(form: Transition, recomputed: bool, context: tuple, *, held: int = 0, documents: int = 0,
-               added: bool = False, turned: bool = False):
+               added: bool = False, turned: bool = False, leaves: bool = False):
     """Trace once within a layer stack. A split depends on the target and numerics in `setting.context`.
     The portable walk launches no kernel and records no route, so its trace needs no receipt identity."""
     del context
-    walked = _walk(form, recomputed, held, documents, added, turned)
+    walked = _walk(form, recomputed, held, documents, added, turned, leaves)
 
     @nested
     def recurrence_walk(operands, h):
@@ -352,7 +354,7 @@ def _headed_entry(entry, heads: int, work, *varying) -> tuple:
 
 
 def _walk(form: Transition, recomputed: bool, held: int = 0, documents: int = 0, added: bool = False,
-          turned: bool = False):
+          turned: bool = False, leaves: bool = False):
     """`xla_mainloop`'s walk over every row's and head's chunks (`[rows, heads, chunks, C, ...]` operands and
     the memory entering), by the token update's derived `forms` (`dew.algebra.scan`): each chunk's values
     that read no memory at once, the memory alone in sequence, then each chunk's outputs from the memory
@@ -367,10 +369,11 @@ def _walk(form: Transition, recomputed: bool, held: int = 0, documents: int = 0,
     carry (`forked_steps`): a document's first token enters its table slot's memory (`table_read`, with its
     entry write added) wherever it falls in its chunk, and its last leaves its memory in its stored slot
     (`table_stored`), which a later document takes up, of the same chunk or another. Backwards, each chunk's
-    token walk with its hooks is differentiated (`forked_adjoint`): a stored slot's cotangent gathers each
-    document that took it up and joins the walk's at the token that stored it; a given memory's is its own,
-    the walk's last memory's cotangent the row's. Its sizes are the tokens' and the table's, none the
-    documents' bound's but the operands' own."""
+    token walk with its hooks is differentiated (`forked_adjoint`). A stored slot's cotangent gathers each
+    document that read it and joins the walk at the token that stored it. A given memory gets the cotangent
+    of its own readers. The walk's sizes are the tokens' and the table's, none the
+    documents' bound's but the operands' own. One that `leaves` its documents' memories returns the stored
+    ones in the last's place. Their cotangents enter the walk at the corresponding stores."""
     # Close over the transition alone. The derived functions also hold the mutable cache of carry
     # splits, which is private to the derivation and never part of a walk's identity.
     def entered(forms, operands, h, segments):
@@ -381,7 +384,7 @@ def _walk(form: Transition, recomputed: bool, held: int = 0, documents: int = 0,
         if forked is not None:
             outputs, entering, last, table = forked_steps(forms, operands, memory, forked, held, documents,
                                                            decayed, segments)
-            return outputs, last, (entering, table)
+            return outputs, table if leaves else last, (entering, table)
         prepared = jax.vmap(forms.prepare)(operands)
 
         def one(carried, chunk):
@@ -406,7 +409,7 @@ def _walk(form: Transition, recomputed: bool, held: int = 0, documents: int = 0,
 
             h, outputs = jax.lax.scan(one, memory, operands)
             return outputs, h
-        return forked_replay(forms.replay, operands, memory, forked, held)
+        return forked_replay(forms.replay, operands, memory, forked, held, leaves=leaves)
 
     def adjoint_one(forms, operands, h, kept, d_outputs, d_final, segments=None):
         memory, forked = taken_up(h, added, turned)

@@ -377,7 +377,7 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
 
 def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, entries=None, *, beta=None,
                        turns=None, held: int = 0, decay: str = "per_head", has_state_out: bool = False,
-                       accurate: bool = False, uses_pdl: bool = False):
+                       independent: bool = False, accurate: bool = False, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_h`: `(H_c [B, Hv, NC, Dk, Dv], V_new[, H_final][, held])` of keys, the WY
     launch's `W` and `U`, the cumulative decays and the entering state where given, a packed row's table where
     given; a forked call's `forks` table and `h0` its given memories `[B, S', Hv, Dk, Dv]`, `held` the slots
@@ -385,12 +385,14 @@ def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, entrie
     write, added after rotating the loaded memory by `turns` (`F32 [B, NC, Hv, A, 2]`, each adjacent key
     pair's cosine and sine) where given. Without `W` the linear rule's
     (`delta_rule` false): `U` its values as the states take them, no `V_new`, its write gate `beta` `F32 [B,
-    T, Hv]` where given scaling its decayed keys (`has_write_gate`)."""
+    T, Hv]` where given scaling its decayed keys (`has_write_gate`). Independent documents load
+    only given memories and store in the slot indexed by their last chunk. Each can run in parallel."""
     ops = [x for x in (k, w, u, beta, g, h0, chunks, forks, turns, entries) if x is not None]
     gated = {} if beta is None else {'has_write_gate': True}
     linear = {} if w is not None else {'delta_rule': False, **gated}
     return _emit("rime.recurrence_chunk_h", _h_decomp, *ops, decay=decay, **linear,
                  has_state_in=h0 is not None, has_state_out=has_state_out, has_chunks=chunks is not None,
+                 independent=independent,
                  **_slots(forks, 0 if h0 is None else h0.shape[1], held,
                           0 if entries is None else entries.shape[1], turns),
                  accurate=accurate, uses_pdl=uses_pdl)

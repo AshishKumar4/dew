@@ -209,13 +209,15 @@ def _bank_shardings(placed, accelerator, count):
     return jax.tree.map(place, placed)
 
 
-def _after(device: tuple[DeviceStep, ...], objective, variables, batch, execution):
+def _after(device: tuple[DeviceStep, ...] | None, objective, variables, batch, execution):
     """`objective._loss` over the batch the dataset's `device` steps make of `batch`, carrying any
     post-`DeviceStep` admission verdict (`Objective.admit_device`, row 18804) outside `Aux`."""
-    for step in device:
-        batch = step(batch)
-    admitted = objective.admit_device(batch) if device else None
-    admitted = objective.admit_at(batch, execution.updates, admitted)
+    admitted = None
+    if device is not None:
+        for step in device:
+            batch = step(batch)
+        prior = objective.admit_device(batch) if device else None
+        admitted = objective.admit_at(batch, execution.updates, prior)
     stats, aux = objective._loss(variables, batch, execution)
     return stats, (aux, admitted)
 
@@ -381,7 +383,8 @@ class HostExecution:
         self.device = device
         self.split = split
         self._pre_transformed = False
-        self._admitted_prepares: dict[object, tuple[jax.stages.Compiled, tuple[Batch, ...], object]] = {}
+        self._admitted_prepares: dict[
+            object, tuple[jax.stages.Compiled, tuple[Batch, ...] | None, object]] = {}
         self.unstack = functools.partial(program(logical, static_argnames="sites"), sites=self.own)
         self._stacked = program(_stack)
 
@@ -395,21 +398,29 @@ class HostExecution:
             holds=self.device,
         )
 
-    def admits_split_batch(self, batch) -> tuple[bool, tuple[Batch, ...] | None, jax.ShapeDtypeStruct | None]:
-        """Determine abstractly whether `self.device` + `split > 1` produces a whole-step device admission
-        verdict (`Objective.admit_device`). When `admitted is None`, transforms remain inline inside
+    def _preparation(self, batch, updates, moved):
+        """The logical batch and its committed clock on the mesh that admits it."""
+        return (moved.placed(batch, batch_shardings(self.accelerator, batch)),
+                moved._moved(updates, self.accelerator))
+
+    def admits_split_batch(self, batch, updates
+                           ) -> tuple[bool, tuple[Batch, ...] | None, jax.ShapeDtypeStruct | None]:
+        """Determine abstractly whether split preparation produces a whole-step admission
+        verdict. When `admitted is None`, transforms remain inline inside
         `forward` with zero `host_prepare` compile or batch round-trip (row 19177)."""
-        if not self.device or self.split <= 1:
+        from dew.training._candidates import split_preparation
+
+        if self.split <= 1 or not split_preparation(self.device, self.objective):
             self._pre_transformed = False
             return False, None, None
         with on_mesh(self.accelerator):
-            placed = _Abstract().placed(batch, batch_shardings(self.accelerator, batch))
-            prepared_micros, admitted = jax.eval_shape(self.prepare_program(), placed)
+            args = self._preparation(batch, updates, _Abstract())
+            prepared_micros, admitted = jax.eval_shape(self.prepare_program(), *args)
         needed = admitted is not None
         self._pre_transformed = needed
         return needed, (prepared_micros if needed else None), admitted
 
-    def prepare_split(self, batch, *, keep_on_device: bool = True):
+    def prepare_split(self, batch, updates, *, keep_on_device: bool = True):
         """Transform all `self.split` microbatches once on the accelerator and compute one logical step
         admission verdict before any host microbatch advances (`prepare_split_batch`, rows 18804, 19177).
         When `keep_on_device=True`, prepared microbatches stay on `self.accelerator` and only the scalar
@@ -417,16 +428,16 @@ class HostExecution:
         is_abstract = isinstance(jax.tree.leaves(batch)[0], jax.ShapeDtypeStruct)
         moved = _Collected(self) if is_abstract else self
         with on_mesh(self.accelerator):
-            placed = moved.placed(batch, batch_shardings(self.accelerator, batch))
-            cached = self._admitted_prepares.get(abstract_signature(placed))
+            args = self._preparation(batch, updates, moved)
+            cached = self._admitted_prepares.get(abstract_signature(args))
             if cached is not None:
                 executable, prepared_shapes, admitted_shape = cached
                 if is_abstract:
                     prepared, admitted = prepared_shapes, admitted_shape
                 else:
-                    prepared, admitted = executable(placed)
+                    prepared, admitted = executable(*args)
             else:
-                prepared, admitted = self.prepare_program()(placed)
+                prepared, admitted = self.prepare_program()(*args)
         if keep_on_device:
             return prepared, moved._moved(admitted, self.cpu)
         return moved._moved((prepared, admitted), self.cpu)
@@ -436,11 +447,11 @@ class HostExecution:
         `step`'s XLA options (`step_options`): the objective owns the program, which its fit ladder
         replaces with its model. The dataset's device steps run in it, on the accelerator, before the
         loss, so it holds them (`holds`)."""
-        step_device = () if self._pre_transformed else self.device
+        step_device = None if self._pre_transformed else self.device
         return self.objective.program(
-            "host_forward",
+            "host_forward_prepared" if self._pre_transformed else "host_forward",
             functools.partial(_forward, functools.partial(_after, step_device, self.objective)),
-            static_argnames=("layout",), holds=step_device, step=step)
+            static_argnames=("layout",), holds=step_device or (), step=step)
 
     def step_options(self, variables, batch) -> dict[str, Option]:
         """The XLA options the resident step compiles under (`step_compiler_options`), which the host
@@ -599,22 +610,22 @@ class HostExecution:
         rest = {name: tree for name, tree in store.items() if name != "params"}
         return primal, frozen, rest, batch, here, (treedef, held)
 
-    def compiled_prepare(self, batch) -> tuple[jax.stages.Compiled | None, Batch | None]:
+    def compiled_prepare(self, batch, updates) -> tuple[jax.stages.Compiled | None, Batch | None]:
         """Compile the shared `host_prepare:{split}` GPU executable when `admit_device` needs whole-step
         split admission, caching the executable for reuse by `HostRun` (rows 19022, 19177, 19178)."""
-        needed, prepared_micros, admitted = self.admits_split_batch(batch)
-        if not needed or prepared_micros is None:
+        needed, prepared_micros, admitted = self.admits_split_batch(batch, updates)
+        if not needed:
             return None, None
         with on_mesh(self.accelerator):
-            placed = _Abstract().placed(batch, batch_shardings(self.accelerator, batch))
+            args = self._preparation(batch, updates, _Abstract())
             prep = self.prepare_program()
             refusals: list[Exception] = []
-            executable = compiled_if_it_fits(prep.lower(placed), prep.options, refusals,
-                                             relower=lambda: prep.lower(placed))
+            executable = compiled_if_it_fits(prep.lower(*args), prep.options, refusals,
+                                             relower=lambda: prep.lower(*args))
             if executable is not None:
-                self._admitted_prepares[abstract_signature(placed)] = (
+                self._admitted_prepares[abstract_signature(args)] = (
                     executable, prepared_micros, admitted)
-        return executable, prepared_micros[0]
+        return executable, None if prepared_micros is None else prepared_micros[0]
 
     def compiled_whole(self, variables, batch, step) -> tuple[jax.stages.Compiled | None, tuple]:
         """The accelerator's work of one realization and its pullback as one program over the shapes of
@@ -628,7 +639,7 @@ class HostExecution:
         primal, frozen, rest, placed, here, layout = self.inputs(variables, batch, step, moved=_Abstract())
         moving = tuple(tuple(entry.key for entry in path) for path, _ in
                        jax.tree_util.tree_leaves_with_path(variables["params"]))
-        step_device = () if self._pre_transformed else self.device
+        step_device = None if self._pre_transformed else self.device
         loss = functools.partial(_after, step_device, self.objective)
 
         # A watching step's pullback hands its probes' cotangents beside the moving leaves', as a sampled

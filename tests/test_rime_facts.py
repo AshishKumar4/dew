@@ -573,7 +573,8 @@ def test_a_code_digest_covers_the_rime_names_it_takes(monkeypatch) -> None:
 
     assert _code.code_digest("dew.nn.kernels.targets") == _code._digest(targets_mods)
     assert moved("TargetHandle") == [True, True, False, True]
-    assert moved("algebra_store_encode") == [False, True, False, True]
+    assert moved("algebra_store_write_file") == [False, True, False, True]
+    assert moved("algebra_plan_contraction_sums") == [False, True, False, True]
     assert moved("inspect_cubin_bytes") == [False, False, False, True]
 
 

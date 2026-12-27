@@ -33,6 +33,7 @@ from dew.nn.protocols import (
     forward_method,
     head_table,
     label_logits,
+    logits_width,
 )
 from dew.nn.scoped import read_over
 
@@ -78,6 +79,11 @@ class DecoderHooks(nn.Module):
     @property
     def vocab_size(self) -> int:
         return self._hooked.vocab_size
+
+    @property
+    def logits_width(self) -> int:
+        """Rows scored by the decoder, which may exclude input-only tokens."""
+        return logits_width(self._hooked)
 
     @property
     def max_seq_len(self) -> int | None:

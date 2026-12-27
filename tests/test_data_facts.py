@@ -374,6 +374,30 @@ def _pull_rows(stream, count: int) -> list[int]:
     return [int(value) for batch in itertools.islice(stream, count) for value in batch["x"]]
 
 
+
+def _plan_versions(saved: bytes, version: int | None = None):
+    """The versions of the data plans a saved position holds (`Plan.record`'s, each the mapping of a plan's
+    rules, manifest and version), found by those fields whatever other versions the position holds; given a
+    `version`, the position with each plan's at it instead, encoded again."""
+    state, plans = json.loads(saved), []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if {"rules", "manifest", "version"} <= node.keys():
+                plans.append(node)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(state)
+    if version is None:
+        return [plan["version"] for plan in plans]
+    for plan in plans:
+        plan["version"] = version
+    return json.dumps(state).encode()
+
 @pytest.mark.parametrize("read", ["streamed", "indexed"])
 def test_an_exact_resume_holds_a_steps_reached_code_and_random_key(read, tmp_path, monkeypatch):
     """A position of a read through a user's recursive step, which declares no identity, and a step holding a
@@ -399,10 +423,9 @@ def test_an_exact_resume_holds_a_steps_reached_code_and_random_key(read, tmp_pat
     with opened(external.bump, 0) as resumed:
         resumed.set_state(saved)
         assert _pull_rows(resumed, 2) == [14, 15, 16, 17]
-    written = f'"version": {PLAN_VERSION}'.encode()
-    assert written in saved
+    assert _plan_versions(saved) == [PLAN_VERSION]
     with opened(external.bump, 0) as another, pytest.raises(PlanChanged) as refused:
-        another.set_state(saved.replace(written, f'"version": {PLAN_VERSION - 1}'.encode()))
+        another.set_state(_plan_versions(saved, PLAN_VERSION - 1))
     assert refused.value.differs == ("version",)
     with opened(external.bump, 1) as rekeyed, pytest.raises(PlanChanged):
         rekeyed.set_state(saved)

@@ -31,12 +31,21 @@ from pool_records import (
     online_pipeline,
     replicated_loader,
 )
-from process_support import compiled_while, grid_refusals, refusal, serve_mode, worker_parser
+from process_support import (
+    compiled_while,
+    grid_refusals,
+    placement_axes,
+    refusal,
+    serve_mode,
+    split_by,
+    worker_parser,
+)
 from rl_support import pooled_rollout, rollout_prompts
 
 from dew.data import Loading, Phase, Tokens, phases
 from dew.data.dataset import DataPartition, Loader
 from dew.distributed.batches import shard_batch
+from dew.inference.images import Images
 from dew.telemetry.records import RECORD_TYPES, EvaluationFailed
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.evaluation import Evaluation
@@ -202,7 +211,7 @@ def sharding_facts(params) -> dict:
     leaves = jax.tree.leaves(params)
     return {
         "leaves": len(leaves),
-        "specs": sorted({str(leaf.sharding.spec) for leaf in leaves}),
+        "split_by": split_by(leaves),
         "device_counts": sorted({len(leaf.sharding.device_set) for leaf in leaves}),
         "fully_addressable": sorted({bool(leaf.is_fully_addressable) for leaf in leaves}),
     }
@@ -1375,6 +1384,7 @@ def mode_rollout(args) -> dict:
     Both ranks also reject an invalid input from one peer. A rendezvous after
     sampling proves both ranks returned before the update runs.
     """
+    from dew.batch import VALID_ROWS
     from dew.objectives.rl import GRPOObjective, RolloutScheduler
     from dew.sampling import Sampling, generate
 
@@ -1389,8 +1399,9 @@ def mode_rollout(args) -> dict:
     eos = int(np.asarray(greedy.tokens)[0, 4])
     sampling = Sampling(temperature=0, eos_token_ids=eos, pad_token_id=12)
     objective = GRPOObjective(model, seq_len=7, variables=params)
+    records = []
     rollout = RolloutScheduler.sampled(objective, lambda text, record: float(len(text)),
-                                       groups=2, max_new_tokens=4, sampling=sampling)
+                                       groups=2, max_new_tokens=4, sampling=sampling, log=records.append)
     trainer = Trainer(objective, optax.sgd(0.01), key=jax.random.key(5),
                       mesh=MeshSpec(fsdp=args.fsdp_size),
                       advanced=dataclasses.replace(SHARDED, rollout=rollout))
@@ -1426,9 +1437,14 @@ def mode_rollout(args) -> dict:
     single = None
     if processes == 1:
         single = rolled
-    data = Loader(train=lambda partition: iter([local]), val=None, records=rows * processes,
+    # Leave one partly filled share and one entirely filled out with repeats. Both enter the same
+    # generation program. Only real prompts supply groups to the update.
+    valid = rank * rows + np.arange(rows) < len(batch["prompt"]) // 2 - 1
+    tail = {**local, VALID_ROWS: valid}
+    data = Loader(train=lambda partition: iter([tail]), val=None, records=rows * processes,
                    batch=rows * processes)
     final = trainer.fit(data, steps=1, log_every=1, checkpoint_every=None)
+    assert records[-1].groups == int(valid.sum())
     dump_params(args.out.with_suffix(".npz"), final.variables["params"])
     return {
         "process_count": processes,
@@ -1475,6 +1491,7 @@ def mode_inference_pipeline(args) -> dict:
         prompts = prompts[rank * rows:(rank + 1) * rows]
         requests = requests[rank * rows:(rank + 1) * rows]
     drawn = images(prompts, steps=3, key=5)
+    assert isinstance(drawn, Images) and drawn.images is not None
     generated = text(requests, key=5, sampling=Sampling(temperature=0, eos_token_ids=255))
     default_images = dew.pipeline(args.run_dir)(prompts, steps=3, key=5).host().images
     np.testing.assert_allclose(default_images, drawn.host().images, atol=2e-5, rtol=2e-5)
@@ -1509,14 +1526,15 @@ def mode_inference_pipeline(args) -> dict:
     return {
         "process_count": jax.process_count(),
         "rejected": rejected,
-        "image_spec": str(drawn.images.sharding.spec),
+        "image_axes": placement_axes(drawn.images.sharding),
+        "mesh_axes": list(mesh.build().axis_names),
         "image_rows": drawn.rows,
         "images": drawn.host().images.tolist(),
-        "token_spec": str(generated.tokens.sharding.spec),
+        "token_axes": placement_axes(generated.tokens.sharding),
         "rows": generated.rows,
         "tokens": generated.host().tokens.tolist(),
         "text": list(generated.text),
-        "parameter_specs": sorted({str(leaf.sharding.spec) for leaf in jax.tree.leaves(text.variables)}),
+        "parameter_axes": split_by(jax.tree.leaves(text.variables)),
     }
 
 
@@ -1609,7 +1627,8 @@ def mode_continuations(args) -> dict:
     row_keys = plan.host(jax.random.key_data(plan.keys(jax.random.key(100 + rank))))
     return {
         "process_count": processes,
-        "spec": str(result.tokens.sharding.spec),
+        "axes": placement_axes(result.tokens.sharding),
+        "mesh_axes": list(MeshSpec(fsdp=args.fsdp_size).build().axis_names),
         "global_rows": int(result.tokens.shape[0]),
         "rows": result.rows,
         "rejected": rejected,

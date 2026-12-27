@@ -94,7 +94,14 @@ def test_an_audio_towers_identity_holds_the_extractor_files_it_reads(towers, tmp
                                                  else {"feature_extractor": stated}))
 
     def loaded():
+        from dew._records import scoped
+        from dew.config.trainer import SOURCE_SHAPES
+
         encoder = HFAudio.from_pretrained(str(directory), seconds=0.25)
+        with scoped(SOURCE_SHAPES, value=True), jax.transfer_guard_host_to_device("disallow_explicit"):
+            planned = HFAudio.from_pretrained(str(directory), seconds=0.25)
+        assert planned.params == jax.tree.map(
+            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), encoder.params)
         return encoder.tokenize([_tone(330, 0.25)])["input_values"], encoder.dependencies()
 
     holding(settings)

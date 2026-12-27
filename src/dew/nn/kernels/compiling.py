@@ -28,7 +28,6 @@ from jax.extend.mlir.dialects import sdy, stablehlo
 from dew import _cache, _records, communicators
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
 from dew.nn.kernels import generation, refusals, targets
-from dew.telemetry import hlo
 from dew.telemetry.instrumentation import custom_call_kind
 
 _log = logging.getLogger("dew.kernels")
@@ -964,100 +963,6 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     """The compile options a certification's price can state (`report.price_settings`): a compile for
     devices no run has tuned (`for_devices`) and one whose kernels are read offline (`kernels_read`)."""
     return _FOR_DEVICES, _KERNELS_READ
-
-
-SETTLED = "dew_settled"
-"""The frontend attribute a kernel's call declares the operands it reads ahead of its wait in
-(`bodies.settled`), each by its place among its call's operands, comma-separated (`settled_declared`), which
-its compiled call keeps: what `settled_reads` checks."""
-
-
-def settled_declared(places: Sequence[int]) -> dict[str, str]:
-    """The frontend attribute (`SETTLED`) a kernel's call reading its operands at `places` ahead of its wait
-    declares them in; none where it reads none so."""
-    return {SETTLED: ",".join(map(str, places))} if places else {}
-
-
-class SettledWritten(ValueError):
-    """A compiled program one of whose kernels reads an operand ahead of its wait (`settled_reads`) that the
-    program may write first: the engine stating it settled compiles the step stating none."""
-
-
-def settled_reads(compiled: jax.stages.Compiled) -> None:
-    """Refuses (`SettledWritten`) `compiled` where a kernel reading an operand ahead of its wait
-    (`settled_declared`) reads one that comes into the program other than as an entry parameter, through
-    bitcasts, tuple elements, calls and a while loop's state it carries unchanged alone, that no output
-    aliases nor donation takes: XLA may write a value a trace held unchanged before the kernel reads it (a
-    layout's copy, a collective resharding it, an output over its parameter), and a launch reading before its
-    wait may run beside the launch writing it. The refusal names the instruction that writes it and the traced
-    operation it came of. An engine stating its weights settled checks its compiled step so before it runs
-    it. Rime's plan has each launch wait for every write of what it reads, so a program Rime compiled has
-    none."""
-    if hlo.rime_compiled(compiled):
-        return
-    modules = hlo.compiled_modules(compiled)
-    if not modules:
-        raise SettledWritten("a compile of no executable states no program to check its settled reads in")
-    (module,) = modules
-    if not hlo.states(module, SETTLED):
-        return
-    computations = hlo.computations_held(module)
-    ahead = [(each, places) for computation in computations for each in computation.instructions
-             if each.opcode == "custom-call"
-             and (places := dict(each.frontend_attributes.map).get(SETTLED))]
-    instructions = {each.id: each for computation in computations for each in computation.instructions}
-    within = {each.id: computation.id for computation in computations for each in computation.instructions}
-    callers: dict[int, list] = {}
-    for each in instructions.values():
-        for called in each.called_computation_ids:
-            callers.setdefault(called, []).append(each)
-    written, entry = hlo.parameters_written(module), hlo.entry_computation(module)
-    roots = {computation.id: computation.root_id for computation in computations}
-
-    def read(operand: int):
-        # The instruction `operand` is read from, where XLA writes nothing between them, and whether it is an
-        # entry parameter, else what may write it first; `index` the tuple element of the value at hand it is.
-        index: tuple[int, ...] = ()
-        while True:
-            each = instructions[operand]
-            if each.opcode == "bitcast" and not index:
-                operand = each.operand_ids[0]
-            elif each.opcode == "get-tuple-element":
-                operand, index = each.operand_ids[0], (each.tuple_index, *index)
-            elif each.opcode == "tuple" and index:
-                operand, index = each.operand_ids[index[0]], index[1:]
-            elif each.opcode != "parameter":
-                return each, False
-            elif within[operand] == entry:
-                return each, not index
-            else:
-                calls = callers.get(within[operand], [])
-                if len(calls) != 1:
-                    return each, False
-                (call,) = calls
-                if call.opcode == "call":
-                    operand = call.operand_ids[each.parameter_number]
-                elif call.opcode == "while" and index:
-                    # A loop's state element its body returns as it took it (its body the computation holding
-                    # the read: no condition reads it): the loop's operand's.
-                    root = instructions[roots[within[operand]]]
-                    kept = root.opcode == "tuple" and instructions[root.operand_ids[index[0]]]
-                    if not (kept and kept.opcode == "get-tuple-element" and kept.tuple_index == index[0]
-                            and kept.operand_ids[0] == operand):
-                        return call, False
-                    operand = call.operand_ids[0]
-                else:
-                    return call, False
-
-    for each, places in ahead:
-        for place in map(int, places.split(",")):
-            source, given = read(each.operand_ids[place])
-            if not given or source.parameter_number in written:
-                traced = source.metadata.op_name or "no trace"
-                how = (f"writes over (parameter {source.parameter_number})" if given else
-                       f"computes ({source.opcode} {source.name}, of {traced})")
-                raise SettledWritten(f"{each.name} reads its operand {place} ahead of its wait, which "
-                                     f"the program {how}")
 
 
 def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,

@@ -66,30 +66,30 @@ class Selected:
         self.path = path
         self.errors: set[str] = set()
         self.diagnostics: dict[str, list[str]] = {}
-        self.skipped_imports: dict[str, list[str]] = {}
+        self.skipped_imports: dict[str, str] = {}
+        self.collectors: set[str] = set()
 
-    def pytest_collectreport(self, report):
+    @pytest.hookimpl(wrapper=True)
+    def pytest_make_collect_report(self, collector):
+        # pytest removes the call (and its exception) before dispatching pytest_collectreport.
+        report = yield
         owner = grading.owning(report.nodeid)
         if report.failed:
             self.errors.add(owner)
             if text := report.longreprtext:
                 self.diagnostics.setdefault(owner, []).append(text)
-        elif report.skipped:
-            raw_reason = (
-                str(report.longrepr[2])
-                if isinstance(report.longrepr, tuple) and len(report.longrepr) >= 3
-                else str(report.longreprtext or report.longrepr or "")
-            )
-            reason = raw_reason.removeprefix("Skipped: ")
-            if reason.startswith("could not import"):
-                self.skipped_imports.setdefault(owner, []).append(f"SKIPPED on a missing import: {reason}")
+        elif report.skipped and (reason := grading.import_skip(report.call)):
+            self.skipped_imports[report.nodeid] = reason
+        elif report.passed and owner.endswith(".py"):
+            self.collectors.add(report.nodeid)
+        return report
 
     def pytest_collection_finish(self, session):
         nodes: dict[str, dict[str, list[str]]] = {}
         # A prepare and its run see the same file on the same GPU. Keep every test
         # selected there, including unmarked siblings of a test that needs a prepare.
         gpu: dict[str, dict[str, list[str]]] = {}
-        prepared: set[tuple[str, str]] = set()
+        prepared: list[str] = []
         for item in session.items:
             name = grading.owning(item.nodeid)
             if name in self.errors:
@@ -99,25 +99,20 @@ class Selected:
             if item.get_closest_marker("gpu") is None:
                 continue
             held = gpu.setdefault(name, {})
-            prepares = item.get_closest_marker("prepares") is not None
+            if item.get_closest_marker("prepares") is not None:
+                prepared.append(item.nodeid)
             for on in gpus(item):
                 held.setdefault(on, []).append(item.nodeid)
-                if prepares:
-                    prepared.add((name, on))
-        for name, needs in gpu.items():
-            for on, members in needs.items():
-                if (name, on) not in prepared:
-                    members.clear()
         payload = json.dumps({
             "nodes": nodes,
             "errors": sorted(self.errors),
             "gpu": gpu,
+            "prepared": prepared,
             "diagnostics": {
                 n: "\n".join(parts)[-4000:] for n, parts in sorted(self.diagnostics.items())
             },
-            "skipped_imports": {
-                n: "\n".join(parts)[-4000:] for n, parts in sorted(self.skipped_imports.items())
-            },
+            "skipped_imports": self.skipped_imports,
+            "collectors": sorted(self.collectors),
         })
         part = self.path.with_suffix(f".{os.getpid()}.tmp")
         part.write_text(payload)

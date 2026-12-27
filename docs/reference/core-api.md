@@ -182,7 +182,7 @@ This object does not write `run.json`; run configuration saving is separate. Use
 
 <!-- api: dew.checkpoints.averaged dew.checkpoints.averaged_pinned dew.checkpoints.Averaged -->
 
-`dew.checkpoints.averaged(runs, step=None, ema=None, mesh=None, layout=None)` averages runs trained apart from one model, of any objective, in fp32, each read onto `mesh` as `layout` places it; a pool's processes each take the mean of the shards they hold. A LoRA run's factors are merged into its kernels first. It returns an `Averaged`: the mean `variables`, the `model` record they apply to (its adapter merged away), and each run's directory, step and whether its EMA was read. Runs of another model are refused. `averaged_pinned(runs, ema=None, mesh=None, layout=None)` averages runs pinned already (`SavedRun.pinned`), as `Decide.averaged` does with the runs whose records it compared.
+`dew.checkpoints.averaged(runs, step=None, ema=None, mesh=None, layout=None)` computes the fp32 mean of runs trained independently from one model. Each process averages its own shards under `mesh` and `layout`. Dew merges LoRA updates into linear kernels first. At a ternary projection the codes must match. Dew averages the scales and retains the mean LoRA update beside the per-token input quantizer. The returned `Averaged` contains `variables`, the `model` record that applies them and the directory, step and EMA choice for each run. Incompatible models raise `NotOneModel`. Use `averaged_pinned(runs, ema=None, mesh=None, layout=None)` for checkpoints already selected with `SavedRun.pinned`, as `Decide.averaged` does.
 
 ## Language modeling and generation
 

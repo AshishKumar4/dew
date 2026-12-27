@@ -16,8 +16,8 @@ import jax.numpy as jnp
 from flax import struct
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import logical_spec, mesh_axes
-from dew.nn.scatter import DROPPED
+from dew.mesh import inferred_like, logical_spec, mesh_axes
+from dew.nn.scatter import DROPPED, gather_positions
 
 
 def grouped(array: jax.Array, axis: int, groups: int) -> jax.Array:
@@ -151,6 +151,13 @@ def whole_pool_table(table: jax.Array, pages: int, groups: int) -> jax.Array:
     return jnp.where(table < part, table + starts.reshape(-1, *(1,) * (table.ndim - 1)), pages)
 
 
+def gather_slots(pool: jax.Array, pages: jax.Array, offsets: jax.Array) -> jax.Array:
+    """Read each row's slots from a head-major pool, keeping the requested
+    slots' placement and the pool's head partition."""
+    take = inferred_like(lambda head, page, offset: head[page, offset], pages)
+    return jax.vmap(take, in_axes=(0, None, None), out_axes=2)(pool, pages, offsets)
+
+
 def gather_pages(pool: jax.Array, table: jax.Array, groups: int) -> jax.Array:
     """The existing grouped page read as `[rows, capacity, heads, ...]`."""
     rows = jax.vmap(lambda part, index: part[:, index], in_axes=(1, 0), out_axes=1)(
@@ -198,7 +205,8 @@ class PagedEntries(struct.PyTreeNode):
         """Each row's `entries` `[rows, K]` alone, `[rows, K, *shape]`."""
         page, offset = self.places(entries)
         held = self.ungrouped()
-        return held.pool[jnp.take_along_axis(held.table, page, axis=1), offset]
+        pages = gather_positions(held.table, page, like=page)
+        return gather_slots(held.pool[None], pages, offset)[:, :, 0]
 
     def _slice_entries(self, offset: jax.Array | int, count: int,
                        live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
