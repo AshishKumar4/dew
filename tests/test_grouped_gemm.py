@@ -1,5 +1,4 @@
-"""Grouped GEMM: the grouped products' routes and their check-2 native GEMM contract
-(tests/native_certificates.py); the MoE dispatcher; `dew.nn.kernels.templates.cost`."""
+"""Grouped products, expert dispatch and native GEMM arithmetic contracts."""
 
 
 import contextlib
@@ -9,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from certified import lane
-from generation_support import on_the_host, rime_routes
+from generation_support import RIME_LAUNCHES, on_the_host, rime_routes
 from jax.sharding import Mesh
 from native_certificates import native_dot_ends
 
@@ -222,6 +221,44 @@ def test_a_kernel_gradient_of_gathered_rows_is_rimes_launch_on_the_rows_gathered
     taken = {each.kernel for each in routes if each.choice is generation.Choice.GROUPED_MATMUL}
     assert taken == {"rime"}, routes
     np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(formed, np.float32))
+
+
+@RIME_LAUNCHES
+def test_routed_expert_projections_accumulate_their_input_gradient_in_place():
+    """The gate and up input gradients stay wide until the routes sum back into tokens.
+    The second product can consume the first product's buffer at its last use."""
+    from kernel_compile import lowered_for
+    from reference_error import with_gradients
+
+    from dew.nn.expert_routes import Gathered
+    from dew.nn.moe import gated_experts
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import element_type
+
+    tokens, routes, experts, width, hidden = 32768, 8, 256, 2048, 768
+    rows = tokens * routes
+    shape = jax.ShapeDtypeStruct
+    bank = shape((experts, width, hidden), jnp.bfloat16)
+    args = (shape((tokens, width), jnp.bfloat16), bank, bank, shape((experts, hidden, width), jnp.bfloat16),
+            shape((experts,), jnp.int32), shape((rows,), jnp.int32), shape((tokens, routes), jnp.int32),
+            shape((rows, width), jnp.bfloat16))
+
+    def project(x, gate, up, down, sizes, order, inverse):
+        inputs = Gathered(x, order, None, by_token=inverse)
+        return gated_experts(inputs, gate, up, down, sizes, x.dtype, "auto", jax.lax.Precision.DEFAULT,
+                             "swiglu", None)
+
+    with generation.chosen(grouped_matmul="rime"), jax.default_matmul_precision("tensorfloat32"):
+        compiled = lowered_for(with_gradients(project), args, "sm103").compile()
+    module, = hlo.compiled_modules(compiled)
+    entry = {op.name: op for op in hlo.instructions(module) if op.entry}
+    partials = [op for op in entry.values() if op.custom_call_target == "__rime$kernel"
+                and tuple(op.proto.shape.dimensions) == (rows, width)
+                and element_type(op.proto.shape) == "f32"
+                and any(tuple(entry[name].proto.shape.dimensions) == bank.shape for name in op.operands)]
+    # Follow the actual producer edge. Aliasing a copy would still allocate a second full buffer.
+    reused = {op.operands[a.operand_index] for op in partials for a in op.proto.output_operand_aliasing}
+    assert reused & {op.name for op in partials}, (reused, [(op.name, op.operands) for op in partials])
 
 
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
