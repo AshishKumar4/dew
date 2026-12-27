@@ -1437,7 +1437,7 @@ def load_diffusion_source(checkpoint: str, *, dtype: str = "bfloat16", param_dty
                           prediction_depths: int | None = None,
                           modeling_overrides: Mapping[str, object] | None = None,
                           dex: DifferentialExtension | None = None,
-                          packed_weights: bool = False,
+                          packed_weights: bool | PackedLayout = False,
                           step: int | str | None = None,
                           ema: bool | None = None, weights: bool = True) -> PretrainedPipeline | RunPipeline:
     """A published diffusion pipeline, to train from its own weights, or a saved Dew diffusion run

@@ -896,31 +896,6 @@ def deferred_packed(variables: Variables) -> Variables:
                              lambda _path, leaf: PackedDecode(leaf, memo))
 
 
-def for_products(model, variables: Variables, param_dtype=None) -> Variables:
-    """Restore a packed bank as a dense parameter when a saved model's
-    chosen compute dtype cannot use a bfloat16 product. Decode on the
-    device holding each plane or on the host for a host-only read.
-    """
-    from dew.interop.weights import Storage
-    from dew.nn.kernels.formats import PACKED_BANKS, NvFp4, placement_leaf
-
-    if QUANTIZATION not in variables or Storage.decoded(model).decoding in (None, np.dtype(jnp.bfloat16)):
-        return variables
-    storage = Storage.asked(param_dtype) or Storage()
-
-    def decoded(path, bank):
-        dtype = storage(np.dtype(np.float32), ("params", *path))
-        first = placement_leaf(bank)
-        if isinstance(first, jax.ShapeDtypeStruct):
-            return jax.ShapeDtypeStruct(bank.shape, dtype)
-        if isinstance(first, np.ndarray):
-            return np.asarray(PackedDecode(bank, []), dtype=dtype)
-        value = packed_values(bank) if isinstance(bank, NvFp4) else bank.admitted().decoded(jnp.float32)
-        return value.astype(dtype)
-
-    return _decoded_matrices(variables, PACKED_BANKS, decoded)
-
-
 def _decoded_matrices(variables: Variables, formats: tuple[type, ...], decode) -> Variables:
     """Move just the selected packed leaves back to their dense paths."""
     held = flatten_dict(dict(variables.get(QUANTIZATION, {})))
