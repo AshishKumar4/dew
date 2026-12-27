@@ -70,6 +70,12 @@ def test_a_packed_layers_columns_read_apart_are_its_calls_columns(form, spans):
     np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
     counted = [hlo_flops(fn.lower(variables, rows).compile()).hardware for fn in (apart, whole)]
     assert counted[0] < counted[1], counted
+    if form == "nvfp4 a scale a column":
+        # Slicing the words and their column scales must run where the
+        # product runs, including a projection offloaded with its bias.
+        pinned = rows.sharding.with_memory_kind("pinned_host")
+        hosted = jax.tree.map(lambda leaf: jax.device_put(leaf, pinned), variables)
+        np.testing.assert_array_equal(apart(hosted, rows), want)
 
 
 ON_BLOCKS = ((0, 128), (256, 384))
