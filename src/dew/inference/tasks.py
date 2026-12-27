@@ -72,7 +72,7 @@ from dew.batch import (
 from dew.diffusion.block import BlockProcess, CanvasGeneration, refuse_non_denoiser
 from dew.diffusion.discrete import MDLM_STEPS, Confident, DiscreteProcess, Unmask, refuse_causal
 from dew.interop.sources import SourceReference
-from dew.interop.weights import Storage, decoding_storage
+from dew.interop.weights import Storage, decoding_storage, for_products
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.nn.backbones.layer_names import scanned_store, stacked_by_stage
 from dew.nn.host_memory import fetched_with_layers
@@ -617,8 +617,6 @@ class SavedRun:
                   layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
                   on_host: bool = False) -> Variables:
         """The run's variables in a form the chosen model can multiply without rounding its inputs."""
-        from dew.quantization import for_products
-
         variables = self.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype,
                                    on_host=on_host)
         return for_products(model, variables, param_dtype)
@@ -2057,7 +2055,6 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         saved = Storage.asked(param_dtype) or Storage()
         served = Storage.decoded(self.model, saved.param_dtype)
         from dew.nn.backbones.decoder_stages import stacking
-        from dew.quantization import for_products
 
         def owned(model: nn.Module, variables: Variables, stacks: Stacking) -> Variables:
             # A run's tree split for training is read whole, as the task holds it.

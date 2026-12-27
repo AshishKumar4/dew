@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import _cgroups, _records
-from dew.batch import FROZEN, unboxed
+from dew.batch import FROZEN, Variables, unboxed
 from dew.interop.unread import Stored, equal, held, valued
 from dew.nn.sharding import abstract_draw
 from dew.registry import dtype_name, resolve_dtype, storage_name
@@ -172,6 +172,32 @@ class Storage:
         (`decoding_storage`); a model that declares no compute dtype reads its weights as they are."""
         compute = getattr(model, "dtype", None)
         return cls(param_dtype, None if compute is None else np.dtype(resolve_dtype(compute)))
+
+
+def for_products(model, variables: Variables, param_dtype=None) -> Variables:
+    """Restore a packed bank as a dense parameter when a saved model's
+    chosen compute dtype cannot use a bfloat16 product. Decode on the
+    device holding each plane or on the host for a host-only read.
+    """
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels.formats import PACKED_BANKS, NvFp4, placement_leaf
+    from dew.quantization import PackedDecode, _decoded_matrices, packed_values
+
+    if QUANTIZATION not in variables or Storage.decoded(model).decoding in (None, np.dtype(jnp.bfloat16)):
+        return variables
+    storage = Storage.asked(param_dtype) or Storage()
+
+    def decoded(path, bank):
+        dtype = storage(np.dtype(np.float32), ("params", *path))
+        first = placement_leaf(bank)
+        if isinstance(first, jax.ShapeDtypeStruct):
+            return jax.ShapeDtypeStruct(bank.shape, dtype)
+        if isinstance(first, np.ndarray):
+            return np.asarray(PackedDecode(bank, []), dtype=dtype)
+        value = packed_values(bank) if isinstance(bank, NvFp4) else bank.admitted().decoded(jnp.float32)
+        return value.astype(dtype)
+
+    return _decoded_matrices(variables, PACKED_BANKS, decoded)
 
 
 def decoding_storage(model: nn.Module, variables: Mapping) -> Mapping:

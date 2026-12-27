@@ -233,8 +233,9 @@ class CheckpointBanks(LayerBanks):
               layout: Layout | None = None) -> Variables:
         """`LayerBanks.place`, every entry and bank of the load read through one reader of the run, so the
         checkpoint's metadata is read once a load, not once a layer."""
+        from dew.interop.weights import for_products
         from dew.nn.sharding import boxed
-        from dew.quantization import bank_axes, for_products
+        from dew.quantization import bank_axes
 
         with self._reader() as checkpoints:
             axes = bank_axes(checkpoints.boxed_axes(self.step), self.shapes())
