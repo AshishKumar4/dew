@@ -92,12 +92,7 @@ from dew.checkpoints._legacy import (
     migrated_fields,
     migration,
 )
-from dew.checkpoints._packed import (
-    _stored,
-    _stored_template,
-    _unstored,
-    typed_tree,
-)
+from dew.checkpoints._packed import _stored, _stored_template, _unstored, typed_tree
 from dew.checkpoints._payloads import (
     _NEEDS,
     MODEL,

@@ -94,9 +94,9 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
     fields = _at(custom.get("packed", {}), root)
     if not fields and not legacy:
         return tree
-    kinds = {cls.__name__: cls for cls in (*RECORDS, CodedRows)}
-    forms = {frozenset((*record.leaves, "form")): cls for cls, record in RECORDS.items()}
-    forms[frozenset(field.name for field in dataclasses.fields(CodedRows))] = CodedRows
+    kinds = {cls.__name__: cls for cls in RECORDS}
+    forms = {frozenset((*record.leaves, "form")): cls.__name__ for cls, record in RECORDS.items()}
+    forms[frozenset(field.name for field in dataclasses.fields(CodedRows))] = CodedRows.__name__
 
     @functools.cache
     def declared_depths() -> dict[tuple[str, ...], int]:
@@ -116,13 +116,12 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
     def visit(node, fields, path):
         if isinstance(fields, list):
             name, static = fields
-            kind = kinds[name]
         elif legacy and QUANTIZATION in path and isinstance(node, Mapping) and frozenset(node) in forms:
-            kind, static = forms[frozenset(node)], {}
+            name, static = forms[frozenset(node)], {}
         elif _record(node):
             # A frozen collection already read through its typed metadata.
-            kind = next(cls for cls, record in RECORDS.items() if isinstance(node, record.type))
-            static = {key: getattr(node, key) for key in RECORDS[kind].static}
+            name = next(cls.__name__ for cls, record in RECORDS.items() if isinstance(node, record.type))
+            static = {key: getattr(node, key) for key in RECORDS[kinds[name]].static}
         elif isinstance(node, Mapping) and (legacy or fields):
             return {key: visit(value, (fields or {}).get(str(key)), (*path, str(key)))
                     for key, value in node.items()}
@@ -132,10 +131,11 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
         else:
             return node
 
-        if kind is CodedRows:
-            return kind(**node) if isinstance(node, Mapping) else node
+        if name == CodedRows.__name__:
+            return CodedRows(**node) if isinstance(node, Mapping) else node
         if _packed(node):
             return node
+        kind = kinds[name]
         record = RECORDS[kind]
         fields = node if isinstance(node, Mapping) else vars(node)
         bank = kind(**{key: fields[key] for key in record.leaves}, **static)
