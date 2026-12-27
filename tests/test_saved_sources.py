@@ -707,12 +707,12 @@ def test_a_joint_head_releases_its_ternary_backbone_with_the_activation_rule(tmp
     backbone component. Its decision release must preserve that product.
     """
     import jax.numpy as jnp
+    from decision_support import brief_joint_row, fitted
 
     from dew.batch import unboxed
     from dew.checkpoints import Checkpoints
     from dew.data.text import HFTokenizer
-    from dew.decision import Choice, DecisionObjective, JointSchemaHead
-    from dew.decision.layout import SegmentLayout
+    from dew.decision import Choice, DecisionObjective, Example, JointSchemaHead, Specials
     from dew.nn.kernels.formats import TernaryWeights
     from dew.quantization import QUANTIZATION
     from dew.state import TrainState
@@ -720,9 +720,13 @@ def test_a_joint_head_releases_its_ternary_backbone_with_the_activation_rule(tmp
     fixtures = Path(__file__).parent / "fixtures" / "hf"
     tokenizer = HFTokenizer(str(fixtures / "qwen38-dense-tiny"), local_files_only=True)
     decoder = Pretrained.load(fixtures / "qwen3-tiny", dtype="bfloat16")
-    model = decoder.model.clone(emb_features=256, head_dim=64, vocab_size=tokenizer.vocab_size)
+    question = {"team": Choice("Team?", {"A": "fees", "B": "sales"})}
+    layout = fitted(brief_joint_row(), tokenizer, Specials.of(tokenizer),
+                    [Example("refund", question, {"team": "A"})])
+    model = decoder.model.clone(emb_features=256, head_dim=64, vocab_size=tokenizer.vocab_size,
+                                max_seq_len=layout.max_len)
     objective = DecisionObjective(
-        model, tokenizer=tokenizer, layout=SegmentLayout.joint_row(max_len=64),
+        model, tokenizer=tokenizer, layout=layout,
         head=JointSchemaHead(256, width=16, routing_layers=1, layers=1, heads=2, feedforward=32))
     variables = unboxed(objective.init(jax.random.key(1)))
     layer = variables["params"]["backbone"]["layers_0"]["self_attn"]
@@ -737,7 +741,6 @@ def test_a_joint_head_releases_its_ternary_backbone_with_the_activation_rule(tmp
     saved = SavedRun.pinned(str(root))
     export_run(saved, release)
     restored = Decide.from_pretrained(release, dtype="bfloat16")
-    question = {"team": Choice("Team?", {"A": "fees", "B": "sales"})}
     expected = Decide.from_saved(saved, dtype="bfloat16")("refund", question)
     np.testing.assert_array_equal(restored("refund", question)["team"].probabilities,
                                   expected["team"].probabilities)
