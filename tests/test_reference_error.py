@@ -270,6 +270,14 @@ def test_check_1_refuses_a_draw_its_seed_does_not_fix_and_an_arm_of_more_than_it
     with pytest.raises(GateFailure):
         assert_as_exact(planted, jnp.matmul, a_product_draw, "a planted non-finite entry", seeds=16)
 
+    from reference_error import assert_rows_near
+
+    x, w = a_product_draw(0)
+    finite, corrupted = x @ w, planted(x, w)
+    for candidate, recorded in ((corrupted, finite), (finite, corrupted)):
+        with pytest.raises(AssertionError):
+            assert_rows_near(candidate, recorded, "a nonfinite later row", scaled=0.0)
+
 
 
 def test_check_1_refuses_a_draw_and_an_arm_that_turn_stateful_after_their_first_block():
