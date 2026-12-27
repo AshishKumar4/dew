@@ -547,8 +547,11 @@ def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkey
     from dew.training.memory import admitted, peak_memory_gib
 
     limit, used, beside = 64 << 30, 8 << 30, 6 << 30
+    # Another run's device beside it, whose peak is none of this run's.
+    ours = jax.devices()[0]
     monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
-        "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": 10 << 30, "peak_bytes_in_use": peak,
+        "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": 10 << 30,
+        "peak_bytes_in_use": peak if device == ours else limit,
         "largest_free_block_bytes": -1, "bytes_reserved": -1})
     spare = limit - used
     assert admitted(jax.devices()[:1], 0, beside, spare - beside) == 0
@@ -556,7 +559,7 @@ def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkey
     assert placeable(memory) == spare
     assert placeable_in_turn(memory, None, [spare - beside, beside])
     assert not placeable_in_turn(memory, None, [spare - beside, beside + 1])
-    assert peak_memory_gib() == logged
+    assert peak_memory_gib([ours]) == logged
 
 
 def test_a_workspace_a_device_holds_for_its_programs_is_room_for_their_temporaries_and_for_no_array(
@@ -1427,7 +1430,9 @@ def test_a_borrowed_compile_under_autopgle_profiles_beside_the_state_only_where_
     copy = placed_bytes(apart(state)[0])
 
     def copies(state) -> int:
-        """The arrays the backend holds shaped as the state's widest moving leaf, its own among them."""
+        """The arrays the backend holds shaped as the state's widest moving leaf, its own among them, the
+        garbage an earlier test left collected first."""
+        gc.collect()
         widest = max(jax.tree.leaves(apart(state)[0]), key=lambda leaf: leaf.size)
         return sum(live.shape == widest.shape and live.dtype == widest.dtype and not live.is_deleted()
                    for live in jax.live_arrays())
@@ -1919,7 +1924,8 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
         split=t_base._shape.split, rung=base_info.rung, examples=base_info.examples,
     )
     ahead1 = AheadOfTime(
-        target.generation, len(devs), dict(mesh.shape), "a" * 64, Executable.of(t_base.executable),
+        target.generation, len(devs), dict(mesh.shape), "a" * 64,
+        Executable.of(t_base.executable, target=devs),
         flops=t_base.step_flops, argument_bytes=0, output_bytes=0, alias_bytes=0, temp_bytes=0,
         code_bytes=0, links=dict(links), target=target, plan=t_base.plan,
         built=BuildTarget.of(devs), pretrace_key=key1, copies=(),

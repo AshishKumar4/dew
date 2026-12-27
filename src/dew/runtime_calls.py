@@ -23,16 +23,16 @@ if TYPE_CHECKING:
     from jaxlib._jax import Device
 
 
-def unsafe_cublas(devices: Sequence, selected: Callable[[], int | None], driver: str | None) -> str | None:
-    """Why a process may not run its GPUs (`devices`, JAX's) under the cuBLAS it selected (`selected()`, its
-    version: `cublas_version`), with what runs there; None where it may: any whose architecture holds tensor
-    memory (`tmem_columns` of the family its compute capability names, `dew.nn.kernels.targets.architecture`,
-    as its own target's is) is refused under a cuBLAS below 13.2
-    (`dew._builds.LEAST_CUBLAS_BESIDE_TENSOR_MEMORY`). cuBLAS is asked only where a GPU holds tensor memory:
-    a process of none never loads it here (an emulated device whose cuBLAS cannot start runs on)."""
-    from dew.nn.kernels import targets
+class UnsafeCublas(RuntimeError):
+    """A GPU holding tensor memory under a cuBLAS that frees it twice (`refuse_unsafe_cublas`)."""
 
+
+def refuse_unsafe_cublas(devices: Sequence[Device]) -> None:
+    """Check the selected cuBLAS only for CUDA devices with tensor memory.
+    Query the driver only to diagnose an incompatible installation."""
     def tensor_memory(device) -> bool:
+        from dew.nn.kernels import targets
+
         _, capability = _lowering_target(device)
         found = None if capability is None else targets.architecture("sm" + capability.replace(".", ""))
         return found is not None and bool(found.tmem_columns)
@@ -40,38 +40,21 @@ def unsafe_cublas(devices: Sequence, selected: Callable[[], int | None], driver:
     holding = sorted({device.device_kind for device in devices
                       if device.platform == "gpu" and tensor_memory(device)})
     if not holding:
-        return None
+        return
     major, minor = LEAST_CUBLAS_BESIDE_TENSOR_MEMORY
-    cublas = selected()
+    cublas = cublas_version()
     if cublas is None or cublas >= major * 10000 + minor * 100:
-        return None
-    driver_least = next(least for name, least, _, _ in CUDA_BUILDS if name == "cuda13")
-    install = f'uv pip install --extra-index-url {PACKAGE_INDEX} "dewml[cuda13]"'
-    found = f" (this one is {driver})" if driver else ""
-    loaded = f"{cublas // 10000}.{cublas // 100 % 100}.{cublas % 100}"
-    return (f"{', '.join(holding)} holds tensor memory, and this process selected cuBLAS {loaded}: below "
-            f"{major}.{minor}, cuBLAS kernels free their tensor memory twice, which corrupts or hangs a "
-            "kernel running beside one, as Dew's kernels on it do. Run JAX's cuda13 build, which needs an "
-            f"NVIDIA driver of {driver_least} or newer{found}: {install}.")
-
-
-class UnsafeCublas(RuntimeError):
-    """A GPU holding tensor memory under a cuBLAS that frees it twice (`refuse_unsafe_cublas`)."""
-
-
-def refuse_unsafe_cublas() -> None:
-    """Stop a process whose JAX opened a GPU holding tensor memory under a cuBLAS below 13.2
-    (`unsafe_cublas`), where a cuBLAS kernel can corrupt or strand the tensor memory of a kernel beside it.
-    It reads the devices JAX opened, as `refuse_cpu_only_jax` does, and asks with it."""
-    import jax
-
-    devices = jax.devices()
-    if not any(device.platform == "gpu" for device in devices):
         return
     listed = nvidia_gpus()
-    refusal = unsafe_cublas(devices, cublas_version, listed[0] if listed else None)
-    if refusal:
-        raise UnsafeCublas(refusal)
+    driver_least = next(least for name, least, _, _ in CUDA_BUILDS if name == "cuda13")
+    install = f'uv pip install --extra-index-url {PACKAGE_INDEX} "dewml[cuda13]"'
+    found = f" (this one is {listed[0]})" if listed else ""
+    loaded = f"{cublas // 10000}.{cublas // 100 % 100}.{cublas % 100}"
+    raise UnsafeCublas(
+        f"{', '.join(holding)} holds tensor memory, and this process selected cuBLAS {loaded}: below "
+        f"{major}.{minor}, cuBLAS kernels free their tensor memory twice, which corrupts or hangs a "
+        "kernel running beside one, as Dew's kernels on it do. Run JAX's cuda13 build, which needs an "
+        f"NVIDIA driver of {driver_least} or newer{found}: {install}.")
 
 
 RUNTIME_CALLS = ("__cublas$gemm", "__cublas$lt$matmul", "__cudnn$conv")
@@ -232,7 +215,7 @@ def probes_compiled(device: Device, requests: Iterable[Mapping[str, Sequence[str
     """
     import jax
 
-    placed = jax.sharding.SingleDeviceSharding(device)
+    placed = jax.sharding.make_single_device_sharding(device)
 
     @functools.cache
     def alone(call: str, element: str) -> bool:

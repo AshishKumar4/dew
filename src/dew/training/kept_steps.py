@@ -48,9 +48,10 @@ def name(digest: str, mesh: Mesh, rung: JSON, *, run: str) -> str | None:
     of the process are kept beside it (`keep`), as another start's own trace may ask others. The memory its
     devices had left is no part of it, which each process of a run finds its own: a start that takes the step
     checks it against its devices'. None where no statement names some of that."""
-    around, kinds = restarts.surroundings(), sorted({device.device_kind for device in mesh.devices.flat})
+    around = restarts.surroundings()
+    assignment = [(device.device_kind, device.id) for device in mesh.devices.flat]
     return None if around is None else hashlib.sha256(
-        json.dumps([digest, kinds, rung, around, run], sort_keys=True).encode()).hexdigest()
+        json.dumps([digest, assignment, rung, around, run], sort_keys=True).encode()).hexdigest()
 
 
 def found(asked: str, mesh: Mesh) -> AheadOfTime | None:
@@ -89,11 +90,13 @@ def packaged(step: jax.stages.Compiled, companions: Mapping[str, jax.stages.Comp
     if memory is None:
         return None
 
+    devices = list(mesh.devices.flat)
+
     def program(compiled: jax.stages.Compiled) -> AheadProgram:
-        held = Executable.of(compiled)
+        held = Executable.of(compiled, target=devices)
         return AheadProgram(held.digest, held)
 
-    whole, devices = program(step), list(mesh.devices.flat)
+    whole = program(step)
     beside = {role: program(companion) for role, companion in companions.items()}
     built = BuildTarget.of(devices)
     return AheadOfTime(

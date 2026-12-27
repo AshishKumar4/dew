@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import jax
 import numpy as np
 
-from dew.nn.kernels.generation import gpu_target
 from dew.telemetry import hlo
 from dew.telemetry.compiles import (
     compilation_cache_counts as compilation_cache_counts,
@@ -1169,7 +1168,7 @@ class StepFlops:
         `_estimate` where both (neither bound), else nothing (the step's own count)."""
         return tuple(BOUND_MARKS)[bool(self.unsized) + 2 * bool(self.bounded)]
 
-    def utilizations(self, steps: int, step_time: float, peak: float | None = None) -> dict[str, float]:
+    def utilizations(self, steps: int, step_time: float, peak: float | None) -> dict[str, float]:
         """The interval's HLO utilizations of `steps` steps of `step_time` seconds each, of `peak`
         (`model_flops_utilization`): train/hfu off `hardware` and train/hlo_flops_util off `model`,
         each named by what the counts are (`bound`), beside train/unsized_kernels, the launches a step,
@@ -1576,19 +1575,16 @@ def _inclusive(name: str, computations: dict[str, _Computation], memo: dict[str,
 
 
 def model_flops_utilization(
-    flops_per_step: float | None, step_time: float, peak: float | None = None
+    flops_per_step: float | None, step_time: float, peak: float | None
 ) -> float | None:
-    """Fraction of one device's dense `peak` achieved by its executable, the
-    bf16 peak of device 0's kind by default.
+    """Fraction of one device's dense `peak` achieved by its executable, None
+    where the device states no peak.
 
     The optimized module is the program one device runs under SPMD, so its
     shapes are per-device and the denominator is one device's peak rather
     than the mesh's.
     """
-    if not flops_per_step or step_time <= 0:
-        return None
-    peak = gpu_target(jax.devices()[0].device_kind).bf16_peak if peak is None else peak
-    if peak is None:
+    if not flops_per_step or step_time <= 0 or peak is None:
         return None
     return flops_per_step / step_time / peak
 

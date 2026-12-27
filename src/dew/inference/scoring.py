@@ -38,7 +38,7 @@ from dew._coordination import agreed, spanned, within
 from dew._records import scoped
 from dew.batch import Variables
 from dew.inference.engine import Timed, Waiting, admitted, checked, compiled_behind, reloaded, settled
-from dew.inference.tasks import held
+from dew.inference.tasks import held, held_devices
 from dew.nn.inputs import mesh_of
 from dew.nn.protocols import StagedStacks
 from dew.nn.sharding import FORWARD, placing
@@ -168,10 +168,13 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
 
     def __init__(self, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables, *,
                  rows: int | None = None) -> None:
+        from dew._process import ready_process
+
         if rows is not None and rows < 1:
             raise ValueError(f"a step looks at a request or more, not {rows}")
         self.rows = rows
         # Placed as given: the task's pass reads the weights at the storage it was handed them in.
+        ready_process(lambda: held_devices(variables))
         placed = held(variables)
         self._served = (task, placed)
         """The task and the weights it scores with, one pair: a request keeps the pair that admitted
@@ -206,9 +209,6 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         Then warm the rest on a background thread. Pass `ahead=True` to warm all known shapes
         before returning, or use `compile_waiting` for an offline queue. Kept programs are reused
         when their lowerings match."""
-        from dew._process import ready_process
-
-        ready_process()
         server = cls(task, variables, rows=rows)
         if ahead:
             # Under the context its passes run in (`_context`), so the programs compiled are the ones they

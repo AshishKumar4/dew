@@ -438,7 +438,8 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     assert fit_key is not None
     fit_ahead = AheadOfTime(
         cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "synthetic",
-        Executable.of(fit_exe), flops=fit_base.step_flops, argument_bytes=0, output_bytes=0,
+        Executable.of(fit_exe, target=cpu_devices), flops=fit_base.step_flops,
+        argument_bytes=0, output_bytes=0,
         alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(fit_links),
         target=cpu_target, plan=fit_base.plan,
         built=BuildTarget.of(cpu_devices), pretrace_key=fit_key, copies=())
@@ -646,7 +647,8 @@ def _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead) -> None:
     ex_exe = ex_trainer.executable
     ahead_ex = AheadOfTime(
         cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "synthetic-ex",
-        Executable.of(ex_exe), flops=ex_trainer.step_flops, argument_bytes=0, output_bytes=0,
+        Executable.of(ex_exe, target=cpu_devices), flops=ex_trainer.step_flops,
+        argument_bytes=0, output_bytes=0,
         alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(ex_links),
         target=cpu_target, plan=ex_trainer.plan,
         built=BuildTarget.of(cpu_devices), pretrace_key=ex_key, copies=())
@@ -712,8 +714,9 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
             "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
             gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1, rung={})
         assert key_a is not None and "tpu_compiler" not in key_a and probes == 0
-        tpu_ahead = dataclasses.replace(
-            fit_ahead, built=tpu_built_a, pretrace_key=key_a, starts={"startup-a": fit_ahead.executable})
+        executable = dataclasses.replace(fit_ahead.executable, device_ids=tuple(d.id for d in tpu_devices))
+        tpu_ahead = dataclasses.replace(fit_ahead, executable=executable, built=tpu_built_a,
+                                        pretrace_key=key_a, starts={"startup-a": executable})
         assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is True
         assert probes == 1, probes
         tpu_ahead.held(tpu_devices)
@@ -780,7 +783,8 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
         assert prep_ahead is not None
         ahead_split = AheadOfTime(
             cpu_target.generation, len(devs), dict(one_mesh.shape), "synthetic-split",
-            Executable.of(planned.executable), flops=tr.step_flops, argument_bytes=0, output_bytes=0,
+            Executable.of(planned.executable, target=devs), flops=tr.step_flops,
+            argument_bytes=0, output_bytes=0,
             alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(links), target=cpu_target, plan=tr.plan,
             built=BuildTarget.of(devs), prepare=prep_ahead, pretrace_key=key, copies=())
         assert ahead_split.pretrace_admits(key, devices=devs, has_sampled=False, has_prepare=True)
@@ -1124,7 +1128,8 @@ def _check_pretrace_resource_refusal_and_restore(
     assert tp_key is not None
     tp_ahead = AheadOfTime(
         tp_target.generation, len(tp_devices), dict(tp_cpu_mesh.shape), "synthetic-tp",
-        Executable.of(tp_base.executable), flops=tp_base.step_flops, argument_bytes=0, output_bytes=0,
+        Executable.of(tp_base.executable, target=tp_devices), flops=tp_base.step_flops,
+        argument_bytes=0, output_bytes=0,
         alias_bytes=0, temp_bytes=0, code_bytes=0, links={"tensor": artifact_link},
         target=tp_target, plan=tp_base.plan,
         built=BuildTarget.of(tp_devices), pretrace_key=tp_key, copies=())
@@ -1137,7 +1142,7 @@ def _check_pretrace_resource_refusal_and_restore(
         raise communicators.CommunicatorRoom(
             "insufficient communicator headroom", {0: 64 << 20}, {0: 16 << 20})
 
-    def count_taken(self, lowered, options):
+    def count_taken(self, lowered, options, *, devices=None):
         nonlocal taken_attempts
         taken_attempts += 1
         return tp_base.executable
@@ -1299,7 +1304,8 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
     assert b1_key is not None
     b1_ahead = AheadOfTime(
         cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "b1-synthetic",
-        Executable.of(short_tr.executable), flops=short_tr.step_flops, argument_bytes=0, output_bytes=0,
+        Executable.of(short_tr.executable, target=cpu_devices), flops=short_tr.step_flops,
+        argument_bytes=0, output_bytes=0,
         alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(b1_links),
         target=cpu_target, plan=short_tr.plan, built=BuildTarget.of(cpu_devices),
         pretrace_key=b1_key, copies=())
@@ -2138,14 +2144,15 @@ def _cpu_fit(path, count, *, build):
     """A real CPU executable, with only the planning target's hardware facts supplied by the test."""
     import time
 
-    from affine_run import Counting, Regression, dataset
+    from affine_run import Answering, Counting, dataset
     from test_host_training import assumed_on_cpu
 
+    from dew.decision import Brier
     from dew.nn.kernels.generation import gpu_target
     from dew.training import Inspection, ahead
     from dew.training.distributed import trainer_scope
 
-    fit = {"steps": 3, "eval_every": 2, "log_every": 1}
+    fit = {"steps": 3, "eval_every": 2, "log_every": 1, "metrics": (Brier(),)}
 
     def validation():
         # A one-shot generator per pass. The second, smaller batch needs its own program.
@@ -2154,10 +2161,14 @@ def _cpu_fit(path, count, *, build):
             yield next(Counting(4))
 
     data = dataset(val=validation)
-    with assumed_on_cpu("sm90"), ahead.stand_in_gpus(jax.devices("cpu")[:1], 2**34) as devices:
+    # The inspecting run owns the last of two visible devices. Its sampled step, startup inventory
+    # and validation metric must follow the same assignment through traced admission.
+    with assumed_on_cpu("sm90"), ahead.stand_in_gpus(jax.devices("cpu")[-1:], 2**34) as devices:
         saved = None if build else ahead.AheadOfTime.load(path)
         inspection = Inspection(every=1) if count == 2 else None
-        trainer = Trainer(Regression(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
+        if saved is not None and inspection is not None:
+            saved = dataclasses.replace(saved, pretrace_key=None)
+        trainer = Trainer(Answering(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
                           advanced=TrainerAdvanced(ahead=saved, inspection=inspection))
         if build:
             with trainer_scope(trainer), ahead.stepping_whole():
@@ -2176,6 +2187,19 @@ def _cpu_fit(path, count, *, build):
             return None
         with _using_inventory(saved, inspected=inspection is not None) as compiles:
             state = trainer.fit(data, **fit)
+        assert all(leaf.devices() == set(devices) for leaf in jax.tree.leaves(state.variables))
+        if count == 2:
+            restored = saved.loaded()
+            assert all(leaf.device_set == set(devices) for leaf in jax.tree.leaves(restored.input_shardings))
+            with pytest.raises(ValueError):
+                saved.loaded(jax.devices("cpu")[:1])
+            # An earlier step file kept the device IDs inside JAX's binary alone. Handing it
+            # the first CPU here used to fail inside JAX's unpickler after target admission.
+            unbound = dataclasses.replace(saved.executable, device_ids=None)
+            for earlier in (dataclasses.replace(saved, executable=unbound),
+                            dataclasses.replace(saved, probes={unbound.digest: unbound})):
+                with pytest.raises(ValueError):
+                    ahead.AheadOfTime.read(ahead.filed(earlier), path)
         probes = record(trainer.plan, "plan")["probes"]
         first, *_ = listed(probes, "probes", read=record, what="probes")
         assert "compiled" not in record(first["spent"], "spent")
@@ -2213,7 +2237,7 @@ def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists
             "import json, sys; from test_compile_ahead import _cpu_fit; "
             "print(json.dumps(_cpu_fit(sys.argv[1], int(sys.argv[2]), build=sys.argv[3]=='build')))",
             str(tmp_path / f"step-{count}"), str(count), mode, platforms="cpu",
-            flags=process_support.device_flags(1), variables={"JAX_ENABLE_COMPILATION_CACHE": "false"})
+            flags=process_support.device_flags(count), variables={"JAX_ENABLE_COMPILATION_CACHE": "false"})
 
     for count in (1, 2):
         run(count, "build")

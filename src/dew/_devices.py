@@ -24,7 +24,15 @@ from pathlib import Path
 
 from dew import _environment, _xla_flags
 from dew._builds import CUDA_BUILDS, PACKAGE_INDEX, QUERY, listed_gpus, newest_build, runs_on
-from dew._pool import RIME_PLATFORMS, XLA_GPU_PLATFORMS, answered, cuda_driver, runs_on_gpu, slurm_tasks_here
+from dew._pool import (
+    GPU_PLATFORMS,
+    RIME_PLATFORMS,
+    XLA_GPU_PLATFORMS,
+    answered,
+    cuda_driver,
+    runs_on_gpu,
+    slurm_tasks_here,
+)
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -668,8 +676,10 @@ def refuse_cpu_only_jax() -> None:
     for a program that never called that (`dew._process.ready_process`). JAX_PLATFORMS
     naming no GPU asks for the CPU, and is not refused."""
     import jax
+    from jax.extend.backend import backends
 
-    if not runs_on_gpu(os.environ) or any(is_gpu(device.platform) for device in jax.devices()):
+    # The default client can be the CPU even when a trainer has an explicit GPU mesh.
+    if not runs_on_gpu(os.environ) or not GPU_PLATFORMS.isdisjoint(backends()):
         return
     gpus = nvidia_gpus()
     if gpus is None:

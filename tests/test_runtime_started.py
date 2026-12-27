@@ -176,10 +176,11 @@ def test_a_subbyte_shard_boundary_needs_no_library_probe():
 
 
 def test_advance_compilation_shares_the_library_probe_across_programs():
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.options import owned_program
-    from dew.runtime_calls import _probe
+    from dew.runtime_calls import Libraries, _probe
     from dew.telemetry.compiles import Compiles
-    from dew.training.ahead import compile_programs
+    from dew.training.ahead import compile_programs, probes_built
 
     square = jax.ShapeDtypeStruct((256, 256), jax.numpy.bfloat16)
     products = {"plain": (lambda a, b: a @ b, (square, square)),
@@ -194,6 +195,14 @@ def test_advance_compilation_shares_the_library_probe_across_programs():
         ahead = compile_programs(products, "sm103", compiled=compile_product)
     assert ahead.calls == (family,) and ahead.probes and len(ahead.probes) == 1
     assert work.count == len(products) + len(ahead.probes), work.programs
+
+    # A multi-GPU step needs each probe on its own device. Two users on that device share it.
+    devices = compile_only_gpus("sm103", 2)
+    uses = Libraries({family: ("bf16",)}, at_run=False)
+    with Compiles(None) as builds:
+        probes, _ = probes_built(devices, [uses, uses])
+    assert probes and {probe.device_ids for probe in probes.values()} == {(d.id,) for d in devices}
+    assert builds.count == len(devices), builds.programs
 
 
 _ORDINALS = itertools.count(1 << 20)
