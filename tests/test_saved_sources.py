@@ -744,7 +744,9 @@ def test_a_joint_head_preserves_its_ternary_projections_and_calibration(tmp_path
     with Checkpoints(str(root)) as checkpoints:
         checkpoints.save(1, state, artifact=objective.inference_record(), tokenizer=tokenizer)
     saved = SavedRun.pinned(str(root))
-    task = Decide.from_saved(saved, dtype="bfloat16")
+    # Compare both tasks on the same device. A run's default placement
+    # spans the mesh while a release without a mesh uses one device.
+    task = Decide.from_saved(saved, dtype="bfloat16", on_host=True)
     if component == "backbone":
         export_run(saved, release)
     else:
