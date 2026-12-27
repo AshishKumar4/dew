@@ -247,8 +247,10 @@ def test_a_leaf_is_placed_by_its_own_declaration_never_by_one_declared_under_ano
 
 @pytest.mark.mesh(devices=5)
 def test_coded_policy_and_adapter_inputs_split_their_codes_and_scales_by_vocabulary():
+    from dew.distributed.held_rows import HeldRows
     from dew.lora import LoRA
     from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives import DistillationObjective
     from dew.objectives.rl import PPOObjective, ValueHead
     from dew.quantization import coded_tables
     from dew.training import MeshSpec
@@ -257,18 +259,25 @@ def test_coded_policy_and_adapter_inputs_split_their_codes_and_scales_by_vocabul
                               max_seq_len=8, mlp_features=32, tie_embeddings=False)
     variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
     adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
-    policy = PPOObjective(model, 7, critic=ValueHead(model),
-                          variables=coded_tables(variables, sites=("embed_tokens",)))
+    coded = coded_tables(variables, sites=("embed_tokens",))
+    policy = PPOObjective(model, 7, critic=ValueHead(model), variables=coded)
     frozen = LMObjective(adapter.model, 7, variables=coded_tables(adapter.variables, sites=("embed_tokens",)))
+    distilling = DistillationObjective(LMObjective(model, 7, variables=variables),
+                                       LMObjective(model, 7, variables=coded))
     mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
-    for objective, inner in ((policy, ("policy",)), (frozen, ())):
-        path = "/".join((QUANTIZATION, *inner, "embed_tokens", "embedding"))
+    for objective, location in ((policy, (QUANTIZATION, "policy")), (frozen, (QUANTIZATION,)),
+                                (distilling, ("teacher", QUANTIZATION))):
+        path = "/".join((*location, "embed_tokens", "embedding"))
         layout = Layout(host_parameters=(path,), min_shard=1, tolerance=1.)
         trainer = Trainer(objective, optax.sgd(0.01), key=4, mesh=mesh,
                           advanced=TrainerAdvanced(layout=layout))
         with objective.boxes():
-            held = trainer.place()[0].variables[QUANTIZATION]
-        for key in inner:
+            held = trainer.place()[0].variables
+        if objective is distilling:
+            rows = HeldRows.placed(held, lambda: jax.eval_shape(distilling.init, jax.random.key(0), {}))
+            own = rows.trimmed(held)["teacher"][QUANTIZATION]
+            jax.tree.map(np.testing.assert_array_equal, own, coded[QUANTIZATION])
+        for key in location:
             held = held[key]
         table = held["embed_tokens"]["embedding"]
         for plane in (table.codes, table.scales):

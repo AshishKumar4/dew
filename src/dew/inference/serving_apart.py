@@ -101,7 +101,8 @@ class PrefillMesh:
         program leaves, and none of what it takes."""
         split = admission.slots.shape[0] % row_groups(self.mesh) == 0
         there = NamedSharding(self.mesh, P(batch_axes(self.mesh) or None) if split else P())
-        place = functools.partial(_shaped if shapes else moved, sharding=there)
+        place = (functools.partial(_shaped, sharding=there) if shapes else
+                 functools.partial(moved, sharding=there, present=True))
         placement = dataclasses.replace(
             placement, groups=row_groups(self.mesh) if split else 1, continuing=piece.continues, mixed=False,
             width=None, reach=None, alone=False)
@@ -118,7 +119,7 @@ class PrefillMesh:
         arguments = self._arguments(*call, shapes=False)
         with self.running():
             left = self.program(*arguments)
-        return moved(left, onto, phase="prefilled rows to the decoding mesh")
+        return moved(left, onto, phase="prefilled rows to the decoding mesh", present=True)
 
     def prepared(self, *call) -> tuple[jax.stages.Compiled, int]:
         """The executable `prefilled` runs, compiled and not run, and the bytes each device of the mesh is

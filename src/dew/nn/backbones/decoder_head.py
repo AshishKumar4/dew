@@ -18,7 +18,7 @@ from dew.nn.dense import Dense, packed_ternary, watched_or_owned
 from ..activations import _SLOPES, UNGATED, ungated_activation
 from ..blocks import normal_kernel
 from ..copies import copied, read_narrow, stored as is_stored
-from ..host_memory import fetched, on_host
+from ..host_memory import fetched
 from ..kernels import projections
 from ..ngpt import gain
 from ..norms import NormSite
@@ -307,5 +307,4 @@ def _scored(per_token: jax.Array | None, width: int) -> jax.Array | None:
     """A per-token term of the head (its bias, its gains) over the tokens it scores, its first `width`."""
     if per_token is None:
         return None
-    values = fetched(per_token) if on_host(per_token) else per_token
-    return values[..., :width]
+    return fetched(per_token)[..., :width]

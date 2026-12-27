@@ -48,6 +48,8 @@ def test_a_runs_systems_read_this_gpu(tmp_path_factory):
                     "picks")),
         Cell("a compilation counts memory kept alive outside its state",
              in_own(systems_cells.compilation_counts_memory_kept_alive_outside_its_state, "remat")),
+        Cell("a GPU assembles its serving shard without an implicit host read",
+             systems_cells.a_gpu_assembles_its_serving_shard),
         Cell("two checkouts share one compiled kernel",
              in_own(systems_cells.two_checkouts_share_one_compiled_kernel, "checkouts")),
         Cell("a case's measured peak holds at least the bytes XLA planned",

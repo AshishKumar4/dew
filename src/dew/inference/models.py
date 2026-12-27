@@ -19,8 +19,8 @@ model beside other networks (a JEPA encoder beside its predictor) selects.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Self
 
@@ -135,6 +135,8 @@ class ReleasedRun(SavedRun):
 
     average: bool = False
     """Whether its variables are the run's average (`SavedRun.averaged`)."""
+    packed: Mapping[str, object] = field(default_factory=dict)
+    """The checkpoint descriptors of typed weights, keyed by their paths in the release."""
     unstated: str = ""
     """Why no family's layout writes its model, as its export found (`dew.interop.layouts.source_layout`);
     empty where its export asked none (a model's own native release)."""
@@ -160,6 +162,7 @@ class ReleasedRun(SavedRun):
         import_trusted(scanned_artifact(record), trust)
         held = cls.declared(str(directory), earlier_shapes(record), integer(task.get("step", 0), "step"))
         return replace(held, average=task.get("averaged") is True,
+                       packed=named_fields(task.get("packed", {}), "packed"),
                        unstated=text(task.get("unstated", ""), "unstated"))
 
     def averaged(self, ema: bool | None) -> bool:
@@ -189,12 +192,13 @@ class ReleasedRun(SavedRun):
             raise ValueError("a release holds the weights its export chose (`dew export --ema`); load the "
                              "run itself to choose its average")
         from dew.checkpoints import host_or_placed
-
-        host_or_placed(on_host, mesh, layout)
-        variables = (unflatten(read_specs(self.directory)) if self.shapes
-                     else unflatten(read_weights(self.directory)))
+        from dew.checkpoints._packed import typed_tree
         from dew.distributed.host import host_cast
 
+        host_or_placed(on_host, mesh, layout)
+        stored = (unflatten(read_specs(self.directory)) if self.shapes
+                  else unflatten(read_weights(self.directory)))
+        variables = typed_tree(stored, {"packed": self.packed})
         stored_dtype = read_dtypes(param_dtype, parameter_roots)
         if self.shapes:
             return jax.tree_util.tree_map_with_path(
@@ -215,7 +219,21 @@ class ReleasedRun(SavedRun):
 
         if mesh is None and layout is None:
             return HostPlacement()
-        return HostPlacement(device_mesh(DefaultMesh() if mesh is None else mesh), layout)
+        return HostPlacement(device_mesh(DefaultMesh() if mesh is None else mesh), layout,
+                             axes=self._axes if self.packed and "model" in self.record else None)
+
+    def _axes(self, variables: Variables):
+        """A packed decoder's planes placed under its declared dense axes,
+        including when serving places the host tree after loading it.
+        """
+        from dew.interop.decoder_parts import decoder_axes
+        from dew.nn.protocols import ReplacesTokens, TokenModel
+        from dew.quantization import bank_axes
+
+        model = saved_model(self.record, None).build()
+        if isinstance(model, TokenModel | ReplacesTokens):
+            return bank_axes(decoder_axes(model), variables)
+        return {}
 
 
 

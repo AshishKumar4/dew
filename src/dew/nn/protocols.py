@@ -260,11 +260,9 @@ class OutputTable:
         """Its matrix, every stored row, on the device: one held as its rows' codes decoded whole in float32
         (`host_memory.decoded_whole`), one in host memory brought whole (`host_memory.fetched`), the matrix
         itself otherwise."""
-        from dew.nn.host_memory import decoded_whole, fetched, on_host
+        from dew.nn.host_memory import decoded_whole, fetched
 
-        if isinstance(self.matrix, CodedRows):
-            return decoded_whole(self.matrix)
-        return fetched(self.matrix) if on_host(self.matrix) else self.matrix
+        return decoded_whole(self.matrix) if isinstance(self.matrix, CodedRows) else fetched(self.matrix)
 
     def _held_apart(self) -> bool:
         """Whether a read of some of its rows reads them where its matrix lies (`_held_rows`), which a product

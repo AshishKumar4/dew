@@ -422,9 +422,19 @@ def native_plan(variables: Variables, record: Mapping[str, object], step: int, *
     its task keeps by the step, and in its record the run's declaration `record`, whether `variables` are
     its average and why no family's layout writes its model where one was asked (`why`, the layout's
     reason): `ReleasedRun.of` reads `run`, `step`, `averaged` and `unstated`."""
+    import orbax.checkpoint as ocp
+
     from dew._records import json_value
+    from dew.batch import unboxed
+    from dew.checkpoints._packed import _stored, packed_fields
 
     task: dict[str, object] = {"run": json_value(record, "run"), "step": step, "averaged": averaged}
+    stored = _stored(unboxed(variables))
+    if fields := packed_fields(stored):
+        # The same named planes and logical depths as a step, even for
+        # two matrices with the same physical padding.
+        task["packed"] = fields
+        variables = ocp.tree.serialize_tree(stored)
     if why:
         task["unstated"] = why
     return ReleasePlan(Native(variables, records), envelope=Release(task=task))

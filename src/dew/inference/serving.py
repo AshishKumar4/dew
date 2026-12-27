@@ -1021,7 +1021,7 @@ class Server:
         packed = pack_projections(incoming, self._weight_groups, Members)
 
         def placed() -> tuple[Variables, Variables | None]:
-            held = reloaded(packed, self.variables, borrowed=borrowed)
+            held = reloaded(packed, self.variables, borrowed=borrowed, pooled=self.programs.pooled)
             return held, None if self.programs.apart is None else self.programs.apart.copied(held)
 
         (served, copied), _ = self.programs.agreed("reloaded weights", placed, lambda _: None)

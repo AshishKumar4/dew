@@ -284,9 +284,9 @@ def _refuse_reshaped(template, stored, where: str) -> None:
     # model-declared destination can assign a different logical size to it.
     def fits(path, shape):
         saved = tuple(held[path].shape)
-        if not rows.entries and saved == tuple(shape):
-            return True
         names = tuple(map(str, path))
+        if not rows.entries and tuple(shape) in (saved, written.held_shape(names, saved)):
+            return True
         return written.own_shape(names, saved) == rows.own_shape(names, shape)
 
     wrong = [f"{'/'.join(name)} {tuple(held[name].shape)} for {tuple(want.shape)}"

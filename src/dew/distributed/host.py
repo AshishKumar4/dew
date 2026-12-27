@@ -7,6 +7,7 @@ cross-host device_put between different device sets (dispatch.py:488-516).
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 from collections import defaultdict
@@ -24,24 +25,13 @@ from jax.tree_util import KeyPath
 from dew.batch import FROZEN, PathFilter, Variables, freeze
 from dew.distributed.pages import evict
 from dew.distributed.placement import Layout, Placement
+from dew.mesh import LogicalAxes
 from dew.nn.kernels.options import program
 from dew.nn.programs import on_host
+from dew.nn.sharding import Suffix, boxed, current_boxes
 
 
 def companion_mesh(accelerator: Mesh, devices=None) -> Mesh:
-    """Replace each accelerator coordinate by its process-local CPU partner (`_companion`): admitted once a
-    process for an `accelerator` mesh over its own CPUs, its probe a collective every process runs, and the
-    same mesh after (row 10794: a streamed start probed it three to four times, pricing and placing)."""
-    return _admitted(accelerator) if devices is None else _companion(accelerator, devices)
-
-
-@functools.cache
-def _admitted(accelerator: Mesh) -> Mesh:
-    """The companion of `accelerator` over this process's CPUs, admitted once (`companion_mesh`)."""
-    return _companion(accelerator, None)
-
-
-def _companion(accelerator: Mesh, devices) -> Mesh:
     """Replace each accelerator coordinate by its process-local CPU partner.
 
     CPU cardinality is launch-time JAX configuration, never changed here.
@@ -77,16 +67,19 @@ def _companion(accelerator: Mesh, devices) -> Mesh:
         chosen = sorted(local, key=lambda d: d.id)[:len(held)]
         partners.update(zip(sorted(held, key=lambda d: d.id), chosen, strict=True))
     devices = np.asarray([partners[d] for d in accelerator.devices.flat], dtype=object)
-    mesh = Mesh(devices.reshape(accelerator.devices.shape), accelerator.axis_names,
+    return Mesh(devices.reshape(accelerator.devices.shape), accelerator.axis_names,
                 axis_types=accelerator.axis_types)
-    # Opening a CPU client alone does not prove its distributed collectives
-    # are available. Exercise one scalar per device before allocating state.
+
+
+@functools.cache
+def admit_companion(mesh: Mesh) -> None:
+    """Run one collective per distributed CPU mesh, when placing a real host-owned state."""
+    if not mesh.is_multi_process:
+        return
     placement = NamedSharding(mesh, P(tuple(mesh.axis_names)))
     probe = jax.make_array_from_callback(
         (mesh.size,), placement, lambda _: np.ones((1,), np.int32), dtype=np.int32)
     try:
-        # Run now, whatever the caller traces (a trainer's state mesh first read inside its start's trace,
-        # row 9693: the probe's sum was a tracer, and `int` refused it).
         with on_host():
             total = program(jnp.sum)(probe)
         if int(total) != mesh.size:
@@ -95,7 +88,6 @@ def _companion(accelerator: Mesh, devices) -> Mesh:
         raise ValueError(
             "CPU transaction execution requires distributed CPU collectives; configure "
             "JAX_CPU_COLLECTIVES_IMPLEMENTATION=gloo (or MPI) before backend initialization") from error
-    return mesh
 
 
 type Leaf = jax.Array | np.ndarray | np.generic | HostSource
@@ -255,6 +247,8 @@ class HostPlacement:
     mesh: Mesh | None = None
     layout: Layout | None = None
     shardings: Variables | None = None
+    axes: Callable[[Variables], Mapping[Suffix, LogicalAxes]] | None = None
+    """Logical axes of the tree as placed, including a projection of its packed planes."""
 
     def projected(self, project: Callable[[Variables], Variables]) -> HostPlacement:
         """This placement of the tree `project` makes of the one it was resolved over (a run's model part,
@@ -306,8 +300,10 @@ class HostPlacement:
                     else leaf)
 
         shapes = jax.tree_util.tree_map_with_path(shaped, tree)
-        shardings = layout.shardings(mesh, shapes)
-        layout.check(shapes, shardings, mesh)
+        axes = self.axes(shapes) if self.axes is not None else None
+        with boxed({**current_boxes(), **axes}) if axes else contextlib.nullcontext():
+            shardings = layout.shardings(mesh, shapes)
+            layout.check(shapes, shardings, mesh)
         return shardings
 
 

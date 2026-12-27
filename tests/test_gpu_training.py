@@ -46,10 +46,8 @@ AT_RUN = "a training run's behavior on this GPU, its steps steering what it comp
 
 
 @attending("xla")
-@pytest.mark.generations("sm90", beside=True)
 def test_a_runs_training_reads_this_gpu(tmp_path_factory):
-    """Every training cell above on this GPU (`gpu_flow.run_cells`), each run as the suite runs a test
-    (`gpu_flow.isolated`), each one's failure kept and all raised together."""
+    """Training properties common to every GPU, each with its own data, cache and records."""
     in_own = isolated(tmp_path_factory)
 
     saved, handed, split, clocked, watched, untuned = (
@@ -66,9 +64,7 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
         plan.a_step_that_fails_on_its_first_run_states_the_room_outside_xla_s_pool)
     admitted = communicators.a_program_on_this_gpu_is_admitted_against_the_room_its_pool_left
     loaded = communicators.a_program_loaded_from_the_compilation_cache_is_admitted_from_its_kept_communicators
-    repeats, conv = (
-        trainer.a_cuda_lm_repeats_and_resumes_bit_exactly_with_deterministic_ops,
-        trainer.a_conv_model_trains_to_the_bit_again_after_another_run_measured_kernels_into_its_cache)
+    conv = trainer.a_conv_model_trains_to_the_bit_again_after_another_run_measured_kernels_into_its_cache
     run_cells([
         Cell("a step compiled ahead and saved runs on its GPU in the run's place",
              in_own(saved, "saved"), at_run=AT_RUN),
@@ -86,9 +82,7 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
              in_own(half, "half"), at_run=AT_RUN),
         Cell("a step that fails on its first run states the room outside XLA's pool",
              in_own(failed, "failed"), at_run=AT_RUN),
-        # The test's own grid of dtypes (`cells_of`), each cell in a directory of its own.
-        *(dataclasses.replace(cell, run=in_own(cell.run, f"repeats-{index}"), at_run=AT_RUN)
-          for index, cell in enumerate(cells_of(repeats))),
+        *_repeat_cells(in_own),
         Cell("a conv model trains to the bit again after another run measured kernels into its cache",
              in_own(conv, "conv"), at_run=AT_RUN),
         Cell("a 256-pixel diffusion run trains, saves, resumes and draws",
@@ -116,11 +110,30 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
         Cell("a staged commit holds two layers of host-resident moments at once",
              in_own(staging.a_staged_commit_holds_two_layers_of_host_resident_moments_at_once, "staged"),
              at_run=AT_RUN),
-        # A fast form is a fast kernel on sm90 alone: on sm80 the default route computes IEEE fp32.
-        Cell("the attention forms a run names reach its step",
-             in_own(option_witness.the_attention_forms_a_run_names_reach_its_step, "forms"),
-             generation="sm90", at_run=AT_RUN),
     ])
+
+
+def _repeat_cells(in_own):
+    repeats = trainer.a_cuda_lm_repeats_and_resumes_bit_exactly_with_deterministic_ops
+    return [dataclasses.replace(cell, run=in_own(cell.run, f"repeats-{index}"), at_run=AT_RUN)
+            for index, cell in enumerate(cells_of(repeats))]
+
+
+@attending("xla")
+@pytest.mark.mesh(devices=2)
+@pytest.mark.compiles_at_run(reason=AT_RUN)
+def test_two_gpus_repeat_and_resume_the_same_training_state(tmp_path_factory):
+    """The same fp32 and bf16 transactions across devices, including the optimizer and restored cursor."""
+    run_cells(_repeat_cells(isolated(tmp_path_factory)))
+
+
+@pytest.mark.generations("sm90")
+@pytest.mark.compiles_at_run(reason=AT_RUN)
+def test_the_attention_forms_a_run_names_reach_its_step(tmp_path):
+    """Hopper distinguishes the two attention forms on the default route."""
+    run_cells([Cell("the attention forms a run names reach its step",
+                    lambda: option_witness.the_attention_forms_a_run_names_reach_its_step(tmp_path),
+                    generation="sm90", at_run=AT_RUN)])
 
 
 @kernel_matrix.on_its_gpus("narrow_copies")

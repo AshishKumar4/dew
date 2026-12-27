@@ -760,7 +760,8 @@ def held_banks(objective, held: Variables | None, placement=None, *, shared: boo
     return banked_frozen(objective, held, stack, held_release(held) if shared else None, nested=True)
 
 
-def held_initializer(objective, placement=None, *, shared: bool = False, tables: HeldRows = NO_TABLES):
+def held_initializer(objective, resolved, placement=None, *, shared: bool = False,
+                     tables: HeldRows = NO_TABLES):
     """`objective`'s initializer (`Objective.initializer`, a subclass's own among them), its held operands
     (`variables`, the held tree `initializer_of` binds) as `held_banks` lays the objective's held tree out
     (`shared` its), and the positions among its leaves of the banks it stacked, which nothing else holds:
@@ -772,9 +773,9 @@ def held_initializer(objective, placement=None, *, shared: bool = False, tables:
     one laid out otherwise than the objective's, is the objective's as it is (row 19831: a subclass's own
     initializer was rebuilt as the base's, which `Trainer.initial_state` honors)."""
     stacked: set[int] = set()
-    resolved, held = objective.initializer, objective.held_variables()
     bound = resolved.keywords.get("variables")
-    if bound is None or jax.tree.structure(bound) != jax.tree.structure(held_traced(held)):
+    if bound is None or jax.tree.structure(bound) != jax.tree.structure(
+            held_traced(objective.held_variables())):
         return resolved, frozenset()
     operands = held_untraced(bound)
     if tables.entries:
