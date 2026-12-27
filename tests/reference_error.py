@@ -548,6 +548,7 @@ def assert_rows_near(actual, expected, label: str, *, scaled: float) -> None:
     max(1, its source row's magnitude), within `scaled`, so a small row is held to its own magnitude."""
     actual, expected = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
     assert actual.shape == expected.shape, (label, actual.shape, expected.shape)
+    assert actual.size > 0, (label, actual.shape)
     columns = tuple(range(1, actual.ndim))
     finite = np.all(np.isfinite(actual) & np.isfinite(expected), axis=columns)
     assert np.all(finite), (label, "nonfinite rows", np.flatnonzero(~finite))
