@@ -110,16 +110,15 @@ def _run_passes() -> dict[str, Option]:
 
 
 def rime_passes_disabled() -> str | None:
-    """The Rime XLA:GPU pass(es) the current compile context disables, or None: both `RIME_REWRITER_PASS`
-    where a block open here compiles as XLA writes it (`compiled_with(without_pass(..., RIME_REWRITER_PASS))`,
-    a reference arm's), else `RIME_FUSION_PASS` alone on any explicit `xla` kernel choice so explicit
-    `rime.*` composites stay active (`RIME_COMPOSITE_PASS`)."""
+    """The Rime XLA:GPU pass(es) the current compile context disables, or None: any Rime pass
+    excluded by `compiled_with` (`RIME_FUSION_PASS`, `RIME_COMPOSITE_PASS`, or both), plus
+    `RIME_FUSION_PASS` on any explicit `xla` kernel choice so explicit `rime.*` composites stay
+    active (`RIME_COMPOSITE_PASS`)."""
     disabled = set(str(compiler_options().get(DISABLED_PASSES, "")).split(","))
-    if {RIME_FUSION_PASS, RIME_COMPOSITE_PASS} <= disabled:
-        return RIME_REWRITER_PASS
-    if any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
-        return RIME_FUSION_PASS
-    return None
+    passes = [name for name in (RIME_FUSION_PASS, RIME_COMPOSITE_PASS) if name in disabled]
+    if RIME_FUSION_PASS not in passes and any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
+        passes.insert(0, RIME_FUSION_PASS)
+    return ",".join(passes) if passes else None
 
 
 def compiler_options() -> dict[str, Option]:
@@ -510,6 +509,7 @@ class Compiling:
     attempt: Future
     offline: bool
     policy: tuple
+    options_key: str = ""
     taken: threading.Event = dataclasses.field(default_factory=threading.Event, compare=False)
     refused: tuple | None = None
     """The launches refused as its trace traced (`refusals.refusal_snapshot`), a Dew program's; None for
@@ -549,10 +549,12 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
     offline = compiling.offline(compiling.devices_of(lowered) or ())
     policy = compiler_policy(compiling.overrides(lowered, None))
+    options_key = compiling.option_key(lowered, None)
     if (ahead := taken(lowered, program.options if isinstance(program, OuterProgram) else None)) is not None:
         attempt.set_running_or_notify_cancel()
         attempt.set_result(compiling.Attempt(ahead()))
-        return Compiling(program, abstract, lowered, attempt, offline, policy, refused=refused, reads=reads)
+        return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
+                         refused=refused, reads=reads)
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
 
@@ -582,7 +584,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     thread = threading.Thread(target=attempted, name="dew-compile-ahead", daemon=True)
     withdraw = finish_at_exit(thread, said)
     thread.start()
-    return Compiling(program, abstract, lowered, attempt, offline, policy, refused=refused, reads=reads)
+    return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
+                     refused=refused, reads=reads)
 
 
 _ATTEMPTING: contextvars.ContextVar[Compiling | None] = _cache.untraced(
@@ -731,6 +734,22 @@ type Relowered = list[tuple[jax.stages.Wrapped, jax.stages.Lowered, tuple, Facts
 """The relowerings a spill made of a call (`OuterProgram.compiled`'s), each with the jit it traced by, the
 launches refused when it traced (`refusals.refusal_snapshot`) and the facts its trace read
 (`_facts.recording`)."""
+
+def _carried_context() -> Callable[[], contextlib.AbstractContextManager[None]]:
+    """Capture JAX/Flax traced states (`_cache.carried`) together with active `compiled_with`
+    options so `compiled_together`/`compiled_passes` compile, relower, and fingerprint each staged
+    call under the pass exclusions active when it was staged."""
+    carried, scoped = _cache.carried(), _COMPILED_WITH.get()
+    if not scoped:
+        return carried
+
+    @contextlib.contextmanager
+    def enter() -> Iterator[None]:
+        with carried(), _records.scoped(_COMPILED_WITH, scoped):
+            yield
+
+    return enter
+
 
 @dataclasses.dataclass
 class _Lowering:
@@ -1278,7 +1297,7 @@ class OuterProgram:
         if (together := _TOGETHER.get()) is not None:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
             shapes = _Shapes(abstract)
-            enter = _cache.carried()
+            enter = _carried_context()
             outputs, pending, joined = self._together(together, (shapes, snapshot), args, kwargs, enter)
             values = shapes_of(outputs)
             if (requested := _REQUESTED.get()) is not None:
@@ -1687,6 +1706,7 @@ class OuterProgram:
         first = None
         if (begun is not None and begun.offline == compiling.offline(compiling.devices_of(lowered) or ())
                 and begun.policy == compiler_policy(compiling.overrides(begun.lowered, None))
+                and begun.options_key == compiling.option_key(lowered, None)
                 and (lowered is begun.lowered or compiling.CompiledOnce.key(begun.lowered, None)
                      == compiling.CompiledOnce.key(lowered, None))):
             first = begun.attempt.result()
@@ -1853,8 +1873,14 @@ class OuterProgram:
                 self.execution_context(), jax.sharding.get_mesh()), dynamic, named
 
     def execution_context(self) -> tuple:
-        """JAX keys its effort levels on a jit, but leaves them out of its trace context."""
-        return jax_config.trace_context(), compiler_policy(self.options)
+        """JAX keys its effort levels on a jit, but leaves them out of its trace context, and ambient
+        `compiled_with` Rime pass exclusions live in a Python ContextVar. Keep the default (no active
+        ambient pass exclusion) canonicalized to the 2-tuple so default keys stay unchanged."""
+        policy = compiler_policy(self.options)
+        disabled = rime_passes_disabled()
+        if disabled is None:
+            return jax_config.trace_context(), policy
+        return jax_config.trace_context(), policy, disabled
 
 
 def _given_tuple(given) -> tuple:
