@@ -1394,7 +1394,8 @@ def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen)
         objective = DistillationObjective(LMObjective(model, 7), LMObjective(model, 7, variables=donor))
         nested = dataclasses.replace(layout, host_parameters=("/".join(("teacher", *table)),))
         mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
-        trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh, advanced=TrainerAdvanced(layout=nested))
+        trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
+                          advanced=TrainerAdvanced(layout=nested))
         placed_tree = trainer.place()[0].variables
         held_split(placed_tree["teacher"], table, 130, np.asarray(value(variables)))
         assert objective.student_variables(placed_tree)["params"]["embed_tokens"]["embedding"].shape[0] == 129
