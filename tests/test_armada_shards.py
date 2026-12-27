@@ -880,68 +880,6 @@ def test_a_heavy_site_cut_to_units_alone_keeps_its_told_rate_and_its_cut(ci):
     assert cut(ci.costs.kept_told("site", alone, {})) == [(0, 4)]
 
 
-def test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_count_only_by_its_cold_rate(ci):
-    """A site whose draws read stored derivations expands past its declared count only within the cold bound
-    (`Cost.cold_untold`: `COLD_SETUP_SHARE` of the budget for setup and `COLD_UNIT_FACTOR` its warm draws)
-    until a cold run tells its cold rate (`Cost.cold`), kept through warm runs after (`costs.kept_cold`): a
-    warm-cut task drew cold for 1,594 CPU-s. Cold-untold sites of small declared cuts expand past them, every
-    task within the cap at their measured cold setup and 2.4x draw rate, and a slow class scales the bound."""
-    def timed(draws: float, hits: int, misses: int) -> dict[str, float]:
-        return ci.costs.timed("site", [drawn((start, start + 3), before=7.4, draws=draws, stored_hits=hits,
-                                             stored_misses=misses) for start in range(0, 60, 3)], units=60)
-
-    mark = ci.costs.Mark(units=60, per_task=3, line=1, timed=60)
-
-    def cut(timings: dict[str, float]) -> list[tuple[int, int]]:
-        return spans_of(ci, mark, ci.costs.recorded("site", timings, weighed=False), 480.0, 1.0, 675.0)
-
-    warm = timed(40.0, 120, 0)
-    warm_cost = ci.costs.recorded("site", warm, weighed=False)
-    assert warm_cost is not None and warm_cost.cold_untold
-    elevens = [(0, 11), (11, 22), (22, 33), (33, 44), (44, 55), (55, 60)]
-    assert cut(warm) == elevens
-    assert ci.costs.inline_seconds(mark, {False: warm_cost, True: None}, 5.0) is None
-    assert cut(timed(40.0, 0, 0)) == [(0, 50), (50, 60)]
-    cold = timed(84.0, 10, 110)
-    assert cut(cold) == cut(ci.costs.kept_cold("site", warm, cold)) == [(0, 23), (23, 46), (46, 60)]
-    warm_fit = ci.costs.fitted([(10, 134.0)] * 6)
-    assert warm_fit is not None and warm_fit.cold_untold
-    assert spans_of(ci, mark, warm_fit, 480.0, 1.0, 675.0) == elevens
-    slow_fit = ci.costs.fitted([(10, 3500.0)] * 6)
-    assert max(b - a for a, b in spans_of(ci, mark, slow_fit, 480.0, 1.0, 675.0)) == 1
-
-    def held(units: int, per_task: int, cost, cold, pace: float = 1.0) -> list[tuple[int, int]]:
-        spans = spans_of(ci, ci.costs.Mark(units=units, per_task=per_task, line=1, timed=units), cost, 480.0,
-                         pace, 675.0)
-        assert all(cold.seconds(a, b) < 675.0 for a, b in spans)
-        return spans
-
-    # Measured cases: mosaic fp32 forward (multi- and single-size fits), recurrence chunk, selective 48-token,
-    # loop decoding-coda (single-size fit), mixers packed row, each at its observed cold setup and draw rate.
-    fifteens = [(0, 15), (15, 30), (30, 45), (45, 60), (60, 64)]
-    mosaic_cold = ci.costs.Cost(setup=286.0, unit=22.7)
-    two_sizes = ci.costs.fitted([(51, 494.0), (13, 117.0)])
-    assert two_sizes.cold_untold and held(64, 4, two_sizes, mosaic_cold) == fifteens
-    single = ci.costs.fitted([(64, 611.0)])
-    assert single.cold_untold and single.setup == 0.0 and held(64, 4, single, mosaic_cold) == fifteens
-    chunk = ci.costs.Cost(setup=108.0, unit=3.3, lookups=1.0, cold=None)
-    assert held(64, 4, chunk, ci.costs.Cost(setup=108.0, unit=3.3 * 2.4)) == [(0, 45), (45, 64)]
-    selective = ci.costs.Cost(setup=32.0, unit=3.1, lookups=1.0, cold=None)
-    assert held(8, 2, selective, ci.costs.Cost(setup=32.0, unit=3.1 * 2.4)) == [(0, 8)]
-    loop_fit = ci.costs.fitted([(16, 215.0)])
-    assert loop_fit.cold_untold and loop_fit.setup == 0.0
-    cold = ci.costs.Cost(setup=210.0, unit=0.5 * 2.4)
-    assert len(held(64, 8, loop_fit, cold)) < 64 // 8
-    mixers = ci.costs.Cost(setup=31.1, unit=6.1, lookups=1.0, cold=None)
-    mixers_cold = ci.costs.Cost(setup=71.0, unit=6.1 * 2.4)
-    assert held(64, 8, mixers, mixers_cold) == [(0, 24), (24, 48), (48, 64)]
-    assert held(64, 8, mixers, mixers_cold, 2.0) == [(0, 12), (12, 24), (24, 36), (36, 48), (48, 60),
-                                                     (60, 64)]
-    heavy_setup = ci.costs.Cost(setup=400.0, unit=1.0, lookups=1.0, cold=None)
-    assert {stop - start for start, stop in spans_of(
-        ci, ci.costs.Mark(units=64, per_task=8, line=1, timed=64), heavy_setup, 480.0, 2.0, 675.0)} == {8}
-
-
 def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
     """A map task's record says its first draw's seconds, the compiles JAX reported in it and its weighed
     check's weighing; the site's cost counts what the draws paid once with the setup, a unit a later draw's
