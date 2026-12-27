@@ -277,6 +277,8 @@ def test_check_1_refuses_a_draw_its_seed_does_not_fix_and_an_arm_of_more_than_it
     for candidate, recorded in ((corrupted, finite), (finite, corrupted)):
         with pytest.raises(AssertionError):
             assert_rows_near(candidate, recorded, "a nonfinite later row", scaled=0.0)
+    with pytest.raises(AssertionError):
+        assert_rows_near(finite[:0], finite[:0], "no response rows", scaled=0.0)
 
 
 

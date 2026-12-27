@@ -96,12 +96,14 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
     unchecked), its needs filed after the one before it."""
     from collections import Counter
 
-    from truths_ahead import admitted_needs, compiled_memory
+    from truths_ahead import SITE
 
+    from dew.telemetry.instrumentation import CompiledMemory
+    from dew.telemetry.room import admission
     from dew.training.ahead import AheadPrograms
 
     def accounting(programs):
-        return Counter(tuple(sorted(program.items())) for program in programs)
+        return Counter((p["label"], p["resident"], p["beside"], p["temporaries"]) for p in programs)
 
     topology = node_topology(store / "topology.bin")
     monkeypatch.setenv(model_flows.TOPOLOGY, str(topology))
@@ -130,13 +132,18 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
         programs = json.loads((kept / model_flows.NEED).read_text())["programs"]
         # Rebuild the allocator inputs from the saved executables and
         # truth records, preserving duplicate programs without imposing an order.
-        arms = [{**program.memory._asdict(), "label": f"{flow.name}: {name}"}
+        arms = [(f"{flow.name}: {name}", program.memory)
                 for arm in ("dew", "reference")
                 for name, program in AheadPrograms.load(kept / f"{arm}.programs").programs.items()
                 if program.memory is not None]
-        truths = compiled_memory(kept / "truths")
-        assert arms and truths
-        assert accounting(programs) == accounting(admitted_needs(arms, truths))
+        held = max(memory.argument for _, memory in arms)
+        expected = Counter((label, *admission(memory)) for label, memory in arms)
+        [site] = (kept / "truths").glob(f"*/{SITE}")
+        truth = json.loads(site.read_text())
+        assert truth["memory"]
+        expected.update((f"{truth['label']}: {name}", *admission(CompiledMemory(**memory), held))
+                        for name, memory in truth["memory"].items())
+        assert accounting(programs) == expected
         stated.extend(programs)
     assert accounting(filed["programs"]) == accounting(stated)
 
