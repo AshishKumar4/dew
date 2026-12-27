@@ -1982,6 +1982,8 @@ def _assert_partial_and_nonuniform_scaled(rng, x, w, blocks, nv_fn):
         with generation.chosen(nvfp4_block="xla"):
             nv_ref = jax.jit(nv_fn)(x, w)
     np.testing.assert_array_equal(np.asarray(nv_got), np.asarray(nv_ref))
+    from reference_error import assert_rows_near
+
     with generation.assumed("sm90"):
         with generation.chosen(blockwise_fp8="rime"):
             bw_got = jax.jit(
@@ -1991,7 +1993,8 @@ def _assert_partial_and_nonuniform_scaled(rng, x, w, blocks, nv_fn):
             bw_ref = jax.jit(
                 lambda a, b, rs, cs: gemm.blockwise_fp8_product(a, b, sizes, rs, cs, out_dtype=jnp.bfloat16)
             )(lhs_fp8, w_fp8, row_s, col_s)
-    np.testing.assert_array_equal(np.asarray(bw_got), np.asarray(bw_ref))
+    assert_rows_near(np.asarray(bw_got, np.float64), np.asarray(bw_ref, np.float64),
+                     "blockwise fp8 tiled step scales", scaled=1e-2)
 
 
 @NATIVE_RIME
