@@ -12,9 +12,7 @@ route is chosen."""
 
 import dataclasses
 import functools
-import inspect
 import math
-import types
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -188,47 +186,6 @@ def is_dynamic_capture(const) -> bool:
             or (isinstance(const, np.ndarray) and const.ndim > 0))
 
 
-def has_dynamic_capture(target) -> bool:
-    """Fast recursive check for any dynamic/device/non-scalar array captured by `target` (closures,
-    defaults, partials, methods, or callable instances), avoiding tracing hooks that capture none."""
-    seen: set[int] = set()
-    stack: list[object] = [target]
-    while stack:
-        cur = stack.pop()
-        if cur is None or isinstance(cur, bool | int | float | str | bytes | type):
-            continue
-        if is_dynamic_capture(cur):
-            return True
-        oid = id(cur)
-        if oid in seen:
-            continue
-        seen.add(oid)
-        if isinstance(cur, functools.partial):
-            stack.append(cur.func)
-            stack.extend(cur.args)
-            if cur.keywords:
-                stack.extend(cur.keywords.values())
-        elif isinstance(cur, types.FunctionType):
-            stack.extend(inspect.getclosurevars(cur).nonlocals.values())
-            if cur.__defaults__:
-                stack.extend(cur.__defaults__)
-            if cur.__kwdefaults__:
-                stack.extend(cur.__kwdefaults__.values())
-        elif isinstance(cur, types.MethodType):
-            stack.append(cur.__func__)
-            stack.append(cur.__self__)
-        elif isinstance(cur, tuple | list | set | frozenset):
-            stack.extend(cur)
-        elif isinstance(cur, dict):
-            stack.extend(cur.values())
-        elif dataclasses.is_dataclass(cur):
-            stack.extend(getattr(cur, field.name) for field in dataclasses.fields(cur))
-        elif (callable(cur) and not isinstance(cur, types.BuiltinFunctionType)
-              and any("__dict__" in base.__dict__ for base in inspect.getmro(type(cur)))):
-            stack.extend(vars(cur).values())
-    return False
-
-
 def static_const_key(consts: Sequence) -> tuple[tuple[tuple[str, object], ...] | None, str | None]:
     """Hashable cache key for host-scalar jaxpr constants, refusing dynamic/non-numeric constants."""
     key: list[tuple[str, object]] = []
@@ -343,7 +300,9 @@ def lift_captures(
     primal_ids = {id(c) for _, c in primal_slots}
     extra_jvp_dyn = bool(jvp_dyn) and any(id(c) not in primal_ids for c in jvp_dyn)
     if not extra_jvp_dyn:
-        static_list = list(closed.consts)
+        static_list: list[object] = [
+            c[()] if isinstance(c, np.ndarray) and c.ndim == 0 else c for c in closed.consts
+        ]
         captured_slots = tuple((i, tuple(c.shape)) for i, c in primal_slots)
         for i, _ in primal_slots:
             static_list[i] = None
@@ -544,7 +503,8 @@ def _constant(builder, value) -> int:
     number of any width or a predicate; never reads a device array back to host."""
     if is_dynamic_capture(value):
         raise Untranslatable(
-            "a hook captures a dynamic, device, or non-scalar array operand, which no constant holds")
+            f"a hook captures a {type(value).__name__} of shape {value.shape}, "
+            "which no static constant or mapped side holds")
     values = np.unique(np.asarray(value))
     if values.size != 1:
         raise Untranslatable("a constant array of several values, which an element's program does not hold")
@@ -675,7 +635,11 @@ def _converted(builder, value: int, source, target) -> int:
     if _unsigned(source) and jnp.issubdtype(target, jnp.floating):
         return _narrowed(builder, builder.convert("to_f32", value), target)
     if jnp.issubdtype(source, jnp.floating) and _unsigned(target):
-        return _narrowed(builder, builder.convert("to_u32", value), target)
+        converted = builder.convert("to_u32", value)
+        if target.itemsize >= 4:
+            return converted
+        limit = builder.integer((1 << 8 * target.itemsize) - 1)
+        return builder.select(builder.binary("lt", converted, limit), converted, limit)
     if not (jnp.issubdtype(source, jnp.floating) and jnp.issubdtype(target, jnp.floating)):
         raise Untranslatable(f"a conversion from {source} to {target}, which no element program holds")
     if target.itemsize >= 4:

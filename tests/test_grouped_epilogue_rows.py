@@ -34,6 +34,13 @@ def test_a_scaled_grouped_products_whole_output_epilogue_runs_on_its_sums():
         route)
 
 
+_GLOBAL_STATE: dict[str, jax.Array] = {}
+
+
+def _global_closed_epilogue(acc):
+    return acc + _GLOBAL_STATE["bias"]
+
+
 def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d2h():
     """Uint8 side arithmetic narrows after every operation so 255 + uint8(1) wraps to 0 (matching JAX/XLA),
     and concrete closed-over device arrays lift to typed Rime side operands without D2H copies."""
@@ -75,6 +82,31 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
     ref_u8 = u8_epilogue(jax.lax.dot_general(
         lhs, rhs, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32), sentinels)
     np.testing.assert_array_equal(np.asarray(got_u8), np.asarray(ref_u8))
+
+    # 1b. Float -> narrow unsigned conversion saturates like XLA fptoui.sat (300.7 -> 255, -3.0 -> 0,
+    # NaN -> 0) rather than wrapping modulo 256.
+    def f32_to_u8_epilogue(acc):
+        return acc.astype(jnp.uint8).astype(jnp.float32)
+
+    sat_prog = rime_hooks.program(f32_to_u8_epilogue, 1, (), ("rows", "columns"), jnp.float32,
+                                  (jnp.float32,), tile=(rows, width))
+    sat_probe = jnp.full((rows, width), 123.9, jnp.float32)
+    sat_probe = sat_probe.at[:, 0].set(300.7).at[:, 1].set(-3.0).at[:, 2].set(jnp.nan).at[:, 3].set(255.0)
+    (eval_sat,) = rime_hooks.apply(
+        sat_prog.text, [sat_probe], [],
+        rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
+        cols=jnp.arange(width, dtype=jnp.int32)[None, :])
+    np.testing.assert_array_equal(np.asarray(eval_sat), np.asarray(f32_to_u8_epilogue(sat_probe)))
+    sat_lhs = jnp.full((rows, depth), 2.5, jnp.bfloat16).at[0].set(-1.0)
+    sat_rhs = jnp.full((depth, width), 2.0, jnp.bfloat16)
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+        got_sat = jax.jit(lambda a, b: gemm.gemm(
+            a, b, epilogue=Hook(f32_to_u8_epilogue), out_dtype=jnp.float32,
+            precision=jax.lax.Precision.DEFAULT))(sat_lhs, sat_rhs)
+    assert any(r.choice == generation.Choice.GROUPED_MATMUL and r.kernel == "rime" for r in routes), routes
+    ref_sat = f32_to_u8_epilogue(jax.lax.dot_general(
+        sat_lhs, sat_rhs, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))
+    np.testing.assert_array_equal(np.asarray(got_sat), np.asarray(ref_sat))
 
     # 2. Closed-over concrete device arrays (vector bias + scalar gain) lift to typed side operands
     # without copying to host under transfer_guard("disallow"), and differentiate cleanly w.r.t. (lhs, rhs).
@@ -135,6 +167,22 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
     assert_rows_near(t_got[0], t_ref[0], "traced silu d_lhs", scaled=1e-2)
     assert_rows_near(t_got[1], t_ref[1], "traced silu d_rhs", scaled=1e-2)
     assert_rows_near(t_got[2][None], t_ref[2][None], "traced silu d_gain", scaled=1e-5)
+
+    # 4. Module-level global concrete array lifts via the trace alone (no heuristic closure walker).
+    _GLOBAL_STATE["bias"] = closed_bias
+    try:
+        with (jax.transfer_guard_device_to_host("disallow"), generation.assumed("sm100"),
+              generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+            got_global = gemm.gemm(lhs, rhs, epilogue=Hook(_global_closed_epilogue),
+                                   out_dtype=jnp.bfloat16, precision=jax.lax.Precision.DEFAULT)
+        assert any(
+            r.choice == generation.Choice.GROUPED_MATMUL and r.kernel == "rime" for r in routes), routes
+        ref_global = (jax.lax.dot_general(
+            lhs, rhs, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32) + closed_bias).astype(
+                jnp.bfloat16)
+        np.testing.assert_array_equal(np.asarray(got_global, np.float32), np.asarray(ref_global, np.float32))
+    finally:
+        _GLOBAL_STATE.clear()
 
 
 

@@ -158,6 +158,7 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
     import dataclasses
 
     from dew._rime import hooks as rime_hooks
+    from dew.nn.kernels import tuning
     from dew.nn.kernels._gemm.hooks import (
         ColumnLocal,
         Formed,
@@ -167,7 +168,7 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
         StatedPrologue,
     )
 
-    if fn is None or isinstance(fn, Parted | Formed | Residualized):
+    if fn is None or isinstance(fn, Parted | Formed | Residualized | tuning.Prepared):
         return fn, arrays, axes_of
     if isinstance(fn, ColumnLocal):
         inner = fn.hook
@@ -175,8 +176,6 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
         inner = fn.fn
     else:
         inner = fn
-    if not rime_hooks.has_dynamic_capture(inner):
-        return fn, arrays, axes_of
     in_avals = [jax.ShapeDtypeStruct(tile_shape, jnp.dtype(tile_dtype))] * lanes
     in_avals.extend(_side_avals(arrays, axes_of, tile_shape[0]))
     lifted = rime_hooks.lift_captures(inner, in_avals, tile_axes=LAUNCH_AXES[hook])

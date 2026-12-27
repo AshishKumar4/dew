@@ -219,7 +219,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
              'dense': group_sizes is None and layer is None}
     groups_read = not banks_shared(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
     rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
-    rows_n, depth_n = lhs.shape
+    rows_n = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
+    depth_n = lhs.shape[1]
     width_n = rhs.shape[-2] if transpose_rhs else rhs.shape[-1]
     before, prologue_arrays, prologue_axes = hook_sides.lift_captured(
         before, prologue_arrays, prologue_axes, 'prologue', (rows_n, depth_n), 1, read)
