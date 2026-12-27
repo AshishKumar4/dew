@@ -15,11 +15,15 @@ import jax.numpy as jnp
 import numpy as np
 from etils import epath
 
-from dew.batch import Variables
+from dew.batch import Path, Variables
 
 if TYPE_CHECKING:
     from dew.inference.tasks import SavedRun
+    from dew.lora import AdapterRecord
     from dew.registry import ModelConfig
+
+type _Factors = tuple[jax.Array, jax.Array, float]
+type _Branches = list[tuple[int, str | None, AdapterRecord, dict[Path, _Factors]]]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -27,7 +31,7 @@ class Averaged:
     """The fp32 mean of runs' weights (`averaged`).
 
     `variables` is the tree their model applies with, its frozen leaves back in `params`; `model` the
-    first run's model record with any LoRA adapter merged away, which builds the model the mean applies
+    first run's model record with linear LoRA updates merged, which builds the model the mean applies
     to: the runs' fields that say what it computes are one (`registry.computing_differences`), and the
     ones that say how it runs or trains (`dew._records.RUNS`: remat, dropout, dtype, kernels), in which
     runs on other devices differ, are the first run's; and `runs` each run's directory, step and whether
@@ -74,16 +78,18 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     mean rounds it where a device may flush it, and assembles its leaves as the first run's are
     placed: a pool averages runs no one process holds whole. An integer or boolean leaf must agree
     across the runs, including the codes of a ternary projection. Its scales average in place, keeping
-    the per-token int8 input quantization."""
+    the per-token int8 input quantization. Its LoRA updates remain linear in the original input, so
+    their mean is a single adapter beside the projection (`_with_branches`)."""
     if len(runs) < 2:
         raise ValueError(f"an average is of two or more runs, got {len(runs)}")
     from dew._coordination import agreed, from_every_process
     from dew.distributed.host import place_leaf
 
     means: list = []
+    branches: _Branches = []
     structure, firsts, model, read = None, [], None, []
     for count, run in enumerate(runs, start=1):
-        tree, base, entry = _effective_weights(run, ema, mesh, layout)
+        tree, base, entry = _effective_weights(run, ema, mesh, layout, branches)
         if model is None:
             model = base
         else:
@@ -126,7 +132,43 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     assert structure is not None and model is not None
     placed = [held if sharding is None else place_leaf(held, sharding)
               for held, sharding in zip(means, firsts, strict=True)]
-    return Averaged(jax.tree.unflatten(structure, placed), model, tuple(read))
+    mean = Averaged(jax.tree.unflatten(structure, placed), model, tuple(read))
+    return _with_branches(mean, branches) if branches else mean
+
+
+def _with_branches(mean: Averaged, branches: _Branches) -> Averaged:
+    """Concatenate ranks so the output is the sum of the individual low-rank products.
+    Count every run in the divisor, including those with no adapter at this site."""
+    from flax.traverse_util import unflatten_dict
+
+    from dew.batch import merge
+    from dew.lora import FACTORS, AdapterRecord, Target
+    from dew.nn.host_memory import fetched, placed_like
+
+    at, scope, _, _ = branches[0]
+    sites, layouts = {}, {}
+    for index, part, adapter, packed in branches:
+        if (index, part) != (at, scope):
+            raise NotOneModel("the runs apply their packed adapters to different model layers")
+        for path, factors in packed.items():
+            sites.setdefault(path, []).append(factors)
+            site = "/".join(path)
+            if site in adapter.layouts:
+                layouts.setdefault(site, adapter.layouts[site])
+    targets, leaves = {}, {}
+    for path, factors in sites.items():
+        left, right, scales = zip(*factors, strict=True)
+        a = placed_like(left[0], jnp.concatenate(fetched(left), axis=-1))
+        weighted = [value * (scale / len(mean.runs))
+                    for value, scale in zip(fetched(right), scales, strict=True)]
+        b = placed_like(right[0], jnp.concatenate(weighted, axis=0))
+        targets["/".join(path)] = Target(a.shape[-1], float(a.shape[-1]))
+        prefix = path if scope is None else (path[0], scope, *path[1:])
+        leaves.update({(*prefix, name): value for name, value in zip(FACTORS, (a, b), strict=True)})
+    wrappers = list(mean.model.wrappers)
+    wrappers.insert(at, AdapterRecord(targets, rslora=False, dropout=0.0, layouts=layouts))
+    model = dataclasses.replace(mean.model, wrappers=tuple(wrappers))
+    return dataclasses.replace(mean, model=model, variables=merge(mean.variables, unflatten_dict(leaves)))
 
 
 def _refuse_another(model: ModelConfig, base: ModelConfig, directory: str, first: str) -> None:
@@ -224,7 +266,7 @@ def _mean_of(mean, taken, count: int, directory: str, first: str):
     return dataclasses.replace(mean, shards=shards)
 
 
-def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
+def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout, branches: _Branches
                        ) -> tuple[Variables, ModelConfig, tuple[str, int, bool]]:
     """The pinned run's model tree as `averaged_pinned` takes it, its model record with any adapter
     merged away, and its directory, step and average read: the adapter's factors merged where the
@@ -249,7 +291,9 @@ def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
         name = objective._recorded_part
         own = tree if name is None else part(tree, name)
         own = jax.tree.map(_value, own, is_leaf=_encoded)
-        merged = Adapter.recorded(config.build(), own, adapter).merge(own)
+        merged, packed = Adapter.recorded(config.build(), own, adapter)._merged_weights(own)
+        if packed:
+            branches.append((config.wrappers.index(adapter), name, adapter, packed))
         if name is None:
             tree = merged
         else:

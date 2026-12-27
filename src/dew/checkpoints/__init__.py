@@ -92,7 +92,14 @@ from dew.checkpoints._legacy import (
     migrated_fields,
     migration,
 )
-from dew.checkpoints._packed import _stored, _stored_template, _unstored, check_packed, typed_tree
+from dew.checkpoints._packed import (
+    _stored,
+    _stored_template,
+    _unstored,
+    check_packed,
+    digest_records,
+    typed_tree,
+)
 from dew.checkpoints._payloads import (
     _NEEDS,
     MODEL,
@@ -1684,9 +1691,7 @@ class Checkpoints:
                     item=stored, restore_args=restore_args, partial_restore=not whole))
                 if whole:
                     tables = HeldRows.read().under((name,))
-                    # A caller may name a record's fields in a mapping. Its digest uses the
-                    # stored containers' paths and field order, independent of the request.
-                    original = ocp.tree.from_flat_dict(ocp.tree.to_flat_dict(tree), target=written)
+                    original = tree if template is None else digest_records(tree, written)
                     direct = template is None or on_host or not tables.entries
                     recorded = tables.source if direct and tables.source is not None else tables
                     found = _digest(original, recorded)
