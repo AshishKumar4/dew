@@ -331,6 +331,16 @@ def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
             backward = phases["backward"]
             assert backward["spans"] and backward["ids"] and backward["rotary_dim"] == 64
             assert backward["query_rope"] and backward["key_rope"]
+    if target == "sm90":
+        # Relocatable PTX assembly drops the warpgroup register handoff. Only the
+        # executable can tell us if the actual packed step still fits in registers.
+        from kernel_compile import lowered_for
+
+        from dew.nn.kernels import assembled
+
+        program = lowered_for(packed, args, target).compile()
+        kernels = [b for b in assembled.binaries(program) if b.kernel.startswith("rime_s4_attn_bwd_")]
+        assert kernels and all(b.frame == 0 for b in kernels), kernels
 
 
 def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_call_is_routed():

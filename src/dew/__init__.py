@@ -7,13 +7,13 @@ training layer, with no modality, encoder or tracker backend. Importing
 decoders and datasets load what they need when they are built.
 
 `import dew` does set XLA flags, before anything it imports loads jaxlib, so
-they hold for every XLA runtime the process loads (`dew._devices.flags_hold`):
-two everywhere but a TPU's.
+they hold for every XLA runtime the process loads (`dew._devices.flags_hold`).
 `--xla_allow_excess_precision=false` makes XLA round values declared in a
 narrow dtype such as bf16 where the program rounds them,
 `--xla_cpu_experimental_ynn_fusion_type=-individual_dot` sums a CPU's single
-dot products with XLA's own dot, not YNNPACK's, which rounds them further
-from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). Dew leaves a
+dot products with XLA's own dot for better accuracy.
+`--xla_gpu_enable_libnvjitlink=false` lets Hopper kernels redistribute
+registers between warpgroups during execution. Dew leaves a
 preallocated GPU pool spatially partitioned, XLA's default: one allocator
 serves a step's collective memory from its lower end and every other buffer
 from its upper end, all of it within the pool a plan counts. Dew leaves command buffer
