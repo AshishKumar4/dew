@@ -135,6 +135,53 @@ def assert_held_alike(model, copy, saved, label: str) -> None:
 
 
 @attending("xla")
+def test_a_wider_rebind_decodes_packed_weights_at_the_current_storage(tmp_path):
+    """A projection loaded onto the device or kept beside a wide host copy must preserve
+    every scale bit when the task later runs in float32."""
+    import dataclasses
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.interop.drawn import initialized
+    from dew.nn.kernels.formats import NvFp4
+    from dew.nn.projections import model_tree
+    from dew.quantization import QUANTIZATION, Quantization, packed_values
+
+    decoder = CausalTransformer(**{**WIDE, "num_layers": 1, "mlp_features": 128, "mlp": "swiglu",
+                                   "max_seq_len": 64})
+    inputs = initialized(decoder, jax.random.key(9))
+    packed = NvFp4.quantized(inputs["params"]["layers_0"]["mlp"].pop("down_proj")["kernel"])
+    inputs[QUANTIZATION] = {"layers_0": {"mlp": {"down_proj": {"kernel": packed}}}}
+    objective = LMObjective(decoder, 8, variables=inputs, ema_decay=None)
+    state = Trainer(objective, optax.sgd(0.1), key=0).place()[0]
+    directory = str(tmp_path / "packed")
+    with Checkpoints(directory) as checkpoints:
+        checkpoints.save(1, state, artifact=objective.inference_record())
+    host = TextGeneration.from_run(directory, ema=False, param_dtype="float32")
+    device = TextGeneration.from_run(directory, ema=False, param_dtype="bfloat16")
+    direct = TextGeneration.from_run(directory, ema=False, dtype="float32")
+    expected = np.asarray(packed_values(packed))
+    rebound = [dataclasses.replace(t, model=t.model.clone(dtype="float32")) for t in (host, device)]
+    for task in (direct, *rebound):
+        tree = model_tree(task.model, task.placed)
+        kernel = tree["params"]["layers_0"]["mlp"]["down_proj"]["kernel"]
+        assert kernel.dtype == expected.dtype
+        np.testing.assert_array_equal(kernel, expected)
+    policy = TextGeneration(decoder.clone(dtype="float32"), inputs)
+    server = Server.from_task(policy, slots=1, capacity=64)
+    server.release()
+    server.reload(policy.served)
+    ticket = server.submit([1, 2], 1, key=0)
+    server.run()
+    assert len(ticket.tokens) == 1
+    spec = Quantization(weight_only=True, patterns=(".*down_proj",))
+    expected = direct.quantized(spec).placed["params"]["layers_0"]["mlp"]["down_proj"]
+    for task in rebound:
+        actual = task.quantized(spec).placed["params"]["layers_0"]["mlp"]["down_proj"]
+        jax.tree.map(np.testing.assert_array_equal, actual, expected)
+
+
+@attending("xla")
 @pytest.mark.mesh(devices=2)
 def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tmp_path):
     """A bf16 run stored in fp32, loaded as a task on a mesh that splits its weights, then held over another

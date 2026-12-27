@@ -132,15 +132,17 @@ class HeldRows:
         return cls(tuple(entries), ranks=tuple(ranks))
 
     @classmethod
-    def placed(cls, held: Variables, draw: Callable[[], Variables]) -> HeldRows:
-        """A served tree's host tables by their complete paths. Device-only trees need no draw."""
+    def placed(cls, held: Variables, draw: Callable[[], Variables], *, hosted_only: bool = True) -> HeldRows:
+        """Tables by their complete paths. A serving placement needs just its host tables. A
+        publication also reads tables a rollout has copied from host memory to its devices."""
         from dew.nn.dense import QUANTIZATION, dense_entry
         from dew.nn.host_memory import on_host
         from dew.quantization import bank_axes
 
         hosted = [(path, leaf.shape) for group in table_groups(held)
-                  if any(isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and on_host(leaf)
-                         for _, leaf in group) for path, leaf in group]
+                  if not hosted_only or any(isinstance(leaf, jax.Array | jax.ShapeDtypeStruct)
+                                            and on_host(leaf) for _, leaf in group)
+                  for path, leaf in group]
         if not hosted:
             return cls()
         drawn = draw()

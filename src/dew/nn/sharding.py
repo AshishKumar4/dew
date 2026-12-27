@@ -1517,6 +1517,13 @@ def leading_row(stacked, index: tuple[int, ...]):
     indexing."""
     if not index:
         return stacked
+    from dew.nn.host_memory import fetched_at, on_host
+    from dew.nn.kernels.options import program
+
+    if isinstance(stacked, jax.Array) and on_host(stacked):
+        # A gather uses device indices. Slice just this entry before moving it out of host memory.
+        with typed_mesh(stacked):
+            return program(fetched_at, static_argnums=(2,))(stacked, index, tuple(range(len(index))))
     placed = explicit_spec(stacked) if isinstance(stacked, jax.Array) else None
     if placed is None:
         return stacked[index]
@@ -1539,8 +1546,6 @@ def leading_row(stacked, index: tuple[int, ...]):
         raw.mesh, tuple(stacked.shape[:len(index)]), lead_parts_exp, lead_spec,
         out_sharding.spec, lead_axes,
     )
-    from dew.nn.kernels.options import program
-
     with typed_mesh(stacked):
         return program(_take_stage_row, static_argnums=(2,))(stacked, normalized, plan)
 

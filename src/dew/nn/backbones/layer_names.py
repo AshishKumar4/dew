@@ -190,11 +190,16 @@ class StoredRow(HeldRow):
     tensor) a row of it in turn; sent in another dtype (`sent_as`), cast there too as it is read. So a
     pool's export of a banked store holds one row of it at a time, not a copy of every bank."""
 
-    def __init__(self, bank, index: tuple[int, ...], sent=None):
-        self.bank, self._sent = bank, sent
+    def __init__(self, bank, index: tuple[int, ...], sent=None, *, extent: tuple[int, ...] | None = None):
+        self.bank, self._sent, self._extent = bank, sent, extent
         # Host indexing, device reads and a transfer of this row must all name the same region.
-        shape = np.shape(bank)[:len(index)]
+        # Negative indices are relative to the logical rows, excluding any placement padding.
+        shape = (np.shape(bank) if extent is None else extent)[:len(index)]
         self.index = tuple(range(size)[at] for size, at in zip(shape, index, strict=True))
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return super().shape if self._extent is None else self._extent[len(self.index):]
 
     @property
     def dtype(self) -> np.dtype:
@@ -202,11 +207,17 @@ class StoredRow(HeldRow):
 
     def sent_as(self, dtype) -> StoredRow:
         """The row read in `dtype`, but by an encoder (`as_held`)."""
-        return StoredRow(self.bank, self.index, dtype)
+        return StoredRow(self.bank, self.index, dtype, extent=self._extent)
 
     def _read(self) -> jax.Array | np.ndarray:
         """The row where its bank lies, in its dtype."""
         row = leading_row(self.bank, self.index)
+        if self._extent is not None and row.shape != self.shape:
+            # Take the requested shard first. Only axes still holding padding need a trim.
+            row = read_home(row)[tuple(slice(size) for size in self.shape)]
+        if not isinstance(row, jax.Array | np.ndarray):
+            # A PackedDecode reads just the indexed planes, in its original dtype for a codec.
+            return np.asarray(row, dtype=self.dtype)
         return row if row.dtype == self.dtype else row.astype(self.dtype)
 
     @property
@@ -222,8 +233,9 @@ class StoredRow(HeldRow):
             return sharding
         return drop_leading(sharding, len(self.index))
 
-    def __getitem__(self, index: int) -> StoredRow:
-        return StoredRow(self.bank, (*self.index, index), self._sent)
+    def __getitem__(self, index: int | tuple[int, ...]) -> StoredRow:
+        added = index if isinstance(index, tuple) else (index,)
+        return StoredRow(self.bank, self.index + added, self._sent, extent=self._extent)
 
     def split(self, widths: Sequence[int]) -> list[Deferred]:
         """The row's last axis in runs of `widths` (a packed projection's members,

@@ -136,6 +136,12 @@ def fp8_scale_input(x):
     return x.astype(at_least_fp32(x.dtype))
 
 
+def _channel_blocks(x, block: int):
+    """A scale covers `block` channels, even before a compressor has closed its first window.
+    Inferring this axis from the total size is ambiguous when there are no entries."""
+    return x.reshape(*x.shape[:-1], x.shape[-1] // block, block)
+
+
 def fp8_scaled_blocks(x, block: int):
     """`x` in fp32 blocks of `block` channels and each block's power-of-two scale (`fp8_block_scale`),
     resolving any Explicit `unreduced` partial sums before computing block scales (row 18766)."""
@@ -143,7 +149,7 @@ def fp8_scaled_blocks(x, block: int):
 
     x = sums_taken(x)
     wide = at_least_fp32(x.dtype)
-    blocks = fp8_scale_input(x).reshape(*x.shape[:-1], -1, block)
+    blocks = _channel_blocks(fp8_scale_input(x), block)
 
     def scales(local):
         peak = largest_magnitude(local, -1, keepdims=True)
@@ -236,7 +242,7 @@ def fp4_scaled_blocks(x, block: int, e4m3_scale: bool):
 
     x = sums_taken(x)
     wide = at_least_fp32(x.dtype)
-    blocks = x.astype(wide).reshape(*x.shape[:-1], -1, block)
+    blocks = _channel_blocks(x.astype(wide), block)
     amax = largest_magnitude(blocks, -1, keepdims=True)
     if e4m3_scale:
         # the kernel's cast saturates at E4M3's 448 (cvt.rn.satfinite)
