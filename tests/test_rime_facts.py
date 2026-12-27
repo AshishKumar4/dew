@@ -389,7 +389,8 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
 
 
 def test_triton_pricing_reads_the_executed_grid_and_live_tiles():
-    """Price a launch with no auxiliary template count, as a tuning sweep does."""
+    """Price a launch with no auxiliary template count, as a tuning sweep does, and the XLA work around it
+    apart from it."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as pltriton
 
@@ -415,7 +416,12 @@ def test_triton_pricing_reads_the_executed_grid_and_live_tiles():
         launch = triton.launch(kernel, target)
         assert launch is not None
         priced = tuning_run._priced(run, (spec,))
-        assert priced is not None and priced.native_seconds == facts.quote_emitted([launch], target).seconds
+        assert priced is not None and priced.native.seconds == facts.quote_emitted([launch], target).seconds
+        # XLA's add before the launch and its sum after are two fusions of its own, bound by memory.
+        around = tuning_run._priced(lambda x: jnp.sum(run(x + 1.0), axis=-1), (spec,))
+        assert around is not None and around.native == priced.native and not priced.mixed
+        shares = around.xla.features
+        assert around.xla.launches == 2 and shares is not None and shares[0] == max(shares[:8]) > 0, around
         return priced.seconds, launch
 
     with generation.assumed("sm90"):

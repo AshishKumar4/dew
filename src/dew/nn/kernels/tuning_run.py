@@ -31,7 +31,7 @@ from tokamax._src import config as tokamax_config
 from dew import _cache, _coordination, _records
 from dew._records import JSON
 from dew.nn import programs
-from dew.nn.kernels import compiling, generation, refusals, targets, tuning_evidence
+from dew.nn.kernels import compiling, generation, kernel_names, refusals, targets, tuning_evidence
 from dew.nn.kernels.axes import whole
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 from dew.nn.kernels.pick_store import _described, _launch_json, _read, _store, _timings, _timings_json
@@ -218,16 +218,35 @@ type _CalibrationRow = (
 )
 
 
-class _Priced(NamedTuple):
-    """A candidate's traced analytical price (`_priced`), keeping its native launch time, non-native XLA
-    replay time, canonical 23-feature residual vector and native launch count apart so Layer 2 GBDT
-    ranking and online silicon calibration adjust native launches accurately."""
+FUSED = "fused"
+"""The family XLA's own kernels are calibrated under, which Rime's fused schedule prices (`facts.Fused`)."""
+
+
+class _Side(NamedTuple):
+    """One side of a candidate's program, its native launches or the XLA work around them: its analytic
+    seconds, its residual features, whose shares of the time by resource a node's clock and memory scale
+    (`NodeSiliconProfile`), and its launches."""
 
     seconds: float
-    native_seconds: float
-    xla_seconds: float
     features: tuple[float, ...] | None = None
-    launch_count: int = 1
+    launches: int = 1
+
+
+class _Priced(NamedTuple):
+    """A candidate's analytic price (`_priced`), its native launches and the XLA work around them apart: each
+    is calibrated on its own kernels' times, so neither's error moves the other's price."""
+
+    native: _Side
+    xla: _Side = _Side(0.0, launches=0)
+
+    @property
+    def seconds(self) -> float:
+        return self.native.seconds + self.xla.seconds
+
+    @property
+    def mixed(self) -> bool:
+        """Whether XLA works beside the launches, which no simulated launch or launch feature holds."""
+        return self.xla.seconds > 0.0
 
 
 def _sku(kind: str) -> str:
@@ -252,6 +271,8 @@ class _CellPolicy:
 
     fallback: tuple[cost.ResidualCalibrator, bool]
     local: tuple[cost.ResidualCalibrator, tuple[float, ...], tuple[float, ...]] | None = None
+    fusions: cost.ResidualCalibrator | None = None
+    """The calibration of the XLA work beside a candidate's launches (`FUSED`), None below `CALIBRATED`."""
 
     def resolve(self, features: tuple[float, ...] | None) -> tuple[cost.ResidualCalibrator, bool]:
         """Select `(calibrator, use_features)` for candidate `features` in O(dim)."""
@@ -277,11 +298,13 @@ class _Calibration:
         baseline: cost.ResidualCalibrator | None = None,
         profile: cost.NodeSiliconProfile | None = None,
     ):
-        self.rows = [_normalized_row(row) for row in rows]
+        self.rows: list[_CalibrationRow] = []
+        self.fusions: list[_CalibrationRow] = []
         self.baseline = baseline
         self.profile = profile
         self._fitted: cost.ResidualCalibrator | None = None
         self._policies: dict[tuple[str, str], _CellPolicy | None] = {}
+        self.measured(rows)
 
     def observe_clock(self, kind: str, sm_clock_mhz: float | None) -> cost.NodeSiliconProfile | None:
         """Update and return this device's live `NodeSiliconProfile` from a measured SM clock (MHz),
@@ -323,6 +346,8 @@ class _Calibration:
     def _policy_for(self, sku: str, family: str) -> _CellPolicy | None:
         """Resolve fitted calibrators, distinct-feature threshold, and local feature bounding box ONCE
         per `(sku, family)` until `measured()` adds new rows; `None` when the cell is uncalibrated."""
+        from dew._rime import facts as cost
+
         key = (sku, family)
         if key in self._policies:
             return self._policies[key]
@@ -360,14 +385,17 @@ class _Calibration:
                     tuple(min(vec[i] for vec in vectors) for i in range(width)),
                     tuple(max(vec[i] for vec in vectors) for i in range(width)),
                 )
-        policy = _CellPolicy(fallback=fallback, local=local)
+        # XLA's rows are fitted alone: among the native ones they would move every family's shared bias.
+        fusions = cost.ResidualCalibrator.fit(self.fusions) if len(self.fusions) >= CALIBRATED else None
+        policy = _CellPolicy(fallback=fallback, local=local, fusions=fusions)
         self._policies[key] = policy
         return policy
 
     def measured(self, rows: Sequence[_CalibrationRow]) -> None:
-        """`rows` measured here, the next local fit's."""
+        """`rows` measured here, the next local fits', XLA's own (`FUSED`) apart."""
         if rows:
-            self.rows = [*self.rows, *(_normalized_row(row) for row in rows)]
+            for row in map(_normalized_row, rows):
+                (self.fusions if row[1] == FUSED else self.rows).append(row)
             self._fitted = None
             self._policies.clear()
 
@@ -439,9 +467,9 @@ def _sweep_group_id(ba: tokamax.BoundArguments) -> str:
 
 
 def _stored_rows(kind: str) -> list[_CalibrationRow]:
-    """Every config the stores of GPUs of `kind` hold measured beside its price (`_benchmarks`'
-    `priced_seconds`) whose native program, quote, and compiler build provenance still match the live op
-    (`_measured_row`), grouped by the exact persisted launch identity (`_sweep_group_id`)."""
+    """The rows (`_calibration_rows`) of every config the stores of GPUs of `kind` hold measured beside its
+    price whose native program, quote and compiler build still match the live op (`calibration_code`),
+    grouped by the exact persisted launch identity (`_sweep_group_id`)."""
     if not _cache.keeps_picks():
         return []
     stored, _ = _read(_cache.kernel_picks_path(kind))
@@ -454,43 +482,16 @@ def _stored_rows(kind: str) -> list[_CalibrationRow]:
         if code is None:
             continue
         group_id = _sweep_group_id(pick.launch)
+        family = op.resolved_calibration_family
         for _, timing in pick.timings._ran():
-            row = _measured_row(
-                kind,
-                op.resolved_calibration_family,
-                timing,
-                expected_code=code,
-                group_id=group_id,
-            )
-            if row is not None:
-                rows.append(row)
+            if timing.metadata.get("calibration_code") == code:
+                rows.extend(_calibration_rows(kind, family, timing, group_id=group_id))
     return rows
 
 
-PRICE_VERSION = 3
-"""Schema version of `priced_seconds` in `BenchmarkData.metadata`: v2 added XLA replay work via
-`dew._rime.pricing.priced`; v3 adds canonical `(sku, family)` keys, native-only calibration separation via
-`xla_seconds`, and 23-d `residual_features` so Layer 2 GBDT refits on local sweeps while legacy entries stay
-usable as picks."""
-
-
-def _valid_features(raw: JSON) -> tuple[float, ...] | None:
-    from dew._rime import facts as cost
-
-    if not isinstance(raw, (list, tuple)) or len(raw) != len(cost.RESIDUAL_FEATURE_NAMES):
-        return None
-    values: list[float] = []
-    for entry in raw:
-        if isinstance(entry, bool) or not isinstance(entry, (int, float)):
-            return None
-        value = float(entry)
-        if not math.isfinite(value):
-            return None
-        values.append(value)
-    rime_idx = cost.RESIDUAL_FEATURE_NAMES.index("rime_priced")
-    if values[rime_idx] not in (0.0, 1.0):
-        return None
-    return tuple(values)
+PRICE_VERSION = 4
+"""The layout of a timed config's prices in its `BenchmarkData.metadata` (`_benchmarks`): since v4 its native
+launches and the XLA work around them each hold their price beside their own kernels' times."""
 
 
 def _profile_from_metadata(
@@ -517,58 +518,38 @@ def _profile_from_metadata(
     return base_profile
 
 
-def _native_calibration_row(
+def _calibration_rows(
     kind: str,
     family: str,
     timing: tokamax.BenchmarkData,
     *,
     group_id: str | None = None,
     profile: cost.NodeSiliconProfile | None = None,
-) -> _CalibrationRow | None:
-    """Pure-native calibration row `(sku, family, priced seconds, catalog-normalized median seconds[,
-    features[, None, group_id]])` for a timed config; None where unpriced, predating `PRICE_VERSION`,
-    or mixed with non-native XLA replay work (`xla_seconds > 0`)."""
+) -> list[_CalibrationRow]:
+    """What a timed config adds to its GPU model's calibration: its launches' price beside their own kernels'
+    median time, a row of `family`, and the XLA work's beside XLA's kernels', a row of `FUSED`, each time at
+    the catalog's clocks. A side adds none where it has no price, or XLA compiled no kernel of it."""
     from dew._rime import facts as cost
 
     if timing.metadata.get("price_version") != PRICE_VERSION:
-        return None
-    xla_seconds = timing.metadata.get("xla_seconds")
-    if isinstance(xla_seconds, (int, float)) and not isinstance(xla_seconds, bool) and xla_seconds > 0:
-        return None
-    priced = timing.metadata.get("priced_seconds")
-    if not isinstance(priced, float) or priced <= 0 or not timing.evaluation_times_ms:
-        return None
-    ran = sorted(timing.evaluation_times_ms)
-    measured = ran[len(ran) // 2] * 1e-3
-    sku = _sku(kind)
-    features = _valid_features(timing.metadata.get("residual_features"))
-    row_profile = _profile_from_metadata(kind, timing.metadata, profile)
-    if row_profile is not None:
-        raw_lc = timing.metadata.get("launch_count")
-        lc = raw_lc if isinstance(raw_lc, int) and not isinstance(raw_lc, bool) and raw_lc > 0 else 1
-        measured = cost.normalize_measured_to_catalog(
-            measured, row_profile, features=features, launch_count=lc
-        )
-    if group_id is not None:
-        return sku, family, priced, measured, features, None, group_id
-    if features is not None:
-        return sku, family, priced, measured, features
-    return sku, family, priced, measured
-
-
-def _measured_row(
-    kind: str,
-    family: str,
-    timing: tokamax.BenchmarkData,
-    *,
-    expected_code: str,
-    group_id: str | None = None,
-) -> _CalibrationRow | None:
-    """Persisted pure-native calibration row requiring exact `calibration_code == expected_code`
-    provenance (excluding stale native programs or compiler builds across process restarts)."""
-    if timing.metadata.get("calibration_code") != expected_code:
-        return None
-    return _native_calibration_row(kind, family, timing, group_id=group_id)
+        return []
+    node = _profile_from_metadata(kind, timing.metadata, profile)
+    rows: list[_CalibrationRow] = []
+    for name, cell in (("native", family), (FUSED, FUSED)):
+        side = _records.record(timing.metadata[name], name)
+        priced = _records.number(side["priced_seconds"], "priced_seconds")
+        measured = statistics.median(_records.numbers(side["times_ms"], "times_ms")) * 1e-3
+        if priced <= 0.0 or measured <= 0.0:
+            continue
+        features = None if side["features"] is None else _records.numbers(side["features"], "features")
+        if node is not None:
+            measured = cost.normalize_measured_to_catalog(
+                measured, node, features=features,
+                launch_count=_records.integer(side["launches"], "launches"))
+        # A fusion states no launch geometry, so its features scale its clock and rank nothing.
+        rows.append((kind, cell, priced, measured) if cell == FUSED
+                    else (kind, cell, priced, measured, features, None, group_id))
+    return rows
 
 
 NVML_CLOCK_SM = 1
@@ -733,9 +714,9 @@ def _flattened_live(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr | None:
     return flat.replace(eqns=live)
 
 
-def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
-    """Seconds of non-native XLA work in a flattened live `flat` priced via `dew._rime.pricing.priced`
-    across each contiguous XLA segment between native launches; `0.0` where only zero-cost views sit around
+def _xla_side(flat: jcore.Jaxpr, target: targets.GpuTarget) -> _Side | None:
+    """The non-native XLA work in a flattened live `flat`, priced via `dew._rime.pricing.priced` across each
+    contiguous XLA segment between native launches: of no seconds where only zero-cost views sit around
     native launches, or `None` where an unpriceable XLA op appears or `target` leaves any work unpriced."""
     from dew._rime import facts as cost, pricing
 
@@ -757,11 +738,11 @@ def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
         cur.reverse()
         segments.append((cur, set(later)))
     if not any(not _zero_cost_xla(eq) for seg, _ in segments for eq in seg):
-        return 0.0
+        return _Side(0.0, launches=0)
     if not target.memory_rate or target.memory_rate <= 0:
         return None
     xla = cost.Fused(target)
-    total = 0.0
+    total, works = 0.0, []
     for seg, escaping in segments:
         if all(_zero_cost_xla(eq) for eq in seg):
             continue
@@ -788,7 +769,12 @@ def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
         if not math.isfinite(seconds) or seconds < 0:
             return None
         total += seconds
-    return total
+        works.append(work)
+    # Its features are read for its resources' shares alone (`_Side`): one program stands in for the grid XLA
+    # chooses as it compiles.
+    features = cost.extract_quote_features(
+        target, [cost.launch_feature_input(work, 1, 1, 1.0) for work in works], total)
+    return _Side(total, features, round(sum(work.kernels for work in works)))
 
 
 def _priced(timed: Callable, specs: Sequence[jax.ShapeDtypeStruct]) -> _Priced | None:
@@ -811,11 +797,11 @@ def _priced(timed: Callable, specs: Sequence[jax.ShapeDtypeStruct]) -> _Priced |
             if (launch := triton.launch(eq, target)) is None:
                 return None
             found.append(launch)
-    if not found or (xla := _xla_seconds(flat, target)) is None:
+    if not found or (xla := _xla_side(flat, target)) is None:
         return None
     quote = cost.quote_emitted(found, target)
     features = cost.extract_quote_features(target, quote.launches, quote.seconds)
-    return _Priced(xla + quote.seconds, quote.seconds, xla, features, max(1, len(quote.launches)))
+    return _Priced(_Side(quote.seconds, features, len(quote.launches)), xla)
 
 
 def _estimate_priced(
@@ -825,26 +811,28 @@ def _estimate_priced(
     family: str,
     *,
     use_features: bool = True,
+    fusions: cost.ResidualCalibrator | None = None,
     profile: cost.NodeSiliconProfile | None = None,
 ) -> cost.ResidualEstimate:
-    """Calibrated runtime distribution for `price`, applying Layer 2 GBDT features and optional live
-    `NodeSiliconProfile` adjustment on native
-    launches and moment-matching additive non-native XLA replay work without distorting it by native
-    residual bias."""
+    """The runtime distribution of `price`: its native launches' by `fitted`, with their Layer 2 GBDT features
+    where `use_features`, and the XLA work's by `fusions` (its analytic seconds without one), each on the node
+    `profile` measured, when given, and their sum moment-matched."""
     from dew._rime import facts as cost
 
-    if price.xla_seconds == 0.0 or price.native_seconds <= 0.0:
-        feats = price.features if (use_features and price.xla_seconds == 0.0) else None
-        est = fitted.predict(price.seconds, sku=sku, family=family, features=feats)
-        if profile is not None and price.xla_seconds == 0.0:
-            est = profile.adjust_estimate(est, features=price.features, launch_count=price.launch_count)
-        return est
-    native_feats = price.features if use_features else None
-    native = fitted.predict(price.native_seconds, sku=sku, family=family, features=native_feats)
+    native = fitted.predict(price.native.seconds, sku=sku, family=family,
+                            features=price.native.features if use_features else None)
     if profile is not None:
-        native = profile.adjust_estimate(native, features=price.features, launch_count=price.launch_count)
-    mean = native.mu_seconds + price.xla_seconds
-    log_var = math.log1p((native.sigma_seconds / mean) ** 2)
+        native = profile.adjust_estimate(native, features=price.native.features,
+                                         launch_count=price.native.launches)
+    if not price.mixed:
+        return native
+    seconds = price.xla.seconds
+    xla = (cost.ResidualEstimate.from_lognormal(seconds, math.log(seconds), 0.0) if fusions is None
+           else fusions.predict(seconds, sku=sku, family=FUSED))
+    if profile is not None:
+        xla = profile.adjust_estimate(xla, features=price.xla.features, launch_count=price.xla.launches)
+    mean = native.mu_seconds + xla.mu_seconds
+    log_var = math.log1p((native.sigma_seconds ** 2 + xla.sigma_seconds ** 2) / mean ** 2)
     return cost.ResidualEstimate.from_lognormal(
         price.seconds, math.log(mean) - 0.5 * log_var, math.sqrt(log_var)
     )
@@ -882,8 +870,8 @@ def _fuse_oracle_estimates(
             else _prior_estimate(entry, policy, sku, family)
         )
         oracles.append(oracle_entry)
-        feats.append(entry.features)
-        counts.append(entry.launch_count)
+        feats.append(entry.native.features)
+        counts.append(entry.native.launches)
     return cost.refine_finalists_with_oracle(
         priors,
         oracles,
@@ -906,9 +894,9 @@ def _prior_estimate(
     from dew._rime import facts as cost
 
     if policy is not None:
-        fitted, use_features = policy.resolve(entry.features)
+        fitted, use_features = policy.resolve(entry.native.features)
         return _estimate_priced(
-            fitted, entry, sku, family, use_features=use_features, profile=profile,
+            fitted, entry, sku, family, use_features=use_features, fusions=policy.fusions, profile=profile,
         )
     return cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
 
@@ -942,7 +930,7 @@ def _ranked(
     policy = calibration._policy_for(sku, family)
     native_idx = [
         i for i, at in enumerate(priced_at)
-        if (p := prices[space[at]]) is not None and p.xla_seconds == 0.0
+        if (p := prices[space[at]]) is not None and not p.mixed
     ]
     chosen = None
     if policy is not None:
@@ -956,7 +944,7 @@ def _ranked(
         if oracle_timings is None and oracle_provider is not None and len(chosen.shortlist) >= 2:
             finalists = [
                 space[priced_at[i]] for i in chosen.shortlist
-                if (p := prices[space[priced_at[i]]]) is not None and p.xla_seconds == 0.0
+                if (p := prices[space[priced_at[i]]]) is not None and not p.mixed
             ]
             if len(finalists) >= 2:
                 oracle_timings = oracle_provider(finalists)
@@ -1034,7 +1022,7 @@ def _shortlist(op: KernelOp, ba: tokamax.BoundArguments, space: Sequence[Hashabl
         target = generation.gpu_target()
         derived = op.tuning_config(_live_bucket(op, ba).heuristics_config)
     launch_counts = {
-        cfg: max(1, entry.launch_count)
+        cfg: entry.native.launches
         for cfg, entry in prices.items()
         if entry is not None
     }
@@ -1093,9 +1081,9 @@ def _oracle_measured(
 ) -> _OracleSelection:
     """Off-GPU target-driven finalist ranking through `nvgpu-lean` (`silicon_cal.oracle_time_finalists`
     + `facts.refine_finalists_with_oracle`) using abstract `ShapeDtypeStruct` specs alone — zero parent
-    device allocation and zero CUPTI. Keeps the incumbent and `xla_seconds > 0` candidates in ranking with
-    their priors, and leaves the incumbent installed whenever the oracle could not compare it or an untimed
-    candidate still leads (rows 19241, 19269)."""
+    device allocation and zero CUPTI. Keeps the incumbent and the candidates with XLA work (`_Priced.mixed`)
+    in ranking with their priors, and leaves the incumbent installed whenever the oracle could not compare it
+    or an untimed candidate still leads (rows 19241, 19269)."""
     from dew._rime import facts as cost
     from dew.nn.kernels import silicon_cal
 
@@ -1121,7 +1109,7 @@ def _oracle_measured(
         shortlist.insert(0, derived)
     sim_pool = [
         cfg for cfg in shortlist
-        if (entry := prices.get(cfg)) is not None and entry.xla_seconds == 0.0
+        if (entry := prices.get(cfg)) is not None and not entry.mixed
     ]
     if policy is None and len(sim_pool) >= 2:
         # Uncalibrated SKU: derive the oracle finalist set via `select_candidates` (row 19165).
@@ -1139,7 +1127,7 @@ def _oracle_measured(
     if len(sim_pool) < 2:
         return _OracleSelection(Timings({}), None)
     launch_counts = {
-        cfg: max(1, entry.launch_count) for cfg in sim_pool if (entry := prices.get(cfg)) is not None
+        cfg: entry.native.launches for cfg in sim_pool if (entry := prices.get(cfg)) is not None
     }
     oracle = silicon_cal.oracle_time_finalists(
         timed_by_cfg, specs, sim_pool, kind=kind, target=target, placed=placed, op=op,
@@ -1250,7 +1238,7 @@ def _record_measured_calibration(
     clocks: Mapping[Hashable, float | None],
 ) -> None:
     """Update live clock drift (filtering out idle P8 spikes before taking the median) and feed
-    catalog-normalized grouped pure-native timings into in-process LambdaMART refitting."""
+    catalog-normalized timings, the launches' grouped, into in-process refitting (`_calibration_rows`)."""
     from dew._rime import facts as cost
 
     observed_clocks = [
@@ -1263,11 +1251,7 @@ def _record_measured_calibration(
     sweep_group = _sweep_group_id(keyed)
     cal.measured([
         row for timing in measured.values()
-        if (
-            row := _native_calibration_row(
-                kind, family, timing, group_id=sweep_group, profile=cal.profile,
-            )
-        ) is not None
+        for row in _calibration_rows(kind, family, timing, group_id=sweep_group, profile=cal.profile)
     ])
 
 
@@ -1360,7 +1344,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                 # pick.
                 timings[config] = error
                 continue
-            read[config] = runs, lowering, compiled_ms
+            read[config] = runs, lowering, compiled_ms, names
 
     try:
         _swept(op, ba, calls, attempted, ranked, wanted, _measuring(read, timings, timed_on, device_time))
@@ -1406,27 +1390,29 @@ def _benchmarks(read: Mapping,
                 profile: cost.NodeSiliconProfile | None = None,
                 kind: str | None = None) -> dict[Hashable, tokamax.BenchmarkData]:
     """The configs `_measured` timed, each run's time the sum of its own kernels' (`DeviceTime.behind`),
-    the kernels it ran named in its metadata (`kernels`), and Dew's price
-    of it where it prices it (`priced_seconds`, `launch_count`, optional `xla_seconds` or
-    `residual_features`, per-config clock-refined `silicon_profile`, and `calibration_code` provenance for
-    `_measured_row`) and the median SM clock NVML read as each of its runs returned (`sm_clock_after_mhz`)."""
+    the kernels it ran named in its metadata (`kernels`) and the median SM clock NVML read as each of its runs
+    returned (`sm_clock_after_mhz`, which `silicon_profile` is refined by). Where Dew prices it, its native
+    launches and the XLA work around them (`native`, `FUSED`) each hold their price beside their own kernels'
+    time in every run (`_calibration_rows`), a kernel's side told by its name (`kernel_names.native`, the
+    program's Triton kernels among them), under the code that priced it (`calibration_code`)."""
     from dew._rime import facts as cost
 
     prices, clocks = prices or {}, clocks or {}
     clk_target = kind if kind is not None else (None if profile is None else profile.sku)
     built: dict[Hashable, tokamax.BenchmarkData] = {}
-    for config, (runs, lowering, compiled_ms) in read.items():
+    for config, (runs, lowering, compiled_ms, named) in read.items():
         metadata: dict[str, JSON] = {"kernels": sorted({kernel.name for run in runs for kernel in run})}
         if (entry := prices.get(config)) is not None:
-            metadata["priced_seconds"] = float(entry.seconds)
             metadata["price_version"] = PRICE_VERSION
-            metadata["launch_count"] = int(entry.launch_count)
             if calibration_code is not None:
                 metadata["calibration_code"] = calibration_code
-            if entry.xla_seconds > 0.0:
-                metadata["xla_seconds"] = float(entry.xla_seconds)
-            elif entry.features is not None:
-                metadata["residual_features"] = list(entry.features)
+            for side, native in ((entry.native, True), (entry.xla, False)):
+                metadata["native" if native else FUSED] = {
+                    "priced_seconds": side.seconds, "launches": side.launches,
+                    "features": None if side.features is None else list(side.features),
+                    "times_ms": [sum(kernel.milliseconds for kernel in run
+                                     if kernel_names.native(kernel.name, named) == native) for run in runs],
+                }
         clk = clocks.get(config)
         cfg_profile = profile
         if (
