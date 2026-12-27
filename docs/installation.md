@@ -3,7 +3,7 @@
 Dew's package name is `dewml` and its import name is `dew`.
 
 <!-- BEGIN least Python (site/scripts/gen_install.py) -->
-Dew needs Python 3.12 or newer, and CI tests 3.12 and 3.14.
+Dew runs on Linux x86_64 and Linux aarch64 with Python 3.12 or newer. CI tests Python 3.12 and 3.14.
 <!-- END least Python -->
 
 ## The install script
@@ -12,7 +12,7 @@ Dew needs Python 3.12 or newer, and CI tests 3.12 and 3.14.
 curl -LsSf https://dewml.dev/install.sh | sh
 ```
 
-The script shows the hardware it found (an NVIDIA GPU with its driver and the CUDA build that driver runs, a TPU VM, Apple silicon or the CPU) and the Python environment that is active. It asks one question, where to install: the active environment, a new `.venv` in the current directory, a conda environment when conda is installed, or another path. Enter takes the first. It installs [uv](https://docs.astral.sh/uv/) with uv's own installer if uv is missing, prints the install command and runs it, then prints the dewml and JAX versions it installed, a command that lists the devices JAX sees, and how to activate the environment.
+The script shows the hardware it found (an NVIDIA GPU with its driver and the CUDA build that driver runs, a TPU VM or the CPU) and the Python environment that is active. It asks one question, where to install: the active environment, a new `.venv` in the current directory, a conda environment when conda is installed, or another path. Enter takes the first. It installs [uv](https://docs.astral.sh/uv/) with uv's own installer if uv is missing, prints the install command and runs it, then prints the dewml and JAX versions it installed, a command that lists the devices JAX sees, and how to activate the environment.
 
 With `-y`, or `DEW_YES=1`, or no terminal to ask on, it takes every default. Options choose for it: `--cuda 12` or `--cuda 13`, `--tpu`, `--cpu`, `--venv PATH`, `--conda NAME`, `--version X`, and `--pip` to use pip instead of uv. They follow `sh -s --`:
 
@@ -113,7 +113,7 @@ Dew requires `jax>=0.12.2.post51,<0.12.3; sys_platform == 'linux' and platform_m
 Dew runs on its own build of JAX: upstream JAX's main branch plus fixes that Dew's kernels and compile path need and no JAX release has yet. The source is [AshishKumar4/jax](https://github.com/AshishKumar4/jax), and Dew's package index serves `jax`, `jaxlib` and the CUDA and PJRT plugins that the `cuda12` and `cuda13` extras install, all built from it. The index also serves Dew's releases, [Rime](https://rime.dewml.dev) and Dew's builds of Flax, Qwix and tokamax.
 
 <!-- BEGIN Dew's JAX builds (site/scripts/gen_install.py) -->
-Dew's CUDA and PJRT plugins are post51's on x86_64 and post31's on aarch64 (a GH200's Grace), and the `kernel-compile` extra's (x86_64 only) are post51's. jaxlib is Dew's build too, post51's on Linux x86_64 and post31's on every other machine. These pins cover Linux x86_64 and aarch64, macOS arm64 and Windows x86_64. No JAX release has that version: the plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
+Dew's CUDA and PJRT plugins are post51's on x86_64 and post31's on aarch64 (a GH200's Grace), and the `kernel-compile` extra's (x86_64 only) are post51's. Dew ships jaxlib post51 on Linux x86_64 and post31 on Linux aarch64. The plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
 <!-- END Dew's JAX builds -->
 
 The build is upstream JAX main of 2026-12-09 (`11e69865ff`) on XLA `4816cb7877`. It adds:

@@ -35,6 +35,20 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 
+def submit[T](pool: ThreadPoolExecutor, work: Callable[[], T]) -> Future[T]:
+    """Run a fit worker in the caller's trace context. JAX keeps its concrete and abstract
+    meshes in thread locals apart from the settings `carried` captures. Both contribute
+    to a lowering's key, including a state draw already lowered on the caller."""
+    concrete, abstract = jax.sharding.get_mesh(), jax.sharding.get_abstract_mesh()
+    enter = carried()
+
+    def under() -> T:
+        with jax.set_mesh(concrete), jax.sharding.use_abstract_mesh(abstract), enter():
+            return work()
+
+    return pool.submit(contextvars.copy_context().run, under)
+
+
 class _Announced(Costs):
     def heard(self, kind: str, duration_secs: float, metadata: Mapping[str, str | int],
               cache: str | None = None) -> None:
@@ -109,19 +123,16 @@ class Startup:
         (`carried`, as the evaluation warmup runs), and drain it before its resources close: a resume's
         read traces its decode under the states the save that compiled it ahead traced it under (row
         16720: read with no axes and the run's numerics unset, its programs were none of the save's)."""
-        enter = carried()
-
         def timed() -> T:
             began = time.perf_counter()
             try:
-                with enter():
-                    return work()
+                return work()
             finally:
                 self._finish(name, began)
 
         self.apart.add(name)
         with ThreadPoolExecutor(1, thread_name_prefix=f"dew-{name}") as pool:
-            yield pool.submit(contextvars.copy_context().run, timed)
+            yield submit(pool, timed)
 
     def first_step(self, started: float) -> float:
         """Freeze the first result before any deferred evaluation work starts."""
@@ -185,13 +196,11 @@ class Warmup:
     def start(self, prepare: Callable[[], None]) -> None:
         """`prepare` beside training, on a thread of its own, which `finish` waits for, under this thread's
         trace-affecting states (`carried`)."""
-        enter = carried()
-
         def measured() -> None:
             began = time.perf_counter()
             if self.began is None:
                 self.began = began
-            with enter(), owning() as owner:
+            with owning() as owner:
                 costs = Costs(owner)
                 with costs:
                     prepare()
@@ -202,7 +211,7 @@ class Warmup:
 
         pool = ThreadPoolExecutor(1, thread_name_prefix="dew-evaluation")
         try:
-            self.pending = pool, pool.submit(contextvars.copy_context().run, measured)
+            self.pending = pool, submit(pool, measured)
         finally:
             if self.pending is None:
                 pool.shutdown()

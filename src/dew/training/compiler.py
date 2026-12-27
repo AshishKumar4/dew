@@ -163,8 +163,8 @@ def host_admitted() -> contextlib.AbstractContextManager[None]:
     return scoped(_HOST_ADMITTED, value=True)
 
 
-def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_steps: bool,
-                      under: Carried) -> None:
+def admit_batch[L, E](objective: Objective[L, E], batch: Batch, updates: jax.Array, *,
+                      has_device_steps: bool, under: Carried) -> None:
     """Share concrete batch admission between `Trainer.fit`, `Trainer.compile`, and returned compiled steps
     without adding host reads to abstract compilation or duplicating host syncs inside `fit` (row 17832).
     Made under the trace states `under` holds (the compile's, `Stepping.admitting`), not the caller's: a
@@ -177,8 +177,13 @@ def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_st
     if any(isinstance(leaf, (jax.ShapeDtypeStruct, jax_core.Tracer)) for leaf in jax.tree.leaves(batch)):
         objective.admit_shapes(batch)
         return
+    def admit() -> None:
+        objective.admit(batch)
+        if (valid := objective.admit_at(batch, updates)) is not None and not bool(valid):
+            raise ValueError("the batch is not valid at this update")
+
     with under():
-        agreed("batch admission", lambda: objective.admit(batch))
+        agreed("batch admission", admit)
 
 
 def freshly_held(state: TrainState) -> TrainState:
@@ -473,8 +478,8 @@ class HostRun:
     def __call__(self, current, batch, sampled: bool = False):
         from dew.distributed.host import transfer
 
-        admit_batch(self.stepping.settings.objective, batch, has_device_steps=bool(self.stepping.device),
-                    under=self.stepping.admitting)
+        admit_batch(self.stepping.settings.objective, batch, current.updates,
+                    has_device_steps=bool(self.stepping.device), under=self.stepping.admitting)
         cpu = self.stepping.settings.state_mesh
         with self.stepping.traced_on(cpu):
             batch = transfer(batch, batch_shardings(cpu, batch))
@@ -1714,8 +1719,8 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         def run(current, batch, sampled: bool = False):
             nonlocal returned
-            admit_batch(stepping.settings.objective, batch, has_device_steps=bool(stepping.device),
-                        under=stepping.admitting)
+            admit_batch(stepping.settings.objective, batch, current.updates,
+                        has_device_steps=bool(stepping.device), under=stepping.admitting)
             # A restored window or one from another program may need a different layout.
             donor = None
             if current.inner is None and current.window_size is not returned:

@@ -291,7 +291,7 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     with compiling_for('sm103', mesh):
         lowered = dew.jit(step).trace(p, x, w, ids).lower()
         grad = dew.jit(trained).trace(p, x, w, ids).lower()
-    names = {'grouped_gmm', 'swiglu'}
+    names = {'grouped_gmm'}
     assert {c.name for c, _ in kernel_launches(lowered)} == names
     assert any(c.name == 'grouped_tgmm' for c, _ in kernel_launches(grad))
 

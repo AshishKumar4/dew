@@ -53,8 +53,10 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import optax
+from jax._src import core as jax_core
 from jax.sharding import Mesh, NamedSharding
 
+from dew._coordination import agreed
 from dew._keys import parameter_key, parameters_key
 from dew.batch import FROZEN, Variables, everything, select
 from dew.distributed.held_rows import HeldRows
@@ -167,7 +169,7 @@ class StageLocal:
         """`_of`'s stage-local runs, and the host tables `layout` holds padded (`HeldRows.of`)."""
         staged = cls._of(objective, mesh, layout=layout, local=local, optimizer=optimizer,
                          progressed=progressed)
-        if layout is None or not layout.host_parameters:
+        if layout is None:
             return staged
         with boxed(objective.parameter_axes):
             return dataclasses.replace(staged, tables=HeldRows.of(layout, mesh, objective.drawn_shapes()))
@@ -259,11 +261,6 @@ class StageLocal:
         return _walked(tree, self.sites, lambda site, where, node: site.view.stage_form(where, node, stack)
                        if self._stacks(site, where) else node)
 
-    def held_staged(self, tree):
-        """`staged`'s tree, each host table it holds padded to its placement's rows (`HeldRows.padded`):
-        what a fresh run's step holds."""
-        return self.tables.padded(self.staged(tree))
-
     def layered[Leaf](self, tree, cut: RowCut[Leaf] = _layer_rows):
         """`staged`'s inverse, `cut(path, leaf, shape)` giving a stacked leaf's rows
         (`StackView.layer_form`)."""
@@ -274,7 +271,7 @@ class StageLocal:
         """`state`, one a run handed on (`fit`'s), read as this run's step starts from it: a run stacked
         by stage over another count, or by a run where this one keeps every layer whole, back on its
         stored layers (`objective`'s stage sites at the count it holds, one stage's included), every mirror
-        alike; a state on its layers, or stacked as this run stacks, as it is."""
+        alike. The destination's logical rows apply regardless of where a donor snapshot lies."""
         from dew.nn.backbones.layer_names import stacked_by_stage, stage_count
 
         if stacked_by_stage(state.variables):
@@ -287,8 +284,7 @@ class StageLocal:
                 sites = objective.stage_sites(shapes, held)
                 state = self.state(state, lambda tree: _walked(
                     tree, sites, lambda site, where, node: site.view.layer_form(node, _layer_rows)))
-        # A supplied table takes the destination's vocabulary padding, like all its mirrors.
-        return self.state(state, self.tables.padded) if self.tables.entries else state
+        return state
 
     def holds(self, variables) -> bool:
         """Whether `variables` hold their runs stacked by stage."""
@@ -374,10 +370,12 @@ class StageLocal:
             return placement_of(state)
         return self.state(placement_of(self.state(state, self.row_shapes)), self.placement)
 
-    def stacked_shapes(self, state: TrainState) -> TrainState:
-        """The shapes of `state`, a state given whole, as the step holds it, its runs stacked by stage
-        (`supplied`): what a run checks against its first batch before it places the state."""
-        return jax.eval_shape(functools.partial(self.state, convert=self.staged), state)
+    def supplied_shapes(self, state: TrainState) -> tuple[TrainState, TrainState]:
+        """Shapes at the destination's vocabulary extents, before and after stacking the runs."""
+        whole = jax.eval_shape(lambda given: given, state)
+        if self.tables.entries:
+            whole = self.tables.padded(whole)
+        return whole, self.state(whole, self.staged_shapes) if self.sites else whole
 
     def supplied(self, state: TrainState, validated: Callable[[TrainState], TrainState], *,
                  consumed: bool = False, sources: TrainState | None = None) -> tuple[TrainState, TrainState]:
@@ -392,33 +390,40 @@ class StageLocal:
         state as its caller handed it where `state` was made of it (`received`'s banks cut to another stage
         count, `afresh`'s schedules), gives its moving arrays over the same way."""
         stack = functools.partial(self.state, convert=self.staged)
-        placement = validated(self.stacked_shapes(state))
-        from dew.distributed.host import released
+        whole, staged = self.supplied_shapes(state)
+        placement = validated(staged)
+        laid = validated(whole) if self.sites else placement
+        # Resize each table and every mirror directly onto the destination shards. Trimming
+        # first on the source mesh would replicate rows that mesh does not divide.
+        if self.tables.entries:
+            # A fit checks the concrete handoff. A placement traced over a model draw
+            # has only abstract values, with no shards or rows to inspect.
+            if jax_core.trace_state_clean():
+                agreed("supplied vocabulary rows", functools.partial(self.tables.check_padding, state))
+            state = self.tables.padded(state, laid)
+        from dew.distributed.host import released, transfer
         from dew.state import apart, together  # read where called, as this module reads dew.state's types
 
-        given = () if not consumed or sources is None else apart(sources)[0]
-        if not self.sites:
-            # Placed as a plain layout places a state its step takes over; of what the caller handed, the
-            # arrays `state` was cut from and holds none of are freed (row 13238: a two-stage run's banks cut
-            # onto the layers of a run that keeps every layer whole stayed beside them).
-            placed = jax.device_put(state, placement)
-            kept = {id(leaf) for leaf in jax.tree.leaves((state, placed))}
-            released([leaf for leaf in jax.tree.leaves(given)
-                      if isinstance(leaf, jax.Array) and id(leaf) not in kept])
-            return placed, placement
-        laid = validated(jax.eval_shape(lambda given: given, state))
         if not consumed:
-            return owned_program(stack, out_shardings=placement)(jax.device_put(state, laid)), placement
+            placed = transfer(state, laid)
+            if self.sites:
+                placed = owned_program(stack, out_shardings=placement)(placed)
+            return placed, placement
 
         # Placed whole giving the handed arrays over (`donate`, where a placement other than theirs copies
         # them), then stacked giving the placed ones over; the handed arrays no placement or stacking
         # aliased are freed after (`host.released`), as nothing reads the handed state again: a
         # placement JAX reshards by slicing gives nothing over, and a layer stacked anew aliases nothing.
         (handed, frozen), (moving_laid, frozen_laid) = apart(state), apart(laid)
-        moving = jax.device_put(handed, moving_laid, donate=True)
-        stacking = owned_program(lambda moving, frozen: stack(together(moving, frozen)),
-                                 out_shardings=placement, donate_argnums=0)
-        stacked = stacking(moving, jax.device_put(frozen, frozen_laid))
+        given = () if sources is None else apart(sources)[0]
+        moving = transfer(handed, moving_laid, donate=True)
+        placed_frozen = transfer(frozen, frozen_laid)
+        if self.sites:
+            stacking = owned_program(lambda moving, frozen: stack(together(moving, frozen)),
+                                     out_shardings=placement, donate_argnums=0)
+            stacked = stacking(moving, placed_frozen)
+        else:
+            stacked = together(moving, placed_frozen)
         # Never one the stacked state holds itself (an input a program hands back as its output).
         kept = {id(leaf) for leaf in jax.tree.leaves(stacked)}
         released([leaf for leaf in jax.tree.leaves((moving, handed, given))

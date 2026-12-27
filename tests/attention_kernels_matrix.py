@@ -3,11 +3,15 @@ generations, kernels (`flash`, `triton`, `cudnn`, `rime`, `tpu`, the split forwa
 masks."""
 
 import contextlib
+import importlib
+import os
 from typing import get_args
 
+import lane_environment
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from attention_oracle import kept, traced_attention_terms
 from jax.sharding import Mesh
 from kernel_matrix import AXES, head_shapes, matrix_cell
@@ -15,6 +19,8 @@ from reference_error import assert_as_exact
 
 from dew.nn import attention, attention_kernels
 from dew.nn.kernels import generation, selection
+from dew.nn.kernels.lowered import custom_calls
+from dew.telemetry.instrumentation import custom_call_kind
 
 CHOICE = "attention"
 REFERENCE = "reference"
@@ -25,6 +31,9 @@ LENGTH = 1024
 DOCUMENTS = 4
 SEEDS = 8
 HEADS = {"mha": (8, 8), "gqa-8-2": (8, 2)}
+VENDOR = frozenset({"attention", "packed_attention"})
+"""The kinds of launch a vendor's fused attention lowers to, cuDNN's or FlashAttention's (`custom_call_kind`),
+which reads them alike: whose each is, `_vendors` reads by the targets FlashAttention's wheel registers."""
 
 
 def _kept(mask: str) -> np.ndarray:
@@ -51,6 +60,12 @@ def _terms(keep):
             return tuple(traced_attention_terms(query, key, value, dout, keep)[:4])
 
     return terms
+
+
+def _forward_terms(keep):
+    """The output's terms alone (`_terms`), an undifferentiated call's."""
+    terms = _terms(keep)
+    return lambda query, key, value: terms(query, key, value, jnp.zeros_like(query))[0]
 
 
 def _attended(case: dict[str, str], kernel: str):
@@ -139,16 +154,64 @@ CASES = (
 )
 
 
+@contextlib.contextmanager
+def _schedules(kernel: str):
+    """The XLA flags `kernel`'s cell runs under: the lane's, but where its backward needs XLA's default
+    schedules (FlashAttention's atomic sum of the query gradient, which `--xla_gpu_deterministic_ops` refuses:
+    `attention_kernels.FLASH_BACKWARD`) those of a user's process, without that flag
+    (`lane_environment.without_deterministic_ops`); every other kernel keeps the lane's ordered schedules."""
+    with pytest.MonkeyPatch.context() as patch:
+        if any(need.code == "deterministic" for need in attention_kernels.ATTENTION.kernel(kernel).supports):
+            flags = os.environ.get("XLA_FLAGS", "")
+            patch.setenv("XLA_FLAGS", lane_environment.without_deterministic_ops(flags))
+        yield
+
+
 @matrix_cell("attention_kernels", CASES)
 def a_kernels_training_step_is_on_par(case: tuple[str, ...]) -> None:
+    """A kernel's training step on par with XLA's attention from float64 truth, its route the kernel's; and a
+    split route's undifferentiated call on its vendor's forward (`_forward_is_on_par`), which its training
+    step, Rime's both ways, never runs."""
     named = dict(zip(AXES["attention_kernels"], case, strict=True))
     heads, kv_heads, width, dtype = head_shapes(named, HEADS)
-    with generation.routes() as routes:
-        assert_as_exact(jax.jit(_step(named, named["kernel"])), jax.jit(_step(named, REFERENCE)),
-                        _operands(width, heads, kv_heads, dtype), "-".join(case), seeds=SEEDS,
-                        terms=_terms(_kept(named["mask"])))
+    draw, keep, kernel = _operands(width, heads, kv_heads, dtype), _kept(named["mask"]), named["kernel"]
+    with _schedules(kernel), generation.routes() as routes:
+        assert_as_exact(jax.jit(_step(named, kernel)), jax.jit(_step(named, REFERENCE)), draw, "-".join(case),
+                        seeds=SEEDS, terms=_terms(keep))
     recorded = {found.kernel for found in routes if found.choice == CHOICE}
-    assert recorded == {named["kernel"], REFERENCE}, sorted(recorded)
+    assert recorded == {kernel, REFERENCE}, sorted(recorded)
+    if attention_kernels.primal_alone(kernel) is not None:
+        _forward_is_on_par(named, "-".join(case), draw, keep)
+
+
+def _vendors(calls) -> set[str]:
+    """Whose launches `calls` (a lowered program's custom calls) make: 'flash' for a fused attention whose
+    target FlashAttention's wheel registers (`dew_flash_attn.TARGETS`), 'cudnn' for any other (cuDNN's, the
+    only other fused attention `custom_call_kind` reads), 'rime' for Rime's launch."""
+    flash = importlib.import_module("dew_flash_attn").TARGETS
+    found = set()
+    for call in calls:
+        kind = custom_call_kind(call.target)
+        if kind == "rime":
+            found.add("rime")
+        elif kind in VENDOR:
+            found.add("flash" if call.target in flash else "cudnn")
+    return found
+
+
+def _forward_is_on_par(named: dict[str, str], label: str, draw, keep) -> None:
+    """A split route's undifferentiated call (`attention_kernels.primal_alone`): lowered to its own vendor's
+    fused attention alone, FlashAttention's or cuDNN's as the route names it, no other's and no Rime launch,
+    and on par with XLA's attention from float64 truth."""
+    import tier_wire
+
+    vendor = attention_kernels.primal_alone(named["kernel"])[0]
+    forward = jax.jit(_attended(named, named["kernel"]))
+    if not tier_wire.preparing():
+        calls = custom_calls(forward.lower(*_spec(named)[:3]))
+        assert _vendors(calls) == {vendor}, (vendor, [call.target for call in calls])
+    assert_as_exact(forward, jax.jit(_attended(named, REFERENCE)), lambda seed: draw(seed)[:3],
+                    f"{label} undifferentiated", seeds=SEEDS, terms=_forward_terms(keep))
 
 
 def heads_shard(case: dict[str, str], kernel: str):

@@ -582,8 +582,9 @@ class Layout:
         if not self.host_parameters:
             return hosted
         trained = {"params": state.variables.get("params", {})}
-        tables = [tuple(parameter_path(at))[1:] for at, _ in jax.tree_util.tree_flatten_with_path(trained)[0]
-                  if looked_up(at) and host_selected(self.host_parameters, _variable_path(at))]
+        tables = [tuple(parameter_path(at))[1:]
+                  for at, leaf in jax.tree_util.tree_flatten_with_path(trained)[0]
+                  if host_selected(self.host_parameters, _variable_path(at)) and looked_up(at, leaf.ndim)]
 
         def mirrored(at, sharding):
             names = tuple(parameter_path(at))

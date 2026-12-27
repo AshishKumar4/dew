@@ -2138,14 +2138,14 @@ def abstract[TreeT](fn: Callable[..., TreeT], *args) -> TreeT:
 
 
 def abstract_draw[TreeT](init: Callable[..., TreeT], *args) -> TreeT:
-    """`abstract` of a whole model's draw, `init(*args)`, which traces the model as much as a step does: read
-    as an earlier process kept it where one did (`OuterProgram.shapes`), so a load whose tree it checks and a
-    tower whose axes it reads trace no draw again. An `init` that closes over arrays or is an objective's
-    own, which no record names, is traced each time: a tree of weights comes among `args`."""
+    """Trace `init(key, *args)` with an abstract key and no placement rules. Reuse a recorded draw
+    (`OuterProgram.shapes`) across processes. A closure over arrays or an objective's own draw has no
+    such record. Pass a tree of weights among `args`."""
     from dew.nn.kernels.options import owned_program
 
     with bound_rules(None):
-        return owned_program(init, restarted=True).shapes(*args)
+        key = jax.eval_shape(lambda: jax.random.key(0))
+        return owned_program(init, restarted=True).shapes(key, *args)
 
 
 def drawn_axes(init: Callable[..., Mapping], *inputs) -> dict[Suffix, LogicalAxes]:
@@ -2154,7 +2154,7 @@ def drawn_axes(init: Callable[..., Mapping], *inputs) -> dict[Suffix, LogicalAxe
     the one table a plain tree of it is placed and stepped by, whether a run's objective holds it
     (`Objective.parameter_axes`), a load places by it (`dew.interop.Pretrained`) or a tower carries its
     own (`dew.interop.components.bind_component`)."""
-    return boxed_axes(abstract_draw(init, jax.random.key(0), *inputs))
+    return boxed_axes(abstract_draw(init, *inputs))
 
 
 def ruled_boxes(table: Mapping[Suffix, LogicalAxes], rules: LogicalAxisRules) -> dict[Suffix, LogicalAxes]:

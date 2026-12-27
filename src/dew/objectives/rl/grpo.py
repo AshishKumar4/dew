@@ -21,7 +21,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import struct
+from flax import linen as nn, struct
 
 from dew.artifacts import TokenScores
 from dew.batch import SEGMENTS_FIELD, Batch, Variables, loop_passes_given, thaw
@@ -32,10 +32,18 @@ from dew.nn.flops import MissingFlopsCount, document_fork_lengths, forked_flops
 from dew.nn.inputs import rotate_rows
 from dew.nn.precision import at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress
-from dew.nn.protocols import CountedLogits, LogitsWidth, StatesVocabulary, head_table, logits_width
+from dew.nn.protocols import (
+    CountedLogits,
+    LogitsWidth,
+    Looped,
+    Looping,
+    StatesVocabulary,
+    head_table,
+    logits_width,
+)
 from dew.nn.scatter import slice_sequence, token_placed
 from dew.nn.sharding import whole_along
-from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown
+from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown, Source
 from dew.objectives.lm.chunked import (
     centered_score_loss,
     final_read,
@@ -163,6 +171,25 @@ def _band(name: str, band) -> tuple[float, float] | None:
     return low, high
 
 
+def _teacher(model: nn.Module, passes: int | None) -> nn.Module:
+    """The bound starting policy at its fixed teacher depth, even in later, shorter training phases."""
+    if passes is None:
+        return model
+    loop = model.loop if isinstance(model, Looped) else None
+    if type(passes) is not int or passes < 1 or loop is None or passes > loop.steps:
+        raise ValueError(f"oprd_teacher_passes is a positive count of passes within the loop's "
+                         f"{None if loop is None else loop.steps}, or None, got {passes!r}")
+    if passes == loop.steps:
+        return model
+    if not isinstance(model, Looping):
+        raise ValueError("a different teacher depth requires a model that can change its loop")
+    horizon = loop.backprop_steps
+    teacher = model.with_passes(passes, backprop_steps=None if horizon is None else min(horizon, passes))
+    if not isinstance(teacher, nn.Module):
+        raise ValueError("the model cannot run the requested teacher depth")
+    return teacher
+
+
 class GRPOObjective(TokenScorer):
     """Trains a policy on sampled rollouts with the GRPO loss (arXiv:2402.03300, equation 4).
 
@@ -172,7 +199,8 @@ class GRPOObjective(TokenScorer):
     `compute_policy_loss_vanilla` with `token-mean` and `kl_penalty_forward`
     with `k3`).
 
-    `beta` is the KL strength, and at 0.0 no frozen reference is allocated.
+    `beta` sets the KL strength. A frozen reference is kept for a KL term,
+    a reference reward or a teacher scored by the scheduler.
     `kl_term` is its estimator (`KL_TERMS`). `reward_kl` is a reference
     penalty in the reward instead (RLOO's, arXiv:2402.14740 equation 3): the
     rollout subtracts `reward_kl` times each call's summed log-ratio of the
@@ -244,7 +272,13 @@ class GRPOObjective(TokenScorer):
     and not at all where they do not. Its sum over the tokens is reduced as the policy term's
     is, over the same mass, at `sampling_temperature`. `oprd_decay_steps` takes the weight
     linearly to zero over that many committed updates, so the run ends on the policy term
-    alone; None holds it.
+    alone; None holds it. With `oprd_top_k`, a rollout scheduler scores both columns itself
+    beside its proximal rescoring while the weight is above zero (`proximal_and_oprd`,
+    `scheduler.scored_rows_with_oprd`): the student's top `oprd_top_k` ids and, over them, the
+    frozen starting policy (the state's reference, which the objective then keeps) as the
+    teacher, `oprd_chunk_tokens` tokens of a row a block, a looped teacher at
+    `oprd_teacher_passes` where set (within its loop's steps). After decay the scheduler
+    skips the teacher and emits both columns at width zero.
     """
 
     # The loss is a policy-gradient surrogate: its value is no measure of
@@ -263,7 +297,7 @@ class GRPOObjective(TokenScorer):
     scored_fields = (PROMPT_KEY, LENGTH_KEY)
     """Validation scores the prompts alone, for their perplexity under the policy."""
 
-    def __init__(self, model, seq_len: int, beta: float = 0.0,
+    def __init__(self, model: nn.Module | Source[nn.Module], seq_len: int, beta: float = 0.0,
                  epsilon_low: float = 0.2, epsilon_high: float = 0.2,
                  dual_clip: float = 3.0, *, policy_loss: str = "ppo", aggregation: str = "token-mean",
                  behavior_importance: float | tuple[float, float] | None = None,
@@ -271,8 +305,9 @@ class GRPOObjective(TokenScorer):
                  geometric_mask: tuple[float, float] | None = None,
                  sampling_temperature: float = 1.0, balance: ExpertBalance | None = None,
                  aggregation_tokens: int | None = None, kl_term: str = "k3", reward_kl: float = 0.0,
-                 oprd_lambda: float = 0.0, oprd_decay_steps: int | None = None, score_centering: bool = False,
-                 **options):
+                 oprd_lambda: float = 0.0, oprd_decay_steps: int | None = None, oprd_top_k: int = 0,
+                 oprd_chunk_tokens: int = 128, oprd_teacher_passes: int | None = None,
+                 score_centering: bool = False, **options):
         if beta < 0 or reward_kl < 0:
             raise ValueError(f"beta and reward_kl scale a KL penalty, so they are non-negative, got {beta} "
                              f"and {reward_kl}")
@@ -282,6 +317,11 @@ class GRPOObjective(TokenScorer):
         if oprd_decay_steps is not None and (type(oprd_decay_steps) is not int or oprd_decay_steps < 1):
             raise ValueError(f"oprd_decay_steps is a positive number of updates or None, got "
                              f"{oprd_decay_steps}")
+        if type(oprd_top_k) is not int or oprd_top_k < 0:
+            raise ValueError(f"oprd_top_k is a count of the student's top ids, zero for none, got "
+                             f"{oprd_top_k!r}")
+        if type(oprd_chunk_tokens) is not int or oprd_chunk_tokens < 1:
+            raise ValueError(f"oprd_chunk_tokens is a positive count of tokens, got {oprd_chunk_tokens!r}")
         if policy_loss not in POLICY_LOSSES:
             raise ValueError(f"policy_loss must be one of {POLICY_LOSSES}, got {policy_loss!r}")
         if aggregation not in AGGREGATIONS:
@@ -298,10 +338,15 @@ class GRPOObjective(TokenScorer):
         self.reward_kl = reward_kl
         self.oprd_lambda = float(oprd_lambda)
         self.oprd_decay_steps = oprd_decay_steps
+        self.oprd_top_k, self.oprd_chunk_tokens = oprd_top_k, oprd_chunk_tokens
+        self.oprd_teacher_passes = oprd_teacher_passes
         self.score_centering = score_centering
         super().__init__(model, seq_len, balance=balance, **options)
-        # The reference is the starting policy, frozen at unit decay, where a KL term reads it.
-        self.ema = EMASpec.constant(1.0 if beta > 0 or reward_kl > 0 else None)
+        self._teacher_model = _teacher(self.model, oprd_teacher_passes)
+        # The reference is the starting policy, frozen at unit decay, where a KL term reads it, or the
+        # reverse distillation scores it as its teacher (`distills_at`).
+        distills = self.oprd_lambda > 0 and self.oprd_top_k > 0
+        self.ema = EMASpec.constant(1.0 if beta > 0 or reward_kl > 0 or distills else None)
         # The batch is packed `input_ids` rows, not the LM's text windows, its ids the model's embedding
         # table's, checked before scoring as an LM run's are (`Field.indexing`, row 9018; PPO's actor too).
         self.inputs = InputSpec(sample=Field.indexing(IDS_KEY, (seq_len + 1,), self.model))
@@ -401,7 +446,7 @@ class GRPOObjective(TokenScorer):
                     + np.sum(moving, axis=-1, dtype=np.int64))
             if cols.any():
                 head += self._selected_head_flops(model, head_rows, cols, training=training)
-        if self.oprd_lambda > 0:
+        if self.oprd_lambda > 0 and self._distilled(batch):
             if DISTILLED_SUPPORT_KEY not in batch:
                 raise MissingFlopsCount("OPRD FLOP accounting requires distilled_support in the batch")
             dist_ids = np.asarray(batch[DISTILLED_SUPPORT_KEY], np.int32)[:, 1:]
@@ -487,7 +532,7 @@ class GRPOObjective(TokenScorer):
         # collection MuonClip reads and the routers the balance reads come from the
         # same live forward when asked for.
         routed = self.balance is not None
-        distilled = self.oprd_lambda > 0 or self.score_centering
+        distilled = (self.oprd_lambda > 0 and self._distilled(batch)) or self.score_centering
         if qk_stats or routed or watched or amax or distilled:
             policy, scores = self._packed_scores(params, batch, qk_stats=qk_stats, routing=routed,
                                                  watched=watched, progress=progress, amax=amax)
@@ -515,6 +560,14 @@ class GRPOObjective(TokenScorer):
         The policy's log-probabilities are recomputed from the rollout's own
         ids, so every term uses the tokens that were actually sampled.
         """
+        # A compiled step checks this same verdict against its committed
+        # clock outside the gradient. Keep the staged loss free of effects.
+        if (valid := self.admit_at(batch, step.updates)) is not None:
+            from jax.core import Tracer
+            from jax.experimental import checkify
+
+            check = checkify.debug_check if isinstance(valid, Tracer) else checkify.check
+            check(valid, "empty teacher support before its decay")
         terms = self._terms(variables, batch, qk_stats=step.qk_stats, watched=step.watched is not None,
                             progress=self.progress(step), amax=step.amax)
         mask = terms.mask
@@ -572,13 +625,15 @@ class GRPOObjective(TokenScorer):
             metrics.update({"centering": Ratio(centered, mass), **centering})
             objective = Ratio(objective.total + centered, mass)
         if self.oprd_lambda > 0:
-            distilled, distillation = self.reverse_distillation(variables, batch, terms, effective, keep,
-                                                                importance)
             weight = self.oprd_weight(step.updates)
             # One weight a step, whichever of its microbatches reads it.
             stated = Ratio(weight, jnp.ones_like(weight))
-            metrics.update({"oprd": Ratio(distilled, mass), "oprd/lambda": stated, **distillation})
-            objective = Ratio(objective.total + weight * distilled, mass)
+            metrics["oprd/lambda"] = stated
+            if self._distilled(batch):
+                distilled, distillation = self.reverse_distillation(variables, batch, terms, effective, keep,
+                                                                    importance)
+                metrics.update({"oprd": Ratio(distilled, mass), **distillation})
+                objective = Ratio(objective.total + weight * distilled, mass)
         statistics, effects = objective, None
         if self.balance is not None:
             # The router positions that count are the response tokens the policy's forward reads: a token's
@@ -599,6 +654,103 @@ class GRPOObjective(TokenScorer):
             return jnp.asarray(self.oprd_lambda, jnp.float32)
         left = 1.0 - jnp.asarray(updates, jnp.float32) / self.oprd_decay_steps
         return self.oprd_lambda * jnp.maximum(left, 0.0)
+
+    def distills_at(self, updates: int) -> bool:
+        """Whether a call at `updates` committed updates scores the reverse distillation's columns itself
+        (`proximal_and_oprd`: the student's `oprd_top_k` top ids and the frozen reference's log-probabilities
+        over them): where its weight is above zero (`oprd_weight`, before `oprd_decay_steps`)."""
+        return (self.oprd_lambda > 0 and self.oprd_top_k > 0
+                and (self.oprd_decay_steps is None or updates < self.oprd_decay_steps))
+
+    def admit_at(self, batch: Batch, updates: jax.Array, prior: jax.Array | None = None) -> jax.Array | None:
+        """A zero-width support marks an expired teacher. The committed
+        clock decides whether this call may use such a batch, including
+        calls reusing a step compiled at a different update.
+        """
+        if not self.oprd_lambda or self._distilled(batch):
+            return prior
+        if self.oprd_decay_steps is None:
+            raise ValueError("an active teacher needs nonempty support")
+        valid = updates >= self.oprd_decay_steps
+        return valid if prior is None else prior & valid
+
+    def _distilled(self, batch) -> bool:
+        """A scheduler packs an empty support pair once the teacher has decayed.
+        A missing column still fails the same way as in a run with no decay.
+        """
+        empty = (*jnp.shape(batch[IDS_KEY]), 0)
+        return not all(key in batch and jnp.shape(batch[key]) == empty
+                       for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY))
+
+    def proximal_and_oprd(self, params: Variables, teacher_params: Variables, batch, *,
+                          progress: Progress = END) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """The packed rows' proximal log-probabilities (`packed_log_probs`) beside the reverse distillation's
+        columns, from one forward of the student and one of the frozen teacher: each trained token's
+        student top `oprd_top_k` ids at `sampling_temperature` (`DISTILLED_SUPPORT_KEY`, -1 elsewhere) and
+        the teacher's log-probabilities renormalized over them (`TEACHER_LOG_PROBS_KEY`), `[rows, width, K]`
+        beside the ids, the first column, which predicts nothing, padding. The student reads the rows as the
+        loss does (their packing, recorded routing and count of passes); the teacher routes on its own, at
+        `oprd_teacher_passes` where set. A head's matrix scores them `oprd_chunk_tokens` tokens at a time,
+        the teacher's at the student's top ids alone; a head no matrix gives, over its full logits."""
+        proximal, scores = self._packed_scores(params, batch, progress=progress)
+        ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
+        scorer = self.substituted((self._teacher_model,))
+        frozen = thaw(teacher_params)
+        taught = scorer.token_scores(frozen, ids, coordinates=packed_coordinates(batch), progress=progress)
+        trained = jnp.asarray(batch[RESPONSE_MASK_KEY])[:, 1:] != 0
+        student, teacher = head_table(self.model, thaw(params)), head_table(scorer.model, frozen)
+        if student is not None and teacher is not None:
+            top_ids, taught_log_probs = self._distilled_by_heads(student, teacher, scores.hidden,
+                                                                 taught.hidden, trained)
+        else:
+            temperature = self.sampling_temperature
+            logits = model_logits(self.model, thaw(params), scores.hidden).astype(jnp.float32) / temperature
+            _, top_ids = jax.lax.top_k(logits, min(self.oprd_top_k, logits.shape[-1]))
+            top_ids = jnp.where(trained[..., None], top_ids, -1).astype(jnp.int32)
+            taught_logits = model_logits(scorer.model, frozen, taught.hidden).astype(jnp.float32)
+            chosen = jnp.take_along_axis(taught_logits / temperature, jnp.maximum(top_ids, 0), axis=-1)
+            taught_log_probs = jnp.where(trained[..., None], jax.nn.log_softmax(chosen, axis=-1), 0.0)
+        rows, _, kept = top_ids.shape
+        return (proximal,
+                jnp.concatenate([jnp.full((rows, 1, kept), -1, jnp.int32), top_ids], axis=1),
+                jnp.concatenate([jnp.zeros((rows, 1, kept), jnp.float32), taught_log_probs], axis=1))
+
+    def _distilled_by_heads(self, student, teacher, hidden: jax.Array, taught: jax.Array, trained: jax.Array
+                            ) -> tuple[jax.Array, jax.Array]:
+        """`proximal_and_oprd`'s columns over the heads' matrices, `[rows, seq, K]` beside the targets,
+        `oprd_chunk_tokens` tokens at a time: the student's logits over its vocabulary (`OutputTable.logits`)
+        and their top ids, the teacher's at those ids alone, its matrix's rows for them gathered for the
+        block, their scale, bias and softcap the head's own."""
+        rows, seq = trained.shape
+        kept, temperature = min(self.oprd_top_k, student.vocab), self.sampling_temperature
+        chunk = max(1, min(seq, self.oprd_chunk_tokens))
+        blocks = -(-seq // chunk)
+        # OutputTable owns the selected-row gather, including tied tables
+        # held on the host and quantized rows decoded only when read.
+        selected = jax.vmap(jax.vmap(lambda x, ids: teacher.columns(x, ids, temperature=temperature)))
+
+        def blocked(values, *, fill):
+            padded = jnp.pad(values, [(0, 0), (0, blocks * chunk - seq)] + [(0, 0)] * (values.ndim - 2),
+                             constant_values=fill)
+            return padded.reshape(rows, blocks, chunk, *values.shape[2:]).swapaxes(0, 1)
+
+        def block(_, piece):
+            mine, theirs, live = piece
+            _, top = jax.lax.top_k(student.logits(mine, temperature=temperature), kept)
+            top = jnp.where(live[..., None], top, -1)
+            chosen = jnp.maximum(top, 0)
+            logits = selected(theirs, chosen)
+            log_probs = jnp.where(live[..., None], jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1),
+                                  0.0)
+            return None, (top.astype(jnp.int32), log_probs)
+
+        _, (top_ids, log_probs) = jax.lax.scan(block, None, (blocked(hidden, fill=0), blocked(taught, fill=0),
+                                                             blocked(trained, fill=False)))
+
+        def joined(stacked):
+            return stacked.swapaxes(0, 1).reshape(rows, blocks * chunk, kept)[:, :seq]
+
+        return joined(top_ids), joined(log_probs)
 
     def reverse_distillation(self, variables: Variables, batch, terms: _Terms, effective: jax.Array,
                              keep: jax.Array, importance=None) -> tuple[jax.Array, dict[str, jax.Array]]:

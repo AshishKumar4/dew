@@ -13,7 +13,7 @@ import test_gemm_blockwise as gemm_blockwise
 import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
 from arm_store import ShapedAlike
-from gpu_flow import Cell, cells_of, covering, in_parts, parted, run_cells
+from gpu_flow import Cell, by_turn, covering, in_parts, parted, run_cells
 from jax.experimental.pallas import fuser
 from reference_error import ahead_arm, assert_as_exact
 from test_gemm_template import rms_norm as template_rms_norm
@@ -204,19 +204,22 @@ CUBLAS_BF16 = "cuBLASLt's dense bf16 product stored in bf16, which no CPU dot co
 
 
 KERNEL_PARTS = 6
-"""The kernels flow's parts (`in_parts`): six, so each part's prepare, its native tail and fallback cells
+"""The kernels flow's parts (`by_turn`): six, so each part's prepare, its native tail and fallback cells
 among them, stays within a prepare group's bound beside the join matrix's (rows 12759, 13037)."""
 
 JOIN_PARTS = 2
-"""The join matrix's parts (`in_parts`), so each part's prepare stays within a prepare group's bound."""
+"""The join matrix's parts (`in_parts_on_its_gpus`), so each part's prepare stays within a prepare group's
+bound."""
+
+GEMM_PARTS = 3
+"""The GEMM matrix's parts (`in_parts_on_its_gpus`), so each part's cells, their first lifts on an emulated
+GPU among them, end within a part's bound."""
 
 
-@in_parts(KERNEL_PARTS)
-@pytest.mark.generations("sm80", "sm90", "sm100", beside=True)
-def test_the_gemm_kernels_run_on_this_gpu(part):
-    """`gpu_flow.covering`: each kept for a GPU-only fault by name, the fewest others covering native axes,
-    the rest the CPU's, interpreted and compile-gated."""
-    run_cells(parted(covering([
+def _kernel_cells() -> list[Cell]:
+    """The GEMM kernels flow's cells (`gpu_flow.covering`): each kept for a GPU-only fault by name, the fewest
+    others covering native axes, the rest the CPU's, interpreted and compile-gated."""
+    return covering([
         Cell("a fused projection trains its producer and epilogue",
              a_fused_projection_trains_its_producer_and_epilogue, "sm90",
              native={"launch": "fuser's stages", "pass": "training"}),
@@ -233,71 +236,79 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                native={"launch": "nvfp4 packed"})
           for name in ("sm90", "sm80")),
         *_syrk_and_tail_cells(),
-    ]), part, KERNEL_PARTS))
+    ])
 
 
-def test_the_gemm_matrix_holds_on_this_gpu():
-    """GEMM's check-1 matrix: template route's training step vs the reference path, XLA's ragged dot.
-    Cells with a GPU-only red seeded, each on its own GPU; rest on CPU."""
-    run_cells(kernel_matrix.seeded_cells("gemm"))
+@in_parts(*by_turn(KERNEL_PARTS, _kernel_cells), "sm80", "sm90", "sm100", beside=True)
+def test_the_gemm_kernels_run_on_this_gpu(part):
+    """The GEMM kernels flow (`_kernel_cells`), a part of it each (`KERNEL_PARTS`): its unpinned cells on an
+    A100, an H100, a B200 and any GPU, each pinned one on its own."""
+    run_cells(parted(_kernel_cells(), part, KERNEL_PARTS))
 
 
-@kernel_matrix.seeded_on("fused_gemm")
+@kernel_matrix.in_parts_on_its_gpus("gemm", GEMM_PARTS)
+def test_the_gemm_matrix_holds_on_this_gpu(part):
+    """GEMM's check-1 matrix (`gemm_matrix`): Rime's launches' training step on par with the reference
+    path's, XLA's ragged dot, every cell on its own GPU, a part of them each (`GEMM_PARTS`)."""
+    run_cells(parted(kernel_matrix.cells_on("gemm", "gpu"), part, GEMM_PARTS))
+
+
+@kernel_matrix.on_its_gpus("fused_gemm")
 def test_the_fused_gemm_matrix_holds_on_this_gpu():
-    """Check-1 matrix: producer and consumers fused into the template's stages
-    vs XLA's; a GPU-only red seeded per case, each cell on its own GPU, other pairs the CPU's."""
-    run_cells(kernel_matrix.seeded_cells("fused_gemm"))
+    """The fused GEMM's check-1 matrix (`fused_gemm_matrix`): producer and consumers fused into
+    the launch's stages on par with XLA's, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("fused_gemm", "gpu"))
 
 
-@kernel_matrix.seeded_on("nvfp4")
+@kernel_matrix.on_its_gpus("nvfp4")
 def test_the_nvfp4_matrix_holds_on_this_gpu():
-    """Seeded cells: check-1 training step, matrix decoded in mainloop vs once a call;
-    a GPU-only red seeded at each case, each cell on its own GPU; the other pairs are the CPU's."""
-    run_cells(kernel_matrix.seeded_cells("nvfp4"))
+    """The NVFP4 product's check-1 matrix (`nvfp4_matrix`): its training step, the matrix decoded
+    in the launch on par with decoded once a call, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("nvfp4", "gpu"))
 
 
-@pytest.mark.generations("sm80", "sm90")
+@kernel_matrix.on_its_gpus("prologue_pullback")
 def test_the_prologue_pullback_matrix_holds_on_this_gpu():
-    """The prologue pullback's check-1 matrix run natively (`prologue_pullback_matrix`), each cell of this
-    GPU's generation: a gated product's pullback through its down projection's prologue on the rows' launch
+    """The prologue pullback's check-1 matrix run natively (`prologue_pullback_matrix`), every cell on its own
+    GPU: a gated product's pullback through its down projection's prologue on the rows' launch
     on par with XLA's fusion of the same VJP, which only this run checks natively."""
-    run_cells(cells_of(kernel_matrix.check("prologue_pullback")))
+    run_cells(kernel_matrix.cells_on("prologue_pullback", "gpu"))
 
 
-@pytest.mark.generations(*kernel_matrix.AXES["mxfp8"]["generation"])
+@kernel_matrix.on_its_gpus("mxfp8")
 def test_the_mx_matrix_holds_on_this_gpu():
-    """Check-1 matrix: the template's MXFP8 and NVFP4 products against decoded operands' product in XLA;
-    Blackwell's block-scaled MMA and scale loads, which no interpreter runs, though no red seeded them, and
-    the launch's fp32 sums through an epilogue in XLA (`rime_sums`)."""
-    run_cells(covering(cells_of(
-        kernel_matrix.check("mxfp8"),
-        native=lambda case: dict(zip(("format", "out_dtype", "epilogue"), (case[1], case[4], case[5]),
-                                     strict=True)))))
+    """The MXFP8 and NVFP4 block-scaled products' check-1 matrix (`mx_matrix`) against the decoded
+    operands' product in XLA: Blackwell's block-scaled MMA and scale loads, and the launch's fp32 sums
+    through an epilogue in XLA (`rime_sums`), every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("mxfp8", "gpu"))
 
 
-@in_parts(JOIN_PARTS)
-@pytest.mark.generations(*kernel_matrix.AXES["join"]["generation"])
+@kernel_matrix.in_parts_on_its_gpus("join", JOIN_PARTS)
 def test_the_join_matrix_holds_on_this_gpu(part):
-    """tests/join_matrix.py check-1: two projections joined, or q, k, v side by side, matching them apart.
-    Hopper's side-by-side forward and chained input gradient use warpgroup MMA, only interpreted on CPU: a
-    covering of each GPU's joins, their activations and dtypes, the bias and gate hooks the CPU's."""
-    run_cells(parted(covering(cells_of(
-        kernel_matrix.check("join"),
-        native=lambda case: {"join": case[1], "activation": case[2], "dtype": case[5]})), part, JOIN_PARTS))
+    """The join's check-1 matrix (`join_matrix`): two projections joined, or q, k, v side by side,
+    on par with them apart, every cell on its own GPU, a part of them each (`JOIN_PARTS`)."""
+    run_cells(parted(kernel_matrix.cells_on("join", "gpu"), part, JOIN_PARTS))
 
 
-@kernel_matrix.seeded_on("blockwise_fp8")
+@kernel_matrix.on_its_gpus("blockwise_fp8")
 def test_the_blockwise_matrix_holds_on_this_gpu():
-    """Seeded cells, check 1: the template's step-scaled walk against the scaled blocks
-    summed in XLA, seeded where only the GPU went red, each cell on its own GPU; other pairs the CPU's."""
-    run_cells(kernel_matrix.seeded_cells("blockwise_fp8"))
+    """The blockwise FP8 product's check-1 matrix (`blockwise_matrix`): the step-scaled walk on
+    par with the scaled blocks summed in XLA, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("blockwise_fp8", "gpu"))
 
 
-@kernel_matrix.seeded_on("low_rank")
+@kernel_matrix.on_its_gpus("low_rank")
 def test_the_low_rank_matrix_holds_on_this_gpu():
-    """Seeded cells check-1: a LoRA-adapted projection's training step, base product and
-    update fused vs apart; seeded GPU-only red per case, each cell on its own GPU; other pairs on CPU."""
-    run_cells(kernel_matrix.seeded_cells("low_rank"))
+    """The low-rank adapter's check-1 matrix (`low_rank_matrix`): a LoRA-adapted projection's
+    training step, its base product and update fused on par with them apart, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("low_rank", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("linear_ce")
+def test_the_linear_ce_matrix_holds_on_this_gpu():
+    """The fused linear cross-entropy's check-1 matrix (`linear_ce_matrix`), every cell on its own
+    GPU."""
+    run_cells(kernel_matrix.cells_on("linear_ce", "gpu"))
 
 
 def test_an_adapted_products_factor_gradients_hold_fp32_under_a_bf16_preset():

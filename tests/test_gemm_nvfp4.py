@@ -352,10 +352,8 @@ def test_grouped_projection_training_moves_only_live_rows_and_scales_its_columns
     assert products and {dtype for _, dtype in products} == {"bf16"}, products
     gradients = [(out, count) for call, count in calls if call.name.startswith(("dew_tgmm", "grouped_tgmm"))
                  for out in call.signature[1]]
-    # NVFP4's kernel gradient stores the joined bank's gradient in fp32 until Rime's narrow store lands
-    # (row 19967).
-    stored = "f32" if preset is NVFP4 else "bf16"
-    assert gradients == [(((groups, depth, sum(widths)), stored), 1)]
+    # Both recipes' kernel gradients apply their epilogues in-kernel and store bf16 directly.
+    assert gradients == [(((groups, depth, sum(widths)), "bf16"), 1)]
     if preset is FP8:
         # One staged BF16 copy and one E4M3 encoding per operand and its
         # cotangent suffice. Widening the routed rows before reducing their
@@ -386,8 +384,8 @@ def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
     lowered = lowered_for(gradient, tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in shapes), "sm100")
     stores = [dtype for call in kernel_calls(lowered, unrun=True)
               for shape, dtype in call.signature[1] if shape == (groups, depth, width)]
-    # Rime's kernel gradient stores the bank's gradient in fp32 until its narrow store lands (row 19967).
-    assert sorted(stores) == ["f32", "f32"], stores
+    # `raw` requests fp32 output; `trained` runs its tensor-scale epilogue in-kernel and stores bf16.
+    assert sorted(stores) == ["bf16", "f32"], stores
 
 
 def test_e8m0_bit_form_is_exact():
@@ -1101,4 +1099,54 @@ def test_an_amax_history_is_a_whole_number_of_steps(history):
     bool."""
     with pytest.raises(ValueError):
         LowPrecision(recipe="nvfp4", tensor_scaling="delayed", amax_history=history)
+
+
+def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
+    """Public decode-sized grouped `nvfp4_product` and `MxFp8Bank` calls emit Rime's weight-only
+    `scale_mode='nvfp4_w'` and `'mxfp8_w'` launches on Blackwell and Hopper, matching float64 truth."""
+    from jaxlib.mlir import ir
+    from reference_error import assert_rows_near
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    def composite_modes(lowered):
+        def read(op):
+            if rime_launch(op) != "rime.grouped_gmm":
+                return None
+            stated = ir.DictAttr(op.attributes["composite_attributes"])
+            attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
+            mode = ir.StringAttr(attrs["scale_mode"]).value if "scale_mode" in attrs else None
+            return mode, "prologue_b" in attrs
+
+        return reached_operations(lowered, read)
+
+    bank, values = nvfp4_bank(19, 4, 256, 32)
+    rows = _ints(23, 24, 256, dtype=jnp.bfloat16)
+    sizes = jnp.asarray([5, 0, 11, 8], jnp.int32)
+    gather = jnp.asarray([(i * 5 + 1) % 24 for i in range(24)], jnp.int32)
+    mx_bank = formats.MxFp8Bank.of(jnp.asarray(values, jnp.bfloat16))
+    for sm in ("sm103", "sm90"):
+        with (generation.assumed(sm), jax.default_device(generation.compile_only_gpus(sm)[0]),
+              generation.chosen(nvfp4="packed", grouped_matmul="rime")):
+            nv_lowered = jax.jit(
+                lambda x, sz, g: gemm.nvfp4_product(x, bank, sz, g, out_dtype=jnp.bfloat16)
+            ).lower(rows, sizes, gather)
+            mx_lowered = jax.jit(
+                lambda x, sz, g: gemm.gemm(x, mx_bank, sz, gather=g, out_dtype=jnp.bfloat16)
+            ).lower(rows, sizes, gather)
+        nv_modes = composite_modes(nv_lowered)
+        mx_modes = composite_modes(mx_lowered)
+        assert nv_modes == [("nvfp4_w", False)], (sm, nv_modes)
+        assert mx_modes == [("mxfp8_w", False)], (sm, mx_modes)
+    with generation.assumed("sm103"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
+        got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(x, bank, sz, g, out_dtype=jnp.float32))(
+            rows, sizes, gather)
+        got_mx = jax.jit(lambda x, sz, g: gemm.gemm(
+            x, mx_bank, sz, gather=g, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(
+                rows, sizes, gather)
+    want_nv = grouped_truth(rows[gather], values, np.asarray(sizes))
+    want_mx = grouped_truth(rows[gather], np.asarray(mx_bank.decoded(jnp.float32), np.float64),
+                            np.asarray(sizes))
+    assert_rows_near(np.asarray(got_nv, np.float64), want_nv, "nvfp4_w decode", scaled=1e-3)
+    assert_rows_near(np.asarray(got_mx, np.float64), want_mx, "mxfp8_w decode", scaled=1e-3)
 

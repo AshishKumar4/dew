@@ -14,7 +14,6 @@ from dew._coordination import read_by_holders
 from dew._hashing import fmix32
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.nn.kernels.options import program
-from dew.nn.sharding import parameter_path
 
 _SEEDS = (0x9E3779B9, 0x7F4A7C15)
 """The two multipliers `_marks` mixes a word's flat index by."""
@@ -102,7 +101,8 @@ def _digest(tree, rows: HeldRows = NO_TABLES, *, alone: bool = False) -> str:
     the host at once. Every process of the job digests a tree together, but one a process holds `alone`, on
     its own devices, which it asks no other of."""
     flat = jax.tree_util.tree_flatten_with_path(tree)[0]
-    own = [rows.own_shape(tuple(parameter_path(path)), np.shape(leaf)) for path, leaf in flat]
+    own = [rows.own_shape(rows.names(path), np.shape(leaf)) if rows.entries else np.shape(leaf)
+           for path, leaf in flat]
     # The plan: each set of devices' device-memory leaves marked in one call, each host-memory leaf alone.
     plan: list[tuple[frozenset, list[int], bool]] = []
     on_device: dict[frozenset, list[int]] = {}

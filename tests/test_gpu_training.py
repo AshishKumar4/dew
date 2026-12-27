@@ -25,6 +25,7 @@ directory, rung records and data cache of its own:
 
 import dataclasses
 
+import kernel_matrix
 import option_witness
 import pytest
 import test_communicators as communicators
@@ -120,6 +121,13 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
              in_own(option_witness.the_attention_forms_a_run_names_reach_its_step, "forms"),
              generation="sm90", at_run=AT_RUN),
     ])
+
+
+@kernel_matrix.on_its_gpus("narrow_copies")
+def test_the_narrow_copies_matrix_holds_on_this_gpu():
+    """The narrow copies' check-1 matrix (`narrow_copies_matrix`): a decoder's training run on its narrow
+    copies on par, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("narrow_copies", "gpu"))
 
 
 @attending("xla")

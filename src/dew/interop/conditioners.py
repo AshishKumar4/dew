@@ -149,8 +149,8 @@ class DiffusionConditioner(ConditionEncoder[str | Mapping[str, object]]):
         """Each CLIP tower drawn under its name's `text_model` beside the projection the composition reads,
         and the T5 segment under its own name, over a row of token ids, as `encode` reads them
         (`ConditionEncoder.drawn`)."""
-        ids, key = jnp.zeros((1, 2), jnp.int32), jax.random.key(0)
-        towers: dict[str, Mapping] = {name: {"text_model": abstract_draw(tower.init, key, ids)["params"]}
+        ids = jax.ShapeDtypeStruct((1, 2), jnp.int32)
+        towers: dict[str, Mapping] = {name: {"text_model": abstract_draw(tower.init, ids)["params"]}
                                       for name, tower in zip(self.names, self.towers, strict=True)}
         for name, tower in zip(self.names, self.towers, strict=True):
             if name in self.projected:
@@ -158,7 +158,7 @@ class DiffusionConditioner(ConditionEncoder[str | Mapping[str, object]]):
                 kernel = jax.ShapeDtypeStruct((tower.hidden_size, self.projections[name]), jnp.float32)
                 towers[name] = {**towers[name], "text_projection": {"kernel": kernel}}
         if self.t5 is not None:
-            towers[self.t5.name] = abstract_draw(self.t5.tower.init, key, ids)["params"]
+            towers[self.t5.name] = abstract_draw(self.t5.tower.init, ids)["params"]
         return towers
 
     def dependencies(self) -> Mapping[str, object]:
@@ -410,8 +410,7 @@ class _LanguageText(ConditionEncoder[str | Mapping[str, object]]):
     def drawn(self) -> Mapping:
         """The language tower drawn over a row of token ids, its variables under `text_encoder`, as
         `encode` reads them (`ConditionEncoder.drawn`)."""
-        return {"text_encoder": abstract_draw(self.tower.init, jax.random.key(0),
-                                              jnp.zeros((1, 2), jnp.int32))}
+        return {"text_encoder": abstract_draw(self.tower.init, jax.ShapeDtypeStruct((1, 2), jnp.int32))}
 
     def dependencies(self) -> Mapping[str, object]:
         """The encoder's fields and the hashes of the tokenizer files it reads, so an exact resume
@@ -642,8 +641,8 @@ class WanConditioner(_LanguageText):
     def drawn(self) -> Mapping:
         """The language tower drawn over a row of token ids, its parameters under `text_encoder`, as
         `encode` reads them (`ConditionEncoder.drawn`)."""
-        return {"text_encoder": abstract_draw(self.tower.init, jax.random.key(0),
-                                         jnp.zeros((1, 2), jnp.int32))["params"]}
+        ids = jax.ShapeDtypeStruct((1, 2), jnp.int32)
+        return {"text_encoder": abstract_draw(self.tower.init, ids)["params"]}
 
     def encode(self, params, tokens) -> DenoisingCondition:
         mask = jnp.asarray(tokens["attention_mask"])

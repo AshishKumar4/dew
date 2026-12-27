@@ -1,5 +1,6 @@
-"""GPU-only attention flows (`gpu_flow`): fused library routes, FlashAttention's A100 forward, the seeded
-decode matrix, and GPU-specific numerical regression checks."""
+"""GPU-only attention flows (`gpu_flow`): fused library routes, FlashAttention's A100 forward, the attention
+kernels', sparse attention's, decode's and mixed reads' matrices, and GPU-specific numerical regression
+checks."""
 
 import dataclasses
 import functools
@@ -12,7 +13,7 @@ import test_attention_masked_rows as masked_rows
 import test_decode_attention as decode
 import test_kernels as kernels
 import test_local_attention as local
-from gpu_flow import BF16_PRODUCTS, Cell, cells_of, covering, in_parts, parted, run_cells, when
+from gpu_flow import BF16_PRODUCTS, Cell, by_turn, cells_of, covering, in_parts, parted, run_cells, when
 from reference_error import assert_as_exact
 
 from dew.nn.attention import scaled_dot_product_attention
@@ -34,7 +35,7 @@ def test_the_fused_attention_routes_run_on_this_gpu(without_deterministic_ops):
                                  without_deterministic_ops, window))
           for window in (None, 4)),
         Cell("packed windowed bf16 attention runs its band on par",
-             when(bf16_dot_runs(), BF16_PRODUCTS, functools.partial(
+             when(bf16_dot_runs, BF16_PRODUCTS, functools.partial(
                  local.packed_windowed_bf16_attention_runs_its_band_on_par, without_deterministic_ops))),
         *cells_of(_flash_inference_forward_is_on_par_on_an_a100, "sm80",
                   fault=lambda: "rows 13288 / 13319: FlashAttention-2's forward, flash_inference's "
@@ -123,29 +124,50 @@ def library_cells(check, **fixtures) -> list[Cell]:
         name: repr(value) for name, value in given.items() if name in LIBRARY_AXES}}, **fixtures)
 
 
-@in_parts(FUSED_PARTS)
-def test_the_fused_kernels_hold_on_this_gpu(without_deterministic_ops, part):
-    """Fused library kernels and masked-rows GPU cells."""
-    run_cells(parted(covering([
+def _fused_cells(without_deterministic_ops=None) -> list[Cell]:
+    """Fused library kernels and masked-rows GPU cells (`gpu_flow.covering`), the library kernels' where a
+    bf16 dot runs (`bf16_dot_runs`), each taking the deterministic-ops fixture the test holds."""
+    return covering([
         *(cell for check in KERNEL_CELLS
           for cell in library_cells(check, without_deterministic_ops=without_deterministic_ops)
-          for cell in [dataclasses.replace(cell, run=when(bf16_dot_runs(), BF16_PRODUCTS, cell.run))]),
+          for cell in [dataclasses.replace(cell, run=when(bf16_dot_runs, BF16_PRODUCTS, cell.run))]),
         *library_cells(masked_rows.a_row_that_sees_no_key_reads_nothing_on_the_fused_gpu_kernels,
                        without_deterministic_ops=without_deterministic_ops),
-    ]), part, FUSED_PARTS))
+    ])
 
 
-@kernel_matrix.seeded_on("decode")
+@in_parts(*by_turn(FUSED_PARTS, _fused_cells))
+def test_the_fused_kernels_hold_on_this_gpu(without_deterministic_ops, part):
+    """Fused library kernels and masked-rows GPU cells (`_fused_cells`), a part of them each."""
+    run_cells(parted(_fused_cells(without_deterministic_ops), part, FUSED_PARTS))
+
+
+@kernel_matrix.on_its_gpus("attention_kernels")
+def test_the_attention_kernels_matrix_holds_on_this_gpu():
+    """The attention kernels' check-1 matrix (`attention_kernels_matrix`): each kernel's training step on
+    par with XLA's attention from float64 truth, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("attention_kernels", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("sparse_attention")
+def test_the_sparse_attention_matrix_holds_on_this_gpu():
+    """Sparse attention's check-1 matrix (`sparse_attention_matrix`), every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("sparse_attention", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("decode")
 def test_the_decode_matrix_holds_on_this_gpu():
-    run_cells(kernel_matrix.seeded_cells("decode"))
+    """The decode step's check-1 matrix (`decode_matrix`), every cell on its own GPU; its TPU cells
+    the TPU tier's (`TPU_FLOWS`)."""
+    run_cells(kernel_matrix.cells_on("decode", "gpu"))
 
 
-@pytest.mark.generations("sm80", "sm90")
+@kernel_matrix.on_its_gpus("mixed_sources")
 def test_the_mixed_sources_matrix_holds_on_this_gpu():
     """The mixed read's check-1 matrix run natively (`mixed_sources_matrix`), each cell of this GPU's
     generation: an anchored read's departure and a mixture's, forward and backward, on Rime's launch on par
     with XLA's arithmetic from float64 truth. The mixed read's selector gives a GPU's reads the launch, which
     only this run checks natively (row 20339)."""
-    run_cells(cells_of(kernel_matrix.check("mixed_sources")))
+    run_cells(kernel_matrix.cells_on("mixed_sources", "gpu"))
 
 

@@ -424,6 +424,10 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
         direct_compiled = jax.jit(inner_xla_mixed).lower(x, w, sizes).compile()
         xla_only_arms = {
             "grad": jax.jit(jax.grad(_inner_xla_grad, argnums=(0, 1))).lower(x, x).compile(),
+            "vmap_grad": jax.jit(jax.vmap(jax.grad(_inner_xla_grad, argnums=(0, 1)))).lower(xb, xb).compile(),
+            "vmap_grad_unbatched_rhs": jax.jit(
+                jax.vmap(jax.grad(_inner_xla_grad, argnums=(0, 1)), in_axes=(0, None))
+            ).lower(xb, x).compile(),
             "vmap_paired": jax.jit(jax.vmap(_inner_xla_only)).lower(xb, xb).compile(),
             "vmap_unbatched_rhs": jax.jit(
                 jax.vmap(_inner_xla_only, in_axes=(0, None))

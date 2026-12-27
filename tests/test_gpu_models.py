@@ -39,7 +39,7 @@ import test_kv_cache as kv_cache
 import test_loop as loop
 import test_models as models
 import test_rollout_servers as rollout
-from gpu_flow import BF16_PRODUCTS, Cell, cells_of, in_parts, on_two_gpus, parted, run_cells, when
+from gpu_flow import BF16_PRODUCTS, Cell, by_turn, in_parts, on_two_gpus, parted, run_cells, when
 
 from dew.nn.kernels.generation import bf16_dot_runs
 
@@ -60,11 +60,11 @@ MODEL_PARTS = {
              at_run="a real NCCL group on the GPU, which a prepare's compile-only device opens none of, and "
                     "no check-1 site (row 11788)"),
         Cell("a softcapped model decodes a paged cache on par with its compact cache",
-             when(bf16_dot_runs(), BF16_PRODUCTS,
+             when(bf16_dot_runs, BF16_PRODUCTS,
                   kv_cache.a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache))],
     **{f"paged decode width {width} softcap {cap}": lambda flags, width=width, cap=cap: [
         Cell(f"paged decode width {width} softcap {cap}",
-             when(bf16_dot_runs(), BF16_PRODUCTS, functools.partial(
+             when(bf16_dot_runs, BF16_PRODUCTS, functools.partial(
                  kv_cache.the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention, width, cap)))]
        for width in (64, 256) for cap in (None, 0.5)},
 }
@@ -72,7 +72,7 @@ MODEL_PARTS = {
 prepare's compile of the flow whole set a train's wall (row 15254)."""
 
 
-@in_parts(MODEL_PARTS)
+@in_parts(list(MODEL_PARTS), lambda part: MODEL_PARTS[part](None))
 def test_the_models_run_their_gpu_kernels(part, without_deterministic_ops):
     """Prepare each paged head width and cap separately, retaining windowed and full reads."""
     run_cells(MODEL_PARTS[part](without_deterministic_ops))
@@ -133,38 +133,46 @@ def test_a_gathered_loops_expert_exchange_moves_a_whole_copy_over_four_gpus():
 
 
 ROUTER_PARTS = 2
-"""The router matrix's parts (`in_parts`), each its own task: a prepare's compile of its cells whole set a
-train's wall (row 15254)."""
-
-
-@pytest.mark.generations("sm80", "sm90")
-@in_parts(ROUTER_PARTS)
-def test_the_router_matrix_holds_on_this_gpu(part):
-    """The router launch's check-1 matrix run natively (`router_matrix`), each cell of this GPU's generation:
-    a decode step's choice and weights and their derivatives on the kernel on par with XLA's router; and its
-    derivative contract at every order, its rematerialized ones among them, which the interpreter's ordered
-    callbacks take on no CPU (`contract_support.INTERPRETED_REMAT`), a part of its cells each
-    (`ROUTER_PARTS`). The router's selector gives a GPU's calls the kernel, which only this run checks
-    natively."""
-    import test_contracts_gemm as contracts_gemm
-
-    # New cells go last (`parted`: a cell's part is its place's).
-    run_cells(parted([*cells_of(kernel_matrix.check("router")),
-                      Cell("the fused router holds every order",
-                           contracts_gemm.test_the_fused_router_holds_every_order, at_run=CONTRACT_AT_RUN)],
-                     part, ROUTER_PARTS))
-
-
-@pytest.mark.generations("sm80", "sm90")
-def test_the_routed_sum_matrix_holds_on_this_gpu():
-    """The routed sums' check-1 matrix run natively (`routed_sum_matrix`), each cell of this GPU's generation:
-    a token's routes gathered into the experts' order, and their rows weighed and summed back, on the rows'
-    launches on par with XLA's, their gradients too. The routed sums' selector gives a GPU's whole routes the
-    launches, which only this run checks natively."""
-    run_cells(cells_of(kernel_matrix.check("routed_sum")))
+"""The router flow's parts (`by_turn`), each its own task: a prepare's compile of its cells
+whole set a train's wall (row 15254)."""
 
 
 CONTRACT_AT_RUN = ("a derivative contract runs its programs at every order and holds them to each other, no "
-                   "check-1 site its prepare compiles ahead (train 1536: run in an sm90 prepare, it reached "
-                   "for the compile-only device's executable)")
+                   "check-1 site its prepare compiles ahead (run in an sm90 prepare, it reached for the "
+                   "compile-only device's executable)")
 """Why the fused router's contract cells compile at their run (`Cell.at_run`)."""
+
+
+def _router_cells() -> list[Cell]:
+    """The router flow's cells: its matrix's (`router_matrix`), each on its own GPU, and its derivative
+    contract at every order, its rematerialized ones among them, which the interpreter's ordered callbacks
+    take on no CPU (`contract_support.INTERPRETED_REMAT`), on each of the matrix's GPUs. New cells go last
+    (`parted`: a cell's part is its place's)."""
+    return [*kernel_matrix.cells_on("router", "gpu"),
+            Cell("the fused router holds every order", _the_fused_router_holds_every_order,
+                 at_run=CONTRACT_AT_RUN)]
+
+
+def _the_fused_router_holds_every_order() -> None:
+    import test_contracts_gemm as contracts_gemm
+
+    contracts_gemm.test_the_fused_router_holds_every_order()
+
+
+@in_parts(*by_turn(ROUTER_PARTS, _router_cells), *kernel_matrix.AXES["router"]["generation"])
+def test_the_router_matrix_holds_on_this_gpu(part):
+    """The router launch's check-1 matrix run natively (`router_matrix`), every cell on its own GPU: a decode
+    step's choice and weights and their derivatives on the kernel on par with XLA's router; and its derivative
+    contract at every order (`_router_cells`), a part of them each (`ROUTER_PARTS`). The router's selector
+    gives a GPU's calls the kernel, which only this run checks natively."""
+    run_cells(parted(_router_cells(), part, ROUTER_PARTS))
+
+
+@kernel_matrix.on_its_gpus("routed_sum")
+def test_the_routed_sum_matrix_holds_on_this_gpu():
+    """The routed sums' check-1 matrix run natively (`routed_sum_matrix`), every cell on its own GPU:
+    a token's routes gathered into the experts' order, and their rows weighed and summed back, on the rows'
+    launches on par with XLA's, their gradients too. The routed sums' selector gives a GPU's whole routes the
+    launches, which only this run checks natively."""
+    run_cells(kernel_matrix.cells_on("routed_sum", "gpu"))
+
