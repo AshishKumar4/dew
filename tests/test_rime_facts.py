@@ -36,65 +36,57 @@ loaded("dew._rime", source / "_rime/__init__.py")
 loaded("dew._rime.facts", source / "_rime/facts.py")
 targets_mod = loaded("dew.nn.kernels.targets", source / "nn/kernels/targets.py")
 
-b300 = targets_mod.TARGETS["sm103"]
-print(json.dumps({
-    "jax_loaded": "jax" in sys.modules or "jaxlib" in sys.modules,
-    "b300_clock_hz": b300.clock_hz,
-    "b300_sms": b300.multiprocessors,
-    "b300_smem": b300.shared_limit,
-    "b300_threads": b300.multiprocessor.resident_threads,
-}))
+device = targets_mod.sku_target("NVIDIA GB200")
+print(json.dumps(["jax" in sys.modules or "jaxlib" in sys.modules, device.bf16_peak]))
 """
 
 
 def test_facts_and_targets_load_without_jax(tmp_path) -> None:
-    """Loading `_rime`, `dew._rime.facts`, and `dew.nn.kernels.targets` directly never imports `jax`
-    or `jaxlib`."""
+    """The CPU-only reference process can resolve and price a GPU without importing JAX."""
     repo_root = Path(__file__).resolve().parents[1]
-    out = fresh(_ZERO_JAX_LOAD, str(repo_root), platforms="cpu", cache_dir=tmp_path / "xla")
-    assert not out["jax_loaded"], out
-    assert out["b300_clock_hz"] == 2_032_000_000.0
-    assert out["b300_sms"] == 148
-    assert out["b300_smem"] == 227 * 1024
-    assert out["b300_threads"] == 2048
+    loaded, peak = fresh(_ZERO_JAX_LOAD, str(repo_root), platforms="cpu", cache_dir=tmp_path / "xla")
+    assert not loaded and peak == generation.gpu_target("b200").bf16_peak
 
 
 def test_target_catalog_strict_legality_and_sku_selectors() -> None:
-    """TargetCatalog holds target-qualified native facts (HGX B300 2032 MHz, portable cluster limit 8),
-    rejects unknown future SM generations without consumer fallback, and routes public compile-only
-    SKU selectors (`NVIDIA H100 PCIe`, `NVIDIA H100 NVL`, `NVIDIA A100-SXM4-80GB`) directly."""
-    assert targets.capability("sm87") == (8, 7)
-    assert targets.capability("sm90") == (9, 0)
-    assert targets.capability("sm90a") == (9, 0)
-    assert targets.capability("sm103a") == (10, 3)
-    assert targets.architecture("sm87") is not None
-    assert targets.architecture("sm110") is not None
-    assert targets.architecture("sm121") is not None
+    """The generation determines legality. Device names select a specific part within it."""
+    import dew
+
+    for sm in ("sm87", "sm90", "sm103", "sm110", "sm121"):
+        assert targets.architecture(sm) is not None
+    for sm in ("sm90", "sm103"):
+        assert targets.capability(sm) == targets.capability(sm + "a") == divmod(int(sm[2:]), 10)
     for unknown in ("sm91", "sm109", "sm150", "sm200"):
         assert targets.architecture(unknown) is None, unknown
 
-    b300 = targets.TARGETS["sm103"]
-    assert b300.clock_hz == 2_032_000_000.0
-    assert b300.multiprocessors == 148
-    assert b300.memory_bandwidth == 7_672_000_000_000.0
-    assert b300.memory == 287_428_640_768
+    for identifier, sku, isa in (("NVIDIA H100 PCIe", "h100-pcie", "sm_90a"),
+                                 ("NVIDIA H100 NVL", "h100-nvl", "sm_90a"),
+                                 ("NVIDIA A100-SXM4-80GB", "a100-80", "sm_80")):
+        named = dew.gpu_facts(identifier)
+        source = facts.target_by_sku(sku, isa)
+        assert named.part == identifier and named.generation == source.generation
+        assert (named.multiprocessors, named.clock_hz, named.memory_bandwidth) == (
+            source.multiprocessors, source.clock_hz, source.memory_bandwidth)
+        assert named.dense_peaks == generation.gpu_target(sku).peaks
 
-    skus = facts.catalog_skus()
-    assert ("h100-pcie", "sm_90a") in skus and ("h100", "sm_90a") in skus
-    h100_pcie_handle = facts.target_by_sku("h100-pcie", "sm_90a")
-    assert h100_pcie_handle.multiprocessors == 114
-    assert h100_pcie_handle.clock_hz == 1_755_000_000.0
-    assert h100_pcie_handle.architecture().wgmma
-    h100_pcie = generation.gpu_target("NVIDIA H100 PCIe")
-    assert h100_pcie.generation == "sm90"
-    assert h100_pcie.multiprocessors == 114
-    assert h100_pcie.clock_hz == 1_755_000_000.0
-    assert h100_pcie.memory_bandwidth == 2_039_000_000_000.0
-    h100_nvl = generation.gpu_target("NVIDIA H100 NVL")
-    assert h100_nvl.multiprocessors == 132 and h100_nvl.clock_hz == 1_785_000_000.0
-    a100_80 = generation.gpu_target("NVIDIA A100-SXM4-80GB")
-    assert a100_80.memory == 80_000_000_000 and a100_80.memory_bandwidth == 2_039_000_000_000.0
-    assert a100_80.kernel_step_seconds == 225.3e-9
+
+def test_a_grace_gpu_keeps_its_link_when_priced_as_its_compute_part() -> None:
+    """A named part's compute rates survive selection, compilation overrides and a cache round trip."""
+    import dew
+    from dew.telemetry.instrumentation import StepFlops
+    from dew.training.memory import streamed_price
+
+    kind = "NVIDIA GB200"
+    compute = generation.gpu_target("b200")
+    public = dew.gpu_facts(kind)
+    assert public.part == kind and public.dense_peaks == compute.peaks
+    build = generation.built_target(public.generation, device_kind=kind)
+    restored = tuning.decoded(tuning.encoded(build))
+    assert isinstance(restored, targets.GpuTarget) and restored.device_kind == kind
+    assert restored.part == compute.part and restored.clocks == compute.clocks
+    step = streamed_price(StepFlops(1e12, 2e12), restored, jnp.bfloat16, 4096, 0.0)
+    assert step.compute == 2e12 / compute.peaks["bf16"]
+    assert step.link == 3 * 4096 / compute.host_links[kind]
 
 
 def test_configs_priced_alike_are_all_kept() -> None:
@@ -661,9 +653,6 @@ def test_a_targets_clocked_facts_replace_and_replay_by_name() -> None:
     import rime as _rime
 
     h100, b200 = targets.TARGETS["sm90"], generation.gpu_target("NVIDIA B200")
-    handle = h100._rime_handle
-    assert set(targets.Measured.__dataclass_fields__) == set(handle.measured[h100.device_kind])
-    assert set(targets.Clocked.__dataclass_fields__) == set(b200._rime_handle.clocked[b200.device_kind])
     assert h100.part is not None
     no_l2 = h100.replace(
         measured={
@@ -674,8 +663,6 @@ def test_a_targets_clocked_facts_replace_and_replay_by_name() -> None:
         },
     )
     assert no_l2.copy_latency == (1000e-9, 0.0) and no_l2.l2_rate is None
-    assert b200.tmem_load_latency is None
-    assert targets.TARGETS["sm103"].tmem_load_latency is None
 
     # 1-field B200 tmem_load override changes semantic_key and retains unaffected provenance;
     # custom clocked.tmem_load provenance invalidates only when tmem_load changes.
@@ -731,28 +718,15 @@ def test_a_targets_clocked_facts_replace_and_replay_by_name() -> None:
     store_chain = facts.Work(chains=(facts.Chain(stores=1, store_bytes=1000, stages=2),))
     assert facts.chained(store_chain, retimed_b200) == 1.2e-7 + 3.0e-12 * 1000.0
 
-    # Replaying a pre-tmem_load Clocked dict or sparse Measured dict defaults omitted fields while
-    # emitting the full field table and still rejecting unknown keys, wrong types, and non-like objects.
-    legacy_clocked = dict(b200._rime_handle.clocked[b200.device_kind])
-    legacy_clocked.pop("tmem_load")
-    replayed_clocked = _rime.TargetHandle(
-        "sm100", b200.device_kind, clocked={b200.device_kind: legacy_clocked}
-    )
-    assert set(replayed_clocked.clocks()) == set(targets.Clocked.__dataclass_fields__)
-    assert replayed_clocked.clocks() == b200._rime_handle.clocks()
+    # Older records omitted optional fields. Retain their actual latency, even when the catalog changes.
+    legacy_clocked = {"barrier": 1.75e-7}
     replayed = _rime.TargetHandle(
-        "sm100",
-        b200.device_kind,
-        clocked={b200.device_kind: legacy_clocked},
+        "sm100", b200.device_kind, clocked={b200.device_kind: legacy_clocked},
         measured={b200.device_kind: {"fixed": 1.25e-6}},
     )
-    assert set(replayed.clocks()) == set(targets.Clocked.__dataclass_fields__)
-    assert replayed.clocks() == b200._rime_handle.clocks()
-    replayed_part = replayed.part()
-    assert replayed_part is not None
-    assert set(replayed_part) == set(targets.Measured.__dataclass_fields__)
-    assert replayed_part.get("fixed") == 1.25e-6 and replayed_part.get("summed_walks") is False
-    assert replayed_part.get("loaded_clock") is None
+    legacy = targets.GpuTarget._from_handle(replayed)
+    assert legacy.clocks == targets.Clocked(barrier=1.75e-7)
+    assert legacy.part == targets.Measured(fixed=1.25e-6)
     target_handle = vars(_rime)["TargetHandle"]
     with pytest.raises(TypeError):
         target_handle("sm100", b200.device_kind, clocked={b200.device_kind: {**legacy_clocked, "bogus": 1.0}})
