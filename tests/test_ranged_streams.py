@@ -193,7 +193,7 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
 
 
 def _readers(compiled, count):
-    """Each native launch's inputs and the kernel output slots supplying its fp32 row statistics."""
+    """Each native launch's input and output shapes and the exact slots supplying its fp32 statistics."""
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import element_type
 
@@ -201,11 +201,11 @@ def _readers(compiled, count):
     entry = {op.name: op for op in hlo.instructions(module) if op.entry}
     launches = {name for name, op in entry.items() if op.custom_call_target == "__rime$kernel"}
     for name in launches:
-        shapes, stats = set(), set()
+        shapes, stats = [], set()
         for argument in entry[name].operands:
             value = entry[argument]
             shape = value.proto.shape
-            shapes.add(tuple(shape.dimensions))
+            shapes.append(tuple(shape.dimensions))
             if element_type(shape) != "f32" or math.prod(shape.dimensions) != count:
                 continue
             while value.opcode in ("reshape", "bitcast"):
@@ -215,7 +215,9 @@ def _readers(compiled, count):
                 slot, value = value.proto.tuple_index, entry[value.operands[0]]
             if value.name in launches:
                 stats.add((value.name, slot))
-        yield shapes, stats
+        result = entry[name].proto.shape
+        outputs = [tuple(s.dimensions) for s in result.tuple_shapes or (result,)]
+        yield shapes, outputs, stats
 
 
 @RIME_LAUNCHES
@@ -277,18 +279,21 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
         held = branch.size * branch.dtype.itemsize
         assert memory is not None and memory.host_argument_size_in_bytes == held, memory
     consumers = list(_readers(compiled, rows * 4))
-    projections = [stats for shapes, stats in consumers if {(8192, 260), (rows, 8192)} <= shapes]
-    assert len(projections) == 1 and projections[0], consumers
-    down = projections[0]
-    assert all((8192, 4) not in shapes for shapes, _ in consumers)
-    # Injection weights have the same shape. Require the exact same statistic in both consumers.
-    shared = [shapes for shapes, stats in consumers if (8192, 260) not in shapes and stats & down]
-    assert any((rows, 8192) in shapes or (256, 8192) in shapes for shapes in shared), consumers
+    streams_shape, read_shape, joint = (rows, 8192), (rows, 2048), (rows, 260)
+    projections = [stats for inputs, outputs, stats in consumers
+                   if (8192, 260) in inputs and streams_shape in inputs and joint in outputs]
+    assert len(projections) == 1 and len(projections[0]) == 1, consumers
+    assert all((8192, 4) not in inputs for inputs, _, _ in consumers)
+    # Gate and stream input rows have the same shape. Only the forward emits the narrower read.
+    shared = [(inputs, outputs) for inputs, outputs, stats in consumers if projections[0] <= stats]
+    assert any(inputs.count(streams_shape) == 2 and read_shape in outputs
+               for inputs, outputs in shared), consumers
     if train:
-        # Each backward reads the same stream rows, with a different cotangent:
-        # [rows, width] for the gate and [rows, rank + streams] for the matrix gradient.
-        for cols in (2048, 260):
-            assert any({(rows, 8192), (rows, cols)} <= shapes for shapes in shared), (cols, consumers)
+        # The gate pullback produces both wide cotangents. The weight pullback reduces over tokens.
+        assert any(read_shape in inputs and streams_shape in inputs and outputs.count(streams_shape) == 2
+                   for inputs, outputs in shared), consumers
+        assert any(joint in inputs and streams_shape in inputs and (1, 8192, 260) in outputs
+                   for inputs, outputs in shared), consumers
 
 
 @RIME_LAUNCHES
@@ -328,7 +333,7 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
 
     with generation.chosen(rms_norm="rime", grouped_matmul="rime"):
         lowered = lowered_for(trained if kind in ("train", "weights") else projected, args, "sm103")
-    launches = list(_readers(lowered.compile(), rows))
+    launches = [(set(inputs), stats) for inputs, _, stats in _readers(lowered.compile(), rows)]
     product, = [stats for shapes, stats in launches if {matrix, (depth,), (rows, depth)} <= shapes]
     assert product, launches
     if kind in ("train", "weights"):
