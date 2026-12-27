@@ -61,7 +61,7 @@ PID_ARTIFACT = "pytest.pid"
 """Where among a targeted run's artifacts its pytest's process id is written, whole, as it starts
 (`stopped_at_deadline`): the one process whose stacks are read from outside it (py-spy, `stalls.dumped`), by
 the run past its deadline or by armada's agent before it kills the task. A task's own run writes its pytest's
-beside its verdict (executed.py), and its map tasks' artifacts are its judge's inputs, so it writes none here."""
+beside its verdict (executed.py). Its map tasks' artifacts feed the judge, so it writes none here."""
 
 
 def marked_pid(pid: int) -> Path:
@@ -85,18 +85,15 @@ def stopped_at_deadline(command: list[str], environment: Mapping[str, str], dead
     deadline of its own, and armada's kill left no stack and an empty log). An exit status of a run stopped
     so that is none, or 0, is 1."""
     began = time.monotonic()
-    done = ci.child_groups.start(command, env=dict(environment))
+    spy = Path(f".venv-{python}/bin/py-spy")
+    status, output, expired, record, _ = _run_group(
+        command, environment, deadline, ci.session.GRACE, None, spy)
+    if not expired:
+        return status
     root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
-    pid = ci.marked_pid(done.pid)
-    try:
-        return done.wait(deadline)
-    except subprocess.TimeoutExpired:
-        record = ci.stalls.stood(pid, Path(f".venv-{python}/bin/py-spy"), ci.host.state)
-        kept = ci.stalls.kept(root, "targeted", record, time.time() - (time.monotonic() - began))
-        print(f"\n== past its {deadline:.0f} s deadline, as it stood (kept as {kept.name})\n{record}",
-              flush=True)
-        ci.child_groups.stop([done], grace=ci.session.GRACE, interrupt=signal.SIGINT, settle=ci.SETTLE)
-        return done.returncode or 1
+    kept = ci.stalls.kept(root, "targeted", record, time.time() - (time.monotonic() - began), streamed=output)
+    print(f"\n== past its {deadline:.0f} s deadline, as it stood (kept as {kept.name})\n{record}", flush=True)
+    return status or 1
 
 
 def task(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str = "on",
@@ -367,14 +364,26 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     outlived the kill, and the checkout's files it wrote (`watched.changed`). pytest leads its own process
     group; its output streams through a reader nothing waits on past its end, so a child holding the pipe
     open cannot keep the verdict from being written."""
-    lines: list[str] = []
     # Every data file the task's processes open, held from before pytest starts until its group stopped
     # (`watched`): each is the input of every file the task runs; and every file of the checkout as it stood
     # then, so a file the run wrote is told from one it read alone (`watched.changed`, `record`).
     before = ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS)
     opens = ci.watched.Opens(os.getcwd(), frozenset({str(ci.invocation.DURATIONS)}))
+    status, output, expired, dump, left = _run_group(command, environment, deadline, grace, pid, spy)
+    # A process of the group still running may yet open a file: no record of this task keeps a key.
+    closed = opens.closed()
+    wrote = ci.watched.changed(before, ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS))
+    return status, output, expired, dump, None if left else closed, wrote
+
+
+def _run_group(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
+               pid: Path | None, spy: Path) -> tuple[int, str, bool, str, bool]:
+    """Run and reap a pytest group. Retain its pipe for the artifact even when pytest captures nothing."""
+    lines: list[str] = []
     done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                 env=dict(environment))
+                                 errors="replace", env=dict(environment))
+    if pid is None:
+        pid = ci.marked_pid(done.pid)
 
     def read() -> None:
         for line in done.stdout or ():
@@ -399,11 +408,8 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     if left := ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
                                     interrupt=signal.SIGINT, settle=ci.SETTLE):
         print(f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL", flush=True)
-    # A process of the group still running may yet open a file: no record of this task keeps a key.
-    closed = opens.closed()
     reader.join(10)
-    wrote = ci.watched.changed(before, ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS))
-    return done.returncode, "".join(lines), expired, dump, None if left else closed, wrote
+    return done.returncode, "".join(lines), expired, dump, bool(left)
 
 
 def evidence_name(python: str, tests: list[str], group: str) -> str:
@@ -431,13 +437,12 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
         stacks = capture.stacks()
     root, evidence = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS), capture.evidence()
     if expired:
-        kept = ci.stalls.kept(root, name, dump, time.time() - (time.monotonic() - began))
-    elif returncode not in (None, 0) and (returncode is not None and returncode < 0
-                                          or capture.signalled or capture.recorded):
-        kept = ci.stalls.kept(root, f"signalled-{name}", f"{output}\n== native stacks\n{stacks}",
-                              time.time() - (time.monotonic() - began))
+        record = dump
+    elif returncode and (returncode < 0 or capture.signalled or capture.recorded):
+        name, record = f"signalled-{name}", f"== native stacks\n{stacks}"
     else:
         return returncode, output, expired, dump, opened, wrote, evidence
+    kept = ci.stalls.kept(root, name, record, time.time() - (time.monotonic() - began), streamed=output)
     return returncode, output, expired, dump, opened, wrote, {**evidence,
                                                               "artifacts": [str(kept.relative_to(root))]}
 
@@ -454,7 +459,7 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     # A check-1 site's judge or map task reuses no row of its own: its draws are judged afresh beside
     # them. Only a judge row its plan kept whole (`kept`: found green at its key, every draw's inputs
     # among them) is read here.
-    rows = ([] if cache == "off" or site is not None and not site["inline"] and not kept
+    rows = ([] if cache == "off" or (site is not None and not site["inline"] and not kept)
             else ci.reused_rows(python, tests, group, common, network, kept, named, reading,
                                 inline=bool(site and site["inline"]),
                                 held_class=held_class, until=publish_by))
@@ -667,7 +672,8 @@ def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element]
                + (", ".join(never_ran[:6]) if chosen else "its first process's selection unread")]
     if not before:
         return red, failed, own
-    red_before, failed_before, _ = ci.grading.graded(name, before, processes.earlier, {}, True, 0, None, None)
+    red_before, failed_before, _ = ci.grading.graded(
+        name, before, processes.earlier, {}, reported=True, returncode=0, expired=None, running=None)
     return red_before + red, failed_before + failed, before + own
 
 
