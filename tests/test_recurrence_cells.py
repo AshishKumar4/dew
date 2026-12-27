@@ -68,13 +68,14 @@ def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(ke
     measurement. An explicit choice takes precedence on the same operands."""
     args = _delta_operands(key_heads, 32, per_key)
 
-    def choices(device):
-        return set(_measured_routes(Choice.GATED_DELTA_RULE, device, _delta_gradients, *args))
+    def choices(device, run):
+        return set(_measured_routes(Choice.GATED_DELTA_RULE, device, run, *args))
 
-    assert choices("sm86") == {("fla", True)}
-    assert choices("sm90") == {("rime", False)}
+    assert choices("sm86", _gated_delta) == {("fla", True)}
+    assert choices("sm86", _delta_gradients) == {("fla", True), ("rime", False)}
+    assert choices("sm90", _delta_gradients) == {("rime", False)}
     with generation.chosen(gated_delta_rule="rime"):
-        assert choices("sm86") == {("rime", False)}
+        assert choices("sm86", _delta_gradients) == {("rime", False)}
 
 
 def test_gdn_on_an_h100_takes_the_measured_port_unless_pinned():

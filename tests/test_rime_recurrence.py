@@ -97,7 +97,10 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         steps = -rng.uniform(0.05, 0.5, (1, length, heads, *((dk,) if decay == "per_key_dim" else ())))
         g = jnp.asarray(np.concatenate(
             [np.cumsum(steps[:, first:first + n], axis=1) for first, n, _ in spans], axis=1))
-        qv, kv = (jnp.repeat(x, heads // key_heads, axis=2) for x in (q, k))
+        # The per-head carry folds the readout scale into its gate, while
+        # the projection gradients read the already scaled query.
+        scale = np.float32(dk ** -0.5 if decay == "per_head" else 1.0)
+        qv, kv = (jnp.repeat(x, heads // key_heads, axis=2) for x in (q * scale, k))
         forward = functools.partial(_chunked_wy_forward, spans=spans, decay=decay, delta_rule=delta_rule)
         _, v_new, entering, _ = forward(qv, kv, u, w, g, h0)
 
@@ -108,9 +111,11 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         wanted = jax.jit(jax.grad(loss, argnums=tuple(range(6))))(qv, kv, u, w, g, h0)
         table, decayed = _packed_table(spans, length), None if decay == "none" else g
         exits, dh0, dv_new = composites.recurrence_chunk_bwd_dq_dh(
-            q, k, dout, w if delta_rule else None, decayed, dfinal, table, decay=decay, delta_rule=delta_rule)
+            q, k, dout, w if delta_rule else None, decayed, dfinal, table, decay=decay, delta_rule=delta_rule,
+            q_scale=scale)
         found = composites.recurrence_chunk_bwd_wy_key(
-            q, k, v_new, dout, entering, exits, dv_new if delta_rule else None, decayed, table, decay=decay,
+            q * scale, k, v_new, dout, entering, exits, dv_new if delta_rule else None, decayed, table,
+            decay=decay,
             delta_rule=delta_rule)
     pairs = [(dv_new, wanted[2], "dV_new"), (dh0, wanted[5], "dH_0"), (found[0], wanted[0], "dQ"),
              (found[1], wanted[1], "dK"), *([(found[2], wanted[3], "dW")] if delta_rule else []),
