@@ -200,7 +200,7 @@ HOST_CALLS = frozenset({pure_callback_p, io_callback_p, debug_callback_p})
 def calls_the_host(jaxpr: jcore.Jaxpr) -> bool:
     """Whether `jaxpr` calls back to the host anywhere within it (`HOST_CALLS`, `equations`), a branch another
     platform takes among them (`jax.lax.platform_dependent`), which a lowering for this one holds none of."""
-    return any(equation.primitive in HOST_CALLS for equation in equations(jaxpr))
+    return any(equation.primitive in HOST_CALLS for equation in equations(jaxpr, distinct=True))
 
 
 def computed(value) -> TypeGuard[jcore.Var]:
@@ -219,7 +219,7 @@ def reached(jaxpr: jcore.Jaxpr, directions: int) -> list[bool]:
     if jaxpr.effects or any(
             equation.effects or any(computed(atom) and not isinstance(atom.aval, ShapedArray)
                                     for atom in (*equation.invars, *equation.outvars))
-            for equation in equations(jaxpr)):
+            for equation in equations(jaxpr, distinct=True)):
         return [True] * len(jaxpr.outvars)
     seen = set(jaxpr.invars[len(jaxpr.invars) - directions:])
     for equation in jaxpr.eqns:
