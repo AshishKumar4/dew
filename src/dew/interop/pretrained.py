@@ -806,7 +806,8 @@ class Pretrained(decoders.ReleaseRecord):
         from dew.quantization import deferred_packed
 
         given = self.variables if variables is None else variables
-        if (products := unwritten_products(given)) is not None:
+        quantization = self._quantization()
+        if (products := unwritten_products(given, quantization)) is not None:
             raise decoder_parts.ExportRefused(products.reason)
         # A residual-read loop's model writes the decoder it repeats, the loop beside it (`loop_release`).
         model, config = loops.unlooped(self.model, self.config)
@@ -833,7 +834,7 @@ class Pretrained(decoders.ReleaseRecord):
         sent = cast_as_read(values, self.export_dtype)
         tensors = (self.export_adapter(model, sent, config) if self.export_adapter is not None else
                    decoder_parts.bound_tensors(self.weight_layouts, sent, self.retained_tensors))
-        if (quantization := self._quantization()) is not None:
+        if quantization is not None:
             # Each weight encoded as its stored tensors are read, a group at a time, from the values held.
             tensors = quantization.requantize(tensors, self.quantized_tensors, self.quantized_specs)
         return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors

@@ -143,11 +143,12 @@ def run_plan(run: SavedRun, *, ema: bool | None = None, mesh: MeshSpec | Mesh | 
     release, its step's declaration and variables beside the files its task keeps by the step, which
     `dew.pipeline` loads as the run, and which states why no layout writes the model. Which of them is read
     off the run's record before its weights are, its model `built` where its caller built it."""
-    from dew.interop.layouts import Unwritable
+    from dew.interop.layouts import Unwritable, unwritten_products
     from dew.interop.releases import ReleasePlan, native_plan
     from dew.objectives.base import ReleasedTask
 
     task = run.objective.saved_task
+    restored = None
     plan: ReleasePlan | Unwritable
     if task is not None and issubclass(task, ReleasedTask):
         why = task.unstated(run)
@@ -158,12 +159,19 @@ def run_plan(run: SavedRun, *, ema: bool | None = None, mesh: MeshSpec | Mesh | 
         plan = written
     else:
         model, _ = written
-        plan = model.bundle.kind.from_built(model, ema=ema, mesh=mesh, layout=layout, param_dtype=None,
-                                            on_host=False).release_plan()
+        bundle = model.bundle.kind.from_built(model, ema=ema, mesh=mesh, layout=layout, param_dtype=None,
+                                              on_host=False)
+        # A model's fields choose the family. Its restored tree can
+        # additionally carry operations a family tensor cannot state.
+        restored = bundle.variables
+        why = unwritten_products(restored)
+        plan = bundle.release_plan() if why is None else why
     if isinstance(plan, ReleasePlan):
         return plan
     records = step_records(json_value(run.record, "artifact"), run.directory, run.step)
-    return native_plan(run.variables(ema=ema, mesh=mesh, layout=layout), run.record, run.step,
+    if restored is None:
+        restored = run.variables(ema=ema, mesh=mesh, layout=layout)
+    return native_plan(restored, run.record, run.step,
                        why=plan.reason, averaged=run.averaged(ema),
                        records=[(path, path.relative_to(run.directory)) for path in records])
 
@@ -602,13 +610,9 @@ class RunModel:
     @functools.cached_property
     def layout(self) -> SourceLayout | Unwritable:
         """What its family's release writes it in, or why none does (`dew.interop.layouts.source_layout`)."""
-        from dew.interop.layouts import Unwritable, source_layout, unwritten_products
+        from dew.interop.layouts import source_layout
 
-        layout = source_layout(self.model)
-        if isinstance(layout, Unwritable):
-            return layout
-        reason = unwritten_products(self.run.stored(ema=None))
-        return layout if reason is None else reason
+        return source_layout(self.model)
 
     @functools.cached_property
     def bundle(self) -> RecordedBundle:

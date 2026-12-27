@@ -832,7 +832,24 @@ class Decide(SavedRunTask, InItsForm):
         from dew.decision.sources import PretrainedDecision
 
         why = format_unstated(self.model.head.release_format, self.model.backbone)
-        return why if why is not None else decision_plan(PretrainedDecision.of(self))
+        return why if why is not None else decision_plan(PretrainedDecision.of(self), task=self)
+
+    def native_plan(self, why: str) -> "ReleasePlan":
+        """Keep products absent from the head's file format with their activation rules and calibration."""
+        from dew.inference.tasks import hold_sources
+        from dew.interop.releases import HeadFiles, native_plan
+
+        weights = self.weights or Weights(0, ema=False)
+        saved = _SavedTask(weights, self.calibration, self.budget, self.name)
+        artifact = self._inference_record()
+
+        def write_task(path: Path) -> None:
+            hold_sources(artifact, str(path.parent), self.tokenizer)
+            write_atomically(path, saved.written())
+
+        plan = native_plan(self.variables, record(artifact, "decision"), weights.step, why=why,
+                           averaged=weights.ema)
+        return replace(plan, head=HeadFiles({}, files={TASK_FILE: write_task}))
 
     def save_pretrained(self, directory: str | Path, *, max_shard_size: int | str = MAX_SHARD_SIZE) -> None:
         """Write this task as a released checkpoint (`release_plan`), which `from_pretrained` reads back."""
@@ -889,6 +906,14 @@ class Decide(SavedRunTask, InItsForm):
             raise ValueError(f"{directory} holds a run's checkpoints other than this average, which its "
                              "calibration does not describe; save the average to a directory of its own")
 
+    def _inference_record(self) -> JSON:
+        """A native release and a saved average use the task's own numerics and held sources."""
+        from dew.decision.objective import DecisionObjective
+        from dew.interop.saved_sources import with_release_sources
+
+        with self.traced():
+            return with_release_sources(DecisionObjective(self).inference_record())
+
     def _persisted(self, directory: str) -> None:
         """The average's weights written to `directory`, its calibration file already there, as a run of
         its own (`save`): its model alone at its weights' step (`Checkpoints.save`'s `weights_only`), which
@@ -897,8 +922,6 @@ class Decide(SavedRunTask, InItsForm):
         save writes them; the state's other fields, which the model's item leaves out, are scaffolding."""
         import optax
 
-        from dew.decision.objective import DecisionObjective
-        from dew.interop.saved_sources import with_release_sources
         from dew.state import TrainState
 
         assert self.weights is not None
@@ -911,12 +934,7 @@ class Decide(SavedRunTask, InItsForm):
                                opt_state=optax.EmptyState(), ema=None,
                                key=jax.device_put(jax.random.key(0), replicated), scale=None,
                                window_size=jax.device_put(jnp.asarray(1, jnp.int32), replicated))
-            # The record names the numerics the average answers under (`traced`).
-            with self.traced():
-                # The releases of saved runs its paths lie within mapped to the runs they hold, as a
-                # trainer's checkpoint carries them (`with_release_sources`).
-                record = with_release_sources(DecisionObjective(self).inference_record())
-            checkpoints.save(self.weights.step, state, artifact=record, weights_only=True,
+            checkpoints.save(self.weights.step, state, artifact=self._inference_record(), weights_only=True,
                              tokenizer=self.tokenizer)
             checkpoints.wait()
 

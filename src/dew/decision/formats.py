@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from dew.decision.layout import Layout
     from dew.decision.sources import PretrainedDecision
+    from dew.decision.task import Decide
     from dew.interop.layouts import Unwritable
 
 
@@ -100,19 +101,27 @@ def _holds(chosen: DecisionFormat, config: Mapping[str, object]) -> Unwritable |
     return Unwritable(f"the {chosen.name} format holds a {chosen.model_type} backbone, not a {held}")
 
 
-def decision_plan(bundle: PretrainedDecision) -> ReleasePlan | Unwritable:
+def decision_plan(bundle: PretrainedDecision, *, task: Decide | None = None) -> ReleasePlan | Unwritable:
     """A decision bundle's release in its head's format: its backbone's (`bundle_plan`) placed as the format
     places it, its head's files, its decision tokenizer in the format's folder and its record the
     backbone's with the facts the format's files cannot state; why none writes it where the format holds
     another family than its backbone's, or holds no task of the bundle's (`DecisionFormat.stated`)."""
+    from dew.decision.task import Decide
     from dew.interop.layouts import Unwritable, unwritten_products
+    from dew.nn.dense import QUANTIZATION
 
     chosen = decision_format(bundle.head.release_format)
     refused = _holds(chosen, bundle.config)
-    if refused is None:
-        refused = unwritten_products(bundle.variables)
     if refused is not None:
         return refused
+    # A head file writes params alone. Even a weight-only product in a
+    # separate collection would lose its kernel there.
+    missing = unwritten_products(bundle.variables, bundle._quantization())
+    if bundle.head_variables.get(QUANTIZATION):
+        missing = Unwritable(f"the {chosen.name} head file holds no quantized projections")
+    if missing is not None:
+        owner = Decide.released(bundle) if task is None else task
+        return owner.native_plan(missing.reason)
     stated = chosen.stated(bundle)
     if isinstance(stated, Unwritable):
         return stated
