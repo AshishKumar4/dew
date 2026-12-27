@@ -298,6 +298,14 @@ def whole_along_placement(x, axis: int, onto: int | None = None) -> jax.sharding
     return jax.sharding.NamedSharding(placed.mesh, with_partitions(placed.spec, tuple(entries)))
 
 
+def _place_explicit(entry, assigned: tuple[str, ...], explicit: set[str]):
+    """Replace Explicit axes in partition `entry` with `assigned`, keeping non-Explicit/UNCONSTRAINED."""
+    if entry is jax.sharding.PartitionSpec.UNCONSTRAINED:
+        return entry
+    combined = (*assigned, *(n for n in mesh_axes(entry) if n not in explicit))
+    return None if not combined else combined[0] if len(combined) == 1 else combined
+
+
 def align_contracted_pair(
     lhs: jax.Array, rhs: jax.Array, dim_l: int, dim_r: int, *,
     only_if: frozenset[str] = frozenset(),
@@ -318,15 +326,8 @@ def align_contracted_pair(
     common = tuple(n for n in mine if n in theirs)
     if not common or (only_if and not (only_if & set(common))):
         return lhs, rhs, ()
-
-    def _place(entry, assigned: tuple[str, ...]):
-        if entry is unconstrained:
-            return entry
-        combined = (*assigned, *(n for n in mesh_axes(entry) if n not in explicit))
-        return None if not combined else combined[0] if len(combined) == 1 else combined
-
-    lefts[dim_l] = _place(lefts[dim_l], common)
-    rights[dim_r] = _place(rights[dim_r], common)
+    lefts[dim_l] = _place_explicit(lefts[dim_l], common, explicit)
+    rights[dim_r] = _place_explicit(rights[dim_r], common, explicit)
     if lefts != list(spec_partitions(left.spec, lhs.ndim)):
         lhs = jax.sharding.reshard(lhs, jax.sharding.NamedSharding(
             left.mesh, with_partitions(left.spec, tuple(lefts))))
@@ -365,24 +366,18 @@ def contracted_placement(
     def _axes(entry) -> tuple[str, ...]:
         return () if entry is unconstrained else mesh_axes(entry)
 
-    def _place(entry, assigned: tuple[str, ...]):
-        if entry is unconstrained:
-            return entry
-        combined = (*assigned, *(n for n in mesh_axes(entry) if n not in explicit))
-        return None if not combined else combined[0] if len(combined) == 1 else combined
-
     summed: list[str] = []
     for a, b in zip(left_contracted, right_contracted, strict=True):
         mine = tuple(n for n in _axes(lefts[a]) if n in explicit)
         theirs = tuple(n for n in _axes(rights[b]) if n in explicit)
         if mine and theirs:
             common = tuple(n for n in mine if n in theirs)
-            lefts[a] = _place(lefts[a], common)
-            rights[b] = _place(rights[b], common)
+            lefts[a] = _place_explicit(lefts[a], common, explicit)
+            rights[b] = _place_explicit(rights[b], common, explicit)
             summed.extend(n for n in common if n not in summed)
         elif separate_collectives and (mine or theirs):
-            lefts[a] = _place(lefts[a], ())
-            rights[b] = _place(rights[b], ())
+            lefts[a] = _place_explicit(lefts[a], (), explicit)
+            rights[b] = _place_explicit(rights[b], (), explicit)
 
     left_free = [d for d in range(lhs.ndim) if d not in left_contracted and d not in left_batch]
     right_free = [d for d in range(rhs.ndim) if d not in right_contracted and d not in right_batch]
@@ -402,20 +397,22 @@ def contracted_placement(
     batch_axes = {n for entry in batch_owned for n in mesh_axes(entry)}
     if batch_axes:
         for a, b in zip(left_contracted, right_contracted, strict=True):
-            lefts[a] = _place(lefts[a], tuple(
-                n for n in _axes(lefts[a]) if n in explicit and n not in batch_axes))
-            rights[b] = _place(rights[b], tuple(
-                n for n in _axes(rights[b]) if n in explicit and n not in batch_axes))
+            lefts[a] = _place_explicit(lefts[a], tuple(
+                n for n in _axes(lefts[a]) if n in explicit and n not in batch_axes), explicit)
+            rights[b] = _place_explicit(rights[b], tuple(
+                n for n in _axes(rights[b]) if n in explicit and n not in batch_axes), explicit)
     for (d_l, d_r), out_entry in zip(zip(left_batch, right_batch, strict=True), batch_owned, strict=True):
         ordered = mesh_axes(out_entry)
-        lefts[d_l] = _place(lefts[d_l], ordered)
-        rights[d_r] = _place(rights[d_r], ordered)
+        lefts[d_l] = _place_explicit(lefts[d_l], ordered, explicit)
+        rights[d_r] = _place_explicit(rights[d_r], ordered, explicit)
     for d, out_entry in zip(left_free, owned[len(left_batch):len(left_batch) + len(left_free)], strict=True):
         kept = set(mesh_axes(out_entry))
-        lefts[d] = _place(lefts[d], tuple(n for n in _axes(lefts[d]) if n in explicit and n in kept))
+        lefts[d] = _place_explicit(lefts[d], tuple(
+            n for n in _axes(lefts[d]) if n in explicit and n in kept), explicit)
     for d, out_entry in zip(right_free, owned[len(left_batch) + len(left_free):], strict=True):
         kept = set(mesh_axes(out_entry))
-        rights[d] = _place(rights[d], tuple(n for n in _axes(rights[d]) if n in explicit and n in kept))
+        rights[d] = _place_explicit(rights[d], tuple(
+            n for n in _axes(rights[d]) if n in explicit and n in kept), explicit)
 
     if lefts != list(spec_partitions(left.spec, lhs.ndim)):
         lhs = jax.sharding.reshard(lhs, jax.sharding.NamedSharding(
