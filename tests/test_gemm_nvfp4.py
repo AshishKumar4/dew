@@ -129,23 +129,42 @@ def test_an_nvfp4_matrix_of_no_whole_stages_multiplies_as_its_values(kernel, gro
     _held(matrix, values, rows, sizes=sizes, cotangent=cotangent, gpu="sm90", kernel=kernel)
 
 
-def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
-    """`gemm.nvfp4_product`: a cotangent narrowed to bfloat16 first rounds -511/512 to -1, summing to 0."""
+@pytest.mark.parametrize("dtype, split", [
+    (jnp.float32, False), (jnp.bfloat16, False),
+    pytest.param(jnp.bfloat16, True, marks=pytest.mark.mesh(devices=2)),
+])
+def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision(dtype, split):
+    """A gathered matrix sums routes before rounding. Token 3's first two contributions
+    are +1 and -511/512 in different routes. The others cancel within each product.
+    """
     weights = jnp.ones((256, 128), jnp.float32)
-    cotangent = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
-    rows = jnp.broadcast_to(jnp.arange(4, dtype=jnp.float32)[:, None], (4, 256))
+    dy = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
+    dy = dy.at[0, 1].set(0).at[2, 0].set(0)
+    rows = jnp.broadcast_to(jnp.arange(4, dtype=dtype)[:, None], (4, 256))
     table = jnp.asarray([3, 2, 3, 0, 2, 3, 3, 2], jnp.int32)
-    for matrix in (formats.NvFp4.quantized(weights), formats.MxFp8Bank.of(weights)):
-        def product(x, matrix=matrix):
-            return gemm.gemm(x, matrix, gather=table, compute=jnp.bfloat16, out_dtype=jnp.float32,
+    expected = np.broadcast_to(np.array([1, 0, 3, 3])[:, None] / 512, rows.shape)
+
+    @jax.jit
+    def run(x, matrix, picks, cotangent):
+        def product(tokens):
+            return gemm.gemm(tokens, matrix, gather=picks, compute=jnp.bfloat16, out_dtype=jnp.float32,
                              precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
 
-        with generation.assumed("sm90"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
-            out, pull = jax.vjp(product, rows)
-            gradient, = pull(cotangent)
-        np.testing.assert_array_equal(out, rows[table, :128] * 256)
-        counts = np.bincount(np.asarray(table))
-        np.testing.assert_array_equal(gradient, np.broadcast_to(counts[:, None] / 512, rows.shape))
+        out, pull = jax.vjp(product, x)
+        return out, pull(cotangent)[0]
+
+    matrices = (formats.NvFp4.quantized(weights), formats.MxFp8Bank.of(weights))
+    mesh = jax.make_mesh((2 if split else 1,), ("data",), axis_types=(AxisType.Explicit,))
+    routes = ({"nvfp4": "xla", "grouped_matmul": "xla"} if split else
+              {"nvfp4": "packed", "grouped_matmul": "rime"})
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**routes):
+        for matrix in matrices:
+            x, picks, cotangent = (jax.device_put(value, PartitionSpec("data")) for value in (rows, table, dy))
+            held = jax.device_put(matrix, NamedSharding(mesh, PartitionSpec()))
+            out, gradient = run(x, held, picks, cotangent)
+            reference = np.asarray(rows, np.float32)[np.asarray(table), :128] * 256
+            np.testing.assert_array_equal(np.asarray(out), reference)
+            np.testing.assert_array_equal(np.asarray(gradient, np.float32), expected)
 
 
 SPANS = ((5, 70), (130, 161))
