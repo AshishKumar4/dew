@@ -41,9 +41,13 @@ _Structure = tuple[jax.tree_util.PyTreeDef]
 inside another (`dew.nn.kernels.options._Structure`)."""
 
 
+def _host_leaf(leaf) -> bool:
+    return jax.typeof(leaf).memory_space is jax.memory.Space.Host
+
+
 def on_host(tree) -> bool:
     """Whether any leaf of `tree` sits in host memory."""
-    return any(jax.typeof(leaf).memory_space is jax.memory.Space.Host for leaf in jax.tree.leaves(tree))
+    return any(map(_host_leaf, jax.tree.leaves(tree)))
 
 
 LOOKUP_TABLES = (("engram", "embed", "embedding"), ("engram", "shards", "embed", "embedding"))
@@ -90,9 +94,10 @@ def fetched(tree):
     run issues. A leaf already in device memory is not moved, so a bank the layout left resident reads
     the same way and gives the same values.
     """
-    if not on_host(tree):
-        return tree
-    return jax.tree.map(lambda leaf: jax.device_put(leaf, jax.memory.Space.Device), tree)
+    # A device parameter beside a host bias stays the very same tracer
+    # so copies.stored can still match its assigned compute copy.
+    return jax.tree.map(lambda leaf: jax.device_put(leaf, jax.memory.Space.Device)
+                        if _host_leaf(leaf) else leaf, tree)
 
 
 type Index = jax.Array | int

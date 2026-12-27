@@ -97,6 +97,7 @@ from dew.nn.fake_quant import (
     fp8_codes,
     mxfp8_on_host,
 )
+from dew.nn.host_memory import fetched
 from dew.nn.kernels.formats import CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
@@ -600,8 +601,8 @@ def frozen_fp8_kernel(leaves: Mapping[str, jax.typing.ArrayLike]) -> jax.Array:
     each forward code widened times its row's scale (`frozen_fp8_leaves`), the
     rows the forward product multiplies by, for a merge, an export or a head's
     vocabulary rows (`CausalTransformer.applied_kernel`), traced or not."""
-    forward = jnp.asarray(leaves[FROZEN_FP8[0]])
-    return (forward.astype(jnp.float32) * jnp.asarray(leaves[FROZEN_FP8[1]], jnp.float32)).T
+    forward, scale = fetched((leaves[FROZEN_FP8[0]], leaves[FROZEN_FP8[1]]))
+    return (jnp.asarray(forward, jnp.float32) * jnp.asarray(scale, jnp.float32)).T
 
 
 def decoded_frozen_fp8(variables: Variables) -> Variables:
@@ -1128,10 +1129,10 @@ def frozen_fp8_dense(module: nn.Module, inputs: jax.Array) -> jax.Array:
     kernel unread: the product (`frozen_fp8_product`) over the input's
     trailing axis, its bias added in float32, in the dtype the Dense
     computes in."""
-    leaves = [module.get_variable(QUANTIZATION, leaf) for leaf in FROZEN_FP8]
+    leaves = fetched([module.get_variable(QUANTIZATION, leaf) for leaf in FROZEN_FP8])
     product = frozen_fp8_product(inputs.reshape(-1, inputs.shape[-1]), *leaves)
     if module.use_bias:
-        product = product + meta.unbox(module.get_variable("params", "bias")).astype(jnp.float32)
+        product = product + fetched(meta.unbox(module.get_variable("params", "bias"))).astype(jnp.float32)
     dtype = module.dtype or jnp.result_type(inputs.dtype, module.param_dtype)
     return product.astype(dtype).reshape(*inputs.shape[:-1], product.shape[-1])
 
@@ -1341,7 +1342,7 @@ class InputQuantization:
         if len(held) > 1:
             raise ValueError(f"{'/'.join(module.path)} holds {held} input scales; a Linear reads one")
         scale = module.get_variable(QUANTIZATION, INPUT_SCALES[held[0]])
-        return InputQuantizer(scale, held[0], self.e4m3_scale, self.format)
+        return InputQuantizer(fetched(scale), held[0], self.e4m3_scale, self.format)
 
     def joined(self, model: nn.Module) -> nn.Module:
         """`model` computing under this record's frozen FP8 sites, and under
