@@ -8,7 +8,12 @@ the certified launches beside it, this module's lock always after that one."""
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.verdict_store import Verdict
+
+type Result = tuple[Verdict, str | None, bool]
 
 _LOCK = threading.Lock()
 
@@ -19,8 +24,8 @@ class Lowering(NamedTuple):
     context, so whichever thread asks first runs it (`ran`); None for a certification in turn, its own
     caller's to run (`reserved`, `finished`)."""
 
-    future: Future
-    work: Callable[[], tuple[dict, str | None, bool]] | None
+    future: Future[Result]
+    work: Callable[[], Result] | None
 
 
 _UNDER_WAY: dict[tuple, Lowering] = {}
@@ -28,8 +33,7 @@ _UNDER_WAY: dict[tuple, Lowering] = {}
 failed, or its block left it unsettled (`withdrawn`)."""
 
 
-def reserved(key: tuple, work: Callable[[], tuple[dict, str | None, bool]] | None = None
-             ) -> tuple[Lowering, bool]:
+def reserved(key: tuple, work: Callable[[], Result] | None = None) -> tuple[Lowering, bool]:
     """Return the unique lowering of this launch and whether the caller owns it. Reserve an inline
     lowering already running, since its caller owns its context. A queued replay carries its own
     context and can be taken by another thread before its worker starts."""
@@ -44,16 +48,17 @@ def reserved(key: tuple, work: Callable[[], tuple[dict, str | None, bool]] | Non
 
 def ran(key: tuple, lowering: Lowering) -> None:
     """A capture's replay run here where no thread has begun it."""
+    work = lowering.work
+    if work is None:
+        return
     with _LOCK:
-        mine = lowering.work is not None and not lowering.future.running() and not lowering.future.done()
-        if mine:
-            lowering.future.set_running_or_notify_cancel()
-    if mine:
-        assert lowering.work is not None
-        finished(key, lowering, lowering.work)
+        if lowering.future.running() or lowering.future.done():
+            return
+        lowering.future.set_running_or_notify_cancel()
+    finished(key, lowering, work)
 
 
-def finished(key: tuple, lowering: Lowering, work: Callable[[], tuple[dict, str | None, bool]]) -> None:
+def finished(key: tuple, lowering: Lowering, work: Callable[[], Result]) -> None:
     """`work`'s result, or its error, `lowering`'s: a failed one withdrawn, so the next asking lowers afresh,
     its error raised to each reader (`report.certified`, `refusals._settled_aside`)."""
     try:

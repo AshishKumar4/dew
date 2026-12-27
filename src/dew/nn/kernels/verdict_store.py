@@ -99,7 +99,8 @@ def _stored_record(directory: str, kind: str, key: str) -> JSON:
         return _RECORDS.setdefault(address, found)
 
 
-type _Verdict = dict[str, tuple[str, assembled.Binary]]
+type Verdict = tuple[assembled.Binary, ...]
+"""Every executable entry, including multiple entries compiled from the same kernel."""
 
 
 def _rebuilt[T](read: Callable[[], T], what: str, target: str) -> T | None:
@@ -112,13 +113,13 @@ def _rebuilt[T](read: Callable[[], T], what: str, target: str) -> T | None:
         return None
 
 
-def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdict | None:
+def _verdict(target: str, key: str, measured: Verdict | None = None) -> Verdict | None:
     """Publish once per outcome. A program refusal overrides even a cached standalone acceptance."""
-    def decide() -> _Verdict | None:
+    def decide() -> Verdict | None:
         directory = _records_dir(target)
         outcome, payload = None, None
         if measured is not None:
-            outcome = REFUSED if any(binary.refused for _, binary in measured.values()) else ACCEPTED
+            outcome = REFUSED if any(binary.refused for binary in measured) else ACCEPTED
             payload = tuning.encoded(measured)
             _write_record(directory, outcome, key, *_VERDICT, payload)
         for kind in (REFUSED, ACCEPTED):
@@ -129,24 +130,22 @@ def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdic
             from dew.nn.kernels import assembled
 
             kernels = tuning.decoded(raw)
-            if not isinstance(kernels, dict) or not all(
-                    isinstance(name, str) and isinstance(pair, tuple) and len(pair) == 2
-                    and isinstance(pair[1], assembled.Binary) for name, pair in kernels.items()):
+            if not isinstance(kernels, tuple) or not all(isinstance(b, assembled.Binary) for b in kernels):
                 raise tuning.Unreadable("a certification must identify the binaries it judged")
-            if any(binary.refused for _, binary in kernels.values()) != (kind == REFUSED):
+            if any(binary.refused for binary in kernels) != (kind == REFUSED):
                 raise tuning.Unreadable(f"the kernels do not support the {kind} verdict")
-            return {name: (module, assembled.stored(binary)) for name, (module, binary) in kernels.items()}
+            return kernels
         return None
 
     return _rebuilt(decide, "certification verdict", target)
 
 
-def stored_verdict(target: str, key: str) -> _Verdict | None:
+def stored_verdict(target: str, key: str) -> Verdict | None:
     """Read the prevailing verdict, checking refusals first."""
     return _verdict(target, key)
 
 
-def store_verdict(target: str, key: str, verdict: _Verdict) -> _Verdict:
+def store_verdict(target: str, key: str, verdict: Verdict) -> Verdict:
     """Keep this compiler's evidence if the store cannot supply the winning verdict."""
     held = _verdict(target, key, verdict)
     return verdict if held is None else held

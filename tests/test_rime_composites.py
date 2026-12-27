@@ -1083,7 +1083,7 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
         )
         compiled = lowered_for(dense_mx, specs, "sm100").compile()
         binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "gemm" in b.kernel]
-        assert binaries and all(b.spills == 0 for b in binaries), assembled.binaries(compiled)
+        assert binaries and all(b.frame == 0 for b in binaries), assembled.binaries(compiled)
 
 
 def test_rime_composites_survive_checkify_and_round_pre_act():
@@ -1155,7 +1155,7 @@ def _check_sm103_post35_native_contracts() -> None:
         act_bins = [b for b in assembled.binaries(jax.jit(
             lambda h, q, k, v, g, b, act: linear.decode_step(linear.STEP, h, q, k, v, g, b, act)
         ).lower(*step_specs).compile()) if b.kind == "rime"]
-    assert any("_act" in b.kernel for b in act_bins) and all(b.spills == 0 for b in act_bins), act_bins
+    assert any("_act" in b.kernel for b in act_bins) and all(b.frame == 0 for b in act_bins), act_bins
 
     h_sharding = NamedSharding(mesh1, P(), memory_kind="pinned_host")
     h_spec = jax.ShapeDtypeStruct((1024, 256), jnp.float32, sharding=h_sharding)
@@ -1184,7 +1184,7 @@ def _check_sm103_post35_native_contracts() -> None:
         *(jax.ShapeDtypeStruct((4,), jnp.int32, sharding=s_off),) * 4,
         jax.ShapeDtypeStruct((128, 128), jnp.bfloat16, sharding=NamedSharding(mesh2, P())),
     ).compile()) if b.kind == "rime"]
-    assert ep_bins and all(b.spills == 0 for b in ep_bins), ep_bins
+    assert ep_bins and all(b.frame == 0 for b in ep_bins), ep_bins
 
 
 @COMPILES_ON_CPU
@@ -1229,7 +1229,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
                 rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]
                 assert any("bwd" not in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
                 assert any("bwd" in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
-                assert all(b.spills == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
+                assert all(b.frame == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
         else:
             assert not any(kernel == "rime" for _, kernel in selected), (scan_mode, selected)
 

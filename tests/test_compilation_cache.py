@@ -406,9 +406,9 @@ on_the_host = "://" not in records_root()
 import dew.data.storage
 print(on_the_host, records_root().startswith(sys.argv[1]))
 # A certification verdict and measured GPU picks share the bucket.
-verdict_store.store_verdict("sm90", "a launch", {})
+verdict_store.store_verdict("sm90", "a launch", ())
 pick_store._store("NVIDIA H100", {})
-print(verdict_store.stored_verdict("sm90", "a launch") == {})
+print(verdict_store.stored_verdict("sm90", "a launch") == ())
 print(len(fsspec.filesystem("memory").find(sys.argv[1].split("://")[1])))
 # Two nodes keeping one record at once, a third reading it: the first's is kept, read whole or not at all, and
 # a later writer's leaves it.

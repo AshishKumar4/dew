@@ -820,7 +820,7 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, pi
     compiled = lowered_for(chosen, (scores, keep), target).compile()
     found = [binary for binary in assembled.binaries(compiled)
              if binary.kind == "rime" and "topk" in binary.kernel]
-    assert found and all(binary.spills == 0 for binary in found), found
+    assert found and all(binary.frame == 0 for binary in found), found
     if (entries, target) in ((8192, "sm90"), (32768, "sm103")):
         # One launch a device, each of the mixed meshes' on a device's 512 rows (a batch row's queries).
         launched = _launched_on_meshes(chosen, lambda rows: tuple(
@@ -989,7 +989,7 @@ def _check_sm103_chunked_qsa_compile():
         compiled = compiling.xla_compiled(mod, None)
         bins = [b for b in assembled.binaries(compiled, named=names)
                 if any(k in b.kernel for k in names)]
-        assert bins and all(b.spills == 0 and b.frame == 0 for b in bins), bins
+        assert bins and all(b.frame == 0 for b in bins), bins
 
 
 def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged,

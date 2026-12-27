@@ -256,7 +256,7 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
         expected.extend(["chunked_prefix_scan"] * 2)
     assert names == sorted(expected), names
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert len(native) == len(expected) and all(each.spills == 0 for each in native), native
+    assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
 
 
 @NATIVE_RIME
@@ -294,7 +294,7 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide)
     assert names == sorted(expected), names
     assert not [call for call in calls if call.kind == "mosaic_gpu"]
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert len(native) == len(expected) and all(each.spills == 0 for each in native), native
+    assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
 
 
 def _compiled_selective(lowered, *, forked: bool):
@@ -329,7 +329,7 @@ def _compiled_selective(lowered, *, forked: bool):
         expected.extend(stage["kernel"]["symbol"] for stage in plan["launches"])
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
     assert sorted(binary.kernel for binary in native) == sorted(expected)
-    assert all(each.spills == 0 for each in native), native
+    assert all(each.frame == 0 for each in native), native
 
 
 @NATIVE_RIME
@@ -404,7 +404,7 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
         compiled = lowered.compile()
         native = [each for each in assembled.binaries(compiled)
                   if each.kind == "rime" and "rec_staged" in each.kernel]
-        assert native and all(each.spills == 0 for each in native), native
+        assert native and all(each.frame == 0 for each in native), native
         assert len(launched := launches(compiled)) == 1, launched
 
     for outputs in (True, False):
@@ -476,7 +476,7 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
         assert [each.name for each in calls if each.kind == "rime"] == ["recurrence_step_staged"], calls
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-        assert native and all(each.spills == 0 for each in native), native
+        assert native and all(each.frame == 0 for each in native), native
 
 
 @NATIVE_RIME
@@ -599,7 +599,7 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     assert 1 < turns < length
     assert reverse.signature[0][4] == forward.signature[1][2]
     binaries = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == 'rime']
-    assert len(binaries) == 2 and all(binary.spills == 0 for binary in binaries), binaries
+    assert len(binaries) == 2 and all(binary.frame == 0 for binary in binaries), binaries
 
 
 @NATIVE_RIME
