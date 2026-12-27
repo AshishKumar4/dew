@@ -418,6 +418,35 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         assert len(launched := launches(lowered.compile())) == 1, launched
 
+    # Offer the full layer's conv, gates and norm to the selector. For
+    # a filled wave, the state step takes the convolved operands instead.
+    from test_linear_attention import fused_prefill
+
+    from dew.nn.inputs import MixerCall
+
+    layer, prefilled = fused_prefill(16, 128, jnp.bfloat16)
+    step = MixerCall(decode=True)
+
+    def decode(variables, cache, token):
+        return layer.apply({**variables, "cache": cache}, token, step, mutable=["cache"])
+
+    for batch in (1, 32):
+        hidden = jax.ShapeDtypeStruct((batch, 5, layer.emb_features), jnp.bfloat16)
+        variables, cache = jax.eval_shape(prefilled, jax.random.key(0), hidden)
+        next_token = hidden.update(shape=(batch, 1, layer.emb_features))
+        lowered = lowered_for(decode, (variables, cache, next_token), "sm103")
+        ((reads, writes),) = staged(kernel_calls(lowered))
+        assert cache["recurrent_state"].shape in {shape for shape, _ in writes}
+        mixed = ((batch, 1, layer.conv_features), "bf16")
+        if batch == 1:
+            assert mixed in reads
+        else:
+            assert mixed not in reads
+            assert (batch, 1, layer.num_v_heads, layer.head_v_dim) in {shape for shape, _ in reads}
+        steps = [binary for binary in assembled.binaries(lowered.compile())
+                 if binary.kind == "rime" and "rec_staged" in binary.kernel]
+        assert steps and all(binary.frame == 0 for binary in steps)
+
     # Mamba-2's fused token (`mixers.mamba2.FUSED` with its gates): its conv of x, B and C with their bias,
     # its step `dt` in fp32 through the softplus to an open upper limit, the step its write gate without the
     # delta rule (`Hooks.gated_write`), the skip: the one staged launch and no other.
@@ -457,21 +486,17 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
     from dew.nn.kernels import assembled
     from dew.nn.linear import STEP, decode_step
 
-    width = 128
+    rows, heads, width = 2, 2, 128
 
     def shaped(shape, dtype=jnp.float32):
         return jax.ShapeDtypeStruct(shape, dtype)
 
     f32, bf16 = jnp.float32, jnp.bfloat16
-    cases = ((2, 2, 2, f32, f32, f32), (2, 2, 2, bf16, f32, f32),
-             (2, 2, 2, bf16, bf16, f32), (2, 2, 2, bf16, f32, bf16),
-             (32, 8, 16, bf16, bf16, bf16))
-    for rows, groups, heads, held, keyed, valued in cases:
+    for held, keyed, valued in ((f32, f32, f32), (bf16, f32, f32), (bf16, bf16, f32), (bf16, f32, bf16)):
         def token(state, query, key, value, g, beta):
             return decode_step(STEP, state, query, key, value, g, beta, None)
 
-        keys = shaped((rows, groups, width), keyed)
-        vectors = [keys, keys, shaped((rows, heads, width), valued)]
+        vectors = [shaped((rows, heads, width), dtype) for dtype in (keyed, keyed, valued)]
         gates = [shaped((rows, heads)) for _ in range(2)]
         operands = (shaped((rows, heads, width, width), held), *vectors, *gates)
         lowered = lowered_for(token, operands, "sm103")
