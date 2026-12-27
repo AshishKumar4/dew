@@ -510,13 +510,13 @@ def hub_tensor(path: str, tensor_name: str, filename: str, question: tuple[str, 
             raise FileNotFoundError(f"{path}: its {tensor_name} was never read online; load it online once, "
                                     "or with its weights")
         shape, tag, raw = recorded.value
+        held = bytes.fromhex(raw)
     else:
         with HfFileSystem().open(path, "rb", cache_type="none") as stream:
             shape, tag, held = stored_tensor(stream, tensor_name, offset=offset)
-        raw = held.hex()
         if len(held) <= SIDECAR_BYTES:
-            hub_answer(question, lambda: (shape, tag, raw))
-    return stored_array(tensor_name, shape, tag, bytes.fromhex(raw), filename)
+            hub_answer(question, lambda: (shape, tag, held.hex()))
+    return stored_array(tensor_name, shape, tag, held, filename)
 
 
 

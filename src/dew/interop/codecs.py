@@ -652,8 +652,9 @@ def _mxfp4_as_packed(tensors: Mapping[str, Stored], name: str) -> PackedWeight |
             return PackedWeight(shape, shaped, rows, unread_scales=True)
         powers = np.asarray(_bytes(held, _E8M0_DTYPES), dtype=np.int32) - 127
         low, high = E4M3_POWERS
-        if not ((np.ptp(powers, axis=(1, 2)) <= high - low).all()
-                and (powers >= high - 126).all() and (powers < 128).all()):
+        if (powers == 128).any():
+            return "a group holds the E8M0 NaN scale"
+        if not ((np.ptp(powers, axis=(1, 2)) <= high - low).all() and (powers >= high - 126).all()):
             if not isinstance(blocks, unread.Ranged):
                 return PackedWeight(shape, shaped, rows, unread_scales=True)
             if mxfp4_tensor_powers(blocks.read(), held) is None:
