@@ -1958,8 +1958,8 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
     """The checkpointed rows and their sum of squares where that store wins.
     Else None leaves the caller its ordinary product and norm."""
     from dew.nn.kernels import fused_gemm, gemm_route
-    from dew.nn.kernels.options import DECISIONS_HELD, choice_context
     from dew.nn.kernels._gemm.hooks import StatedEpilogue
+    from dew.nn.kernels.options import DECISIONS_HELD, choice_context
     from dew.nn.norms import Squared
 
     dtype, finish = jnp.dtype(rows.dtype), epilogue.fn

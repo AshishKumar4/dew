@@ -29,6 +29,7 @@ from typing import NamedTuple, Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import Tracer
 from jax.custom_derivatives import SymbolicZero
 from jax.extend import core
 
@@ -231,7 +232,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
               weight_offset: bool = False, after_cast: bool = False, inverse_rounded: bool = False,
               weight_first: bool = False, epsilon=None) -> NormCase:
     """Build `NormCase` for a plain, stream, injected, collapsed, or gated RMSNorm call."""
-    traced_eps = isinstance(epsilon, core.Tracer)
+    traced_eps = isinstance(epsilon, Tracer)
     dynamic_total = (traced_eps and branch is None and gate is None and inject is None
                      and not supplied_total and epilogue is None)
     return NormCase(
@@ -324,12 +325,17 @@ statistics, a vector weight, and operands placed as the launch reads them."""
 
 RIME_NORM = _rime_rows.rime_kernel(
     (*NORM_SUPPORTS,
-     Requirement('epsilon', lambda case: case.static_epsilon,
-                 "a traced epsilon requires a plain RMSNorm without branch, gate, or activation hook",
-                 row=INHERENT),
-     Requirement('program', lambda case: case.untranslated is None,
-                 lambda case: f"Rime's element programs state no program of the activation after the norm, "
-                              f"so the norm runs with it in XLA: {case.untranslated}", row='ledger 19967')),
+     Requirement[NormCase](
+         'epsilon', lambda case: case.static_epsilon,
+         "a traced epsilon requires a plain RMSNorm without branch, gate, or activation hook",
+         row=INHERENT),
+     Requirement[NormCase](
+         'program', lambda case: case.untranslated is None,
+         lambda case: (
+             f"Rime's element programs state no program of the activation after the norm, "
+             f"so the norm runs with it in XLA: {case.untranslated}"
+         ),
+         row='ledger 19967')),
     _rime_rows.launch_declined, "row norm")
 
 NORM: Op[NormCase] = Op(
@@ -692,11 +698,11 @@ def rms_norm(x, scale, epsilon: float | jax.Array, dtype, offset: bool, after_ca
     """The fused RMSNorm alone, Rime's launches: each row's sum of squares read from `total` (`[..., 1]`
     fp32, a projection's epilogue's) where given; a traced scalar `epsilon` is carried dynamically through
     `total` while keeping constant float `epsilon` static."""
-    if isinstance(epsilon, core.Tracer):
+    if isinstance(epsilon, Tracer):
         norm = _norm(0.0, dtype, offset, after_cast, scale)._replace(
             inverse_rounded=inverse_rounded, weight_first=weight_first, epilogue=epilogue)
         return _normed(norm, portable, axes, x, None, scale, total=total, dynamic_eps=epsilon)
-    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(
+    norm = _norm(float(epsilon), dtype, offset, after_cast, scale)._replace(
         inverse_rounded=inverse_rounded, weight_first=weight_first, epilogue=epilogue)
     return _normed(norm, portable, axes, x, None, scale, total=total)
 
@@ -741,7 +747,10 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None, dynamic_
                 x_scaled = x_2d
             else:
                 stored = scale.astype(norm.stored)
-                wf = (stored + jnp.asarray(1.0, stored.dtype)).astype(jnp.float32) if norm.offset else stored.astype(jnp.float32)
+                wf = (
+                    (stored + jnp.asarray(1.0, stored.dtype)).astype(jnp.float32)
+                    if norm.offset else stored.astype(jnp.float32)
+                )
                 if wf.ndim == 2:
                     wf = wf[jnp.arange(x_2d.shape[0], dtype=jnp.int32) % wf.shape[0]]
                 x_scaled = x_2d * wf

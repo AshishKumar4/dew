@@ -392,24 +392,20 @@ def captures_tracer(fn: Callable | None) -> bool:
     """Whether `fn` closes over a live JAX tracer (directly or via `functools.partial`)."""
     if fn is None:
         return False
-    from jax.extend import core as jax_core
+    import inspect
 
-    def has_tracer(obj) -> bool:
-        return any(isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves(obj))
+    from jax.core import Tracer
+
+    def has_tracer(tree) -> bool:
+        return any(isinstance(leaf, Tracer) for leaf in jax.tree.leaves(tree))
 
     while isinstance(fn, functools.partial):
         if has_tracer(fn.args) or has_tracer(fn.keywords):
             return True
         fn = fn.func
-    closure = getattr(fn, "__closure__", None)
-    if closure:
-        for cell in closure:
-            try:
-                if has_tracer(cell.cell_contents):
-                    return True
-            except ValueError:
-                pass
-    return False
+    if not inspect.isroutine(fn):
+        return False
+    return has_tracer(inspect.getclosurevars(fn).nonlocals)
 
 
 @functools.lru_cache(maxsize=256)
@@ -437,7 +433,9 @@ def epilogue_programs(fn: Callable[[jax.Array], jax.Array]) -> Epilogue:
     of Rime's element programs: it reads something else than its entry (`hooks.Untranslatable`), captures a
     dynamic traced operand, or reads its rows' shape (`y / y.shape[-1]`)."""
     if captures_tracer(fn):
-        return Epilogue(None, "activation captures a traced array, which a static element program does not hold")
+        return Epilogue(
+            None, "activation captures a traced array, which a static element program does not hold",
+        )
     return _epilogue_programs_cached(fn)
 
 

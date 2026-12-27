@@ -1433,14 +1433,17 @@ def test_traced_epsilon_and_traced_activation_closure_run_and_differentiate():
             jax.value_and_grad(lambda a, e: unw_loss(a, e, "xla"), argnums=(0, 1), has_aux=True))(x, eps)
         for impl in ("auto", "rime"):
             (_, y_got), (dx_got, de_got) = jax.jit(
-                jax.value_and_grad(lambda a, e: unw_loss(a, e, impl), argnums=(0, 1), has_aux=True))(x, eps)
+                jax.value_and_grad(lambda a, e, im=impl: unw_loss(a, e, im),
+                                   argnums=(0, 1), has_aux=True))(x, eps)
             assert_rows_near(np.asarray(y_got, np.float64).reshape(-1, 64),
                              np.asarray(y_xla, np.float64).reshape(-1, 64),
                              f"traced eps {impl} y", scaled=2e-2)
             assert_rows_near(np.asarray(dx_got, np.float64).reshape(-1, 64),
                              np.asarray(dx_xla, np.float64).reshape(-1, 64),
                              f"traced eps {impl} dx", scaled=2e-2)
-            assert abs(float(de_got) - float(de_xla)) <= 1e-2 * max(1.0, abs(float(de_xla)))
+            assert_rows_near(np.asarray(de_got, np.float64).reshape(1, 1),
+                             np.asarray(de_xla, np.float64).reshape(1, 1),
+                             f"traced eps {impl} de", scaled=2e-2)
 
         (_, wy_xla), (wdx_xla, wdw_xla, wde_xla) = jax.jit(
             jax.value_and_grad(lambda a, s, e: weighted_loss(a, s, e, "xla"),
@@ -1457,11 +1460,13 @@ def test_traced_epsilon_and_traced_activation_closure_run_and_differentiate():
         assert_rows_near(np.asarray(wdw_got, np.float64)[None],
                          np.asarray(wdw_xla, np.float64)[None],
                          "traced eps weighted dw", scaled=2e-2)
-        assert abs(float(wde_got) - float(wde_xla)) <= 1e-2 * max(1.0, abs(float(wde_xla)))
+        assert_rows_near(np.asarray(wde_got, np.float64).reshape(1, 1),
+                         np.asarray(wde_xla, np.float64).reshape(1, 1),
+                         "traced eps weighted de", scaled=2e-2)
 
     def act_loss(inp, gain, impl):
         mod = norms.RMSNorm(with_scale=False, implementation=impl, activation=lambda z: z * gain)
-        y = mod.apply({}, inp)
+        y = jnp.asarray(mod.apply({}, inp))
         return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
 
     (_, ref_y), (ref_dx, ref_dg) = jax.jit(
@@ -1470,7 +1475,7 @@ def test_traced_epsilon_and_traced_activation_closure_run_and_differentiate():
         with ctx:
             for impl in ("xla", "auto"):
                 (_, got_y), (got_dx, got_dg) = jax.jit(
-                    jax.value_and_grad(lambda a, gain: act_loss(a, gain, impl),
+                    jax.value_and_grad(lambda a, gain, im=impl: act_loss(a, gain, im),
                                        argnums=(0, 1), has_aux=True))(x, g)
                 assert_rows_near(np.asarray(got_y, np.float64).reshape(-1, 64),
                                  np.asarray(ref_y, np.float64).reshape(-1, 64),

@@ -334,9 +334,9 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
     cotangent raised before either route was chosen, so it takes XLA's pullback, named or not, every gradient
     alike; a call naming Rime's row map, which reads no 8-bit rows, is refused, not handed to XLA (row
     17309)."""
+    from dew.nn.kernels._gemm.hooks import ColumnLocal
     from dew.nn.kernels.combined import Combined
     from dew.nn.kernels.selection import KernelRefused
-    from dew.nn.kernels._gemm.hooks import ColumnLocal
 
     tokens, top_k, hidden, width = 8, 2, 64, 32
     sizes = jnp.asarray([5, 6, 5], jnp.int32)

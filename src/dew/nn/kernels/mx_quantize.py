@@ -288,9 +288,9 @@ def grouped_coded(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """A float32 array's E4M3 codes and E8M0 scale bytes (uint8) a block of 32, each four blocks along its
     last axis sharing one power-of-two scale (the blockwise recipe's 128-value groups,
     `quantized.blockwise_tile`): `rime.block_quantize`'s meaning at four blocks a scale."""
+    from dew.nn.kernels._gemm.quantized import blockwise_tile
     from dew.nn.kernels.product import SCALE_DEPTH
     from dew.nn.kernels.projections import _mx_scale_bytes
-    from dew.nn.kernels._gemm.quantized import blockwise_tile
 
     codes, scales = blockwise_tile(x.reshape(-1, SCALE_DEPTH), e4m3)
     rows = math.prod(x.shape[:-1])

@@ -20,9 +20,6 @@ from flax.typing import PrecisionLike
 from dew import _cache
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
-from dew.nn.kernels.gemm import _UNBUILT, _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
-from dew.nn.kernels.grouped_rows import Gather, routed_rows
-from dew.nn.kernels.product import bf16_part_count, declared
 from dew.nn.kernels._gemm import sides as hook_sides
 from dew.nn.kernels._gemm.hooks import (
     NO_HOOKS,
@@ -33,6 +30,9 @@ from dew.nn.kernels._gemm.hooks import (
     launch_parts,
 )
 from dew.nn.kernels._gemm.locality import RowProgram
+from dew.nn.kernels.gemm import _UNBUILT, _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
+from dew.nn.kernels.grouped_rows import Gather, routed_rows
+from dew.nn.kernels.product import bf16_part_count, declared
 from dew.nn.norms import RmsRead
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in
@@ -268,8 +268,8 @@ def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple
     and its sides laid as a launch takes them, the rows widened to the product's dtype after the prologue,
     which reads and rounds them in their own (as the portable program's: `prologue(lhs).astype(lhs.dtype)`,
     then the product). `(hooks, prologue sides, (function, axes, broadcast, ranges))`."""
-    from dew.nn.kernels.gemm import _in_dtype
     from dew.nn.kernels._gemm.hooks import launch_parts
+    from dew.nn.kernels.gemm import _in_dtype
 
     fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
     sides, axes, broadcast = hook_sides.launchable(ops, along)
@@ -322,6 +322,85 @@ def plan_roofline_seconds(plan: dict, rows: int, width: int, depth: int, *, grou
     compute_rate = (rates.cuda or rates.tensor) if (is_gemv and tm == 1) else rates.tensor
     occ = min(1.0, float(ctas) / float(max(1, sms)))
     return max(hbm_bytes / rates.device, padded_flops / (compute_rate * occ))
+
+
+def weight_only_preferred(count: int, width: int, depth: int, matrices: int, *,
+                          scale_mode: str, weight_bits: float) -> bool:
+    """Price Rime's actual planned weight-only grouped GEMM (`nvfp4_w`/`mxfp8_w`) against `rime_read`
+    using both plans' real tile geometries, SM occupancy, HBM traffic, and target compute rates."""
+    import rime as _rime
+
+    from dew._rime import facts as cost, rows_dispatch
+
+    sm = rows_dispatch.target_sm()
+    if sm is None:
+        return False
+    groups = max(1, matrices)
+    try:
+        wo_plan = _rime.codegen_plan_gemm_launch(
+            sm, max(1, count), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
+            scale_mode=scale_mode, groups=groups,
+        )
+        tc_plan = _rime.codegen_plan_gemm_launch(
+            sm, max(1, count), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
+            scale_mode="none", groups=groups,
+        )
+    except ValueError:
+        return False
+    target = generation.gpu_target()
+    rates = cost.rates(target, device=True)
+    if not rates.device or not rates.tensor:
+        return count <= max(1, int(wo_plan["tile_m"])) * groups
+    w_bytes = weight_bits / 8.0
+    sms = max(1, target.multiprocessors or 1)
+    wo_s = plan_roofline_seconds(wo_plan, max(1, count), width, depth, groups=groups,
+                                 w_bytes=w_bytes, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
+    tc_s = plan_roofline_seconds(tc_plan, max(1, count), width, depth, groups=groups,
+                                 w_bytes=w_bytes, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
+    return wo_s <= tc_s
+
+
+def packed_decode_sized(rows: int, matrices: int, dense: bool, operands: tuple) -> bool:
+    """Whether in-place NVFP4 reads beat decoding the bank once to bfloat16 followed by TMA BF16 GEMM:
+    prices Rime's actual planned weight-only candidate against the decoded alternative (packed read +
+    bf16 write + decoded GEMM) and compares non-TMA `rime_read` against the target's packed-weight
+    bandwidth ridge."""
+    import rime as _rime
+
+    from dew._rime import facts as cost, rows_dispatch
+
+    target = generation.gpu_target()
+    rates = cost.rates(target, device=True)
+    if not rates.device or not rates.tensor:
+        return False
+    groups = max(1, matrices)
+    rows_per = rows / groups
+    w_bytes = 4.5 / 8.0
+    if (2.0 * rows_per) / rates.tensor <= w_bytes / rates.device:
+        return True
+    sm = rows_dispatch.target_sm()
+    if dense or sm is None or len(operands) < 2:
+        return False
+    words = operands[1]
+    width, depth = int(words.shape[-2]), int(words.shape[-1]) * 8
+    try:
+        wo_plan = _rime.codegen_plan_gemm_launch(
+            sm, max(1, rows), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
+            scale_mode="nvfp4_w", groups=groups,
+        )
+        dec_plan = _rime.codegen_plan_gemm_launch(
+            sm, max(1, rows), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
+            scale_mode="none", groups=groups,
+        )
+    except ValueError:
+        return False
+    sms = max(1, target.multiprocessors or 1)
+    wo_s = plan_roofline_seconds(wo_plan, max(1, rows), width, depth, groups=groups,
+                                 w_bytes=w_bytes, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
+    decode_s = float(groups * depth * width) * (w_bytes + 2.0) / rates.device
+    dec_gemm_s = plan_roofline_seconds(dec_plan, max(1, rows), width, depth, groups=groups,
+                                       w_bytes=2.0, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
+    return wo_s <= decode_s + dec_gemm_s
 
 
 def device_rows(run: Callable, lhs, matrix, group_sizes, sides: tuple, side_axes: tuple, *, dense: bool,

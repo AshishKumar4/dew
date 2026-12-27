@@ -25,10 +25,10 @@ from dew._rime.op_work import eight
 from dew.nn.kernels.product import Product
 
 from . import gemm_xla, generation, selection, targets
+from ._gemm.hooks import NO_HOOKS, Hooks
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
 from .grouped_rows import gather_rows, group_offsets
-from ._gemm.hooks import NO_HOOKS, Hooks
 
 
 def stage_choice(choice: generation.Choice) -> str | None:
@@ -156,7 +156,7 @@ def _rime_gemv_candidate(case: GroupedCase) -> bool:
 def _gemv_beats_gemm(case: GroupedCase) -> bool:
     """Price Rime's actual planned `splitk_gemv` vs dense `rime.gemm` from their planner-derived tile
     geometries, SM occupancy, HBM traffic (including split-K partial reduction), and compute rates."""
-    import _rime
+    import rime as _rime
 
     from dew._rime import facts as cost
     from dew.nn.kernels.gemm_route import plan_roofline_seconds

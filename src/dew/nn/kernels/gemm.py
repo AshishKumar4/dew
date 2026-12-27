@@ -57,6 +57,20 @@ from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
+from dew.nn.kernels._gemm import epilogue_vjp, quantized, sides as hook_sides
+from dew.nn.kernels._gemm.factored import factored
+from dew.nn.kernels._gemm.hooks import (
+    ColumnLocal,
+    Hooks,
+    Parted,
+    Residualized,
+    StatedPrologue,
+    given_hook,
+    held_outputs,
+    kept_outputs,
+    launch_parts,
+    stated_forms,
+)
 from dew.nn.kernels.axes import GROUPS
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
@@ -68,6 +82,7 @@ from dew.nn.kernels.formats import (
     NvFp4Block,
     TernaryWeights,
 )
+from dew.nn.kernels.gemm_route import packed_decode_sized, weight_only_preferred
 from dew.nn.kernels.gemm_xla import (
     Transposed,
     XlaConfig,
@@ -104,20 +119,6 @@ from dew.nn.kernels.product import (
     formed,
 )
 from dew.nn.kernels.routed import tokens_summed
-from dew.nn.kernels._gemm import epilogue_vjp, quantized, sides as hook_sides
-from dew.nn.kernels._gemm.factored import factored
-from dew.nn.kernels._gemm.hooks import (
-    ColumnLocal,
-    Hooks,
-    Parted,
-    Residualized,
-    StatedPrologue,
-    given_hook,
-    held_outputs,
-    kept_outputs,
-    launch_parts,
-    stated_forms,
-)
 from dew.nn.precision import at_least_fp32, rounded_operand, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
 from dew.nn.sharding import launched_whole, placed_zeros, varying_like
@@ -912,39 +913,8 @@ block scales the read's one side."""
 
 def _weight_only_preferred(count: int, width: int, depth: int, matrices: int, *,
                            scale_mode: str, weight_bits: float) -> bool:
-    """Price Rime's actual planned weight-only grouped GEMM (`nvfp4_w`/`mxfp8_w`) against `rime_read`
-    using both plans' real tile geometries, SM occupancy, HBM traffic, and target compute rates."""
-    import _rime
-
-    from dew._rime import facts as cost, rows_dispatch
-    from dew.nn.kernels.gemm_route import plan_roofline_seconds
-
-    sm = rows_dispatch.target_sm()
-    if sm is None:
-        return False
-    groups = max(1, matrices)
-    try:
-        wo_plan = _rime.codegen_plan_gemm_launch(
-            sm, max(1, count), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
-            scale_mode=scale_mode, groups=groups,
-        )
-        tc_plan = _rime.codegen_plan_gemm_launch(
-            sm, max(1, count), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
-            scale_mode="none", groups=groups,
-        )
-    except ValueError:
-        return False
-    target = generation.gpu_target()
-    rates = cost.rates(target, device=True)
-    if not rates.device or not rates.tensor:
-        return count <= max(1, int(wo_plan["tile_m"])) * groups
-    w_bytes = weight_bits / 8.0
-    sms = max(1, target.multiprocessors or 1)
-    wo_s = plan_roofline_seconds(wo_plan, max(1, count), width, depth, groups=groups,
-                                 w_bytes=w_bytes, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
-    tc_s = plan_roofline_seconds(tc_plan, max(1, count), width, depth, groups=groups,
-                                 w_bytes=w_bytes, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
-    return wo_s <= tc_s
+    return weight_only_preferred(count, width, depth, matrices, scale_mode=scale_mode,
+                                 weight_bits=weight_bits)
 
 
 def _rime_packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
@@ -1050,48 +1020,8 @@ class PackedCase:
 
     @property
     def decode_sized(self) -> bool:
-        """Whether in-place packed reads beat decoding the bank once to bfloat16 followed by TMA BF16 GEMM:
-        prices Rime's actual planned weight-only candidate against the decoded alternative (packed read +
-        bf16 write + decoded GEMM) and compares non-TMA `rime_read` against the target's packed-weight
-        bandwidth ridge."""
-        import _rime
-
-        from dew._rime import facts as cost, rows_dispatch
-        from dew.nn.kernels.gemm_route import plan_roofline_seconds
-
-        target = generation.gpu_target()
-        rates = cost.rates(target, device=True)
-        if not rates.device or not rates.tensor:
-            return False
-        groups = max(1, self.matrices)
-        rows_per = self.rows / groups
-        w_bytes = 4.5 / 8.0
-        # Non-TMA packed reads remain bandwidth-bound up to the target's packed-weight ridge.
-        if (2.0 * rows_per) / rates.tensor <= w_bytes / rates.device:
-            return True
-        sm = rows_dispatch.target_sm()
-        if self.dense or sm is None or len(self.operands) < 2:
-            return False
-        words = self.operands[1]
-        width, depth = int(words.shape[-2]), int(words.shape[-1]) * 8
-        try:
-            wo_plan = _rime.codegen_plan_gemm_launch(
-                sm, max(1, self.rows), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
-                scale_mode="nvfp4_w", groups=groups,
-            )
-            dec_plan = _rime.codegen_plan_gemm_launch(
-                sm, max(1, self.rows), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
-                scale_mode="none", groups=groups,
-            )
-        except ValueError:
-            return False
-        sms = max(1, target.multiprocessors or 1)
-        wo_s = plan_roofline_seconds(wo_plan, max(1, self.rows), width, depth, groups=groups,
-                                     w_bytes=w_bytes, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
-        decode_s = float(groups * depth * width) * (w_bytes + 2.0) / rates.device
-        dec_gemm_s = plan_roofline_seconds(dec_plan, max(1, self.rows), width, depth, groups=groups,
-                                           w_bytes=2.0, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
-        return wo_s <= decode_s + dec_gemm_s
+        """Whether in-place packed reads beat decoding the bank once to bfloat16 (`packed_decode_sized`)."""
+        return packed_decode_sized(self.rows, self.matrices, self.dense, self.operands)
 
 
 PACKED = selection.Kernel[PackedCase]('packed', (

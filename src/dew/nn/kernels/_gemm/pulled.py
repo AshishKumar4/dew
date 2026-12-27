@@ -15,10 +15,10 @@ import jax.numpy as jnp
 from dew._rime import composites, hooks, rows_dispatch
 from dew.nn import programs
 from dew.nn.kernels import generation
+from dew.nn.kernels._gemm.hooks import PulledPrologue
 from dew.nn.kernels.generation import INHERENT
 from dew.nn.kernels.grouped_rows import routed_rows
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
-from dew.nn.kernels._gemm.hooks import PulledPrologue
 from dew.nn.sharding import (
     explicit_spec,
     launched_whole,

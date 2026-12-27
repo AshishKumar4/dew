@@ -141,9 +141,9 @@ _xla_rms_normalized_dyn = normalized_in_fp32(_rms_body, static_argnums=(3, 4, 5,
 
 def _xla_rms(stream, scale, epsilon, dtype, scale_offset: bool, scale_after_cast: bool,
              fp32_statistics: bool, activation=None, weight_first: bool = False):
-    from jax.extend import core as jax_core
+    from jax.core import Tracer
 
-    fn = _xla_rms_normalized_dyn if isinstance(epsilon, jax_core.Tracer) else _xla_rms_normalized
+    fn = _xla_rms_normalized_dyn if isinstance(epsilon, Tracer) else _xla_rms_normalized
     return fn(stream, scale, epsilon, dtype, scale_offset, scale_after_cast, fp32_statistics,
               activation, weight_first)
 
@@ -237,7 +237,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
         return stream, _xla_rms(stream, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                 fp32_statistics, activation, weight_first)
 
-    from jax.extend import core as jax_core
+    from jax.core import Tracer
 
     from dew._rime import rows_dispatch as _rime_rows
 
@@ -251,7 +251,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
             return x, norm_swiglu.rms_norm(x, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                            body, axes=axes, total=total, epilogue=activation,
                                            weight_first=weight_first)
-        if branch is None and isinstance(epsilon, jax_core.Tracer):
+        if branch is None and isinstance(epsilon, Tracer):
             return x, norm_swiglu.rms_norm(
                 x, scale, epsilon, dtype, scale_offset, scale_after_cast,
                 lambda rows, sc, e: _xla_rms(rows, sc, e, dtype, scale_offset, scale_after_cast,
@@ -263,9 +263,9 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     # The weight's gradient, a reduction over every row, through the rule (a launch of its meaning,
     # `derivatives.bind`): XLA otherwise put it off to the step's end, each layer's normalized rows held to it
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027). Dynamic closures (`activation` or
-    # traced `epsilon`) skip `bind` so JAX differentiates all captured operands directly under `normalized_in_fp32`.
+    # traced `epsilon`) skip `bind` so JAX differentiates captured operands directly under `normalized_in_fp32`.
     operands = (x, output, scale) if injection is None else (x, output, injection, scale)
-    if isinstance(epsilon, jax_core.Tracer) or _rime_rows.captures_tracer(activation):
+    if isinstance(epsilon, Tracer) or _rime_rows.captures_tracer(activation):
         return _xla_norm(implementation, portable, *operands)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))
@@ -305,11 +305,11 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
         return norm_swiglu.collapsed_rms_norm(streams, each, scale, epsilon, dtype, scale_offset,
                                               scale_after_cast, portable, axes=axes,
                                               weight_first=weight_first, epilogue=activation)
-    from jax.extend import core as jax_core
+    from jax.core import Tracer
 
     from dew._rime import rows_dispatch as _rime_rows
 
-    if isinstance(epsilon, jax_core.Tracer) or _rime_rows.captures_tracer(activation):
+    if isinstance(epsilon, Tracer) or _rime_rows.captures_tracer(activation):
         return _xla_norm(implementation, portable, streams, pre, scale)
     # The weight's gradient through the rule, as `stream_rms_normalized`'s.
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
@@ -360,9 +360,9 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     if chosen == 'rime':
         return norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation, portable, axes=axes,
                                           form=form)
-    from jax.extend import core as jax_core
+    from jax.core import Tracer
 
-    if isinstance(epsilon, jax_core.Tracer):
+    if isinstance(epsilon, Tracer):
         return _xla_norm(implementation, portable, x, gate, scale)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))
@@ -456,9 +456,9 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
         return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False,
                                     portable=lambda x, scale, e=eps: _unweighted_rms(x, e), axes=axes,
                                     inverse_rounded=True)
-    from jax.extend import core as jax_core
+    from jax.core import Tracer
 
-    if isinstance(eps, jax_core.Tracer):
+    if isinstance(eps, Tracer):
         return _xla_norm(implementation, _unweighted_rms, x, eps)
     return _xla_norm(implementation, lambda v: _unweighted_rms(v, eps), x)
 
