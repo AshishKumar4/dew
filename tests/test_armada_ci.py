@@ -954,7 +954,8 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     pinned = {"test_pinned[1]", "test_pinned[2]"}
     choices = {"any": prepared, "sm80x2": pinned, "sm90x2": pinned,
                "sm100x2": {"test_mixed[2]"}, "sm90x4": {"test_mixed[3]"}}
-    assert {file: set(needs) for file, needs in selection.gpu.items()} == {"tests/test_marked.py": set(choices)}
+    assert {file: set(needs) for file, needs in selection.gpu.items()} == {
+        "tests/test_marked.py": set(choices)}
     for gpu, expected in choices.items():
         report = tmp_path / f"{gpu}.xml"
         subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pins", f"--tier-gpu={gpu}",
