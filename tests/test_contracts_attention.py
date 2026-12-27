@@ -143,6 +143,29 @@ def test_the_sparse_latent_kernel_holds_every_order():
                               truth_fn=plain, plain_fn=plain, seeds=8, taking=_SPARSE_ORDERS)
 
 
+def test_sparse_latent_prefill_keeps_its_large_query_batch_on_rime():
+    from kernel_compile import lowered_for
+
+    from dew.nn.sparse_selection import sparse_latent_attention
+    from dew.telemetry import hlo
+
+    def sparse(*args):
+        return sparse_latent_attention(*args, scale=192 ** -0.5)
+
+    rows, length, heads, rank = 16, 4096, 16, 128
+    specs = [jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in (
+        (rows, length, heads, 128), (rows, length, heads, 64), (rows, length, rank), (rows, length, 64),
+        (rank, heads, 128), (rank, heads, 128))]
+    table = jax.ShapeDtypeStruct((rows, length, 256), jnp.int32)
+    with generation.routes() as routes:
+        lowered = lowered_for(sparse, (*specs, table), "sm90")
+    assert any(r.kernel == "rime" and r.choice == generation.Choice.SPARSE_ATTENTION for r in routes), routes
+    module, = hlo.compiled_modules(lowered.compile())
+    entry = {op.name: op for op in hlo.instructions(module) if op.entry}
+    assert any(tuple(entry[name].proto.shape.dimensions) == (rows * length, table.shape[-1])
+               for op in entry.values() if op.custom_call_target == "__rime$kernel" for name in op.operands)
+
+
 def test_a_fused_attention_call_in_forward_mode_holds_every_order():
     """`attention.forward_differentiable` holds every derivative order."""
     shape = (1, 16, 2, 16)
