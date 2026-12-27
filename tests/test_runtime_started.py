@@ -159,6 +159,43 @@ ENTRY main {
         assert program_calls(probe) == {"__cublas$lt$matmul": ("bf16",)}
 
 
+def test_a_subbyte_shard_boundary_needs_no_library_probe():
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew import jit
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.runtime_calls import program_calls
+
+    mesh = jax.sharding.Mesh(compile_only_gpus("sm90", 2), ("data",))
+    with jax.set_mesh(mesh):
+        unpack = jax.shard_map(lambda x: x.astype(jax.numpy.bfloat16), mesh=mesh,
+                               in_specs=P("data"), out_specs=P("data"))
+        encoded = jax.ShapeDtypeStruct((128, 128), jax.numpy.uint2, sharding=NamedSharding(mesh, P("data")))
+        hlo = jit(unpack).lower(encoded).compiler_ir(dialect="hlo")
+        assert program_calls(hlo.as_hlo_text()) == {}
+
+
+def test_advance_compilation_shares_the_library_probe_across_programs():
+    from dew.nn.kernels.options import owned_program
+    from dew.runtime_calls import _probe
+    from dew.telemetry.compiles import Compiles
+    from dew.training.ahead import compile_programs
+
+    square = jax.ShapeDtypeStruct((256, 256), jax.numpy.bfloat16)
+    products = {"plain": (lambda a, b: a @ b, (square, square)),
+                "transposed": (lambda a, b: a.T @ b, (square, square))}
+    family = "__cublas$lt$matmul"
+    _, _, settings = _probe(family, "bf16", jax.devices()[0])
+
+    def compile_product(fn, **kwargs):
+        return owned_program(fn, step=settings, **kwargs)
+
+    with Compiles(None) as work:
+        ahead = compile_programs(products, "sm103", compiled=compile_product)
+    assert ahead.calls == (family,) and ahead.probes and len(ahead.probes) == 1
+    assert work.count == len(products) + len(ahead.probes), work.programs
+
+
 _ORDINALS = itertools.count(1 << 20)
 """GPU ordinals, and device ids, no device of the process has: one a call of `_probed`, so neither the
 process's admission ledger nor its record of the handles made holds anything of another's there."""

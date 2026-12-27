@@ -1333,8 +1333,7 @@ def probes_built(device, programs: Sequence[Libraries]
     # facts for this collection, including probes shared by several step programs.
     inspect = functools.cache(libraries)
     with collecting() as collected:
-        for stated in (dict.fromkeys(calls, ()), *called):
-            probes_compiled(device, stated, inspect)
+        probes_compiled(device, (dict.fromkeys(calls, ()), *called), inspect)
     return {digest: Executable.of(executable) for digest, executable in collected.items()
             if not inspect(executable).at_run}, calls
 
