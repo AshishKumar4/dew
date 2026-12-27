@@ -366,9 +366,9 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         planning.verdicts.append((name, _verdict(plan)))
         # Its results as the planner's probe reads them, their types alone: the decomposition traced once
         # for every call alike (`_results_of`, as the plan's), never again for each launch a probe traces.
-        tree, results = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
-        return jax.tree.unflatten(tree, [lax.full(result.shape, 0, result.dtype, sharding=result.sharding)
-                                         for result in results])
+        tree, typed = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
+        return jax.tree.unflatten(tree, [lax.full(output.shape, 0, output.dtype, sharding=output.sharding)
+                                         for output in typed])
     if _MEANING.get():
         return decomposition(*args, **clean)
     composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
@@ -461,14 +461,17 @@ def _types(operands: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
     return tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands)
 
 
+_Typed = tuple[jax.tree_util.PyTreeDef, tuple[jax.ShapeDtypeStruct, ...]]
+"""A decomposition's outputs as a probe takes them (`_results_of`): their tree and each one's type."""
+
+
 @functools.lru_cache(maxsize=1024)
 def _results_of(decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
-                operands: tuple[jax.ShapeDtypeStruct, ...],
-                ) -> tuple[jax.tree_util.PyTreeDef, tuple[jax.ShapeDtypeStruct, ...]]:
+                operands: tuple[jax.ShapeDtypeStruct, ...]) -> _Typed:
     """`decomposition`'s results at `operands` under `attrs`: their tree and types, traced once
     (`jax.eval_shape`) for every plan and planner's probe of a call alike."""
-    results = jax.eval_shape(functools.partial(decomposition, **dict(attrs)), *operands)
-    leaves, tree = jax.tree.flatten(results)
+    leaves, tree = jax.tree.flatten(jax.eval_shape(functools.partial(decomposition, **dict(attrs)),
+                                                   *operands))
     return tree, tuple(leaves)
 
 
@@ -477,8 +480,8 @@ def _plan_of(sm: str, facts: tuple[int, int], name: str, decomposition: Callable
              attrs: tuple[tuple[str, AttrInput], ...],
              operands: tuple[jax.ShapeDtypeStruct, ...]) -> XlaCompositePlanDict:
     sm_count, shared = facts
-    _, results = _results_of(decomposition, attrs, operands)
-    return _rime.codegen_plan_xla_composite(sm, name, operands, results, dict(attrs),
+    _, typed = _results_of(decomposition, attrs, operands)
+    return _rime.codegen_plan_xla_composite(sm, name, operands, typed, dict(attrs),
                                             sm_count=sm_count, smem_per_block_optin=shared)
 
 
