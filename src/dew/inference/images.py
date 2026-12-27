@@ -17,11 +17,10 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn, struct
 from flax.core import freeze
-from jax.experimental import multihost_utils
 from jax.typing import ArrayLike, DTypeLike
 from typing_extensions import TypeVar
 
-from dew._coordination import agreed
+from dew._coordination import agreed, agreed_same, spanned, within
 from dew._records import JSON
 from dew.artifacts import uint8_pixels
 from dew.batch import Variables, thaw
@@ -74,7 +73,7 @@ class _Resolved:
     times: tuple[float, ...] | None
     samples: dict
     posterior: jax.Array | None
-    signature: object
+    signature: str
     encoded: frozenset[str] = frozenset()
 
 
@@ -435,10 +434,10 @@ class TextToImage(SavedRunTask, InItsForm):
                                   unconditional=unconditional, image=image, image_latents=image_latents,
                                   mask=mask, noise=noise, initial=initial, encode_key=encode_key)
 
-        settled = (agreed("image input preparation", resolve) if mesh is not None else resolve())
-        if settled.plan.processes > 1:
-            multihost_utils.assert_equal(settled.signature,
-                                         "image input shapes and sampling must agree across processes")
+        with within(spanned(mesh)):
+            settled = agreed("image input preparation", resolve)
+            if settled.plan.processes > 1:
+                agreed_same("image input shapes and sampling", lambda: settled.signature)
         return self._inputs(settled, owns_grid=self.grid is not None or times is not None)
 
     @traced_in_its_form
@@ -807,15 +806,12 @@ class TextToImage(SavedRunTask, InItsForm):
                 encode_key=None)
             return settings, settled
 
-        settings, settled = (agreed("image sampling setup", resolve) if mesh is not None else resolve())
-        prepared, request, count, process, times, solver, chosen, signature = settings
-        if mesh is not None and jax.process_count() > 1:
-            # The controls carry the request's kind, so once they agree every rank enters the same
-            # collectives: the prompts' preparation is compared only where every rank resolved one.
-            multihost_utils.assert_equal(signature, "image execution controls must agree across processes")
-            if settled is not None:
-                multihost_utils.assert_equal(settled.signature,
-                                             "image input shapes and sampling must agree across processes")
+        with within(spanned(mesh)):
+            settings, settled = agreed("image sampling setup", resolve)
+            prepared, request, count, process, times, solver, chosen, signature = settings
+            if mesh is not None and mesh.is_multi_process:
+                agreed_same("image input shapes and sampling",
+                            lambda: [signature, None if settled is None else settled.signature])
         if prepared is None:
             assert settled is not None, "prompts are resolved in the agreement above"
             prepared = self._inputs(settled, owns_grid=self.grid is not None)

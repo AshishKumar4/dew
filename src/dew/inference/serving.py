@@ -107,7 +107,7 @@ from jax.experimental import checkify
 from jax.sharding import Mesh
 from jax.typing import ArrayLike
 
-from dew._coordination import first_ready
+from dew._coordination import first_ready, spanned, within
 from dew._hashing import array_fingerprint
 from dew._records import JSON
 from dew._rime.rows_dispatch import target_sm
@@ -177,7 +177,6 @@ from dew.lora import adapter_names
 from dew.nn.backbones.layer_names import Stacked, restaged, stacked_by_stage, stage_count, stored_layers
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, host_token_rows, mesh_of
-from dew.nn.kernels import restarts
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.options import shapes_of
 from dew.nn.kernels.selection import forced
@@ -879,7 +878,7 @@ class Server:
         transforms, stopping, strategy = policy.components()
         groups = row_groups(mesh)
         # Its run's kernel pins, which every step it serves traces under (`Programs.context`).
-        with restarts.within(restarts.spanned(mesh)), task.pinned():
+        with within(spanned(mesh)), task.pinned():
             model, rows, room = served_rows(task, cache, strategy, chunk, slots, capacity, groups,
                                             apart=prefill_mesh is not None, repeatable=repeatable)
             return cls(
@@ -953,7 +952,8 @@ class Server:
         if self.pooled:
             if self._halted:
                 self._halted = False
-                first_ready(self._goes_on, self._woken, phase="a prefix store's read or a request")
+                with within(self.programs.processes):
+                    first_ready(self._goes_on, self._woken, phase="a prefix store's read or a request")
             return
         while self.awaiting:
             self._woken.clear()
@@ -1012,7 +1012,8 @@ class Server:
             # A host table handed at another placement's padding holds zeros past its rows (row 19475).
             return zero_padded(incoming, self._source_shapes, self._held_tables)
 
-        incoming = admitted(laid, pooled=self.programs.pooled)
+        with within(self.programs.processes):
+            incoming = admitted(laid, pooled=self.pooled)
         # No copy of the weights is formed first: a run's rows are stacked (`Stacked`, row 19581) and a packed
         # group's members joined (`Members`, row 19308), each cast, in the one write that places the leaf, on
         # the served placement (`reloaded`, row 10822); a prefill mesh's copy is placed from it on its own.

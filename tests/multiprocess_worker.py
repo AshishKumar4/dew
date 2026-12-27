@@ -224,6 +224,11 @@ def mode_topology(args) -> dict:
     from dew.training.memory import fits_everywhere
 
     runtime.ready_process()  # A fit readies the process again after prepare_process joined the pool.
+    if args.processes == 4 and args.process_id >= 2:
+        # The two high ranks reload on their own before all four vote on the same training step.
+        from held_rows_worker import reloaded
+
+        assert reloaded(pooled=True, ranks=(2, 3))
     errors = []
 
     def sibling():

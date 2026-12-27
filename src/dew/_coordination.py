@@ -16,6 +16,7 @@ import atexit
 import collections
 import concurrent.futures.thread
 import contextlib
+import contextvars
 import hashlib
 import itertools
 import json
@@ -31,13 +32,39 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 
-from dew import _environment
+from dew import _cache, _environment
 from dew._records import JSON
 
 if TYPE_CHECKING:
     from jax._src.distributed import State
 
 _log = logging.getLogger(__name__)
+
+
+PARTICIPANTS: contextvars.ContextVar[tuple[int, ...]] = _cache.untraced(
+    contextvars.ContextVar("participants", default=()))
+"""The ranks doing this work, empty where no mesh has named them (`within`)."""
+
+
+def spanned(mesh: jax.sharding.Mesh | None) -> tuple[int, ...]:
+    """The processes whose devices `mesh` holds, or this one alone where there is no mesh."""
+    return (jax.process_index(),) if mesh is None else tuple(sorted(
+        {device.process_index for device in mesh.devices.flat}))
+
+
+@contextlib.contextmanager
+def within(processes: tuple[int, ...]) -> Iterator[None]:
+    """Limit host agreements and compilation cache reads to the processes sharing this mesh."""
+    token = PARTICIPANTS.set(processes)
+    try:
+        yield
+    finally:
+        PARTICIPANTS.reset(token)
+
+
+def participants() -> tuple[int, ...]:
+    """The ranks in an agreement, in order. Outside a mesh's scope the pool operates as a whole."""
+    return PARTICIPANTS.get() or tuple(range(jax.process_count()))
 
 
 def byte_groups[T](arrays: Sequence[T], budget: int, *, nbytes: Callable[[T], int],
@@ -61,7 +88,7 @@ def from_every_process(value) -> list:
     """Every rank's JSON-encodable `value`, in rank order, in one round of the
     coordination service (`_round`). For the small host values a pool
     shares; a device array goes through a collective."""
-    if jax.process_count() == 1:
+    if len(participants()) == 1:
         return [json.loads(json.dumps(value))]
     return [json.loads(word) for word in _round(json.dumps(value), "every process's value")]
 
@@ -70,7 +97,7 @@ def spans_part_of_pool(devices: Iterable) -> bool:
     """Whether `devices` are some processes' of a pool and not every one's, on any backend (a stage of one
     process's devices, `dew.training.stages`; a CPU-owned state's companion mesh spans every process, as its
     accelerator's does)."""
-    return {device.process_index for device in devices} != set(range(jax.process_count()))
+    return {device.process_index for device in devices} != set(participants())
 
 
 def read_by_holders[T](reads: list[T | None], spans: Sequence[Iterable]) -> list[T]:
@@ -89,7 +116,7 @@ def read_by_holders[T](reads: list[T | None], spans: Sequence[Iterable]) -> list
 
 def broadcast_from_process_zero(value):
     """A JSON-encodable value broadcast from rank zero to every rank (`from_every_process`)."""
-    return from_every_process(value if jax.process_index() == 0 else None)[0]
+    return from_every_process(value if jax.process_index() == participants()[0] else None)[0]
 
 
 def seen_by_every_process(directory: str) -> list[bool]:
@@ -99,7 +126,7 @@ def seen_by_every_process(directory: str) -> list[bool]:
     mark = os.path.join(directory, f".dew-shared-{broadcast_from_process_zero(os.urandom(8).hex())}")
 
     def written() -> None:
-        if jax.process_index() == 0:
+        if jax.process_index() == participants()[0]:
             os.makedirs(directory, exist_ok=True)
             with open(mark, "w"):
                 pass
@@ -110,7 +137,7 @@ def seen_by_every_process(directory: str) -> list[bool]:
     _revalidated(directory)
     seen = from_every_process(os.path.exists(mark))
     agreed("the shared directory's mark removed",
-           lambda: os.remove(mark) if jax.process_index() == 0 else None)
+           lambda: os.remove(mark) if jax.process_index() == participants()[0] else None)
     return seen
 
 
@@ -145,8 +172,8 @@ def agreed_next[T](phase: str, stream: Iterator[T]) -> T | None:
     """`stream`'s next item, read on every rank and agreed (`agreed`), or None where it has ended on
     every rank; refused on all of them where it ended on some and not the others."""
     read, ended = agreed_count(phase, lambda: next(stream, None), lambda read: read is None)
-    if 0 < ended < jax.process_count():
-        raise StreamsEnded(f"{phase}: the stream ended on {ended} of {jax.process_count()} processes and "
+    if 0 < ended < len(participants()):
+        raise StreamsEnded(f"{phase}: the stream ended on {ended} of {len(participants())} processes and "
                            "the others read on: each process's stream must hold as many items",
                            phase=phase, ended=ended)
     return read
@@ -173,7 +200,7 @@ def agreed_values[T](phase: str, operation: Callable[[], T],
         word = json.dumps(said(held[0]))
     except BaseException as failure:
         error = _unheard(failure)
-    if jax.process_count() == 1:
+    if len(participants()) == 1:
         if error is not None:
             raise error
         words = [word]
@@ -197,7 +224,7 @@ def _unheard(failure: BaseException) -> BaseException:
 def _heard(failure: BaseException) -> bool:
     """Whether a round every process took carried `failure` already: a peer's (`PeerFailure`), or this
     process's own, which its agreement marked (`HEARD`)."""
-    return isinstance(failure, PeerFailure) or bool(vars(failure).get(HEARD))
+    return vars(failure).get(HEARD) == participants()
 
 
 def agreed_count[T](phase: str, operation: Callable[[], T], counted: Callable[[T], bool]) -> tuple[T, int]:
@@ -230,7 +257,7 @@ def agreed_same[T](phase: str, find: Callable[[], T], said: Callable[[T], JSON] 
         held = (find(),)
     except BaseException as failure:
         error = _unheard(failure)
-    if jax.process_count() == 1:
+    if len(participants()) == 1:
         if error is not None:
             raise error
         assert held is not None
@@ -241,8 +268,10 @@ def agreed_same[T](phase: str, find: Callable[[], T], said: Callable[[T], JSON] 
     if other is not None:
         # Every rank saw the same digests, so all take this second round, which names the values.
         shown = _round(_shown(found), phase)
-        raise PoolDiffers(f"the {phase} differs between the processes: process {other} has "
-                          f"{shown[other]}, and process 0 has {shown[0]}", phase=phase, process=other)
+        ranks = participants()
+        raise PoolDiffers(f"the {phase} differs between the processes: process {ranks[other]} has "
+                          f"{shown[other]}, and process {ranks[0]} has {shown[0]}",
+                          phase=phase, process=ranks[other])
     assert held is not None
     return held[0]
 
@@ -259,6 +288,7 @@ class PeerFailure(RuntimeError):
     def __init__(self, message: str, *, phase: str, rank: int):
         super().__init__(message)
         self.phase, self.rank = phase, rank
+        vars(self)[HEARD] = participants()
 
 
 class PeerCancelled(BaseException):
@@ -320,7 +350,11 @@ _stream = _Stream()
 def agreement_stream() -> str | None:
     """The stream this thread agrees in (`agreeing_apart`), None the pool's own: what its ranks have agreed in
     it is this thread's to read, where another stream's rounds may not have reached every rank yet."""
-    return _stream.name
+    ranks, stream = PARTICIPANTS.get(), _stream.name
+    if ranks and len(ranks) < jax.process_count():
+        names = ",".join(map(str, ranks))
+        return f"ranks/{names}" if stream is None else f"ranks/{names}/{stream}"
+    return stream
 
 
 @contextlib.contextmanager
@@ -339,7 +373,7 @@ def agreeing_apart(stream: str) -> Iterator[None]:
 
 def _place() -> str:
     """The next of this thread's stream's meetings (`agreeing_apart`), as every process names it."""
-    stream = _stream.name
+    stream = agreement_stream()
     return f"{next(_agreements[stream])}" if stream is None else f"{stream}/{next(_agreements[stream])}"
 
 
@@ -405,7 +439,7 @@ def agree_process_phase(error: BaseException | None, *, phase: str,
     ends the pool within `FAILURE_GRACE_SECONDS` unless the agreement
     completes and withdraws it. Errors take priority over unavailable input.
     """
-    if jax.process_count() == 1:
+    if len(participants()) == 1:
         if error is not None:
             raise error
         return int(available)
@@ -437,7 +471,7 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
     `Exception` its caller goes on past (row 17461: a peer of an interrupt raised a `PeerFailure`)."""
     cancelled = error is not None and not isinstance(error, Exception)
     fatal = error is not None and (cancelled or not survives)
-    if jax.process_count() == 1:
+    if len(participants()) == 1:
         if error is not None and fatal:
             raise error
         return error if isinstance(error, Exception) else None
@@ -451,7 +485,7 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
             withdraw_failure()
         if error is None or all(said.endswith(tag) for said in words):
             break
-    failed = {rank: said for rank, said in enumerate(words) if said != f"= {tag}"}
+    failed = {rank: said for rank, said in zip(participants(), words, strict=True) if said != f"= {tag}"}
     if not failed:
         return None
 
@@ -469,7 +503,7 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
                              rank=rank)
         # Heard as every process took this round (`HEARD`): an enclosing agreement it unwinds through takes
         # no round of its own, which the cancelled process skips (`_unheard`; row 17461's review).
-        vars(stop)[HEARD] = True
+        vars(stop)[HEARD] = participants()
         if error is not None:
             raise stop from error
         raise stop
@@ -477,7 +511,7 @@ def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = 
     if error is not None and (fatal or ending):
         if not fatal:
             error.add_note(peer.args[0])
-        vars(error)[HEARD] = True
+        vars(error)[HEARD] = participants()
         raise error
     if ending:
         raise peer
@@ -500,12 +534,13 @@ def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
         return [said[2:] for said in words]
     if published:
         withdraw_failure()
-    context = f"Process phase {phase} failed on rank {failed[0]}: {words[failed[0]][2:]}"
+    first = participants()[failed[0]]
+    context = f"Process phase {phase} failed on rank {first}: {words[failed[0]][2:]}"
     if error is not None:
         error.add_note(context)
-        vars(error)[HEARD] = True
+        vars(error)[HEARD] = participants()
         raise error
-    raise PeerFailure(context, phase=phase, rank=failed[0])
+    raise PeerFailure(context, phase=phase, rank=first)
 
 
 def _round(word: str, phase: str) -> list[str]:
@@ -523,21 +558,20 @@ def _round(word: str, phase: str) -> list[str]:
     stream (`agreeing_apart`), its number and its place in the service the
     stream's own.
     """
-    client = _client()
+    client, ranks = _client(), participants()
     directory, patience = f"dew/agreement/{_place()}", int(_patience_seconds * 1000)
     client.key_value_set(f"{directory}/{jax.process_index()}", word)
     with _watched(directory, phase):
-        client.wait_at_barrier(directory, patience)
+        client.wait_at_barrier(directory, patience, ranks)
     said = dict(client.key_value_dir_get(directory))
-    client.wait_at_barrier(f"{directory}/read", patience)
+    client.wait_at_barrier(f"{directory}/read", patience, ranks)
     _forgotten(directory)
-    return [said[f"{directory}/{index}"] for index in range(jax.process_count())]
+    return [said[f"{directory}/{index}"] for index in ranks]
 
 
 def _forgotten(key: str) -> None:
-    """Have process 0 delete `key`, a directory's too, which every process has read. A service that refuses is
-    said and the key left there: it decides nothing, where process 0 alone would leave on it."""
-    if jax.process_index() == 0:
+    """Have the first participant delete `key` after every reader has finished."""
+    if jax.process_index() == participants()[0]:
         try:
             _client().key_value_delete(key)
         except jax.errors.JaxRuntimeError as refused:
@@ -591,6 +625,7 @@ class _Wait(NamedTuple):
     to warn at and the wait each warning after them is apart (the last stated)."""
 
     directory: str
+    ranks: tuple[int, ...]
     phase: str
     began: float
     marks: list[float]
@@ -619,7 +654,8 @@ def _watched(directory: str, phase: str) -> Iterator[None]:
     without it."""
     with _watching:
         waits = watched_seconds()
-        _waiting[threading.get_ident()] = _Wait(directory, phase, time.monotonic(), list(waits), waits[-1])
+        _waiting[threading.get_ident()] = _Wait(
+            directory, participants(), phase, time.monotonic(), list(waits), waits[-1])
         if not (_watcher and _watcher[0].is_alive()) and not _stopped.is_set():
             watcher = threading.Thread(target=_watch, name="agreement watcher", daemon=True)
             _watcher[:] = [watcher]
@@ -662,7 +698,7 @@ def _watch() -> None:
                 continue
         for thread, wait in due:
             silent = []
-            for rank in range(jax.process_count()):
+            for rank in wait.ranks:
                 # The pool's coordination service is read while it is up and the program goes on.
                 if _stopped.is_set() or not jax.distributed.is_initialized():
                     return

@@ -67,9 +67,9 @@ def mode_served_refusals(args) -> dict:
     mesh = MeshSpec(fsdp=jax.device_count()).build()
     pooled = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
 
-    def server_for(arm, threshold):
+    def server_for(arm, threshold, placement=pooled):
         weights = jax.tree.map(lambda leaf: jax.make_array_from_callback(
-            leaf.shape, pooled, lambda index: np.asarray(leaf)[index]), unboxed(_variables(arm, 0)))
+            leaf.shape, placement, lambda index: np.asarray(leaf)[index]), unboxed(_variables(arm, 0)))
         task, _ = _tasks(arm, weights)
         task = replace(task, budget=Budget(lengths=1, counts=(1, 5)))
         wire, held = task.scoring(confidence_exit=ConfidenceExit(threshold))
@@ -134,7 +134,30 @@ def mode_served_refusals(args) -> dict:
     [share] = admitted_shares(mesh, [lambda: (project(request),)])
     assert share is not None and share >= 1
     assert project.keeps()
+    # A named mesh of the last process alone. No peer joins its reload, memory planning or sampling.
+    if jax.process_index():
+        _local_requests(server_for, score)
     return {"scoring": scoring, "compiled": compiled.count, "refused": refused}
+
+
+def _local_requests(server_for, score):
+    import jax
+    from model_support import serving_task
+    from serving_support import assert_same_draws
+
+    from dew.decision import ConfidenceExit
+    from dew.training import MeshSpec
+    from dew.training.ahead import stand_in_gpus
+
+    devices = jax.local_devices()[:1]
+    local = jax.sharding.NamedSharding(MeshSpec().build(devices), jax.sharding.PartitionSpec())
+    task, server, _ = server_for("labels", 1e-6, local)
+    server.reload(*task.scoring(confidence_exit=ConfidenceExit(1e-6)))
+    with stand_in_gpus(devices, 1 << 40):
+        score(server, "refund", 1, 1)
+    lone = serving_task()
+    placed = lone.bind(jax.device_put(lone.variables, local))
+    assert_same_draws(placed("123", 8, key=3), lone("123", 8, key=3))
 
 
 def _pooled_task(budget):

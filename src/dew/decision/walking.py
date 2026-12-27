@@ -135,7 +135,7 @@ class _NoRoom(MemoryError):
 @contextlib.contextmanager
 def _publishing():
     """Agree before settling any reservation. A rejected batch leaves no rank holding its keys."""
-    from dew._coordination import agreed_count
+    from dew._coordination import agreed_count, participants
     from dew.communicators import CommunicatorRoom
     from dew.nn.kernels.compiling import OutOfDeviceMemory
 
@@ -154,7 +154,7 @@ def _publishing():
         return error is None
 
     _, ready = agreed_count("scoring warm-up", ready_here, bool)
-    if ready < jax.process_count():
+    if ready < len(participants()):
         raise _NoRoom("scoring programs exceed device memory") from error
 
 
