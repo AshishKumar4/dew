@@ -11,6 +11,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -93,45 +94,82 @@ def test_a_ranks_lines_reach_the_launch_while_the_rank_runs():
         launch.wait(timeout=60)
 
 
-# Each rank answers for its stacks as a Dew run's ranks do (`dew._faults.owned`), says so in a file, and
-# waits; rank 1, once rank 0 has answered, requires `XLA_RENDEZVOUS_STALL_FD` when structured stalls are
-# supported, prints decoy XLA `rendezvous.cc` prose first (proving local stderr text is ignored), and writes
-# two distinct participant ordinals (`id=0`, `id=1`) for one rendezvous name (proving participant dedup).
+# Each rank answers for its stacks as a Dew run's ranks do (`dew._faults.owned`), its stall records' channel
+# its launcher's (`dew._faults.reports_stalls`), says so in a file, and waits; rank 1, once rank 0 has
+# answered, prints XLA's stuck warning's words (no line of its output asks) and writes two participant
+# ordinals (`id=0`, `id=1`) of one rendezvous on its stall channel (one ask a rendezvous).
 STUCK_RANK = ("import json, os, pathlib, sys, time\n"
               "from dew import _faults\n"
-              "from dew._cli.launch import _structured_stall_supported\n"
               "_faults.owned()\n"
               "rank, folder = os.environ['DEW_PROCESS_ID'], pathlib.Path(sys.argv[1])\n"
               "(folder / f'answered{rank}').write_text('')\n"
               "while rank == '1' and not (folder / 'answered0').exists():\n"
               "    time.sleep(0.1)\n"
               "if rank == '1':\n"
-              "    if _structured_stall_supported():\n"
-              "        raw_fd = os.environ.get('XLA_RENDEZVOUS_STALL_FD')\n"
-              "        if raw_fd is None:\n"
-              "            raise SystemExit('XLA_RENDEZVOUS_STALL_FD missing on post35+')\n"
-              "        print('E1203 rendezvous.cc:117] [id=0] This thread has been waiting for `decoy prose` "
+              "    print('E1203 rendezvous.cc:117] [id=0] This thread has been waiting for `decoy prose` "
               "for 20 seconds and may be stuck.', file=sys.stderr, flush=True)\n"
-              "        for participant_id in (0, 1):\n"
-              "            payload = json.dumps({'id': participant_id, 'name': 'first call to collective "
+              "    for participant_id in (0, 1):\n"
+              "        payload = json.dumps({'id': participant_id, 'name': 'first call to collective "
               "operation', 'wait_seconds': 20, 'num_threads': 2, 'all_arrived': False}) + '\\n'\n"
-              "            os.write(int(raw_fd), payload.encode('utf-8'))\n"
-              "    else:\n"
-              "        print('E1203 rendezvous.cc:117] [id=0] This thread has been waiting for '\n"
-              "              '`first call to collective operation` for 20 seconds and may be stuck.',\n"
-              "              file=sys.stderr, flush=True)\n"
+              "        os.write(int(os.environ['XLA_RENDEZVOUS_STALL_FD']), payload.encode('utf-8'))\n"
               "time.sleep(600)\n")
 
+SSH = '''import os, pty, socket, subprocess, sys, threading
+# ssh as `dew launch` runs it, to a host that is this machine: its -R forward of a unix socket made here,
+# and its command run by sh, in a terminal of its own where -tt asks for one.
+args, forward, terminal = sys.argv[1:], None, False
+while args[0].startswith("-"):
+    option = args.pop(0)
+    if option == "-tt":
+        terminal = True
+    elif option == "-R":
+        forward = args.pop(0).split(":", 1)
+    elif option == "-o":
+        args.pop(0)
+script = " ".join(args[1:])
+if forward is not None:
+    there, here = forward
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(there)
+    listener.listen(1)
 
-def test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks(tmp_path):
-    """XLA's warning that a device thread may be stuck, in any rank's output, has the launch write every
+    def carried():
+        taken, _ = listener.accept()
+        onward = socket.socket(socket.AF_UNIX)
+        onward.connect(here)
+        while data := taken.recv(65536):
+            onward.sendall(data)
+
+    threading.Thread(target=carried, daemon=True).start()
+if terminal:
+    sys.exit(os.waitstatus_to_exitcode(pty.spawn(["sh", "-c", script])))
+sys.exit(subprocess.call(["sh", "-c", script]))
+'''
+"""A stand-in for ssh to another host (`Launch.remote_argv`, `_over_ssh`): its remote forward of a rank's
+stall channel (`_forwarding`), its terminal (-tt) and its command, all on this machine."""
+
+
+@pytest.mark.parametrize("over", ["here", "ssh"])
+def test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks(tmp_path, over):
+    """A rank's runtime saying on its stall channel that a device thread may be stuck, a rank of this
+    machine's or one over ssh (its channel forwarded by its ssh, `_forwarding`), has the launch write every
     rank's stacks into its own before XLA aborts the ranks (`StackWatch`): each rank's Python stacks, every
     thread's, which it writes on its signal (`faults.answers_stacks`), its main thread blocked as one in a
     collective is; and its native stacks, every OS thread's, read from outside it by the reader it started
     beside it, the one process it allows to trace it (2026-12-03: a two-node start's ranks waited 40 s at
-    their first collective and were aborted, and nothing named the thread each device waited on)."""
-    launch = launcher("--processes-per-host", "2", "--port", "1", "--",
-                      sys.executable, "-c", STUCK_RANK, str(tmp_path))
+    their first collective and were aborted, and nothing named the thread each device waited on). Once a
+    rendezvous, whatever its participants, and never for the words of XLA's warning in a rank's output: a
+    remote rank's stalls were read off its output alone (row 20757)."""
+    env, hosts = ENV, ()
+    if over == "ssh":
+        tools = tmp_path / "bin"
+        tools.mkdir()
+        (tools / "ssh").write_text(f"#!{sys.executable}\n{SSH}")
+        (tools / "ssh").chmod(0o755)
+        env = {**ENV, "PATH": f"{tools}{os.pathsep}{ENV['PATH']}"}
+        hosts = ("--hosts", "node1", "--env", "JAX_PLATFORMS=cpu")
+    launch = launcher(*hosts, "--processes-per-host", "2", "--port", "1", "--",
+                      sys.executable, "-c", STUCK_RANK, str(tmp_path), env=env)
     seen: list[str] = []
     deadline = time.monotonic() + 120
 
@@ -146,8 +184,8 @@ def test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks(tmp_path):
         while not all(all(read(rank)) for rank in (0, 1)):
             left = max(0.0, deadline - time.monotonic())
             seen.append(drained(launch).line(len(seen), timeout=left).rstrip())
-    except TimeoutError:
-        pytest.fail(f"both ranks' stacks had not arrived after 120 s: {[read(rank) for rank in (0, 1)]}; "
+    except (TimeoutError, EOFError) as ended:
+        pytest.fail(f"both ranks' stacks had not arrived ({ended}): {[read(rank) for rank in (0, 1)]}; "
                     f"the launch printed {seen[-60:]}")
     finally:
         launch.send_signal(signal.SIGTERM)
@@ -156,92 +194,97 @@ def test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks(tmp_path):
     assert len(asks_emitted) == 1, asks_emitted
 
 
-def test_a_line_holding_a_readers_pid_and_xlas_stuck_warning_asks_every_rank():
-    """A rank's line holding both its stacks' reader's pid and XLA's warning that a device thread may be
-    stuck, either first, as a print of the rank's split around the reader's line joins them (an unbuffered
-    print writes its text and its newline apart): the watch reads both, and asks every rank's reader for its
-    stacks (row 19359: the line was read as neither, and no rank was asked)."""
-    import json
-    import socket
+def test_a_ranks_stall_records_ask_every_rank_once_a_rendezvous_and_no_line_of_output_asks():
+    """A rank's line holding its stacks' reader's pid, either side of XLA's warning that a device thread may
+    be stuck, as a print of the rank's split around the reader's line joins them (an unbuffered print
+    writes its text and its newline apart), names the reader (row 19359); no line of a rank's output asks
+    for stacks, XLA's warning's words or an application's (row 19440). What a rank's stall channel says
+    asks every rank's reader for its stacks once a rendezvous, whichever participant and rank say it, and a
+    later rendezvous again, its channels one of each of its Dew processes (`_watch_stalls`): the channels
+    alone, as a remote rank's are too (row 20757)."""
     import threading
 
-    from dew._cli.launch import Process, StackWatch, _watch_stalls
+    from dew._cli.launch import Process, StackWatch, _listening, _watch_stalls
     from dew._pool import ANSWERS
 
     warning = ("E1203 rendezvous.cc:117] [id=0] This thread has been waiting for `first call to collective "
                "operation` for 20 seconds and may be stuck.")
-    warning_peer = warning.replace("[id=0]", "[id=1]")
+    asked: list[tuple[int, int]] = []
+    made = threading.Event()
 
-    def asks(*lines: tuple[int, str], expected: int = 2) -> list[tuple[int, int]]:
-        # Each rank's reader the watch asks, by rank, once rank 0's reader said its pid and each rank said
-        # its `lines`: waited on until the `expected` asks are made, or 30 s (1 s where none is).
-        asked: list[tuple[int, int]] = []
-        made = threading.Event()
-
-        class Asked(StackWatch):
-            def ask(self, process: Process, reader: int) -> None:
-                asked.append((process.rank, reader))
-                if len(asked) == expected:
-                    made.set()
-
-        watch = Asked([Process(rank, "localhost", (), {}, reach=lambda script, options: ())
-                       for rank in (0, 1)])
-        watch.line(0, f"{ANSWERS} 388 reader 390")
-        for rank, text in lines:
-            watch.line(rank, text)
-        made.wait(timeout=30 if expected else 1)
-        return sorted(asked)
-
-    for joined in (f"{ANSWERS} 392 reader 394{warning}", f"{warning}{ANSWERS} 392 reader 394"):
-        assert asks((1, joined)) == [(0, 390), (1, 394)], joined
-    # An application's line saying the words is no stall of XLA's rendezvous, and asks no rank; each
-    # rendezvous the pool stalls at asks every rank once across participant ids, a later one again
-    # (row 19440).
-    assert asks((1, "loader shard 3 is slow and may be stuck"), expected=0) == []
-    later = warning.replace("first call to collective operation", "all-reduce.3")
-    stalls = asks((1, f"{ANSWERS} 392 reader 394"), (1, warning), (0, warning_peer), (0, later), expected=4)
-    assert stalls == [(0, 390), (0, 390), (1, 394), (1, 394)], stalls
-
-    # Structured ranks ignore log prose and deduplicate by shared rendezvous name across participant ids
-    # and across structured + remote-stderr transports.
-    structured_asked: list[tuple[int, int]] = []
-    structured_done = threading.Event()
-
-    class StructuredAsked(StackWatch):
+    class Asked(StackWatch):
         def ask(self, process: Process, reader: int) -> None:
-            structured_asked.append((process.rank, reader))
-            if len(structured_asked) == 4:
-                structured_done.set()
+            asked.append((process.rank, reader))
+            if len(asked) == 4:
+                made.set()
 
-    structured = StructuredAsked(
-        [Process(rank, "localhost", (), {}, reach=lambda script, options: ()) for rank in (0, 1)],
-        structured_ranks=(1,),
-    )
-    structured.line(0, f"{ANSWERS} 388 reader 390")
-    structured.line(1, f"{ANSWERS} 392 reader 394")
-    structured.line(1, warning)
-    assert not structured_asked
-    read_sock, write_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    reader_thread = threading.Thread(target=_watch_stalls, args=(1, read_sock, structured), daemon=True)
-    reader_thread.start()
+    watch = Asked([Process(rank, "localhost", (), {}, reach=lambda script, options: (), stall="")
+                   for rank in (0, 1)])
+    watch.line(0, f"{ANSWERS} 388 reader 390")
+    for joined in (f"{ANSWERS} 392 reader 394{warning}", f"{warning}{ANSWERS} 396 reader 398"):
+        watch.line(1, joined)
+    watch.line(0, warning)
+    watch.line(1, "loader shard 3 is slow and may be stuck")
+    assert watch.readers == {0: 390, 1: 398} and not asked
+
+    # At a path short enough for a socket's name.
+    sockets, ended = tempfile.mkdtemp(dir="/tmp"), threading.Event()
+    listeners = {rank: _listening(os.path.join(sockets, f"{rank}.sock")) for rank in (0, 1)}
+    for rank, listener in listeners.items():
+        threading.Thread(target=_watch_stalls, args=(rank, listener, watch, ended), daemon=True).start()
+
+    def said(rank: int, *records: dict) -> None:
+        # `records` on a stall channel of rank `rank`'s, one connection of its listener's.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+            channel.connect(os.path.join(sockets, f"{rank}.sock"))
+            for record in records:
+                channel.sendall((json.dumps(record) + "\n").encode("utf-8"))
+
+    first = {"name": "first call to collective operation", "wait_seconds": 20, "num_threads": 2,
+             "all_arrived": False}
+    said(1, {"id": 0, **first}, {"id": 1, **first}, {"id": 0, **first, "name": "all-reduce.3"})
+    said(0, {"id": 1, **first})
+    assert made.wait(timeout=30)
+    assert sorted(asked) == [(0, 390), (0, 390), (1, 398), (1, 398)], asked
+    ended.set()
+    for rank, listener in listeners.items():
+        listener.shutdown(socket.SHUT_RDWR)
+        listener.close()
+        os.unlink(os.path.join(sockets, f"{rank}.sock"))
+    os.rmdir(sockets)
+
+
+# A rank's command of two Dew processes in turn, each preparing as a run does (`dew._faults.owned`); the
+# second says on its stall channel that its rendezvous may be stuck, and waits.
+TWICE = ("import json, os, sys, time\n"
+         "from dew import _faults\n"
+         "_faults.owned()\n"
+         "if sys.argv[1] == 'second':\n"
+         "    record = {'id': 0, 'name': 'first call to collective operation', 'wait_seconds': 20,\n"
+         "              'num_threads': 1, 'all_arrived': False}\n"
+         "    os.write(int(os.environ['XLA_RENDEZVOUS_STALL_FD']), (json.dumps(record) + '\\n').encode())\n"
+         "    time.sleep(600)\n")
+
+
+def test_each_dew_process_of_a_ranks_command_reports_its_stalls_to_the_launch():
+    """A rank's command of two Dew processes in turn (`sh -c 'a && b'`), each preparing as a run does: the
+    second connects a stall channel of its own as the first did, and its stall has the launch ask every rank
+    for its stacks, where the launch took one connection a rank and the second's was refused, ending the
+    rank (row 20757's review)."""
+    launch = launcher("--port", "1", "--", "sh", "-c", '"$1" -c "$2" first && "$1" -c "$2" second', "sh",
+                      sys.executable, TWICE)
+    seen: list[str] = []
+    deadline = time.monotonic() + 120
     try:
-        for event in (
-            {"id": 0, "name": "first call to collective operation", "wait_seconds": 20, "num_threads": 2,
-             "all_arrived": False},
-            {"id": 1, "name": "first call to collective operation", "wait_seconds": 20, "num_threads": 2,
-             "all_arrived": False},
-            {"id": 0, "name": "all-reduce.3", "wait_seconds": 20, "num_threads": 2, "all_arrived": False},
-        ):
-            write_sock.sendall((json.dumps(event) + "\n").encode("utf-8"))
+        while not any("asking every rank for its stacks" in line for line in seen):
+            left = max(0.0, deadline - time.monotonic())
+            seen.append(drained(launch).line(len(seen), timeout=left).rstrip())
+    except (TimeoutError, EOFError) as ended:
+        pytest.fail(f"the second process's stall asked for no stacks ({ended}); the launch printed "
+                    f"{seen[-40:]}")
     finally:
-        write_sock.close()
-    reader_thread.join(timeout=30)
-    # Remote rank 0 reporting the same rendezvous over stderr must not trigger a third dump.
-    structured.line(0, warning_peer)
-    assert structured_done.wait(timeout=30)
-    assert sorted(structured_asked) == [(0, 390), (0, 390), (1, 394), (1, 394)]
-
-
+        launch.send_signal(signal.SIGTERM)
+        launch.wait(timeout=60)
 
 
 def test_a_tpu_ranks_stacks_are_asked_for_over_its_workers_gcloud_ssh(tmp_path):
