@@ -217,8 +217,11 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
                     else leaf) for path, leaf in held.items()}
     rescaled = {**packed.variables, QUANTIZATION: unflatten_dict(moved)}
     tokens, = draw(0)
-    assert not np.array_equal(np.asarray(served(rescaled, tokens)),
-                              np.asarray(served(packed.variables, tokens)))
+    changed = np.asarray(served(rescaled, tokens))
+    assert not np.array_equal(changed, np.asarray(served(packed.variables, tokens)))
+    packed.save(tmp_path / "calibrated", variables=rescaled)
+    reread = Pretrained.load(tmp_path / "calibrated", dtype="bfloat16", packed_weights=True)
+    np.testing.assert_array_equal(served(reread.variables, tokens), changed)
     with pytest.raises(ValueError):
         Pretrained.load(source, dtype="float32", packed_weights=True)
 
