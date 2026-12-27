@@ -292,7 +292,7 @@ def a_norm_with_dews_silu_after_it_holds_the_float64_gate():
     from dew._rime import rows_dispatch
     from dew.nn import activations
 
-    assert rows_dispatch.epilogue_programs(activations.silu).programs is not None
+    assert rows_dispatch.epilogue_programs(activations.silu, shape=(2, 3, 31)).programs is not None
     fused, plain = _fused_norm(activations.silu)
     compare((functools.partial(plain, jnp.float32), fused, functools.partial(plain, jnp.float64)),
             lambda draw: norm_operands((2, 3, 31), jnp.float32, jnp.float32, draw), ("y", "x", "weight"),
@@ -454,7 +454,7 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
 
     from dew._rime import rows_dispatch
 
-    assert rows_dispatch.epilogue_programs(doubled_slope).programs is not None
+    assert rows_dispatch.epilogue_programs(doubled_slope, shape=(2, 3, 31)).programs is not None
     fused, plain = _fused_norm(doubled_slope)
     compare((functools.partial(plain, jnp.float32), fused, functools.partial(plain, jnp.float64)),
             lambda draw: norm_operands((2, 3, 31), jnp.float32, jnp.float32, draw), ("y", "x", "weight"),

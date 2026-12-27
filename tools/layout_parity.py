@@ -395,14 +395,16 @@ def placed(batch, mesh):
     return jax.tree.map(put, batch, batch_shardings(mesh, batch))
 
 
-_DRAWN: list[tuple[object, list]] = []
-"""The last draws `zeros_drawn` made, by its key's data and the leaves it drew for, which every trace of
-one case's initializer (each arm's, the replay's, an abstract evaluation's) draws again alike."""
+_DRAWN: list[tuple[object, dict[str, Any]]] = []
+"""The last draws `zeros_drawn` made, by its key's data and the leaves it drew for, each by its path,
+which every trace of one case's initializer (each arm's, the replay's, an abstract evaluation's) draws
+again alike."""
 
 
 def zeros_drawn(params, key):
     """`params` with every leaf its initializer left all zeros drawn from a
-    normal of std 0.02 instead, each from its own fold of `key`.
+    normal of std 0.02 instead, each from its own seed of `key`'s words and its
+    path in the tree.
 
     A DiT zero-initializes its output projection and its modulations, so its
     first step's gradient reaches those layers alone: 2 of the zoo DiT's 70
@@ -410,32 +412,47 @@ def zeros_drawn(params, key):
     Every state of a comparison, the reference's, a layout's, a floor's and
     the fp64 anchor's, comes through here from one key, so they start alike.
 
-    `key` is concrete, and the draws run eagerly even inside a trace
-    (`jax.ensure_compile_time_eval`), so an initializer holds them as
-    constants: staged, a normal for every leaf made the initializer's compile
-    most of a cell's time (the UNet's 286 leaves, 187 s of its 302). They are
-    kept for the next trace of the same leaves (`_DRAWN`), where every trace of
-    the initializer (each arm's, the replay's, each abstract evaluation's) drew
-    them again (the UNet's draw cell, 1,430 normals, 38 s of its 166, row 4766).
-    Drawn in one program instead, they compiled for longer still."""
+    The normals are drawn on the host (NumPy), in every process alike, so an
+    initializer holds them as constants and nothing compiles a draw: drawn by
+    JAX, every leaf's shape compiled its normal's program apart (the UNet's 286
+    leaves, 187 s of its 302 staged; a remat ladder's 62, 35 s). They are kept
+    for the next trace of the same leaves (`_DRAWN`), where every trace of the
+    initializer (each arm's, the replay's, each abstract evaluation's) drew
+    them again. Which leaves keep their own values is one program over the
+    tree (`_kept_or_drawn`), not three of every leaf's shape."""
     import jax
     import jax.numpy as jnp
     import numpy as np
 
-    leaves, tree = jax.tree.flatten(params)
-    floating = tuple((index, tuple(leaf.shape), jnp.dtype(leaf.dtype))
-                     for index, leaf in enumerate(leaves) if jnp.issubdtype(leaf.dtype, jnp.floating))
+    flat, tree = jax.tree_util.tree_flatten_with_path(params)
+    floating = tuple((jax.tree_util.keystr(path), tuple(leaf.shape), jnp.dtype(leaf.dtype))
+                     for path, leaf in flat if jnp.issubdtype(leaf.dtype, jnp.floating))
     with jax.ensure_compile_time_eval():
-        # Drawn under the process's precision mode, which the normals' own dtype follows.
-        held = (np.asarray(jax.random.key_data(key)).tobytes(), floating, jax.config.jax_enable_x64)
-        if not _DRAWN or _DRAWN[0][0] != held:
-            normals = [0.02 * jax.random.normal(jax.random.fold_in(key, index), shape)
-                       for index, shape, _ in floating]
-            kept = [normal.astype(dtype) for normal, (_, _, dtype) in zip(normals, floating, strict=True)]
-            _DRAWN[:] = [(held, kept)]
-        drawn = dict(zip((index for index, _, _ in floating), _DRAWN[0][1], strict=True))
-    return jax.tree.unflatten(tree, [jnp.where(jnp.any(leaf != 0), leaf, drawn[index]) if index in drawn
-                                     else leaf for index, leaf in enumerate(leaves)])
+        words = np.asarray(jax.random.key_data(key)).astype(np.uint32)
+    held = (words.tobytes(), floating)
+    if not _DRAWN or _DRAWN[0][0] != held:
+        def normal(path: str, shape, dtype):
+            named = np.frombuffer(hashlib.blake2b(path.encode(), digest_size=8).digest(), np.uint32)
+            rng = np.random.default_rng([*words.ravel().tolist(), *named.tolist()])
+            return (0.02 * rng.standard_normal(shape)).astype(dtype)
+
+        _DRAWN[:] = [(held, {path: normal(path, shape, dtype) for path, shape, dtype in floating})]
+    drawn = _DRAWN[0][1]
+    pairs = [(leaf, drawn[jax.tree_util.keystr(path)]) for path, leaf in flat
+             if jax.tree_util.keystr(path) in drawn]
+    kept = iter(_kept_or_drawn()(pairs))
+    return jax.tree.unflatten(tree, [next(kept) if jax.tree_util.keystr(path) in drawn else leaf
+                                     for path, leaf in flat])
+
+
+@functools.cache
+def _kept_or_drawn():
+    """One program choosing, for each `(leaf, normal)` pair, the leaf where any of it is nonzero, else its
+    normal (`zeros_drawn`)."""
+    import jax
+    import jax.numpy as jnp
+
+    return jax.jit(lambda pairs: [jnp.where(jnp.any(leaf != 0), leaf, normal) for leaf, normal in pairs])
 
 
 def _trainer(case, fields: Layout, *, one_device: bool = False, accumulation: int = 1,
@@ -1142,10 +1159,16 @@ class Judge:
         audited(loss, kinds, state.variables["params"], first, self.label, wide=False)
 
     @property
-    def flops_per_device(self) -> float | None:
-        """The one-device reference's FLOPs, read with its draws where they are kept (`References.noted`),
-        so a run of prepared draws compiles no reference."""
-        return self.references.noted("flops", self.case, lambda: self.arm.compiled["flops_per_device"])
+    def work_per_device(self) -> tuple[float, float] | None:
+        """The one-device reference's FLOPs, at their most and the share of those its data decides
+        (`compiled_record`'s), read with its draws where they are kept (`References.noted`), so a run of
+        prepared draws compiles no reference."""
+        def work() -> list[float] | None:
+            most, bounded = self.arm.compiled["flops_per_device"], self.arm.compiled["bounded_per_device"]
+            return None if not most else [most, bounded]
+
+        noted = self.references.noted("work", self.case, work)
+        return None if noted is None else (noted[0], noted[1])
 
     def reference(self, seed: int) -> Drawn:
         return self._drawn_reference(seed)
@@ -1408,21 +1431,30 @@ def flops_bound(fields: Mapping[str, int], replicated: float = 0.0) -> float:
 
 
 def count_flops(row: dict[str, Any], compiled: Mapping[str, Any], fields: Layout,
-                reference_flops: float | None) -> None:
-    """`row` takes its layout's FLOPs against one device's: its devices' together over the
-    reference's `reference_flops`, held to `flops_bound`, REDUNDANT where the row works and even the least
-    its devices compute is past it. Work its data decides, which the step states at its most
-    (`StepFlops.bounded`: a dropless routing's every round, as many as its shards where it takes one or
-    two), may be none of it: the least is the rest (`flops_least`), and the most (`flops_ratio`) proves no
-    layout REDUNDANT, as it ranks no layout's price (`dew.training.memory.device_price`, row 20752)."""
-    if not (compiled["flops_per_device"] and reference_flops):
+                reference: tuple[float, float] | None) -> None:
+    """`row` takes its layout's FLOPs against one device's: its devices' together over the `reference`'s
+    (`Judge.work_per_device`), held to `flops_bound`, REDUNDANT where the row works and even the least its
+    devices compute is past the least the reference does. Work its data decides, which a step states at its
+    most (`StepFlops.bounded`: a dropless routing's every round, as many as its shards where it takes one or
+    two), may be none of it: the least is the rest, the layout's over the reference's (`flops_least`), where
+    both leave out work their data decides or neither does, and the reference computes some exactly. A
+    layout that bounds work the reference counts exactly (a mixture's exchange, which one device runs none
+    of) has no least to judge: its rest over the reference's whole read a layout whose rounds are most of its
+    work as computing a fifth of the reference, so no redundancy in the rest could show. Its least stays
+    unjudged (None), as the most (`flops_ratio`) proves no layout REDUNDANT, as it ranks no layout's price
+    (`dew.training.memory.device_price`, row 20752)."""
+    if not (compiled["flops_per_device"] and reference):
         return
+    most, bounded = reference
     # Above one when devices compute what one device need not.
     devices = math.prod(compiled["mesh"].values())
-    ratio = compiled["flops_per_device"] * devices / reference_flops
-    least = (compiled["flops_per_device"] - compiled["bounded_per_device"]) * devices / reference_flops
-    row.update(flops_ratio=ratio, flops_least=least,
+    row.update(flops_ratio=compiled["flops_per_device"] * devices / most,
                flops_bound=flops_bound(sizes(fields), compiled["replicated"]))
+    if bool(compiled["bounded_per_device"]) != bool(bounded) or most <= bounded:
+        row.update(flops_least=None)
+        return
+    least = (compiled["flops_per_device"] - compiled["bounded_per_device"]) * devices / (most - bounded)
+    row.update(flops_least=least)
     if row["status"] == "works" and least > row["flops_bound"]:
         row["status"] = "REDUNDANT"
 
@@ -1472,7 +1504,7 @@ def prepared(models: Sequence[str], *, dtype: str, seeds: int | Mapping[str, int
             _, reference = model_case(model, dtype, mixture, objective)
             judge = Judge(reference, references, model)
             judge.audit()
-            flops = judge.flops_per_device
+            work = judge.work_per_device
             if count == 0:
                 judge.reference(0)
             for seed in range(draws):
@@ -1481,7 +1513,7 @@ def prepared(models: Sequence[str], *, dtype: str, seeds: int | Mapping[str, int
             whole = False
             speak(f"[{model}] reference error {type(error).__name__}: {error}"[:400])
             continue
-        speak(f"[{model}] {draws or 1} draws, the reference's {flops} FLOPs a device, "
+        speak(f"[{model}] {draws or 1} draws, the reference's FLOPs a device (most, data-decided) {work}, "
               f"{time.perf_counter() - started:.0f} s")
     return whole
 
@@ -1540,7 +1572,7 @@ def run(models: Sequence[str], layouts: Sequence[str], *, dtype: str, seeds: int
                     ran(model, name, arm, judge, first) if count == 0
                     else judged(model, name, arm, judge, count, window))))
                 if arm.compiled["flops_per_device"]:
-                    count_flops(row, arm.compiled, LAYOUTS[name], judge.flops_per_device)
+                    count_flops(row, arm.compiled, LAYOUTS[name], judge.work_per_device)
             except LayoutRefused as refusal:
                 row.update(status="refused", reason=str(refusal))
             except Exception as error:  # a failing layout is a row of the matrix
@@ -1551,8 +1583,9 @@ def run(models: Sequence[str], layouts: Sequence[str], *, dtype: str, seeds: int
             keep(rows)
             judged_whole = row["status"] in ("works", "REDUNDANT")
             least = row.get("flops_least", row.get("flops_ratio", float("nan")))
+            floor = "its data-decided rounds unjudged" if least is None else f"at least x{least:.2f}"
             said = (f"over {count} draws, flops x{row.get('flops_ratio', float('nan')):.2f} "
-                    f"(at least x{least:.2f}) of x{row.get('flops_bound', float('nan')):.2f}" if judged_whole
+                    f"({floor}) of x{row.get('flops_bound', float('nan')):.2f}" if judged_whole
                     else str(row.get("reason", row.get("error", "")))[:300])
             speak(f"[{model}/{name}] {row['status']} {said}")
     return rows

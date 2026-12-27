@@ -1429,6 +1429,30 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
             np.testing.assert_array_equal(getattr(trimmed, plane), getattr(codes, plane))
 
 
+@pytest.mark.mesh(devices=3)
+def test_an_adapter_saves_a_host_table_it_trained_whole_at_its_own_rows(tmp_path):
+    """An adapter that trains its token table whole (`LoRA.trained`) saves it from a live state whose three
+    devices hold its 289 rows padded to 291: PEFT's file holds the vocabulary's rows."""
+    from dew.interop.safetensors_io import read_file
+    from dew.lora import LoRA
+    from dew.objectives.lm import LMObjective
+
+    model = models.build("causal_transformer", vocab_size=289, emb_features=16, num_layers=1, num_heads=2,
+                         mlp_features=32, max_seq_len=8)
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
+    adapter = LoRA(rank=2, modules=("q_proj",), trained=("embed_tokens",)).apply(model, variables, key=0)
+    layout = dataclasses.replace(DEVICE, host_parameters=("params/embed_tokens/embedding",))
+    state = Trainer(LMObjective(adapter.model, 7, variables=adapter.variables, ema_decay=None),
+                    optax.sgd(0.1), key=3, mesh=MeshSpec(fsdp=3).build(jax.devices()[:3]),
+                    advanced=TrainerAdvanced(layout=layout)).place()[0]
+    own = np.asarray(variables["params"]["embed_tokens"]["embedding"])
+    held_split(state.variables, ("params", "embed_tokens", "embedding"), 291, own)
+    adapter.save(state.variables, tmp_path)
+    tensors, _ = read_file(tmp_path / "adapter_model.safetensors")
+    [table] = [tensor for name, tensor in tensors.items() if "embed_tokens" in name]
+    np.testing.assert_array_equal(table, own)
+
+
 @pytest.mark.mesh(devices=2)
 def test_an_adam_moment_follows_the_axes_of_a_module_named_frozen():
     from dew.nn.sharding import boxed, boxed_axes

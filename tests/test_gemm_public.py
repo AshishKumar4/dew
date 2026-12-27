@@ -224,3 +224,39 @@ def test_a_kernel_gradient_of_normed_rows_is_the_normed_rows_own(route, grouped)
     assert_as_exact(jax.jit(ours), jax.jit(plain), functools.partial(normed_draw, rows, depth, width),
                     f"a normed kernel gradient, {route}", seeds=8,
                     truth_fn=functools.partial(plain, wide=jnp.float64))
+
+
+def test_eager_dense_general_xla_decides_grouped_admission_without_transposing_or_allocating():
+    """Batched `DenseGeneral` with `grouped_matmul='xla'` decides admission from abstract shapes alone,
+    emitting no dead transpose, reshape, or int32 group-count allocation before falling back to XLA."""
+    from collections.abc import Mapping
+
+    from jax.core import ShapedArray
+
+    from dew.nn.dense import DenseGeneral
+
+    rng = np.random.default_rng(20616)
+    x = jnp.asarray(rng.normal(size=(4, 16, 64)), jnp.bfloat16)
+    layer = DenseGeneral(features=(32,), axis=-1, batch_dims=(0,), use_bias=False, dtype=jnp.bfloat16)
+    variables = layer.init(jax.random.key(20616), x)
+
+    def call(inp):
+        return layer.apply(variables, inp)
+
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="xla"):
+        traced = jax.make_jaxpr(call)(x)
+        eager = call(x)
+
+    prims = [eqn.primitive.name for eqn in traced.jaxpr.eqns]
+    assert "transpose" not in prims, prims
+    assert all(not isinstance(out.aval, ShapedArray) or out.aval.dtype != jnp.int32
+               for eqn in traced.jaxpr.eqns for out in eqn.outvars), prims
+    params = variables["params"]
+    assert isinstance(params, Mapping)
+    raw_kernel = params["kernel"]
+    assert isinstance(raw_kernel, jax.Array)
+    kernel = raw_kernel.astype(jnp.bfloat16)
+    ref = jax.lax.dot_general(x, kernel, (((2,), (1,)), ((0,), (0,))),
+                              preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(eager, np.float32), np.asarray(ref, np.float32))
+
