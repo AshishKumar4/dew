@@ -559,6 +559,20 @@ def _packed_takes(refused: tuple) -> bool:
                for given in refused)
 
 
+def _packed_groups(matrix, group_sizes, layer) -> tuple:
+    """One read per distinct matrix, with the physical stride of a stacked layer.
+
+    A layer holding one shared expert becomes that bank's call at the sum of the routed
+    sizes. Keep the caller's original sizes outside the product for its per-group sides.
+    """
+    matrix.admitted()
+    if group_sizes is None:
+        return matrix if layer is None else matrix.layer(layer), None, None
+    matrix, _, layer = layer_matrices(matrix, None, group_sizes, layer)
+    sizes = product_sizes(group_sizes, grouped_shape(matrix.shape)[0], stacked=layer is not None)
+    return matrix, sizes.astype(jnp.int32), layer
+
+
 def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, epilogue: Hook,
                   out_dtype, layer, gather, scatter, interpret_on_cpu: bool) -> tuple:
     """An `MxFp8Bank`'s product as its planes lie: `(rhs, layer, out)` where its selector (`MXFP8_BANK`, the
@@ -572,6 +586,7 @@ def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, 
         return rhs, layer, None
     from dew.nn.kernels import launches
 
+    rhs, sizes, layer = _packed_groups(rhs, group_sizes, layer)
     compute_dt = jnp.dtype(lhs.dtype if compute is None else compute)
     out_dt = jnp.dtype(out_dtype or compute_dt)
     asked = declared(compute_dt, precision, outputs=(out_dt,))
@@ -580,15 +595,15 @@ def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, 
             and stated_algorithm(precision) is None):
         dense = group_sizes is None
         table = None if gather is None else gather_rows(gather)
-        case = PackedCase.of(lhs, rhs.codes, rhs.scales, group_sizes, table, layer, MXFP8_READ)
+        case = PackedCase.of(lhs, rhs.codes, rhs.scales, sizes, table, layer, MXFP8_READ)
         if selection.select(MXFP8_BANK, case).kernel == 'rime':
-            sizes = jnp.asarray([lhs.shape[0]] if dense else group_sizes, jnp.int32)
+            sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if sizes is None else jnp.asarray(sizes)
             first = None if layer is None else jnp.asarray(layer, jnp.int32) * rhs.codes.shape[1]
             operands = (lhs, jnp.asarray(rhs.codes), jnp.asarray(rhs.scales), sizes, table, first)
             out = _packed(*operands, interpret_on_cpu, dense=dense, launch=case.packed[0], bank=MxFp8Bank)
             return rhs, layer, scattered(out, scatter).astype(out_dt)
-    selected = rhs.layer(layer) if layer is not None else rhs
-    return launches.tied(selected.admitted(), lhs).decoded(compute_dt), None, None
+    selected = rhs.layer(layer, sizes.shape[0]) if layer is not None else rhs
+    return launches.tied(selected, lhs).decoded(compute_dt), None, None
 
 
 def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, refused: tuple, *,
@@ -1095,12 +1110,8 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     and elsewhere the layer's bank alone is decoded."""
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
-    if group_sizes is not None:  # a layer or bank its groups share one group of the routed rows (row 17892)
-        matrix, _, layer = layer_matrices(matrix, None, group_sizes, layer)
-        group_sizes = product_sizes(group_sizes, grouped_shape(matrix.shape)[0],
-                                    stacked=layer is not None).astype(jnp.int32)
-    gather = None if gather is None else gather_rows(gather)  # a plain table: a `Gather`'s rows formed in XLA
-    matrix.admitted()
+    matrix, group_sizes, layer = _packed_groups(matrix, group_sizes, layer)
+    gather = None if gather is None else gather_rows(gather)
     # Packed launches multiply all stored stages. The ordinary product uses the logical depth.
     past = 8 * matrix.words.shape[-1] - lhs.shape[-1]
     case = PackedCase.of(lhs, matrix.words, matrix.scales, group_sizes, gather, layer, NVFP4_READ, past=past)

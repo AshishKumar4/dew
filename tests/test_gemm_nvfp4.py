@@ -230,28 +230,34 @@ def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
     np.testing.assert_array_equal(np.asarray(got, np.float64), placed)
 
 
-@pytest.mark.parametrize(("kernel", "gathered", "held"), [
-    ("packed", False, 4), ("packed", True, 4), ("xla", True, 4), ("packed", False, 1), ("xla", False, 1),
-    ("packed", False, 3), ("xla", False, 3)])
-def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel, gathered, held):
-    """`gemm.nvfp4_product` on a scanned packed load's stack (row 4861): the packed launch's `first` reading
-    the layer's experts in place, else decoded; `gathered`: a scanned MoE layer's gather (row 5391). Of a
-    layer `held` matrices its two groups read, 96 of its 128 rows routed (row 17892), its unrouted rows none
-    of it: one they share, that layer's matrix's call (the packed launch read the next layer's for its second
-    group, XLA's product was handed two groups of its one); three, its first two's call (each layer's three
-    strode in place, XLA's product handed all three for two groups)."""
-    banks = [nvfp4_bank(20 + 4 * layer, held, 256, 128)[0] for layer in range(3)]
+@pytest.mark.parametrize(("choice", "kernel", "gathered", "held"), [
+    ("nvfp4", "packed", False, 4), ("nvfp4", "packed", True, 4), ("nvfp4", "xla", True, 4),
+    ("nvfp4", "packed", False, 1), ("nvfp4", "xla", False, 1),
+    ("nvfp4", "packed", False, 3), ("nvfp4", "xla", False, 3),
+    ("grouped_matmul", "rime", True, 1), ("grouped_matmul", "xla", False, 3)])
+def test_a_stack_of_packed_banks_reads_only_the_selected_layers_experts(choice, kernel, gathered, held):
+    """Scanned layers stride over all stored experts and multiply only the participating ones.
+    Two routes can share one matrix or read two of three. Check the pullback and unrouted rows.
+    """
+    def expert_bank(layer):
+        matrix, values = nvfp4_bank(20 + 4 * layer, held, 256, 128)
+        return formats.MxFp8Bank.of(jnp.asarray(values, jnp.bfloat16)) if choice == "grouped_matmul" else matrix
+
+    banks = list(map(expert_bank, range(3)))
     stack = jax.tree.map(lambda *fields: jnp.stack(fields), *banks)
     sizes = jnp.asarray([40, 0, 56, 24] if held == 4 else [40, 56], jnp.int32)
     rows, cotangent = _ints(21, 128, 256), _ints(22, 128, 128)
     table = jnp.asarray(np.random.default_rng(23).integers(0, 100, 128), jnp.int32) if gathered else None
 
     def pulled(rows, matrix, layer=None):
-        out, pull = jax.vjp(lambda x: gemm.nvfp4_product(x, matrix, sizes, table, layer=layer,
-                                                         out_dtype=jnp.float32, interpret_on_cpu=True), rows)
+        def product(x):
+            return gemm.gemm(x, matrix, sizes, gather=table, layer=layer, compute=jnp.bfloat16,
+                             out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
+
+        out, pull = jax.vjp(product, rows)
         return out, pull(cotangent)[0]
 
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel), generation.routes() as routes:
+    with generation.assumed("sm90"), generation.chosen(**{choice: kernel}), generation.routes() as routes:
         # One program for the stack at a traced layer and one for a bank, each run at every layer: three eager
         # traces of the interpreted kernel a layer ran past a group's target (row 12471's file).
         stacked = jax.jit(lambda layer: pulled(rows, stack, layer))
@@ -263,7 +269,7 @@ def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel,
                 assert np.asarray(got_leaf).tobytes() == np.asarray(want_leaf).tobytes(), layer
             if held != 4:
                 assert np.any(np.asarray(got[0])[:96]) and not np.any(np.asarray(got[0])[96:]), layer
-    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {kernel}, routes
+    assert {route.kernel for route in routes if route.choice == choice} == {kernel}, routes
 
 
 @pytest.mark.parametrize("columned", [False, True], ids=["scale a matrix", "scale a column"])
