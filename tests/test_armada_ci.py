@@ -951,18 +951,20 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     assert set(selection.skipped_imports) == {"tests/test_missing.py", class_id}
     assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
     prepared = {"test_mixed[1]", "test_mixed[2]", "test_every", "test_native"}
-    assert {file: {gpu: set(nodes) for gpu, nodes in needs.items()}
-            for file, needs in selection.gpu.items()} == {"tests/test_marked.py": {
-                "any": {f"tests/test_marked.py::{test}" for test in prepared},
-                "sm80x2": set(), "sm90x2": set(), "sm100x2": set(), "sm90x4": set()}}
-    for gpu, expected in {"any": prepared, "sm80x2": {"test_pinned[1]", "test_pinned[2]"},
-                          "sm100x2": {"test_mixed[2]"}, "sm90x4": {"test_mixed[3]"}}.items():
+    pinned = {"test_pinned[1]", "test_pinned[2]"}
+    choices = {"any": prepared, "sm80x2": pinned, "sm90x2": pinned,
+               "sm100x2": {"test_mixed[2]"}, "sm90x4": {"test_mixed[3]"}}
+    assert {file: set(needs) for file, needs in selection.gpu.items()} == {
+        "tests/test_marked.py": set(choices)}
+    for gpu, expected in choices.items():
         report = tmp_path / f"{gpu}.xml"
         subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pins", f"--tier-gpu={gpu}",
                         f"--junitxml={report}", "tests/test_marked.py"], check=True,
                        env={**os.environ, "PYTHONPATH": str(ROOT / "tools/armada")})
         cases = list(ET.parse(report).iter("testcase"))
         assert {case.get("name") for case in cases} == expected
+        assert set(selection.gpu["tests/test_marked.py"][gpu]) == {
+            f"tests/test_marked.py::{case.get('name')}" for case in cases}
         assert all(case.find("skipped") is None for case in cases)
 
     bad = {"nodes": {"tests/test_fine.py": {"lane": [123]}}, "gpu": {}, "errors": [[]],

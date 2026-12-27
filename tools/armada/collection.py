@@ -18,6 +18,7 @@ class Selection(NamedTuple):
     diagnostics: Mapping[str, str] = MappingProxyType({})
     skipped_imports: Mapping[str, str] = MappingProxyType({})
     collectors: tuple[str, ...] = ()
+    prepared: frozenset[str] = frozenset()
 
     def counts(self) -> dict[str, int]:
         return {file: sum(map(len, processes.values())) for file, processes in self.nodes.items()}
@@ -67,7 +68,8 @@ def _parsed(path: Path) -> Selection | str:
     diagnostics = _str_map(raw.get("diagnostics", {}))
     skipped_imports = _str_map(raw.get("skipped_imports", {}))
     collectors = _str_list(raw.get("collectors", []))
-    if (nodes is None or gpu is None or errors is None
+    prepared = _str_list(raw.get("prepared"))
+    if (nodes is None or gpu is None or errors is None or prepared is None
             or diagnostics is None or skipped_imports is None or collectors is None):
         return "malformed selection report"
     return Selection(
@@ -77,6 +79,7 @@ def _parsed(path: Path) -> Selection | str:
         diagnostics=diagnostics,
         skipped_imports=skipped_imports,
         collectors=tuple(collectors),
+        prepared=frozenset(prepared),
     )
 
 
