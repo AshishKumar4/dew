@@ -2103,25 +2103,29 @@ def test_explicit_row_sharded_summed_paired_and_mapped_sides():
             sum_low = sum_fn.lower(x_s, w_s)
             assert any(c.kind == "rime" and c.name.split("__")[0] == "gemm" for c in kernel_calls(sum_low))
 
-            pair_fn = jax.jit(lambda a, b1, b2: gemm.gemm(a, b1, paired=b2, out_dtype=jnp.bfloat16))
+            pair_fn = jax.jit(lambda a, b1, b2: gemm.gemm(
+                a, b1, paired=b2, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16)))
             pair_low = pair_fn.lower(x_s, w_s, w_s)
             assert any(c.kind == "rime" and c.name.split("__")[0] == "gemm" for c in kernel_calls(pair_low))
-        auto_low = jax.jit(lambda a, b1, b2: gemm.gemm(a, b1, paired=b2, out_dtype=jnp.bfloat16)).lower(
-            x_s, w_s, w_s)
+        auto_low = jax.jit(lambda a, b1, b2: gemm.gemm(
+            a, b1, paired=b2, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16))).lower(
+                x_s, w_s, w_s)
         assert any(c.kind == "rime" and c.name.split("__")[0] == "gemm" for c in kernel_calls(auto_low))
 
     bx = jnp.asarray(rng.standard_normal((4, 16, 64)) / 8, jnp.bfloat16)
     bw = jnp.asarray(rng.standard_normal((4, 64, 128)) / 8, jnp.bfloat16)
     bias_1d = jnp.asarray(rng.standard_normal((4, 128)) / 4, jnp.float32)
     b_scale = jnp.asarray(rng.uniform(0.5, 1.5, (4, 1, 2)), jnp.float32)
-    bias_ep = ColumnLocal(lambda acc, b: acc + b, rows_local=True)
+    bias_ep = ColumnLocal(
+        lambda acc, b: acc + jax.lax.broadcast_in_dim(b, acc.shape, (1,)), rows_local=True)
     pro_blk = ColumnLocal(lambda a, sc: a * sc, rows_local=True)
     with generation.assumed("sm103"):
         got_b = jax.vmap(lambda a, b, bi: gemm.gemm(
-            a, b, epilogue=Hook(bias_ep, (Side(bi, ("columns",)),)), out_dtype=jnp.float32))(bx, bw, bias_1d)
+            a, b, epilogue=Hook(bias_ep, (Side(bi, ("columns",)),)), out_dtype=jnp.float32,
+            precision=jax.lax.Precision.DEFAULT))(bx, bw, bias_1d)
         got_s = jax.vmap(lambda a, b, sc: gemm.gemm(
             a, b, prologue=Hook(pro_blk, (Side(sc, (None, axes.depth_blocks(32))),)),
-            out_dtype=jnp.float32))(bx, bw, b_scale)
+            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(bx, bw, b_scale)
         assert gemm._weight_only_preferred(24, 128, 256, 4, scale_mode="nvfp4_w", weight_bits=4.5)
         assert not gemm._weight_only_preferred(256, 128, 256, 4, scale_mode="nvfp4_w", weight_bits=4.5)
         assert gemm._weight_only_preferred(24, 128, 256, 4, scale_mode="mxfp8_w", weight_bits=8.25)

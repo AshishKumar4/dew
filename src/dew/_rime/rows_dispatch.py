@@ -403,7 +403,10 @@ def captures_tracer(fn: Callable | None) -> bool:
         if has_tracer(fn.args) or has_tracer(fn.keywords):
             return True
         fn = fn.func
-    if not inspect.isroutine(fn):
+    wrapped = getattr(fn, "__wrapped__", None)
+    if callable(wrapped):
+        fn = wrapped
+    if not (inspect.isfunction(fn) or inspect.ismethod(fn)):
         return False
     return has_tracer(inspect.getclosurevars(fn).nonlocals)
 
