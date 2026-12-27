@@ -1670,18 +1670,20 @@ def test_a_marked_span_planned_again_is_taken_with_the_verdicts_its_trace_collec
 
     # A fresh context even after another test has run the same shapes. New JIT callers each time
     # ensure it is the marked span that replays the two verdicts.
-    with scoped(contextvars.ContextVar("decode"), True):
+    with scoped(contextvars.ContextVar("decode"), value=True):
         jax.monitoring.register_event_listener(heard)
         try:
             first = {}
             for sm, value in (("sm_90a", 0), ("sm_90a", 1), ("sm_80", -1), ("sm_90a", -1)):
+                query = jnp.full((1, 1, 4, 128), value, jnp.bfloat16)
                 with composites.planned(sm) as verdicts:
                     result = jax.jit(lambda q: composites.attention_decode_split(
                         q, composites.DecodeCache(pool, pool), lengths, scale=math.log(3) / 128,
-                        splits=2, sinks=sinks))(jnp.full((1, 1, 4, 128), value, jnp.bfloat16))
-                np.testing.assert_array_equal(result, jnp.full_like(result, 0.5 + value / 4))
+                        splits=2, sinks=sinks))(query)
+                # At one live key and a zero sink the weight is sigmoid(value * log(3)).
+                np.testing.assert_array_equal(result, jnp.full_like(query, 0.5 + value / 4), strict=True)
                 calls = dict(verdicts)
-                assert len(calls) == 2 and calls == first.setdefault(sm, calls)
+                assert len(verdicts) == len(calls) == 2 and calls == first.setdefault(sm, calls)
         finally:
             jax.monitoring.unregister_event_listener(heard)
     assert planned == collections.Counter((sm, name) for sm, calls in first.items() for name in calls)
