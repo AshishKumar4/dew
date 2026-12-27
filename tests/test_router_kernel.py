@@ -139,7 +139,7 @@ def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device(monk
 
     x = jax.ShapeDtypeStruct((16, 1536, 2048), jnp.bfloat16)
     key = jax.random.key(0)
-    gate = jax.eval_shape(router.init, key, x)
+    gate = jax.eval_shape(lambda x: nn.unbox(router.init(key, x)), x)
     params = jax.eval_shape(lambda x: indexer.init(key, x, method=heads), x)
     placement = Expected((("fsdp", 8),), (PartitionSpec("fsdp"), None, None), frozenset())
     native = rime.codegen_plan_xla_composite
