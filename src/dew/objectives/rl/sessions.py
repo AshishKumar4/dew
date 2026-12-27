@@ -1186,13 +1186,22 @@ def _centered_head_invalid(xp, packed: Mapping[str, object], vocab_size: int | N
     trained = xp.asarray(packed[RESPONSE_MASK_KEY]) != 0
     if VALID_ROWS in packed:
         trained = trained & xp.asarray(packed[VALID_ROWS], bool).reshape(-1, 1)
-    ids, log_probs = xp.asarray(packed[HEAD_IDS_KEY]), xp.asarray(packed[HEAD_LOG_PROBS_KEY])
+    return trained & invalid_support(xp, packed[HEAD_IDS_KEY], packed[HEAD_LOG_PROBS_KEY],
+                                     vocab_size, allow_zero=True)
+
+
+def invalid_support(xp, ids, log_probs, vocab_size: int | None, *, allow_zero: bool):
+    """Positions with no finite mass, a missing score or an out-of-vocabulary index. A sampler
+    head can give a named id zero mass. Reverse KL needs positive mass on every named id."""
+    ids, log_probs = xp.asarray(ids), xp.asarray(log_probs)
     finite_mass = (ids >= 0) & xp.isfinite(log_probs)
-    nonfinite_entry = (ids >= 0) & ~xp.isfinite(log_probs) & ~xp.isneginf(log_probs)
+    nonfinite_entry = (ids >= 0) & ~xp.isfinite(log_probs)
+    if allow_zero:
+        nonfinite_entry &= ~xp.isneginf(log_probs)
     invalid = ~xp.any(finite_mass, axis=-1) | xp.any(nonfinite_entry, axis=-1)
     if vocab_size is not None:
         invalid = invalid | xp.any(ids >= vocab_size, axis=-1)
-    return trained & invalid
+    return invalid
 
 
 def centered_heads_schema(packed: Mapping[str, object], *, require_columns: bool = True) -> bool:

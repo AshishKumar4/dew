@@ -1384,6 +1384,7 @@ def mode_rollout(args) -> dict:
     Both ranks also reject an invalid input from one peer. A rendezvous after
     sampling proves both ranks returned before the update runs.
     """
+    from dew.batch import VALID_ROWS
     from dew.objectives.rl import GRPOObjective, RolloutScheduler
     from dew.sampling import Sampling, generate
 
@@ -1398,8 +1399,9 @@ def mode_rollout(args) -> dict:
     eos = int(np.asarray(greedy.tokens)[0, 4])
     sampling = Sampling(temperature=0, eos_token_ids=eos, pad_token_id=12)
     objective = GRPOObjective(model, seq_len=7, variables=params)
+    records = []
     rollout = RolloutScheduler.sampled(objective, lambda text, record: float(len(text)),
-                                       groups=2, max_new_tokens=4, sampling=sampling)
+                                       groups=2, max_new_tokens=4, sampling=sampling, log=records.append)
     trainer = Trainer(objective, optax.sgd(0.01), key=jax.random.key(5),
                       mesh=MeshSpec(fsdp=args.fsdp_size),
                       advanced=dataclasses.replace(SHARDED, rollout=rollout))
@@ -1435,9 +1437,14 @@ def mode_rollout(args) -> dict:
     single = None
     if processes == 1:
         single = rolled
-    data = Loader(train=lambda partition: iter([local]), val=None, records=rows * processes,
+    # Leave one partly filled share and one entirely filled out with repeats. Both enter the same
+    # generation program. Only real prompts supply groups to the update.
+    valid = rank * rows + np.arange(rows) < len(batch["prompt"]) // 2 - 1
+    tail = {**local, VALID_ROWS: valid}
+    data = Loader(train=lambda partition: iter([tail]), val=None, records=rows * processes,
                    batch=rows * processes)
     final = trainer.fit(data, steps=1, log_every=1, checkpoint_every=None)
+    assert records[-1].groups == int(valid.sum())
     dump_params(args.out.with_suffix(".npz"), final.variables["params"])
     return {
         "process_count": processes,

@@ -2046,9 +2046,18 @@ class Objective(ABC, Generic[Loss, Effects]):
         if self.inputs is not None:
             self.inputs.bounded(batch)
 
+    @property
+    def clocked_admission(self) -> Callable[[Batch, jax.Array], jax.Array] | None:
+        """A batch check that depends on the committed update count. Its presence is known before
+        tracing so a split step can restore its admission program directly."""
+        return None
+
     def admit_at(self, batch: Batch, updates: jax.Array, prior: jax.Array | None = None) -> jax.Array | None:
         """Combine the post-transform verdict with any constraint on the committed clock."""
-        return prior
+        if (check := self.clocked_admission) is None:
+            return prior
+        valid = check(batch, updates)
+        return valid if prior is None else prior & valid
 
     def admit_shapes(self, batch: Batch) -> None:
         """Refuse post-`DeviceStep` abstract shapes (`check_inputs`, row 18751)."""

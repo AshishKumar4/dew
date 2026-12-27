@@ -65,15 +65,15 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
     np.testing.assert_array_equal(np.asarray(loaded.model.apply(loaded.variables, ids)),
                                   np.asarray(looped.model.apply(looped.variables, ids)))
 
+    from test_contracts_loops import assert_distilled_logits
     from test_rl_methods import varying
 
+    from dew.nn.progress import END
     from dew.objectives.rl import GRPOObjective, pack
 
     batch = pack(varying(0), width=9, rows=2)
     objective = GRPOObjective(loaded, 8, oprd_lambda=0.1, oprd_top_k=4)
-    _, top, teacher = objective.proximal_and_oprd(loaded.variables, loaded.variables, batch)
-    live = top[..., 0] >= 0
-    assert np.count_nonzero(live) == 4 and np.isfinite(np.asarray(teacher)[live]).all()
+    assert_distilled_logits(objective, objective, loaded.variables, loaded.variables, batch, END)
 
     for served in (jnp.float32, jnp.bfloat16):
         pushed = _published(looped, looped.variables, jnp.dtype(served)).export()
