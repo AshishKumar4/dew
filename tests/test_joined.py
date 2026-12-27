@@ -157,28 +157,29 @@ def test_joined_projections_whose_biases_round_differently_are_each_its_own_call
 
 @pytest.mark.parametrize("biased", [True, False], ids=["join", "chain"])
 def test_an_eager_mlps_declined_products_leave_its_host_matrix_for_the_selected_read(monkeypatch, biased):
-    """A dropped-out MLP tries a join. The biasless one also tries a recipe chain first."""
+    """A gated MLP tries a join. An ungated MLP probes its recipe chain before calling Dense."""
     from dew.distributed.placement import Layout
     from dew.nn.mlp import GatedMLP
 
-    model = GatedMLP(256, 128, dtype=jnp.bfloat16, use_bias=biased, dropout_rate=0.1 if biased else 0.)
+    model = GatedMLP(256, 128, activation="swiglu" if biased else "gelu", dtype=jnp.bfloat16,
+                     use_bias=biased, dropout_rate=0.1 if biased else 0.)
     rows = jax.random.normal(jax.random.key(650), (2, 16, 128), jnp.float32)
     params = nn.unbox(model.init(jax.random.key(651), rows))
-    layout = Layout(host_parameters=("params/gate_proj/kernel",))
+    matrix = "gate_proj" if biased else "up_proj"
+    layout = Layout(host_parameters=(f"params/{matrix}/kernel",))
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
     hosted = jax.device_put(params, layout.offloaded(mesh, params))
-    gate = hosted["params"]["gate_proj"]["kernel"]
+    source = hosted["params"][matrix]["kernel"]
     transfers, put = [], jax.device_put
 
     def transferring(value, *args, **kwargs):
-        if value is gate:
+        if value is source:
             transfers.append(value)
         return put(value, *args, **kwargs)
 
-    with generation.chosen(gated_mlp="apart"):
-        expected = model.apply(params, rows)
-        monkeypatch.setattr(jax, "device_put", transferring)
-        actual = model.apply(hosted, rows)
+    expected = model.apply(params, rows)
+    monkeypatch.setattr(jax, "device_put", transferring)
+    actual = model.apply(hosted, rows)
     np.testing.assert_array_equal(actual, expected)
     assert len(transfers) == 1
 
