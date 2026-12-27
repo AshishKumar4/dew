@@ -607,35 +607,32 @@ ref_pr = jax.grad(lambda p, q0, q1: jnp.sum(
     (0, 1, 2))(a2, c2, b2)
 ref_bmm = jax.lax.dot_general(a3.astype(jnp.float32), b3.astype(jnp.float32), (((2,), (1,)), ((0,), (0,))))
 with jax.set_mesh(m2):
-    c2_m2 = put(cot2, m2, "fsdp", "fsdp")
-    c2_rep = put(cot2, m2)
+    c2_m2 = put(cot2, m2)
     cp0_m2, cp1_m2 = put(cot_p0, m2), put(cot_p1, m2)
     rev_out = jax.jit(fgemm)(put(a2, m2, None, ("fsdp", "tp")), put(b2, m2, ("tp", "fsdp"), None))
     ft_out = jax.jit(fgemm)(put(a2, m2, "fsdp", "tp"), put(b2, m2, "tp", "fsdp"))
-    ft_g = jax.jit(fgrad)(put(a2, m2, "fsdp", "tp"), put(b2, m2, "tp", "fsdp"), put(cot2, m2, "fsdp", "fsdp"))
+    ft_g = jax.jit(fgrad)(put(a2, m2, "fsdp", "tp"), put(b2, m2, "tp", "fsdp"), c2_m2)
     b_rev = jax.jit(fbatched)(put(a3, m2, ("fsdp", "tp"), None, None),
                               put(b3, m2, ("tp", "fsdp"), None, None))
     red_g = jax.jit(fred)(put(a2, m2, "fsdp", None), put(b2, m2, "fsdp", None),
-                          put(dead2, m2, "fsdp", None), put(cot2, m2, "fsdp", None))
-    rep_g = jax.jit(fred)(put(a2, m2), put(b2, m2, "fsdp", None), put(dead2, m2, "fsdp", None), c2_rep)
+                          put(dead2, m2, "fsdp", None), c2_m2)
+    rep_g = jax.jit(fred)(put(a2, m2), put(b2, m2, "fsdp", None), put(dead2, m2, "fsdp", None), c2_m2)
     lp_g = jax.jit(fled_paired)(put(a2, m2, "fsdp", None), put(b2, m2, None, "fsdp"), put(c2, m2),
-                                put(cot_p0, m2, None, "fsdp"), cp1_m2)
+                                cp0_m2, cp1_m2)
     lr_g = jax.jit(fled_paired)(put(a2, m2, "fsdp", None), put(c2, m2), put(b2, m2, None, "fsdp"),
-                                cp0_m2, put(cot_p1, m2, None, "fsdp"))
+                                cp0_m2, cp1_m2)
     lp_ops = lowered.operations(jax.jit(fled_paired).lower(
-        put(a2, m2, "fsdp", None), put(b2, m2, None, "fsdp"), put(c2, m2),
-        put(cot_p0, m2, None, "fsdp"), cp1_m2))
+        put(a2, m2, "fsdp", None), put(b2, m2, None, "fsdp"), put(c2, m2), cp0_m2, cp1_m2))
     lr_ops = lowered.operations(jax.jit(fled_paired).lower(
-        put(a2, m2, "fsdp", None), put(c2, m2), put(b2, m2, None, "fsdp"),
-        cp0_m2, put(cot_p1, m2, None, "fsdp")))
+        put(a2, m2, "fsdp", None), put(c2, m2), put(b2, m2, None, "fsdp"), cp0_m2, cp1_m2))
 with jax.set_mesh(df):
     df_g = jax.jit(lambda p, q, d, ct: fred(p, q, d, ct, False))(
         put(a2, df, ("data", "fsdp"), None), put(b2, df, "fsdp", None),
-        put(dead2, df, "fsdp", None), put(cot2, df, ("data", "fsdp"), None))
+        put(dead2, df, "fsdp", None), put(cot2, df))
 with jax.set_mesh(tp):
     b_one = jax.jit(fbatched)(put(a3, tp, "tp", None, None), put(b3, tp))
     free_out = jax.jit(fgemm)(put(a2, tp, "tp", None), put(b2, tp, None, "tp"))
-    free_g = jax.jit(fgrad)(put(a2, tp, "tp", None), put(b2, tp, None, "tp"), put(cot2, tp, "tp", "tp"))
+    free_g = jax.jit(fgrad)(put(a2, tp, "tp", None), put(b2, tp, None, "tp"), put(cot2, tp))
 err = lambda x, y: float(np.max(np.abs(np.asarray(x, np.float32) - np.asarray(y, np.float32))))
 print(json.dumps({
     "errs": {
@@ -739,28 +736,28 @@ r3s = G(lambda p, w: jnp.sum(rd(F(p), F(w), gs_s) * cot2), (0, 1))(a2, bank)
 r4 = G(lambda pb, q: jnp.sum(jax.vmap(lambda p: F(p) @ F(q))(pb) * cot_b), (0, 1))(a_bat, b2)
 with jax.set_mesh(m3):
     pa3 = put(a2, m3, "fsdp", None)
-    g1 = J(G(f1_fn, (0, 1, 2)))(pa3, put(b2, m3, "tp", "fsdp"), put(c2, m3, "sp", "fsdp"),
-                                put(cot_p0, m3, None, "fsdp"), put(cot_p1, m3, None, "fsdp"))
+    cp0_m3, cp1_m3 = put(cot_p0, m3), put(cot_p1, m3)
+    g1 = J(G(f1_fn, (0, 1, 2)))(pa3, put(b2, m3, "tp", "fsdp"), put(c2, m3, "sp", "fsdp"), cp0_m3, cp1_m3)
     g1s = J(G(f1_sc, 0))(pa3, put(bank, m3, None, "tp", "fsdp"),
-                         put(bank2, m3, None, "sp", "fsdp"), put(gs, m3), put(perm, m3),
-                         put(cot_p0, m3, None, "fsdp"), put(cot_p1, m3, None, "fsdp"))
+                         put(bank2, m3, None, "sp", "fsdp"), put(gs, m3), put(perm, m3), cp0_m3, cp1_m3)
 with jax.set_mesh(m2):
+    c_m2 = put(cot2, m2)
     g3c = J(G(lambda p, w, s, ct: f3_lhs(p, w, s, ct, P(("tp", "fsdp"), None)), (0, 1)))(
         put(a2, m2, ("tp", "fsdp"), None), put(bank, m2, None, None, ("tp", "fsdp")),
-        put(gs, m2), put(cot2, m2, None, ("tp", "fsdp")))
+        put(gs, m2), c_m2)
     g3tp = J(G(lambda p, w, s, ct: f3_bank(p, w, s, ct, P(None, "fsdp", "tp")), (0, 1)))(
         put(a2, m2, "fsdp", None), put(bank, m2, None, "fsdp", "tp"),
-        put(gs_s, m2), put(cot2, m2, "fsdp", "tp"))
+        put(gs_s, m2), c_m2)
 with jax.set_mesh(m1):
     pa1, pb1 = put(a2, m1, "fsdp", None), put(bank, m1, None, "fsdp", None)
-    c_col, c_row, c_rep = put(cot2, m1, None, "fsdp"), put(cot2, m1, "fsdp", None), put(cot2, m1)
-    g2 = J(G(f2_fn, (0, 1)))(pa1, put(b2, m1, None, "fsdp"), c_col)
-    g3b = J(G(f3_bank, (0, 1)))(pa1, pb1, put(gs, m1), c_row)
-    g3bs = J(G(f3_bank, (0, 1)))(pa1, pb1, put(gs_s, m1, "fsdp"), c_row)
-    f3b_ops = lowered.operations(J(G(f3_bank, (0, 1))).lower(pa1, pb1, put(gs_s, m1, "fsdp"), c_row))
-    g3l = J(G(f3_lhs, (0, 1)))(pa1, put(bank, m1, None, None, "fsdp"), put(gs_s, m1, "fsdp"), c_col)
+    c_m1 = put(cot2, m1)
+    g2 = J(G(f2_fn, (0, 1)))(pa1, put(b2, m1, None, "fsdp"), c_m1)
+    g3b = J(G(f3_bank, (0, 1)))(pa1, pb1, put(gs, m1), c_m1)
+    g3bs = J(G(f3_bank, (0, 1)))(pa1, pb1, put(gs_s, m1, "fsdp"), c_m1)
+    f3b_ops = lowered.operations(J(G(f3_bank, (0, 1))).lower(pa1, pb1, put(gs_s, m1, "fsdp"), c_m1))
+    g3l = J(G(f3_lhs, (0, 1)))(pa1, put(bank, m1, None, None, "fsdp"), put(gs_s, m1, "fsdp"), c_m1)
     pbat, pq = put(a_bat, m1, None, "fsdp", None), put(b2, m1, None, "fsdp")
-    cb1 = put(cot_b, m1, None, None, "fsdp")
+    cb1 = put(cot_b, m1)
     g4 = J(G(f4_vmap, (0, 1)))(pbat, pq, cb1)
     vmap_ops = lowered.operations(J(G(f4_vmap, (0, 1))).lower(pbat, pq, cb1))
 print(json.dumps({

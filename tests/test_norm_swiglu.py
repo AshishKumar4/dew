@@ -1491,7 +1491,7 @@ def _assert_dynamic_eps_sandwich_and_sharded(x, w, proj_w, eps):
     """Verify dynamic epsilon on sandwich norms, rank-3 activations, and sequence-broadcast sharding."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
-    from dew.nn.kernels import projections
+    from dew.nn.kernels import lowered, projections
 
     def _rank_act(z):
         return z * 2.0 if z.ndim == 3 else z * 3.0

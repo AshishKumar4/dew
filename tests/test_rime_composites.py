@@ -999,7 +999,7 @@ def test_a_named_fused_epilogue_runs_inside_rimes_gemm():
             return None
         stated = ir.DictAttr(operation.attributes["composite_attributes"])
         attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
-        return str(attrs["epilogue_program"]) if "epilogue_program" in attrs else ""
+        return str(attrs["hook"]) if "hook" in attrs else ""
 
     programs = reached_operations(lowered, epilogue_attr)
     assert len(programs) == 1 and programs[0], programs
@@ -1999,6 +1999,11 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
         traced_blocks_lowered = jax.jit(
             lambda a, b, bl: projections.nvfp4_projection(a, b, bl, out_dtype=jnp.bfloat16)
         ).lower(x, w, blocks)
+        closed_traced = jax.jit(
+            lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
+        ).trace(x, w)
+    assert closed_traced is not None
+    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
         closed_blocks_lowered = jax.jit(
             lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
         ).lower(x, w)
