@@ -39,7 +39,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Formats read and written. [871, 2548, 2534, 2535, 13744, 20622]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
-- The suite's wall. [5478, 15245, 15248, 15253, 15254, 20661]
+- The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
@@ -75,9 +75,9 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239, 20633]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20645]
+- One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - algebra.md and the engine agree. [20618]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - Dory: the release qualified and its tests' oracles. [638]
