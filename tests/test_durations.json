@@ -11592,43 +11592,43 @@ null,
 "tests/test_cpu_only_jax.py::test_a_runs_setup_installs_the_cuda_build_the_user_mode_driver_runs[a-570-under-nvidias-cuda-compat]": [
 1.042,
 null,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_cpu_only_jax.py::test_a_runs_setup_installs_the_cuda_build_the_user_mode_driver_runs[a-580-driver-runs-cuda-13-itself]": [
 1.098,
 null,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_cpu_only_jax.py::test_a_runs_setup_installs_the_cuda_build_the_user_mode_driver_runs[a-cuda-no-build-runs-on]": [
 1.118,
 1.054,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_cpu_only_jax.py::test_a_runs_setup_installs_the_cuda_build_the_user_mode_driver_runs[an-installed-build-that-runs]": [
 1.075,
 null,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_cpu_only_jax.py::test_a_runs_setup_installs_the_cuda_build_the_user_mode_driver_runs[the-least-sm-of-the-gpus]": [
 1.099,
 null,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_cpu_only_jax.py::test_a_runs_setup_installs_the_cuda_build_the_user_mode_driver_runs[the-same-570-without-it]": [
 1.07,
 null,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_cpu_only_jax.py::test_the_installer_touches_only_environments_with_native_wheels": [
 0.032,
 null,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_cross_attention.py::test_a_bundle_of_a_cross_attending_model_is_its_sources_carrying_it": [
@@ -26746,25 +26746,25 @@ null,
 "tests/test_interop.py::test_public_parameter_storage_is_independent_of_compute_and_roundtrips[diffusion-gemma-workflow]": [
 2.301,
 1.513,
-1910308864,
+748572672,
 "task"
 ],
 "tests/test_interop.py::test_public_parameter_storage_is_independent_of_compute_and_roundtrips[gemma-4-audio-tiny]": [
 13.258,
 30.778,
-1910308864,
+748572672,
 "task"
 ],
 "tests/test_interop.py::test_public_parameter_storage_is_independent_of_compute_and_roundtrips[gemma4-tiny-mm]": [
 2.387,
 2.761,
-1910308864,
+748572672,
 "task"
 ],
 "tests/test_interop.py::test_public_parameter_storage_is_independent_of_compute_and_roundtrips[llama-tiny]": [
 3.651,
 5.933,
-1910308864,
+748572672,
 "task"
 ],
 "tests/test_interop_p1.py::test_single_file_loads_without_weights_across_storage_dtypes_and_borrowed_shards": [
@@ -27386,109 +27386,109 @@ null,
 "tests/test_kernel_choices.py::test_a_call_on_a_gpu_the_process_runs_on_reads_its_generation_whatever_the_default": [
 0.003,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gemm": [
 0.003,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_a_call_on_xlas_gpu_where_rimes_plugin_is_the_default_reads_its_gpus_generation": [
 0.003,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_a_kernels_price_states_the_compiler_its_branch_lowers_for": [
 0.004,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kernel_languages": [
 0.003,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_a_routes_decision_builds_what_its_kernels_build_once_a_call_once": [
 0.004,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call": [
 0.004,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_an_assumption_that_rimes_plugin_compiles_lowers_none_of_xlas_kernel_languages": [
 0.003,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_an_ops_bound_call_is_stated_by_its_choice_whatever_its_declared_cells_hold": [
 0.016,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt": [
 0.496,
 3.067,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_compiled_with_ambient_pass_keys_and_compiled_passes": [
 0.194,
 0.453,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_explicit_contraction_alignment_numerics": [
 5.578,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_explicit_reduced_paired_prologue_grouped_and_vmap_numerics": [
 6.44,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_explicit_tp_xla_passthrough_and_gemm_t": [
 0.31,
 3.342,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_only_the_retained_selector_decisions_reach_the_diagnostics": [
 0.004,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_the_kernels_type_names_every_choice_with_exactly_its_kernels": [
 1.833,
 null,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xla_flags": [
 0.196,
 2.187,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_choices.py::test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps": [
 0.234,
 1.537,
-584327168,
+932364288,
 "task"
 ],
 "tests/test_kernel_compile_registers.py::test_a_blackwell_kernels_tensor_memory_past_a_block_is_recorded_as_its_typed_need": [
@@ -27590,49 +27590,49 @@ null,
 "tests/test_kernel_configs.py::test_a_build_pinned_to_a_kind_loads_on_no_list_mixing_kinds_in_either_order": [
 0.076,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_build_stating_its_gpus_kind_derives_from_that_parts_facts_and_loads_on_that_kind_alone": [
 0.06,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem[tpu7x]": [
 5.742,
 6.844,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem[v5e]": [
 11.638,
 12.08,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem[v5p]": [
 3.831,
 6.022,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem[v6e]": [
 10.332,
 9.349,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_compile_that_ends_as_the_watchdog_reads_its_program_is_never_named": [
 0.301,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every_kernel_xla_compiles": [
 0.323,
 1.205,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_gpu_of_either_client_states_the_least_limit_a_builds_programs_need": [
@@ -27644,91 +27644,91 @@ null,
 "tests/test_kernel_configs.py::test_a_launch_clips_its_blocks_to_the_operands": [
 0.005,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed": [
 0.104,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_price_is_keyed_by_the_environment_variables_dew_reads_alone": [
 0.042,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_price_traced_held_by_stage_keys_the_stage_local_sites": [
 0.044,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_program_past_its_devices_memory_is_refused_as_such_in_a_process_of_another_platforms": [
 0.912,
 3.477,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_program_that_launches_no_triton_kernel_gives_no_evidence[sm80]": [
 0.042,
 0.199,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_programs_lowering_over_a_hosts_own_gpus_derives_for_its_kind_and_admits_its_own_kernels": [
 0.032,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_trace_finds_each_of_the_rules_launches[dew.nn.kernels.fla_gdn]": [
 0.379,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_trace_finds_each_of_the_rules_launches[dew.nn.kernels.fla_kda]": [
 0.374,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_trace_held_by_its_state_is_held_in_any_recordings_scope": [
 6.589,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_vmapped_triton_pullback_reuses_the_vendors_tuning_for_shared_keys": [
 1.45,
 4.555,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_a_watchdog_line_a_handler_holds_holds_no_compile": [
 0.072,
 null,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_each_triton_call_needs_a_launch_of_its_own": [
 0.039,
 0.159,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block[sm120-part1]": [
 1.294,
 23.012,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block[sm120-part2]": [
 0.928,
 42.267,
-1247821824,
+868065280,
 "task"
 ],
 "tests/test_kernel_configs.py::test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block[sm120-part3]": [
@@ -29708,103 +29708,103 @@ null,
 "tests/test_launch.py::test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_starts": [
 6.353,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_launch_on_a_gpu_host_starts_one_process_that_drives_every_gpu": [
 1.708,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_launch_on_rimes_gpu_platform_places_a_process_on_each_gpu": [
 1.983,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks": [
 3.374,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_line_holding_a_readers_pid_and_xlas_stuck_warning_asks_every_rank": [
 1.067,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_local_pools_coordinator_port_is_held_until_its_coordinator_binds_it": [
 0.014,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_ranks_lines_reach_the_launch_while_the_rank_runs": [
 1.478,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_signalled_launch_stops_its_pool_and_reports_the_signal[15]": [
 1.628,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_signalled_launch_stops_its_pool_and_reports_the_signal[1]": [
 1.664,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_signalled_launch_stops_its_pool_and_reports_the_signal[2]": [
 1.662,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_allocation_kept_off_gpus_starts_its_tasks_with_srun": [
 1.452,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus": [
 1.352,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_step_of_a_task_a_gpu_each_bound_to_its_own_runs_in_place": [
 1.219,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_step_of_one_task_a_node_runs_in_place_and_joins_with_every_gpu": [
 1.289,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_a_tpu_ranks_stacks_are_asked_for_over_its_workers_gcloud_ssh": [
 1.121,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_an_allocation_stating_one_task_a_node_starts_it_with_the_nodes_cpus": [
 2.895,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_launch.py::test_dew_and_its_launcher_import_where_the_platform_has_no_posix_only_signals": [
 1.422,
 null,
-587907072,
+748572672,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_deeper_decoder_holds_no_more_unreduced_gradients_than_the_one_layer_in_flight[mamba3-no copies]": [
@@ -30853,145 +30853,145 @@ null,
 "tests/test_live_buffers.py::test_a_cublas_call_an_inlined_composite_made_is_its_dots_whatever_the_composite_states": [
 0.004,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states": [
 0.007,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_kernels_in_place_and_stated_buffers_scale_with_the_rows_or_are_fixed": [
 1.248,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_launchs_stated_output_it_updates_in_place_is_what_it_states": [
 0.007,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_lone_output_a_launch_updates_in_place_is_the_fill_it_updates": [
 0.004,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_loops_condition_reads_its_state_as_its_body_does": [
 0.004,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serialization_does": [
 0.099,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_product_fused_after_partitioning_states_its_work_and_its_output_axes": [
 0.033,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_residual_states_the_named_values_its_readers_make_inside_their_fusions": [
 0.363,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_states": [
 0.532,
 0.332,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_assignment_does": [
 0.068,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_scans_stack_is_named_by_its_row_whichever_fusion_holds_the_precision_anchor_over_it[sm80]": [
 1.466,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_scans_stack_is_named_by_its_row_whichever_fusion_holds_the_precision_anchor_over_it[sm90]": [
 0.627,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_scans_stack_of_the_batchs_rows_scales_with_them": [
 0.17,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_steps_fit_places_each_of_its_outputs_in_a_granule_of_its_own": [
 0.324,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_a_value_named_past_a_nested_fusions_result_is_kept_inside": [
 0.008,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_an_assignment_of_no_buffer_states_no_live_set": [
 0.012,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_each_result_of_an_op_of_several_is_named_by_its_own_names": [
 0.031,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_buffers.py::test_routed_rows_sorted_and_summed_on_a_gpu_scale_with_the_rows": [
 0.492,
 null,
-1253761024,
+748572672,
 "task"
 ],
 "tests/test_live_gateway.py::test_a_kernel_deleted_while_it_restarts_or_after_its_relaunch_failed_leaves_no_connection_file[fail]": [
 3.309,
 null,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_live_gateway.py::test_a_kernel_deleted_while_it_restarts_or_after_its_relaunch_failed_leaves_no_connection_file[hang]": [
 7.593,
 7.783,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_live_gateway.py::test_a_kernel_deleted_while_it_restarts_or_after_its_relaunch_failed_leaves_no_connection_file[slow-stop]": [
 5.356,
 null,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_live_gateway.py::test_a_kernel_deleted_while_it_restarts_or_after_its_relaunch_failed_leaves_no_connection_file[slow]": [
 5.853,
 5.434,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_live_gateway.py::test_a_kernel_whose_restarts_failed_leaves_no_connection_file": [
 4.89,
 null,
-318881792,
+525828096,
 "task"
 ],
 "tests/test_llama4.py::test_a_windowed_kind_tunes_its_temperature_as_written": [
@@ -49283,7 +49283,7 @@ null,
 "tests/test_sandbox.py::test_parent_death_kills_the_worker": [
 4.837,
 null,
-503169024,
+932364288,
 "task"
 ],
 "tests/test_saved_models.py::test_a_dreamer_run_exports_its_world_model_and_agent_whole": [
