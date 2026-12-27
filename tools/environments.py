@@ -83,11 +83,12 @@ def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Pa
             # Each uv call names its interpreter, so no UV_PYTHON or environment of the caller's is used.
             subprocess.run(["uv", "venv", "-q", "--python", python, str(venv)], check=True)
             subprocess.run(install(executable), cwd=cwd, check=True)
+            (venv / "complete").touch()
+        [packages] = venv.glob("lib/python*/site-packages")
+        if not (holds := packages / "environment_used.pth").is_file():  # A new one, or one built before any held.
             used = venv.parent / f"{venv.name}.used"
             used.touch()
-            [packages] = venv.glob("lib/python*/site-packages")
-            (packages / "environment_used.pth").write_text(HOLDS.format(used=str(used)))
-            (venv / "complete").touch()
+            holds.write_text(HOLDS.format(used=str(used)))
     return executable
 
 
