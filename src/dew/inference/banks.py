@@ -233,9 +233,16 @@ class CheckpointBanks(LayerBanks):
               layout: Layout | None = None) -> Variables:
         """`LayerBanks.place`, every entry and bank of the load read through one reader of the run, so the
         checkpoint's metadata is read once a load, not once a layer."""
+        from dew.interop.weights import for_products
+        from dew.nn.sharding import boxed
+        from dew.quantization import bank_axes
+
         with self._reader() as checkpoints:
-            return _stored(self, model, mesh, layout, functools.partial(self._restored, checkpoints),
-                           functools.partial(self._bank, checkpoints))
+            axes = bank_axes(checkpoints.boxed_axes(self.step), self.shapes())
+            with boxed(axes):
+                values = _stored(self, model, mesh, layout, functools.partial(self._restored, checkpoints),
+                                 functools.partial(self._bank, checkpoints))
+        return for_products(model, values)
 
     def _reader(self) -> Checkpoints:
         from dew.checkpoints import Checkpoints
@@ -994,7 +1001,7 @@ def _bank_plan(model: BankedStacks, source: LayerBanks, mesh: MeshSpec | Mesh | 
     device_mesh = resolve_mesh(DefaultMesh() if mesh is None else mesh)
     chosen = DefaultLayout() if layout is None else layout
     placement = chosen.offloaded(device_mesh, shapes)
-    chosen.check(shapes["params"], placement["params"], device_mesh)
+    chosen.check(shapes, placement, device_mesh)
     entries = entry_tree(placement, sites)
     outside = [jax.tree_util.keystr(path) for path, sharding in
                jax.tree_util.tree_flatten_with_path(entries)[0] if sharding.memory_kind == "pinned_host"]

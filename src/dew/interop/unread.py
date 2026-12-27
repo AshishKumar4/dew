@@ -285,6 +285,14 @@ class Unread:
                                       _Operator(np.greater_equal))
 
 
+class Ranged(Unread):
+    """A source header whose values the codec may read for an exact packing decision."""
+
+    def __init__(self, shape: Collection[int], dtype: DTypeLike, read: Callable[[], np.ndarray]):
+        super().__init__(shape, dtype)
+        self.read = read
+
+
 type Stored = np.ndarray | Unread
 """A stored tensor as a reader holds it: its values, or, of a load without its weights, its shape and
 dtype alone (`Unread`), each going through the reader's NumPy."""

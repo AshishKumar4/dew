@@ -740,9 +740,10 @@ class Decide(SavedRunTask, InItsForm):
         from dew.inference.tasks import cache_sized, saved_model
 
         directory, record, step = run.directory, run.record, run.step
-        variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype, on_host=on_host)
         averaged = run.averaged(ema)
         backbone = cache_sized(saved_model(record, dtype).build(), max_seq_len)
+        variables = run.for_model(backbone, ema=ema, mesh=mesh, layout=layout,
+                                  param_dtype=param_dtype, on_host=on_host)
         task = cls._recorded(directory, record, backbone, variables, Weights(step, averaged), dtype)
         task = replace(task, variables=_served(task.model, task.variables))
         saved = _calibrated(directory, Weights(step, averaged))

@@ -1055,8 +1055,13 @@ class RunConfig:
         params = self.trainer.precision.dtypes.params
         stored = (self.source.param_dtype if self.source.param_dtype is not None
                   else AUTO if frozen and jax.numpy.dtype(params) == jax.numpy.float32 else params)
-        return {**self.source.keywords(), **self.trainer.source_placement(frozen=frozen),
-                "param_dtype": stored}
+        placement = self.trainer.source_placement(frozen=frozen)
+        build = self.source.keywords()
+        if self.source.packed_weights and placement.get("weights") is False:
+            owner = None if self.objective is None else self.objective.bound.func
+            objective = owner if isinstance(owner, type) and issubclass(owner, Objective) else Objective
+            build["packed_weights"] = self.trainer.source_layout(objective)
+        return {**build, **placement, "param_dtype": stored}
 
     def built_fresh(self) -> None:
         """Refuse `source` in a run whose model is built from `model`, loading no source: what it says

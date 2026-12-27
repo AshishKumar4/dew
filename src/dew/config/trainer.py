@@ -547,6 +547,20 @@ class TrainerConfig:
                            faults=self.checkpoint_faults, wait=self.checkpoint_wait,
                            codec=codec_for(self.checkpoint_codec))
 
+    def source_layout(self, objective):
+        """The selected step's recorded model tree, including frozen banks, as shapes alone."""
+        from dew.batch import part
+        from dew.interop.source_options import PackedLayout
+
+        if self.resume != "never" and self.name is not None:
+            with self._reading(self.name) as read:
+                if (step := read.selected.step) is not None:
+                    stored = read.checkpoints.stored(step)
+                    model = objective.model_tree(stored["variables"])
+                    name = objective._recorded_part
+                    return PackedLayout(model if name is None else part(model, name))
+        return PackedLayout() if SOURCE_SHAPES.get() else True
+
     def source_placement(self, *, frozen: bool) -> SourcePlacement:
         """Where a run that starts from a source (`Pretrained.load`) reads it: the load's keywords,
         `frozen` where the run keeps the source as it is (an adapter trained over it). Preparing an

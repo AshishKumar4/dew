@@ -148,7 +148,7 @@ def _e8m0_bytes(stored: Stored, codes: Stored | None = None) -> Stored | None:
     reads no values takes a float scale to be one."""
     if stored.dtype in _E8M0_DTYPES:
         return _bytes(stored, _E8M0_DTYPES)
-    scales = _block_scales(stored)
+    scales = _block_scales(stored.read() if isinstance(stored, unread.Ranged) else stored)
     if not unread.valued(scales):
         return Unread(scales.shape, np.uint8)
     words = scales.view(np.uint32)
@@ -156,11 +156,15 @@ def _e8m0_bytes(stored: Stored, codes: Stored | None = None) -> Stored | None:
     exact = e8m0_scales(exponents).view(np.uint32) == words
     if exact.all():
         return exponents
-    if codes is not None and unread.valued(codes) and np.all(exact | (words == 0)):
-        # Both signs of E4M3 zero stay zero under the smallest E8M0 scale.
-        zeros = codes.view(np.uint8).reshape(*scales.shape, GROUP)[~exact]
-        if not (zeros & 0x7f).any():
-            return exponents
+    if codes is not None and np.all(exact | (words == 0)):
+        # Only zero-scale groups need their codes to decide. Both signs
+        # of E4M3 zero stay zero under the smallest E8M0 scale.
+        if isinstance(codes, unread.Ranged):
+            codes = codes.read()
+        if unread.valued(codes):
+            zeros = codes.view(np.uint8).reshape(*scales.shape, GROUP)[~exact]
+            if not (zeros & 0x7f).any():
+                return exponents
     return None
 
 
@@ -390,6 +394,8 @@ class PackedWeight:
     rows: DecodedRows
     requires_stack: bool = False
     """An individual projection served in this format only as a member of a routed expert bank."""
+    unread_scales: bool = False
+    """Packing depends on values the header has not determined."""
 
 
 def _paired_bank(pairs: Stored, scales: Stored, scale: Stored, *, signed_zeros: bool) -> PackedBank:
@@ -423,7 +429,8 @@ def _mxfp8_bank(codes: Stored, exponents: Stored) -> PackedBank:
                           jax.ShapeDtypeStruct(scales.shape, scales.dtype))
 
 
-def _mxfp8_weight(name: str, codes: Stored, exponents: Stored, rows: DecodedRows) -> PackedWeight:
+def _mxfp8_weight(name: str, codes: Stored, exponents: Stored, rows: DecodedRows, *,
+                  unread_scales: bool = False) -> PackedWeight:
     """An MXFP8 weight stored `[..., out, in]` float8_e4m3fn under `[..., out, in / 32]` E8M0 bytes, decoded
     by `rows`, as `formats.MxFp8Bank` holds it: K-major, its planes the stored tensors (`_mxfp8_bank`)."""
     if (codes.dtype != ml_dtypes.float8_e4m3fn or codes.shape[-1] % GROUP
@@ -431,7 +438,7 @@ def _mxfp8_weight(name: str, codes: Stored, exponents: Stored, rows: DecodedRows
         raise ValueError(f"{name} is MXFP8, F8_E4M3 values under one exponent per {GROUP}, got {codes.dtype} "
                          f"{codes.shape} under {exponents.shape}")
     return PackedWeight(tuple(codes.shape), partial(_mxfp8_bank, codes, exponents), rows,
-                        requires_stack=codes.ndim == 2)
+                        requires_stack=codes.ndim == 2, unread_scales=unread_scales)
 
 
 @dataclass(frozen=True)
@@ -615,15 +622,9 @@ def _mxfp4_bank(blocks: Stored, scales: Stored, powers: np.ndarray) -> PackedBan
 
 
 def _mxfp4_as_packed(tensors: Mapping[str, Stored], name: str) -> PackedWeight | str:
-    """An MXFP4 expert bank as NVFP4 (`mxfp4_as_nvfp4`, exactly its values), decoding to `[experts, in, out]`
-    (`SourceQuantization.as_packed`); dense where it holds no experts (a 2-D weight's
-    blocks) or its experts' group powers span past one tensor scale's reach (`mxfp4_tensor_powers`); of any
-    depth (gpt-oss's 2880, which `NvFp4.of` holds to whole stages). For a load that reads no values (its
-    headers', `weights=False`), the parts' shapes and dtypes (`jax.ShapeDtypeStruct`), every expert bank
-    taken as packing: it reads no powers, so it holds the tree a load of values holds where each expert's
-    group powers fit one tensor scale, and packs a bank that load decodes dense where they do not (or its
-    scales hold the NaN byte 0xff); its admission (`quantized_loads.refuse_unrounded`) refuses on the same
-    reading (row 20187)."""
+    """An MXFP4 expert bank served as NVFP4 where nonzero groups fit one tensor
+    scale. A header-only load assumes a bank fits unless it asks the source for
+    the powers that decide this (`unread.Ranged`) or resumes a saved layout."""
     blocks, scales = (unread.held(tensors[name + suffix]) for suffix in MXFP4_SUFFIXES)
     if len(blocks.shape) != 4:
         return "it holds no experts"
@@ -643,6 +644,21 @@ def _mxfp4_as_packed(tensors: Mapping[str, Stored], name: str) -> PackedWeight |
                 jax.ShapeDtypeStruct((experts,), np.float32),
             )
 
+        # The exponent plane alone can prove that every subset of
+        # nonzero groups fits. Otherwise the codes decide which powers
+        # count, so a full read decides admission after it sees them.
+        held = scales.read() if isinstance(scales, unread.Ranged) else scales
+        if not unread.valued(held):
+            return PackedWeight(shape, shaped, rows, unread_scales=True)
+        powers = np.asarray(_bytes(held, _E8M0_DTYPES), dtype=np.int32) - 127
+        low, high = E4M3_POWERS
+        if (powers == 128).any():
+            return "a group holds the E8M0 NaN scale"
+        if not ((np.ptp(powers, axis=(1, 2)) <= high - low).all() and (powers >= high - 126).all()):
+            if not isinstance(blocks, unread.Ranged):
+                return PackedWeight(shape, shaped, rows, unread_scales=True)
+            if mxfp4_tensor_powers(blocks.read(), held) is None:
+                return "its experts' group powers span past one tensor scale's reach"
         return PackedWeight(shape, shaped, rows)
     powers = mxfp4_tensor_powers(blocks, scales)
     if powers is None:
@@ -1015,8 +1031,11 @@ def _fp8_as_packed(tensors: Mapping[str, Stored], name: str, *, mxfp8: bool) -> 
     exponents = _e8m0_bytes(scales, codes)
     if exponents is None:
         return "it holds a scale that is no E8M0 power of two"
+    pending = not unread.valued(exponents) and scales.dtype not in _E8M0_DTYPES
+    if isinstance(scales, unread.Ranged):
+        exponents = Unread(exponents.shape, exponents.dtype)
     return _mxfp8_weight(name, codes, exponents, lambda start, stop: dequantize_fp8_blocks(
-        codes[start:stop], scales[start:stop], (1, GROUP)))
+        codes[start:stop], scales[start:stop], (1, GROUP)), unread_scales=pending)
 
 
 _TABLE_SHARD = re.compile(r"\.shard_(\d+)\.weight$")

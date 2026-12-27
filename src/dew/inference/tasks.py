@@ -72,7 +72,7 @@ from dew.batch import (
 from dew.diffusion.block import BlockProcess, CanvasGeneration, refuse_non_denoiser
 from dew.diffusion.discrete import MDLM_STEPS, Confident, DiscreteProcess, Unmask, refuse_causal
 from dew.interop.sources import SourceReference
-from dew.interop.weights import Storage, decoding_storage
+from dew.interop.weights import Storage, decoding_storage, for_products
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.nn.backbones.layer_names import scanned_store, stacked_by_stage
 from dew.nn.host_memory import fetched_with_layers
@@ -612,6 +612,14 @@ class SavedRun:
             placed = None if on_host else self._placed_rows(
                 checkpoints, device_mesh(DefaultMesh() if mesh is None else mesh), layout)
         return self._as_built(objective.model_tree(variables), placed)
+
+    def for_model(self, model: nn.Module, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
+                  layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
+                  on_host: bool = False) -> Variables:
+        """The run's variables in a form the chosen model can multiply without rounding its inputs."""
+        variables = self.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype,
+                                   on_host=on_host)
+        return for_products(model, variables, param_dtype)
 
     def _placed_rows(self, checkpoints: Checkpoints, mesh: Mesh | None, layout: Layout | None
                      ) -> Variables | None:
@@ -2050,7 +2058,8 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
 
         def owned(model: nn.Module, variables: Variables, stacks: Stacking) -> Variables:
             # A run's tree split for training is read whole, as the task holds it.
-            return _whole(staged_owned(model, packed_owned(stored, thaw(variables)), layout=stacks))
+            values = for_products(model, thaw(variables), served)
+            return _whole(staged_owned(model, packed_owned(stored, values), layout=stacks))
 
         # Read once: onto the host at the saved storage, the device copy placed from it where the load
         # places it, read off the run with it, where the served storage narrows a parameter; else straight
