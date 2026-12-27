@@ -314,7 +314,9 @@ def leave_slot(stored, after, some, store):
     """Publish the final memory of each nonempty document that leaves a slot."""
     rows = jnp.arange(stored.shape[0])
     destination = jnp.where(some & (store > 0), store - 1, stored.shape[1])
-    return stored.at[rows, destination].set(after, mode="drop")
+    # Each row addresses at most one slot. Its transpose can read that slot directly
+    # without saving a table-shaped overwrite mask for each chunk.
+    return stored.at[rows, destination].set(after, mode="drop", unique_indices=True)
 
 
 def walk_slots(advance, streams, initial, table, forks, given, entries, turns, held, leaves):
@@ -580,9 +582,10 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
         else:
             entered = some & (load >= 0)
             slot = jnp.where(entered & (load > 0), load - 1, slots)
-            dslots = dslots.at[rows, slot].add(_turned(before, frame, transpose=True), mode="drop")
+            dslots = dslots.at[rows, slot].add(_turned(before, frame, transpose=True), mode="drop",
+                                                unique_indices=True)
             added = jnp.where(entered & (document >= 0), document, slots_entries)
-            dentries = dentries.at[rows, added].set(before, mode="drop")
+            dentries = dentries.at[rows, added].set(before, mode="drop", unique_indices=True)
             before = jnp.where(entered[:, None, None, None], 0.0, before)
         some = some[:, None, None, None]
         return (jnp.where(some, before, dh), dslots, dentries), (jnp.where(some, dh, 0.0), dcorrected)

@@ -584,7 +584,8 @@ def test_a_forked_linear_pullback_keeps_the_selected_state_instead_of_every_slot
 
         with generation.assumed("sm90"):
             saved = saved_residuals(run, fork.query, fork.beta)
-        return sum(aval.size * aval.dtype.itemsize for aval, _ in saved)
+        return sum(aval.size * aval.dtype.itemsize for aval, _ in saved
+                   if isinstance(aval, jax.core.ShapedArray))
 
     assert held_bytes(2 * HELD) == held_bytes(HELD)
 
