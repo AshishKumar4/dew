@@ -1439,6 +1439,12 @@ def test_an_adam_moment_follows_the_axes_of_a_module_named_frozen():
                        if path[-1] == jax.tree_util.DictKey("kernel")]
             assert moments == jax.tree.leaves(weights) * 2
 
+    bank = {"frozen": {"bank": [matrix.value]}}
+    hosted = dataclasses.replace(layout, host_parameters=("frozen/bank",))
+    table = hosted.offloaded(mesh, bank)["frozen"]["bank"][0]
+    assert table.memory_kind == "pinned_host"
+    assert table.shard_shape(matrix.value.shape) == matrix.value.shape
+
 
 @pytest.mark.mesh(devices=5)
 @pytest.mark.parametrize("frozen", [False, True])
