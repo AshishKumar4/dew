@@ -195,13 +195,14 @@ def _forced_xla_product[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | N
 def xla_contracted_dot(
     lhs: jax.Array, rhs: jax.Array, *, dimension_numbers, precision: PrecisionLike = None,
     preferred_element_type: Dtype | None = None, placed: jax.sharding.NamedSharding | None = None,
+    unreduced: frozenset[str] = frozenset(),
 ) -> jax.Array:
     """A dense `dot_general` under `accumulated` and `_forced_xla_product`: aligns Explicit placements
     through `sharding.contracted_placement`, and when Explicit axes split a contracted dimension on both
     operands under forced `grouped_matmul="xla"`, runs the local dot inside `shard_map` with its
     non-manual output placement and emits `jax.lax.psum` outside `rime.xla_passthrough` so post51
     preserves composite identity on the local dot (row 20502)."""
-    from dew.mesh import contracted_placement, summed_over
+    from dew.mesh import contracted_placement, spec_axes, summed_over
 
     from ..sharding import explicit_placement, mapped_part
     from . import selection
@@ -212,8 +213,12 @@ def xla_contracted_dot(
     base_placed = (jax.sharding.NamedSharding(placed.mesh, summed_over(placed.spec, frozenset()))
                    if placed is not None and placed.spec.unreduced else placed)
     out_placed = contracted_placed if contracted_placed is not None else base_placed
-    keep_unreduced = (frozenset(placed.spec.unreduced) & set(summed)
-                      if placed is not None and summed else frozenset())
+    req_unreduced = frozenset(unreduced) | (
+        frozenset(placed.spec.unreduced) if placed is not None else frozenset())
+    keep_unreduced = (
+        (req_unreduced & set(summed)) - spec_axes(out_placed.spec)
+        if out_placed is not None and summed else frozenset()
+    )
     if keep_unreduced and out_placed is not None:
         out_placed = jax.sharding.NamedSharding(
             out_placed.mesh, out_placed.spec.update(unreduced=keep_unreduced))
@@ -251,7 +256,8 @@ def xla_contracted_dot(
 
 
 def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
-            precision: PrecisionLike = None, preferred_element_type: Dtype | None = None) -> jax.Array:
+            precision: PrecisionLike = None, preferred_element_type: Dtype | None = None,
+            unreduced: frozenset[str] = frozenset()) -> jax.Array:
     """A dense product, every row through one matrix (`[depth, width]`, or `[width, depth]` where
     `transposed`: a depth-contiguous weight's view, contracted where it lies, so a pass replaying the
     program's product reads that order), as `xla_ragged_dot` multiplies a group's rows (`as_multiplied`), as
@@ -261,12 +267,41 @@ def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
     tokens, matrix, precision = as_multiplied(tokens, matrix, precision)
     numbers = (((1,), (1 if transposed else 0,)), ((), ()))
     return xla_contracted_dot(tokens, matrix, dimension_numbers=numbers, precision=precision,
-                              preferred_element_type=preferred_element_type)
+                              preferred_element_type=preferred_element_type, unreduced=unreduced)
+
+
+def _replicated_over(
+    array: jax.Array, axes: tuple[str, ...],
+) -> tuple[jax.Array, jax.sharding.PartitionSpec]:
+    """Replicate `array` across Explicit `axes` before `shard_map(..., axis_names=axes)`."""
+    from dew.mesh import explicit_placement, kept_axes
+
+    from ..sharding import mapped_part
+
+    placed = explicit_placement(jax.typeof(array))
+    if placed is None:
+        return array, jax.sharding.PartitionSpec()
+    dropped = set(axes)
+    new_spec = kept_axes(placed.spec, lambda ax: ax not in dropped)
+    if new_spec != placed.spec:
+        array = jax.sharding.reshard(array, jax.sharding.NamedSharding(placed.mesh, new_spec))
+    return array, mapped_part(new_spec, axes)
+
+
+def _strip_reduced(array: jax.Array) -> jax.Array:
+    """Clear Explicit `reduced` metadata before `ragged_dot_general`, which defines no reduced rule."""
+    from dew.mesh import explicit_placement
+
+    placed = explicit_placement(jax.typeof(array))
+    if placed is None or not placed.spec.reduced:
+        return array
+    return jax.sharding.reshard(
+        array, jax.sharding.NamedSharding(placed.mesh, placed.spec.update(reduced=frozenset())))
 
 
 def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, *,
                    precision: PrecisionLike = None, preferred_element_type: Dtype | None = None,
-                   transposed: bool = False) -> jax.Array:
+                   transposed: bool = False, unreduced: frozenset[str] = frozenset()) -> jax.Array:
     """`jax.lax.ragged_dot` as every backend runs it alike: each group's rows times its `[depth, width]`
     matrix, or its `[width, depth]` one where `transposed`, contracted where it lies (`xla_dot`'s), no
     transpose of it formed: XLA:TPU, compiling a reference as written (its simplifier off), lowers no
@@ -284,6 +319,11 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
     nor a dropped row's gradient carries them. Its sums are `precision.accumulated`'s (XLA's own on a CPU,
     row 5448).
     """
+    from dew.mesh import align_contracted_pair, explicit_placement, spec_axes
+
+    from ..sharding import mapped_part
+
+    tokens, kernel = _strip_reduced(tokens), _strip_reduced(kernel)
     tokens, kernel, precision = as_multiplied(tokens, kernel, precision)
     # bincount widens under x64; TPU ragged-dot only lowers int32 counts.
     # Keep the wider domain for CPU calls whose row count actually needs it.
@@ -291,7 +331,7 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
     if group_sizes.dtype == jnp.int64:
         group_sizes = group_sizes.astype(index_dtype)
 
-    def run(t: jax.Array, k: jax.Array, gs: jax.Array) -> jax.Array:
+    def run_plain(t: jax.Array, k: jax.Array, gs: jax.Array) -> jax.Array:
         grouped = jnp.arange(t.shape[0], dtype=index_dtype)[:, None] < jnp.sum(
             gs, dtype=index_dtype
         )
@@ -303,7 +343,31 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
                      preferred_element_type=preferred_element_type, summed_wide=True, narrow=narrow)
         return jnp.where(grouped, out, 0)
 
-    return _forced_xla_product(run, tokens, kernel, group_sizes)
+    if unreduced:
+        tokens, kernel, shared_k = align_contracted_pair(
+            tokens, kernel, 1, 2 if transposed else 1, only_if=frozenset(unreduced))
+        left_p, right_p = explicit_placement(jax.typeof(tokens)), explicit_placement(jax.typeof(kernel))
+        out_p = ragged_placement(((tokens, 0), (kernel, 1 if transposed else -1)), group_sizes)
+        if shared_k and left_p is not None and right_p is not None and out_p is not None:
+            keep_ur = (frozenset(unreduced) & set(shared_k)) - spec_axes(out_p.spec)
+            if keep_ur:
+                reduce_axes = tuple(ax for ax in shared_k if ax not in keep_ur)
+                ur_out = jax.sharding.NamedSharding(out_p.mesh, out_p.spec.update(unreduced=keep_ur))
+                group_sizes, gs_spec = _replicated_over(group_sizes, shared_k)
+
+                def partitioned(t: jax.Array, k: jax.Array, gs: jax.Array) -> jax.Array:
+                    local = _forced_xla_product(run_plain, t, k, gs)
+                    return jax.lax.psum(local, reduce_axes) if reduce_axes else local
+
+                return jax.shard_map(
+                    partitioned, mesh=out_p.mesh,
+                    in_specs=(mapped_part(left_p.spec, shared_k), mapped_part(right_p.spec, shared_k),
+                              gs_spec),
+                    out_specs=mapped_part(ur_out.spec, shared_k),
+                    axis_names=frozenset(shared_k), check_vma=False,
+                )(tokens, kernel, group_sizes)
+
+    return _forced_xla_product(run_plain, tokens, kernel, group_sizes)
 
 
 def _transposed_read(tokens: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
@@ -358,15 +422,63 @@ _transposed_ragged_dot = bind(
 
 def contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, *, precision: PrecisionLike,
                     placed: jax.sharding.NamedSharding | None, preferred_element_type: Dtype | None,
-                    summed_wide: bool = True) -> jax.Array:
+                    summed_wide: bool = True, unreduced: frozenset[str] = frozenset()) -> jax.Array:
     """Each group's rows of `left` `[rows, m]` and `right` `[rows, n]` contracted into its `[m, n]`, `[groups,
     m, n]` (`CONTRACTED_ROWS`, XLA's ragged dot's own weight gradient form) placed at `placed`: its operands
     and precision as every product of XLA's ragged dot takes them (`as_multiplied`: XLA's TPU kernel refuses
     16-bit operands at HIGHEST, row 7064), summed as `precision.ragged` sums it (`summed_wide` a CPU's wide
-    sum where its arithmetic takes one)."""
+    sum where its arithmetic takes one). When Explicit axes split axis 0 (`rows`) on both operands and
+    `unreduced` asks to keep any of those axes partial, clips `group_sizes` to each shard's contiguous row
+    interval inside `shard_map`, sums only non-kept row axes, and returns the partial `[G, m, n]`."""
+    from dew.mesh import align_contracted_pair, explicit_placement, kept_axes, spec_axes, summed_over
+
+    from ..sharding import mapped_part
+    from .projections import local_sizes
+
+    left, right = _strip_reduced(left), _strip_reduced(right)
     left, right, multiplied = as_multiplied(left, right, precision)
+    clean_placed = (jax.sharding.NamedSharding(placed.mesh, summed_over(placed.spec, frozenset()))
+                    if placed is not None and placed.spec.unreduced else placed)
+    if unreduced and clean_placed is not None:
+        left, right, l_rows = align_contracted_pair(left, right, 0, 0, only_if=frozenset(unreduced))
+        left_p, right_p = explicit_placement(jax.typeof(left)), explicit_placement(jax.typeof(right))
+        keep_ur = (
+            (frozenset(unreduced) & set(l_rows)) - spec_axes(clean_placed.spec)
+            if l_rows else frozenset()
+        )
+        if keep_ur and left_p is not None and right_p is not None:
+            reduce_axes = tuple(ax for ax in l_rows if ax not in keep_ur)
+            ur_out = jax.sharding.NamedSharding(
+                clean_placed.mesh, clean_placed.spec.update(unreduced=keep_ur))
+            group_sizes, gs_spec = _replicated_over(group_sizes, l_rows)
+            dropped_rows = set(l_rows)
+            kept_spec = kept_axes(summed_over(clean_placed.spec, frozenset()),
+                                  lambda ax: ax not in dropped_rows)
+
+            def partitioned(a: jax.Array, b: jax.Array, gs: jax.Array) -> jax.Array:
+                local_gs = local_sizes(gs, a.shape[0], l_rows).astype(gs.dtype)
+                inner_mesh = jax.sharding.get_abstract_mesh()
+                local_placed = (jax.sharding.NamedSharding(inner_mesh, kept_spec)
+                                if inner_mesh.explicit_axes else None)
+                local_prod = functools.partial(
+                    jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS,
+                    precision=multiplied, out_sharding=local_placed)
+                local = _forced_xla_product(
+                    lambda x, y, s: ragged(local_prod, x, y, s,
+                                           preferred_element_type=preferred_element_type,
+                                           summed_wide=summed_wide),
+                    a, b, local_gs)
+                return jax.lax.psum(local, reduce_axes) if reduce_axes else local
+
+            return jax.shard_map(
+                partitioned, mesh=clean_placed.mesh,
+                in_specs=(mapped_part(left_p.spec, l_rows), mapped_part(right_p.spec, l_rows), gs_spec),
+                out_specs=mapped_part(ur_out.spec, l_rows),
+                axis_names=frozenset(l_rows), check_vma=False,
+            )(left, right, group_sizes)
+
     product = functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS,
-                                precision=multiplied, out_sharding=placed)
+                                precision=multiplied, out_sharding=clean_placed)
     return _forced_xla_product(
         lambda a, b, gs: ragged(product, a, b, gs, preferred_element_type=preferred_element_type,
                                 summed_wide=summed_wide),
@@ -408,6 +520,7 @@ def placed_ragged_dot(values: jax.Array, matrices: jax.Array, group_sizes: jax.A
     """`jax.lax.ragged_dot` as written (its one primitive, which a fuser reads as the program's dot), placed
     where an Explicit mesh axis places its operands (`ragged_product`); its zeros where it has no groups
     (`precision.ragged`)."""
+    values, matrices = _strip_reduced(values), _strip_reduced(matrices)
     product = ragged_product(values, matrices, group_sizes, precision=precision)
     return ragged(product, values, matrices, group_sizes, preferred_element_type=preferred_element_type)
 
