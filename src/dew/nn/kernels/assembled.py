@@ -104,8 +104,8 @@ class Binary:
     for its `spills` (`binaries`, certification's); empty where it spills none; None where not read, no
     disassembler listed it (`disassembler`), or it moves to a count its schedule states no role of."""
     threads: int | None = None
-    """Its threads a block, as its `.nv.info` states them (`EIATTR_MAX_THREADS`, its PTX's `.maxntid`);
-    None where it states none."""
+    """Threads per block from the executable's launch dimensions. A standalone cubin has only
+    its declared limit (`.nv.info`'s `EIATTR_MAX_THREADS`), if supplied."""
     decreased: int | None = None
     raised: int | None = None
     """The registers its lowered warpgroup (its producer's) moves to and its raised roles raise to at most, as
@@ -190,9 +190,11 @@ def carried_entries(thunks: list[tuple[str, bytes]], *,
         if ((kernel := _custom_kernel(name, fields)) is not None
                 and (kernel[0].startswith("rime_") or LAUNCH_SUFFIX.search(kernel[0])
                      or kernel_of(kernel[0])[0] in named)):
-            name, elf, shared = kernel
+            name, elf, shared, dimensions = kernel
             kind = "rime" if name.startswith("rime_") else "triton"
-            found.append((dataclasses.replace(binary_of(name, elf, kind=kind), shared=shared), elf))
+            binary = binary_of(name, elf, kind=kind)
+            threads = binary.threads if dimensions is None else _launch_threads(dimensions)
+            found.append((dataclasses.replace(binary, shared=shared, threads=threads), elf))
     return found
 
 
@@ -245,7 +247,15 @@ def launched_kernels(thunks: list[tuple[str, bytes]]) -> list[tuple[str, int]]:
             if (kernel := _custom_kernel(name, proto_fields(proto))) is not None]
 
 
-def _custom_kernel(name: str, fields: dict[int, list]) -> tuple[str, bytes, int] | None:
+def _launch_threads(dimensions: bytes) -> int:
+    """LaunchDimensionsProto.thread_counts_per_block (2), ThreadDimProto.coordinates (1), Dim3DProto."""
+    counts, = proto_fields(dimensions)[2]
+    coordinates, = proto_fields(counts)[1]
+    extents = proto_fields(coordinates)
+    return math.prod(extents[axis][0] for axis in (1, 2, 3))
+
+
+def _custom_kernel(name: str, fields: dict[int, list]) -> tuple[str, bytes, int, bytes | None] | None:
     """Read the loader's kernel name and cubin together. The name can be absent on the thunk
     itself. The launch spec holds scratch bytes, formerly on the kernel (field 6)."""
     kernels = [kernel for thunk in fields.get(CUSTOM_KERNEL_THUNK, [])
@@ -261,8 +271,10 @@ def _custom_kernel(name: str, fields: dict[int, list]) -> tuple[str, bytes, int]
     names = [label for loader in loaders for label in loader.get(4, [])]
     if len(names) == 1 and isinstance(names[0], bytes):
         name = names[0].decode() or name
-    stated = [proto_fields(spec).get(4, [0])[0] for spec in kernel.get(7, [])]
-    return name, cubins[0], stated[0] if stated else kernel.get(6, [0])[0]
+    if 7 in kernel:
+        spec = proto_fields(kernel[7][0])
+        return name, cubins[0], spec.get(4, [0])[0], spec.get(2, [None])[0]
+    return name, cubins[0], kernel.get(6, [0])[0], None
 
 
 def proto_fields(message: bytes) -> dict[int, list]:

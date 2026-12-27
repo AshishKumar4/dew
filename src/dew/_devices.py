@@ -217,19 +217,17 @@ def _flag(flags: str, name: str) -> str | None:
 
 
 def keep_roundings() -> None:
-    """Keep declared narrow-dtype roundings, and XLA:CPU's own dot products, unless the caller names
-    XLA's policy for either (`_POLICY`, each setting's reason beside it).
+    """Apply the compiler defaults in `_POLICY` unless the caller selected its own settings.
 
-    `import dew` applies both before anything it imports loads jaxlib, before
-    which XLA parses no flag (`flags_hold`). In an already-used notebook,
-    restart with `XLA_FLAGS` naming both set before importing JAX.
+    `import dew` puts the flags in XLA_FLAGS before anything it imports loads jaxlib
+    (`flags_hold`). In an already-used notebook, restart with those settings before importing JAX.
     """
     global _late_policy_warned
     if backend_open():
         if not _late_policy_warned:
             _late_policy_warned = True
             _log.warning(
-                "Dew was imported after the JAX backend opened; its numerical policy cannot take effect. "
+                "Dew was imported after the JAX backend opened; its compiler defaults cannot take effect. "
                 "Restart with XLA_FLAGS='%s' set before importing JAX.", " ".join(_POLICY.values()))
         return
     for name, setting in _POLICY.items():
@@ -238,7 +236,7 @@ def keep_roundings() -> None:
             os.environ[APPLIED] = " ".join(sorted({*(_environment.read(APPLIED) or "").split(), name}))
 
 
-# Dew's two departures from XLA's defaults on every platform, each applied by `keep_roundings` only where
+# Dew's departures from XLA's defaults, each applied by `keep_roundings` only where
 # the run names no value of its own. Fusion must not normalize an unrounded fp32 value where the program
 # produces a bf16 sum. XLA:CPU's YNNPACK route for a single dot (`individual_dot`, which JAX 0.12.1's XLA
 # widened to matrix-vector products) sums measurably further from float64 than an fp32 reference does
@@ -246,6 +244,9 @@ def keep_roundings() -> None:
 _POLICY = {
     "xla_allow_excess_precision": "--xla_allow_excess_precision=false",
     "xla_cpu_experimental_ynn_fusion_type": "--xla_cpu_experimental_ynn_fusion_type=-individual_dot",
+    # nvJitLink assembles relocatable code, which discards setmaxnreg on Hopper.
+    # The producer and consumers then spill despite fitting in the block's register pool.
+    "xla_gpu_enable_libnvjitlink": "--xla_gpu_enable_libnvjitlink=false",
 }
 APPLIED = "DEW_XLA_POLICY_APPLIED"
 """The names of the `_POLICY` flags `keep_roundings` appended to XLA_FLAGS itself, in the environment its

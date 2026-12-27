@@ -78,9 +78,9 @@ def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_bl
     assert not (errors := failures(found)), "\n".join(errors)
 
 
-@pytest.mark.parametrize("target", TRITON_TARGETS)
+@pytest.mark.parametrize("target", (*TRITON_TARGETS, "sm90", "sm103"))
 def test_triton_attention_trains_wide_heads_within_each_gpus_block(target):
-    """Compile the public attention call with its pullback at both mma.sync scratch budgets."""
+    """Check shared memory and both kernel frames, including the larger Hopper and Blackwell tiles."""
     import attention_kernels_matrix as matrix
 
     def training(width, dtype, heads, mask):

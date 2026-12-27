@@ -92,7 +92,8 @@ import dew
 from dew._devices import APPLIED, run_flag, xla_flag
 
 print(json.dumps([os.environ.get(APPLIED, ""), run_flag("xla_cpu_experimental_ynn_fusion_type"),
-                  xla_flag("xla_gpu_enable_command_buffer")]))
+                  xla_flag("xla_gpu_enable_command_buffer"), run_flag("xla_gpu_enable_libnvjitlink"),
+                  xla_flag("xla_gpu_enable_libnvjitlink")]))
 """
 """A fresh process importing Dew under the XLA_FLAGS it is given, then telling which policy flags its import
 appended and what the run itself named for YNNPACK's routes."""
@@ -103,7 +104,7 @@ YNN_DEFAULT = "--xla_cpu_experimental_ynn_fusion_type=-individual_dot"
 
 
 @pytest.mark.parametrize(("given", "applied", "named"), [
-    ("", "xla_allow_excess_precision xla_cpu_experimental_ynn_fusion_type", None),
+    ("", "xla_allow_excess_precision xla_cpu_experimental_ynn_fusion_type xla_gpu_enable_libnvjitlink", None),
     (YNN_DEFAULT, "xla_allow_excess_precision", "-individual_dot")])
 def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, applied, named):
     """`import dew` names in the environment the policy flags it appended to XLA_FLAGS itself
@@ -113,14 +114,16 @@ def test_a_policy_flag_the_run_named_is_its_own_though_it_is_dews_value(given, a
     off)."""
     # Leave command buffer kinds at XLA's default, or keep a caller's explicit loop capture.
     loops = "+WHILE" if given else None
-    flags = f"{given} --xla_gpu_enable_command_buffer={loops}" if loops else given
+    flags = (f"{given} --xla_gpu_enable_command_buffer={loops} --xla_gpu_enable_libnvjitlink=true"
+             if loops else given)
     env = {**os.environ, "XLA_FLAGS": flags,
            "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT / "src"), os.environ.get("PYTHONPATH"))))}
     env.pop("DEW_XLA_POLICY_APPLIED", None)
     done = subprocess.run([sys.executable, "-c", APPLIED_BY_IMPORT], capture_output=True, text=True, env=env,
                           cwd=ROOT, check=False)
     assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == [applied, named, loops]
+    provider = ("true", "true") if given else (None, "false")
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == [applied, named, loops, *provider]
 
 
 DISPATCH = """
