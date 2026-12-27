@@ -130,7 +130,7 @@ def test_packed_rows_fill_windows_with_whole_documents(tmp_path):
     # segment number and cannot shift later documents to an adjacent row.
     documents = ([], [10, 11, 12, 0], [], [], [20, 21, 22, 23, 24, 0], [30, 31, 32, 33, 0], [])
     url = str(tmp_path / "tokens")
-    records = [dict(text=np.asarray(ids, np.int32)) for ids in documents]
+    records = [{"text": np.asarray(ids, np.int32)} for ids in documents]
     export(Memory(records), url, format="array_record", length_field="text", rows_per_shard=2,
            metadata={"token_store": True, "dtype": "int32"})
     data = _trained(url, seq_len, 2, pack="first-fit", bins=2)

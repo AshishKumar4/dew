@@ -51,8 +51,8 @@ def chunk_table(lengths, chunk_len: int, overlap: int) -> tuple[np.ndarray, np.n
     each chunk becomes its own segment of the window, which keeps attention inside the chunk and
     RoPE running from the chunk's own 0. A document of `chunk_len` tokens or fewer is one chunk; a
     document of no tokens is no chunks."""
-    counts = chunk_counts(lengths, chunk_len, overlap)
-    documents = np.repeat(np.arange(len(counts), dtype=np.int64), counts)
+    counts = chunk_counts(np.asarray(lengths, np.int64), chunk_len, overlap)
+    documents = np.repeat(np.arange(len(lengths), dtype=np.int64), counts)
     first = np.repeat(np.cumsum(counts) - counts, counts)
     return documents, (np.arange(len(documents), dtype=np.int64) - first) * (chunk_len - overlap)
 
@@ -60,8 +60,6 @@ def chunk_table(lengths, chunk_len: int, overlap: int) -> tuple[np.ndarray, np.n
 def chunk_counts(lengths, chunk_len: int, overlap: int):
     """One chunk per nonempty document, then one per stride past its first full window.
     A streaming read uses integer arithmetic. A plan applies the same rule to its length column."""
-    if not isinstance(lengths, int):
-        lengths = np.asarray(lengths, np.int64)
     stride = chunk_len - overlap
     return (lengths > 0) + (lengths > chunk_len) * ((lengths - overlap - 1) // stride)
 
