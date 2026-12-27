@@ -2199,38 +2199,22 @@ def _assert_nonleading_rows_paired_and_vmapped_squeeze(rng):
                      "vmapped squeeze bias + non-leading rows", scaled=2e-2)
 
 
-@COMPILES_ON_CPU
-def test_tgmm_ragged_decomp_inplace_residual_and_sharded_logical_locality():
-    """Three GEMM lowering contracts verified together:
-    1. `rime.grouped_tgmm` decomposes via `ragged_dot_general` (`CONTRACTED_ROWS`) rather than dense
-       `vmap` broadcast, handling leading skipped rows, empty groups and trailing unread rows accurately.
-    2. Pure `acc + side0` (and `side0 + acc`) float32 residual-add epilogues lower directly to Rime's
-       in-place `accumulate=True` without an epilogue hook on both dense and grouped GEMMs.
-    3. `gemm_t` on an Explicit column-sharded cotangent proves shard locality via the live translated
-       logical program (`locality.local_hook`), running local per-shard `grouped_tgmm` with zero
-       collectives for entrywise casts and shape-dependent whole-domain constants (`sums / sums.shape[-1]`),
-       while preserving whole-output execution for reductions and column-coordinate-dependent hooks."""
+def _assert_tgmm_ragged_and_inplace_add(rng):
+    """Verify `grouped_tgmm` ragged decomposition (`chlo.ragged_dot`) and f32 residual-add `accumulate=True`."""
     from jax._src.lib.mlir import ir
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
     from dew.nn.kernels import gemm, generation
     from dew.nn.kernels.hooks import Hook, Side
-    from dew.nn.kernels.lowered import reached_operations, rime_launch
+    from dew.nn.kernels.lowered import reached_operations, read_operations, rime_launch
 
-    rng = np.random.default_rng(20730)
-
-    # 1. `grouped_tgmm` ragged decomposition: leading skip (2), group 0 (3 rows), empty group 1,
-    # group 2 (4 rows), trailing unread rows (3 rows).
     a_t = jnp.asarray(rng.standard_normal((12, 16)) / 4, jnp.bfloat16)
     b_t = jnp.asarray(rng.standard_normal((12, 24)) / 4, jnp.bfloat16)
     offs = jnp.asarray([2, 5, 5, 9], jnp.int32)
     tgmm_decomp_low = jax.jit(
         lambda a, b, o: composites.grouped_tgmm(a, b, o, output_dtype=jnp.float32)
     ).lower(a_t, b_t, offs)
-    (tgmm_mod,) = hlo.compiled_modules(tgmm_decomp_low.compile())
-    assert any(inst.opcode == "ragged-dot" for inst in hlo.instructions(tgmm_mod)), [
-        inst.opcode for inst in hlo.instructions(tgmm_mod)
-    ]
+    ragged_ops = read_operations(tgmm_decomp_low, lambda op: op.name if op.name == "chlo.ragged_dot" else None)
+    assert ragged_ops == ["chlo.ragged_dot"], ragged_ops
     got_tgmm = np.asarray(jax.jit(
         lambda a, b, o: composites.grouped_tgmm(a, b, o, output_dtype=jnp.float32)
     )(a_t, b_t, offs), np.float64)
@@ -2239,7 +2223,6 @@ def test_tgmm_ragged_decomp_inplace_residual_and_sharded_logical_locality():
     assert_rows_near(got_tgmm.reshape(-1, 24), want_tgmm.reshape(-1, 24),
                      "grouped_tgmm ragged decomp", scaled=1e-2)
 
-    # 2. Pure f32 residual-add lowers to in-place `accumulate=True` with no `hook` attr.
     x = jnp.asarray(rng.standard_normal((128, 128)) / 4, jnp.bfloat16)
     w = jnp.asarray(rng.standard_normal((128, 128)) / 4, jnp.bfloat16)
     w_grp = jnp.asarray(rng.standard_normal((2, 128, 128)) / 4, jnp.bfloat16)
@@ -2288,7 +2271,13 @@ def test_tgmm_ragged_decomp_inplace_residual_and_sharded_logical_locality():
     assert_rows_near(got_d, want_d, "dense inplace residual add", scaled=2e-2)
     assert_rows_near(got_g, want_g, "grouped inplace residual add", scaled=2e-2)
 
-    # 3. `gemm_t` on Explicit column-sharded cotangent proves shard locality via live logical program.
+
+def _assert_sharded_gemm_t_logical_locality(rng):
+    """Verify `gemm_t` on Explicit column-sharded cotangent via live logical-program locality."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import gemm, generation
+
     gpu_mesh = Mesh(generation.compile_only_gpus("sm103", 2), ("tp",), axis_types=(AxisType.Explicit,))
     rep_g = NamedSharding(gpu_mesh, P(None, None))
     col_g = NamedSharding(gpu_mesh, P(None, "tp"))
@@ -2339,4 +2328,13 @@ def test_tgmm_ragged_decomp_inplace_residual_and_sharded_logical_locality():
                 a, b, None, epilogue=ep, out_dtype=jnp.float32,
                 precision=jax.lax.Precision.DEFAULT))(cx, cdy)[0], np.float64)
         assert_rows_near(got, want, f"sharded gemm_t {label}", scaled=2e-2)
+
+
+@COMPILES_ON_CPU
+def test_tgmm_ragged_decomp_inplace_residual_and_sharded_logical_locality():
+    """Verify ragged `grouped_tgmm` decomposition, in-place f32 residual-add `accumulate=True`, and
+    Explicit column-sharded `gemm_t` locality via the live translated logical program."""
+    rng = np.random.default_rng(20730)
+    _assert_tgmm_ragged_and_inplace_add(rng)
+    _assert_sharded_gemm_t_logical_locality(rng)
 

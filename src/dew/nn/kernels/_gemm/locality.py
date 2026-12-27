@@ -7,6 +7,7 @@ whole-domain constants when a sharded `gemm_t` maps a hook across device cells.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 from collections.abc import Callable, Sequence
 
@@ -21,6 +22,8 @@ from dew.nn import programs
 from dew.nn.derivative_kinds import FieldHook
 from dew.nn.kernels import tuning
 from dew.nn.kernels.axes import blocks_of
+
+_log = logging.getLogger(__name__)
 
 
 def follows(spec, axes, shape) -> bool:
@@ -118,9 +121,10 @@ def _program_units(text: str, *, split_rows: bool, split_cols: bool) -> tuple[in
     if len(meta["outputs"]) != 1:
         return None
     for op, _, tag_name in meta["nodes"]:
-        if op in ("coord", "at"):
-            if (split_rows and tag_name == "row") or (split_cols and tag_name == "col"):
-                return None
+        if op in ("coord", "at") and (
+            (split_rows and tag_name == "row") or (split_cols and tag_name == "col")
+        ):
+            return None
     row_unit, col_unit = 1, 1
     for _, _, row_ax, col_ax in meta["sides"]:
         if split_rows:
@@ -194,7 +198,8 @@ def local_hook(
         prog = rime_hooks.program(
             hook, 1, tile_sides, tile_axes, jnp.dtype(in_dtype), (jnp.dtype(out_dtype),), tile=shape,
         )
-    except rime_hooks.Untranslatable:
+    except rime_hooks.Untranslatable as error:
+        _log.debug("Hook is not shard-local on %s: %s", shape, error)
         return None
     units = _program_units(prog.text, split_rows=split_rows, split_cols=split_cols)
     if units is None:
