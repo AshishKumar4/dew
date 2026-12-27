@@ -18,7 +18,6 @@ import jax
 import pytest
 import tier_wire
 
-from dew._rime import composites
 from dew.nn.kernels import generation, options, targets
 
 
@@ -38,13 +37,6 @@ def rime_routes(chip: str) -> contextlib.AbstractContextManager[None]:
 
 
 TOPOLOGY = tier_wire.TOPOLOGY
-
-RIME_LAUNCHES = pytest.mark.skipif(
-    not composites.rime_composites_supported(),
-    reason="This JAX build cannot lower the Rime composites used by the kernel under test.",
-)
-"""The mark of a witness of Rime's own launch (`rime.*`), which a jaxlib lowering no Rime composite
-(`composites.rime_composites_supported`) never takes."""
 """The node's GPUs' serialized topology, the tier's contract's variable (`tier_wire.TOPOLOGY`)."""
 
 

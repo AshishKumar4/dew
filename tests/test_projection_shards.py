@@ -217,7 +217,6 @@ def test_a_gathered_bf16_projection_prices_the_products_its_shards_run():
     three products Rime's local GEMMs (a dense product is the grouped route's one group), which the gathered
     price reads as the map's launch (`_Placement.LAUNCH`: a gather, then each device's launch on its rows).
     Named on Rime's GEMMs where the runtime lowers them, the map's product of each device's rows is Rime's."""
-    from dew._rime import composites
     from dew.nn import programs
     from dew.nn.kernels import gemm_xla, projections
     from dew.nn.sharding import tied_at_layer
@@ -239,11 +238,10 @@ def test_a_gathered_bf16_projection_prices_the_products_its_shards_run():
         preview = projections._gathered_projection(local, (w,), x.dtype, None)
         step = jax.jit(with_gradients(project)).trace(x, w, dy)
         compiled = step.lower().compile()
-        if composites.rime_composites_supported():
-            with generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
-                jax.jit(project).trace(x, w).lower()
-                named = {route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL}
-            assert named == {"rime"}, named
+        with generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+            jax.jit(project).trace(x, w).lower()
+            named = {route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL}
+        assert named == {"rime"}, named
     # What CUDA runs (`platform`), a launch's body its own (`opaque`). A retained primal can occur in more
     # than one differentiated body.
     run = list(equations(step.jaxpr.jaxpr, platform="cuda", prune=programs.opaque))

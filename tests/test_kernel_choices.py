@@ -871,6 +871,8 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
 def test_compiled_with_ambient_pass_keys_and_compiled_passes():
     """Warm dispatch (`OuterProgram`), `Fetched`, and `compiled_passes` preserve ambient
     `compiled_with` Rime pass exclusions without altering default `execution_context` keys (F6, F7)."""
+    import contextlib
+
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -883,12 +885,12 @@ def test_compiled_with_ambient_pass_keys_and_compiled_passes():
     mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
     jitted_dot = options.jit(lambda a, b: a @ b)
-    fetched_dot = options.Fetched(options.jit(lambda a, b: a @ b))
+    fetched_dot = options.Fetched(options.jit(lambda a, b: (a @ b) + (a @ b)))
     no_rime = options.without_pass(None, options.RIME_REWRITER_PASS)
     fusion_only = {options.DISABLED_PASSES: options.RIME_FUSION_PASS}
     fusion_and_cse = {options.DISABLED_PASSES: f"{options.RIME_FUSION_PASS},cse"}
     with compiling_for("sm103", mesh):
-        assert len(jitted_dot.execution_context()) == 2
+        default_ctx = jitted_dot.execution_context()
         lowered_dot = jitted_dot.lower(x, x)
         assert compiling.option_key(lowered_dot, None) == ""
         with options.compiled_with(fusion_only):
@@ -899,10 +901,14 @@ def test_compiled_with_ambient_pass_keys_and_compiled_passes():
             ctx_cse = jitted_dot.execution_context()
             key_cse = compiling.option_key(lowered_dot, None)
             tgt_cse = compiling.targeted(lowered_dot, None)
-        assert ctx_fusion != ctx_cse and key_fusion != key_cse
+        assert len({default_ctx, ctx_fusion, ctx_cse}) == 3 and key_fusion != key_cse
         assert tgt_fusion is not None and tgt_cse is not None
-        assert "cse" not in str(tgt_fusion.get(options.DISABLED_PASSES, ""))
-        assert "cse" in str(tgt_cse.get(options.DISABLED_PASSES, ""))
+        def _disabled_passes(opts: dict[str, object]) -> set[str]:
+            raw = str(opts.get(options.DISABLED_PASSES, ""))
+            return {name.strip() for name in raw.split(",") if name.strip()}
+
+        assert "cse" not in _disabled_passes(tgt_fusion)
+        assert "cse" in _disabled_passes(tgt_cse)
         with options.compiled_with(no_rime):
             warm_xla_exe = jitted_dot.executable(x, x)
             xla_ctx = jitted_dot.execution_context()
@@ -917,12 +923,30 @@ def test_compiled_with_ambient_pass_keys_and_compiled_passes():
 
         xla_pass, rime_pass = options.compiled_passes([warm_xla_pass, lambda: batched_dot(x, x)])
     cpu_a = jnp.ones((8, 8), jnp.bfloat16)
-    with options.compiled_with(fusion_only):
-        fetched_dot(cpu_a, cpu_a)
-    with options.compiled_with(fusion_and_cse):
-        fetched_dot(cpu_a, cpu_a)
-    fetched_dot(cpu_a, cpu_a)
-    assert len(fetched_dot._executables) == 3
+    fetched_runs: list[jax.stages.Compiled] = []
+
+    @contextlib.contextmanager
+    def _record_fetched(_program, executable, _args, _kwargs):
+        fetched_runs.append(executable)
+        yield
+
+    with options.running(_record_fetched):
+        with options.compiled_with(fusion_only):
+            out_fusion = fetched_dot(cpu_a, cpu_a)
+            fetched_dot(cpu_a, cpu_a)
+        with options.compiled_with(fusion_and_cse):
+            out_cse = fetched_dot(cpu_a, cpu_a)
+            fetched_dot(cpu_a, cpu_a)
+        out_default = fetched_dot(cpu_a, cpu_a)
+    exe_f1, exe_f2, exe_c1, exe_c2, exe_def = fetched_runs
+    assert exe_f1 is exe_f2 and exe_c1 is exe_c2
+    assert len({exe_f1, exe_c1, exe_def}) == 3
+    def dots_of(exe):
+        return sum(op.opcode == "dot" for op in hlo.instructions(hlo.compiled_modules(exe)[0]))
+    assert dots_of(exe_f1) == 1 and dots_of(exe_c1) == 2 and dots_of(exe_def) == 1
+    expected_sum = (cpu_a @ cpu_a) + (cpu_a @ cpu_a)
+    assert np.array_equal(out_fusion, expected_sum) and np.array_equal(out_cse, expected_sum)
+    assert np.array_equal(out_default, expected_sum)
     for exe in (warm_xla_exe, xla_pass[0].executable):
         assert not any(op.custom_call_target == "__rime$kernel"
                        for op in hlo.instructions(hlo.compiled_modules(exe)[0]))

@@ -13,13 +13,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from test_rime_composites import NATIVE_RIME
 
 from dew.nn.kernels import gemm, generation
 
-ROUTES = (pytest.param("rime", marks=NATIVE_RIME), "xla")
-"""The routes each flow names: Rime's where the active JAX build lowers its composites (a named Rime refuses
-a call it cannot run), and XLA's everywhere."""
+ROUTES = ("rime", "xla")
+"""The routes each flow names: Rime's and XLA's."""
 DEFAULT = jax.lax.Precision.DEFAULT
 """The products' precision, whatever the run's: Rime's tensor cores sum at it, and small integers keep its
 sums exact."""

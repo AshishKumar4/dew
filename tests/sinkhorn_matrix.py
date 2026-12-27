@@ -15,7 +15,6 @@ import numpy as np
 from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact, with_gradients
 
-from dew._rime import composites
 from dew.nn.hyper_connections import sinkhorn
 from dew.nn.kernels import generation, norm_swiglu, selection
 
@@ -72,7 +71,7 @@ CASES = (
     ('sm80', 'float32', '5'),
     ('sm80', 'bfloat16', '4'),
     ('sm80', 'bfloat16', '5'),
-) if composites.rime_composites_supported() else ()
+)
 """Each supported Rime launch, with its axis values in `AXES` order."""
 
 

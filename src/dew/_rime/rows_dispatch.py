@@ -150,11 +150,6 @@ class _NormSpec(Protocol):
     def rounded(self) -> bool: ...
 
 
-def rime_ready() -> bool:
-    """Whether `rime.*` composites are supported by the active JAX runtime."""
-    return composites.rime_composites_supported()
-
-
 def target_sm() -> str | None:
     """Native CUDA SM tag (`sm_80`, `sm_90a`, `sm_100a`, ...) for the active lowering target, or None."""
     cap = generation.rime_capability()
@@ -500,9 +495,9 @@ def launch_declined(case: _Launched, sm: str) -> str | None:
 
 
 def rime_planned[C](case: C, declined: Callable[[C, str], str | None]) -> bool:
-    """Whether the active target and JAX runtime run `case` through Rime's launches: a CUDA target, a JAX
-    lowering Rime's composites, and its planner taking them (`declined`)."""
-    return rime_ready() and (sm := target_sm()) is not None and declined(case, sm) is None
+    """Whether the active target runs `case` through Rime's launches: a CUDA target and its planner taking
+    them (`declined`)."""
+    return (sm := target_sm()) is not None and declined(case, sm) is None
 
 
 def rime_kernel[C](supports: tuple[Requirement[C], ...], declined: Callable[[C, str], str | None],
@@ -510,11 +505,10 @@ def rime_kernel[C](supports: tuple[Requirement[C], ...], declined: Callable[[C, 
                    kind: str = "capability", name: str = "rime") -> Kernel[C]:
     """A selector's `Kernel(name, ...)`, 'rime' unless an op names two of Rime's launches apart (the decode's
     fused step, `linear.FUSED_DECODE`): the call's own requirements (`supports`, those coded in `skip`
-    aside), a CUDA target and a JAX lowering Rime's composites, and Rime's planner taking the call's launches
-    on that target (`declined`, why it declines them, None where it takes them: `launch_declined` of the
-    launches a case states). A decline is a limit Rime's planner lifts, its refusal Rime's own reason under
-    the row tracking the `family`'s plan, so a GPU's claim on the family's route stays while it holds
-    (`tests/model_flows.claimed`, row 20260)."""
+    aside), a CUDA target, and Rime's planner taking the call's launches on that target (`declined`, why it
+    declines them, None where it takes them: `launch_declined` of the launches a case states). A decline is
+    a limit Rime's planner lifts, its refusal Rime's own reason under the row tracking the `family`'s plan,
+    so a GPU's claim on the family's route stays while it holds (`tests/model_flows.claimed`, row 20260)."""
     shared = tuple(req for req in supports if req.code not in skip)
     return Kernel[C](
         name,
@@ -524,12 +518,6 @@ def rime_kernel[C](supports: tuple[Requirement[C], ...], declined: Callable[[C, 
                 "rime_target",
                 lambda _: target_sm() is not None,
                 "Rime native kernels require a CUDA sm80+ lowering target",
-                row=INHERENT,
-            ),
-            Requirement(
-                "rime_runtime",
-                lambda _: rime_ready(),
-                "the active JAX build does not support Rime composites across vmap/checkify",
                 row=INHERENT,
             ),
             analysed("rime_plan", lambda case: plan_refused(functools.partial(declined, case), family),
@@ -545,14 +533,12 @@ def plan_row(family: str) -> str:
 
 
 def plan_refused(declined: Callable[[str], str | None], family: str) -> Refusal | None:
-    """The refusal Rime gives a call's launches where it is traced: none where they run; a JAX lowering no
-    Rime composite, or a call no CUDA target lowers, refused as such (`INHERENT`); its planner's decline on
-    the target (`declined`, why it declines them on an SM, None where it takes them) its own reason under
-    the row tracking the `family`'s plan (`plan_row`): a limit Rime's planner lifts, so a GPU's claim on the
-    family's route stays while it holds (`tests/model_flows.claimed`, row 20260). The one reading of a
-    planner's verdict as a refusal, every Rime kernel's."""
-    if not rime_ready():
-        return Refusal("rime_runtime", "the active JAX build does not lower Rime composites", INHERENT)
+    """The refusal Rime gives a call's launches where it is traced: none where they run; a call no CUDA
+    target lowers refused as such (`INHERENT`); its planner's decline on the target (`declined`, why it
+    declines them on an SM, None where it takes them) its own reason under the row tracking the `family`'s
+    plan (`plan_row`): a limit Rime's planner lifts, so a GPU's claim on the family's route stays while it
+    holds (`tests/model_flows.claimed`, row 20260). The one reading of a planner's verdict as a refusal,
+    every Rime kernel's."""
     if (sm := target_sm()) is None:
         return Refusal("rime_target", "no CUDA sm80+ lowering target to plan the launches for", INHERENT)
     reason = declined(sm)
