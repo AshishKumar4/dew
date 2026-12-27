@@ -967,16 +967,18 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
 
     bad = {"nodes": {"tests/test_fine.py": {"lane": [123]}}, "gpu": {}, "errors": [[]],
            "diagnostics": {"tests/test_fine.py": 42}, "skipped_imports": {}}
-    for payload in (b"{truncated", b"\xff\xfe\x80", json.dumps(bad).encode()):
+    for index, payload in enumerate((b"{truncated", b"\xff\xfe\x80", json.dumps(bad).encode())):
         def crashed(cmd, *, _payload=payload, **_kwargs):
             sel = next(arg.partition("=")[2] for arg in cmd if arg.startswith("--selection-out="))
             Path(sel).write_bytes(_payload)
             return subprocess.CompletedProcess(cmd, 1, "", "collector failed")
 
         monkeypatch.setattr(ci.collection.subprocess, "run", crashed)
-        ci.collect("3.14", ["tests/test_fine.py"], out, 120.0)
-        bad_row, = json.loads(out.read_text())["rows"]
+        report = tmp_path / f"bad-{index}.json"
+        assert ci.collect("3.14", ["tests/test_fine.py"], report, 120.0) == 0
+        bad_row, = json.loads(report.read_text())["rows"]
         assert bad_row["exitCode"] == 1 and bad_row["kind"] == ci.COLLECT
+        assert bad_row["failed"] == ["tests/test_fine.py"] and bad_row["failure_causes"]
 
 
 def test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named(
