@@ -71,10 +71,11 @@ def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(ke
         return set(_measured_routes(Choice.GATED_DELTA_RULE, device, run, *args))
 
     hopper = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    gh200 = generation.gpu_target("NVIDIA GH200 480GB")
     assert choices(hopper, _gated_delta) == {("rime", False)}
     assert choices(hopper, _delta_gradients) == {("rime", False), ("fla", True)}
     for call in (_gated_delta, _delta_gradients):
-        assert choices("sm86", call) == choices("sm90", call) == {("rime", False)}
+        assert choices("sm86", call) == choices(gh200, call) == {("rime", False)}
         with generation.chosen(gated_delta_rule="fla"):
             assert choices("sm86", call) == {("fla", False)}
         with generation.chosen(gated_delta_rule="rime"):
