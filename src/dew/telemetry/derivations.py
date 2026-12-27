@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Literal, get_args
 
 from dew import _cache
+from dew._records import scoped
 
 if TYPE_CHECKING:
     from dew.algebra.engine import AlgebraReport
@@ -176,15 +177,10 @@ def recording[Into: Recorded](recorded: Into) -> Iterator[Into]:
         _RECORDING.reset(token)
 
 
-@contextlib.contextmanager
-def scope() -> Iterator[None]:
+def scope() -> contextlib.AbstractContextManager[None]:
     """Within the block, this context records apart from the process (a test's scope, the kernel report's
     `refusals`): its records start empty and go with it."""
-    token = _SCOPE.set(Records())
-    try:
-        yield
-    finally:
-        _SCOPE.reset(token)
+    return scoped(_SCOPE, Records())
 
 
 @contextlib.contextmanager

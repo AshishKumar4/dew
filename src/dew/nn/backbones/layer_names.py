@@ -10,7 +10,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -19,6 +19,7 @@ import numpy as np
 from flax import traverse_util
 
 from dew import _cache
+from dew._records import scoped
 from dew.batch import Variables, merge, thaw
 from dew.collective import read_home
 from dew.nn.host_memory import HeldRow
@@ -170,16 +171,11 @@ _AS_HELD: contextvars.ContextVar[bool] = _cache.untraced(
     contextvars.ContextVar("dew_leaves_read_as_held", default=False))
 
 
-@contextlib.contextmanager
-def as_held() -> Iterator[None]:
+def as_held() -> contextlib.AbstractContextManager[None]:
     """Within the block a leaf an export sends in another dtype (`StoredRow.sent_as`, `Deferred.sent_as`) is
     read in its own, as an encoder reads the weight it rounds to its format's codes, once
     (`dew.interop.codecs.SourceQuantization.requantize`)."""
-    token = _AS_HELD.set(True)
-    try:
-        yield
-    finally:
-        _AS_HELD.reset(token)
+    return scoped(_AS_HELD, value=True)
 
 
 class StoredRow(HeldRow):

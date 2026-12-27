@@ -11,6 +11,8 @@ import threading
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from types import MappingProxyType
 
+from dew._records import scoped
+
 type Facts = Mapping[Hashable, tuple[Callable[[], Hashable], Hashable]]
 """The facts a making read (`recording`): each by its reader and question, with a reader asking it again
 and the answer it got."""
@@ -119,15 +121,10 @@ def recording(*, alone: bool = False) -> Iterator[Facts]:
         _RECORDINGS.reset(token)
 
 
-@contextlib.contextmanager
-def detached() -> Iterator[None]:
+def detached() -> contextlib.AbstractContextManager[None]:
     """Detach this thread's context from any enclosing `recording` stacks so background workers neither
     pollute nor concurrently mutate a caller's live `Facts` dicts."""
-    token = _RECORDINGS.set(())
-    try:
-        yield
-    finally:
-        _RECORDINGS.reset(token)
+    return scoped(_RECORDINGS, ())
 
 
 def copied(reads: Facts) -> Facts:

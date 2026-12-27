@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 
 from dew import _cache, _environment
-from dew._records import JSON
+from dew._records import JSON, scoped
 
 if TYPE_CHECKING:
     from jax._src.distributed import State
@@ -52,14 +52,9 @@ def spanned(mesh: jax.sharding.Mesh | None) -> tuple[int, ...]:
         {device.process_index for device in mesh.devices.flat}))
 
 
-@contextlib.contextmanager
-def within(processes: tuple[int, ...]) -> Iterator[None]:
+def within(processes: tuple[int, ...]) -> contextlib.AbstractContextManager[None]:
     """Limit host agreements and compilation cache reads to the processes sharing this mesh."""
-    token = PARTICIPANTS.set(processes)
-    try:
-        yield
-    finally:
-        PARTICIPANTS.reset(token)
+    return scoped(PARTICIPANTS, processes)
 
 
 def participants() -> tuple[int, ...]:

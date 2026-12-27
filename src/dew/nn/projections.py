@@ -151,12 +151,6 @@ def _projection_groups(model: nn.Module, variables: dict, *, banks: bool = False
                  and _selected_alike(spec, group, sites))
 
 
-def _declared(model: Serving, variables: Variables) -> tuple[ProjectionGroup, ...]:
-    """`model.inference_projection_groups` over `variables` (`_declared_sites`), each group where
-    `variables` hold it."""
-    return tuple(group for group, _ in _declared_sites(model, variables))
-
-
 def _declared_sites(model: Serving, variables: Variables
                     ) -> tuple[tuple[ProjectionGroup, tuple[tuple[str, ...], ...]], ...]:
     """`model.inference_projection_groups` over `variables`, once per model and tree shape: the

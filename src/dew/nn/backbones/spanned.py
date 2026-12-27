@@ -20,7 +20,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
@@ -31,6 +31,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.dtypes import float0
 
 from dew import _cache
+from dew._records import scoped
 from dew.batch import sows_appended
 
 from ..attention_residuals import (
@@ -74,14 +75,9 @@ then recomputes each sub-block from the kept endpoints, whatever its run's rung 
 in the trace's key and read by no kernel's price (`_cache.outside_pricing`), as
 `decoder_block._SCANNED_REMAT`."""
 
-@contextlib.contextmanager
-def in_recomputed() -> Iterator[None]:
+def in_recomputed() -> contextlib.AbstractContextManager[None]:
     """Mark the dynamic extent as inside a recomputed loop pass (`in_recomputed_pass`)."""
-    token = _RECOMPUTED.set(True)
-    try:
-        yield
-    finally:
-        _RECOMPUTED.reset(token)
+    return scoped(_RECOMPUTED, value=True)
 
 
 def recomputed_pass[**Given, Value](function: Callable[Given, Value],
