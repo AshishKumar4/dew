@@ -386,7 +386,7 @@ def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
     side = operands.stored[0] if once else operands.biases[0]
 
     def local(tokens, matrix, bias=None):
-        sides = jax.tree.map(lambda v: bias.reshape(v.shape), after.sides)
+        sides = () if bias is None else jax.tree.map(lambda v: bias.reshape(v.shape), after.sides)
         out = store(tokens.reshape(-1, tokens.shape[-1]), matrix, sides)
         return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
 
