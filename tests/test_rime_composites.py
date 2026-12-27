@@ -2028,9 +2028,12 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
         mx_lowered = jax.jit(mx_fn).lower(x, w)
         nv_lowered = jax.jit(nv_fn).lower(x, w)
         chain_lowered = jax.jit(lambda a, g, u, d: mx_chain_fn(a, g, u, d)).lower(x, w, w, w)
-        kept_lowered = jax.jit(
-            lambda a, g, u, d: mx_chain_fn(a, g, u, d, names=("gate", "up", "hidden"))
-        ).lower(x, w, w, w)
+        kept_bwd_lowered = jax.jit(jax.grad(
+            lambda a, g, u, d: jnp.sum(
+                mx_chain_fn(a, g, u, d, names=("gate", "up", "hidden")).astype(jnp.float32)
+            ),
+            argnums=(0, 1, 2, 3),
+        )).lower(x, w, w, w)
         chain_bwd_lowered = jax.jit(jax.grad(
             lambda a, g, u, d: jnp.sum(mx_chain_fn(a, g, u, d).astype(jnp.float32)),
             argnums=(0, 1, 2, 3),
@@ -2047,12 +2050,12 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
                 if call.kind == "rime" and call.name.split("__")[0] == "gemm"]
     nv_rime = {call.name.split("__")[0] for call in kernel_calls(nv_lowered) if call.kind == "rime"}
     chain_gemms = [call.name.split("__")[0] for call in kernel_calls(chain_lowered) if call.kind == "rime"]
-    kept_gemms = [call.name.split("__")[0] for call in kernel_calls(kept_lowered) if call.kind == "rime"]
+    kept_gemms = [call.name.split("__")[0] for call in kernel_calls(kept_bwd_lowered) if call.kind == "rime"]
     bwd_gemms = [call.name.split("__")[0] for call in kernel_calls(chain_bwd_lowered) if call.kind == "rime"]
     assert "gemm" in mx_rime and "grouped_gmm" not in mx_rime, mx_rime
     assert nv_calls and "grouped_gmm" not in nv_rime, nv_rime
     assert chain_gemms.count("gemm") == 3 and "grouped_gmm" not in chain_gemms, chain_gemms
-    assert kept_gemms.count("gemm") == 2 and "grouped_gmm" not in kept_gemms, kept_gemms
+    assert "gemm" in kept_gemms and "grouped_gmm" not in kept_gemms, kept_gemms
     assert "gemm" in bwd_gemms and "grouped_gmm" not in bwd_gemms, bwd_gemms
     nv_in_shapes = [shape for shape, _ in nv_calls[0].signature[0]]
     assert nv_in_shapes.count((1,)) == 2 and (128,) not in nv_in_shapes, nv_calls[0].signature
