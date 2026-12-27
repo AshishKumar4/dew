@@ -232,6 +232,7 @@ def test_eager_dense_general_xla_decides_grouped_admission_without_transposing_o
     """Batched `DenseGeneral` with `grouped_matmul='xla'` decides admission from abstract shapes alone,
     emitting no dead transpose, reshape, or int32 group-count allocation before falling back to XLA."""
     from collections.abc import Mapping
+
     from jax.core import ShapedArray
 
     from dew.nn.dense import DenseGeneral

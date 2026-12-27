@@ -172,12 +172,15 @@ class Program:
 
     text: str
     read: tuple[bool, ...]
-    captured: tuple[jax.Array, ...] = dataclasses.field(default=(), compare=False, hash=False)
+    captured: tuple[tuple[jax.Array, tuple[int, ...]], ...] = dataclasses.field(
+        default=(), compare=False, hash=False)
 
     def operands(self, sides: Sequence, axes_of: Sequence[Sequence[str | None]]) -> tuple:
         """The entries the launch passes in the same order as the builder declared them."""
         entries = side_operands(sides, axes_of)
-        return (*(side for side, live in zip(entries, self.read, strict=True) if live), *self.captured)
+        lifted = tuple(
+            value if value.shape == shape else value.reshape(shape) for value, shape in self.captured)
+        return (*(side for side, live in zip(entries, self.read, strict=True) if live), *lifted)
 
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
@@ -218,7 +221,7 @@ def _captured_side(value: jax.Array, axes: tuple[int, ...],
     if len(axes) != len(active):
         raise Untranslatable(f"a captured array of {value.shape} does not match its tile axes {axes}")
     if axes == ():
-        return (False, "-", "-"), ()
+        return (False, "-", "-"), (1,)
     if len(tile) == 2 and axes == (0,) and value.shape[active[0]] == tile[0]:
         return (False, "*", "-"), (tile[0],)
     if len(tile) == 2 and axes == (1,) and value.shape[active[0]] == tile[1]:
@@ -259,7 +262,7 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
             read.append(used)
             if used:
                 env[var] = builder.side(tag(side_tile.dtype), *place)
-    captured: list[jax.Array] = []
+    captured: list[tuple[jax.Array, tuple[int, ...]]] = []
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         if var not in positions:
             continue
@@ -270,7 +273,7 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
                 raise Untranslatable("a hook captures a device array where no lifted sides pass")
             place, target_shape = _captured_side(value, positions[var], tile)
             env[var] = builder.side(tag(value.dtype), *place)
-            captured.append(value if value.shape == target_shape else value.reshape(target_shape))
+            captured.append((value, target_shape))
         else:
             env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
