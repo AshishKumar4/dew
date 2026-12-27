@@ -348,13 +348,20 @@ def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
 
 def args_target_gpu(args: tuple, kwargs: dict, shardings: tuple = ()) -> bool:
     """Whether a jit call over `(args, kwargs)` and optional `shardings` targets GPU devices."""
-    from jax.sharding import AbstractMesh
+    from jax.sharding import AbstractMesh, NamedSharding
 
     for leaf in jax.tree.leaves((args, kwargs, shardings)):
-        sharding = leaf if isinstance(leaf, jax.sharding.Sharding) else getattr(leaf, "sharding", None)
-        if sharding is None or isinstance(getattr(sharding, "mesh", None), AbstractMesh):
+        if isinstance(leaf, jax.sharding.Sharding):
+            sharding = leaf
+        elif isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct)):
+            sharding = leaf.sharding
+        else:
             continue
-        for dev in getattr(sharding, "device_set", ()):
+        if not isinstance(sharding, jax.sharding.Sharding):
+            continue
+        if isinstance(sharding, NamedSharding) and isinstance(sharding.mesh, AbstractMesh):
+            continue
+        for dev in sharding.device_set:
             return dev.platform == "gpu"
     mesh = jax.sharding.get_mesh()
     if not mesh.empty:

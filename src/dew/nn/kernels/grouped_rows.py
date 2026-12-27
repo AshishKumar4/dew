@@ -261,10 +261,12 @@ def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct | np.ndarray) -> jax.Sh
 
 def cotangent_aval(primal_or_aval):
     """Explicit cotangent aval for `primal_or_aval` (an array, tracer, `ShapeDtypeStruct`, or aval)."""
+    from jax import core as jax_core
+
     if isinstance(primal_or_aval, jax.ShapeDtypeStruct):
-        return jax.core.ShapedArray(
+        return jax_core.ShapedArray(
             primal_or_aval.shape, primal_or_aval.dtype, sharding=primal_or_aval.sharding).to_ct_aval()
-    if isinstance(primal_or_aval, jax.core.ShapedArray):
+    if isinstance(primal_or_aval, jax_core.ShapedArray):
         return primal_or_aval
     return jax.typeof(primal_or_aval).to_ct_aval()
 
@@ -318,16 +320,28 @@ def compatible_added(prior: jax.Array, d: jax.Array, matrix: jax.Array, *,
     return p_parts[-2] == d_parts[-2] and p_parts[-1] == m_parts[m_free]
 
 
-def masked_cotangent(mask: jax.Array, array: jax.Array) -> jax.Array:
-    """Mask `array` with `mask` while preserving any Explicit `unreduced` placement (`_select_ur_rule`)."""
+def select_placed(mask: jax.Array, on_true: jax.Array, on_false: jax.Array | None = None) -> jax.Array:
+    """`jnp.where(mask, on_true, on_false)` preserving Explicit `reduced`/`unreduced` metadata
+    (bypassing `jnp.where`'s `broadcast_shardings`, which rejects `reduced`/`unreduced` specs)."""
     from dew.mesh import explicit_placement
 
     from ..sharding import placed_like
 
-    placed = explicit_placement(jax.typeof(array))
-    zero = (placed_like(jnp.zeros_like(array), jax.typeof(array))
-            if placed is not None and placed.spec.unreduced else jnp.zeros((), array.dtype))
-    return jnp.where(mask, array, zero)
+    placed = explicit_placement(jax.typeof(on_true))
+    if placed is None or (not placed.spec.unreduced and not placed.spec.reduced):
+        return jnp.where(mask, on_true, jnp.zeros((), on_true.dtype) if on_false is None else on_false)
+    cond = jax.sharding.reshard(
+        jnp.broadcast_to(mask, on_true.shape),
+        jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*placed.spec.partitions)),
+    )
+    if on_false is None:
+        other = placed_like(jnp.zeros_like(on_true), jax.typeof(on_true))
+    elif on_false.shape != on_true.shape:
+        other = jax.lax.broadcast_in_dim(
+            on_false, on_true.shape, tuple(range(on_true.ndim)), out_sharding=jax.typeof(on_true).sharding)
+    else:
+        other = on_false
+    return jax.lax.select(cond, on_true, other)
 
 
 def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:

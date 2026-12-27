@@ -98,7 +98,9 @@ from dew.nn.kernels.grouped_rows import (
     grouped_shape,
     grouped_spec,
     held_sizes as _held,
+    layer_matrices,
     matrices_grouped as _matrices_grouped,
+    product_sizes,
     routed_rows,
     rows_gathered_wide,
     scattered,
@@ -2397,13 +2399,15 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
     nonempty = jnp.sum(group_sizes) > 0
     independent = independent_pullback(prologue, lhs, arrays, axes_of, dtype)
 
+    from .grouped_rows import as_cotangent_placement, select_placed
+
     def kept(array, axis):
         # An axis of no rows (a call of none, row 7610) holds no row to keep and none to take in its place.
         if not independent or array.shape[axis] <= 1:
             return array
         shape = [1] * array.ndim
         shape[axis] = array.shape[axis]
-        return jnp.where(routed.reshape(shape), array, jax.lax.slice_in_dim(array, 0, 1, axis=axis))
+        return select_placed(routed.reshape(shape), array, jax.lax.slice_in_dim(array, 0, 1, axis=axis))
 
     rows_at = tuple(axes.index('rows') if 'rows' in axes else None for axes in axes_of)
     inputs = (kept(lhs, 0), *(array if axis is None else kept(array, axis)
@@ -2416,14 +2420,12 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
                                             axes_of, strict=True))
         return prologue(x.astype(dtype), *sides).astype(dtype)
 
-    from .grouped_rows import as_cotangent_placement, masked_cotangent
-
     out, pull = jax.vjp(multiplied, *inputs)
     d_in = as_cotangent_placement(d_operand.astype(dtype), out)
-    d_lhs, *d_sides = pull(masked_cotangent(routed[:, None], d_in))
+    d_lhs, *d_sides = pull(select_placed(routed[:, None], d_in))
     mask = routed[:, None] & nonempty if independent else nonempty
-    d_lhs = masked_cotangent(mask, d_lhs)
-    d_sides = [d if d.dtype == jax.dtypes.float0 else masked_cotangent(nonempty, d) for d in d_sides]
+    d_lhs = select_placed(mask, d_lhs)
+    d_sides = [d if d.dtype == jax.dtypes.float0 else select_placed(nonempty, d) for d in d_sides]
     return d_lhs, tuple(d_sides)
 
 
