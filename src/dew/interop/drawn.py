@@ -21,7 +21,7 @@ def held_tables(model: nn.Module, variables: Variables) -> HeldRows:
     """The host tables `variables` (a placed tree of `model`'s, or its placed shapes) holds, padded past the
     rows `model` draws them in or not (`HeldRows.placed`, row 19475): none where no leaf of them is placed in
     host memory, else read off its draw traced for its shapes and its boxes' axes alone."""
-    return HeldRows.placed(variables, lambda: abstract_draw(functools.partial(_drawn, model), _key()))
+    return HeldRows.placed(variables, lambda: boxed(model))
 
 
 def extension_drawn(model: nn.Module, selected: Callable[[tuple[str, ...]], bool], key: int | jax.Array, *,
@@ -32,12 +32,16 @@ def extension_drawn(model: nn.Module, selected: Callable[[tuple[str, ...]], bool
     `selected` takes kept, plain. Only those leave the program, so the source's own draws are dead code to
     XLA; with `shaped`, a source loaded without its weights, their shapes alone."""
     from dew.batch import select, thaw
-    from dew.nn.inputs import request_key
+    from dew.nn.inputs import request_key, seed_of
 
     def drawn(draw: jax.Array) -> Variables:
         return select(thaw(initialized(model, draw)), selected)
 
-    return jax.eval_shape(drawn, request_key(key)) if shaped else owned_program(drawn)(request_key(key))
+    if not shaped:
+        return owned_program(drawn)(request_key(key))
+    if seed_of(key) is not None:
+        return abstract_draw(drawn)
+    return jax.eval_shape(lambda held: drawn(request_key(held)), key)
 
 
 def initialized(model: nn.Module, key: jax.Array) -> Variables:
@@ -52,18 +56,18 @@ def initialized(model: nn.Module, key: jax.Array) -> Variables:
 def declared(model: nn.Module) -> Variables:
     """The shapes of the variables `model` initializes (`initialized`), nothing drawn on any device
     (`dew.nn.sharding.abstract_draw`)."""
-    return abstract_draw(functools.partial(initialized, model), _key())
+    return unboxed(boxed(model))
 
 
-def _key() -> jax.Array:
-    """A key's shape, which a draw read for its shapes alone takes."""
-    return jax.eval_shape(lambda: jax.random.key(0))
+def boxed(model: nn.Module, *, tokens: int = 1) -> Variables:
+    """The shapes and logical axes of a decoder draw over `tokens` plus its prediction depths."""
+    return abstract_draw(functools.partial(_drawn, model, tokens=tokens))
 
 
-def _drawn(model: nn.Module, key: jax.Array) -> Variables:
+def _drawn(model: nn.Module, key: jax.Array, *, tokens: int = 1) -> Variables:
     """`initialized`'s draw, its boxes (`nn.with_logical_partitioning`'s axes) kept."""
     from dew.nn.protocols import prediction_depths
     from dew.objectives.drawn import fresh_draw
 
     with fresh_draw():
-        return model.init(key, jnp.zeros((1, 1 + prediction_depths(model)), jnp.int32))
+        return model.init(key, jnp.zeros((1, tokens + prediction_depths(model)), jnp.int32))

@@ -609,7 +609,8 @@ def mode_crossed_loads(args) -> dict:
     by_server: list[int] = []
     by_publication: list[int] = []
     server = VLLMGenerateServer(args.replica, Sampling(top_k=2, eos_token_ids=(2,)),
-                                lambda variables, version: by_server.append(version), workers=1)
+                                lambda variables, version: by_server.append(version), workers=1,
+                                require_version=True)
     # A warmup on the publisher alone consumes only its local launch.
     if jax.process_index() == 0:
         server.submit((1, 3), 2, key=0).result(timeout=30)

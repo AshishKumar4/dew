@@ -716,12 +716,14 @@ def test_a_looped_mixtures_routing_record_holds_an_entry_each_time_a_layer_runs(
 def _distilling_loop():
     """The looped mixture, its parameters, and a GRPO objective over rows of eight ids that distills its
     reference on its own top ids (OPRD)."""
+    from dew.inference.tasks import ResumedSource
     from dew.objectives.rl.grpo import GRPOObjective
 
     model, _ids, variables = _tiny_looped_moe()
-    return model, variables, GRPOObjective(model, seq_len=7, policy_loss="cispo", beta=0.02, oprd_lambda=0.1,
-                                           oprd_decay_steps=2, oprd_top_k=4, oprd_chunk_tokens=4,
-                                           oprd_teacher_passes=3, variables=variables)
+    resumed = ResumedSource(model, variables, (), None)
+    return model, variables, GRPOObjective(resumed, seq_len=7, policy_loss="cispo", beta=0.02,
+                                           oprd_lambda=0.1, oprd_decay_steps=2, oprd_top_k=4,
+                                           oprd_chunk_tokens=4, oprd_teacher_passes=3)
 
 
 def _routed_session(sample: int, tokens: tuple[int, ...], reward: float):
@@ -780,7 +782,6 @@ def test_distillations_columns_score_beside_the_proximal_policy_under_the_record
     frozen = nudged_tree(variables, 5)
     plain = {name: value for name, value in packed.items()
              if name not in (LOOP_PASSES, ROUTED_EXPERTS_KEY, ROUTED_KEY)}
-    _, ids, log_probs = scored_rows_with_oprd(short, variables, frozen, plain, updates)
     inputs = jnp.asarray(plain[IDS_KEY], jnp.int32)
     layout = packed_coordinates(plain)
 
@@ -788,11 +789,16 @@ def test_distillations_columns_score_beside_the_proximal_policy_under_the_record
         return actor.token_scores(params, inputs, coordinates=layout, logits=True).logits
 
     _, expected = jax.lax.top_k(logits(short, variables), 4)
-    selected = jnp.take_along_axis(logits(objective, frozen), expected, axis=-1)
     live = trained[:, 1:]
-    np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
-    assert_rows_near(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
-                     "teacher log-probabilities on the shorter student's support", scaled=2e-5)
+    # A shorter teacher is an explicit choice, independent of the student phase.
+    same = GRPOObjective(model, 7, oprd_lambda=0.1, oprd_top_k=4, oprd_teacher_passes=1,
+                         variables=variables).substituted((short.model,))
+    for student, teacher in ((short, objective), (same, short)):
+        _, ids, log_probs = scored_rows_with_oprd(student, variables, frozen, plain, updates)
+        np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
+        selected = jnp.take_along_axis(logits(teacher, frozen), expected, axis=-1)
+        assert_rows_near(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
+                         "teacher log-probabilities on the shorter student's support", scaled=2e-5)
     rounded = Session("t0", "g0", 0, 0, first.calls, Status.COMPLETED, 1.0 + 1e-8)
     assert not varies([first, rounded]) and varies([first, second])
     with pytest.raises(ValueError):

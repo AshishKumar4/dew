@@ -61,12 +61,13 @@ ROUTES = Table(
 def _shaped(width: int, head: nn.Module, params: dict) -> dict:
     """`params` reshaped to the head's own shapes: its attention projections
     hold their heads apart, `[in, heads, head_width]` and `[heads, head_width, out]`."""
-    one = jnp.ones((1, 1), bool)
-    inputs = DecisionInputs(tokens=jnp.zeros((1, 2), jnp.int32), segments=jnp.ones((1, 2), jnp.int32),
-                            kinds=jnp.zeros((1, 1), jnp.int32), questions=one, spans=jnp.asarray([[[0, 1]]]),
-                            option_spans=jnp.asarray([[[[0, 1]]]]), options=one[..., None])
-    shapes = unboxed(abstract_draw(head.init, jax.random.key(0), jnp.zeros((1, 2, width)), inputs,
-                                   jnp.zeros((3, width))))["params"]
+    spec = jax.ShapeDtypeStruct
+    tokens = spec((1, 2), jnp.int32)
+    inputs = jax.eval_shape(DecisionInputs, tokens=tokens, segments=tokens, kinds=spec((1, 1), jnp.int32),
+                            questions=spec((1, 1), bool), spans=spec((1, 1, 2), jnp.int32),
+                            option_spans=spec((1, 1, 1, 2), jnp.int32), options=spec((1, 1, 1), bool))
+    shapes = unboxed(abstract_draw(head.init, spec((1, 2, width), jnp.float32), inputs,
+                                   spec((3, width), jnp.float32)))["params"]
     flat_shapes = dict(jax.tree_util.tree_leaves_with_path(shapes))
     reshaped = {path: leaf.reshape(flat_shapes[path].shape)
                 for path, leaf in jax.tree_util.tree_leaves_with_path(params)}

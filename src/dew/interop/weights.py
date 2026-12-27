@@ -13,7 +13,6 @@ import numpy as np
 from dew import _cgroups, _records
 from dew.batch import FROZEN, unboxed
 from dew.interop.unread import Stored, equal, held, valued
-from dew.nn.sharding import abstract_draw
 from dew.registry import dtype_name, resolve_dtype, storage_name
 
 if TYPE_CHECKING:
@@ -53,19 +52,13 @@ def check_shapes[PathT](loaded: Iterable[tuple[PathT, tuple[int, ...]]],
             f"unexpected {unexpected}, mismatched {sorted(mismatched)}")
 
 
-def check_tree(variables: Mapping[str, object], module: nn.Module, *inputs) -> Mapping[str, object]:
-    """Check every collection against the module's abstract initialization, without another
-    copy of its parameters, and return that draw, its parameters boxed with the axes the module
-    declares (`dew.nn.sharding.boxed_axes` reads them). Inputs may be arrays or
-    jax.ShapeDtypeStruct values."""
+def check_tree(variables: Mapping[str, object], drawn: Mapping[str, object]) -> None:
+    """Check every collection against the module's abstract draw, ignoring its logical axis boxes."""
     def shapes(tree) -> dict[str, tuple[int, ...]]:
         return {jax.tree_util.keystr(path, simple=True, separator="."): np.shape(leaf)
                 for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
 
-    # A module's draw boxes the parameters it declares the axes of; their shapes are their values'.
-    drawn = abstract_draw(module.init, jax.random.key(0), *inputs)
     check_shapes(shapes(unboxed(dict(variables))).items(), shapes(unboxed(drawn)))
-    return drawn
 
 
 AUTO = "auto"

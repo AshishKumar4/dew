@@ -866,18 +866,14 @@ class RolloutScheduler:
         scripted collector from none. Its rows would otherwise train under a policy that did not draw them
         (`own_objective`)."""
         if isinstance(self.acquisition, Asynchronous):
-            served = self.acquisition.objective
             weights = self.acquisition.weights
-            if isinstance(weights, VLLMGenerateServer) and weights.switches_passes:
-                # Static phases have their own objective. Bind the server to
-                # the original actor and run the step's actual depth below.
-                source = objective._phase_source
-                root = objective if source is None or source[0]() is not objective else source[1]()
-                if root is not None:
-                    actor, _ = _rollout_actor(root)
-                    if actor is served:
-                        return
-            own_objective(type(self).__name__, served, objective)
+            source = objective._phase_source
+            if (isinstance(weights, VLLMGenerateServer) and weights.switches_passes and source is not None
+                    and source[0]() is objective and (root := source[1]()) is not None):
+                # Only a server that switches depth can follow a static phase.
+                objective = root
+            actor, _ = _rollout_actor(objective)
+            own_objective(type(self).__name__, self.acquisition.objective, actor)
         elif isinstance(self.acquisition.collector, EpisodeCollector):
             own_objective(type(self).__name__, self.scorer, objective)
 
@@ -1149,7 +1145,7 @@ class RolloutScheduler:
                 f"more than rows={rows}; size rows for sessions whose calls split into chains"
             )
         if self.on_group_complete is not None:
-            self.on_group_complete(group.task, tuple(group.done), entry.passes)
+            self.on_group_complete(group.task, tuple(group.done), entry.depth)
         if self.varied and not varies(group.done, truncation=self.truncation, credit=self.credit,
                                       overlong=self.overlong):
             tally.uniform += 1

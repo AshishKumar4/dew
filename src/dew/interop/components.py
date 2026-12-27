@@ -48,6 +48,7 @@ def bind_component[ComponentT, ConfigT: Mapping[str, object]](
     """
     from dew.interop.safetensors_io import read_weights
     from dew.interop.weights import check_tree, source_layouts
+    from dew.nn.sharding import abstract_draw
 
     layouts: tuple[WeightLayout, ...] = ()
     if params is not None and shapes is not None:
@@ -70,5 +71,5 @@ def bind_component[ComponentT, ConfigT: Mapping[str, object]](
             params.update(scoring)
             layouts += state_layouts
     if inputs:
-        check_tree({"params": params}, model, *inputs)
+        check_tree({"params": params}, abstract_draw(model.init, *inputs))
     return wrap(params), params, layouts, config
