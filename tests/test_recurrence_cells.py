@@ -231,8 +231,13 @@ def test_an_interpreted_checked_maps_call_refuses_rime_named():
     assert refused.value.first.code == "varying", refused.value
 
 
-@pytest.mark.parametrize("name", ["nemotron-h-4b-ssd", "nemotron-h-30b-ssd"])
-def test_the_ssd_benchmark_runs_the_layer_port_from_host_operands(name):
+@pytest.mark.parametrize(("name", "choice", "kernel"), [
+    ("nemotron-h-4b-ssd", Choice.SSD, "pallas"),
+    ("nemotron-h-30b-ssd", Choice.SSD, "pallas"),
+    ("kimi-linear-kda", Choice.GATED_DELTA_RULE, "fla"),
+    ("qwen3-next-gdn", Choice.GATED_DELTA_RULE, "fla"),
+])
+def test_the_benchmark_runs_the_layer_port_from_host_operands(name, choice, kernel):
     import dataclasses
 
     bench = load("benchmark_recurrence")
@@ -241,10 +246,20 @@ def test_the_ssd_benchmark_runs_the_layer_port_from_host_operands(name):
     with generation.assumed("sm90"):
         with jax.transfer_guard_host_to_device("disallow_explicit"):
             arms, refusals, inputs, cotangents = bench.jax_parts(shape, host=True)
-        assert not refusals["hand"]
+        assert not refusals.get("hand")
         with generation.routes() as routes:
-            outputs, grads = jax.eval_shape(bench.forward_backward(arms["hand"]), cotangents, *inputs)
-        assert (Choice.SSD, "pallas") in _routes(routes)
+            program, (outputs, grads) = jax.make_jaxpr(
+                bench.forward_backward(arms["hand"]), return_shape=True)(cotangents, *inputs)
+        assert (choice, kernel) in _routes(routes)
+        if shape.kind == "kda":
+            # Kimi's lower bound avoids a mask the size of all key decays,
+            # in both the forward clamp and its transpose.
+            from dew.nn.programs import equations
+
+            decay = inputs[3]
+            masks = [result.aval.shape for eqn in equations(program.jaxpr) for result in eqn.outvars
+                     if getattr(result.aval, "dtype", None) == jnp.bool_]
+            assert decay.shape not in masks
     for found, supplied in ((outputs, cotangents), (grads, inputs)):
         assert [(x.shape, x.dtype) for x in found] == [(x.shape, x.dtype) for x in supplied]
 
@@ -280,16 +295,18 @@ def test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it(monkeypatch, 
     from dew.telemetry import benchmark
 
     bench = load("benchmark_recurrence")
+    forward, trained = [], []
+
     class Timed:
         def kernels(self, compiled, *operands):
+            result = jax.eval_shape(compiled, *operands)
+            if isinstance(result, tuple):
+                trained.append(result)
+                raise benchmark.NoKernels("no kernel of the call was read")
+            forward.append(result)
             return [benchmark.KernelTime("short_conv", 1.5)]
 
-    class Unmeasurable:
-        def kernels(self, compiled, *operands):
-            raise benchmark.NoKernels("no kernel of the call was read")
-
-    windows = iter((Timed(), Unmeasurable()))
-    monkeypatch.setattr(benchmark, "device_time", lambda: contextlib.nullcontext(next(windows)))
+    monkeypatch.setattr(benchmark, "device_time", lambda: contextlib.nullcontext(Timed()))
     with pytest.raises(SystemExit) as ended:
         bench.main(["jax", "--shape", "qwen3.5-9b-conv", "--arm", "hand", "--length", "64", "--warmup", "1",
                     "--repeats", "2"])
@@ -297,3 +314,7 @@ def test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it(monkeypatch, 
     (row,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
     assert row["fwd_ms"] == 1.5 and row["fwd_bwd_ms"] is None, row
     assert row["failed_stage"] == "fwd_bwd_ms" and row["error"], row
+    (output, (dx, dtaps)), = trained
+    assert forward and all(result == output for result in forward)
+    assert dx == output and dx.shape[1] == 64
+    assert dtaps == S((dx.shape[-1], 1, bench.SHAPES[row["shape"]].taps), BF)
