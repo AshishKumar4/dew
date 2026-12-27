@@ -948,12 +948,13 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
         whole = model_inputs(stepping.device, batch) if has_batch_stats else None
-        if prepares_apart:
+        if pre_micro is not None:
             transformed = pre_micro
             admitted = pre_admitted
         else:
             transformed = model_inputs(stepping.device, micro)
             admitted = settings.objective.admit_device(transformed) if stepping.device else None
+        admitted = settings.objective.admit_at(transformed, current.updates, admitted)
         advanced, loss, aux, committed = body(stepping.fetched(current, shardings),
                                               transformed, part, batch_tokens(micro),
                                               micro.get(CLOSES_WINDOW), whole, admitted)

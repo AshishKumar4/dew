@@ -599,3 +599,78 @@ def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_ba
                                    sampling=Sampling(temperature=0, strategy=strategy))
                           for strategy in (Sample(), Speculative(block=3)))
     np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
+
+
+def test_a_looped_qwen4_exp_model_exports_its_reads_and_router_deltas_and_reads_back(tmp_path):
+    """A looped Qwen4-Exp model (`ResidualReads(TimeReads)` and per-pass router deltas) serves its reads'
+    leaves, its routers' deltas and its delta nets' state scalars at fp32 among bf16 weights (`_served`, as a
+    checkpoint stored at bf16 holds them), saves its loop as `loopres_config` with its `model.loop_*` leaves
+    and each router's `layers.*.mlp.gate.pass_delta`, `[knots, experts, hidden]` as vLLM's gate holds it, and
+    reads back as the same model, its logits bit for bit at two passes and at four."""
+    import json
+
+    from safetensors import safe_open
+
+    from dew.inference.rollouts import _published, _served
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    loaded = _loaded("qwen4-exp-tiny")
+    rule = ResidualReads(block_size=1, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
+                         adapter_rank=4, memory_lanes=1, identity_keys=True, core_read=True)
+    loop = Loop(steps=4, layers=(1, 3), step_norm=False, sampler="exp", router_deltas=True, rule=rule)
+    model = loaded.model.clone(loop=loop)
+    ids = jnp.asarray(np.random.default_rng(17291).integers(0, model.vocab_size, (2, 10)), jnp.int32)
+    drawn = nn.unbox(jax.jit(model.init)(jax.random.key(1), ids))
+    rng = np.random.default_rng(17292)
+
+    def moved(path, leaf):
+        keys = tuple(str(getattr(key, "key", key)) for key in path)
+        if (len(keys) > 1 and keys[1].startswith("loop_")) or keys[-1] in ("pass_delta", "A_log", "dt_bias"):
+            return jnp.asarray(rng.normal(0.0, 0.05, leaf.shape), leaf.dtype)
+        return leaf
+
+    variables = jax.tree_util.tree_map_with_path(moved, drawn)
+    served = _served(variables, jnp.bfloat16)
+    held = {"loop": 0, "delta": 0, "kernel": 0}
+    for path, leaf in jax.tree_util.tree_leaves_with_path(served["params"]):
+        keys = tuple(str(getattr(key, "key", key)) for key in path)
+        if keys[0].startswith("loop_"):
+            assert leaf.dtype == jnp.float32, keys
+            held["loop"] += 1
+        elif keys[-1] == "pass_delta":
+            assert leaf.dtype == jnp.float32, keys
+            held["delta"] += 1
+        elif keys[-1] == "kernel":
+            assert leaf.dtype == jnp.bfloat16, keys
+            held["kernel"] += 1
+    assert held["loop"] > 0 and held["delta"] == 2 and held["kernel"] > 0, held
+
+    saved = tmp_path / "looped_qwen4"
+    release = PretrainedDecoder.from_model(model, variables)
+    release.save(saved)
+    pushed = _published(release, variables, jnp.dtype("bfloat16")).export()
+    expected = release.export(served)
+    recurrent = [name for name in expected if name.endswith((".A_log", ".dt_bias"))]
+    assert recurrent
+    for name in recurrent:
+        actual = np.asarray(pushed[name])
+        assert actual.dtype == np.float32
+        np.testing.assert_array_equal(actual, np.asarray(expected[name]), err_msg=name)
+    config = json.loads((saved / "config.json").read_text(encoding="utf-8"))["loopres_config"]
+    assert (config["loop_start"], config["loop_end"], config["router_deltas"], config["sampler"]) == (
+        1, 3, True, "exp")
+    names, deltas = set(), {}
+    for shard in saved.glob("*.safetensors"):
+        with safe_open(shard, "np") as tensors:
+            held = list(tensors.keys())
+            names.update(held)
+            deltas.update({name: tensors.get_tensor(name).shape for name in held
+                           if name.endswith(".mlp.gate.pass_delta")})
+    assert any(name.startswith("model.loop_") for name in names), sorted(names)
+    assert deltas == {f"model.layers.{layer}.mlp.gate.pass_delta": (2, 4, 64) for layer in (1, 2)}, deltas
+
+    back = Pretrained.load(saved, dtype="float32")
+    assert back.model == model
+    for passes in (2, 4):
+        np.testing.assert_array_equal(np.asarray(back.model.apply(back.variables, ids, loop_passes=passes)),
+                                      np.asarray(model.apply(variables, ids, loop_passes=passes)))

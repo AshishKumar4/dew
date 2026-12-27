@@ -284,6 +284,9 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         """The actor's admission (`GRPOObjective.admit`) of the batch its policy and its critic read."""
         self.actor.admit(batch)
 
+    def admit_at(self, batch: Batch, updates: jax.Array, prior: jax.Array | None = None) -> jax.Array | None:
+        return self.actor.admit_at(batch, updates, prior)
+
     def admit_shapes(self, batch: Batch) -> None:
         """Delegate post-`DeviceStep` shape admission to the actor (`GRPOObjective.admit_shapes`)."""
         self.actor.admit_shapes(batch)
@@ -563,9 +566,14 @@ class PPORollout:
             Synchronous(self.episodes),
             groups=self.groups, log=self.log, scorer=self.objective, estimates_advantages=False))
 
-    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool:
+    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT],
+                                       updates: int = 0) -> bool:
         """Delegate reference-weight requirement (`reward_kl`) to the underlying scheduler (row 17805)."""
-        return self.rollout.reads_reference(objective)
+        return self.rollout.reads_reference(objective, updates)
+
+    def draws_passes(self, draw: Callable[[int], int] | None) -> None:
+        """Draw each PPO episode at the same loop depth as its policy step."""
+        self.rollout.draws_passes(draw)
 
     @property
     def metrics(self) -> Mapping[str, float]:

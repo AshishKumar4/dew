@@ -251,6 +251,31 @@ def test_a_running_rollout_goes_stale_by_the_weights_that_began_it():
     assert prompts.oldest_version(rollout) == 1
     prompts.close()
 
+    # A gateway reporting a future version must fail admission. A
+    # transient wrong stamp must not disappear on an unsolicited redraw.
+    from test_grpo import trainer_of
+
+    from dew.data.dataset import DataPartition, Loader, replayed
+
+    class Ahead(Served):
+        def submit(self, task, samples, *, version, key, loop_passes=None):
+            return super().submit(task, samples, version=version + int(not self.submitted), key=key,
+                                  loop_passes=loop_passes)
+
+    gateway = Ahead({"1": varying(1)})
+    scheduler = RolloutScheduler(Asynchronous(gateway, gateway, objective, width=16, rows=2),
+                                 groups=2, scorer=objective)
+    loader = Loader(train=replayed(lambda _: iter([{"task_id": np.asarray([1])}])),
+                    val=None, records=None, batch=1)
+    try:
+        batch, = scheduler.tasks(loader).train(DataPartition())
+        state = trainer_of(objective).initial_state()
+        with pytest.raises(ValueError):
+            scheduler(state, batch, jax.random.key(2), objective=objective)
+        assert len(gateway.submitted) == 1
+    finally:
+        scheduler.close()
+
 
 SPLIT_STEPS = 3
 """The steps of the runs whose packed rows are read whole and in microbatches."""
