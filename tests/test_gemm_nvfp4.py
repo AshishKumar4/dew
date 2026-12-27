@@ -158,8 +158,9 @@ def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision(dtype, 
     routes = ({"nvfp4": "xla", "grouped_matmul": "xla"} if split else
               {"nvfp4": "packed", "grouped_matmul": "rime"})
     with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**routes):
+        placement = PartitionSpec("data") if split else PartitionSpec()
+        x, picks, cotangent = (jax.device_put(value, placement) for value in (rows, table, dy))
         for matrix in matrices:
-            x, picks, cotangent = (jax.device_put(value, PartitionSpec("data")) for value in (rows, table, dy))
             held = jax.device_put(matrix, NamedSharding(mesh, PartitionSpec()))
             out, gradient = run(x, held, picks, cotangent)
             reference = np.asarray(rows, np.float32)[np.asarray(table), :128] * 256
