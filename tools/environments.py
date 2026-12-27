@@ -121,7 +121,11 @@ def kept(cache: Path) -> list[tuple[Path, Path]]:
 def last_asked(lock: Path, folder: Path) -> float:
     """When the environment `folder` was last asked for: each ask opens its `lock` for writing, which dates it
     (`built`). One no lock was made for yet is as old as its folder."""
-    return (lock if lock.exists() else folder).stat().st_mtime
+    made = folder.stat().st_mtime
+    try:
+        return lock.stat().st_mtime
+    except FileNotFoundError:
+        return made
 
 
 def evict(environments: Iterable[tuple[Path, Path]], free: int = 0) -> None:
@@ -129,9 +133,12 @@ def evict(environments: Iterable[tuple[Path, Path]], free: int = 0) -> None:
     deleted, and, on each disk with less than `free` bytes then free, the one least recently asked for, but
     none asked for in `ASKED_SECONDS`. One a disk a call, so that whoever keeps several caches on a disk takes
     from each in turn."""
-    there = sorted((each for each in environments if each[1].exists()), key=lambda each: last_asked(*each))
+    asked: list[tuple[float, Path, Path]] = []
+    for lock, folder in environments:
+        with contextlib.suppress(FileNotFoundError):  # Another evictor's, since this one listed it.
+            asked.append((last_asked(lock, folder), lock, folder))
     disks: dict[int, list[tuple[Path, Path]]] = {}
-    for lock, folder in there:
+    for _, lock, folder in sorted(asked):
         if not dropped(lock, folder, UNUSED_SECONDS):
             disks.setdefault(folder.parent.stat().st_dev, []).append((lock, folder))
     for left in disks.values():
