@@ -23,7 +23,7 @@ from jax import lax
 
 from dew.mesh import LogicalAxes
 from dew.nn.dropout import kept
-from dew.nn.expert_routes import Gathered, Groups, _rows_at
+from dew.nn.expert_routes import Gathered, Groups, _landed, _rows_at
 from dew.nn.sharding import LOW_RANK_FACTORS, factor_axes
 
 type Product = Callable[..., jax.Array]
@@ -129,7 +129,7 @@ class LowRank:
                                  method='scan_unrolled')
         scales = jnp.asarray(self.site.scale, delta.dtype)[group % len(self.site.scale)]
         if scatter is not None:
-            scales = jnp.zeros_like(scales).at[scatter].set(scales, unique_indices=True)
+            scales = _landed(scales, scatter)
         return scales[:, None]
 
     def _dropped(self, rows: jax.Array, key: jax.Array) -> jax.Array:
