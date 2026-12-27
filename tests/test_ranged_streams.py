@@ -192,12 +192,12 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
 
 
-def _readers(lowered, count):
+def _readers(compiled, count):
     """Each native launch's inputs and the kernel output slots supplying its fp32 row statistics."""
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import element_type
 
-    module, = hlo.compiled_modules(lowered.compile())
+    module, = hlo.compiled_modules(compiled)
     entry = {op.name: op for op in hlo.instructions(module) if op.entry}
     launches = {name for name, op in entry.items() if op.custom_call_target == "__rime$kernel"}
     for name in launches:
@@ -219,47 +219,63 @@ def _readers(lowered, count):
 
 
 @RIME_LAUNCHES
-@pytest.mark.parametrize("factors,train,devices", [
-    (jnp.bfloat16, False, 1), (jnp.float32, False, 1), (jnp.bfloat16, True, 1), (jnp.bfloat16, True, 2)],
-    ids=["narrow", "wide", "training", "split"])
-def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(factors, train, devices):
-    """The grouped write accepts fp32 factors on bf16 streams, and the down projection
-    and injection share one product beside Rime's separate gated read."""
-    from jax.sharding import PartitionSpec
-    from kernel_compile import Expected, lowered_for
+@pytest.mark.parametrize("mode", ["narrow", "wide", "training", "split", "host"])
+def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode):
+    """Keep the stream projection and gated read native through partitioning and host lookups.
+    The grouped write accepts both fp32 and bf16 injection factors on bf16 streams."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import _device, compiling_for
 
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.host_memory import rows_at
     from dew.nn.norms import Injected
     from dew.nn.sharding import placing
 
+    devices = 2 if mode == "split" else 1
+    mesh = _device("sm103", (("data", devices),))
+    whole = NamedSharding(mesh, PartitionSpec())
+    split = NamedSharding(mesh, PartitionSpec("data"))
+    factors = jnp.float32 if mode == "wide" else jnp.bfloat16
+    train = mode in ("training", "split", "host")
     spec = HyperConnections(head="gated", hc_mult=4, hc_lowrank=256)
     site = GatedResidual(spec, 2048, dtype=jnp.bfloat16)
     rows = 512
-    streams = jax.ShapeDtypeStruct((devices, rows, 4, 2048), jnp.bfloat16)
-    output = jax.ShapeDtypeStruct((devices, rows, 2048), factors)
-    injection = jax.ShapeDtypeStruct((devices, rows, 4), factors)
+    streams = jax.ShapeDtypeStruct((devices, rows, 4, 2048), jnp.bfloat16, sharding=split)
+    injection = jax.ShapeDtypeStruct((devices, rows, 4), factors, sharding=split)
     variables = nn.unbox(jax.eval_shape(site.init, jax.random.key(0), streams))
+    variables = jax.tree.map(lambda leaf: leaf.update(sharding=whole), variables)
 
     def update(params, x, branch, weights):
         return site.apply(params, x, Injected(branch, weights))
 
-    def training(*args):
-        values, pull = jax.vjp(update, *args)
+    def step(params, x, weights, branch, ids):
+        if ids is not None:
+            branch = rows_at(branch, ids)
+        if not train:
+            return update(params, x, branch, weights)
+        values, pull = jax.vjp(update, params, x, branch, weights)
         return values, pull(jax.tree.map(jnp.ones_like, values))
 
-    split = PartitionSpec("data")
-    mesh = Expected((("data", devices),), (None, split, split, split), frozenset())
-    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+    if mode == "host":
+        branch = jax.ShapeDtypeStruct((65536, 2048), factors, sharding=whole.with_memory_kind("pinned_host"))
+        ids = jax.ShapeDtypeStruct((devices, rows), jnp.int32, sharding=split)
+    else:
+        branch = jax.ShapeDtypeStruct((devices, rows, 2048), factors, sharding=split)
+        ids = None
+    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)), compiling_for("sm103", mesh),
           generation.chosen(rms_norm="rime", gated_read="rime")):
-        lowered = lowered_for(training if train else update, (variables, streams, output, injection),
-                              "sm103", mesh if devices > 1 else None)
+        lowered = jax.jit(step).lower(variables, streams, injection, branch, ids)
     calls = kernel_calls(lowered)
     norm, = (call for call in calls if call.name == "row_norm_fwd")
     assert ((rows, 2048), "bf16") in norm.signature[0], norm.signature
     products = [shape for call in calls if call.name == "gemm" for shape, _ in call.signature[1]]
     assert (rows, 260) in products and (rows, 4) not in products, products
-    consumers = list(_readers(lowered, rows * 4))
+    compiled = lowered.compile()
+    if mode == "host":
+        memory = compiled.memory_analysis()
+        assert memory is not None and memory.host_argument_size_in_bytes == branch.size * branch.dtype.itemsize
+    consumers = list(_readers(compiled, rows * 4))
     down, = [stats for shapes, stats in consumers if (8192, 260) in shapes and (rows, 8192) in shapes]
     assert all((8192, 4) not in shapes for shapes, _ in consumers)
     # Injection weights have the same shape. Require the exact same statistic in both consumers.
@@ -309,7 +325,7 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
 
     with generation.chosen(rms_norm="rime", grouped_matmul="rime"):
         lowered = lowered_for(trained if kind in ("train", "weights") else projected, args, "sm103")
-    launches = list(_readers(lowered, rows))
+    launches = list(_readers(lowered.compile(), rows))
     product, = [stats for shapes, stats in launches if {matrix, (depth,), (rows, depth)} <= shapes]
     assert product, launches
     if kind in ("train", "weights"):
