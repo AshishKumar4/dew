@@ -415,7 +415,7 @@ def test_triton_pricing_reads_the_executed_grid_and_live_tiles():
         launch = triton.launch(kernel, target)
         assert launch is not None
         priced = tuning_run._priced(run, (spec,))
-        assert priced is not None and priced.native_seconds == facts.quote_emitted([launch], target).seconds
+        assert priced is not None and priced.native.seconds == facts.quote_emitted([launch], target).seconds
         return priced.seconds, launch
 
     with generation.assumed("sm90"):

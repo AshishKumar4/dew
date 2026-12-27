@@ -12,7 +12,7 @@ from google.protobuf import empty_pb2
 from google.protobuf.message import DecodeError
 from google.protobuf.unknown_fields import UnknownFieldSet
 
-from dew.nn.kernels.kernel_names import LAUNCH_SUFFIX, kernel_of, launch_name
+from dew.nn.kernels.kernel_names import kernel_of, launch_name, native
 from dew.nn.kernels.sass import (
     moves_of,
     reconfigured,
@@ -131,9 +131,8 @@ def carried_entries(thunks: list[tuple[str, bytes]], *,
     their base name appears in `named`."""
     found: list[tuple[Binary, bytes]] = []
     for name, elf, shared, dimensions in _custom_kernels(thunks):
-        rime = name.startswith("rime_")
-        if rime or LAUNCH_SUFFIX.search(name) or kernel_of(name)[0] in named:
-            binary = binary_of(name, elf, kind="rime" if rime else "triton")
+        if native(name, named):
+            binary = binary_of(name, elf, kind="rime" if name.startswith("rime_") else "triton")
             threads = _launch_threads(dimensions)
             found.append((dataclasses.replace(binary, shared=shared, threads=threads), elf))
     return found

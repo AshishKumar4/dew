@@ -10,6 +10,7 @@ import logging
 import re
 import threading
 import weakref
+from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from dew import _cache, _records
@@ -73,6 +74,13 @@ def kernel_of(name: str) -> tuple[str, str | None, str | None]:
     if (index := INDEX_SUFFIX.search(kernel)):
         return kernel[:index.start()], None, index.group(1)
     return kernel, None, None
+
+
+def native(name: str, named: Collection[str] = ()) -> bool:
+    """Whether the device kernel `name` is a Rime or Pallas-Triton launch's, not one XLA compiled of its own
+    fusions: Rime's prefix, a launch's digest, or a Triton kernel without one that `named` lists."""
+    return (name.startswith("rime_") or LAUNCH_SUFFIX.search(name) is not None
+            or kernel_of(name)[0] in named)
 
 
 def launch_name(kernel: str, launch: str | None, index: str | None = None) -> str:
