@@ -928,43 +928,45 @@ NVFP4_READ = RimeRead(NVFP4_PACKING, _nvfp4_read)
 block scales the read's one side."""
 
 
-def _weight_only_preferred(count: int, width: int, depth: int, matrices: int, *,
-                           scale_mode: str, weight_bits: float) -> bool:
+def _rime_weight_only_or_read(rows: jax.Array, stored: jax.Array, scales: jax.Array, sizes: jax.Array,
+                              gather, first, *, dense: bool, read: RimeRead, scale_mode: str,
+                              weight_bits: float, depth: int, scale_out: float | None = None) -> jax.Array:
+    """Run grouped weight-only Rime GEMM (`scale_mode`) when planner-derived pricing prefers it and Rime
+    admits the launch; otherwise read the packed/coded bank through `read` (`rime_read`)."""
     from dew.nn.kernels.gemm_route import weight_only_preferred
 
-    return weight_only_preferred(count, width, depth, matrices, scale_mode=scale_mode,
-                                 weight_bits=weight_bits)
-
-
-def _rime_packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
-                 dense: bool) -> jax.Array:
-    """The NVFP4 product's launch at its operands (`nvfp4_product`'s order): grouped decode calls where
-    planner-derived weight-only pricing wins and Rime accepts `scale_mode='nvfp4_w'` run weight-only W4A16
-    grouped GEMM (divided by `bits.NVFP4_OWED` so `nvfp4_product`'s deferred factor cancels identically);
-    dense and larger calls read the packed words through `NVFP4_READ`."""
     count = rows.shape[0] if gather is None else gather.shape[0]
-    width, depth = words.shape[-2], words.shape[-1] * 8
-    if not dense and _weight_only_preferred(
-        count, width, depth, sizes.shape[0], scale_mode="nvfp4_w", weight_bits=4.5,
+    width = stored.shape[-2]
+    if not dense and weight_only_preferred(
+        count, width, depth, sizes.shape[0], scale_mode=scale_mode, weight_bits=weight_bits,
     ):
         from dew._rime import composites as rime
 
         def _wo_launch(r, w, sc, sz, g, f):
             r_bf = r.astype(jnp.bfloat16)
             w_g, sc_g = (jax.lax.stop_gradient(as_groups(each)) for each in (w, sc))
-            codes = jax.lax.bitcast_convert_type(w_g, jnp.uint8).reshape(*w_g.shape[:-1], w_g.shape[-1] * 4)
+            if scale_mode == "nvfp4_w":
+                w_g = jax.lax.bitcast_convert_type(w_g, jnp.uint8).reshape(*w_g.shape[:-1], w_g.shape[-1] * 4)
             scales_u8 = jax.lax.bitcast_convert_type(sc_g, jnp.uint8)
             tables = () if g is None else (g.astype(jnp.int32),)
-            made = rime.grouped_gmm(r_bf, codes, group_offsets(sz), scales_u8, *tables,
-                                    scale_mode="nvfp4_w", output_dtype=jnp.dtype(jnp.float32),
+            made = rime.grouped_gmm(r_bf, w_g, group_offsets(sz), scales_u8, *tables,
+                                    scale_mode=scale_mode, output_dtype=jnp.dtype(jnp.float32),
                                     gather_mode='gathered_rows' if tables else 'none',
                                     first=None if f is None else jnp.reshape(f, (1,)))
             assert isinstance(made, jax.Array), "an unpaired product has one output"
-            return made * jnp.float32(1.0 / bits.NVFP4_OWED)
+            return made if scale_out is None else made * jnp.float32(scale_out)
 
-        if rime.declined_here(_wo_launch, *_abstract(rows, words, scales, sizes, gather, first)) is None:
-            return _wo_launch(rows, words, scales, sizes, gather, first)
-    return rime_read(rows, words, sizes, scales, read=NVFP4_READ, dense=dense, gather=gather, first=first)
+        if rime.declined_here(_wo_launch, *_abstract(rows, stored, scales, sizes, gather, first)) is None:
+            return _wo_launch(rows, stored, scales, sizes, gather, first)
+    return rime_read(rows, stored, sizes, scales, read=read, dense=dense, gather=gather, first=first)
+
+
+def _rime_packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
+                 dense: bool) -> jax.Array:
+    """The NVFP4 product's launch at its operands (`nvfp4_product`'s order)."""
+    return _rime_weight_only_or_read(
+        rows, words, scales, sizes, gather, first, dense=dense, read=NVFP4_READ,
+        scale_mode="nvfp4_w", weight_bits=4.5, depth=words.shape[-1] * 8, scale_out=1.0 / bits.NVFP4_OWED)
 
 
 @functools.cache
@@ -988,31 +990,10 @@ block scales the read's one native `float8_e8m0fnu` side."""
 
 def _rime_mxfp8(rows: jax.Array, codes: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
                 dense: bool) -> jax.Array:
-    """The MXFP8 product's launch at its operands (`_rime_packed`'s order): grouped decode calls where
-    planner-derived weight-only pricing wins and Rime accepts `scale_mode='mxfp8_w'` run weight-only W8A16
-    grouped GEMM; dense and larger calls read the codes through `MXFP8_READ`."""
-    count = rows.shape[0] if gather is None else gather.shape[0]
-    width, depth = codes.shape[-2], codes.shape[-1]
-    if not dense and _weight_only_preferred(
-        count, width, depth, sizes.shape[0], scale_mode="mxfp8_w", weight_bits=8.25,
-    ):
-        from dew._rime import composites as rime
-
-        def _wo_launch(r, c, sc, sz, g, f):
-            r_bf = r.astype(jnp.bfloat16)
-            c_g, sc_g = (jax.lax.stop_gradient(as_groups(each)) for each in (c, sc))
-            scales_u8 = jax.lax.bitcast_convert_type(sc_g, jnp.uint8)
-            tables = () if g is None else (g.astype(jnp.int32),)
-            made = rime.grouped_gmm(r_bf, c_g, group_offsets(sz), scales_u8, *tables,
-                                    scale_mode="mxfp8_w", output_dtype=jnp.dtype(jnp.float32),
-                                    gather_mode='gathered_rows' if tables else 'none',
-                                    first=None if f is None else jnp.reshape(f, (1,)))
-            assert isinstance(made, jax.Array), "an unpaired product has one output"
-            return made
-
-        if rime.declined_here(_wo_launch, *_abstract(rows, codes, scales, sizes, gather, first)) is None:
-            return _wo_launch(rows, codes, scales, sizes, gather, first)
-    return rime_read(rows, codes, sizes, scales, read=MXFP8_READ, dense=dense, gather=gather, first=first)
+    """The MXFP8 product's launch at its operands (`_rime_packed`'s order)."""
+    return _rime_weight_only_or_read(
+        rows, codes, scales, sizes, gather, first, dense=dense, read=MXFP8_READ,
+        scale_mode="mxfp8_w", weight_bits=8.25, depth=codes.shape[-1])
 
 
 @dataclasses.dataclass(eq=False)
