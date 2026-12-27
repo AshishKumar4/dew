@@ -329,7 +329,7 @@ def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions
 
 @attending("reference")
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("layout", ["native", "hf", "ternary"])
+@pytest.mark.parametrize("layout", ["native", "hf", "ternary", "w4a4"])
 def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, layout):
     """A native release keeps the codes and projection depths. A Hugging Face
     release writes the embedding its decoder reads, including a tied head.
@@ -343,7 +343,18 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, layout
     from dew.quantization import QUANTIZATION, coded_tables
     from dew.state import TrainState
 
-    if layout != "hf":
+    if layout == "w4a4":
+        source = _w4a16_qwen3(tmp_path / "modelopt", activations=True)
+        decoder = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
+        # A direct source write has the original input codec. The run's
+        # inferred Qwen3 format has no equivalent to it.
+        exported = decoder.export()
+        original = read_weights(source)
+        for name in PACKED_MLP:
+            scale = f"model.layers.0.mlp.{name}.input_scale"
+            np.testing.assert_array_equal(exported[scale], original[scale])
+        model, variables = decoder.model, decoder.variables
+    elif layout != "hf":
         from dew.nn.kernels.formats import Bf16Window, TernaryWeights
 
         if layout == "native":
@@ -393,7 +404,10 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, layout
         deferred = saved.placement(mesh=mesh, layout=placement).place(host)
         for tree in (placed.variables, deferred):
             planes = tree[QUANTIZATION]
-            for plane in jax.tree.leaves((planes["embed_tokens"], planes["layers_0"]["self_attn"])):
+            checked = [planes["embed_tokens"]]
+            if layout != "w4a4":
+                checked.append(planes["layers_0"]["self_attn"])
+            for plane in jax.tree.leaves(checked):
                 assert plane.sharding.shard_shape(plane.shape) == (plane.shape[0] // 2, *plane.shape[1:])
     else:
         table = coded[QUANTIZATION]["embed_tokens"]["embedding"]

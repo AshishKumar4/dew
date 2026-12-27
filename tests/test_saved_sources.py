@@ -702,10 +702,9 @@ def test_a_run_from_a_saved_chat_format_decision_run_loads_its_head_or_draws_a_n
 
 
 @attending("reference")
-def test_a_joint_head_releases_its_ternary_backbone_with_the_activation_rule(tmp_path):
-    """An otherwise writable Qwen3 has a ternary projection under the
-    backbone component. Its decision release must preserve that product.
-    """
+@pytest.mark.parametrize("component", ["backbone", "head"])
+def test_a_joint_head_preserves_its_ternary_projections_and_calibration(tmp_path, component):
+    """The release keeps the activation rule in either component, even without the run."""
     import jax.numpy as jnp
     from decision_support import brief_joint_row, fitted
 
@@ -713,6 +712,7 @@ def test_a_joint_head_releases_its_ternary_backbone_with_the_activation_rule(tmp
     from dew.checkpoints import Checkpoints
     from dew.data.text import HFTokenizer
     from dew.decision import Choice, DecisionObjective, Example, JointSchemaHead, Specials
+    from dew.decision.calibration import Calibration, Temperatures
     from dew.nn.kernels.formats import TernaryWeights
     from dew.quantization import QUANTIZATION
     from dew.state import TrainState
@@ -729,9 +729,14 @@ def test_a_joint_head_releases_its_ternary_backbone_with_the_activation_rule(tmp
         model, tokenizer=tokenizer, layout=layout,
         head=JointSchemaHead(256, width=16, routing_layers=1, layers=1, heads=2, feedforward=32))
     variables = unboxed(objective.init(jax.random.key(1)))
-    layer = variables["params"]["backbone"]["layers_0"]["self_attn"]
-    key = TernaryWeights.of(layer.pop("k_proj")["kernel"])
-    variables[QUANTIZATION] = {"backbone": {"layers_0": {"self_attn": {"k_proj": {"kernel": key}}}}}
+    params = variables["params"][component]
+    if component == "backbone":
+        key = TernaryWeights.of(params["layers_0"]["self_attn"].pop("k_proj")["kernel"])
+        packed = {"layers_0": {"self_attn": {"k_proj": {"kernel": key}}}}
+    else:
+        memory = TernaryWeights.of(params.pop("memory_projection")["kernel"])
+        packed = {"memory_projection": {"kernel": memory}}
+    variables[QUANTIZATION] = {component: packed}
     one = jnp.asarray(1, jnp.int32)
     state = TrainState(step=one, microstep=one, updates=one, variables=variables, opt_state=(),
                        ema=None, key=jax.random.key(0), scale=None, window_size=one)
@@ -739,11 +744,16 @@ def test_a_joint_head_releases_its_ternary_backbone_with_the_activation_rule(tmp
     with Checkpoints(str(root)) as checkpoints:
         checkpoints.save(1, state, artifact=objective.inference_record(), tokenizer=tokenizer)
     saved = SavedRun.pinned(str(root))
-    export_run(saved, release)
+    task = Decide.from_saved(saved, dtype="bfloat16")
+    if component == "backbone":
+        export_run(saved, release)
+    else:
+        task = dataclasses.replace(task, calibration=Calibration(Temperatures(default=1.75)))
+        task.save_pretrained(release)
+    expected = task("refund", question)["team"].probabilities
+    shutil.rmtree(root)
     restored = Decide.from_pretrained(release, dtype="bfloat16")
-    expected = Decide.from_saved(saved, dtype="bfloat16")("refund", question)
-    np.testing.assert_array_equal(restored("refund", question)["team"].probabilities,
-                                  expected["team"].probabilities)
+    np.testing.assert_array_equal(restored("refund", question)["team"].probabilities, expected)
 
 
 @pytest.mark.mesh(devices=8)
