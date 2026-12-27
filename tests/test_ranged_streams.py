@@ -274,9 +274,12 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
     compiled = lowered.compile()
     if mode == "host":
         memory = compiled.memory_analysis()
-        assert memory is not None and memory.host_argument_size_in_bytes == branch.size * branch.dtype.itemsize
+        held = branch.size * branch.dtype.itemsize
+        assert memory is not None and memory.host_argument_size_in_bytes == held, memory
     consumers = list(_readers(compiled, rows * 4))
-    down, = [stats for shapes, stats in consumers if (8192, 260) in shapes and (rows, 8192) in shapes]
+    projections = [stats for shapes, stats in consumers if {(8192, 260), (rows, 8192)} <= shapes]
+    assert len(projections) == 1 and projections[0], consumers
+    down = projections[0]
     assert all((8192, 4) not in shapes for shapes, _ in consumers)
     # Injection weights have the same shape. Require the exact same statistic in both consumers.
     shared = [shapes for shapes, stats in consumers if (8192, 260) not in shapes and stats & down]
