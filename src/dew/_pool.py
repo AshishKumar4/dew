@@ -291,13 +291,14 @@ which no line the rank writes reaches (row 19440)."""
 class HostShare:
     """This process's share of its host among its pool's processes there (its kernel's boot), as they stood
     when it joined (`share_host`): `cpus`, its share of the CPUs it is allowed, each over the processes on its
-    host allowed that CPU (None where it joined no pool: the CPUs it is allowed over `processes`); `processes`, its pool's processes on its host, among which the host's memory is shared;
-    and `bound`, each cgroup level that bounds it (a CPU quota's or a memory limit's, by its `level_identity`)
-    and how many of those processes it bounds, among which its quota or its limit is shared. A host is sized
-    for this share (`dew.data.dataset.Host.current`): eight processes of a node each sized its loading workers
-    for the whole node, about 1,670 workers, and the node ran 1.7 TB out of memory (2026-12-02); processes
-    pinned to overlapping CPUs, or under one limited parent through cgroups of their own, each sized for the
-    whole of what they share (row 15385)."""
+    host allowed that CPU (None where it joined no pool: the CPUs it is allowed over `processes`);
+    `processes`, its pool's processes on its host, among which the host's memory is shared; and `bound`, each
+    cgroup level that bounds it (a CPU quota's or a memory limit's, by its `level_identity`) and how many of
+    those processes it bounds, among which its quota or its limit is shared. A host is sized for this share
+    (`dew.data.dataset.Host.current`): eight processes of a node each sized its loading workers for the whole
+    node, about 1,670 workers, and the node ran 1.7 TB out of memory (2026-12-02); processes pinned to
+    overlapping CPUs, or under one limited parent through cgroups of their own, each sized for the whole of
+    what they share (row 15385)."""
 
     cpus: float | None = None
     processes: int = 1
