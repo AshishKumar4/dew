@@ -297,9 +297,13 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
 
 
 @RIME_LAUNCHES
-@pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts", "hopper"])
+@pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts", "one tile",
+                                  "hopper"])
 def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
-    """Check shared statistics on Blackwell and register use in a wide Hopper training step."""
+    """Check shared statistics on Blackwell and register use in a wide Hopper training step. A fused norm
+    replays for each tile of N its product stages, so Rime joins it where N is one tile ("one tile": 128
+    columns, where the product must read the scale and row statistic beside its input) and may keep it
+    apart where N spans several (1536 columns); either way the forward and both pullbacks are there."""
     from kernel_compile import lowered_for
 
     from dew.nn.backbones.decoder_block import _read_prenormed, residual_normed
@@ -308,7 +312,7 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
     from dew.nn.norms import RMSNorm
 
     hopper = kind == "hopper"
-    rows, depth, width = (32768, 2560, 4096) if hopper else (512, 1024, 1536)
+    rows, depth, width = (32768, 2560, 4096) if hopper else (512, 1024, 128 if kind == "one tile" else 1536)
     matrix = (4, depth, width) if kind == "experts" else (depth, width)
     matrix_dtype = jnp.float32 if kind == "master" else jnp.bfloat16
     args = (jax.ShapeDtypeStruct((2, rows // 2, depth), jnp.bfloat16),
@@ -337,20 +341,27 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
         call = trained if kind in ("train", "weights", "hopper") else projected
         compiled = lowered_for(call, args, "sm90" if hopper else "sm103").compile()
     consumers = list(_readers(compiled, rows))
-    if hopper:
+    launches = [(set(inputs), stats) for inputs, _, stats in consumers]
+    fused = [stats for shapes, stats in launches if {matrix, (depth,), (rows, depth)} <= shapes]
+    if hopper or (not fused and kind != "one tile"):
         from dew.nn.kernels import assembled
 
-        # The cost model may choose a separate norm. Identify the forward and both pullbacks
-        # by their input pairs and results, irrespective of the chosen gate or tile.
+        # The cost model may choose a separate norm. Identify the forward and the pullbacks the call
+        # takes by their input pairs and results, irrespective of the chosen gate or tile.
         x, y = (rows, depth), (rows, width)
-        for pair, output in (({x, matrix}, y), ({x, y}, matrix), ({y, matrix}, x)):
+        made = [({x, matrix}, y)]
+        if kind in ("train", "weights", "hopper"):
+            made.append(({y, matrix}, x))
+        if kind in ("weights", "hopper"):
+            made.append(({x, y}, matrix))
+        for pair, output in made:
             assert any(pair <= set(inputs) and any(shape[-2:] == output for shape in outputs)
                        for inputs, outputs, _ in consumers), (pair, output, consumers)
-        binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
-        assert len(binaries) == len(consumers) and all(b.frame == 0 for b in binaries), binaries
+        if hopper:
+            binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
+            assert len(binaries) == len(consumers) and all(b.frame == 0 for b in binaries), binaries
         return
-    launches = [(set(inputs), stats) for inputs, _, stats in consumers]
-    product, = [stats for shapes, stats in launches if {matrix, (depth,), (rows, depth)} <= shapes]
+    product, = fused
     assert product, launches
     if kind in ("train", "weights"):
         assert any(product & stats for shapes, stats in launches
