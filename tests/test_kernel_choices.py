@@ -497,11 +497,15 @@ def test_explicit_tp_xla_passthrough_and_gemm_t():
                                 sharding=NamedSharding(tp_mesh, PartitionSpec("tp", None)))
     lhs_t = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16,
                                  sharding=NamedSharding(tp_mesh, PartitionSpec("tp", None)))
+    rep_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                  sharding=NamedSharding(tp_mesh, PartitionSpec()))
     with generation.assumed("sm103"), jax.set_mesh(tp_mesh):
         tp_compiled = jax.jit(inner_xla_only).lower(x_tp, w_tp).compile()
         tp_grad_compiled = jax.jit(jax.grad(inner_xla_grad, argnums=(0, 1))).lower(x_tp, w_tp).compile()
         tp_t_compiled = jax.jit(inner_xla_gemm_t).lower(lhs_t, lhs_t).compile()
-    for compiled in (tp_compiled, tp_grad_compiled, tp_t_compiled):
+        onesided_l = jax.jit(inner_xla_only).lower(x_tp, rep_tp).compile()
+        onesided_r = jax.jit(inner_xla_only).lower(rep_tp, w_tp).compile()
+    for compiled in (tp_compiled, tp_grad_compiled, tp_t_compiled, onesided_l, onesided_r):
         (tp_mod,) = hlo.compiled_modules(compiled)
         assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(tp_mod))
     assert collective_axes(tp_compiled, tp_mesh) == {("all-reduce", frozenset({"tp"}))}
