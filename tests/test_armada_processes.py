@@ -210,7 +210,7 @@ def test_a_report_its_killed_pytest_cut_short_greens_nothing_and_the_tasks_other
                "            kept.truncate(5)\n")
     written(tmp_path, {"cut/conftest.py": cutting,
                        "cut/test_cut.py": "def test_cut():\n    pass\n",
-                       "cut/test_import.py": "import pytest\npytest.importorskip('missing_example_package')\n",
+                       "cut/test_import.py": "import pytest\npytest.importorskip('no_such_package')\n",
                        "test_whole.py": "def test_whole():\n    pass\n"})
     interpreter(tmp_path, "3.12")
     out = tmp_path / "verdict.json"
