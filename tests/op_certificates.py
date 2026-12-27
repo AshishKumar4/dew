@@ -80,7 +80,7 @@ operand beside bf16 (the recurrence inverse's merges), which is none of them."""
 FORMATS = {"float32": FLOAT32, "bfloat16": BFLOAT16}
 TFLOAT32 = Format("tfloat32", 11, FLOAT32.emin, FLOAT32.emax)
 """TF32: fp32's range at 11 bits, the operands a GPU's tensor cores multiply fp32 products in at the default
-precision (src/dew/nn/kernels/templates/product.py); no array holds it, so it is no dtype's (FORMATS) and
+precision (src/dew/nn/kernels/product.py); no array holds it, so it is no dtype's (FORMATS) and
 its precision is declared here."""
 
 
@@ -142,7 +142,7 @@ def rounded_away(value, fmt: Format) -> np.ndarray:
 
 def tf32_operand(values) -> np.ndarray:
     """fp32 operands' values (as float64) as a tensor core multiplies them in a TF32 product (an fp32 product
-    at the default precision, src/dew/nn/kernels/templates/product.py): rounded to TF32 to nearest, a tie away
+    at the default precision, src/dew/nn/kernels/product.py): rounded to TF32 to nearest, a tie away
     from zero (PTX's cvt.rna.tf32.f32), as the GEMM template's Triton launches read both operands of the
     forward's, the input gradient's and the kernel gradient's products on an A100 and an H100 (row 2084, link
     2: each of 38,400 values of each operand, 30% of them ties, read so, where 85% were their round to

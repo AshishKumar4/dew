@@ -31,10 +31,9 @@ from dataclasses import asdict, dataclass, replace
 import jax
 
 from dew._records import JSON, listed, record as read_record
-from dew.nn.kernels import generation, targets
+from dew.nn.kernels import generation, refusals, targets
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.lowered import KernelCall, kernel_launches
-from dew.nn.kernels.templates import refusals
 from dew.telemetry.instrumentation import sizes
 
 _log = logging.getLogger(__name__)

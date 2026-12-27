@@ -202,7 +202,7 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
 
 
 def _gated_attention(implementation, cos, sin, **options):
-    from dew.nn.kernels.templates.hooks import Hook, Kind, Side
+    from dew.nn.kernels.hooks import Hook, Kind, Side
     from dew.nn.mixers.attention import _gate_of
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotation_prologue
@@ -221,10 +221,14 @@ def _gated_attention(implementation, cos, sin, **options):
 
 @pytest.mark.parametrize("dropping", [False, True], ids=["plain", "dropping"])
 def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_launch(dropping):
-    """Check the gated launch and its six gradients, including a separate delta under dropout."""
+    assert_gated_attention(64, dropping=dropping)
+
+
+def assert_gated_attention(width: int, *, dropping: bool = False):
+    """Check all six gradients, including a separate delta under dropout."""
     from dew.nn.rope import rotary_freqs
 
-    tokens, heads, width = 64, 4, 64
+    tokens, heads = 64, 4
     cos, sin = rotary_freqs(jnp.arange(tokens), width, 10000.0, dtype=jnp.float32)
     dropped = ({"dropout_rate": 0.25, "dropout_rng": jax.random.key(3), "deterministic": False} if dropping
                else {})
@@ -247,7 +251,7 @@ def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_la
     assert deltas == ([("", True), ("sigmoid", False)] if dropping else [("sigmoid", False)]), deltas
     assert (backward["query_rope"], backward["key_rope"]) == (True, True), backward
     assert_as_exact(jax.jit(gated("rime")), jax.jit(gated("reference" if dropping else "xla")), draw,
-                    f"gated, normed and rotated rime, {'dropping' if dropping else 'plain'}",
+                    f"gated, normed and rotated rime {width}, {'dropping' if dropping else 'plain'}",
                     seeds=FEWEST_SEEDS)
 
 
@@ -287,10 +291,10 @@ def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_refe
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
-    """A plain step passes bf16 dO. A Qwen3.5-4B packed step passes the gate's fp32 dO to the
-    backward, which must fit both that gradient and its partial RoPE pullback on each GPU."""
+    """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic."""
     from dew._rime import rows_dispatch
     from dew._rime.composites import common
+    from dew.nn.numerics import Numerics
 
     def packed(query, key, value, gate, qw, kw, cos, sin, segments, dout):
         return _gated_attention("auto", cos, sin, segment_ids=segments, max_segments=17)(
@@ -313,14 +317,16 @@ def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
         assert [why for name, why in verdicts if name == "rime.attention"] == [None] * 3, verdicts
         plain = jax.make_jaxpr(step)(q, k, k)
     with generation.assumed(target, rime=True), generation.routes() as taken:
-        gated = jax.make_jaxpr(packed)(wide, kv, kv, wide, weight, weight, angles, angles,
-                                      shape((4, 6144), jnp.int32), wide)
-    for graph, dtype in ((plain, jnp.bfloat16), (gated, jnp.float32)):
+        args = (wide, kv, kv, wide, weight, weight, angles, angles, shape((4, 6144), jnp.int32), wide)
+        gated = jax.make_jaxpr(packed)(*args)
+        with generation.run_precision(Numerics(forms="accurate")):
+            accurate = jax.make_jaxpr(packed)(*args)
+    for graph, dtype in ((plain, jnp.bfloat16), (gated, jnp.bfloat16), (accurate, jnp.float32)):
         launches = _composites(graph)
         phases = {each["direction"]: each for each in launches}
         assert len(launches) == 3 and set(phases) == {"forward", "delta", "backward"}, (dtype, *taken)
         assert phases["backward"]["inputs"][3].dtype == dtype
-        if graph is gated:
+        if graph is not plain:
             assert phases["delta"]["gate"] == "sigmoid"
             backward = phases["backward"]
             assert backward["spans"] and backward["ids"] and backward["rotary_dim"] == 64
@@ -368,7 +374,7 @@ def _scaled_output(out, scale):
 
 def test_a_call_on_rimes_launch_takes_an_entrywise_output_hook_that_is_no_gate_past_its_launch():
     """Apply an ungated scaling hook once after the Rime launch and compare all four gradients with XLA."""
-    from dew.nn.kernels.templates.hooks import Hook, Kind, Side, epilogue_hook
+    from dew.nn.kernels.hooks import Hook, Kind, Side, epilogue_hook
 
     hook = epilogue_hook(_scaled_output)
 
@@ -425,7 +431,7 @@ def _doubled(tile, positions):
 
 @pytest.mark.parametrize("sites", ["query", "key", "another", "spans", "widths", "rows", "sine"])
 def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_its_launch(sites):
-    from dew.nn.kernels.templates.hooks import Hook
+    from dew.nn.kernels.hooks import Hook
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotary_freqs, rotation_prologue
 
@@ -469,7 +475,7 @@ def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_i
 def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_model_norms_them(case):
     """At zero angles each scale gives exactly the model's bf16 rows. If a norm changes dtype,
     both sides must round before rotation and apply the rotation and scaling only once."""
-    from dew.nn.kernels.templates.hooks import NO_HOOK
+    from dew.nn.kernels.hooks import NO_HOOK
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rime_prologues, rotary_freqs, rotation_prologue
 

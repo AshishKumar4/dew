@@ -1,11 +1,12 @@
 """The kernel calls a lowered program makes, read from its StableHLO: each custom call, each kernel launch it
 expands into (Pallas-Triton's and Mosaic GPU's, with the config each states), and how many times each runs
 per program call, every enclosing loop counted. The kernels layer's reader of its launches, read by the kernel
-reports (`templates.report`), the compile gates and the training lowering (`dew.training._lowering`)."""
+reports (`report`), the compile gates and the training lowering (`dew.training._lowering`)."""
 
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import math
 from collections import Counter
@@ -17,7 +18,7 @@ import jax
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew.nn.kernels.templates import compiling, kernel_names
+from dew.nn.kernels import compiling, kernel_names
 from dew.telemetry.instrumentation import (
     BOUNDED,
     HARDWARE_FLOPS,
@@ -30,7 +31,7 @@ from dew.telemetry.instrumentation import (
 )
 
 if TYPE_CHECKING:
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
 
 Typed = tuple[tuple[int, ...], str]
 """An array as a kernel call reads or returns it: its shape and its element type."""
@@ -156,7 +157,9 @@ class _Functions:
 
     def _visit(self, op: ir.Operation, steps: list, count: float) -> float:
         name = op.name
-        callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value if name == "func.call" else None
+        callee = (ir.FlatSymbolRefAttr(op.attributes["callee"]).value if name == "func.call"
+                  else ir.FlatSymbolRefAttr(op.attributes["decomposition"]).value
+                  if name == "stablehlo.composite" and rime_launch(op) is None else None)
         if (not self.calls_only or callee is not None or name == "stablehlo.custom_call"
                 or rime_launch(op) is not None):
             steps.append((op, count, callee))
@@ -290,12 +293,15 @@ def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operatio
 
 
 def rime_launch(operation: ir.Operation) -> str | None:
-    """The name of the Rime launch `operation` is (a `rime.*` `stablehlo.composite`, which `librime_xla`
-    lowers to its kernel's custom call), None for any other operation."""
+    """The name of the Rime launch `operation` is (a `rime.*` `stablehlo.composite` lowered by
+    `librime_xla` to its kernel's custom call, excluding `rime.xla_passthrough` markers whose
+    decomposition XLA inlines), None for any other operation."""
     if operation.name != "stablehlo.composite":
         return None
+    from dew._rime.composites.common import XLA_PASSTHROUGH
+
     name = ir.StringAttr(operation.attributes["name"]).value
-    return name if name.startswith("rime.") else None
+    return name if name.startswith("rime.") and name != XLA_PASSTHROUGH else None
 
 
 def read_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None]) -> list[T]:
@@ -345,24 +351,28 @@ def kernel_calls(lowered: jax.stages.Lowered, *, unrun: bool = False) -> list[Ke
     (`instrumentation.custom_call_kind`), the launches one dispatch expands into, forward and backward,
     which only the lowered program shows (a dispatch's `generation.Route` holds its decision alone); with
     `unrun`, also those no run reaches, which JAX compiles all the same."""
-    return [call for call, _ in _read_calls(lowered, kernel_call, unrun=unrun, weighted=not unrun)]
+    return [call for call, _ in _read_calls(lowered, _reader(lowered), unrun=unrun, weighted=not unrun)]
 
 
 def kernel_launches(lowered: jax.stages.Lowered, *, unrun: bool = False) -> list[tuple[KernelCall, float]]:
     """Each of `kernel_calls`, once, with the times it runs a call of the program (`_read`): from every
     layer that calls a kernel lowered once, and every trip of a loop around it; infinite where a loop
     around it states no static count."""
-    return _read_calls(lowered, kernel_call, unrun=unrun)
+    return _read_calls(lowered, _reader(lowered), unrun=unrun)
 
 
 def reached_calls(lowered: jax.stages.Lowered) -> list[KernelCall]:
     """The kernel calls some run of a lowered program may make (`_read` with `every_branch`): each in a
     function a call reaches, every branch of a conditional alike (no reading of the program decides which a
     run takes), none behind a loop of no trips, which JAX still lowers."""
-    return [call for call, times in _read_calls(lowered, kernel_call, every_branch=True) if times > 0]
+    return [call for call, times in _read_calls(lowered, _reader(lowered), every_branch=True) if times > 0]
 
 
-def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
+def _reader(lowered):
+    return functools.partial(kernel_call, callers=kernel_names.callers(lowered))
+
+
+def kernel_call(target: str, operation: ir.Operation, *, callers: dict) -> KernelCall | None:
     """The `KernelCall` of a custom call or `rime.*` composite `operation` to `target`, None for one that
     runs no matmul (`instrumentation.custom_call_kind`): `kernel_calls`' each, and each a compile compiles
     alone (`compiled_alone`)."""
@@ -384,7 +394,9 @@ def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
     kind = custom_call_kind(target)
     if kind == "no_matmul":
         return None
-    return dataclasses.replace(_kernel_call(kind, target, operation),
+    call = _kernel_call(kind, target, operation)
+    caller = kernel_names.caller(operation.location, callers) if callers and kind == "triton" else call.caller
+    return dataclasses.replace(call, caller=caller,
                                signature=(typed(operation.operands), typed(operation.results)))
 
 
@@ -502,13 +514,14 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     overrides = compiling.overrides(lowered, options)
     module = lowering.stablehlo()
     operations: dict[KernelCall, ir.Operation] = {}
+    read = _reader(lowered)
 
     def select(operation):
         # Unlike a launch report, clone indices follow definition order, independent of calls.
         if operation.name == "stablehlo.custom_call":
             target = ir.StringAttr(operation.attributes["call_target_name"]).value
             if target == TRITON_TARGET:
-                called = kernel_call(target, operation)
+                called = read(target, operation)
                 if called is not None and wanted(called):
                     operations.setdefault(called, operation)
         return ir.WalkResult.ADVANCE
@@ -546,7 +559,7 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                     func.ReturnOp(clone.results)
         modules[name] = alone
 
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
 
     def compile_one(name: str) -> Alone:
         built = compiler.get_compile_options(num_replicas=1, num_partitions=1, device_assignment=(device,),

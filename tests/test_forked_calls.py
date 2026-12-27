@@ -726,10 +726,9 @@ def _check_forked_recurrence_sm103_hlo(mixer: str, rows: list[list[int]]) -> Non
     from dew.distributed.placement import unboxed
     from dew.mesh import DEFAULT_RULES
     from dew.nn.inputs import AttentionMetadata, MixerCall
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import assembled, generation, refusals
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import assembled, refusals
     from dew.nn.linear import GatedDeltaNet
     from dew.nn.mixers.lightning import LightningAttention, lightning_slopes
     from dew.telemetry.instrumentation import hlo_instructions

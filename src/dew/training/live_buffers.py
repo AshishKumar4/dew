@@ -42,6 +42,7 @@ import jax.numpy as jnp
 from jax._src import ad_checkpoint
 
 from dew._pool import RIME_PLATFORMS
+from dew.nn.kernels.outputs import OUTPUT_DIMS
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import array_bytes, call_scratch, element_type, kernel_launch, xla_gemm
 
@@ -1687,7 +1688,7 @@ def _gathered(instruction, operands) -> Dims:
     table its program generates, whose rows its caller proves (an expert dispatch's routes). One stated
     unknown (null) states nothing, nor one of another rank than the gather XLA compiled (its own,
     canonicalized past what its caller stated, a unit index dimension added): it is read as any gather."""
-    stated = json.loads(instruction.frontend_attributes.map.get("output_dims") or "[null]")
+    stated = json.loads(instruction.frontend_attributes.map.get(OUTPUT_DIMS) or "[null]")
     if stated and stated[0] is not None and len(stated[0]) == len(instruction.shape.dimensions):
         return _stated_dims(stated[0], operands)
     numbers, (operand, indices) = instruction.gather_dimension_numbers, operands[:2]
@@ -1741,10 +1742,11 @@ def _custom(instruction, operands, shape):
     """A custom call's provenance: a CUB sort's as a sort's (`_SORTS`); a cuBLAS call's from its dot's
     dimension numbers, its workspace's from none; a kernel launch's as its `output_dims` frontend attribute
     states it (one list an output, one entry a dimension, each a list of [operand, axis] pairs, empty for a
-    size descending from none, null for one unknown; `dew.nn.kernels.templates.outputs`, a Rime launch's its
-    kernel contract's), one it updates in place among them; an output any other call updates in place and
+    size descending from none, null for one unknown; `dew.nn.kernels.outputs`, a Rime launch's its
+    kernel contract's, including a launch fused after partitioning), one it updates in place among them;
+    an output any other call updates in place and
     states none of, its operand's, as a launch's `operand_dims` attribute states that operand where it does
-    (a buffer a launch fills, whose own provenance is a constant's: `outputs.OPERAND_DIMS`); else unknown.
+    (a buffer a launch fills, whose own provenance is a constant's); else unknown.
     A launch's attributes alone state its outputs (`kernel_launch`): a library call XLA makes of an inlined
     composite's decomposition carries the composite's, which name operands it may not have (row 20131). The
     stated outputs are the call's arrays in order, however its results nest: a launch beside its scratch
@@ -1768,7 +1770,7 @@ def _custom(instruction, operands, shape):
             return [product, *(_filled(element, frozenset()) for element in shape.tuple_shapes[1:])]
         return product
     attributes = instruction.frontend_attributes.map if kernel_launch(target) else {}
-    stated, filled = attributes.get("output_dims"), attributes.get("operand_dims")
+    stated, filled = attributes.get(OUTPUT_DIMS), attributes.get("operand_dims")
     # An output's alias by its place among the call's results: a lone result's index empty, its place first.
     aliased = {tuple(alias.output_shape_index) or (0,): alias.operand_index
                for alias in instruction.output_operand_aliasing}
@@ -1801,7 +1803,7 @@ STATED_ROWS = (-1, 0)
 """The dimension a stated value's axis names as the rows of the call it serves (`OUTPUT_DIMS`' "rows"):
 of no argument the walk reads, a row of the step's whatever argument its rows came from, which every set of
 the step's row dimensions holds (`dew.training.planning.batch_rows`). A grouped call's side taken to its
-rows through a slot table its program generates (`templates.axes.at_rows`) states its rows so."""
+rows through a slot table its program generates (`axes.at_rows`) states its rows so."""
 
 
 def _stated_dims(entries: list, operands) -> tuple[frozenset[tuple[int, int]] | None, ...]:

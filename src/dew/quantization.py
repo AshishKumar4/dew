@@ -808,7 +808,7 @@ def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
     `MxFp8Bank` in `QUANTIZATION`, leaving dense banked and shared MLP weights untouched."""
     from dew.nn.expert_parameters import expert_kernel
     from dew.nn.kernels.formats import MxFp8Bank
-    from dew.nn.kernels.templates.product import MXFP8
+    from dew.nn.kernels.product import MXFP8
 
     params = flatten_dict(dict(variables.get("params", {})))
     packed: dict[tuple[str, ...], MxFp8Bank] = {}

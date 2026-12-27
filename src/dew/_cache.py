@@ -898,7 +898,7 @@ a trace held with the facts it read leaves out (`dew.nn.kernels.options.trace_co
 
 def read_as_fact[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
     """`variable`, a context variable a trace reads only through a traced fact (the certifying device,
-    `dew.nn.kernels.templates.report.certifying_kind`): registered so the key of a trace held with the facts
+    `dew.nn.kernels.report.certifying_kind`): registered so the key of a trace held with the facts
     it read leaves it out (`READ_AS_FACTS`)."""
     READ_AS_FACTS.add(variable)
     return variable
@@ -951,7 +951,7 @@ KERNEL_TRIAL = _context(None, priced=False)
 
 @contextlib.contextmanager
 def trial() -> Iterator[None]:
-    """A block whose traces are trials no program emits as traced (`dew.nn.kernels.templates.report`'s
+    """A block whose traces are trials no program emits as traced (`dew.nn.kernels.report`'s
     `certified`): a weighing of a region's forms (`fused_gemm.analysis`), a route asking whether a launch
     keeps its tile; their launches certify nothing, a program tracing them for itself certifying each. Keyed
     on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program never takes a trial's trace and its launches

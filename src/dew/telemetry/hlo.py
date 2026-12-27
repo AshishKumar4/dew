@@ -68,6 +68,9 @@ class NativeModule(Protocol):
     @property
     def name(self) -> str: ...
 
+    @property
+    def frontend_attributes(self) -> Mapping[str, str]: ...
+
     def as_serialized_hlo_module_proto(self) -> bytes: ...
 
 
@@ -291,7 +294,7 @@ class Module:
     XLA's schedule runs them (`schedule`, by computation id: none for a module XLA did not schedule), which
     entry parameters its outputs alias (`input_output_alias`, an `xla.HloInputOutputAliasProto`) and which
     its caller donates (`buffer_donor`, an `xla.HloBufferDonorProto`); and the bindings' module it was read
-    from (`native`), whose readers state what no proto does alike (`collective_groups`)."""
+    from (`native`), which also holds the module's own frontend attributes."""
 
     name: str
     computations: tuple[Computation, ...]
@@ -349,6 +352,25 @@ def computations_held(module: NativeModule | Module | bytes) -> tuple[Computatio
         root_id = next(each.id for each in protos if each.name == root)
         held.append(Computation(computation.unique_id, computation.name, root_id, protos))
     return tuple(held)
+
+
+def custom_calls(module: NativeModule) -> Iterator[tuple[str, str, bytes]]:
+    """Custom-call target, first input's XLA element type and backend config in every computation.
+
+    The bindings expose the opcode and operands directly. Only the custom calls themselves
+    need decoding, one instruction at a time even when the executable exceeds 2 GiB.
+    """
+    native: Any = module
+    custom = importlib.import_module("jaxlib._hlo").HloOpcode.kCustomCall
+    decode = message_class("xla.HloInstructionProto").FromString
+    for computation in native.computations():
+        for instruction in computation.instructions():
+            if instruction.opcode != custom:
+                continue
+            proto: Any = decode(instruction.as_serialized_proto())
+            operands = instruction.operands()
+            dtype = operands[0].shape.xla_element_type().name.lower() if operands else ""
+            yield proto.custom_call_target, dtype, proto.backend_config
 
 
 def states(module: NativeModule | Module | bytes, name: str) -> bool:

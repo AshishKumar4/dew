@@ -229,7 +229,8 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
                                     out_sharding=xla_products.ragged_placement(((lhs, 1), (rhs, 1))))
         target = (direct_dtype(left, 0, right, 0, call.out_dtype, precision, wide)
                   if direct_bf16 and call.epilogue is None else wide)
-        out = accumulated(product, left, right, preferred_element_type=target)[None]
+        out = xla_products._forced_xla_product(
+            lambda a, b: accumulated(product, a, b, preferred_element_type=target), left, right)[None]
         return stored_through(call.epilogue, out, call.out_dtype, stored)
     placed = xla_products.ragged_placement((None, (lhs, 1), (rhs, 1)), group_sizes)
     summed = xla_products.contracted_rows(lhs.astype(compute), rhs.astype(compute), group_sizes,

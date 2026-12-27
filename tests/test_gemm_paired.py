@@ -12,7 +12,7 @@ from reference_error import assert_as_exact, with_gradients
 from test_gemm_template import SEEDS, _rounded_through
 
 from dew.nn.kernels import gemm, generation, xla_products
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.hooks import Hook
 
 
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90"))

@@ -916,12 +916,18 @@ GATED_DELTA: Op[PortCase] = Op(
     Choice.GATED_DELTA_RULE,
     (RIME_DELTA, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True, portable=True)),
     declared={
-        ('sm86', ('NVIDIA A10', (1, 4096), (key_heads, 32, 128), 128, per_key, jnp.dtype(jnp.bfloat16),
-                  None, False, product)): (FLA_PORT, f"FLA 0.5.2, benchmark_recurrence {shape} on A10")
-        for shape, key_heads, per_key in (('qwen3-next-gdn', 16, False), ('kimi-linear-kda', 32, True))
-        for product in ('forward', 'training')
+        (sm, (device, tokens, heads, 128, per_key, jnp.dtype(jnp.bfloat16), bound, False, product)):
+            (FLA_PORT, f"FLA 0.5.2, {shape} on {device}")
+        for sm, device, tokens, heads, per_key, bounds, products, shape in (
+            ('sm86', 'NVIDIA A10', (1, 4096), (16, 32, 128), False, (None,), ('forward', 'training'),
+             'benchmark_recurrence qwen3-next-gdn'),
+            ('sm86', 'NVIDIA A10', (1, 4096), (32, 32, 128), True, (None,), ('forward', 'training'),
+             'benchmark_recurrence kimi-linear-kda'),
+            ('sm90', 'NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), False, (None, 7),
+             ('training',), 'GDN'))
+        for bound in bounds for product in products
     })
-"""The delta rule's selector: the measured winner on the A10 calls above, otherwise Rime's chunked
+"""The delta rule's selector: the measured winner on the calls above, otherwise Rime's chunked
 launches where its planner takes the call on the target, else the port on any
 GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned
 calls on TPU, row 7940), else the plain-JAX mainloop (`xla_mainloop`), the forms derived from the token

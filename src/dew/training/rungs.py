@@ -261,19 +261,19 @@ def plan_flops(recorded: JSON, executable: jax.stages.Compiled) -> tuple[StepFlo
     keeps of them: those the `recorded` plan's record holds where they were
     counted for this very executable (its fingerprint, which a
     persistent-cache hit keeps), else counted from it (`step_flops`), which
-    reads the module's text. A key read before the step traces cannot tell
+    reads its optimized module. A key read before the step traces cannot tell
     apart two steps that differ in an objective's arguments alone; the
     executable can."""
     # An executable compiled for absent devices is not loaded and has no runtime fingerprint.
     program = loaded_program(executable)
     named = program.fingerprint.hex() if program is not None and program.fingerprint is not None else None
     counted = record(recorded, 'recorded plan').get('flops') if recorded is not None else None
-    if named is not None and isinstance(counted, list) and len(counted) == 5 and counted[:1] == [named]:
+    if (named is not None and isinstance(counted, list)
+            and len(counted) == 1 + len(dataclasses.fields(StepFlops)) and counted[0] == named):
         flops = StepFlops(*counted[1:])
     else:
         flops = step_flops(executable)
-    return flops, None if flops is None else [named, flops.model, flops.hardware, flops.unsized,
-                                              flops.bounded]
+    return flops, None if flops is None else [named, *dataclasses.astuple(flops)]
 
 
 def keep_rung(path: Path, key: Mapping[str, JSON], rung: JSON) -> None:

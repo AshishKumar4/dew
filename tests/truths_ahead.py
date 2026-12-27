@@ -292,8 +292,8 @@ class CompiledTruths:
         (`compiling.CompiledOnDevice`: a choice its GPU makes at run time) is left unbegun, its refusal raised
         for its caller to place it otherwise."""
         from dew._cache import uncached
+        from dew.nn.kernels import compiling
         from dew.nn.kernels.selection import Unlowerable
-        from dew.nn.kernels.templates import compiling
 
         if label in self.begun:
             raise SiteCollision(f"{label}: two sites of one label in one store of compiled truths, where the "
@@ -564,7 +564,7 @@ def prepared(directory: Path, *, stamp: str, target) -> Iterator[CompiledTruths]
     (`compiling.compiled_once`): sites sharing their arms lower one program again, each regime's."""
     import tier_wire
 
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     try:
         with (compiled_truths(directory, prepare=True, stamp=stamp, target=target) as store,

@@ -136,6 +136,7 @@ def test_a_placed_steps_compile_limit_gives_back_the_state_it_reuses():
     from dew.objectives.lm import LMObjective
     from dew.optim import Adam, OptimConfig
     from dew.registry import models
+    from dew.telemetry.room import admission
     from dew.training.ahead import compile_ahead
     from dew.training.memory import step_room
 
@@ -151,11 +152,13 @@ def test_a_placed_steps_compile_limit_gives_back_the_state_it_reuses():
 
     ahead = compile_ahead(built(MeshSpec().build(compile_only_gpus(device_generation(), 1, 2 ** 36))),
                           rows)
-    argument, beside = ahead.argument_bytes, ahead.output_bytes - ahead.alias_bytes + (1 << 20)
-    # Room for its temporaries twice over beside what it places, and half its state: short of the state
-    # and temporaries together, so a limit that gives the state back nothing stops it.
-    target = beside + 2 * ahead.temp_bytes + argument // 2
-    assert target + (1 << 27) < argument + beside + ahead.temp_bytes, ahead
+    assert ahead.executable.memory is not None
+    argument, beside, scratch = admission(ahead.executable.memory)
+    # The admissible interval is exactly one set of arguments wide, independent of
+    # scratch size. Aim for its middle, allowing the allocator a whole request either way.
+    need = beside + scratch
+    target = need + argument // 2
+    chunk = argument // 4
     # Compiled cold, so its limit stops a compile that misses (`uncached`).
     with uncached():
         # On this device alone, its room and its filler alike, whatever devices the worker holds.
@@ -164,19 +167,16 @@ def test_a_placed_steps_compile_limit_gives_back_the_state_it_reuses():
         batch = shard_batch(trainer.device_mesh, rows)
         room = step_room(device)
         assert room is not None and room > target, (room, target)
-        # Filled a 64 MiB chunk at a time, the room read after each: the allocator takes more than a chunk's
-        # bytes for some of them (its own reservations, a program's), which a count made from the room before
-        # any read as none, so the GPU stopped 200 MiB past the target (rows 12913, 12950).
+        # BFC can charge a request up to twice its size. Read the actual room after each one.
         filler = []
-        while (filled := step_room(device)) is not None and filled >= target + (1 << 26):
+        while (filled := step_room(device)) is not None and filled >= target + chunk:
             # Resident before the room is read again: a dispatch may allocate it later (async dispatch).
-            filler.append(jnp.zeros((1 << 24,), jnp.float32, device=device).block_until_ready())
-        # Within a 64 MiB chunk of the target: still room for the temporaries beside what the step places,
-        # short of the state with them.
-        assert filled is not None and target - (1 << 26) < filled < target + (1 << 26), (target, filled)
-        assert beside + ahead.temp_bytes < filled < argument + beside + ahead.temp_bytes, (filled, ahead)
+            filler.append(jnp.zeros((chunk,), jnp.uint8, device=device).block_until_ready())
+        assert filled is not None and need < filled < need + argument, (filled, ahead)
         step = trainer.compile(state, batch)
         probes = trainer.plan["probes"]
         assert probes[0]["fits"] and trainer.plan["split"] == 1, probes
+        resident, extra, temporary = probes[0]["admitted"]
+        assert extra + temporary < filled < resident + extra + temporary, (filled, probes)
         jax.block_until_ready(step(state, batch)[1])
         del filler

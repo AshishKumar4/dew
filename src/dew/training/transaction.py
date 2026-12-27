@@ -66,6 +66,7 @@ from dew.nn.sharding import (
     parameter_path,
     reordered_placement,
     rows_spec,
+    stage_sites,
 )
 from dew.objectives.base import (
     EXAMPLE_STREAM,
@@ -147,11 +148,9 @@ class Committed:
     and how many are not (`dew.training.interval.checked_finite` stops the run on one); None where the step
     is not scaled."""
     finite: jax.Array | None = None
-    """Whether an attempt with no loss scale was finite, its gradient and forward as well as its loss, which
-    the step reports (`outcome`) and a run's streak of steps that are not reads (`dew.training.interval`): a
-    finite loss over a gradient that is not trains nothing. None under a loss scale, whose overflow its
-    scale backs off from, the step reporting its loss's finiteness, and past the step, whose own finiteness
-    the whole of its parts states (`whole_step`)."""
+    """The verdict a run's nonfinite streak reads (`outcome`): without loss scaling, the attempt's
+    finiteness through its gradient. With scaling, gradient overflows adjust the scale, while a rejected
+    nonfinite optimizer state still counts as a failure. None to read the loss alone or past the step."""
     admitted: jax.Array | None = None
     """Post-`DeviceStep` learner admission verdict (`Objective.admit_device`, row 18804): scalar bool `True`
     when every microbatch of the step passed admission, `False` when rejected before transaction effects,
@@ -211,25 +210,6 @@ def _reset(acc: Accumulation) -> Accumulation:
     """Keep the large buffers the first microbatch overwrites, on commit and rejection alike."""
     empty = cleared(dataclasses.replace(acc, gradient=None, batch_statistics=None))
     return dataclasses.replace(empty, gradient=acc.gradient, batch_statistics=acc.batch_statistics)
-
-
-def _computed(aux: Aux, pending: PendingAttempt, copied: Mapping[tuple[str, ...], jnp.dtype]
-              ) -> tuple[Aux, PendingAttempt]:
-    """`aux` and `pending` as a commit reads them, computed already: each leaf through a barrier of its own
-    (a resident step's commit, which compiles as a host-master step's does), but the gradient of a parameter
-    the step reads through compute copies (`copied`, a one-microbatch window's, which no loss scale divides):
-    its reads' cotangents, each held in the copy's dtype as its read formed it (`dew.nn.copies.compute_read`),
-    widened exactly and summed in its own dtype, which the update reads widening it as it reads it, or the
-    one read's cotangent itself, in the copy's dtype, where the step differentiates at the copy
-    (`dew.training.narrow.at_copies`). Held here, past its widening, it was widened in a pass of its own
-    over the whole matrix, written in fp32 and read back by the update."""
-    def held(path, leaf):
-        return leaf if dict_keys(path) in copied else jax.lax.optimization_barrier(leaf)
-
-    gradient = jax.tree_util.tree_map_with_path(held, pending.gradient)
-    rest = dataclasses.replace(pending, gradient=None)
-    aux, rest = jax.tree.map(jax.lax.optimization_barrier, (aux, rest))
-    return aux, dataclasses.replace(rest, gradient=gradient)
 
 
 def _only_when(due, taken, kept, operand):
@@ -650,13 +630,15 @@ def _at(tree, path: tuple[str, ...]):
 def _stage_runs(params: Variables, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
     """The paths of the runs a one-stage scanned state holds stacked (`dew.training.stages`), whether
     whole or by position of a repeated period: each under a `stages` subtree whose leaves lead with a stage
-    axis of one."""
+    axis of one. A serial stack can share the same storage, but has no scan to update in."""
     found = []
     for name, child in params.items():
         if not isinstance(child, Mapping):
             continue
         if name == "stages" and all(np.shape(leaf)[:1] == (1,) for leaf in jax.tree.leaves(child)):
-            found += [(*path, name, run) for run in child]
+            unrolled = [site.view for site in stage_sites() if site.namespace == path and not site.scanned]
+            found.extend((*path, name, run) for run in child
+                         if not any(view.run_layers(run) for view in unrolled))
         else:
             found += _stage_runs(child, (*path, name))
     return found
@@ -1559,11 +1541,8 @@ class Transaction:
         recorded magnitudes (`amax`) roll into the delayed-scaling NVFP4 projections' histories as the
         update commits, as its effects apply, no optimizer reading them (row 12721).
 
-        The norm is reduced beside optimizer.update, in the same compiled
-        transaction, and leaves it with the loss and auxiliary report. No
-        gradient tree crosses to the host or is reconstructed for logging.
-        Admission is decided by finish_attempt after checking the updated
-        parameters and optimizer state as well.
+        Reduce the norm alongside the update. Only that scalar leaves for logging.
+        `finish_attempt` also checks the candidate parameters and optimizer state.
         """
         self._refuse_unheld(current)
         native = jax.tree.map(functools.partial(_handed, widening=widens(self.optimizer)),
@@ -1662,15 +1641,15 @@ class Transaction:
             return dataclasses.replace(current, variables=params, opt_state=opt_state, ema=averaged,
                                        updates=updates), inspected
 
-        if current.scale is None:
-            committed, inspected = apply(current)
-            return committed, inspected, native_finite, norm
-
-        if self.size == 1:
-            applied, inspected = apply(current)
-            return _chosen(native_finite, applied, current), inspected, native_finite, norm
-        unapplied = self._empty_summaries(apply, current)
-        return *_only_when(native_finite, apply, lambda x: (x, unapplied), current), native_finite, norm
+        # A staged commit already runs inside the window's commit branch. Keep selection
+        # local to each leaf so a second conditional cannot tie every host field together.
+        if current.scale is not None and self.size > 1 and not self.resting:
+            unapplied = self._empty_summaries(apply, current)
+            return *_only_when(native_finite, apply, lambda x: (x, unapplied), current), native_finite, norm
+        committed, inspected = apply(current)
+        if current.scale is not None:
+            committed = _chosen(native_finite, committed, current)
+        return committed, inspected, native_finite, norm
 
     def _empty_summaries(self, update, operand):
         """Only an inspected step needs to trace the optimizer to shape a skipped update's summaries."""
@@ -1762,7 +1741,7 @@ class Transaction:
         return gated, taken_as_formed, pending.local_finite & all_finite(read)
 
     def committed_resting(self, current: TrainState, resting: Mapping[str, object], pending: PendingAttempt,
-                          attempted: jax.Array | None, admitted: jax.Array, holding: bool) -> tuple:
+                          attempted: jax.Array | None, holding: bool) -> tuple:
         """Fetch host fields in chunks, check the committed state on device, and return the host fields.
         An optimizer that holds back updates accepts or rejects all fields together."""
         def finished(fields: Mapping[str, object], held: TrainState) -> tuple:
@@ -1772,22 +1751,25 @@ class Transaction:
             assert isinstance(committed, TrainState)
             new = {field: getattr(committed, field) for field in fields}
             # Read where fields rest alone: a resident state's are read off the advanced state, as before.
-            kept = checked(committed) if fields else {}
-            state_finite, unfinite = all_finite(kept), unfinite_state(kept) if kept else jnp.asarray(
-                [-1, 0], jnp.int32)
-            if holding and fields:
-                taken = admitted & native_finite & state_finite
-                new = {field: _chosen(taken, value, fields[field]) for field, value in new.items()}
+            state_finite = all_finite(checked(committed)) if fields and holding else jnp.asarray(a=True)
+            unfinite = (unfinite_state(checked(committed)) if fields and current.scale is not None
+                        and not holding else jnp.asarray([-1, 0], jnp.int32))
             return new, (dataclasses.replace(committed, **dict.fromkeys(fields)), inspected, native_finite,
                          norm, state_finite, unfinite)
 
         if not resting:
             return ({}, *finished({}, current)[1])
         kept, outputs = staged(finished, resting, self.resting, (current,), pending.gradient)
+        if holding:
+            # Reaching the commit already requires a finite, admitted input. Select the complete
+            # candidate at rest. Broadcasting its verdict inside the update would join every
+            # chunk to every other chunk through the finiteness reduction.
+            _, _, native_finite, _, state_finite, _ = outputs
+            kept = _only_when(native_finite & state_finite, lambda x: x, lambda _: resting, kept)
         return (kept, *outputs)
 
     def committed_when(self, due: jax.Array | None, state: TrainState, pending: PendingAttempt,
-                       admitted: jax.Array, *, attempted: jax.Array | None = None, holding: bool = False
+                       *, attempted: jax.Array | None = None, holding: bool = False
                        ) -> tuple:
         """Commit supported windows. A pooling program leaves the decision to its separate commit.
         Host fields travel only through the commit branch, and the accumulation goes around it so a
@@ -1796,7 +1778,7 @@ class Transaction:
         numerical = dataclasses.replace(state, **dict.fromkeys(rest))
 
         def commit(current, resting):
-            return self.committed_resting(current, resting, pending, attempted, admitted, holding)
+            return self.committed_resting(current, resting, pending, attempted, holding)
 
         if due is not None and self.size == 1 and not rest:
             # The one-part step updates without a conditional and casts copies after the choice.
@@ -1845,8 +1827,7 @@ class Transaction:
         pending: PendingAttempt = PendingAttempt(
             occupancy(previous), due, active, value, finite_val, jnp.asarray(a=False), pooled,
             previous.effects, previous.qk_stats, previous, previous.gradient, amax=previous.amax)
-        numerical, rest, inspected, native_finite, norm, *_ = self.committed_when(
-            due, state, pending, finite_val)
+        numerical, rest, inspected, native_finite, norm, *_ = self.committed_when(due, state, pending)
         reset_acc = _chosen(filled, _reset(previous), previous)
         advanced = dataclasses.replace(numerical, **rest, accumulation=reset_acc)
         done = update_applied(state.opt_state, advanced.opt_state)
@@ -1883,15 +1864,17 @@ class Transaction:
         held = (tokens if previous is None or previous.tokens is None
                 else Count.add(previous.tokens, tokens))
         numerical, rest, inspected, native_finite, norm, state_finite, unfinite = self.committed_when(
-            None if self.apart else due, numerical, pending, finite, attempted=attempted, holding=holding)
+            None if self.apart else due, numerical, pending, attempted=attempted, holding=holding)
         inspected = {**inspected, **self.watched_summaries(aux, probed)}
         finite = finite & native_finite
         if gated:
             numerical = _collections_kept(finite, numerical, state, aux.variables)
-        if holding or scale is not None:
-            # Taken whole or not: holding updates back (`optax.MultiSteps`), on its whole new state finite; a
-            # scaled step on its loss and gradient alone, as GradScaler's `found_inf`, in place (row 6748).
-            accepted = finite & state_finite & all_finite(checked(numerical)) if holding else finite
+        if holding:
+            if not rest:
+                state_finite = all_finite(checked(numerical))
+            accepted = finite & state_finite
+        elif scale is not None:
+            accepted = finite
         if previous is not None:
             numerical = dataclasses.replace(
                 numerical, accumulation=self._retained_window(state, batch, pending, attempt, tokens))
@@ -1938,10 +1921,15 @@ class Transaction:
             # clocks) and latch the verdict on `Committed` for the existing interval boundary (row 18804).
             advanced = _chosen(admitted, advanced, state)
             counted = counted & admitted
+        reported = accepted if holding else finite
+        if scale is not None:
+            # Loss scaling recovers a gradient overflow. It cannot repair an optimizer that
+            # keeps producing a nonfinite candidate from finite inputs.
+            reported = jnp.isfinite(loss) & (~due | state_finite) if holding else None
         return advanced, loss, aux, Committed.counted(
             counted, norm, held, inspected,
             own=pending.own if self.split > 1 else None,
-            finite=(accepted if holding else finite) if scale is None else None,
+            finite=reported,
             unfinite_layer=None if pending.applied is None else pending.applied.unfinite_layer,
             unfinite_state=None if scale is None or holding else unfinite if rest else unfinite_state(
                 checked(advanced)),
@@ -2288,6 +2276,27 @@ class Transaction:
         return state, self.attempt(state, state.variables, batch, attempt, part, slot,
                                    batch_statistics=batch_stats)
 
+    def _computed(self, state: TrainState, aux: Aux, pending: PendingAttempt) -> tuple[Aux, PendingAttempt]:
+        """Keep an inline update's arithmetic separate from its gradient producers, as in a
+        host-master commit. A narrow copy already holds its cotangent at the read's precision,
+        so its exact widening can fuse into the update.
+
+        Host-resident fields have a commit branch and a fetch barrier (`staged`). An extra barrier
+        per gradient forced XLA to allocate whole zero gradients for unused parameters, including
+        every vision block on a text batch.
+        """
+        gradient = pending.gradient
+        if not self.resting:
+            copied = held_copies(state.compute) if self.size == 1 else {}
+
+            def held(path, leaf):
+                return leaf if dict_keys(path) in copied else jax.lax.optimization_barrier(leaf)
+
+            gradient = jax.tree_util.tree_map_with_path(held, gradient)
+        rest = dataclasses.replace(pending, gradient=None)
+        aux, rest = jax.tree.map(jax.lax.optimization_barrier, (aux, rest))
+        return aux, dataclasses.replace(rest, gradient=gradient)
+
     def step(self, *, realize=None, host=False, frozen: Sequence[tuple[str, ...]] = ((FROZEN,),)):
         """Build the function that runs one attempt over the shared phases.
 
@@ -2398,8 +2407,7 @@ class Transaction:
             verdict = (realized.admitted if admitted is None else admitted
                        if realized.admitted is None else (admitted & realized.admitted))
             if not host:
-                copied = held_copies(state.compute) if self.size == 1 else {}
-                aux, pending = _computed(realized.aux, pending, copied)
+                aux, pending = self._computed(state, realized.aux, pending)
                 return finish(state, batch, aux, pending, attempt, tokens, probed, verdict)
             moving, held = apart(state, frozen)
             advanced, loss, aux, committed = finish(

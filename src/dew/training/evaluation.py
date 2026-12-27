@@ -1464,7 +1464,7 @@ class Evaluator[L, E]:
         measures nothing beside the run's steps (`compiling.picks_read`): a program holding a choice no
         compile measured yet compiles where it first runs, its suites then held compiled at no rung (row
         19705)."""
-        from dew.nn.kernels.templates import compiling
+        from dew.nn.kernels import compiling
 
         try:
             with compiling.picks_read() as deferred:

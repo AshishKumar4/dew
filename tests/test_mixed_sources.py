@@ -14,9 +14,8 @@ from jax.core import ShapedArray
 from kernel_compile import lowered_for
 from reference_error import assert_rows_near
 
-from dew.nn.kernels import generation, mixed_sources, selection
+from dew.nn.kernels import assembled, generation, mixed_sources, refusals, selection
 from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import assembled, refusals
 
 RIME_PRODUCTS = frozenset({"gemm", "grouped_gmm"})
 """Rime's GEMM launches of a product, by their composites' names (`lowered.kernel_call`)."""

@@ -264,6 +264,7 @@ TRAINER_SHOWN = {"loss": Shown(better="lower"),
                     for name in ("hfu", "hlo_flops_util")
                     for bound, mark in BOUND_MARKS.items() if bound},
                  "unsized_kernels": Shown(group="throughput", label="uncounted kernels"),
+                 "declined_launches": Shown(group="throughput", label="declined launches"),
                  "tokens": Shown(group="throughput"),
                  "tokens_per_s": Shown(better="higher", group="throughput"),
                  "rollout_seconds": Shown(better="lower", group="throughput")}

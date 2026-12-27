@@ -313,8 +313,7 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
-    from dew.nn.kernels import gemm, options
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, gemm, options
     from dew.telemetry import hlo
 
     mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
@@ -349,3 +348,116 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
     written_disabled = set(str(written[options.DISABLED_PASSES]).split(","))
     assert {"horizontal-loop-fusion", options.RIME_FUSION_PASS,
             options.RIME_COMPOSITE_PASS} <= written_disabled, written
+
+    # Preserves embedded `xla_disable_hlo_passes` on lowered jits when ambient `kernels.use(...="xla")`
+    # merges `RIME_FUSION_PASS` in `compiling.targeted`.
+    with compiling_for("sm103", mesh), kernels.use(grouped_matmul="xla"):
+        embedded_lowered = jax.jit(
+            lambda a, b: a @ b,
+            compiler_options=options.without_pass(None, options.RIME_REWRITER_PASS),
+        ).lower(x, x)
+        embedded_opts = compiling.targeted(embedded_lowered, None)
+    assert embedded_opts is not None
+    embedded_disabled = set(str(embedded_opts[options.DISABLED_PASSES]).split(","))
+    assert {"horizontal-loop-fusion", options.RIME_FUSION_PASS,
+            options.RIME_COMPOSITE_PASS} <= embedded_disabled, embedded_opts
+
+
+def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt():
+    """Call-scoped `kernels.use(...="xla")` inside a traced function expires before compile; wrapping the
+    forced-XLA op in `rime.xla_passthrough` keeps it on XLA under both `options.program(...).compiled(...)`
+    and direct `jax.jit(...).lower(...).compile()` across `jax.grad`, `jax.vmap` (including closed NumPy
+    operands), and static NumPy host scales, while keeping explicit `rime.*` composites and unmarked dots
+    on Rime right beside it and emitting no `rime.xla_passthrough` under Rime PJRT (`rime_cuda`)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.nn import norms
+    from dew.nn.kernels import gemm, lowered as lowered_mod, options, xla_products
+    from dew.telemetry import hlo, instrumentation
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    whole = NamedSharding(mesh, PartitionSpec())
+    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
+    w = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16, sharding=whole)
+    sizes = jax.ShapeDtypeStruct((4,), jnp.int32, sharding=whole)
+    xb = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16, sharding=whole)
+    host_scale = np.ones((256,), np.float32)
+
+    def inner_xla_mixed(a, b, s):
+        rime_out = gemm.gemm(a, b, s, out_dtype=jnp.bfloat16)
+        with kernels.use(grouped_matmul="xla"):
+            xla_out = gemm.gemm(a, a, out_dtype=jnp.bfloat16)
+        return rime_out, xla_out, a @ a
+
+    def inner_overridden(a, b):
+        with kernels.use(grouped_matmul="xla"), kernels.use(grouped_matmul="rime"):
+            return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
+
+    def inner_xla_grad(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return jnp.sum(gemm.gemm(a, b, out_dtype=jnp.bfloat16).astype(jnp.float32))
+
+    def inner_xla_only(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
+
+    def inner_xla_dot(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return xla_products.xla_dot(a, b)
+
+    def inner_xla_norm_numpy(a):
+        return norms.rms_normalized(a, host_scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                    scale_after_cast=False, fp32_statistics=True, implementation="xla")
+
+    with compiling_for("sm103", mesh):
+        inner_lowered = jax.jit(inner_xla_only).lower(x, x)
+        inner_compiled = options.program(inner_xla_mixed).compiled(x, w, sizes)
+        direct_compiled = jax.jit(inner_xla_mixed).lower(x, w, sizes).compile()
+        xla_only_arms = {
+            "grad": jax.jit(jax.grad(inner_xla_grad, argnums=(0, 1))).lower(x, x).compile(),
+            "vmap_paired": jax.jit(jax.vmap(inner_xla_only)).lower(xb, xb).compile(),
+            "vmap_unbatched_rhs": jax.jit(jax.vmap(inner_xla_only, in_axes=(0, None))).lower(xb, x).compile(),
+            "vmap_xla_dot": jax.jit(jax.vmap(inner_xla_dot)).lower(xb, xb).compile(),
+            "norm_numpy": jax.jit(inner_xla_norm_numpy).lower(x).compile(),
+        }
+        override_compiled = jax.jit(inner_overridden).lower(x, x).compile()
+    with generation.assumed("sm103", rime=True):
+        rime_pjrt_lowered = jax.jit(inner_xla_only).lower(x, x)
+    assert "stablehlo.composite" not in lowered_mod.operations(rime_pjrt_lowered)
+    for compiled in (inner_compiled, direct_compiled):
+        (mod,) = hlo.compiled_modules(compiled)
+        calls = [op for op in hlo.instructions(mod) if op.custom_call_target == "__rime$kernel"]
+        assert len(calls) == 2, calls
+        assert not any(op.opcode == "call" for op in hlo.instructions(mod))
+    assert not lowered_mod.reached_operations(inner_lowered, lowered_mod.rime_launch)
+    assert instrumentation._rime_launched(inner_lowered.compiler_ir("stablehlo")) is None
+    failures = {
+        name: [(op.computation, op.name)
+               for op in hlo.instructions(hlo.compiled_modules(compiled)[0])
+               if op.custom_call_target == "__rime$kernel"]
+        for name, compiled in xla_only_arms.items()
+    }
+    assert not any(failures.values()), failures
+    (override_mod,) = hlo.compiled_modules(override_compiled)
+    assert any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(override_mod))
+
+    # Multi-device Explicit mesh preserves both call-scoped XLA choice and shard-local lowering
+    # with zero cross-device collectives.
+    from jax.sharding import AxisType
+    from sharded import collective_axes
+
+    exp_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("data",),
+                    axis_types=(AxisType.Explicit,))
+    x_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                 sharding=NamedSharding(exp_mesh, PartitionSpec("data", None)))
+    w_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                 sharding=NamedSharding(exp_mesh, PartitionSpec()))
+    with generation.assumed("sm103"), jax.set_mesh(exp_mesh):
+        exp_compiled = jax.jit(inner_xla_only).lower(x_exp, w_exp).compile()
+    (exp_mod,) = hlo.compiled_modules(exp_compiled)
+    assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
+    assert not collective_axes(exp_compiled, exp_mesh), collective_axes(exp_compiled, exp_mesh)

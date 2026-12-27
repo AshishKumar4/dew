@@ -21,9 +21,16 @@ import jax
 
 from dew import _cache, _facts, _records
 from dew._code import op_provenance, provenance_code
-from dew.nn.kernels import generation, targets, verdict_store
-from dew.nn.kernels.templates import assemblers, compiling, lowering_workers, lowerings
-from dew.nn.kernels.templates.assembled import (
+from dew.nn.kernels import (
+    assemblers,
+    compiling,
+    generation,
+    lowering_workers,
+    lowerings,
+    targets,
+    verdict_store,
+)
+from dew.nn.kernels.assembled import (
     SERIALIZED,
     Binary,
     BlockNeed,
@@ -32,8 +39,8 @@ from dew.nn.kernels.templates.assembled import (
     decoded_entries,
     executable_thunks,
 )
-from dew.nn.kernels.templates.kernel_names import kernel_of
-from dew.nn.kernels.templates.refusals import (
+from dew.nn.kernels.kernel_names import callers, kernel_of
+from dew.nn.kernels.refusals import (
     _ASIDE,
     _CERTIFYING,
     _GUARD,
@@ -44,11 +51,11 @@ from dew.nn.kernels.templates.refusals import (
     Launch,
     Miss,
     Refused,
+    _Certificate,
     _certification_name,
     _identity,
     _kept,
     _kept_launch,
-    _launches,
     _new_miss,
     _program_calls,
     _proposing,
@@ -129,7 +136,7 @@ class _AsideLaunch:
     """What a lowering worker made of it (`lowering_workers.shipped`), which its lowering here reads."""
 
 
-def _submitted(aside: Aside, key: tuple, work: Callable[[], tuple[dict, str | None, bool]]) -> None:
+def _submitted(aside: Aside, key: _Certificate, work: Callable[[], tuple[dict, str | None, bool]]) -> None:
     """Run a replay or a launch for another target beside the trace of `aside`'s block. Carry the calling
     thread's JAX settings as well as its Python contexts. Nested launches certify inline so no worker has
     to wait for another slot in this pool."""
@@ -184,7 +191,7 @@ def _alone(each: _AsideLaunch) -> tuple[dict, str | None, bool]:
             lowered_launch(each.op, each.arguments, each.config, each.placement), each.device)
 
 
-def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], settlement: "_Settlement"
+def _settled_captures(aside: Aside, captured: list[tuple[_Certificate, _AsideLaunch]], settlement: _Settlement
                       ) -> frozenset[tuple]:
     """`_settled_aside`'s keeping of each of `captured`, in order, the keys of those refused."""
     refused = set()
@@ -204,20 +211,21 @@ def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], 
             with _GUARD:
                 scopes = tuple(each.reporting)
             kept = True
-            launch = Launch(key[0], type(each.op).__name__, each.config)
+            launch = Launch(key.identity, type(each.op).__name__, each.config, shared=key.launch[0])
             refused_kernels = spilled(spilling)
             for reporting in scopes:
                 # Refused in each scope its call was taken in, whatever scope drains it.
                 with _reported_in(reporting):
-                    _refused_launch(key[0], each.config, refused_kernels)
-                    kept = _offered_again(key[0], each) and kept
+                    _refused_launch(key.identity, each.config, refused_kernels)
+                    kept = _offered_again(key.identity, each) and kept
                 # Held by the settle (`settling`) until a retry, under its own context, steps past it (row
                 # 11786).
                 with _GUARD:
                     settlement.deferred.append((key, launch, spilling, reporting))
             # A trace afresh would take a kept one again (`keep_refusal`): none is asked for it.
             if not kept:
-                refused.add(key)
+                refused.add((key.launch, key.config))
+    settlement.refused.update(refused)
     return frozenset(refused)
 
 
@@ -231,7 +239,8 @@ def _offered_again(identity: str, each: _AsideLaunch) -> bool:
     return offered
 
 
-def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple[tuple, object] | None:
+def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable
+                    ) -> tuple[_Certificate, object] | None:
     """Keep certificates separate by program, configuration, device and portable context."""
     device = _certifying_device() if certifying_kind() is not None else None
     if device is None or arguments.arguments.get("interpret"):
@@ -239,17 +248,20 @@ def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable) -
     from dew.nn.kernels import options
 
     context = options.kernel_context()
-    identity = _identity(op, arguments, generation.gpu_target(), context=context)
-    return (identity, config, device.id, device.device_kind, context.portable), device
+    target, selector = generation.gpu_target(), context.symbol
+    identity = _identity(op, arguments, target, context=context)
+    shared = identity if selector is context else _identity(op, arguments, target, context=selector)
+    return _Certificate(identity, config, (shared, device.id, device.device_kind), context.portable), device
 
 
-def _stored_certification(op, arguments: "tokamax.BoundArguments", key: tuple, device) -> tuple:
+def _stored_certification(op, arguments: "tokamax.BoundArguments", key: _Certificate, device) -> tuple:
     """The key the launch certified as `key` keeps its verdict under for `device`'s generation, and that
     verdict where its store holds one (`verdict_store.stored_verdict`), else None."""
     from dew.nn.kernels import verdict_store
 
     target = verdict_target(device)
-    stored = _verdict_key(key[0], key[1], key[4], op_provenance(op, arguments.arguments), target)
+    stored = _verdict_key(key.identity, key.config, key.context, op_provenance(op, arguments.arguments),
+                           target)
     return stored, None if stored is None else verdict_store.stored_verdict(target, stored)
 
 
@@ -280,8 +292,11 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable, *,
     if verdict is not None:
         return _kept_certification(key, op, verdict, (), device, read=True)
 
-    # A refusal's next choice depends on its preceding verdict.
-    if aside is not None and not refusals_of(key[0]):
+    # A fresh local alias cannot read an earlier alias's verdict. Certify that tile
+    # inline so this trace can take relief immediately if its own binary spills too.
+    settlement = _SETTLING.get()
+    repeated = settlement is not None and (key.launch, config) in settlement.refused
+    if aside is not None and not repeated and not refusals_of(key.identity):
         placement = _certifying_placement(device)
         target = generation.gpu_target()
         sent = lowering_workers.shipped(op, arguments, config, target, placement, len(aside.pending) + 1)
@@ -312,12 +327,12 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable, *,
     return _result(key, op, device, stored, lowering.future)
 
 
-def _result(key: tuple, op, device, stored: str | None, future: Future) -> tuple["Binary", ...] | None:
+def _result(key: _Certificate, op, device, stored: str | None, future: Future) -> tuple[Binary, ...] | None:
     """Publish a completed certification under the launch key and, if compiled here, its IR key."""
     try:
         kernels, lowered_key, read = future.result()
     except jax.errors.JaxRuntimeError as error:
-        _uncertified_launch(key, op, key[1], error)
+        _uncertified_launch(key, op, key.config, error)
         return None
     unstored = (stored,) if read else (stored, lowered_key)
     return _kept_certification(key, op, kernels, unstored, device, read=read)
@@ -355,11 +370,11 @@ def _uncertified_launch(key: tuple, op, config: Hashable, error: Exception) -> N
         lowerings.withdrawn(key)
 
 
-def _kept_certification(key: tuple, op, kernels: dict, stored: tuple[str | None, ...], device, *,
+def _kept_certification(key: _Certificate, op, kernels: dict, stored: tuple[str | None, ...], device, *,
                         read: bool) -> tuple["Binary", ...]:
     """Publish a verdict once per process, preserving the first result of concurrent callers."""
     kernels = _published(verdict_target(device), stored, kernels)
-    found = Certification(type(op).__name__, key[1], kernels, read, device)
+    found = Certification(type(op).__name__, key.config, kernels, read, device)
     with _GUARD:
         if found.refused:
             _CERTIFIED[key] = found
@@ -380,7 +395,7 @@ def _published(target: str, keys: tuple[str | None, ...], measured: dict) -> dic
     return (refusing or held or [measured])[0]
 
 
-def _outcome(key: tuple, found: Certification) -> tuple["Binary", ...]:
+def _outcome(key: _Certificate, found: Certification) -> tuple["Binary", ...]:
     """Every passing verdict steps the current scope, including a concurrent publisher's."""
     refused = found.refused
     if not refused and (settlement := _SETTLING.get()) is not None and settlement.deferred:
@@ -503,7 +518,7 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     from jax.sharding import AbstractMesh, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.options import owned_program
-    from dew.nn.kernels.templates.replay import typed_map
+    from dew.nn.kernels.replay import typed_map
     from dew.nn.programs import meshless, within_map
 
     mesh, manual, concrete, checked = placement
@@ -553,14 +568,14 @@ def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | 
     return _launch_binaries(lowered, triton), key, False
 
 
-def _capture(aside: Aside, key: tuple, closed) -> None:
+def _capture(aside: Aside, key: _Certificate, closed) -> None:
     """The launch certified aside under `key` (`certified`), its call as its block's trace made it
     (`closed`, its `ClosedJaxpr`: at the operands' own abstract values, a shard's inside a shard_map),
     replayed and compiled on the block's pool (`replay.replayed`) on the mesh it was traced on
     (`replay.replay_mesh`): no kernel body traced a second time, and its kernels lowered as its program
     lowers them, which the lowering cache then holds once. A launch whose operands are placed on meshes
     of two shapes certifies by its program's compile (`settled`)."""
-    from dew.nn.kernels.templates.replay import replay_mesh, replayed
+    from dew.nn.kernels.replay import replay_mesh, replayed
 
     with _GUARD:
         each = aside.pending.get(key)
@@ -572,7 +587,7 @@ def _capture(aside: Aside, key: tuple, closed) -> None:
             aside.pending.pop(key, None)
             _UNCERTIFIED[key] = "its trace placed its operands on meshes of two shapes"
         return
-    name = _certification_name(type(each.op).__name__, key[0], each.config)
+    name = _certification_name(type(each.op).__name__, key.identity, each.config)
     def replayed_here() -> tuple[dict, str | None, bool]:
         with lowering_workers.awaited(each.shipped):
             return _assembled_launch(replayed(closed, each.placement._replace(mesh=mesh), name),
@@ -669,48 +684,74 @@ def _certifying_placement(device) -> lowering_workers.Certifying:
                                        checked=False)
 
 
-def _agreed_refusals(
-    refusals: list[tuple[tuple[str, Hashable], Refused]],
-    program: jax.stages.Lowered,
-    pool_gather: Callable[[_records.JSON], list] | None,
-) -> list[tuple[tuple[str, Hashable], Refused]]:
-    """Agree certification spill refusals across a pooled compile before any rank enters collective retuning
-    (row 19211). Exchange the launch sites, portable identity, kernel and roles, with each config in
-    the form a stored verdict uses (`tuning.encoded`). Resolve each to the launch the
-    pool-identical lowered `program` makes at it, in the pool's order, so asymmetric local `_kept()` state
-    never splits the pool and one launch signature's tiles stay apart; where any rank resolves one to no
-    launch of its program, the pool agrees so and every rank refuses the vote before any retunes."""
-    from dew.nn.kernels.tuning import encoded
+type _Key = tuple[str, Hashable]
+type _Decision = tuple[_Key, Refused]
 
-    if pool_gather is None or jax.process_count() <= 1:
-        return refusals
-    # A context variable on just one rank makes that rank's name local. Match the complete set of
-    # sites taking each launch, so two calls sharing a choice cannot be retuned separately on a peer.
-    sites: dict[tuple[str, Hashable], list] = {}
-    portable = set()
-    for index, call, launch in _program_calls(program):
-        key = launch.identity, launch.config
-        sites.setdefault(key, []).append((index, launch.op, call.signature))
-        if launch.context is not None:
-            portable.add(key)
-    by_key = {key: json.dumps([locations, encoded(key[1])], sort_keys=True)
-              for key, locations in sites.items()}
-    launches = {site: key for key, site in by_key.items()}
-    merged: dict[tuple[tuple[str, Hashable], Refused], None] = {}
-    unresolved: list[_records.JSON] = []
-    wire: list[_records.JSON] = [[by_key.get(key), key[0] if key in portable else None, kernel,
-                                 None if roles is None else [*roles]] for key, (kernel, roles) in refusals]
-    for rank_items in pool_gather(wire):
-        for site, identity, kernel, roles in rank_items:
-            local = launches.get(site)
-            if local is None or (local in portable and identity is not None and identity != local[0]):
-                unresolved.append([site, identity])
-            else:
-                merged.setdefault((local, (kernel, None if roles is None else tuple(roles))), None)
-    if any(pool_gather(bool(unresolved))):
-        raise RuntimeError(f"a pooled spill vote names launches some process's program makes at no such "
-                           f"config ({unresolved[:3]} here): the pool compiled apart, and none retunes")
-    return list(merged)
+
+@dataclasses.dataclass(frozen=True)
+class _Site:
+    """A tile in the emitted program, independent of process-local tracing contexts."""
+    shared: str | None
+    config: Hashable
+    calls: tuple
+
+    def wire(self) -> str:
+        from dew.nn.kernels.tuning import encoded
+
+        return json.dumps([self.shared, encoded(self.config), self.calls], sort_keys=True)
+
+
+class _Sites:
+    """One lowering's correspondence between physical tiles and each local name for them.
+
+    A peer may trace two sites as one launch while an opaque context gives them separate local
+    identities here. A fresh trace on this same process can change that partition again.
+    """
+
+    def __init__(self, program: jax.stages.Lowered):
+        self.program = program
+        calls: dict[tuple, list] = {}
+        aliases: dict[tuple, dict] = {}
+        for index, call, launch in _program_calls(program):
+            group = launch.shared, launch.config
+            calls.setdefault(group, []).append((index, launch.op, call.name, call.signature))
+            aliases.setdefault(group, {})[launch.identity, launch.config] = None
+        self.aliases = {_Site(shared, config, tuple(locations)): tuple(aliases[shared, config])
+                        for (shared, config), locations in calls.items()}
+        self.local = {key: site for site, keys in self.aliases.items() for key in keys}
+
+    def agreed(self, refusals: list[_Decision], pool_gather: Callable[[_records.JSON], list] | None,
+               past: set[tuple[_Site, str]]) -> dict[_Decision, _Site]:
+        """Every new vote, resolved to this trace's names in pool order. Compare progress only
+        after agreeing on the physical sites, so one process's kept aliases never split the pool."""
+        if pool_gather is None or jax.process_count() <= 1:
+            votes = [(self.local[key], refused) for key, refused in refusals]
+        else:
+            votes = self._pooled(refusals, pool_gather)
+        decisions = {(key, refused): site for site, refused in votes if (site, refused[0]) not in past
+                     for key in self.aliases[site]}
+        past.update((site, kernel) for (_, (kernel, _)), site in decisions.items())
+        return decisions
+
+    def _pooled(self, refusals: list[_Decision], gather: Callable[[_records.JSON], list]
+                ) -> list[tuple[_Site, Refused]]:
+        encoded = {site: site.wire() for site in self.aliases}
+        decoded = {wire: site for site, wire in encoded.items()}
+        local = {key: encoded[site] for key, site in self.local.items()}
+        wire: list[_records.JSON] = [[local.get(key), kernel, None if roles is None else [*roles]]
+                                     for key, (kernel, roles) in refusals]
+        votes = []
+        unresolved = []
+        for rank_items in gather(wire):
+            for name, kernel, roles in rank_items:
+                if name not in decoded:
+                    unresolved.append(name)
+                else:
+                    votes.append((decoded[name], (kernel, None if roles is None else tuple(roles))))
+        if any(gather(bool(unresolved))):
+            raise RuntimeError(f"a pooled spill vote names launches some process's program makes at no such "
+                               f"config ({unresolved[:3]} here): the pool compiled apart, and none retunes")
+        return votes
 
 
 def kept(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
@@ -740,7 +781,7 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     every process derives the program kept here. A relowering finding no config left (`Exhausted`: a launch
     a call pins) raises, misses recorded as not stepped: a derived kernel never spills and a pin is legal, so
     no program found spilling is kept. A relowering relaunching every refused config keeps the program just
-    compiled, its spills misses not stepped, each untaken refusal named (`_untaken`). A program from the
+    compiled, its spills misses not stepped, each untaken refusal named. A program from the
     persistent compilation cache carries its kernels' binaries likewise; one XLA refuses raises its refusal.
     `kept_from` given, the kept executable's lowering (`lowered` or the relowering) is appended to it."""
     if first.error is not None:
@@ -750,28 +791,31 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     found, compiled_from = _misses_of(_refused_binaries(lowered, executable, read)), lowered
     # The refusals this compile relowered past: a spill at a config another caller refused after this
     # program's trace took it is relowered past as any, never read as held (row 8603).
-    past: set[tuple[tuple[str, Hashable], str]] = set()
+    past: set[tuple[_Site, str]] = set()
+    sites = None
     while True:
         # Each step refuses a config no step of this compile did, of the finitely many its launches derive,
         # none its derivation offers again (`keep_refusal`): its spill is the kept program's miss.
         kept_set = _kept()
-        refusals = [
-            (refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found
-            if refusal is not None and refusal not in kept_set and (refusal, report.kernel) not in past]
-        refusals = _agreed_refusals(refusals, compiled_from, pool_gather)
+        local = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found
+                 if refusal is not None and refusal not in kept_set]
+        if not local and pool_gather is None:
+            break
+        sites = sites or _Sites(compiled_from)
+        refusals = sites.agreed(local, pool_gather, past)
         if not refusals:
             break
-        past.update((refusal, kernel) for refusal, (kernel, _) in refusals)
         try:
-            with _proposing(refusals) as proposal:
-                program, alone = _stepped_alone(
-                    relower, options, {identity for (identity, _), _ in refusals},
+            with _proposing(list(refusals)) as proposal:
+                retraced, alone, isolated = _stepped_alone(
+                    relower, options, {site.shared for site in refusals.values()}, past,
                     pool_gather=pool_gather)
-                # A relowering that launches every refused config again is the program just compiled:
-                # it is kept, not compiled again.
-                untaken = _untaken(program, refusals)
+                program = retraced.program
+                # Fresh local names on an unchanged program are not a replacement.
+                proposed = {(site, kernel) for (_, (kernel, _)), site in refusals.items()}
+                untaken = {(site, kernel) for site, kernel in proposed if site in retraced.aliases}
                 replacement, spilling = None, []
-                take = len(untaken) < len(refusals)
+                take = untaken != proposed
                 if pool_gather is not None and jax.process_count() > 1:
                     take = any(pool_gather(take))
                 if take:
@@ -783,17 +827,20 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
             raise Exhausted(f"kernels {kernels} are refused (a spill, or warpgroup MMAs serialized) and "
                             f"their launches have no config left: {failed}") from failed
         # Kept, as one offered again is, a refusal its derivation did not take: named once (row 16057).
-        for refusal, _ in untaken:
-            _kept_launch(*refusal)
+        for site, kernel in untaken:
+            _log.warning("kernel %s's refusal at %s did not take: the program relowered under it launches it "
+                         "again, its launch's derivation not reading it", kernel, site.config)
+            for alias in {*sites.aliases[site], *retraced.aliases[site]}:
+                _kept_launch(*alias)
         if replacement is None:
             break
         derivations.commit(proposal)
-        for refusal, kernel in [*refusals, *((refusal, (report.kernel, report.spilled_in))
-                                             for refusal, report, _ in alone)]:
+        for refusal, kernel in (*refusals, *isolated):
             _record(refusal, frozenset({kernel}))
         _held(found)
         _held(alone)
         _recorded([*found, *alone], stepped=True)
+        sites = retraced
         executable, found, compiled_from = replacement, _misses_of(spilling), program
     # The kept program's own spills are misses alone: refused, they would have every process seeded with
     # them derive another program, not the one this compile keeps and runs.
@@ -809,26 +856,28 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
 def _stepped_alone(
     relower: Callable[[], jax.stages.Lowered],
     options: jax.stages.CompilerOptions | None,
-    stepped: set[str],
+    stepped: set[str | None],
+    past: set[tuple[_Site, str]],
     *,
     pool_gather: Callable[[_records.JSON], list] | None = None,
-) -> tuple[jax.stages.Lowered, list]:
+) -> tuple[_Sites, list, list[_Decision]]:
     """The program `relower`ed past the refusals in scope (`_proposing`'s), the launches `stepped` names (by
     identity) relowered again past each config whose kernel spills compiled alone (`lowered.compiled_alone`)
-    until none spills alone; and those misses, each now refused in the scope (`_misses_of`'s form). A kernel
+    until none spills alone, the local binary evidence and the agreed refusals to commit. A kernel
     stepped alone costs its own compile, not the whole program's; a stepped launch whose call cannot compile
     alone steps at the whole program's compile; the whole compile after these is the net (`settled`)."""
     from dew.nn.kernels.lowered import compiled_alone
 
     missed: list = []
+    decisions = []
     while True:
-        program = relower()
+        sites = _Sites(relower())
 
         def wanted(call) -> bool:
             launch = called(call)
-            return launch is not None and launch.identity in stepped
+            return launch is not None and launch.shared in stepped
 
-        alone = compiled_alone(program, options, wanted)
+        alone = compiled_alone(sites.program, options, wanted)
         stop = alone is None or any(each.error is not None for each in alone.values())
         found: list = []
         if not stop:
@@ -837,22 +886,18 @@ def _stepped_alone(
             refused = [binary for each in alone.values() for binary in each.binaries if binary.refused]
             found = [(refusal, report, launch) for refusal, report, launch in _misses_of(refused)
                      if refusal is not None and report.kernel not in names(held.get(refusal, ()))]
-        local_items = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found]
         if pool_gather is not None and jax.process_count() > 1:
-            if any(pool_gather(stop)):
-                return program, missed
-            agreed_items = _agreed_refusals(local_items, program, pool_gather)
-            if not agreed_items:
-                return program, missed
-            for refusal, kernel in agreed_items:
-                _record(refusal, frozenset({kernel}))
-            missed += found
-        else:
-            if stop or not found:
-                return program, missed
-            for refusal, report, _ in found:
-                _record(refusal, frozenset({(report.kernel, report.spilled_in)}))
-            missed += found
+            stop = any(pool_gather(stop))
+        if stop:
+            return sites, missed, decisions
+        local = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found]
+        agreed = sites.agreed(local, pool_gather, past)
+        if not agreed:
+            return sites, missed, decisions
+        for refusal, kernel in agreed:
+            _record(refusal, frozenset({kernel}))
+        decisions.extend(agreed)
+        missed.extend(found)
 
 
 def _held(found: list) -> None:
@@ -873,19 +918,6 @@ def _held(found: list) -> None:
     for (identity, config, context, provenance), kernels in verdicts.items():
         if (key := _verdict_key(identity, config, context, provenance, target)) is not None:
             verdict_store.store_verdict(target, key, kernels)
-
-
-def _untaken(program: jax.stages.Lowered, refusals: list[tuple[tuple[str, Hashable], Refused]]
-             ) -> list[tuple[tuple[str, Hashable], Refused]]:
-    """Each of `refusals` (a launch's identity and config, and its spilling kernel, `Refused`) that `program`,
-    relowered under them, launches again: its launch's derivation did not read the refusal. Each is logged,
-    naming the launch whose rule ignores its refusals."""
-    launched = _launches(program)
-    untaken = [(refusal, kernel) for refusal, kernel in refusals if refusal in launched]
-    for (_, config), (kernel, _) in untaken:
-        _log.warning("kernel %s's refusal at %s did not take: the program relowered under it launches it "
-                     "again, its launch's derivation not reading it", kernel, config)
-    return untaken
 
 
 def _misses_of(refused: list["Binary"]
@@ -925,4 +957,14 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
         read_binaries = binaries(executable, spills=True, named=named) if read is None else read(executable)
     except Exception as error:
         raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
-    return [found for found in read_binaries if found.refused]
+    refused = [found for found in read_binaries if found.refused]
+    if not refused or not callers(lowered):
+        return refused
+    # XLA may deduplicate identical calls from several local client contexts.
+    # All such sites must step past the same spilling tile.
+    owners: dict[str, set[str]] = {}
+    for _, call, _ in _program_calls(lowered):
+        if call.kind == "triton" and call.launched is not None:
+            owners.setdefault(call.name, set()).add(call.launched)
+    return [dataclasses.replace(binary, caller=owner) for binary in refused
+            for owner in owners.get(binary.traced, (binary.caller,))]

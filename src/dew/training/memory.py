@@ -51,9 +51,9 @@ from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.backbones.layer_names import group_layers, stored_layers
 from dew.nn.expert_parameters import over_experts
 from dew.nn.expert_routes import exchange_axes, expert_axes
+from dew.nn.kernels import compiling
 from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
 from dew.nn.kernels.options import Option, compiler_options, merged
-from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
 from dew.nn.sharding import RESIDUAL, declared_axes, declared_dispatch, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
@@ -84,9 +84,15 @@ reduce-scatters fell from 20 of 30 launches to 8 of 26 at O1, while a looped blo
 without it next, before XLA's defaults (`FitSearch.own_defaults`). A run that states its own effort
 (`jax_optimization_level`) keeps it."""
 
+LATENCY_HIDING = "xla_gpu_enable_latency_hiding_scheduler"
+"""Schedule independent DMA and compute together, even on a single GPU with pinned state."""
+
+ASYNC_COMPUTE = "xla_gpu_experimental_parallel_async_compute_limit"
+"""XLA's GPU scheduler charges both directions of host copies to its async compute pool."""
+
 COLLECTIVES = {
     EFFORT: 'O1',
-    'xla_gpu_enable_latency_hiding_scheduler': True,
+    LATENCY_HIDING: True,
     'xla_gpu_experimental_parallel_collective_overlap_limit': 2,
     'xla_gpu_all_reduce_combine_threshold_bytes': 1 << 30,
     'xla_gpu_all_gather_combine_threshold_bytes': 1 << 30,
@@ -314,6 +320,7 @@ def _merged_frozen(shape: tuple[int, int]) -> bool:
 
 
 def step_compiler_options(objective, devices: int, *, gathered: int | None = None,
+                          hosted: Mapping[str, object] | None = None,
                           frozen_shape: tuple[int, int] | None = None) -> jax.stages.CompilerOptions | None:
     """XLA's options for this step, keeping every flag the run stated.
 
@@ -326,11 +333,21 @@ def step_compiler_options(objective, devices: int, *, gathered: int | None = Non
     """
     generation = device_generation()
     options: dict[str, Option] = {}
+    xla = xla_gpu()
     if collects(devices):
         options.update({name: value for name, value in COLLECTIVES.items() if _stated(name) is None})
         if gathered and xla_flag(GATHER_THRESHOLD) is None:
             options[GATHER_THRESHOLD] = -(-gathered // 2 ** 20) * 2 ** 20
-    xla = xla_gpu()
+    if xla and hosted:
+        # Each pinned array can be read once and written once. The chunk dependencies bound
+        # residency, but both adjacent chunks must be free to queue all their transfers. The
+        # default two slots serialize even one layer's Adam write with the next layer's read.
+        pinned = sum(s.memory_kind == "pinned_host" for s in jax.tree.leaves(hosted))
+        if pinned:
+            if devices == 1 and _stated(LATENCY_HIDING) is None:
+                options[LATENCY_HIDING] = COLLECTIVES[LATENCY_HIDING]
+            if _stated(ASYNC_COMPUTE) is None:
+                options[ASYNC_COMPUTE] = 2 * pinned
     if (xla and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
             and not gpu_target(generation).dot_merger
             and (frozen_shape is None or not _merged_frozen(frozen_shape))):
@@ -405,7 +422,8 @@ def split_share(params: Variables) -> float:
 
 
 def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: Batch, variables: Variables,
-                                  mesh: Mesh | AbstractMesh, gathered: int | None = None
+                                  mesh: Mesh | AbstractMesh, gathered: int | None = None, *,
+                                  hosted: Mapping[str, object] | None = None
                                   ) -> jax.stages.CompilerOptions | None:
     """Compile with the frozen products' local row geometry where the objective states one."""
     local = None
@@ -419,7 +437,7 @@ def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: 
             spec = logical_spec(RESIDUAL[:2], shape, mesh=mesh)
             rows, length = NamedSharding(mesh, spec).shard_shape(shape)
             local = rows, length
-    return step_compiler_options(objective, mesh.size, gathered=gathered, frozen_shape=local)
+    return step_compiler_options(objective, mesh.size, gathered=gathered, frozen_shape=local, hosted=hosted)
 
 
 def climb_to[LossT, EffectsT](objective: Objective[LossT, EffectsT], rung: Mapping[str, object]) -> None:

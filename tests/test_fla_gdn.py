@@ -22,9 +22,18 @@ from port_support import row_names_port
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, equations, widened, with_gradients
 from sharded import assert_runs_per_shard
 
-from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, mamba_ssd, recurrence_chunk, tuning
+from dew.nn.kernels import (
+    chunked_launch,
+    compiling,
+    fla_gdn,
+    fla_kda,
+    generation,
+    mamba_ssd,
+    recurrence_chunk,
+    refusals,
+    tuning,
+)
 from dew.nn.kernels.recurrence_chunk import fla_rule
-from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.linear import GatedDeltaNet
 from dew.nn.precision import l2norm
 

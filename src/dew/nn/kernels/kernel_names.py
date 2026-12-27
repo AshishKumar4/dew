@@ -8,6 +8,8 @@ import contextvars
 import dataclasses
 import logging
 import re
+import threading
+import weakref
 from typing import TYPE_CHECKING
 
 from dew import _cache, _records
@@ -22,6 +24,45 @@ LAUNCH_SUFFIX = re.compile(r"__l([0-9a-f]{10})(?:__(\d+))?$")
 there, its launch's digest where the launch states no kernel's part (`tuning.KernelOp.emitted`)."""
 INDEX_SUFFIX = re.compile(r"__(\d+)$")
 """An XLA uniquification suffix on a kernel name carrying no launch digest (`__<digits>`)."""
+
+
+_BINDINGS: dict[int, dict] = {}
+_BINDING_LOCK = threading.Lock()
+
+
+def bind_caller(module, output, digest: str) -> None:
+    """Attach a module-local site number to a call's debug location.
+
+    JAX inlines cached Pallas lowerings by cloning the operation. Its location survives the
+    clone, but the SSA value does not. The shared program key excludes locations entirely.
+    Keep the caller digest private and release its table with the module.
+    """
+    from jax.extend.mlir import ir
+
+    key = id(module)
+    with _BINDING_LOCK:
+        if key not in _BINDINGS:
+            _BINDINGS[key] = {}
+            weakref.finalize(module, _BINDINGS.pop, key)
+        sites = _BINDINGS[key]
+        index = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), len(sites))
+        location = ir.Location.fused([output.owner.location], metadata=ir.DictAttr.get({"dew.site": index}))
+        output.owner.location = location
+        sites[location.attr] = digest
+
+
+def caller(location, sites: dict) -> str | None:
+    """Follow JAX's call-site and name wrappers back to the original kernel location."""
+    from jax.extend.mlir import ir
+
+    while isinstance(location, ir.NameLoc | ir.CallSiteLoc):
+        location = location.child_loc if isinstance(location, ir.NameLoc) else location.callee
+    return sites.get(location.attr)
+
+
+def callers(lowered) -> dict:
+    """The local bindings of this exact StableHLO module, including a cached lowering."""
+    return _BINDINGS.get(id(lowered._lowering.stablehlo()), {})
 
 
 def kernel_of(name: str) -> tuple[str, str | None, str | None]:

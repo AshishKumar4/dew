@@ -137,7 +137,7 @@ def _publishing():
     """Agree before settling any reservation. A rejected batch leaves no rank holding its keys."""
     from dew._coordination import agreed_count
     from dew.communicators import CommunicatorRoom
-    from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
+    from dew.nn.kernels.compiling import OutOfDeviceMemory
 
     error: BaseException | None = None
     capacity = False

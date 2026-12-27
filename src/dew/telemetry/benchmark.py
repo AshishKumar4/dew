@@ -41,6 +41,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import _environment
+from dew.telemetry import _cupti
+from dew.telemetry._cupti import CuptiHeld
 
 if TYPE_CHECKING:
     from dew.telemetry import hlo
@@ -218,12 +220,6 @@ class KernelTime(NamedTuple):
     milliseconds: float
 
 
-class CuptiHeld(RuntimeError):
-    """CUPTI's one subscription is another subscriber's, a profile capture's or Nsight's, so no device
-    time is read (`device_time`): the kernel tuner keeps a launch's derived config until a later compile,
-    and a benchmark reports it."""
-
-
 EVICTION_BYTES = 256 << 20
 """The bytes an eviction reads (`eviction`, `behind`): over twice the L2 of every GPU Dew targets (an
 H100's 50 MB, a B200's 126 MB), so a read of them leaves none of a timed call's operands in it."""
@@ -340,12 +336,18 @@ class DeviceTime:
     them, from their start to their end on the device, which no host dispatch or other process's work
     enters. The caller composes the operands each call reads and the statistic it reports.
 
-    CUPTI reads a call after running it once untimed (Mosaic GPU's profiler warms what it times), so a
-    call is timed warm; one timed out of the cache runs behind an eviction in one program (`behind`)."""
+    The profiler warms a call once before timing it. A call timed out of the cache runs behind an
+    eviction in one program (`behind`)."""
 
-    def __init__(self, cupti):
-        self._cupti = cupti
-        self._subscribed = False
+    def __init__(self, cupti=None):
+        from jax.experimental.mosaic.gpu import profiler
+
+        subscriber = profiler.Cupti(finalize=False) if cupti is None else cupti
+        self._per_kernel: Callable[[Callable], Callable] = functools.partial(
+            subscriber.measure, aggregate=False
+        )
+        self._held_error = profiler.CuptiHeldError
+        self._finalize = profiler.Cupti.finalize_process if cupti is None else None
         self._joined: dict[tuple[Callable, bool], Callable] = {}
         self._evicting: jax.Array | None = None
 
@@ -393,44 +395,12 @@ class DeviceTime:
         return sum(kernel.milliseconds for kernel in self.kernels(fn, *args, evicted=evicted)) / 1e3
 
     def _read(self, fn: Callable, *args) -> tuple[KernelTime, ...]:
-        """CUPTI's reading of one call (`kernels`), refusing a call of no kernel, and refusing before it
-        subscribes where this process's own profile capture holds CUPTI (`dew.telemetry.profile`'s
-        `active_profile`): what CUPTI raises there is the extension's to word, and on a GH200 the CUDA
-        plugin's Mosaic GPU extension (jax 0.12.2.post10) raised every error of its CUPTI calls as an
-        untranslated nanobind SystemError, its words lost (row 15015)."""
-        from jax.experimental.mosaic.gpu import profiler
-
-        from dew.telemetry.profile import active_profile
-
-        if (capture := active_profile()) is not None:
-            raise CuptiHeld(f"this process's profile capture ({capture.directory}) holds CUPTI's one "
-                            "subscription: read device time outside it, or read the capture's kernels")
-        # Each read subscribes CUPTI, which only a finalizing read detaches from the process (`_detach`),
-        # whether this one reads, launches nothing or fails (unless another subscriber already held CUPTI).
-        self._subscribed = True
-        try:
-            _, read = self._cupti.measure(fn, aggregate=False)(*args)
-        except profiler.CuptiHeldError as error:
-            self._subscribed = False
-            raise CuptiHeld(str(error)) from error
-        if not read:
-            raise NoKernels(f"{fn} launched no kernel CUPTI timed, so it has no device time")
-        return tuple(KernelTime(name, milliseconds) for name, milliseconds in read)
-
-    def _detach(self) -> None:
-        """Detach CUPTI from the process with a finalizing read of a call that runs nothing, so a profiler
-        can subscribe after and no call of the caller's runs again; a session that read nothing, or whose
-        subscription another holds (`CuptiHeld`), has nothing to detach."""
-        from jax.experimental.mosaic.gpu import profiler
-
-        if not self._subscribed:
-            return
-        self._subscribed = False
-        profiler.Cupti().measure(_nothing, aggregate=False)()
-
-
-def _nothing() -> None:
-    """A call that launches no kernel, which a session's finalizing read runs (`DeviceTime._detach`)."""
+        """Time one call, leaving CUPTI to an active capture or another subscriber."""
+        with _cupti.measurement(self._held_error, self._finalize):
+            _, timings = self._per_kernel(fn)(*args)
+        if not timings:
+            raise NoKernels(f"CUPTI returned no per-kernel times for {fn}, so it has no device time")
+        return tuple(KernelTime(name, milliseconds) for name, milliseconds in timings)
 
 
 class CaptureHeld(CuptiHeld):
@@ -721,20 +691,13 @@ _ASYNC = ("async-start", "async-update", "async-done")
 
 @contextlib.contextmanager
 def device_time() -> Iterator[DeviceTime | TpuTime]:
-    """A session of device timing: on a GPU `DeviceTime`, CUPTI subscribed for each call it reads and
-    detached from the process when it ends, however it ends, so a profile capture or Nsight can
-    subscribe after (CUPTI takes one subscriber; where another holds it, a read raises `CuptiHeld`), Dew's
-    one reader of CUPTI (Mosaic GPU's profiler's `Cupti`); on a TPU `TpuTime`, a capture a call."""
+    """Time GPU calls with CUPTI and TPU calls with a capture per call. A GPU session releases its
+    attachment on exit so a profile capture or Nsight can subscribe next."""
     if jax.default_backend() == "tpu":
         yield TpuTime()
         return
-    from jax.experimental.mosaic.gpu import profiler
-
-    session = DeviceTime(profiler.Cupti(finalize=False))
-    try:
-        yield session
-    finally:
-        session._detach()
+    with _cupti.session():
+        yield DeviceTime()
 
 
 class WindowRefused(RuntimeError):
