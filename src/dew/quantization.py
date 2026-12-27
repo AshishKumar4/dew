@@ -882,17 +882,18 @@ def deferred_packed(variables: Variables) -> Variables:
     the leaf gone from the collection (and the collection where it held nothing else), each decoded as it
     is read (`PackedDecode`): the float tree an export or a save takes, holding one tensor's decode at a
     time under its shards' bound, as `decoded_frozen_fp8` decodes a frozen FP8 site. The one traversal of
-    every packed format: a packed bank
+    every packed format: a coded lookup table (`coded_tables`) decoded in float32
+    at its original embedding path, a packed bank
     (`dew.nn.dense.packed_matrix`) decoded float32, an expert bank's `[..., experts, in, out]` (a scanned
     run's banks stacked on its layer axis before their experts) or a Linear's kernel `[..., in, out]`, each
     value its code times its block's scale, an NVFP4 one's times its matrix's, exactly (`packed_values`, on
     this host, `programs.on_host`; an MXFP8 one's `fake_quant.mxfp8_on_host`); a lossless bfloat16 window
     (`bf16_windows`) its kernel bitwise the one it stored, once its format admits it (`Bf16Window.admitted`,
     as every reader of it asks)."""
-    from dew.nn.kernels.formats import Bf16Window, MxFp8Bank, NvFp4
+    from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window
 
     memo: list = []
-    return _decoded_matrices(variables, (NvFp4, Bf16Window, MxFp8Bank),
+    return _decoded_matrices(variables, (*PACKED_BANKS, Bf16Window, CodedRows),
                              lambda _path, leaf: PackedDecode(leaf, memo))
 
 
@@ -929,12 +930,11 @@ class PackedDecode:
     export holds one row's decode at a time, and none once its tree is released."""
 
     def __init__(self, leaf, memo: list, index: tuple = ()):
-        from dew.nn.kernels.formats import PACKED_BANKS
+        from dew.nn.kernels.formats import Bf16Window
 
         self.leaf, self.memo, self.index = leaf, memo, index
         whole = tuple(leaf.shape)
-        dtype = np.float32 if isinstance(leaf, PACKED_BANKS) else jnp.bfloat16
-        self.dtype = np.dtype(dtype)
+        self.dtype = np.dtype(jnp.bfloat16 if isinstance(leaf, Bf16Window) else np.float32)
         # Each index applied in turn, as a read applies them, to a shape held without its values.
         shaped = np.broadcast_to(np.zeros((), self.dtype), whole)
         for at in index:
@@ -996,8 +996,11 @@ class PackedDecode:
             decoded = mxfp8_on_host(np.asarray(bank.codes), np.asarray(bank.scales)).swapaxes(-1, -2)
         else:
             with on_host():
-                decoded = np.asarray(packed_values(home) if isinstance(home, NvFp4)
-                                     else home.admitted().decoded())
+                if isinstance(home, CodedRows):
+                    decoded = np.asarray(home.decoded())
+                else:
+                    decoded = np.asarray(packed_values(home) if isinstance(home, NvFp4)
+                                         else home.admitted().decoded())
         self.memo[:] = [(self.leaf, rows, decoded)]
         return decoded
 

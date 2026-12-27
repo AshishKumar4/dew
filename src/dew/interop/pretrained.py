@@ -1285,10 +1285,13 @@ class _Options:
 
     @property
     def check_powers(self) -> bool:
-        """Resolve value-dependent banks before a fresh compile or an off-bfloat16 full load."""
+        """Resolve value-dependent banks for every fresh shapes read.
+        A resumed load uses the banks its selected checkpoint holds.
+        A full bfloat16 load decides when it reads the tensors themselves.
+        """
         if isinstance(self.packed_weights, PackedLayout):
             return self.packed_weights.variables is None
-        return self.packed_weights and self.weights and self.dtype != "bfloat16"
+        return self.packed_weights and (not self.weights or self.dtype != "bfloat16")
 
     def refuse_another(self, source: str, *kinds: type[Pretrained]) -> None:
         """Refuse `source`, which loads as one of `kinds`, where none is the kind asked for, before it reads a

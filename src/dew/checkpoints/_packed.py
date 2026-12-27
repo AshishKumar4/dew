@@ -112,12 +112,19 @@ def _paired_depth(tree, root, owner, names, width, padded) -> int | None:
 
     suffix = names[len(module):]
 
-    def output(name, leaf=suffix):
+    def partner(name, leaf):
         for collection in (QUANTIZATION, "params", FROZEN):
             peer = (*owner, collection, *module[:-1], name, *leaf)
             if peer[:len(root)] == root and (matrix := _at(tree, peer[len(root):])) is not None:
-                return width(matrix)
+                return matrix
         return None
+
+    def output(name, leaf=suffix):
+        matrix = partner(name, leaf)
+        return None if matrix is None else width(matrix)
+
+    if (factor := partner(module[-1], ("lora_A",))) is not None:
+        return factor.shape[-2]
 
     match module[-1]:
         case "lm_head":
@@ -137,14 +144,16 @@ def _paired_depth(tree, root, owner, names, width, padded) -> int | None:
             if query is None:
                 return None
             key, value = output("k_proj"), output("v_proj")
-            # Separate head widths rule out an output gate. Otherwise a
-            # gated Q may contain two outputs per query. Only take the
-            # half-width when the whole projection cannot fit the stage.
+            # Separate head widths rule out an output gate. Otherwise
+            # Q can hold either one or two projections. When both fit,
+            # even the bytes can coincide (a zero tail). Only the model
+            # or its adapter can distinguish them.
             if key and value and key != value:
                 return query * value // key
-            if query > padded and padded - NVFP4_STAGE < query // 2 <= padded:
-                return query // 2
-            return query
+            choices = [depth for depth in (query, query // 2)
+                       if padded - NVFP4_STAGE < depth <= padded
+                       and (not key or depth % key == 0)]
+            return choices[0] if len(choices) == 1 else None
         case _:
             return None
 
@@ -235,11 +244,16 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
         kind = kinds[name]
         fields = node if isinstance(node, Mapping) else vars(node)
         bank = matrix(kind, fields, **static)
-        if legacy and isinstance(bank, NvFp4) and not static:
+        if legacy and isinstance(bank, NvFp4) and bank.depth is None:
             depth = legacy_depth(path, bank.shape[-2])
-            if depth is not None and depth != bank.shape[-2]:
+            if depth is None:
+                # A template-free read can keep all the planes without
+                # claiming the padded rows as logical inputs. A training
+                # restore binds these records against the real teacher.
+                return record_of(bank, fields["form"])
+            if depth != bank.shape[-2]:
                 bank = dataclasses.replace(bank, depth=depth)
-        record = record_of(bank, fields["form"]) if isinstance(node, Mapping) else node
+        record = record_of(bank, fields["form"])
         if records:
             return record
         return restored(bank, record) if isinstance(record.form, jax.Array | np.ndarray) else bank
