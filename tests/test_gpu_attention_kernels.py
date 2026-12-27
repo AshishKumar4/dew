@@ -62,7 +62,8 @@ def _cached_causal_pullback():
             return scaled_dot_product_attention(x, y, z, implementation=implementation, causal=True)
         return jax.jit(lambda x, y, z, cot: jax.vjp(call, x, y, z)[1](cot))(q, k, k, dy)
 
-    with (tokamax.AutotuningResult(q.device.device_kind, picks),
+    device, = q.devices()
+    with (tokamax.AutotuningResult(device.device_kind, picks),
           tokamax.config.autotuning_cache_miss_fallback("error")):
         actual = pullback("triton")
     jax.tree.map(np.testing.assert_array_equal, actual, pullback("reference"))
