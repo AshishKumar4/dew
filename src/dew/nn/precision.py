@@ -181,6 +181,12 @@ def at_least_fp32(dtype: DTypeLike | None, *more: DTypeLike | None) -> jnp.dtype
     return functools.reduce(jnp.promote_types, floors, jnp.dtype(jnp.float32))
 
 
+def widened(x) -> jax.Array:
+    """`x` as an array of at least float32 (`at_least_fp32`): a float64 one's own dtype."""
+    x = jnp.asarray(x)
+    return x.astype(at_least_fp32(x.dtype))
+
+
 def rms_statistics(x: jax.Array, epsilon: float, *, axis=-1, keepdims: bool = True,
                    count: int | None = None) -> tuple[jax.Array, jax.Array]:
     """Mean square and inverse RMS in at least fp32. A padded kernel tile supplies its logical
@@ -660,7 +666,7 @@ def logistic_value(x) -> jax.Array:
     differentiates nothing, calls as it is (`activation_and_slope`, the recurrence step's and conv's). JAX's
     derivative of it is no number where `e^-x` overflows (below x near -88 in fp32): what JAX differentiates
     takes `activations.logistic`."""
-    work = jnp.asarray(x).astype(at_least_fp32(jnp.asarray(x).dtype))
+    work = widened(x)
     return 1.0 / (1.0 + accurate_exp(-work))
 
 

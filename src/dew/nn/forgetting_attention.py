@@ -14,7 +14,7 @@ from dew.layout import document_starts
 from dew.nn.attention import AttentionImpl, SeparableBias, scaled_dot_product_attention
 from dew.nn.documents import within_documents
 from dew.nn.kernels import generation
-from dew.nn.precision import softplus
+from dew.nn.precision import softplus, widened
 from dew.nn.sharding import placed_like
 
 
@@ -26,7 +26,7 @@ def forget_prefix(forget_logits: jax.Array, segment_ids: jax.Array | None = None
     to 0 (row 7609's arithmetic). In the run's fast forms (`generation.numerics`) a plain sum, as FoX's
     reference takes it (an fp32 `cumsum`, a document's own `within_documents`); in its accurate forms
     compensated (`scan.compensated`), each prefix rounded once, as the attention reading it is."""
-    wide = forget_logits.astype(jnp.promote_types(forget_logits.dtype, jnp.float32))
+    wide = widened(forget_logits)
     gates = -softplus(-wide)
     # Each document's first token, placed as the gates' tokens are: whole ids met rows an Explicit axis
     # splits, and the select between sums refused them.

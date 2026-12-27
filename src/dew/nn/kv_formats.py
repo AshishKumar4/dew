@@ -17,7 +17,7 @@ import scipy.linalg
 
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels.product import MXFP8
-from dew.nn.precision import correctly_rounded_divide, exact_float32, float32_einsum
+from dew.nn.precision import correctly_rounded_divide, exact_float32, float32_einsum, widened
 
 KVDtype = Literal["int8", "float8_e4m3fn", "mxfp8"]
 """The storage formats a quantized KV cache takes."""
@@ -115,7 +115,7 @@ def format_of(kind: KVDtype) -> KVFormat:
 
 def _quantize_scalar(values: jax.Array, dtype: KVDtype) -> tuple[jax.Array, jax.Array]:
     """Per-token/head quantization into `int8` or `float8_e4m3fn` with one fp32 scale per vector."""
-    wide = values.astype(jnp.promote_types(values.dtype, jnp.float32))
+    wide = widened(values)
     amax = jnp.max(jnp.abs(wide), axis=-1)
     scaled_amax = correctly_rounded_divide(
         amax, jnp.asarray(_SCALAR_LIMITS[dtype], amax.dtype)).astype(jnp.float32)
@@ -155,6 +155,6 @@ def hadamard(size: int) -> jax.Array:
 def rotated(values: jax.Array, rotation: jax.Array) -> jax.Array:
     """`values` `[..., head_dim]` times the rotation, computed in float32 (a float64 value's in float64), in
     `values`' dtype."""
-    product = float32_einsum("...d,de->...e", values.astype(jnp.promote_types(values.dtype, jnp.float32)),
+    product = float32_einsum("...d,de->...e", widened(values),
                              rotation, precision=exact_float32(None))
     return product.astype(values.dtype)

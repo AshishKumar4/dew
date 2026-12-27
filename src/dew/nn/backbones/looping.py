@@ -542,15 +542,9 @@ def _recorded(x, reads: ResidualReads, span: tuple[int, int]) -> SpanReads:
     """A first pass's sub-blocks as one scan of their period (`_runs`), each recording its offset in at least
     float32, reading nothing."""
     blocks = len(reads.sub_blocks(span))
-    written = _span_buffer(x, blocks, at_least_fp32(x.dtype))
+    written = stacked_zeros(x, blocks, at_least_fp32(x.dtype))
     state = SpanState(x, None, written, jnp.zeros((), jnp.int32))
     return SpanReads((), None, None, state, span[0], reads.block_size)
-
-
-def _span_buffer(x, blocks: int, dtype) -> jax.Array:
-    """`[blocks, *x.shape]` zeros in `dtype`, each row placed as `x` is: a span scan's offsets
-    (`SpanState`)."""
-    return stacked_zeros(x, blocks, dtype)
 
 
 def _span_reads(module, reads: ResidualReads, span: tuple[int, int], run: tuple[int, int], fixed: tuple,
@@ -604,7 +598,7 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], run: tuple[
     eps = module.loop_reads[0].norm_eps
     parameters = LayerRows(stacked(module.loop_reads),
                            stacked(module.loop_mid_reads, mid=True) if reads.sublayers else None)
-    finished, written = _span_buffer(entered, blocks, entered.dtype), _span_buffer(entered, blocks, wide)
+    finished, written = stacked_zeros(entered, blocks, entered.dtype), stacked_zeros(entered, blocks, wide)
     state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
     return SpanReads(
         fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled,

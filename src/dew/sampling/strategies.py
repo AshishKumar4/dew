@@ -38,6 +38,7 @@ from dew.nn.backbones.layer_names import Depth, LoopDepth
 from dew.nn.block_draft import CheckedPasses
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
 from dew.nn.kv_cache import pooled_as
+from dew.nn.precision import widened
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling import decoding
 from dew.sampling.decoding import Finish, Kept, LogitsChain, StepState, in_shard, where_they_lie
@@ -376,7 +377,7 @@ def draw(state: StepState, logits: jax.Array,
     undefined cannot be reported truthfully, so an active row with one raises
     rather than returning a NaN, whatever a later repair does to the scores.
     """
-    model = logits.astype(jnp.promote_types(logits.dtype, jnp.float32))
+    model = widened(logits)
     raw = logits.astype(jnp.float32)
     undefined = "the model produced an active row without a distribution to score"
     greedy = transform if isinstance(transform, decoding.LogitsChain) and transform.greedy else None

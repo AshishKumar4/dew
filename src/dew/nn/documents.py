@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.layout import document_firsts
+from dew.nn.precision import widened
 
 from .scatter import gather_positions
 from .sharding import row_shards, rows_put
@@ -281,13 +282,13 @@ def document_means(values: jax.Array, segment_ids, valid) -> jax.Array:
     held = jnp.where(real, jnp.asarray(segment_ids), jnp.iinfo(jnp.int32).max)
     order = jnp.argsort(held, axis=1, stable=True)
     held, kept = (jnp.take_along_axis(field, order, axis=1) for field in (held, real))
-    widened = values.astype(jnp.promote_types(values.dtype, jnp.float32))
-    ordered = jnp.take_along_axis(widened, order.reshape(batch, length, *(1,) * (values.ndim - 2)), axis=1)
+    wide = widened(values)
+    ordered = jnp.take_along_axis(wide, order.reshape(batch, length, *(1,) * (values.ndim - 2)), axis=1)
     weight = kept.reshape(batch, length, *(1,) * (values.ndim - 2))
     place = jnp.arange(length)
     begins = (place == 0) | (held != jnp.roll(held, 1, axis=1))
     sums = within_documents(jnp.where(weight, ordered, 0), begins)
-    counts = within_documents(kept.astype(widened.dtype), begins)
+    counts = within_documents(kept.astype(wide.dtype), begins)
     # Each document's whole sum, at its last token, read back at each of its tokens.
     ends = jnp.roll(begins, -1, axis=1).at[:, -1].set(True)
     last = jax.lax.cummin(jnp.where(ends, place, length - 1), axis=1, reverse=True)

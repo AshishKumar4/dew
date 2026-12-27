@@ -40,6 +40,7 @@ from dew.nn.kernels.product import declared
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget, pricing_key
 from dew.nn.norms import RmsRead
+from dew.nn.precision import widened
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, offer, retains
 from dew.nn.sharding import launched_whole, on_shards
 
@@ -557,7 +558,7 @@ def _bias_sides(stored: Sequence[jax.Array | None], roundings: Sequence[bool | N
         if bias is None:
             return None
         value = bias if once else bias.astype(dtype)
-        return value.astype(jnp.promote_types(value.dtype, jnp.float32))
+        return widened(value)
 
     return tuple(side(bias, once) for bias, once in zip(stored, roundings, strict=True))
 

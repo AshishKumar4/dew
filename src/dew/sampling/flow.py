@@ -22,7 +22,7 @@ from jax.typing import ArrayLike
 
 from dew.diffusion.process import Denoiser, Process
 from dew.diffusion.schedules import RectifiedFlow, expand
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened
 
 from .guidance import Guidance, Walk
 from .solvers.common import _check_endpoint_domain
@@ -96,7 +96,8 @@ class GaussianTransition:
         safe_variance = jnp.where(variance > 0, variance, 1)
         apart = jnp.any(mean != reference_mean, axis=tuple(range(1, mean.ndim)))
         deterministic = jnp.where(apart, jnp.inf, 0.0)
-        return jnp.where(variance > 0, _gaussian_kl(mean, reference_mean, safe_variance),
+        # Two transitions of one variance a row are `|mean - reference|**2 / (2 variance)` apart.
+        return jnp.where(variance > 0, _half_mahalanobis(mean, reference_mean, safe_variance),
                          jnp.where(variance == 0, deterministic, jnp.nan))
 
 
@@ -105,11 +106,6 @@ def _half_mahalanobis(value: jax.Array, mean: jax.Array, variance: jax.Array) ->
     wide = at_least_fp32(value.dtype)
     squares = jnp.sum(jnp.square(value.astype(wide) - mean.astype(wide)), axis=tuple(range(1, value.ndim)))
     return squares / (2 * variance.astype(wide))
-
-
-def _gaussian_kl(mean: jax.Array, reference: jax.Array, variance: jax.Array) -> jax.Array:
-    """The KL of two transitions of one variance a row: `|mean - reference|**2 / (2 variance)`."""
-    return _half_mahalanobis(mean, reference, variance)
 
 
 def flow_transition(x: ArrayLike, velocity: ArrayLike, sigma: ArrayLike,
@@ -209,8 +205,7 @@ class FlowSDE:
         """
         if steps < 2:
             raise ValueError("a trajectory needs at least two time points")
-        x_T = jnp.asarray(x_T)
-        x_T = x_T.astype(at_least_fp32(x_T.dtype))
+        x_T = widened(x_T)
         if jax.tree.leaves(Walk.over(denoise, guidance, steps - 1).init(x_T)):
             raise ValueError("a flow trajectory's transitions are rescored one at a time, so its "
                              "guidance carries nothing between steps; APG's momentum does")
