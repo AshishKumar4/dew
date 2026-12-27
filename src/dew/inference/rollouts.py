@@ -1700,6 +1700,7 @@ class VLLMGenerateServer(_RequestServer):
         self._require_version = require_version
         control = tuple(control_engines) or (weights.engines if isinstance(weights, _Replicas) else roots)
         self._control = tuple(root.rstrip("/") for root in control)
+        self._launch_agreed = False
         if version >= 0:
             self._launch = functools.partial(_stamp_versions, self._control, version, timeout)
         self._colocated_sleep, self._sleep_level = colocated_sleep, sleep_level
@@ -1710,10 +1711,18 @@ class VLLMGenerateServer(_RequestServer):
         already stamped its own version, so this only runs when a scheduler
         starts from the very checkpoint its replicas already serve.
         """
+        def stamped() -> int:
+            # An individual process may already have warmed up its server.
+            # That local draw cannot decide who joins the agreement.
+            if jax.process_index() == 0 and self._launch is not None:
+                self._launch()
+            return self._version
+
         with self._publishing:
-            if (launch := self._launch) is not None:
-                agreed("stamp rollout launch", lambda: launch() if jax.process_index() == 0 else None)
+            if not self._launch_agreed:
+                agreed_same("stamp rollout launch", stamped)
                 self._launch = None
+                self._launch_agreed = True
 
     def _root(self, session: str | None) -> str:
         """The replica a draw of `session` is sent to: its name's 4-byte BLAKE2b digest, little-endian, modulo

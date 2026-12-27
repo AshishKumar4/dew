@@ -608,10 +608,16 @@ def mode_crossed_loads(args) -> dict:
 
     by_server: list[int] = []
     by_publication: list[int] = []
-    server = VLLMGenerateServer("http://localhost", Sampling(top_k=2),
+    server = VLLMGenerateServer(args.replica, Sampling(top_k=2, eos_token_ids=(2,)),
                                 lambda variables, version: by_server.append(version), workers=1)
+    # A warmup on the publisher alone consumes only its local launch.
+    if jax.process_index() == 0:
+        server.submit((1, 3), 2, key=0).result(timeout=30)
+    server.launched()
+    first = server.submit((1, 3), 2, key=1).result(timeout=30)
     publication = Publication(lambda variables, version: by_publication.append(version))
-    found = {"server": crossed(server, by_server), "publication": crossed(publication, by_publication)}
+    found = {"launch": first.version, "server": crossed(server, by_server),
+             "publication": crossed(publication, by_publication)}
     server.close()
     return found
 
@@ -625,6 +631,7 @@ if __name__ == "__main__":
     parser = worker_parser(MODES, __doc__)
     parser.add_argument("--paged", action="store_true")
     parser.add_argument("--interleaved", action="store_true")
+    parser.add_argument("--replica")
     parser.add_argument("--prefill", action="store_true")
     parser.add_argument("--store", action="store_true")
     serve_mode(MODES, parser.parse_args())
