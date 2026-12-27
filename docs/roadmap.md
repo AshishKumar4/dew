@@ -8,7 +8,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964, 20654]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 14190, 14493, 19611]
 - The kernel challenge's lessons in the templates. [5271]
@@ -20,11 +20,11 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
-- Model consumers fused through the template's hooks. [1376, 3422, 14084, 20651]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The JAX fork, releases and installs. [15342, 3569, 4092, 16578, 16580, 19946]
 - P1 findings. [19588, 19665, 19759, 19773, 20044, 20191]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
+- Model consumers fused through the template's hooks. [1376, 3422, 14084]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
