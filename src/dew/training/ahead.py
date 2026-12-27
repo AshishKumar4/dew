@@ -101,7 +101,7 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
-from dew.nn.sharding import Link
+from dew.nn.sharding import Link, measured_links
 from dew.runtime_calls import Libraries, handing, libraries, probes_compiled
 from dew.telemetry.compiles import DUMP_FLAGS, Ledger, measured
 from dew.telemetry.hlo import modules_held
@@ -2225,10 +2225,13 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     from dew.distributed.placement import placed_shapes
 
     devices, generation, capacity, start, _ = targeted
-    sampled = _companion_ahead(planned.sampled, planned.options, "a sampled step")
-    prepare = _companion_ahead(planned.prepare, planned.options, "a prepare companion")
+    # The plan's trace has ended. Fingerprint its step and companions under the same measured links.
+    with measured_links(trainer.links):
+        sampled = _companion_ahead(planned.sampled, planned.options, "a sampled step")
+        prepare = _companion_ahead(planned.prepare, planned.options, "a prepare companion")
+        fingerprint = _fingerprint(planned.candidate.lowered, planned.options)
     seconds = time.perf_counter() - began
-    lowered, compiled = planned.candidate.lowered, planned.executable
+    compiled = planned.executable
     memory = compiled_memory(compiled)
     if memory is None:
         raise ValueError(f"XLA states no memory of the step it compiled for {generation}")
@@ -2244,7 +2247,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     probes, calls = probes_built(devices[0], uses)
     return AheadOfTime(
         generation, len(devices), dict(trainer.device_mesh.shape),
-        _fingerprint(lowered, planned.options), Executable.of(compiled),
+        fingerprint, Executable.of(compiled),
         flops=step_flops(compiled),
         argument_bytes=memory.argument, output_bytes=memory.output, alias_bytes=memory.alias,
         temp_bytes=memory.temp, code_bytes=memory.generated_code, live_bytes=memory.live, plan=trainer.plan,
