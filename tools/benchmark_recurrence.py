@@ -7,9 +7,9 @@ Arms, each on the same operands:
 - `dew`: `recurrence_chunk.chunk`, its route as the GPU's selectors pick it (Rime's launches where its
   planner takes the call; the short conv's is `hand`'s, `linear.causal_conv1d`; log-linear attention's
   `log_linear.log_linear_attention`);
-- `hand`: a kernel the route may take, called directly: the delta rule's port (`fla_rule`,
-  `fla_gdn` or `fla_kda`), mamba_ssm's port (`mamba_ssd.ssd_scan`, a refusal where it does not take
-  the shape), the short conv's kernel (`linear.causal_conv1d`);
+- `hand`: the layer's route pinned to its port of fla (`fla_gdn` or `fla_kda`) or mamba_ssm
+  (`mamba_ssd.ssd_scan`, a refusal where it does not take the shape), or the short conv's kernel
+  (`linear.causal_conv1d`);
 - `xla`: the portable math in XLA (`chunk` with `generation.chosen`'s 'xla', `short_conv.xla_conv1d`);
 - `native`: the short conv by XLA's own grouped conv (`_grouped_conv`), no kernel of Dew's;
 - `fla`: fla's own torch/Triton kernels (`chunk_gated_delta_rule` on the queries and keys repeated
@@ -273,7 +273,7 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
     import jax.numpy as jnp
 
     from dew.nn import linear
-    from dew.nn.kernels import generation, short_conv
+    from dew.nn.kernels import short_conv
 
     given = {key: (np.asarray if host else jnp.asarray)(value) for key, value in operands(shape).items()}
     bf16 = jnp.bfloat16
@@ -289,19 +289,25 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
                    'mamba3': _mamba3_parts, 'selective': _selective_parts}.get(shape.kind, _gated_parts)
         inputs, routed, hands, refusals, cotangents = builder(shape, given)
 
-        def xla(*args):
-            with generation.chosen(gated_delta_rule='xla', ssd='xla', selective_scan='xla'):
-                return routed(*args)
-
+        xla = _pinned(routed, gated_delta_rule='xla', ssd='xla', selective_scan='xla')
         arms = {'dew': routed, **hands, 'xla': xla}
     return arms, refusals, inputs, cotangents
+
+
+def _pinned(routed, **kernels):
+    """Keep the layer's hooks, placement and arithmetic when selecting one of its kernels."""
+    from dew.nn.kernels import generation
+
+    def run(*args):
+        with generation.chosen(**kernels):
+            return routed(*args)
+    return run
 
 
 def _ssd_parts(shape: Shape, given: dict) -> tuple:
     """An SSD shape's inputs, routed call, hand kernels, refusals and cotangents (`jax_parts`)."""
     import jax.numpy as jnp
 
-    from dew.nn.kernels import generation
     from dew.nn.kernels.recurrence_chunk import SCAN, Chunk, chunk, scan_case
     from dew.nn.mixers.mamba2 import SSD
 
@@ -314,10 +320,7 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
                            dtype=x.dtype)
         return out, jnp.swapaxes(final, -1, -2)
 
-    def hand(*args):
-        # Use the same placement, padding, precision and output slicing as the layer.
-        with generation.chosen(ssd='pallas'):
-            return routed(*args)
+    hand = _pinned(routed, ssd='pallas')
 
     # What the kernels take, whatever this GPU's row prefers, the call on one device (its `shard` the whole
     # call's: rows, tokens, the keys' width, and the key heads beside the values' heads and width).
@@ -434,7 +437,7 @@ def _gated_parts(shape: Shape, given: dict) -> tuple:
     """A gated delta rule's or KDA's shape's (`_ssd_parts`'s), under its layer's hooks (`gated_hooks`)."""
     import jax.numpy as jnp
 
-    from dew.nn.kernels.recurrence_chunk import Chunk, chunk, fla_rule
+    from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 
     hooks = gated_hooks(shape)
     inputs = (*(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v')), given['g'],
@@ -443,8 +446,7 @@ def _gated_parts(shape: Shape, given: dict) -> tuple:
     def routed(q, k, v, g, beta):
         return chunk(hooks, Chunk(q, k, v, log_decay=g, beta=beta), chunk_size=shape.chunk)
 
-    def hand(q, k, v, g, beta):
-        return fla_rule(q, k, v, g, beta, scale=shape.key_width ** -0.5)
+    hand = _pinned(routed, gated_delta_rule='fla')
 
     return inputs, routed, {'hand': hand}, {}, (given['do'].astype(jnp.bfloat16), given['dfinal'])
 
