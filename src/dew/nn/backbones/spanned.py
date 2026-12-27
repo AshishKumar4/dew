@@ -20,7 +20,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
@@ -76,9 +76,13 @@ no kernel's price (`_cache.outside_pricing`), and only as a fact (`in_recomputed
 `decoder_stages.LOOPED`: a marked span held with the facts it read that never asks (a kernel's, within a
 sub-block) keys alike inside and outside a recomputed pass, and is traced once for both."""
 
-def in_recomputed() -> contextlib.AbstractContextManager[None]:
-    """Mark the dynamic extent as inside a recomputed loop pass (`in_recomputed_pass`)."""
-    return scoped(_RECOMPUTED, value=True)
+@contextlib.contextmanager
+def in_recomputed() -> Iterator[None]:
+    """Within the block, a recomputed loop pass (`in_recomputed_pass`), its own answers of the fact kept from
+    the recordings around it (`_facts.answering`, as `decoder_stages.walking_a_loop`): a trace held around the
+    pass (a step's at the compile point) is taken again outside it, where its caller's answer is its own."""
+    with _facts.answering(in_recomputed_pass), scoped(_RECOMPUTED, value=True):
+        yield
 
 
 def recomputed_pass[**Given, Value](function: Callable[Given, Value],
