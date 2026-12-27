@@ -413,7 +413,9 @@ def test_a_prompts_lanes_in_one_step_leave_what_a_piece_a_step_does(kind, state)
             assert (server.sizes.lane is None) == (steps == 2)
             # Both lanes in one step on any machine: a prompt's tokens cost little beside an iteration.
             clocked(server, drawing=1, prompt={n: n * 2 ** -10 for n in range(64, 513, 64)})
-            server.submit(prompt[::-1], 2, key=1)
+            # Leave identical old pages in both pools. The former occupant's prefill
+            # fits a single piece in either layout.
+            server.submit(prompt[63::-1], 2, key=1)
             server.run()
             if kind != "wide depths":
                 assert all(not size.laned for _, size in server.programs.calls if size is not None)
@@ -421,12 +423,15 @@ def test_a_prompts_lanes_in_one_step_leave_what_a_piece_a_step_does(kind, state)
             # to two lanes apiece. Both layouts must seat the whole cohort. The previous
             # occupant's one-row program alone would leave the short prompts waiting.
             server.prepare([120, 9, 13])
-            tickets = [server.submit(prompt, 8, key=0), server.submit(prompt[:9], 1, key=2),
-                       server.submit(prompt[:13], 1, key=3)]
-            for _ in range(steps):
+            server.submit(prompt, 8, key=0)
+            if steps == 2:
                 server.step()
-            server._settle()
-            assert all(ticket.tokens for ticket in tickets)
+            # All three prompts end in the same call. A speculative block would
+            # otherwise have fed the shorter two before the long one was ready.
+            server.submit(prompt[:9], 1, key=2)
+            server.submit(prompt[:13], 1, key=3)
+            server.step()
+            assert sorted(row.prefilled for row in server._rows.values()) == [9, 13, 120]
             assert any(size.laned for _, size in server.programs.calls if size is not None) == (steps == 1)
             left.append({jax.tree_util.keystr(path): np.asarray(leaf.astype(jnp.float32))
                          for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)})
