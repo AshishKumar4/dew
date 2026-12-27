@@ -151,18 +151,13 @@ def _exchange_mesh():
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("pieces", [1, 2])
 @pytest.mark.parametrize("routing", ["balanced", "skewed"])
-def test_an_exchange_cut_into_updates_moves_each_row_where_its_whole_run_moves_it(routing, pieces):
-    """An exchange whose runs are cut into updates (`expert_exchange._exchanged`, as many as a GPU's
-    multiprocessors take over the runs, `exchange_updates`), or moved as one block a peer (a CPU's,
-    `expert_exchange._blocked`), lands every row where XLA's ragged all-to-all of the whole runs lands it, and
-    its reverse, the exchange back over the runs each device holds (no exchange of their offsets, no mask of
-    the rows written), returns every cotangent as JAX's own transpose of that all-to-all does, bit for bit,
-    over an Explicit expert axis: runs of a balanced routing, and of one skewed onto a shard, some empty,
-    others shorter than the updates; one run a peer, or each cut in two pieces landing grouped piece by piece,
-    sender by sender within a piece, as an exchange's pieces land by expert (`expert_exchange._landed`)."""
+def test_an_exchange_and_its_reverse_move_each_row_as_the_ragged_collective_does(routing, pieces):
+    """The CPU's whole block per peer and the GPU's runs agree with JAX's ragged all-to-all
+    and its transpose. Some runs are empty, others land in two groups by expert and sender."""
     from jax.sharding import PartitionSpec as P
 
     from dew.nn.expert_exchange import Runs, _exchanged
+    from dew.nn.kernels import generation
 
     table = (np.full((4, 4), 3) if routing == "balanced"
              else np.array([[7, 0, 1, 0], [5, 2, 0, 0], [6, 0, 0, 1], [1, 0, 0, 0]]))
@@ -200,12 +195,14 @@ def test_an_exchange_cut_into_updates_moves_each_row_where_its_whole_run_moves_i
     operand = jax.device_put(jax.random.normal(jax.random.key(0), (4 * 4 * share, width)), rows)
     cotangent = jax.device_put(jax.random.normal(jax.random.key(1), (4 * 4 * share, width)), rows)
     expected, expected_vjp = jax.vjp(functools.partial(moved, exchange=whole), operand)
-    for updates in (None, 1, 2, 3, 8):
-        exchange = functools.partial(_exchanged, updates=updates, axes=("expert",))
-        cut, cut_vjp = jax.vjp(functools.partial(moved, exchange=exchange), operand)
-        assert np.array_equal(np.asarray(cut), np.asarray(expected)), updates
-        pulled, wanted = cut_vjp(cotangent)[0], expected_vjp(cotangent)[0]
-        assert np.array_equal(np.asarray(pulled), np.asarray(wanted)), updates
+    wanted, = expected_vjp(cotangent)
+    exchange = functools.partial(_exchanged, axes=("expert",))
+    for target in (None, "sm90"):
+        with generation.assumed(target):
+            landed, pull = jax.vjp(functools.partial(moved, exchange=exchange), operand)
+            returned, = pull(cotangent)
+        np.testing.assert_array_equal(landed, expected)
+        np.testing.assert_array_equal(returned, wanted)
 
 
 EXCHANGE_ROUTINGS = {

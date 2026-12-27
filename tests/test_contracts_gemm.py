@@ -1477,8 +1477,8 @@ def test_a_combined_grouped_gemms_routes_weights_differentiated_alone_take_their
 @pytest.mark.mesh(devices=4)
 def test_an_expert_exchange_holds_every_order():
     """`expert_exchange._exchanged`, an exchange over the expert axis bound with its reverse over the runs
-    each device holds, its runs cut into updates: its operand's and its output's, whose rows it writes are
-    zeros, as each round's are."""
+    each device holds. It differentiates both the source rows and the output buffer, which starts
+    at zero on every row the exchange writes."""
     from jax.sharding import PartitionSpec as P
 
     from dew.nn import expert_exchange
@@ -1493,7 +1493,7 @@ def test_an_expert_exchange_holds_every_order():
         starts = jnp.cumsum(table, axis=1) - table
         sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
         received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
-        return expert_exchange._exchanged(operand, output, sent, received, updates=2, axes=("expert",))
+        return expert_exchange._exchanged(operand, output, sent, received, axes=("expert",))
 
     def exchanged(operand, output):
         return jax.shard_map(shard, mesh=mesh, in_specs=P("expert"), out_specs=P("expert"))(operand, output)
@@ -1527,7 +1527,7 @@ def test_a_wired_expert_exchange_holds_every_order(recipe):
         sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
         received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
         held = expert_exchange.wired_rows(recipe, operand) if wired else None
-        return expert_exchange._exchanged(operand, output, sent, received, updates=2, axes=("expert",),
+        return expert_exchange._exchanged(operand, output, sent, received, axes=("expert",),
                                           wired=held)
 
     def exchanged(operand, output, *, wired: bool = True):
