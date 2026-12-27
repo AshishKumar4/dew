@@ -2019,7 +2019,7 @@ class Checkpoints:
 
         if QUANTIZATION not in variables:
             return variables
-        fields = self._custom_of(step).get("packed") or {}
+        fields = record(self._custom_of(step).get("packed", {}), "packed fields")
         return typed_variables(variables, fields)
 
     def stored(self, step: int | str | None = None) -> Variables:

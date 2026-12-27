@@ -518,9 +518,8 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     np.testing.assert_array_equal(
         wide.variables["params"]["layers_0"]["mlp"]["experts"]["gate_proj"]["kernel"][0, :32, 0],
         tensors[gates[0]][0, :32].astype(np.float32) * 3)
-    for gate in gates:
-        name = gate.replace(".w1.", ".w2.")
-        tensors[name], tensors[name + "_scale_inv"] = quantize_fp8_blocks(tensors[name], (1, 32), ue8m0=True)
+    name = gates[0].replace(".w1.", ".w3.")
+    tensors[name], tensors[name + "_scale_inv"] = quantize_fp8_blocks(tensors[name], (1, 32), ue8m0=True)
     save_file(tensors, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
     trainer = TrainerConfig(name="adapted", checkpoint_dir=str(tmp_path))
     run = RunConfig(trainer=trainer, source=SourceOptions(packed_weights=True))
@@ -535,8 +534,8 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     with trainer.checkpoints("adapted") as checkpoints:
         restored, _ = checkpoints.restore({"variables": resumed.variables}, step=1)
     jax.tree.map(np.testing.assert_array_equal, restored["variables"], live.variables)
-    assert isinstance(restored["variables"][QUANTIZATION]["layers_0"]["mlp"]["experts"]["down_proj"]
-                      ["kernel"], MxFp8Bank)
+    experts = restored["variables"][QUANTIZATION]["layers_0"]["mlp"]["experts"]
+    assert isinstance(experts["up_proj"]["kernel"], MxFp8Bank)
 
 
 def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stores():

@@ -551,7 +551,8 @@ def read_safetensors_slice(
     """Read one small metadata tensor by byte slice from a seekable safetensors `stream` at `offset`."""
     return stored_array(tensor_name, *stored_tensor(stream, tensor_name, offset=offset), filename)
 
-def stored_tensors(source: SourceReference, root: Path, *, powers: bool = False) -> LazyTensors[Stored] | None:
+def stored_tensors(source: SourceReference, root: Path, *,
+                   powers: bool = False) -> LazyTensors[Stored] | None:
     """`source`'s weight tensors at the snapshot `root` (`snapshot(weights=False)`) as their shapes and
     dtypes alone, read from their safetensors headers (`StoredWeights.specs`, a Hub source's over HTTP
     and cached), what a load without its weights translates: each tensor an `Unread` array, its shape
