@@ -1857,6 +1857,16 @@ def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_ar
     return grouped_matmul.row_programs(case, lhs.shape[0])
 
 
+def _row_split_out_specs(split: jax.sharding.PartitionSpec, epilogue, dtypes, several: bool):
+    """Output shard specs for `device_rows` when any quantized epilogue stores transposed rows."""
+    forms = quantized.forms_of(stated_forms(epilogue), dtypes)
+    if not (forms and any(form is not None and form.transposed for form in forms)):
+        return None
+    transposed = jax.sharding.PartitionSpec(None, split[0] if len(split) else None)
+    specs = tuple(transposed if form is not None and form.transposed else split for form in forms)
+    return specs if several else specs[0]
+
+
 @combined.through
 def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
           epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret_on_cpu: bool,
@@ -1925,16 +1935,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         if programs is None:
             return None
         count = len(prologue_arrays)
-        forms = quantized.forms_of(stated_forms(epilogue), dtypes)
-        if forms and any(form is not None and form.transposed for form in forms):
-            row_axis = split[0] if len(split) else None
-            transposed_spec = jax.sharding.PartitionSpec(None, row_axis)
-            specs = tuple(
-                transposed_spec if form is not None and form.transposed else split for form in forms
-            )
-            out_specs = specs if several else specs[0]
-        else:
-            out_specs = None
+        out_specs = _row_split_out_specs(split, epilogue, dtypes, several)
 
         def local(lhs, rhs, sizes, *rest):
             return _gemm(lhs, rhs, sizes, prologue, rest[:count], prologue_axes, epilogue,
