@@ -60,6 +60,15 @@ def _log(x: np.ndarray) -> np.ndarray:
     return e * high + (e * low_part + 2 * s * series)
 
 
+def mamba_cast(dtype):
+    """Mamba's selective scan and SSD record their narrow operands in float32. Both round float64
+    draws to float32 before bf16, as torch does. Direct float64 to bf16 can round near ties differently."""
+    def cast(value: np.ndarray) -> np.ndarray:
+        return value.astype(np.float32).astype(dtype, copy=False).astype(np.float32, copy=False)
+
+    return cast
+
+
 def normals(seed, shape, dtype=np.float32) -> np.ndarray:
     """Standard normal values of `shape` in `dtype` from `seed` (anything `np.random.default_rng` takes), the
     same bits on every host: the generator's 52-bit uniforms, each odd multiple of 2^-53 (integer arithmetic,
