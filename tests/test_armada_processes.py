@@ -6,9 +6,11 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
-from armada_support import ON_SRC, cached, commit, interpreter, lifetime_task, loaded, reusable_now, written
+from armada_support import (ON_SRC, cached, commit, fetcher, interpreter, lifetime_task, loaded, reusable_now,
+                            written)
 
 
 @pytest.fixture
@@ -274,3 +276,23 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
             os.close(writer)
     [path] = evidence["artifacts"]
     assert expired and report in (tmp_path / "artifacts" / path).read_text()
+
+
+def test_a_launcher_that_stops_reading_cannot_hold_pytest_past_its_deadline(ci, tmp_path):
+    """The launcher waits for exit before it reads a byte, including the deadline message."""
+    interpreter(tmp_path, "3.12")
+    fetcher(tmp_path)
+    written(tmp_path, {"test_stall.py": (
+        "import time\ndef test_stall():\n"
+        "    print('running' * 22000, end='', flush=True)\n    time.sleep(600)\n")})
+    script = Path(ci.__file__)
+    command = [sys.executable, str(script), "pytest", "--python=3.12", "--report=out.xml", "--deadline=3",
+               "--", "-s", "tests/test_stall.py::test_stall"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, pipesize=4096) as process:
+        try:
+            assert process.wait(timeout=ci.session.GRACE) > 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+    [record] = (tmp_path / "artifacts" / "stalls").iterdir()
+    assert "running" * 22000 in record.read_text()

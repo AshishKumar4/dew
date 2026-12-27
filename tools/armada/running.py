@@ -3,23 +3,25 @@ kept, and a site's map and judge environment. Loaded by tools/armada/ci.py by it
 hands itself here as `ci`: the names ci.py's code shares are read through it, so one replaced there is
 replaced for every caller."""
 
+import contextlib
 import dataclasses
 import fcntl
 import hashlib
 import io
 import json
 import os
-import queue
 import re
 import select
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -90,14 +92,16 @@ def stopped_at_deadline(command: list[str], environment: Mapping[str, str], dead
     so that is none, or 0, is 1."""
     began = time.monotonic()
     spy = Path(f".venv-{python}/bin/py-spy")
-    status, output, expired, record, _ = _run_group(
-        command, environment, deadline, ci.session.GRACE, None, spy)
-    if not expired:
-        return status
-    root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
-    kept = ci.stalls.kept(root, "targeted", record, time.time() - (time.monotonic() - began), streamed=output)
-    print(f"\n== past its {deadline:.0f} s deadline, as it stood (kept as {kept.name})\n{record}", flush=True)
-    return status or 1
+    with _console() as console:
+        status, output, expired, record, _ = _run_group(
+            command, environment, deadline, ci.session.GRACE, None, spy, console)
+        if not expired:
+            return status
+        root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
+        kept = ci.stalls.kept(root, "targeted", record, time.time() - (time.monotonic() - began),
+                              streamed=output)
+        console.say(f"\n== past its {deadline:.0f} s deadline, as it stood (kept as {kept.name})\n{record}")
+        return status or 1
 
 
 def task(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str = "on",
@@ -191,7 +195,8 @@ def told(out: Path, code: int) -> int:
             lines = (found.get("output") or "").strip().splitlines()
             shown = (lines if len(lines) <= 2 * ci.TOLD_LINES
                      else [*lines[:ci.TOLD_LINES], "...", *lines[-ci.TOLD_LINES:]])
-            print("\n".join([f"RED {found['name']}", *(f"  | {line}" for line in shown)]), flush=True)
+            with _console() as console:
+                console.say("\n".join([f"RED {found['name']}", *(f"  | {line}" for line in shown)]))
     config = ci.REPO / ".armada.json"
     red = int(json.loads(config.read_text()).get("task", {}).get("redExit", 0)) if config.is_file() else 0
     return code or (red if any(found["exitCode"] for found in rows) else 0)
@@ -373,48 +378,88 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     # then, so a file the run wrote is told from one it read alone (`watched.changed`, `record`).
     before = ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS)
     opens = ci.watched.Opens(os.getcwd(), frozenset({str(ci.invocation.DURATIONS)}))
-    status, output, expired, dump, left = _run_group(command, environment, deadline, grace, pid, spy)
+    with _console() as console:
+        status, output, expired, dump, left = _run_group(command, environment, deadline, grace, pid, spy,
+                                                         console)
     # A process of the group still running may yet open a file: no record of this task keeps a key.
     closed = opens.closed()
     wrote = ci.watched.changed(before, ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS))
     return status, output, expired, dump, None if left else closed, wrote
 
 
-def _pipe_output(pipe: io.FileIO, finished: int, output: bytearray,
-                 console: queue.SimpleQueue[bytes]) -> None:
-    """Keep the pipe independent of console backpressure and of a descendant holding its writer.
+@dataclasses.dataclass
+class _Console:
+    """Retain every byte. Forward what the launcher can take without waiting for it to read."""
+    fd: int
+    write: Callable[[memoryview], int]
+    output: bytearray = dataclasses.field(default_factory=bytearray)
+    sent: int = 0
 
-    Closing the finish pipe requests a final snapshot. One nonblocking read of the pipe's capacity
-    covers every byte still buffered at that point, even without a newline or EOF.
-    """
-    fd = pipe.fileno()
-    os.set_blocking(fd, False)
-    capacity = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
-    poller = select.poll()
-    poller.register(fd, select.POLLIN)
-    poller.register(finished, select.POLLIN)
-    try:
+    def flush(self) -> bool:
+        """Whether more can be sent when the launcher becomes writable again."""
+        with memoryview(self.output) as buffered:
+            while self.sent < len(buffered):
+                try:
+                    self.sent += self.write(buffered[self.sent:])
+                except BlockingIOError:
+                    return True
+                except (BrokenPipeError, ConnectionResetError):
+                    # A launcher that has gone away cannot receive the report. Keep the artifact.
+                    self.sent = len(buffered)
+        return False
+
+    def say(self, message: str) -> None:
+        self.output.extend(f"{message}\n".encode())
+        self.flush()
+
+    def relay(self, pipe: io.FileIO, finished: int) -> None:
+        """Read through backpressure. At shutdown take the pipe's remaining bytes in one read,
+        even if a descendant holds its writer and the last diagnostic has no newline."""
+        fd = pipe.fileno()
+        os.set_blocking(fd, False)
+        capacity = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        poller.register(finished, select.POLLIN)
         while True:
             ready = dict(poller.poll())
-            chunk = pipe.read(capacity)
-            if not chunk:
-                break
-            output.extend(chunk)
-            console.put(chunk)
+            if fd in ready or finished in ready:
+                chunk = pipe.read(capacity)
+                if chunk:
+                    self.output.extend(chunk)
+                elif fd in ready:
+                    poller.unregister(fd)
+            pending = self.flush()
             if finished in ready:
-                break
-    finally:
-        os.close(finished)
+                return
+            if pending:
+                poller.register(self.fd, select.POLLOUT)
+            elif self.fd in ready:
+                poller.unregister(self.fd)
 
 
-def _forward(console: queue.SimpleQueue[bytes]) -> None:
-    while chunk := console.get():
-        sys.stdout.buffer.write(chunk)
-        sys.stdout.buffer.flush()
+@contextlib.contextmanager
+def _console() -> Iterator[_Console]:
+    """Do not change the launcher's inherited file status flags or acquire Python's stdout lock.
+    A pipe or terminal gets its own open file description. A socket has nonblocking sends.
+    A regular file must keep the caller's offset."""
+    fd = sys.stdout.fileno()
+    mode = os.fstat(fd).st_mode
+    if stat.S_ISSOCK(mode):
+        with socket.socket(fileno=os.dup(fd)) as sock:
+            yield _Console(sock.fileno(), lambda data: sock.send(data, socket.MSG_DONTWAIT))
+    elif stat.S_ISFIFO(mode) or os.isatty(fd):
+        private = os.open(f"/proc/self/fd/{fd}", os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            yield _Console(private, lambda data: os.write(private, data))
+        finally:
+            os.close(private)
+    else:
+        yield _Console(fd, lambda data: os.write(fd, data))
 
 
 def _run_group(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
-               pid: Path | None, spy: Path) -> tuple[int, str, bool, str, bool]:
+               pid: Path | None, spy: Path, console: _Console) -> tuple[int, str, bool, str, bool]:
     """Run and reap a pytest group. Retain its pipe for the artifact even when pytest captures nothing."""
     done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
                                  env=dict(environment))
@@ -422,11 +467,7 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
         pid = ci.marked_pid(done.pid)
 
     finished, signal_end = os.pipe()
-    output = bytearray()
-    console = queue.SimpleQueue[bytes]()
-    writer = threading.Thread(target=_forward, args=(console,), daemon=True)
-    reader = threading.Thread(target=_pipe_output, args=(done.stdout, finished, output, console), daemon=True)
-    writer.start()
+    reader = threading.Thread(target=console.relay, args=(done.stdout, finished))
     reader.start()
     expired, dump, spent = False, "", 0.0
     try:
@@ -438,21 +479,21 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
         reading = time.monotonic()
         expired, dump = True, ci.stalls.stood(pid, spy, ci.host.state)
         spent = time.monotonic() - reading
-    # Past the deadline ^C first, so pytest reports what ran; a test stuck in C ignores it. Then the group is
-    # killed, what pytest's tests left running with it, and given `SETTLE` to be gone.
-    left = ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
-                                interrupt=signal.SIGINT, settle=ci.SETTLE)
-    os.close(signal_end)
-    reader.join()
-    done.stdout.close()
+    finally:
+        # Keep draining through ^C and group shutdown, even if the supervisor itself is interrupted.
+        try:
+            left = ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
+                                        interrupt=signal.SIGINT, settle=ci.SETTLE)
+        finally:
+            os.close(signal_end)
+            reader.join()
+            os.close(finished)
+            done.stdout.close()
     if left:
         message = f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL"
         dump += f"\n{message}"
-        console.put(f"{message}\n".encode())
-    console.put(b"")
-    if not expired:
-        writer.join(10)
-    return done.returncode, output.decode(errors="replace"), expired, dump, bool(left)
+        console.say(message)
+    return done.returncode, console.output.decode(errors="replace"), expired, dump, bool(left)
 
 
 def evidence_name(python: str, tests: list[str], group: str) -> str:

@@ -211,8 +211,7 @@ STALE, node_of = grading.STALE, grading.node_of
 code_of, unit, units = digests.code_of, digests.unit, digests.units
 SETTLE = 30.0
 """Seconds a task's process group has, after SIGKILL, to be reaped and gone: inside armada's own timeout
-with the default deadline and grace (session.DEADLINE + session.GRACE + 30 + the reader's 10 < .armada.json's
-1800)."""
+with the default deadline and grace (session.DEADLINE + session.GRACE + 30 < .armada.json's 1800)."""
 
 REPO = Path(__file__).resolve().parents[2]
 HASHED_BY = "3.13"
@@ -465,11 +464,11 @@ running = _sibling("running")
     running.untracked, running.restored, running.stopped_at_deadline,
     running.PID_ARTIFACT, running.marked_pid)
 lanes = _sibling("lanes")
-(gpu_tier, marked, test_files, network_files, collected, largest_records, borrowed_records, VARIANTS,
+(gpu_tier, marked, test_files, network_files, largest_records, borrowed_records, VARIANTS,
  booked_cpus, lane_units, gpu_prepared, lane_measures, gpu_lane, filed_needs, lane_asked) = (
-    lanes.gpu_tier, lanes.marked, lanes.test_files, lanes.network_files, lanes.collected,
-    lanes.largest_records, lanes.borrowed_records, lanes.VARIANTS, lanes.booked_cpus, lanes.lane_units, lanes.gpu_prepared, lanes.lane_measures, lanes.gpu_lane,
-    lanes.filed_needs, lanes.lane_asked)
+    lanes.gpu_tier, lanes.marked, lanes.test_files, lanes.network_files, lanes.largest_records,
+    lanes.borrowed_records, lanes.VARIANTS, lanes.booked_cpus, lanes.lane_units, lanes.gpu_prepared,
+    lanes.lane_measures, lanes.gpu_lane, lanes.filed_needs, lanes.lane_asked)
 verdicts = _sibling("verdicts")
 (verdict_rows, folded_entries, coverage_items, GANG, gangs, pythons, slow, flagged) = (
     verdicts.verdict_rows, verdicts.folded_entries, verdicts.coverage_items,
