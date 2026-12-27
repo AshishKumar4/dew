@@ -85,7 +85,8 @@ def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Pa
             subprocess.run(install(executable), cwd=cwd, check=True)
             (venv / "complete").touch()
         [packages] = venv.glob("lib/python*/site-packages")
-        if not (holds := packages / "environment_used.pth").is_file():  # A new one, or one built before any held.
+        # A new one, or one built before any held.
+        if not (holds := packages / "environment_used.pth").is_file():
             used = venv.parent / f"{venv.name}.used"
             used.touch()
             holds.write_text(HOLDS.format(used=str(used)))
