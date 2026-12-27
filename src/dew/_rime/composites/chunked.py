@@ -323,30 +323,6 @@ def leave_slot(stored, after, some, store):
     return stored.at[rows, destination].set(after, mode="drop", unique_indices=True)
 
 
-def walk_slots(advance, streams, initial, table, forks, given, entries, turns, held, leaves):
-    """Advance a fork's whole tokens one chunk at a time, in the same frames and slots as
-    the matrix walk. A chunk is recomputed from its entering state during the reverse."""
-    batch, length = streams[0].shape[:2]
-    at, valid, _ = _laid(table, length)
-    tokens = jax.tree.map(lambda x: _chunked(x, at, valid), streams)
-    loaded, saved, docs = _forks(forks, batch, table.shape[1])
-    rows = jax.tree.map(lambda x: x.swapaxes(0, 1), (tokens, valid[..., 0], loaded, saved, docs, turns))
-    read = jax.tree.leaves((rows, given, entries))
-    initial = varying_like(initial, *read)
-    stored = varying_like(jnp.zeros((batch, held, *initial.shape[1:]), initial.dtype), initial)
-
-    def step(carry, row):
-        memory, stored = carry
-        streams, some, load, store, document, frame = row
-        memory = enter_slot(memory, stored, given, entries, some, load, document, frame)
-        after, output = advance(memory, streams)
-        return (after, leave_slot(stored, after, some, store)), output
-
-    (final, stored), output = lax.scan(step, (initial, stored), rows)
-    tokens = _tokened(output.swapaxes(0, 1), at, valid, length, initial.dtype)
-    return tokens, stored if leaves else final
-
-
 def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bool = False,
               has_state_in: bool = False, has_state_out: bool = False, has_chunks: bool = False,
               slots_given: int = 0, slots_held: int = 0, slots_entries: int = 0, slots_turns: int = 0,

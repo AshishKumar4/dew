@@ -1,6 +1,6 @@
 """A float's bits, read and set: its raw fields (`raw_fields`), its sign, exponent and significand
 (`float_bits`, `binade_of`), a power of two set in its exponent bits (`exact_power2`), fp32 scaled by a power
-of two from its bits (`raised_exactly`, `lowered_rounded`) and a float widened exactly (`widened_exactly`),
+of two from its bits (`raised_exactly`) and a float widened exactly (`widened_exactly`),
 so a process whose float multiply or conversion flushes a subnormal (XLA's CPU) still reads, scales and
 widens one. Integer arithmetic on a float's bits alone, which `dew.nn.precision`'s arithmetic (`power2`,
 `aligned_sum`, `float64_sum`) and the kernel templates read."""
@@ -80,25 +80,12 @@ def _raw_word(x: jax.Array) -> jax.Array:
     return jax.lax.bitcast_convert_type(x, jnp.dtype(f"uint{jnp.finfo(x.dtype).bits}"))
 
 
-def stored_zero(x: jax.Array) -> jax.Array:
-    """Whether an IEEE value stores either zero, rather than a subnormal a comparison may flush: its word read
-    past an optimization barrier, so no compiler sees the integer test of a float's bits it folds back to a
-    float compare, which a flushing CPU reads a subnormal as zero by (in one fused computation the masked
-    word's test, and the exponent and fraction fields' apart, read `2^-127` as zero: train 1466's head
-    review). A complex value's both parts."""
-    if jnp.iscomplexobj(x):
-        return stored_zero(jnp.real(x)) & stored_zero(jnp.imag(x))
-    words = jax.lax.optimization_barrier(_raw_word(x))
-    magnitude = (1 << (jnp.finfo(x.dtype).bits - 1)) - 1
-    return (words & words.dtype.type(magnitude)) == 0
-
-
 @nested
 def raw_fields(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """A float `x`'s bits as the unsigned integer of its width (a format a byte or wider), and its raw fields
     in that type: its sign bit in place (0 in a format with none, E8M0), its biased exponent shifted down
     and its fraction, `(bits, sign, biased, fraction)`. The one reader of a float's fields: a subnormal's
-    normalization (`float_bits`) and a result's rounding (`lowered_rounded`, `precision`'s division) are
+    normalization (`float_bits`) and a result's rounding (`precision`'s division) are
     their callers'."""
     limits = jnp.finfo(x.dtype)
     bits = _raw_word(x)
@@ -288,24 +275,6 @@ def owed_product(left: jax.Array, right: jax.Array, owed: jax.Array | int) -> ja
                           infinite=infinite_l | infinite_r, nan=nan)
 
 
-def rounded_float32(sign: jax.Array, significand: jax.Array, exponent: jax.Array, *,
-                    last: jax.Array | None = None, infinite: jax.Array | bool = False,
-                    nan: jax.Array | bool = False) -> jax.Array:
-    """The float32 nearest `significand * 2^exponent` (`significand` uint32, any width under 2^32; `exponent`
-    int32), signed by `sign` (uint32, the sign bit in place), rounded once to nearest even at the result's
-    last place: 24 bits below its leading one, or the least subnormal's however far below the least normal,
-    past the largest finite an infinity; a zero significand a zero of its sign. In integer arithmetic on the
-    bits, so a process whose float32 arithmetic flushes a subnormal (XLA's CPU, row 4023) still returns it.
-    A value its caller's operands' bits make non-finite is its: an infinity of `sign` where `infinite`, a
-    NaN where `nan` (row 11795: classified on the bits, where a float32 multiply flushed a subnormal operand
-    first). The result's last place, where a caller knows it (`last`: a normal significand of 24 bits'
-    exponent, or below the least normal the least subnormal's), is its; else the leading one's position
-    found (`_bit_length`). An exponent past float32's every place, either way, holds as one at its edge
-    (`EXPONENT_REACH`: no int32 sum of it wraps). The one rounding of an exact value into float32
-    (`lowered_rounded`'s, `dew.quantization.packed_values`'s, row 11807)."""
-    return rounded_binary(sign, significand, exponent, jnp.float32, last=last, infinite=infinite, nan=nan)
-
-
 @functools.partial(nested, static_argnames=('dtype',))
 def rounded_binary(sign: jax.Array, significand: jax.Array, exponent: jax.Array, dtype: DTypeLike, *,
                    tail: jax.Array | int = 0, last: jax.Array | None = None,
@@ -420,7 +389,7 @@ def quiet_nan(negative: jax.Array, dtype: DTypeLike) -> jax.Array:
 
 
 EXPONENT_REACH = 1 << 16
-"""An exponent's reach in `rounded_float32`: past float32's every place by far either way (a significand under
+"""An exponent's reach in `rounded_binary`: past float32's every place by far either way (a significand under
 2^32 times 2^±65536 a zero or an infinity), and far from int32's edge, so its sums never wrap (row 11807's
 review: `last + 150` wrapped at 2^31 - 1, a minimal normal in place of an infinity)."""
 
@@ -435,25 +404,6 @@ def _bit_length(x: jax.Array) -> jax.Array:
         x = jnp.where(high, x >> word(width), x)
         length = length + jnp.where(high, width, 0).astype(jnp.int32)
     return length + (x != 0).astype(jnp.int32)
-
-
-@nested
-def lowered_rounded(x: jax.Array, k: jax.Array) -> jax.Array:
-    """`x` (fp32) times `2^-k` (`k` int32, at least 0, broadcast against `x`) rounded once to nearest even
-    into fp32 however far below its least normal (`rounded_float32`): a process whose float32 multiply or
-    conversion flushes a subnormal result (XLA's CPU, per primitive, row 4023) still returns it, as an IEEE
-    multiply by the power of two would; an infinity returns as it is, a NaN as a NaN."""
-    _, sign, biased, fraction = raw_fields(x.astype(jnp.float32))
-    biased = biased.astype(jnp.int32)
-    # A subnormal `x` holds its significand at the least normal's exponent, its leading bit none.
-    significand = jnp.where(biased > 0, fraction | np.uint32(0x800000), fraction)
-    top = biased == 0xFF
-    # Lowered by at most every place there is: no difference of exponents wraps (row 11807's review).
-    exponent = jnp.maximum(biased, 1) - 150 - jnp.clip(k, 0, EXPONENT_REACH)
-    # A normal's 24 bits keep their last place; a subnormal's fewer, or any lowered below the least normal,
-    # round at the least subnormal's: no leading one to search for.
-    return rounded_float32(sign, significand, exponent, last=jnp.maximum(exponent, -149),
-                           infinite=top & (fraction == 0), nan=top & (fraction != 0))
 
 
 WIDENED = frozenset(map(jnp.dtype, (jnp.float16, jnp.bfloat16, jnp.float32)))

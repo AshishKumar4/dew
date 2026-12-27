@@ -754,7 +754,7 @@ def block_maxima(scores, visible, block_size: int):
     block with none: the
     Hierarchical Sparse Indexer's first level's pooling (`candidate_pool`),
     and MiniMax's indexer's onto its key blocks
-    (`dew.nn.block_sparse.pooled_selection`)."""
+    (`dew.nn.block_sparse.msa_candidates`)."""
     total = scores.shape[-1]
     count = -(-total // block_size)
     ranked = scores if visible is None else jnp.where(visible, scores, -jnp.inf)
