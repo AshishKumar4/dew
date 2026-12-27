@@ -50,7 +50,11 @@ def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
     shared = distributed("rank" if pooled else "device")
 
     def update(weight, source, other=None):
+        # The first participant holds both operands together, the last on two devices.
+        local_rows = [jax.device_put(rows + i, first if not i or jax.process_index() == ranks[0] else second)
+                      for i in range(2)]
         return {**jax.device_put(weights(weight), second), "table": source, "local": source,
+                "separate": Stacked(local_rows, (2,)),
                 "stack": Stacked([source, rows + 1], (2,)),
                 "joined": Stacked([source, source if other is None else other], (2,)),
                 "bank": Stacked([StoredRow(shared, (i,)) for i in range(4)], (4,)),
@@ -64,6 +68,10 @@ def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
     served["local"] = jax.device_put(np.zeros_like(rows), local)
     if pooled:
         served["table"] = distributed("rank")
+    stack = np.stack((rows, rows + 1))
+    served["separate"] = (jax.make_array_from_callback(stack.shape, NamedSharding(mesh, P("rank")),
+                                                        lambda i: stack[i]) if pooled
+                           else jax.device_put(stack, first))
     server = ScoringServer(Named("before"), served)
     other = None
     if len(ranks) < jax.process_count():
@@ -98,6 +106,25 @@ def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
     if incomplete is not None:
         with pytest.raises(ValueError):
             server.reload(Named("incomplete"), update(3.0, incomplete))
+        if pooled:
+            # Ranks 2 and 3 own the last two rows, one apiece. A selection can cross
+            # between them, but must never read from the ranks serving no requests.
+            chosen = update(2.0, source)
+            chosen["selected"] = StoredRow(incomplete, (-1,))
+            chosen["joined"] = Stacked([StoredRow(incomplete, (i,)) for i in (-1, -2, -1, -2,
+                                                                              -2, -1, -2, -1)], (2, 4))
+            server.reload(Named("after"), chosen)
+            np.testing.assert_array_equal(server.variables["joined"],
+                                          rows[[-1, -2, -1, -2, -2, -1, -2, -1]].reshape(2, 4, 4))
+            with pytest.raises(ValueError):
+                server.reload(Named("missing"), {**chosen, "selected": StoredRow(incomplete, (1,))})
+        else:
+            chosen = {**update(2.0, source), "selected": StoredRow(incomplete, (0,))}
+            server.reload(Named("after"), chosen)
+            np.testing.assert_array_equal(server.variables["selected"], rows[0])
+        server.reload(Named("after"), update(2.0, source, other))
+    for shard in server.variables["separate"].addressable_shards:
+        np.testing.assert_array_equal(shard.data, stack[shard.index])
     np.testing.assert_array_equal(server.variables["stack"], np.stack((rows, rows + 1)))
     np.testing.assert_array_equal(server.variables["joined"], np.stack((rows, rows)))
     np.testing.assert_array_equal(server.variables["local"], rows)
