@@ -550,14 +550,14 @@ MEMORY_STATS = ('bytes_limit', 'bytes_in_use', 'bytes_reserved', 'pool_bytes', '
                 'peak_bytes_in_use')
 
 
-def peak_memory_gib() -> float | None:
-    """The largest local device allocator high-water mark, in GiB.
+def peak_memory_gib(devices: Sequence) -> float | None:
+    """The largest allocator high-water mark among this process's `devices`, in GiB.
 
     The logging tick reads this on process zero. It is the allocator's
     lifetime peak, not an interval delta or a cross-process maximum. CPU
     backends and allocators without peak_bytes_in_use report nothing.
     """
-    peaks = [stats['peak_bytes_in_use'] for device in jax.local_devices()
+    peaks = [stats['peak_bytes_in_use'] for device in devices
              if 'peak_bytes_in_use' in (stats := device_memory(device))]
     return max(peaks) / 1024 ** 3 if peaks else None
 

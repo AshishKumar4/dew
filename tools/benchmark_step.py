@@ -408,7 +408,7 @@ def rates(trainer: Trainer, rows: int, steps: int, elapsed: float,
     work over the mesh's peak; each None where nothing counts it."""
     flops = trainer.step_flops
     scalars = throughput(elapsed, steps, rows * steps, None if flops is None else steps * flops,
-                         trainer.device_mesh.devices.size,
+                         trainer.device_mesh,
                          training_flops=None if work is None else steps * work)
     hfu = logged_utilization(scalars, "hfu")
     return None if hfu is None else hfu[0], scalars.get("train/mfu")

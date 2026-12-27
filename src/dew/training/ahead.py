@@ -1374,7 +1374,7 @@ def probes_handed(probes: Mapping[str, Executable] | None = None, target: BuildT
         if one.differences(BuildTarget.of([device])):
             return {}
         return {key: functools.partial(probe.loaded, [device])
-                for key, probe in (probes or {}).items() if probe.device_ids in (None, (device.id,))}
+                for key, probe in (probes or {}).items() if probe.device_ids == (device.id,)}
 
     return handing(on, calls)
 

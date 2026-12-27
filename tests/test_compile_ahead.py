@@ -2144,14 +2144,15 @@ def _cpu_fit(path, count, *, build):
     """A real CPU executable, with only the planning target's hardware facts supplied by the test."""
     import time
 
-    from affine_run import Counting, Regression, dataset
+    from affine_run import Answering, Counting, dataset
     from test_host_training import assumed_on_cpu
 
+    from dew.decision import Brier
     from dew.nn.kernels.generation import gpu_target
     from dew.training import Inspection, ahead
     from dew.training.distributed import trainer_scope
 
-    fit = {"steps": 3, "eval_every": 2, "log_every": 1}
+    fit = {"steps": 3, "eval_every": 2, "log_every": 1, "metrics": (Brier(),)}
 
     def validation():
         # A one-shot generator per pass. The second, smaller batch needs its own program.
@@ -2160,14 +2161,14 @@ def _cpu_fit(path, count, *, build):
             yield next(Counting(4))
 
     data = dataset(val=validation)
-    # The inspecting run owns the last of two visible devices. Its sampled step and startup
-    # inventory must follow the same assignment through traced admission.
+    # The inspecting run owns the last of two visible devices. Its sampled step, startup inventory
+    # and validation metric must follow the same assignment through traced admission.
     with assumed_on_cpu("sm90"), ahead.stand_in_gpus(jax.devices("cpu")[-1:], 2**34) as devices:
         saved = None if build else ahead.AheadOfTime.load(path)
         inspection = Inspection(every=1) if count == 2 else None
         if saved is not None and inspection is not None:
             saved = dataclasses.replace(saved, pretrace_key=None)
-        trainer = Trainer(Regression(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
+        trainer = Trainer(Answering(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
                           advanced=TrainerAdvanced(ahead=saved, inspection=inspection))
         if build:
             with trainer_scope(trainer), ahead.stepping_whole():

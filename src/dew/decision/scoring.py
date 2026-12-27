@@ -69,12 +69,12 @@ class ScoringRule(ABC):
                                                   np.asarray(artifact.ordinal, bool))))
         return float(total), float(scored.sum())
 
-    def metric_programs(self, artifact: Decisions, device) -> None:
-        """Compile the total over the gathered answers on the scoring process's first device."""
+    def metric_programs(self, artifact: Decisions) -> None:
+        """Compile the total over the gathered answers where a call scores them (`metric_device`)."""
         def argument(leaf, dtype):
             return jax.ShapeDtypeStruct(leaf.shape, jax.dtypes.canonicalize_dtype(dtype))
 
-        with metric_device(device):
+        with metric_device():
             _total(self, argument(artifact.scored, bool), argument(artifact.probabilities, np.float64),
                    argument(artifact.targets, np.float64), argument(artifact.options, bool),
                    argument(artifact.ordinal, bool))

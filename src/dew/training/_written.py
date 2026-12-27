@@ -185,7 +185,7 @@ def written[L, E](trainer: Trainer[L, E], run: FitRun, taken: Taken,
     pooled, rated = taken.interval.window > 1 and bool(taken.tallies), None
     if pooled:
         rated, run.writer.held = windowed(done - elapsed, taken.counts, read, closed, run.writer.held)
-    scalars = {**logged_scalars(read, taken.counts, elapsed, trainer.device_mesh.devices.size,
+    scalars = {**logged_scalars(read, taken.counts, elapsed, trainer.device_mesh,
                                 rollout=trainer.rollout is not None, update_flops=run.update_flops,
                                 pooled=pooled, rated=rated),
                **run.startup.scalars()}

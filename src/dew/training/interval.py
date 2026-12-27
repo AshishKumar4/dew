@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -33,6 +33,7 @@ from dew.checkpoints._step_records import (
     DISPATCHED_MICROBATCHES,
 )
 from dew.data.dataset import rows_of
+from dew.nn.kernels.generation import gpu_target
 from dew.nn.kernels.options import program
 from dew.nn.precision import at_least_fp32
 from dew.optim_schedules import learning_rate
@@ -47,6 +48,9 @@ from dew.training.diloco import rated
 from dew.training.display import EXAMPLES_CONSUMED_SCALAR, TrainingDisplay
 from dew.training.inspection import Summaries, logged
 from dew.training.transaction import Committed
+
+if TYPE_CHECKING:
+    from jax.sharding import Mesh
 
 # Consecutive non-finite losses that stop a run.
 BAD_LOSS_STEPS = 5
@@ -801,7 +805,7 @@ def windowed(begun: float, counts: Interval, read: Reading, closed: Closed | Non
     return (through if held is None else held.joined(through), closed.done), whole.past(through, closed.done)
 
 
-def logged_scalars(read: Reading, counts: Interval, elapsed: float, devices: int, *,
+def logged_scalars(read: Reading, counts: Interval, elapsed: float, mesh: Mesh, *,
                    rollout: bool, update_flops: float | None = None, pooled: bool = False,
                    rated: tuple[Span, float] | None = None) -> dict[str, float]:
     """One logging interval's scalars, as a run logs them, from its reading on the host.
@@ -823,7 +827,7 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, devices: int
     `rated` (`windowed`) over the seconds from where they began to where their last commit finished, their
     work, tokens and fill (train/real_token_share) all of that one span; a log that rates none reports its
     counts and its compile seconds, no rates and no fill."""
-    from dew.training.memory import peak_memory_gib
+    from dew.training.memory import local_devices, peak_memory_gib
 
     # A work count a process refused (`_counted_batch`) is NaN here, and train/mfu absent.
     work = None if read.training is None else float(read.training)
@@ -834,8 +838,8 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, devices: int
     # A pooled log that rates none reports its counts over no seconds: no rates, and no fill.
     span, seconds = ((own, 0.0 if pooled else elapsed) if rated is None
                      else (rated[0], rated[1] - rated[0].begun))
-    measured = throughput(seconds, span.steps, span.samples, span.flops, devices, waited=span.waited,
-                          compiling=span.compiling, training_flops=span.work,
+    measured = throughput(seconds, span.steps, span.samples, span.flops, mesh,
+                          waited=span.waited, compiling=span.compiling, training_flops=span.work,
                           update_flops=None if update_flops is None or commits is None
                           else update_flops * span.commits, tokens=span.scored)
     # The compile seconds each log's own, whatever steps it rates.
@@ -860,7 +864,7 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, devices: int
     scalars.update(compilation_cache_counts())
     if counts.step_misses is not None:
         scalars['train/step_misses'] = float(counts.step_misses)
-    peak = peak_memory_gib()
+    peak = peak_memory_gib(local_devices(mesh))
     if peak is not None:
         scalars['train/peak_memory_gib'] = peak
     if read.rate is not None:
@@ -1069,12 +1073,11 @@ def real_token_share(scored: int | None, computed: int | None) -> dict[str, floa
     return {"train/real_token_share": scored / computed}
 
 
-def throughput(elapsed: float, steps: int, samples: int, flops: StepFlops | None, devices: int, *,
+def throughput(elapsed: float, steps: int, samples: int, flops: StepFlops | None, mesh: Mesh, *,
                waited: float = 0.0, compiling: float = 0.0, training_flops: float | None = None,
-               tokens: float | None = None, peak: float | None = None,
-               update_flops: float | None = None) -> dict[str, float]:
-    """Compute the interval's rates from the records it read and its FLOPs, on a mesh of `devices`, each
-    device's dense `peak` its kind's bf16 peak by default (`model_flops_utilization`).
+               tokens: float | None = None, update_flops: float | None = None) -> dict[str, float]:
+    """Compute the interval's rates from the records it read and its FLOPs, on `mesh`, each device's
+    dense peak its kind's bf16 peak (`model_flops_utilization`).
 
     The FLOPs are the ones the compiler measured for each step's own
     shape; `flops` is None when a shape's measurement was unavailable.
@@ -1126,13 +1129,15 @@ def throughput(elapsed: float, steps: int, samples: int, flops: StepFlops | None
     scalars.update({"train/step_time_ms": step_time * 1000, "train/samples_per_sec": samples / stepping})
     if tokens is not None:
         scalars["train/tokens_per_s"] = float(tokens) / stepping
+    peak = gpu_target(mesh.devices.flat[0].device_kind).bf16_peak
     if work is not None:
-        per_device = float(work) / devices
+        per_device = float(work) / mesh.devices.size
         utilization = model_flops_utilization(per_device / steps, step_time, peak)
         if utilization is not None:
             scalars["train/mfu"] = utilization
     if update_flops is not None:
-        utilization = model_flops_utilization(float(update_flops) / devices / steps, step_time, peak)
+        utilization = model_flops_utilization(float(update_flops) / mesh.devices.size / steps, step_time,
+                                              peak)
         if utilization is not None:
             scalars["train/update_mfu"] = utilization
     return scalars if flops is None else {**scalars, **flops.utilizations(steps, step_time, peak)}

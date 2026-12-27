@@ -547,8 +547,11 @@ def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkey
     from dew.training.memory import admitted, peak_memory_gib
 
     limit, used, beside = 64 << 30, 8 << 30, 6 << 30
+    # Another run's device beside it, whose peak is none of this run's.
+    ours = jax.devices()[0]
     monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
-        "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": 10 << 30, "peak_bytes_in_use": peak,
+        "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": 10 << 30,
+        "peak_bytes_in_use": peak if device == ours else limit,
         "largest_free_block_bytes": -1, "bytes_reserved": -1})
     spare = limit - used
     assert admitted(jax.devices()[:1], 0, beside, spare - beside) == 0
@@ -556,7 +559,7 @@ def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkey
     assert placeable(memory) == spare
     assert placeable_in_turn(memory, None, [spare - beside, beside])
     assert not placeable_in_turn(memory, None, [spare - beside, beside + 1])
-    assert peak_memory_gib() == logged
+    assert peak_memory_gib([ours]) == logged
 
 
 def test_a_workspace_a_device_holds_for_its_programs_is_room_for_their_temporaries_and_for_no_array(

@@ -11,6 +11,7 @@ from jax.typing import ArrayLike
 
 from dew.artifacts import Artifact, ImageGrid, VideoGrid
 from dew.batch import Batch
+from dew.nn.kernels.generation import placed_device
 from dew.objectives.base import Shown, mean_of_totals, merge_totals
 
 
@@ -69,10 +70,10 @@ class Mean[Scored: Artifact]:
 
 
 @contextmanager
-def metric_device(device=None):
-    """Keep host metric kernels and lazily loaded weights on one local device."""
-    if device is None:
-        device = jax.local_devices()[0]
+def metric_device():
+    """Keep host metric kernels and lazily loaded weights on one local device of the mesh the caller set,
+    or on the default device outside one. A validation warms and scores its metrics on the same one."""
+    device = placed_device()
     mesh = jax.sharding.Mesh(np.asarray([device]), ("metric",))
     with jax.set_mesh(mesh), jax.default_device(device):
         yield
