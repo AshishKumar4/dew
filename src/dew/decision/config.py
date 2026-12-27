@@ -64,7 +64,25 @@ from dew.registry import ModelConfig, dtype_name, encoders, record_argument
 from dew.state import TrainState
 
 if TYPE_CHECKING:
-    from dew.data.dataset import Loader
+    from dew.data.dataset import Loader, Reader
+
+
+@dataclasses.dataclass(frozen=True)
+class _Calibrate:
+    """Fit temperatures on the first held-out split. Only the live run writes them."""
+
+    objective: DecisionObjective
+    reader: Reader
+
+    def after_programs(self, state: TrainState) -> None:
+        variables = self.objective._pipeline_weights(state, None)
+        self.objective._task(variables).calibration_programs(self.reader)
+
+    def __call__(self, state: TrainState, directory: str) -> None:
+        task = self.objective.pipeline(state)
+        calibrated = dataclasses.replace(task.calibrated(self.reader), name=os.path.basename(directory))
+        if jax.process_index() == 0:
+            calibrated.save(directory)
 
 
 def _data_summary(dataset: Loader) -> Mapping[str, object]:
@@ -438,19 +456,8 @@ class DecisionRunConfig(DecoderRunConfig):
         summary["records"] = dataset.records
         summary.update(_data_summary(dataset))
 
-        def calibrate(state: TrainState, directory: str) -> None:
-            """Fit the task's temperatures on the held-out rows; process zero saves them into the run."""
-            task = objective.pipeline(state)
-            assert isinstance(task, Decide), "a decision objective's task is a Decide"
-            assert held
-            # The first held-out split the run scores is the one it calibrates on.
-            calibrated = dataclasses.replace(task.calibrated(next(iter(held.values()))),
-                                             name=os.path.basename(directory))
-            if jax.process_index() == 0:
-                calibrated.save(directory)
-
         metrics = self.validation_metrics(validates=bool(held))
-        after = calibrate if self.calibrate and held else None
+        after = _Calibrate(objective, next(iter(held.values()))) if self.calibrate and held else None
         # The writing the layout resolved, recorded as a pinned source's step is, so a resume writes its
         # rows as the run did whatever a later Dew's layout leaves (`BUILT`, row 3867).
         run = self if self.option_text is not None else dataclasses.replace(

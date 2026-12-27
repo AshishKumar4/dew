@@ -25,8 +25,9 @@ import numpy as np
 
 from dew.artifacts import Artifact, Decisions
 from dew.batch import Batch
-from dew.eval.common import masked_total
+from dew.eval.common import metric_device
 from dew.nn import categorical
+from dew.nn.kernels.options import owned_program
 from dew.objectives.base import Metric, Shown, mean_of_totals, merge_totals
 
 
@@ -57,16 +58,34 @@ class ScoringRule(ABC):
 
     def __call__(self, artifact: Artifact, batch: Batch, /) -> tuple[float, float]:
         """The rule's charge over the batch's answered questions, read at the batch's fixed shape, its
-        unanswered rows masked (`masked_total`): one program a shape, every validation split's."""
+        unanswered rows masked: one program a shape, every validation split's."""
         if not isinstance(artifact, Decisions):
             raise TypeError(f"a decision metric reads Decisions, not {type(artifact).__name__}")
         logits = np.log(np.clip(np.asarray(artifact.probabilities, np.float64), 1e-300, None))
-        return masked_total(type(self).charge, self, np.asarray(artifact.scored, bool), logits,
-                            np.asarray(artifact.targets, np.float64), np.asarray(artifact.options, bool),
-                            np.asarray(artifact.ordinal, bool))
+        scored = np.asarray(artifact.scored, bool)
+        with metric_device():
+            total = _total(self, *jax.device_put((scored, logits, np.asarray(artifact.targets, np.float64),
+                                                  np.asarray(artifact.options, bool),
+                                                  np.asarray(artifact.ordinal, bool))))
+        return float(total), float(scored.sum())
+
+    def metric_programs(self, artifact: Decisions, device) -> None:
+        """Compile the total over the gathered answers on the scoring process's first device."""
+        def argument(leaf, dtype):
+            return jax.ShapeDtypeStruct(leaf.shape, jax.dtypes.canonicalize_dtype(dtype))
+
+        with metric_device(device):
+            _total(self, argument(artifact.scored, bool), argument(artifact.probabilities, np.float64),
+                   argument(artifact.targets, np.float64), argument(artifact.options, bool),
+                   argument(artifact.ordinal, bool))
 
     merge = staticmethod(merge_totals)
     finalize = staticmethod(mean_of_totals)
+
+
+@functools.partial(owned_program, static_argnums=0)
+def _total(rule: ScoringRule, scored, logits, target, options, ordinal):
+    return jnp.sum(jnp.where(scored, rule.charge(logits, target, options, ordinal), 0.0))
 
 
 @dataclass(frozen=True)

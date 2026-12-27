@@ -84,7 +84,6 @@ from dew.training.memory import (
     remat_topmost,
     remat_topped,
     rewrite_record,
-    step_fits,
     step_fits_admitted,
     unlimited,
 )
@@ -163,16 +162,23 @@ class Companion(NamedTuple):
 
 
 class Room(NamedTuple):
-    """Headroom of a step, its sampled variant when checked, and its optional window commit."""
+    """Admission of the step (its sampled variant when checked), preparation and window commit."""
 
     fit: bool
     headroom: int | None
     commit: int | None = None
+    prepare: int | None = None
+    admitted: tuple[int, int, int] | None = None
+
+    def margins(self) -> dict[str, JSON]:
+        return {"headroom": self.headroom, **({} if self.commit is None else {"commit": self.commit}),
+                **({} if self.prepare is None else {"prepare": self.prepare})}
 
     @property
     def tightest(self) -> int | None:
         """The least headroom of the programs checked: a refused plan's shortfall."""
-        return min((room for room in (self.headroom, self.commit) if room is not None), default=None)
+        return min((room for room in (self.headroom, self.prepare, self.commit) if room is not None),
+                   default=None)
 
 
 TRACING_COLLECTIONS = 50_000
@@ -457,20 +463,20 @@ class Planned:
 
     def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True,
              placed: bool = True) -> Room:
-        """`step_fits` over the shared role inventory (`inventory`/`role_memory`, 18939/18942/19021)."""
-        headroom, simulated = None, is_simulated_pool(mesh)
+        """Record the same role-specific measurements as a search of the live programs."""
+        measured, simulated = Room(fit=True, headroom=None), is_simulated_pool(mesh)
         for role, executable in self.inventory(sampled=sampled):
             role_held, role_built = role_memory(
                 role, held, built, self.candidate.prepared_live, state_resident=self.candidate.state_resident,
                 prepared_arg=self.candidate.prepared_arg, simulated=simulated, placed=placed)
-            fit, room = step_fits(executable, mesh, role_held, role_built, placed=placed)
-            if role == "commit":
-                return Room(fit, headroom, room)
+            fit, room, terms = step_fits_admitted(executable, mesh, role_held, role_built, placed=placed)
+            if role in ("prepare", "commit"):
+                measured = measured._replace(fit=fit, **{role: room})
+            else:
+                measured = measured._replace(fit=fit, headroom=room, admitted=terms)
             if not fit:
-                return Room(fit=False, headroom=room)
-            headroom = room if role == "sampled" or headroom is None else (
-                room if room is None else min(headroom, room))
-        return Room(fit=True, headroom=headroom, commit=None)
+                break
+        return measured
 
     def record(self) -> dict[str, JSON]:
         record: dict[str, JSON] = {"split": self.split, "rows": rows_of(self.candidate.micro), **self.rung}

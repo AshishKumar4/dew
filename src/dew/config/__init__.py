@@ -31,7 +31,18 @@ import types
 import typing
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, NoReturn, Self, Union
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    NoReturn,
+    Protocol,
+    Self,
+    Union,
+    runtime_checkable,
+)
 
 import jax
 import numpy as np
@@ -312,6 +323,11 @@ def _ahead_of(path: str | None) -> AheadOfTime | None:
         return None
     read = _AHEAD_READ.get()
     return read[1] if read is not None and read[0] == path else AheadOfTime.load(path)
+
+
+@runtime_checkable
+class _AfterPrograms(Protocol):
+    def after_programs(self, state: TrainState) -> None: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1770,7 +1786,9 @@ class RunConfig:
             # episodes previews none), records the preview it skips, and why.
             summary = {**(summary or {}), "preview": {"skipped": skipped}}
         if isinstance(lowering, AheadTarget):
-            raise self.compiled_ahead(objective, dataset, steps, rollout, name, lowering, fitted)
+            programs = after.after_programs if isinstance(after, _AfterPrograms) else None
+            raise self.compiled_ahead(objective, dataset, steps, rollout, name, lowering, fitted,
+                                      after_programs=programs)
         lower_for = lowering.generation if isinstance(lowering, LowerFor) else None
         tracker = None
         # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
@@ -1811,9 +1829,8 @@ class RunConfig:
             admitted = self._agree_resume(read, built, dataset)
             agreed("run metadata", record_run)
             with self.traced():
-                state = built._fit(dataset, resume=trainer.resume, admitted=admitted, **fitted)
-                if after is not None:
-                    after(state, checkpoints.directory)
+                finish = None if after is None else lambda state: after(state, checkpoints.directory)
+                state = built._fit(dataset, resume=trainer.resume, admitted=admitted, after=finish, **fitted)
             def publish_checkpoint() -> None:
                 """Upload the checkpoint the run ended on, where a tracker takes one."""
                 if trainer.wandb is not None and trainer.wandb.publish and wandb_tracker is not None:
@@ -1836,7 +1853,8 @@ class RunConfig:
 
     def compiled_ahead[LossT, EffectsT](self, objective: Objective[LossT, EffectsT], dataset: Loader,
                                          steps: int | None, rollout: Rollout | None, name: str,
-                                         target: AheadTarget, fitted: FitArguments | None = None
+                                         target: AheadTarget, fitted: FitArguments | None = None, *,
+                                         after_programs: Callable[[TrainState], None] | None = None
                                          ) -> CompiledAhead:
         """The run's first step compiled for `target` and saved
         (`AheadTarget.compiled`), its trainer built as `train` builds it, its links the run's own, over
@@ -1850,6 +1868,8 @@ class RunConfig:
         with self.trainer._reading(name) as read, self.traced():
             trainer = self.built(objective, mesh, rollout, checkpoints=read.checkpoints)
             plan = None if fitted is None else fit_plan(trainer, dataset, fitted)
+            if plan is not None and after_programs is not None:
+                plan = dataclasses.replace(plan, after_programs=after_programs)
             # The run's bound in examples as its data was compiled to it (`viewed`).
             return target.compiled(trainer, dataset, steps, dataset.examples if steps is None else None,
                                    self.trainer.resume, plan)

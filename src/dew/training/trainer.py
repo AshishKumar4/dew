@@ -1262,7 +1262,8 @@ class Trainer(Generic[Loss, Effects]):
     @in_trainer_scope
     @ruled
     def _fit(self, dataset: Dataset | Loader | Handed, *, state: TrainState | None = None,
-             resume: Resume = "auto", admitted: Resumed | None = None, **asked: Unpack[FitArguments]
+             resume: Resume = "auto", admitted: Resumed | None = None,
+             after: Callable[[TrainState], None] | None = None, **asked: Unpack[FitArguments]
              ) -> TrainState:
         """Continue at the step and cursor admitted by `RunConfig.train`, or admit them once here."""
         startup = Startup()
@@ -1332,9 +1333,11 @@ class Trainer(Generic[Loss, Effects]):
         # their stored layers, as every reader by layer name reads them, at no device's cost but the copy.
         with contextlib.nullcontext() if ahead is None else ahead.taking():
             returned = trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
-        # The state the fit returns draws on as its run drew, whichever copy of it this is (row 17806).
-        if self.phase_passes.sampled is not None:
-            self._pass_draws.bind(returned, run.passes_words)
+            # The state the fit returns draws on as its run drew, whichever copy of it this is (row 17806).
+            if self.phase_passes.sampled is not None:
+                self._pass_draws.bind(returned, run.passes_words)
+            if after is not None:
+                after(returned)
         return returned
 
     def _fit_plan(
