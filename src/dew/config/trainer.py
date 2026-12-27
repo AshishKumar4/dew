@@ -559,7 +559,7 @@ class TrainerConfig:
                     model = objective.model_tree(stored["variables"])
                     name = objective._recorded_part
                     return PackedLayout(model if name is None else part(model, name))
-        return True
+        return PackedLayout() if SOURCE_SHAPES.get() else True
 
     def source_placement(self, *, frozen: bool) -> SourcePlacement:
         """Where a run that starts from a source (`Pretrained.load`) reads it: the load's keywords,

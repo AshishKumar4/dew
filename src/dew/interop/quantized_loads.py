@@ -19,7 +19,7 @@ from jax.typing import DTypeLike
 from dew.interop import decoder_parts, hf_decoders, unread
 from dew.interop.codecs import PackedWeight, SourceQuantization
 from dew.interop.streaming import WeightLayout
-from dew.nn.kernels.formats import PACKED_BANKS, PackedBank
+from dew.nn.kernels.formats import PackedBank
 from dew.objectives.base import Variables
 
 _log = logging.getLogger(__name__)
@@ -89,27 +89,6 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
                                tuple(sorted(('/'.join(path), kind) for path, (kind, _) in sites.items())))
     held = unflatten_dict({(*path, INPUT_SCALES[kind]): scale for path, (kind, scale) in sites.items()})
     return scheme.apply(model), {**variables, QUANTIZATION: held}
-
-
-def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables: Variables
-               ) -> dict[tuple[str, ...], tuple[str | None, ...]]:
-    """`table` (a model's drawn axes, `decoder_axes`) with each packed bank's leaves (`with_banks`) at its
-    dense matrix's axes as the bank lays them out (its type's `leaf_axes`, an expert bank's and a Linear's
-    kernel's alike), by their fields' paths (`dew.nn.sharding.parameter_path`), as placement reads a
-    leaf's."""
-    from dew.quantization import QUANTIZATION
-
-    banks = {path: bank for path, bank in flatten_dict(
-        dict(variables.get(QUANTIZATION, {})), is_leaf=lambda _, leaf: isinstance(leaf, PACKED_BANKS)).items()
-        if isinstance(bank, PACKED_BANKS)}
-    held = dict(table)
-    for path, bank in banks.items():
-        dense = table.get(("params", *path))
-        if dense is None:
-            continue
-        for name, axes in bank.leaf_axes(dense).items():
-            held[(QUANTIZATION, *path, name)] = axes
-    return held
 
 
 def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],

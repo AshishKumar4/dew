@@ -791,6 +791,30 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
                                                  dtype=np.uint32))
 
 
+def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables: Variables
+              ) -> dict[tuple[str, ...], tuple[str | None, ...]]:
+    """Project declared dense axes onto the physical planes of packed
+    weights. Fresh sources, trainer state and checkpoint reads use the
+    same names, including a recorded dense table from an earlier run.
+    """
+    from dew.nn.kernels.formats import PACKED_BANKS
+
+    held = dict(table)
+    for path, bank in flatten_dict(dict(variables.get(QUANTIZATION, {}))).items():
+        dense = table.get(("params", *path))
+        if dense is None:
+            continue
+        if isinstance(bank, PACKED_BANKS):
+            planes = bank.leaf_axes(dense)
+        elif isinstance(bank, CodedRows):
+            planes = {"codes": dense, "scales": (*dense[:-1], None)}
+        else:
+            continue
+        for name, axes in planes.items():
+            held[(QUANTIZATION, *path, name)] = axes
+    return held
+
+
 def expert_leaf_axes(
     matrix: jax.Array | PackedBank, axes: Sequence[str | None],
 ) -> list[tuple[str | None, ...]]:
@@ -868,13 +892,40 @@ def deferred_packed(variables: Variables) -> Variables:
     as every reader of it asks)."""
     from dew.nn.kernels.formats import Bf16Window, MxFp8Bank, NvFp4
 
-    def packed(leaf) -> bool:
-        return isinstance(leaf, (NvFp4, Bf16Window, MxFp8Bank))
-
-    held = flatten_dict(dict(variables.get(QUANTIZATION, {})), is_leaf=lambda _, leaf: packed(leaf))
-    # One decode held between this tree's leaves, released with the tree once its export is written.
     memo: list = []
-    leaves = {path: PackedDecode(leaf, memo) for path, leaf in held.items() if packed(leaf)}
+    return _decoded_matrices(variables, (NvFp4, Bf16Window, MxFp8Bank),
+                             lambda _path, leaf: PackedDecode(leaf, memo))
+
+
+def for_products(model, variables: Variables, param_dtype=None) -> Variables:
+    """Restore a packed bank as a dense parameter when a saved model's
+    chosen compute dtype cannot use a bfloat16 product. Decode on the
+    device holding each plane or on the host for a host-only read.
+    """
+    from dew.interop.weights import Storage
+    from dew.nn.kernels.formats import PACKED_BANKS, NvFp4, placement_leaf
+
+    if QUANTIZATION not in variables or Storage.decoded(model).decoding in (None, np.dtype(jnp.bfloat16)):
+        return variables
+    storage = Storage.asked(param_dtype) or Storage()
+
+    def decoded(path, bank):
+        dtype = storage(np.dtype(np.float32), ("params", *path))
+        first = placement_leaf(bank)
+        if isinstance(first, jax.ShapeDtypeStruct):
+            return jax.ShapeDtypeStruct(bank.shape, dtype)
+        if isinstance(first, np.ndarray):
+            return np.asarray(PackedDecode(bank, []), dtype=dtype)
+        value = packed_values(bank) if isinstance(bank, NvFp4) else bank.admitted().decoded(jnp.float32)
+        return value.astype(dtype)
+
+    return _decoded_matrices(variables, PACKED_BANKS, decoded)
+
+
+def _decoded_matrices(variables: Variables, formats: tuple[type, ...], decode) -> Variables:
+    """Move just the selected packed leaves back to their dense paths."""
+    held = flatten_dict(dict(variables.get(QUANTIZATION, {})))
+    leaves = {path: decode(path, leaf) for path, leaf in held.items() if isinstance(leaf, formats)}
     if not leaves:
         return variables
     rest = {path: leaf for path, leaf in held.items() if path not in leaves}

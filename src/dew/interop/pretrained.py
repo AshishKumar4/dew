@@ -412,8 +412,7 @@ class Pretrained(decoders.ReleaseRecord):
     @classmethod
     def from_built(cls, built: RunModel, *, ema: bool | None, mesh: MeshSpec | Mesh | None,
                    layout: Layout | None, param_dtype: DTypeLike | None, on_host: bool) -> Self:
-        """The checkpoint of a run whose record names this kind (`saved_source`), over its model as reading
-        the record built it, computing in the load's dtype already."""
+        """Restore a run over the model its record builds at the requested compute dtype."""
         from dew.data.text import ByteTokenizer, tokenizer_for
         from dew.inference.tasks import (
             BlockSettings,
@@ -424,10 +423,8 @@ class Pretrained(decoders.ReleaseRecord):
         )
 
         run, model, model_config, laid = built.run, built.model, built.config, built.bundle
-        # Restored where `mesh` and `layout` place them, sharded as a run's own load is, or into host arrays.
-        variables = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype, on_host=on_host)
-        # The run's task as its loader reads it (`saved_settings`): its policy, budget, pad and
-        # end-of-sequence ids and process, which the export writes in the format its readers read.
+        variables = run.for_model(model, ema=ema, mesh=mesh, layout=layout,
+                                  param_dtype=param_dtype, on_host=on_host)
         held = None if run.objective.settings is None else saved_settings(run.record, run.objective.settings)
         task = held if isinstance(held, TaskSettings) else None
         budget = None if task is None else task.max_new_tokens
@@ -1288,8 +1285,10 @@ class _Options:
 
     @property
     def check_powers(self) -> bool:
-        """A full load computing off bfloat16 needs to know if a bank packs."""
-        return bool(self.packed_weights and self.weights and self.dtype != "bfloat16")
+        """Resolve value-dependent banks before a fresh compile or an off-bfloat16 full load."""
+        if isinstance(self.packed_weights, PackedLayout):
+            return self.packed_weights.variables is None
+        return self.packed_weights and self.weights and self.dtype != "bfloat16"
 
     def refuse_another(self, source: str, *kinds: type[Pretrained]) -> None:
         """Refuse `source`, which loads as one of `kinds`, where none is the kind asked for, before it reads a
@@ -2244,7 +2243,7 @@ def _translated(config: Mapping[str, object],
     loop, config = loops.stated(config), loops.without_section(config)
     tensors, own = (tensors, {}) if loop is None else loops.apart(tensors, config)  # A residual-read loop's.
     banks: dict[str, PackedBank] = {}
-    resume = options.packed_weights if isinstance(options.packed_weights, PackedLayout) else None
+    resume = options.packed_weights.variables if isinstance(options.packed_weights, PackedLayout) else None
     aliases: tuple[tuple[str, str], ...] | None = None
     given, param_dtype, reading = tensors, options.param_dtype, options
     # The source's quantization, resolved once for every reader of it below.
@@ -2284,7 +2283,7 @@ def _translated(config: Mapping[str, object],
             built = _wrapper_source(config, wrapper, tensors, directory, reading, checked)
     if banks and codec is not None:
         if resume is not None:
-            banks = quantized_loads.resumed_banks(built.model, resume.variables, built.layouts,
+            banks = quantized_loads.resumed_banks(built.model, resume, built.layouts,
                                                    built.stacks, banks, options.dtype)
         quantized.update(weight_records(codec, given, banks, None))
         scale_dtype = codec.scale_dtype(given)
@@ -2459,7 +2458,9 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
     def bundle[K: Pretrained](kind: type[K]) -> K:
         # The checked draw's axes, or, where no draw checked this model's tree, its own.
         table = decoder_parts.decoder_axes(model) if drawn is None else drawn
-        axes = quantized_loads.bank_axes(table, variables)
+        from dew.quantization import bank_axes
+
+        axes = bank_axes(table, variables)
         return kind(model, options.placed(variables, axes=axes),
                     processor, config,
                     directory, built, generation_config,

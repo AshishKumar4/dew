@@ -92,7 +92,7 @@ from dew.checkpoints._legacy import (
     migrated_fields,
     migration,
 )
-from dew.checkpoints._packed import _stored, _stored_template, _unstored
+from dew.checkpoints._packed import _stored, _stored_template, _unstored, quantization_records, typed_variables
 from dew.checkpoints._payloads import (
     _NEEDS,
     MODEL,
@@ -184,6 +184,7 @@ from dew.checkpoints.submesh import save_args
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.mesh import LogicalAxes
 from dew.nn import sharding
+from dew.nn.dense import QUANTIZATION
 from dew.nn.finite import refuse_non_finite
 from dew.nn.precision import at_least_fp32
 from dew.registry import from_record, to_record
@@ -1640,6 +1641,8 @@ class Checkpoints:
                         f"{path} is gone: the step records its {name} collection there, so the run "
                         f"directory was copied or published without its {FROZEN_STORE}/ directory")
                 stored = dict(_item_metadata(checkpointer.metadata(path)))
+                if name == QUANTIZATION:
+                    stored = quantization_records(stored)
                 # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
                 template = (None if templates is None or name not in templates
                             else _stored_template(templates[name], stored))
@@ -1925,7 +1928,7 @@ class Checkpoints:
             if step != self._local_latest():
                 host = _host.host_variables(self, step, template, unread, param_dtype=param_dtype,
                                             parameter_roots=parameter_roots)
-                return self.typed_variables(step, host)
+                return typed_variables(host, self._custom_of(step))
             if jax.process_count() > 1:
                 raise ValueError(f"step {step} is held locally, each process holding its own shards of it, "
                                  "so no process reads it whole onto its host. Read a persistent step, "
@@ -1935,9 +1938,6 @@ class Checkpoints:
         device_mesh = resolve_mesh(DefaultMesh().build(_host_devices()) if on_host
                                    else DefaultMesh() if mesh is None else mesh)
         chosen_layout = DefaultLayout() if layout is None else layout
-        # A packed matrix's digest is metadata, placed whole by
-        # _stored_template. Only its data planes follow the layout.
-        template["variables"] = self.typed_variables(step, template["variables"])
         placement = self._read_placement(step, template, device_mesh, chosen_layout)
         # Each frozen tree's banks (`dew.training.execution.banked_frozen`) read onto their first layer's.
         frozen = {name: tree for name, tree in template["variables"].items() if name != "params"}
@@ -1963,7 +1963,9 @@ class Checkpoints:
         rows = {**template, "variables": {**template["variables"], **{
             name: spread(tree, shape_rows) for name, tree in frozen.items()}}}
         checked = rows["variables"] if kept is None else narrowed(rows["variables"], kept)
-        with sharding.boxed(self.boxed_axes(step)):
+        from dew.quantization import bank_axes
+
+        with sharding.boxed(bank_axes(self.boxed_axes(step), rows["variables"])):
             placement = {name: layout.shardings(mesh, tree) for name, tree in rows.items()}
             layout.check(checked, narrowed(placement["variables"], checked), mesh)
         placement["variables"] = {**placement["variables"], **{
@@ -2016,15 +2018,6 @@ class Checkpoints:
         params = values.pop("variables")
         return merge(params, values["ema"]) if "ema" in values else params
 
-    def typed_variables(self, step: int, variables: Variables) -> Variables:
-        """Build the model's packed matrices on a read without a caller's template."""
-        from dew.checkpoints._packed import typed_variables
-        from dew.nn.dense import QUANTIZATION
-
-        if QUANTIZATION not in variables:
-            return variables
-        fields = record(self._custom_of(step).get("packed", {}), "packed fields")
-        return typed_variables(variables, fields)
 
     def stored(self, step: int | str | None = None) -> Variables:
         """Return what the checkpoint at `step` holds, without reading its values, each host table its
@@ -2048,7 +2041,11 @@ class Checkpoints:
                         for name, digest in names.items()}})
         assert isinstance(stored, Mapping)
         # Each host table at its own rows, which the step records (row 19475).
-        return HeldRows.recorded((snapshot.custom_metadata or {}).get('held')).trimmed(stored)
+        custom = snapshot.custom_metadata or {}
+        stored = HeldRows.recorded(custom.get('held')).trimmed(stored)
+        if "variables" in stored:
+            return {**stored, "variables": typed_variables(stored["variables"], custom)}
+        return stored
 
     def inside_update(self, step: int) -> bool:
         """Whether an earlier Dew saved `step` inside an update: with the update's start in place of its
@@ -2203,6 +2200,8 @@ class Checkpoints:
         if typed is not None:
             named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
             restored = _unstored(restored, {name: named[name] for name in restored})
+        elif "variables" in restored:
+            restored["variables"] = typed_variables(restored["variables"], snapshot.custom_metadata or {})
         if scalar_clock:
             low = restored["consumed"].astype(jnp.uint32)
             restored["consumed"] = jnp.stack((low, jnp.zeros_like(low)))

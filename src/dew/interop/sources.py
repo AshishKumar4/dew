@@ -30,7 +30,7 @@ from dew import _records
 from dew._cache import hub_answer, hub_commit, hub_storage, recorded_hub_answer
 from dew._files import inside
 from dew.interop import pickles
-from dew.interop.codecs import CT_PARTS, MXFP4_SUFFIXES
+from dew.interop.codecs import CT_PARTS
 from dew.interop.safetensors_io import (
     LazyTensors,
     header_specs,
@@ -40,7 +40,7 @@ from dew.interop.safetensors_io import (
     stored_spec,
     weight_files,
 )
-from dew.interop.unread import Stored, Unread, unread
+from dew.interop.unread import Ranged, Stored, Unread, unread
 
 if TYPE_CHECKING:
     from transformers import PreTrainedModel
@@ -557,8 +557,8 @@ def stored_tensors(source: SourceReference, root: Path, *,
     dtypes alone, read from their safetensors headers (`StoredWeights.specs`, a Hub source's over HTTP
     and cached), what a load without its weights translates: each tensor an `Unread` array, its shape
     and dtype, no value fetched or read, save a compressed weight's 2-element shape sidecar
-    (`codecs.CT_PARTS`'s) read by byte slice alone (`StoredWeights.sidecar`). With `powers`, read MXFP4
-    exponent planes by range to decide packed product admission. None for PyTorch pickles alone."""
+    (`codecs.CT_PARTS`'s) read by byte slice alone (`StoredWeights.sidecar`). With `powers`, the codec can
+    read the planes that decide product admission by range. None for PyTorch pickles alone."""
     stored = StoredWeights(source.name, root, source.subfolder or "")
     if not stored.files(""):
         return None
@@ -567,16 +567,15 @@ def stored_tensors(source: SourceReference, root: Path, *,
         raise FileNotFoundError(f"{source.name} at {root.name}: its weights' headers were never read "
                                 "online, and offline they are read from the files alone; load it online "
                                 "once, or with its weights")
-    return LazyTensors(
-        {name: spec for name, (_, spec) in held.items()},
-        lambda name: (
-            stored.sidecar(held[name][0], name)
-            if ((name.endswith(CT_PARTS["shape"]) and held[name][1].shape == (2,))
-                or (powers and name.endswith(MXFP4_SUFFIXES[1])
-                    and name.removesuffix(MXFP4_SUFFIXES[1]) + MXFP4_SUFFIXES[0] in held))
-            else Unread(held[name][1].shape, held[name][1].dtype)
-        ),
-    )
+    def header(name: str) -> Stored:
+        file, spec = held[name]
+        if name.endswith(CT_PARTS["shape"]) and spec.shape == (2,):
+            return stored.sidecar(file, name)
+        if powers:
+            return Ranged(spec.shape, spec.dtype, lambda: stored.sidecar(file, name))
+        return Unread(spec.shape, spec.dtype)
+
+    return LazyTensors({name: spec for name, (_, spec) in held.items()}, header)
 
 @dataclass(frozen=True)
 class StoredWeights:

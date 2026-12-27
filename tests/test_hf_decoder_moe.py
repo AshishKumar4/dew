@@ -210,6 +210,17 @@ def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
         dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()}
     held = flat_tree(dense.variables["params"])
     assert sorted(banks) == sorted(path for path in held if path.endswith(("gate_up_proj", "down_proj")))
+
+    # Earlier checkpoints only held the planes and the recorded model.
+    import orbax.checkpoint as ocp
+
+    from dew.checkpoints._packed import _stored, typed_variables
+    from dew.objectives.lm import LMObjective
+
+    tree = ocp.tree.serialize_tree(_stored(packed.variables))
+    declaration = LMObjective(packed.model, seq_len=8, variables=packed.variables).inference_record()
+    recovered = typed_variables(tree, {"artifact": declaration})
+    assert jax.tree.structure(recovered) == jax.tree.structure(packed.variables)
     for path, bank in banks.items():
         np.testing.assert_array_equal(np.asarray(packed_values(bank), np.float32).view(np.uint32),
                                       np.asarray(held[path], np.float32).view(np.uint32), err_msg=path)
@@ -348,11 +359,31 @@ def _packed_run(source: Path, directory: Path, steps: int):
         model, variables = loaded.model, loaded.variables
     else:
         model, variables = saved_model(resumed.run.record, None).build(), resumed.shapes
+        from dew.inference.banks import CheckpointBanks
+        from dew.quantization import decoded_packed
+
+        layout = Layout(min_shard=1, tolerance=1.0)
+        mesh = MeshSpec(expert=2).build(jax.devices()[:2])
+        host = resumed.run.variables(ema=False, on_host=True)
+        assert jax.tree.structure(host) == jax.tree.structure(variables)
+        with checkpoints:
+            raw, _ = checkpoints.restore()
+            jax.tree.map(np.testing.assert_array_equal, host, raw["variables"])
+            omitted = next(iter(host[QUANTIZATION]))
+            partial = checkpoints.variables(ema=False, on_host=True, unread=((QUANTIZATION, omitted),))
+            assert set(partial.get(QUANTIZATION, {})) == set(host[QUANTIZATION]) - {omitted}
         placed = resumed.run.variables(ema=False, mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
-                                       layout=Layout(min_shard=1, tolerance=1.0))
-        assert jax.tree.structure(placed) == jax.tree.structure(variables)
-        banks = jax.tree.leaves(placed[QUANTIZATION], is_leaf=lambda x: isinstance(x, NvFp4))
-        assert any(isinstance(bank, NvFp4) for bank in banks)
+                                       layout=layout)
+        jax.tree.map(np.testing.assert_array_equal, host, placed)
+        for values in (resumed.run.variables(ema=False, mesh=mesh, layout=layout),
+                       CheckpointBanks(str(directory)).place(model, mesh=mesh, layout=layout)):
+            leaves = jax.tree.leaves(values[QUANTIZATION], is_leaf=lambda x: isinstance(x, NvFp4))
+            assert any(isinstance(bank, NvFp4) for bank in leaves)
+            for bank in leaves:
+                if isinstance(bank, NvFp4):
+                    assert bank.words.addressable_shards[0].data.shape[-3] * 2 == bank.words.shape[-3]
+        wide = Pretrained.from_saved(resumed.run, dtype="float32", ema=False)
+        jax.tree.map(np.testing.assert_array_equal, wide.variables, decoded_packed(host))
     objective = LMObjective(model, seq_len=8, ema_decay=None, variables=variables)
     rows = [{"text": (np.arange(9, dtype=np.int32) + index) % PACKED_CONFIG["vocab_size"]}
             for index in range(16)]

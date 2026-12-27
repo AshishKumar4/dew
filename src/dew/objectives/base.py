@@ -1490,15 +1490,12 @@ class Objective(ABC, Generic[Loss, Effects]):
     @functools.cached_property
     def parameter_axes(self) -> dict[tuple[str, ...], LogicalAxes]:
         """The logical axes the objective's modules declare on the parameters they make
-        (`nn.with_logical_partitioning`), by each parameter's path from its collection: one table, read off a
-        fresh draw of every module traced for its shapes alone (`init` given an empty tree under
-        `jax.eval_shape`), which placement, the optimizer and a checkpoint read for a drawn tree and a held
-        one alike. A held tree's leaves are held to the draw's shapes, a leaf of another shape refused by its
-        path: its axes would name another parameter's dimensions. An objective that draws no fresh tree
-        (`fresh_variables`' `NotImplementedError`, its documented answer) holds no draw to read: its held tree
-        is placed by its shapes (`dew.inference.place`), its towers by their tables. An objective that holds
-        no tree reads the draw its `init` made first, which the trainer traces for its state's shapes
-        (`_drawn_axes`), where another trace of it was seconds of a Qwen3.5-4B step's compile (row 4260)."""
+        (`nn.with_logical_partitioning`), shared by placement, optimizer and checkpoint. A held tree
+        uses the dense draw's shapes and axes, projected onto each packed plane by `bank_axes`. An
+        objective with no fresh draw uses its tower tables. Without a held tree, reuse the trainer's
+        first abstract draw for the state's shapes and its axes (`_drawn_axes`)."""
+        from dew.quantization import bank_axes
+
         held = self.held_variables()
         if held is None and (drawn_axes := self.__dict__.get("_drawn_axes")) is not None:
             return {**self.tower_axes(), **drawn_axes}
@@ -1516,7 +1513,7 @@ class Objective(ABC, Generic[Loss, Effects]):
                     raise ValueError(f"the held {name} is {np.shape(leaf)}, where the objective's modules "
                                      f"make it {shapes[name]}")
         self.__dict__.setdefault("_drawn_dispatches", boxed_dispatches(drawn))
-        return {**self.tower_axes(), **boxed_axes(drawn)}
+        return bank_axes({**self.tower_axes(), **boxed_axes(drawn)}, held if held is not None else drawn)
 
     def boxes(self) -> contextlib.AbstractContextManager[None]:
         """Its modules' boxes bound while the block runs (`sharding.boxed`): their axes and each expert bank's

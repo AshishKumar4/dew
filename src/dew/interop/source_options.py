@@ -83,7 +83,8 @@ class PackedLayout:
     matrices a resume keeps packed without rereading the source values.
     """
 
-    variables: Mapping[str, object]
+    variables: Mapping[str, object] | None = None
+    """None for fresh ahead compilation, which resolves the deciding ranges."""
 
 
 class SourceBuild(TypedDict, total=False):

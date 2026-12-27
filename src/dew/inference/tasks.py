@@ -613,6 +613,15 @@ class SavedRun:
                 checkpoints, device_mesh(DefaultMesh() if mesh is None else mesh), layout)
         return self._as_built(objective.model_tree(variables), placed)
 
+    def for_model(self, model: nn.Module, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
+                  layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
+                  on_host: bool = False) -> Variables:
+        """The run's variables in a form the chosen model can multiply without rounding its inputs."""
+        from dew.quantization import for_products
+
+        variables = self.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype, on_host=on_host)
+        return for_products(model, variables, param_dtype)
+
     def _placed_rows(self, checkpoints: Checkpoints, mesh: Mesh | None, layout: Layout | None
                      ) -> Variables | None:
         """Where each leaf the step holds more rows of than the model (`_migration`) lands once its rows are
@@ -657,12 +666,7 @@ class SavedRun:
         from dew.checkpoints import Checkpoints
 
         with Checkpoints(self.directory) as checkpoints:
-            return self.held_shapes(checkpoints)
-
-    def held_shapes(self, checkpoints: Checkpoints) -> Variables:
-        """Shapes in the selected tier with the same packed types as a live read."""
-        held = checkpoints.stored(self.step)
-        return {**held, "variables": checkpoints.typed_variables(self.step, held["variables"])}
+            return checkpoints.stored(self.step)
 
     @functools.cached_property
     def _legacy(self) -> _Legacy:
@@ -793,7 +797,7 @@ class ResumedStep:
         if record is None or 'unrecorded' in record:
             return None
         run = SavedRun.declared(directory, record, step)
-        return cls(run, run.model_shapes(run.held_shapes(checkpoints)), checkpoints.training(step))
+        return cls(run, run.model_shapes(checkpoints.stored(step)), checkpoints.training(step))
 
     def source(self, model: nn.Module) -> ResumedSource:
         """`model`, the one this step declares as a resume builds it, as the source a run resuming from the
@@ -2052,10 +2056,12 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         saved = Storage.asked(param_dtype) or Storage()
         served = Storage.decoded(self.model, saved.param_dtype)
         from dew.nn.backbones.decoder_stages import stacking
+        from dew.quantization import for_products
 
         def owned(model: nn.Module, variables: Variables, stacks: Stacking) -> Variables:
             # A run's tree split for training is read whole, as the task holds it.
-            return _whole(staged_owned(model, packed_owned(stored, thaw(variables)), layout=stacks))
+            values = for_products(model, thaw(variables), served)
+            return _whole(staged_owned(model, packed_owned(stored, values), layout=stacks))
 
         # Read once: onto the host at the saved storage, the device copy placed from it where the load
         # places it, read off the run with it, where the served storage narrows a parameter; else straight

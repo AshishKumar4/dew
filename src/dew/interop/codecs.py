@@ -148,7 +148,7 @@ def _e8m0_bytes(stored: Stored, codes: Stored | None = None) -> Stored | None:
     reads no values takes a float scale to be one."""
     if stored.dtype in _E8M0_DTYPES:
         return _bytes(stored, _E8M0_DTYPES)
-    scales = _block_scales(stored)
+    scales = _block_scales(stored.read() if isinstance(stored, unread.Ranged) else stored)
     if not unread.valued(scales):
         return Unread(scales.shape, np.uint8)
     words = scales.view(np.uint32)
@@ -156,11 +156,15 @@ def _e8m0_bytes(stored: Stored, codes: Stored | None = None) -> Stored | None:
     exact = e8m0_scales(exponents).view(np.uint32) == words
     if exact.all():
         return exponents
-    if codes is not None and unread.valued(codes) and np.all(exact | (words == 0)):
-        # Both signs of E4M3 zero stay zero under the smallest E8M0 scale.
-        zeros = codes.view(np.uint8).reshape(*scales.shape, GROUP)[~exact]
-        if not (zeros & 0x7f).any():
-            return exponents
+    if codes is not None and np.all(exact | (words == 0)):
+        # Only zero-scale groups need their codes to decide. Both signs
+        # of E4M3 zero stay zero under the smallest E8M0 scale.
+        if isinstance(codes, unread.Ranged):
+            codes = codes.read()
+        if unread.valued(codes):
+            zeros = codes.view(np.uint8).reshape(*scales.shape, GROUP)[~exact]
+            if not (zeros & 0x7f).any():
+                return exponents
     return None
 
 
@@ -618,15 +622,9 @@ def _mxfp4_bank(blocks: Stored, scales: Stored, powers: np.ndarray) -> PackedBan
 
 
 def _mxfp4_as_packed(tensors: Mapping[str, Stored], name: str) -> PackedWeight | str:
-    """An MXFP4 expert bank as NVFP4 (`mxfp4_as_nvfp4`, exactly its values), decoding to `[experts, in, out]`
-    (`SourceQuantization.as_packed`); dense where it holds no experts (a 2-D weight's
-    blocks) or its experts' group powers span past one tensor scale's reach (`mxfp4_tensor_powers`); of any
-    depth (gpt-oss's 2880, which `NvFp4.of` holds to whole stages). For a load that reads no values (its
-    headers', `weights=False`), the parts' shapes and dtypes (`jax.ShapeDtypeStruct`), every expert bank
-    taken as packing: it reads no powers, so it holds the tree a load of values holds where each expert's
-    group powers fit one tensor scale, and packs a bank that load decodes dense where they do not (or its
-    scales hold the NaN byte 0xff); its admission (`quantized_loads.refuse_unrounded`) refuses on the same
-    reading (row 20187)."""
+    """An MXFP4 expert bank served as NVFP4 where nonzero groups fit one tensor
+    scale. A header-only load assumes a bank fits unless it asks the source for
+    the powers that decide this (`unread.Ranged`) or resumes a saved layout."""
     blocks, scales = (unread.held(tensors[name + suffix]) for suffix in MXFP4_SUFFIXES)
     if len(blocks.shape) != 4:
         return "it holds no experts"
@@ -649,13 +647,18 @@ def _mxfp4_as_packed(tensors: Mapping[str, Stored], name: str) -> PackedWeight |
         # The exponent plane alone can prove that every subset of
         # nonzero groups fits. Otherwise the codes decide which powers
         # count, so a full read decides admission after it sees them.
-        fits = False
-        if unread.valued(scales):
-            powers = _bytes(scales, _E8M0_DTYPES).astype(np.int32) - 127
-            low, high = E4M3_POWERS
-            fits = bool((np.ptp(powers, axis=(1, 2)) <= high - low).all()
-                        and (powers >= high - 126).all() and (powers < 128).all())
-        return PackedWeight(shape, shaped, rows, unread_scales=not fits)
+        held = scales.read() if isinstance(scales, unread.Ranged) else scales
+        if not unread.valued(held):
+            return PackedWeight(shape, shaped, rows, unread_scales=True)
+        powers = _bytes(held, _E8M0_DTYPES).astype(np.int32) - 127
+        low, high = E4M3_POWERS
+        if not ((np.ptp(powers, axis=(1, 2)) <= high - low).all()
+                and (powers >= high - 126).all() and (powers < 128).all()):
+            if not isinstance(blocks, unread.Ranged):
+                return PackedWeight(shape, shaped, rows, unread_scales=True)
+            if mxfp4_tensor_powers(blocks.read(), held) is None:
+                return "its experts' group powers span past one tensor scale's reach"
+        return PackedWeight(shape, shaped, rows)
     powers = mxfp4_tensor_powers(blocks, scales)
     if powers is None:
         return "its experts' group powers span past one tensor scale's reach"
@@ -1027,9 +1030,11 @@ def _fp8_as_packed(tensors: Mapping[str, Stored], name: str, *, mxfp8: bool) -> 
     exponents = _e8m0_bytes(scales, codes)
     if exponents is None:
         return "it holds a scale that is no E8M0 power of two"
+    pending = not unread.valued(exponents) and scales.dtype not in _E8M0_DTYPES
+    if isinstance(scales, unread.Ranged):
+        exponents = Unread(exponents.shape, exponents.dtype)
     return _mxfp8_weight(name, codes, exponents, lambda start, stop: dequantize_fp8_blocks(
-        codes[start:stop], scales[start:stop], (1, GROUP)),
-        unread_scales=not unread.valued(scales) and scales.dtype not in _E8M0_DTYPES)
+        codes[start:stop], scales[start:stop], (1, GROUP)), unread_scales=pending)
 
 
 _TABLE_SHARD = re.compile(r"\.shard_(\d+)\.weight$")

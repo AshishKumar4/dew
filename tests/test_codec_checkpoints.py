@@ -511,18 +511,25 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     # One floating scale cannot be decided by its header. The entire
     # projection decodes, including peers holding representable powers.
     from dew.config import RunConfig, SourceOptions, TrainerConfig
+    from dew.config.trainer import SOURCE_SHAPES
 
     tensors[gates[0] + "_scale_inv"][0, 0] = 3
     save_file(tensors, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    trainer = TrainerConfig(name="adapted", checkpoint_dir=str(tmp_path))
+    run = RunConfig(trainer=trainer, source=SourceOptions(packed_weights=True))
     wide = Pretrained.load(tmp_path, dtype="float32", packed_weights=True)
+    token = SOURCE_SHAPES.set(True)
+    try:
+        ahead = Pretrained.load(tmp_path, dtype="float32", **run.source_keywords(frozen=True))
+    finally:
+        SOURCE_SHAPES.reset(token)
+    assert jax.tree.structure(ahead.variables) == jax.tree.structure(wide.variables)
     np.testing.assert_array_equal(
         wide.variables["params"]["layers_0"]["mlp"]["experts"]["gate_proj"]["kernel"][0, :32, 0],
         tensors[gates[0]][0, :32].astype(np.float32) * 3)
     name = gates[0].replace(".w1.", ".w3.")
     tensors[name], tensors[name + "_scale_inv"] = quantize_fp8_blocks(tensors[name], (1, 32), ue8m0=True)
     save_file(tensors, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
-    trainer = TrainerConfig(name="adapted", checkpoint_dir=str(tmp_path))
-    run = RunConfig(trainer=trainer, source=SourceOptions(packed_weights=True))
     live = Pretrained.load(tmp_path, dtype="bfloat16", **run.source_keywords(frozen=True))
     with trainer.checkpoints("adapted") as checkpoints:
         checkpoints.save(1, {"variables": live.variables})
@@ -536,6 +543,23 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     jax.tree.map(np.testing.assert_array_equal, restored["variables"], live.variables)
     experts = restored["variables"][QUANTIZATION]["layers_0"]["mlp"]["experts"]
     assert isinstance(experts["up_proj"]["kernel"], MxFp8Bank)
+
+    # A coded lookup has its own tree and no digest field. Source-free
+    # shape planning, placement and a host read must all retain the node.
+    from dew.quantization import coded_tables
+
+    coded = coded_tables(live.variables, sites=("embed_tokens",))
+    with trainer.checkpoints("adapted") as checkpoints:
+        checkpoints.save(2, {"variables": coded})
+        checkpoints.wait()
+        shaped = checkpoints.stored(2)["variables"]
+        plain, _ = checkpoints.restore(None, step=2)
+        placed, _ = checkpoints.restore({"variables": shaped}, step=2)
+    tokens = jnp.asarray([[1, 2]], dtype=jnp.int32)
+    logits = jax.jit(live.model.apply)
+    expected = logits(coded, tokens)
+    for tree in (plain["variables"], placed["variables"]):
+        np.testing.assert_array_equal(logits(tree, tokens), expected)
 
 
 def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stores():

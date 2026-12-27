@@ -8,6 +8,7 @@ packed matrix a program runs on holds a digest but its static form."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Mapping
 
 import jax
@@ -69,31 +70,81 @@ def packed_fields(variables) -> dict:
             for path, node in leaves if _record(node) and (fields := records[type(node)].static)}
 
 
-def typed_variables(variables, fields: Mapping):
-    """Reconstruct packed matrices on a read without a typed template.
-    Shape and placement trees need the same nodes as a materialized
-    read. Only a materialized read holds the digest bytes to check.
+def quantization_records(collection):
+    """Orbax stores dataclasses as dictionaries. Put each plane back in
+    its registered record before matching paths or checking content.
+    A coded lookup has no form digest and is its own record.
     """
+    from dew.nn.kernels.formats import RECORDS, CodedRows, record_of
+
+    tables = frozenset(field.name for field in dataclasses.fields(CodedRows))
+    formats = {frozenset((*record.leaves, "form")): cls for cls, record in RECORDS.items()}
+
+    def visit(node):
+        if not isinstance(node, Mapping):
+            return node
+        names = frozenset(node)
+        if names == tables:
+            return CodedRows(**node)
+        if (kind := formats.get(names)) is not None:
+            matrix = kind(**{key: node[key] for key in RECORDS[kind].leaves})
+            return record_of(matrix, node["form"])
+        return {key: visit(child) for key, child in node.items()}
+
+    return visit(collection)
+
+
+def typed_variables(variables, custom: Mapping):
+    """A model's matrix types on shapes and template-free reads.
+    New steps hold the logical depths of padded matrices in their
+    metadata. Older model declarations give the dense parameter shapes.
+    """
+    from dew.batch import at_path, thaw
+    from dew.nn.backbones.layer_names import group_layers
     from dew.nn.dense import QUANTIZATION
-    from dew.nn.kernels.formats import RECORDS, record_of, restored
+    from dew.nn.kernels.formats import RECORDS, NvFp4, restored
 
     if QUANTIZATION not in variables:
         return variables
-    formats = {frozenset((*record.leaves, "form")): cls for cls, record in RECORDS.items()}
+    fields = custom.get("packed", {})
+    types = {record.type: cls for cls, record in RECORDS.items()}
 
-    def visit(node, path):
-        if not isinstance(node, Mapping):
+    @functools.cache
+    def declared_depths():
+        from dew.inference.tasks import declared_objective, earlier_shapes, saved_model
+        from dew.interop.drawn import declared
+
+        artifact = custom.get("artifact")
+        if not artifact or "unrecorded" in artifact:
+            return {}
+        record = earlier_shapes(artifact)
+        owner = declared_objective(record)
+        params = thaw(declared(saved_model(record, None).build()))["params"]
+        for name in (owner._recorded_part, owner._model_part):
+            if name is not None:
+                params = {name: params}
+        return params
+
+    def matrix(path, node):
+        if not _record(node):
             return node
-        if "form" in node and (kind := formats.get(frozenset(node))) is not None:
-            leaves = {key: node[key] for key in RECORDS[kind].leaves}
-            bank = kind(**leaves, **fields.get("/".join(path), {}))
-            form = node["form"]
-            if isinstance(form, jax.Array | np.ndarray):
-                return restored(bank, record_of(bank, form))
-            return bank
-        return {name: visit(value, (*path, name)) for name, value in node.items()}
+        kind = types[type(node)]
+        names = _names(path)
+        static = fields.get("/".join(names))
+        leaves = {key: getattr(node, key) for key in RECORDS[kind].leaves}
+        if static is None and kind is NvFp4:
+            # A bank of identical layers stores one leading layer axis.
+            dense_path = tuple(f"layers_{run.start}" if (run := group_layers(name)) else name
+                               for name in names if name != "stages")
+            dense = at_path(declared_depths(), dense_path)
+            if dense is not None and dense.shape[-2] != node.words.shape[-1] * 8:
+                static = {"depth": dense.shape[-2]}
+        bank = kind(**leaves, **(static or {}))
+        return restored(bank, node) if isinstance(node.form, jax.Array | np.ndarray) else bank
 
-    return {**variables, QUANTIZATION: visit(variables[QUANTIZATION], ())}
+    records = quantization_records(variables[QUANTIZATION])
+    banks = jax.tree_util.tree_map_with_path(matrix, records, is_leaf=_record)
+    return {**variables, QUANTIZATION: banks}
 
 
 def _stored_template(tree, stored):
