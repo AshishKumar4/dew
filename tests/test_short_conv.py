@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import products_held
 from forks_support import LAYOUTS, assert_forks_as_own_rows
-from generation_support import RIME_LAUNCHES, interprets
+from generation_support import interprets
 from reference_error import assert_as_exact, assert_rounds_where_the_reference_does, with_gradients
 
 from dew.nn.kernels import generation, short_conv
@@ -151,7 +151,6 @@ NARROW = ((24, None),)
 case, a width no template's warpgroup tile divides."""
 
 
-@RIME_LAUNCHES
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
 def test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv1d(dtype):
     """The public conv (`linear.causal_conv1d`) of `NARROW`'s 24 channels with Rime's launch named, on an
@@ -184,7 +183,6 @@ def test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv
                            kernel=public)
 
 
-@RIME_LAUNCHES
 def test_a_scanned_stack_of_convs_on_rimes_launches_keeps_its_stored_taps_for_the_backward():
     """Three conv layers (`DepthwiseConv1d`'s taps, `causal_conv1d`) scanned over their stacked parameters,
     on Rime's launches named (an H100 off a GPU): the backward holds the stored taps `[L, D, 1, K]`
