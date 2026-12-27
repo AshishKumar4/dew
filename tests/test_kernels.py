@@ -93,6 +93,7 @@ def flash_through_dews_attention_refuses_rows_it_would_misread(without_determini
                          keep=kept(32, 32, causal=True, segment_ids=packed.get("segment_ids")))
 
 
+@pytest.mark.generations("sm90")
 @pytest.mark.parametrize("width, lengths", [(64, [[20, 12, 0], [9, 23, 0]]),
                                             (256, [[33, 31, 1], [65, 0, 0]])])
 def cudnn_runs_a_calls_packed_documents_on_par(width, lengths, without_deterministic_ops):
@@ -100,11 +101,6 @@ def cudnn_runs_a_calls_packed_documents_on_par(width, lengths, without_determini
     document and its row's padding a sequence: its output and gradients on par with the xla kernel's over
     the documents' mask (check 1), at FlashAttention's widths and Qwen3.5's 256, there over rows of 65
     tokens, which it pads even, one of them a single document."""
-    from dew.nn.attention_kernels import capability
-
-    named = capability(kernels.device_generation())
-    if named is None or named < (9, 0):
-        pytest.skip("cuDNN's packed sequences run from sm90")
     tokens = sum(lengths[0])
     # Made on the host: a GPU tier prepare's compile-only GPU computes nothing (its arms close over it).
     with ahead_on_the_host(wherever=True):
@@ -176,7 +172,7 @@ def trains_on_par_with_xla(implementation: str, q_len: int, kv_len: int, heads: 
     (1024, 77, False, 64),   # every cross-attention over CLIP's 77 text tokens
     (9, 7, False, 64),       # short enough that one attended pad key would move an eighth of the mass
     (333, 333, True, 64),    # the concatenated text-plus-image sequence, causal
-    (3072, 3072, True, 256),  # Qwen3.5's 256-wide heads, which cudnn takes from Hopper on
+    pytest.param(3072, 3072, True, 256, marks=pytest.mark.generations("sm90")),
 ])
 def cudnn_trains_odd_lengths_and_agrees_with_xla(q_len, kv_len, causal, head_dim):
     """cudnn's kernel has no backward pass for an odd length; the padded call
@@ -185,9 +181,6 @@ def cudnn_trains_odd_lengths_and_agrees_with_xla(q_len, kv_len, causal, head_dim
     `trains_on_par_with_xla`). A pad key left unmasked shifts every output by
     1/(kv+1) of the value mass, 12% at 7 keys, and a pad query row left in the
     output changes its shape."""
-    from dew.nn.attention_kernels import cudnn_max_head_dim
-    if head_dim > cudnn_max_head_dim():
-        pytest.skip(f"cudnn takes heads at most {cudnn_max_head_dim()} wide on {kernels.device_generation()}")
     trains_on_par_with_xla('cudnn', q_len, kv_len, 4, 4, head_dim, causal)
 
 
@@ -280,7 +273,10 @@ and 64 full, on an H100 at 8 (`seeds_for` paired, ET-PACKEDSEEDS-a100 and -h100)
 A100 verdict drew 40 and was Inconclusive (MAINGPU-a9e29b08f@a100)."""
 
 
-@pytest.mark.parametrize("head_dim", [128, 256])
+VENDOR_HEADS = [128, pytest.param(256, marks=pytest.mark.generations("sm90"))]
+
+
+@pytest.mark.parametrize("head_dim", VENDOR_HEADS)
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("sunk", [False, True])
 def packed_sequences_attend_within_themselves_as_far_from_float64_as_one_at_a_time(
@@ -292,8 +288,6 @@ def packed_sequences_attend_within_themselves_as_far_from_float64_as_one_at_a_ti
     short document the dense forward splits its keys across blocks (`_splits`) and the packed one
     does not, so the two round differently (on an RTX 4080, 1.0003 to 1.012 times apart in RMS)."""
     flash = flash_here()
-    if head_dim > 192 and kernels.device_generation() in ('sm86', 'sm87', 'sm89'):
-        pytest.skip("FlashAttention-2's backward takes heads over 192 wide only on sm80, sm90 and sm1xx")
     lengths = [700, 1, 0, 333, 64]
     starts = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32)
     # Each document's rows as bounds, which a statement of the arms holds (a slice has none: its arms ran
@@ -387,19 +381,14 @@ def queries_packed_against_keys_of_their_own_lengths_attend_their_own_documents(
 
 
 @pytest.mark.parametrize("implementation", ["flash", "cudnn"])
-@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("head_dim", VENDOR_HEADS)
 def fused_kernels_are_as_exact_as_the_xla_kernel_from_float64(implementation, head_dim,
                                                                    without_deterministic_ops):
     """At Qwen3.5's grouped causal heads, 8 queries over 2 keys, FlashAttention's and cuDNN's output
     and three input gradients on par with the xla kernel's over drawn inputs (check 1, the truth its
     float64 run); on Hopper that holds FlashAttention-3 and cuDNN's 256-wide heads to it."""
-    from dew.nn.attention_kernels import cudnn_max_head_dim
     if implementation == 'flash':
         flash_here()
-        if head_dim > 192 and kernels.device_generation() in ('sm86', 'sm87', 'sm89'):
-            pytest.skip("FlashAttention-2's backward takes heads over 192 wide only on sm80, sm90 and sm1xx")
-    elif head_dim > cudnn_max_head_dim():
-        pytest.skip(f"cudnn takes heads at most {cudnn_max_head_dim()} wide on {kernels.device_generation()}")
 
     draw = normal_drawn(0xF05, *((1, 1024, heads, head_dim) for heads in (8, 2, 2, 8)), dtype=jnp.bfloat16)
 

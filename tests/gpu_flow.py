@@ -42,6 +42,8 @@ class Cell:
     native: Mapping[str, str] = dataclasses.field(default_factory=dict)
     fault: str | None = None
     at_run: str | None = None
+    required: bool = False
+    """A cell explicitly assigned to a tier must execute on that tier, even if its siblings pass."""
 
 
 def held(combination: Mapping[str, str], *, values: bool = True) -> set:
@@ -238,8 +240,11 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
             try:
                 cell.run()
             except pytest.skip.Exception as skip:
-                print(f"cell skipped: {cell.label}: {skip.msg}", flush=True)
-                skipped.append(cell.label)
+                if cell.required and not preparing:
+                    failed.append((cell.label, f"required on {current} but skipped: {skip.msg}", []))
+                else:
+                    print(f"cell skipped: {cell.label}: {skip.msg}", flush=True)
+                    skipped.append(cell.label)
             except (Exception, pytest.fail.Exception) as error:
                 # A cell's failure is any exception, pytest's own among them (`pytest.fail`, and a
                 # `pytest.raises` that saw nothing), which derive from BaseException and would otherwise end
@@ -372,9 +377,12 @@ def cells_of(check, generation: str | None = None, *, native: Callable[..., Mapp
         # A check marked to compile at its run (`compiles_at_run`, no check-1 site) is a cell its prepare
         # passes by (`Cell.at_run`), as tests/conftest.py passes such a test.
         at_run = next((mark.kwargs["reason"] for mark in marks if mark.name == "compiles_at_run"), None)
-        cells.append(Cell(f"{name}: {label}" if label else name, run, under,
-                          native=dict(native(**given)) if native else {},
-                          fault=fault(**given) if fault else None, at_run=at_run))
+        # A parameter can need a specific GPU even when the rest of its grid does not.
+        pins = [gpu for mark in marks if mark.name == "generations" for gpu in mark.args]
+        for target in pins or [under]:
+            cells.append(Cell(f"{name}: {label}" if label else name, run, target,
+                              native=dict(native(**given)) if native else {},
+                              fault=fault(**given) if fault else None, at_run=at_run, required=bool(pins)))
     return cells
 
 
