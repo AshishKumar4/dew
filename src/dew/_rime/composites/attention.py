@@ -19,6 +19,7 @@ from .common import (
     Work,
     _emit,
     _emit_working,
+    _dtype_tag,
     _first_split,
     _logistic_f32,
     _silu_f32,
@@ -766,7 +767,7 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
                     gate: str | None = None, output_scale: float | None = None, keeps_ungated: bool = False,
                     keeps_prologued: bool = False, deterministic: bool = False, uses_pdl: bool = False,
                     delta_form: str | None = None, precision: str = "default",
-                    **prologue: AttrInput) -> tuple[jax.Array, ...]:
+                    output_dtype: str | None = None, **prologue: AttrInput) -> tuple[jax.Array, ...]:
     """`rime.attention`'s own arithmetic over its operands as its attributes order them, in XLA: what a host
     lowering no Rime composite runs, and the meaning a Rime launch holds to. A forward returns its output, its
     base-2 log-sum-exp and that's tail; a delta and a backward take the tail after the log-sum-exp. A
@@ -831,6 +832,10 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
     if reverse is None:
         out, lse, tail = _surface_forward_f32(walk, sinks=sink, carried=carried)
         found = _gated(out, gated) if gated is not None else out
+        if output_dtype is not None:
+            # A narrow output (`output_dtype`, the queries' 16-bit dtype): stored rounded once, as the launch
+            # stores it, the kept ungated output alike.
+            found, out = found.astype(q.dtype), out.astype(q.dtype)
         return (_laid(found, layout), _stats(lse, layout), _stats(tail, layout),
                 *((_laid(out, layout),) if gated is not None and keeps_ungated else ()),
                 *((_laid(qs, layout),) if prologued is not None and keeps_prologued else ()))
@@ -1044,12 +1049,24 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
         keeps_prologued=True if prologue is not None and prologue.operands() and keeps_prologued else None,
         **({} if prologue is None else prologue.attributes()),
         sinks=None if sinks is None else ("head" if sinks.ndim == 1 else "query"), initial=initial,
+        output_dtype=None if carried is not None else _narrow_output(q, accurate=accurate),
         query_scales=True if query_scales is not None else None,
         key_scales=True if key_scales is not None else None, rounds=None if rounds is None else float(rounds),
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
                               softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
                               value_dim=value_dim, accurate=accurate, precision=precision,
                               uses_pdl=uses_pdl))
+
+
+def _narrow_output(q: jax.Array, *, accurate: bool) -> str | None:
+    """The dtype a prefill forward stores its output in (`rime.attention`'s `output_dtype`): the queries' own
+    where they are 16-bit and the run's forms fast, so no pass rounds an fp32 output after the launch; none
+    (fp32) under the accurate forms, which keep the output their walk sums, and for a call carrying a state
+    into the next (its caller's), whose output the next call reads before any rounding."""
+    dtype = jnp.dtype(q.dtype)
+    if accurate or dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)):
+        return None
+    return _dtype_tag(dtype)
 
 
 def _gate_attributes(gate: Gate | None) -> dict:
