@@ -481,10 +481,10 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         none does (`dew.inference.engine.admitted`). Safe against a `step` on another thread."""
         # A stage-local run's store is read on its stored layers, as the served tree holds them, by the
         # layers its task's model names.
-        from dew.nn.backbones.layer_names import stage_count, stored_layers
+        from dew.nn.backbones.layer_names import stacked_by_stage, stored_layers
 
         def laid() -> Variables:
-            if stage_count(variables) <= 1:
+            if not stacked_by_stage(variables) or stacked_by_stage(self.variables):
                 return checked(variables, self.variables)
             if not isinstance(task, ModelScoring):
                 raise ValueError(f"a stage-local run's store reloads into a scoring task that names the "

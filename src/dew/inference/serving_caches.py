@@ -123,7 +123,7 @@ class PagedKV:
     requests repeating prompts (a group's samples of one, a session's turns), the model's longest cache
     (`cache_ceiling`) holds a row in whole pages (`_holds`), and, where the server chooses pages over whole
     rows, its rows are at least the measured crossover's capacity (`SHARED_PAGES_FROM`): a stated
-    `prefix_cache` or `host_pages`, or pages a layout declares, hold at any capacity (`_measured`, row
+    `prefix_cache` or `host_pages`, or pages a layout declares, hold at any capacity (`needs_prefixes`, row
     13278); the model's own layout elsewhere (rows 5374, 5375, 7420, `PAGE_SIZE`). A pool of named `pages` is
     laid whether they pay or not, or refused where the model takes none."""
 
@@ -152,10 +152,17 @@ class PagedKV:
                              f"seat; got {os.fspath(self.prefix_store)}")
 
     @property
+    def needs_prefixes(self) -> bool:
+        """Whether this cache promises storage beyond the life of a request."""
+        return (self.session_ttl is not None or self.prefix_states is not None or self.host_pages > 0
+                or self.prefix_state_every is not None or self.prefix_store is not None)
+
+    @property
     def whole_unless_paying(self) -> bool:
         """Whether a server holds its rows whole over this cache where its pages do not pay: `shared` ones, in
         a pool the caller names no size of."""
-        return self.shared and self.pages is None
+        return (self.shared and self.pages is None and self.prefix_cache is None
+                and not self.needs_prefixes)
 
     def check_repeatable(self) -> None:
         """Refuse a cache whose prompts read what earlier runs left to a server whose batches repeat
@@ -199,7 +206,7 @@ def served_layout(task: TextGeneration, capacity: int, cache: ServedCache | None
     own = task.model.kv_cache if isinstance(task.model, Layered) else None
     base = cache.layout if isinstance(cache, PagedKV) and cache.layout is not None else own
     shares = layout is not None and _pages_pay(task.model, layout, capacity, strategy,
-                                               measured=_measured(cache, base))
+                                               measured=base is None or base.page_size is None)
     return None if isinstance(cache, PagedKV) and cache.whole_unless_paying and not shares else layout
 
 
@@ -252,21 +259,8 @@ def _laid(task: TextGeneration, cache: ServedCache | None, capacity: int, strate
     paged = dataclasses.replace(base, page_size=size, pages=pages, groups=1)
     if not cache.whole_unless_paying or base.page_size is not None:
         return paged
-    measured = _measured(cache, base, chunk)
-    pays = _pages_pay(model, paged, capacity, strategy, measured=measured)
+    pays = _pages_pay(model, paged, capacity, strategy, measured=chunk is None)
     return paged if pays else unpaged(base)
-
-
-def _measured(cache: ServedCache | None, base: KVCache | None, chunk: int | None = None) -> bool:
-    """Whether shared pages over `base` (`PagedKV.shared`) are chosen over whole rows by the measured
-    crossover (`SHARED_PAGES_FROM`): where pages are the server's own choice, not a layout's (`base`'s own
-    pages, the model's or the cache's) nor a requirement the caller states, a prefix cache it names
-    (`prefix_cache`), pages it offloads (`host_pages`, `prefix_store`) or a prompt prefilled in pieces
-    (`chunk`), which whole rows prefill only in a mixed admitting step a model may refuse: each holds at any
-    capacity as before the crossover (rows 13278, 13539). One policy `_laid` and `served_layout` read."""
-    stated = isinstance(cache, PagedKV) and (cache.prefix_cache is not None or cache.host_pages > 0
-                                             or cache.prefix_store is not None)
-    return not stated and chunk is None and (base is None or base.page_size is None)
 
 
 SHARED_PAGES_FROM = 2048
@@ -390,9 +384,8 @@ def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strat
     kept = cache if isinstance(cache, PagedKV) else PagedKV(prefix_cache=False if layout != own else None)
     prefix_cache = (_reuses_prefixes(task.model, layout, strategy)
                     if kept.prefix_cache is None else kept.prefix_cache)
-    if kept.session_ttl is not None and not prefix_cache:
-        raise ValueError("session_ttl bounds how long a session holds a prefix cache's pages, and this "
-                         "server keeps none; serve with cache=PagedKV(prefix_cache=True)")
+    if kept.needs_prefixes and not prefix_cache:
+        raise ValueError("sessions, prefix states and offloaded pages need a prefix cache")
     plan = _served_plan(strategy)
     if chunk is not None and (type(chunk) is not int or chunk < 1):
         raise ValueError("chunk must be a positive number of prompt tokens per piece")
