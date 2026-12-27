@@ -41,37 +41,30 @@ def _global_closed_epilogue(acc):
     return acc + _GLOBAL_STATE["bias"]
 
 
-def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d2h():
-    """Uint8 side arithmetic narrows after every operation so 255 + uint8(1) wraps to 0 (matching JAX/XLA),
-    and concrete closed-over device arrays lift to typed Rime side operands without D2H copies."""
+def _assert_u8_wrap_and_saturation(lhs: jax.Array, rhs: jax.Array, rng: np.random.Generator) -> None:
+    """Uint8 integer ops wrap modulo 256 while float->uint8 saturates like XLA fptoui.sat."""
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels.hooks import Side
 
-    rows, depth, width = 64, 64, 64
-    rng = np.random.default_rng(20644)
-    lhs = jnp.asarray(rng.normal(size=(rows, depth)), jnp.bfloat16)
-    rhs = jnp.asarray(rng.normal(size=(depth, width)), jnp.bfloat16)
-
-    # 1. Uint8 side wrap-around: add, sub, mul, bitwise not, and shift left all narrow to 8 bits.
+    rows, depth, width = lhs.shape[0], lhs.shape[1], rhs.shape[1]
     sentinels = jnp.asarray(np.resize(np.array([255, 0, 1, 128, 16], np.uint8), (width,)), jnp.uint8)
 
     def u8_epilogue(acc, mask):
-        wrapped_add = (mask + jnp.uint8(1)) == jnp.uint8(0)
-        wrapped_sub = (mask - jnp.uint8(1)) == jnp.uint8(255)
-        wrapped_mul = (mask * jnp.uint8(16)) == jnp.uint8(0)
-        wrapped_not = (~mask) == jnp.uint8(255)
-        wrapped_shl = (mask << jnp.uint8(1)) == jnp.uint8(0)
-        keep = wrapped_add | wrapped_sub | wrapped_mul | wrapped_not | wrapped_shl
+        keep = (
+            ((mask + jnp.uint8(1)) == jnp.uint8(0))
+            | ((mask - jnp.uint8(1)) == jnp.uint8(255))
+            | ((mask * jnp.uint8(16)) == jnp.uint8(0))
+            | ((~mask) == jnp.uint8(255))
+            | ((mask << jnp.uint8(1)) == jnp.uint8(0))
+        )
         return jnp.where(keep, acc, jnp.float32(0.0))
 
     prog = rime_hooks.program(
         u8_epilogue, 1, [(jax.ShapeDtypeStruct((width,), jnp.uint8), ("columns",))],
         ("rows", "columns"), jnp.float32, (jnp.float32,), tile=(rows, width))
     acc_probe = jnp.asarray(rng.normal(size=(rows, width)), jnp.float32)
-    (eval_u8,) = rime_hooks.apply(
-        prog.text, [acc_probe], [sentinels],
-        rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
-        cols=jnp.arange(width, dtype=jnp.int32)[None, :])
+    row_idx, col_idx = jnp.arange(rows, dtype=jnp.int32)[:, None], jnp.arange(width, dtype=jnp.int32)[None, :]
+    (eval_u8,) = rime_hooks.apply(prog.text, [acc_probe], [sentinels], rows=row_idx, cols=col_idx)
     np.testing.assert_array_equal(np.asarray(eval_u8), np.asarray(u8_epilogue(acc_probe, sentinels)))
 
     with generation.assumed("sm100"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
@@ -83,8 +76,6 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
         lhs, rhs, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32), sentinels)
     np.testing.assert_array_equal(np.asarray(got_u8), np.asarray(ref_u8))
 
-    # 1b. Float -> narrow unsigned conversion saturates like XLA fptoui.sat (300.7 -> 255, -3.0 -> 0,
-    # NaN -> 0) rather than wrapping modulo 256.
     def f32_to_u8_epilogue(acc):
         return acc.astype(jnp.uint8).astype(jnp.float32)
 
@@ -92,10 +83,7 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
                                   (jnp.float32,), tile=(rows, width))
     sat_probe = jnp.full((rows, width), 123.9, jnp.float32)
     sat_probe = sat_probe.at[:, 0].set(300.7).at[:, 1].set(-3.0).at[:, 2].set(jnp.nan).at[:, 3].set(255.0)
-    (eval_sat,) = rime_hooks.apply(
-        sat_prog.text, [sat_probe], [],
-        rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
-        cols=jnp.arange(width, dtype=jnp.int32)[None, :])
+    (eval_sat,) = rime_hooks.apply(sat_prog.text, [sat_probe], [], rows=row_idx, cols=col_idx)
     np.testing.assert_array_equal(np.asarray(eval_sat), np.asarray(f32_to_u8_epilogue(sat_probe)))
     sat_lhs = jnp.full((rows, depth), 2.5, jnp.bfloat16).at[0].set(-1.0)
     sat_rhs = jnp.full((depth, width), 2.0, jnp.bfloat16)
@@ -108,8 +96,10 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
         sat_lhs, sat_rhs, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))
     np.testing.assert_array_equal(np.asarray(got_sat), np.asarray(ref_sat))
 
-    # 2. Closed-over concrete device arrays (vector bias + scalar gain) lift to typed side operands
-    # without copying to host under transfer_guard("disallow"), and differentiate cleanly w.r.t. (lhs, rhs).
+
+def _assert_lifted_closures_without_d2h(lhs: jax.Array, rhs: jax.Array, rng: np.random.Generator) -> None:
+    """Closed-over device arrays, traced closures with custom_jvp, and module globals lift without D2H."""
+    width = rhs.shape[1]
     closed_bias = jnp.asarray(rng.normal(size=(width,)), jnp.float32)
     closed_gain = jnp.asarray(0.75, jnp.float32)
 
@@ -143,8 +133,6 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
     for g_got, g_ref in zip(grads_got, grads_ref, strict=True):
         np.testing.assert_array_equal(np.asarray(g_got, np.float32), np.asarray(g_ref, np.float32))
 
-    # 3. Traced + concrete closure with custom_jvp (`silu`) lifts through the same path and differentiates
-    # cleanly w.r.t. `(lhs, rhs, traced_gain)`.
     traced_gain = jnp.asarray(rng.normal(size=(width,)), jnp.float32)
 
     def run_traced(a, b, g):
@@ -168,7 +156,6 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
     assert_rows_near(t_got[1], t_ref[1], "traced silu d_rhs", scaled=1e-2)
     assert_rows_near(t_got[2][None], t_ref[2][None], "traced silu d_gain", scaled=1e-5)
 
-    # 4. Module-level global concrete array lifts via the trace alone (no heuristic closure walker).
     _GLOBAL_STATE["bias"] = closed_bias
     try:
         with (jax.transfer_guard_device_to_host("disallow"), generation.assumed("sm100"),
@@ -183,6 +170,16 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
         np.testing.assert_array_equal(np.asarray(got_global, np.float32), np.asarray(ref_global, np.float32))
     finally:
         _GLOBAL_STATE.clear()
+
+
+def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d2h():
+    """Uint8 side arithmetic narrows after every operation while float->uint8 saturates like XLA,
+    and closed-over / traced / global device arrays lift to typed Rime side operands without D2H copies."""
+    rng = np.random.default_rng(20644)
+    lhs = jnp.asarray(rng.normal(size=(64, 64)), jnp.bfloat16)
+    rhs = jnp.asarray(rng.normal(size=(64, 64)), jnp.bfloat16)
+    _assert_u8_wrap_and_saturation(lhs, rhs, rng)
+    _assert_lifted_closures_without_d2h(lhs, rhs, rng)
 
 
 
