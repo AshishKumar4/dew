@@ -1024,7 +1024,7 @@ class Objective(ABC, Generic[Loss, Effects]):
     _phase_source: tuple[weakref.ReferenceType[Self], weakref.ReferenceType[Self]] | None = None
     untraced: ClassVar[Mapping[str, str]] = {
         "_phase_source": "only the rollout checks who made a fixed-depth phase's policy",
-        "parameter_axes": "a function of the modules its programs run (`program_key`), which the key holds",
+        "parameter_declarations": "the dense draw's shapes and axes, derived from the modules the key holds",
         "_drawn_axes": "its draw's boxes, a memo `init` writes: a function of the modules the key holds",
         "_drawn_dispatches": "its draw's expert banks' dispatches, a memo beside `_drawn_axes`, as it is",
         "_drawn_shapes": "its draw's shapes, a memo `init` writes: a function of the modules and the held "
@@ -1480,33 +1480,34 @@ class Objective(ABC, Generic[Loss, Effects]):
             found = self.__dict__.setdefault("_drawn_shapes", _shapes_of(drawn))
         return found
 
-    @functools.cached_property
+    @property
     def parameter_axes(self) -> dict[tuple[str, ...], LogicalAxes]:
+        """The logical axes of every physical parameter and packed plane."""
+        return self.parameter_declarations[0]
+
+    @functools.cached_property
+    def parameter_declarations(self) -> tuple[dict[tuple[str, ...], LogicalAxes],
+                                              dict[tuple[str, ...], tuple[int, ...]]]:
         """The logical axes the objective's modules declare on the parameters they make
         (`nn.with_logical_partitioning`), shared by placement, optimizer and checkpoint. A held tree
         uses the dense draw's shapes and axes, projected onto each packed plane by `bank_axes`. An
         objective with no fresh draw uses its tower tables. Without a held tree, reuse the trainer's
         first abstract draw for the state's shapes and its axes (`_drawn_axes`)."""
+        from dew.distributed.held_rows import declared_shapes
         from dew.quantization import bank_axes
 
         held = self.held_variables()
         if held is None and (drawn_axes := self.__dict__.get("_drawn_axes")) is not None:
-            return {**self.tower_axes(), **drawn_axes}
+            return {**self.tower_axes(), **drawn_axes}, {}
         try:
             # Its key made within the trace: nothing computed, on any device (rows 12147-12150).
             drawn = abstract(lambda: self._drawn(jax.random.key(0), variables={}))
         except NotImplementedError:
-            return self.tower_axes()
-        if held is not None and "params" in held:
-            shapes = {jax.tree_util.keystr(path): np.shape(leaf)
-                      for path, leaf in jax.tree_util.tree_leaves_with_path(unboxed(dict(drawn)))}
-            for path, leaf in jax.tree_util.tree_leaves_with_path(unboxed(dict(held))):
-                name = jax.tree_util.keystr(path)
-                if name in shapes and shapes[name] != np.shape(leaf):
-                    raise ValueError(f"the held {name} is {np.shape(leaf)}, where the objective's modules "
-                                     f"make it {shapes[name]}")
+            return self.tower_axes(), {}
         self.__dict__.setdefault("_drawn_dispatches", boxed_dispatches(drawn))
-        return bank_axes({**self.tower_axes(), **boxed_axes(drawn)}, held if held is not None else drawn)
+        axes = bank_axes({**self.tower_axes(), **boxed_axes(drawn)}, held if held is not None else drawn)
+        with boxed(axes):
+            return axes, declared_shapes(drawn, held) if held is not None else {}
 
     def boxes(self) -> contextlib.AbstractContextManager[None]:
         """Its modules' boxes bound while the block runs (`sharding.boxed`): their axes and each expert bank's
