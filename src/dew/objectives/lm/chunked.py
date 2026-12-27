@@ -365,11 +365,6 @@ def _contracted_whole() -> bool:
                                   if name not in mesh.manual_axes)
 
 
-def _widened(raw: jax.Array) -> jax.Array:
-    """Whole logits as their readers compute over them: at least fp32 (`_whole_logits`' bf16 widened)."""
-    return widened(raw)
-
-
 def _online_softmax(first, second):
     """The online softmax's combine of two parts of a row, each `(maximum, total, rest)`: the larger
     maximum, and each part's two sums of exponentials rescaled to it and added. A function of the module,
@@ -988,7 +983,7 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
                                          (peak + jnp.log(mass)).reshape(targets.shape))
     with jax.named_scope(HEAD_SCOPE):
         raw = checkpoint_name(_whole_logits(flat, table, precision), WHOLE_LOGITS)
-        logits = _without(capped_logits(columns.logits(_widened(raw)), softcap, temperature), 0, excluded)
+        logits = _without(capped_logits(columns.logits(widened(raw)), softcap, temperature), 0, excluded)
     first, log_z, top, normalizer = _row_terms(logits, predict, labels, picked=picked)
     best = None if top is None else top[1].reshape(targets.shape)
     return raw, normalizer, (first.reshape(targets.shape), best, log_z.reshape(targets.shape))
@@ -1051,7 +1046,7 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group,
     features = active.shape[1]
     flat, labels = hidden.reshape(-1, features), targets.reshape(-1)
     with jax.named_scope(HEAD_SCOPE):
-        logits, pullback = _capped(_widened(raw), softcap, columns, temperature)
+        logits, pullback = _capped(widened(raw), softcap, columns, temperature)
         d_logits = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, labels,
                                       loss_cotangent.reshape(-1), partition_cotangent.reshape(-1), picked)
     width = None if precision is BF16 else tile_columns(active.shape[0], chunks, chunked_tile()[1])
@@ -1311,7 +1306,7 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
             if stored is not None:
                 # Its cotangent formed once from the stored logits and read by XLA's products: a prologue
                 # forming it in each product forms it again for every tile of the product's columns.
-                logits, pullback = _capped(_widened(stored[5]), None, columns, 1.0)
+                logits, pullback = _capped(widened(stored[5]), None, columns, 1.0)
                 backward = functools.partial(_chunk_gradients, logits, pullback, None, targets, matrix,
                                              sliced, operands, precision, work)
         else:
@@ -1565,7 +1560,7 @@ def logits_cross_entropy(logits, targets, *, predict: bool = True, temperature: 
     reference's), as the tiled head sums, and over `temperature`, with column
     `excluded` given no mass. Its derivative is the categorical's own
     (`dew.nn.categorical.label_terms`), the tiled head's rule."""
-    logits = _without(logits.astype(at_least_fp32(logits.dtype)) / temperature, 0,
+    logits = _without(widened(logits) / temperature, 0,
                       None if excluded is None else jnp.asarray(excluded, jnp.int32))
     losses, log_z = label_terms(logits, targets)
     return losses, jnp.argmax(logits, axis=-1) if predict else None, log_z
@@ -2145,7 +2140,7 @@ def logits_centered_score_loss(logits, targets, head_ids, head_log_probs, log_pr
     entries are read and tempered in at least float32."""
     ids = jnp.concatenate([head_ids, jnp.where(targets >= 0, targets, -1)[..., None]], axis=-1)
     z = jnp.take_along_axis(logits, jnp.maximum(ids, 0), axis=-1)
-    return _centered_result(*_centered(z.astype(at_least_fp32(z.dtype)) / temperature, ids, head_log_probs,
+    return _centered_result(*_centered(widened(z) / temperature, ids, head_log_probs,
                                        log_probs, ascent_weights))
 
 
@@ -2184,7 +2179,7 @@ def logits_oprd_surrogate_loss(logits, targets, support_ids, teacher_log_probs, 
     (`LogitsFromHidden`) or its own (`Logits`), whose support entries are read and tempered in at least
     float32, as `logits_support_log_probs` reads them."""
     z = jnp.take_along_axis(logits, jnp.maximum(support_ids, 0), axis=-1)
-    return _projected_result(*_projected_descent(z.astype(at_least_fp32(z.dtype)) / temperature, targets,
+    return _projected_result(*_projected_descent(widened(z) / temperature, targets,
                                                  support_ids, teacher_log_probs, ascent_weights))
 
 

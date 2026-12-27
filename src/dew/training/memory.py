@@ -181,7 +181,7 @@ def gathered_layer_bytes(objective, variables: Variables, *,
     layers: dict[tuple[str, ...], int] = {}
     for (path, leaf), mark in zip(jax.tree_util.tree_flatten_with_path(sized)[0], jax.tree.leaves(marks),
                                   strict=True):
-        names = [str(key.key) for key in path[1:] if isinstance(key, jax.tree_util.DictKey)]
+        names = dict_keys(path[1:])
         found = [index for index, name in enumerate(names) if group_layers(name) is not None]
         if found and (mark.dtype == jnp.int8
                       or (mark.dtype == jnp.int32 and dict_keys(path) not in exchanged)):

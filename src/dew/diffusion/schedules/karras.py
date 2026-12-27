@@ -7,9 +7,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.derivatives import straight_through
-from dew.nn.precision import two_product, two_sum
+from dew.nn.precision import two_product, two_sum, widened
 
-from .common import GeneralizedNoiseScheduler, times
+from .common import GeneralizedNoiseScheduler
 
 
 def rho_ramp(low_inv, high_inv, ramp, rho):
@@ -151,7 +151,7 @@ class KarrasVENoiseScheduler(GeneralizedNoiseScheduler):
         self.max_inv_rho = sigma_max ** (1 / rho)
 
     def sigmas(self, t):
-        t = jnp.clip(times(t) / self.T, 0.0, 1.0)
+        t = jnp.clip(widened(t) / self.T, 0.0, 1.0)
         if float(self.rho).is_integer() and self.rho > 0:
             # Its ends its configured sigmas, which their roots' powers round off (0.5 at rho 2 is
             # 0.5 + 2^-53 again), so its inverse reads them back as its ends (`t_of_sigma`), and every level
@@ -166,9 +166,9 @@ class KarrasVENoiseScheduler(GeneralizedNoiseScheduler):
 
     def t_of_sigma(self, sigma):
         if float(self.rho).is_integer() and self.rho > 0:
-            return self.T * _rounded_rho_time(self.min_inv_rho, self.max_inv_rho, times(sigma),
+            return self.T * _rounded_rho_time(self.min_inv_rho, self.max_inv_rho, widened(sigma),
                                               int(self.rho), self.sigma_min, self.sigma_max)
-        inv_rho = times(sigma) ** (1 / self.rho)
+        inv_rho = widened(sigma) ** (1 / self.rho)
         ramp = jnp.clip((inv_rho - self.max_inv_rho) / (self.min_inv_rho - self.max_inv_rho),
                         0.0, 1.0)
         return (1 - ramp) * self.T
@@ -190,10 +190,10 @@ class EDMNoiseScheduler(GeneralizedNoiseScheduler):
         self.P_std = P_std
 
     def sigmas(self, t):
-        return jnp.exp(times(t) / self.T * self.P_std + self.P_mean)
+        return jnp.exp(widened(t) / self.T * self.P_std + self.P_mean)
 
     def t_of_sigma(self, sigma):
-        return (jnp.log(times(sigma)) - self.P_mean) / self.P_std * self.T
+        return (jnp.log(widened(sigma)) - self.P_mean) / self.P_std * self.T
 
     def sample_t(self, key, n):
         return jax.random.normal(key, (n,), dtype=jnp.float32)

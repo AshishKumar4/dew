@@ -32,7 +32,7 @@ from dew.nn.moe import (
 )
 from dew.nn.norms import RMSNorm
 from dew.nn.numerics import projection_role
-from dew.nn.precision import at_least_fp32, float32_dot_general
+from dew.nn.precision import float32_dot_general, widened
 from dew.nn.protocols import Routes
 from dew.nn.sharding import declared
 
@@ -62,7 +62,7 @@ class Gemma4TextRouter(nn.Module):
         with projection_role("router"):  # The router keeps the run's dtypes under a recipe.
             logits = Dense(self.num_experts, use_bias=False, dtype=self.dtype, kernel_axes=("embed", "exp"),
                            precision=self.precision, name='proj', dot_general=float32_dot_general)(scaled)
-        logits = logits.astype(at_least_fp32(logits.dtype))
+        logits = widened(logits)
         indices = chosen_experts(lambda: jax.lax.top_k(jax.nn.softmax(logits, axis=-1), self.top_k)[1],
                                  (*logits.shape[:-1], self.top_k), routes)
         # The experts it chose, written only where a caller opens the 'router' collection (`moe.Router`'s

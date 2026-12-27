@@ -59,7 +59,7 @@ from dew.nn.kv_cache import (
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.attention import call_visibility, dense_visibility, group_fields
 from dew.nn.norms import LayerNorm, RMSNorm
-from dew.nn.precision import at_least_fp32, float32_dot_general, float32_einsum, fp32_sum
+from dew.nn.precision import at_least_fp32, float32_dot_general, float32_einsum, fp32_sum, widened
 
 # dsa_kpool reads INDEXER and the expanded cache below. Reading the registry
 # contracts from base avoids importing the kind hub back during this module's
@@ -1137,7 +1137,7 @@ class MultiHeadLatentAttention(LinearProducts):
             implementation=implementation, causal=causal, mask=mask, bias=bias, query_prologue=query_prologue,
             key_prologue=key_prologue)
         if unselected is not None:
-            uniform = (jnp.mean(value.astype(at_least_fp32(value.dtype)), axis=1, keepdims=True)
+            uniform = (jnp.mean(widened(value), axis=1, keepdims=True)
                        if documents is None else document_means(value, *documents)).astype(attention.dtype)
             attention = jnp.where(unselected, uniform, attention)
         return self._output(attention, gating)

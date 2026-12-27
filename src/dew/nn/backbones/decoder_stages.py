@@ -23,7 +23,7 @@ from ..dense import QUANTIZATION, captures_any_method
 from ..hyper_connections import Carried
 from ..kv_cache import STAGED
 from ..pass_rules import residual_reads
-from ..precision import at_least_fp32
+from ..precision import widened
 from ..sharding import pipeline_stages, stage_sites
 from .decoder_stack import (
     PipelineStage,
@@ -426,9 +426,9 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
                       attention_metadata=attention_metadata, span=span, prior_bank=prior_bank,
                       kv_store=kv_store)
     if decoder.residual_in_fp32 and isinstance(x, Carried):
-        x = x._replace(streams=x.streams.astype(at_least_fp32(x.streams.dtype)))
+        x = x._replace(streams=widened(x.streams))
     elif decoder.residual_in_fp32:
-        x = x.astype(at_least_fp32(x.dtype))
+        x = widened(x)
     stages = pipeline_stages()
     first, end = (0, decoder.num_layers) if span is None else span
     store = kv_store if kv_store is not None else ({} if decoder.provides else None)

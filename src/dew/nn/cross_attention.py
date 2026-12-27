@@ -78,7 +78,7 @@ from .inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, CrossContext
 from .kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept
 from .norms import NormSite
 from .numerics import projection_role
-from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general, l2norm, sqrt_or_zero
+from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general, l2norm, sqrt_or_zero, widened
 
 if TYPE_CHECKING:
     from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -741,7 +741,7 @@ def _joined(module: nn.Module, name: str, stream: jax.Array, branch: jax.Array, 
     zero at the start, in at least float32 and in its own float64 where a run widens it, where
     `present` (`gated_join`)."""
     alpha = module.param(name, nn.initializers.zeros, (1,), jnp.float32)
-    gate = jnp.tanh(alpha.astype(at_least_fp32(alpha.dtype)))
+    gate = jnp.tanh(widened(alpha))
     return jnp.where(present, gated_join(stream, branch, gate, ngpt=ngpt, precision=precision), stream)
 
 
