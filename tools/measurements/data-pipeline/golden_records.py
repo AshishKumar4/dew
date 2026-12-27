@@ -8,8 +8,6 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-from collections.abc import Callable
-from pathlib import Path
 
 import numpy as np
 
@@ -77,27 +75,3 @@ def token_store(root, name, shift):
         )
     )
     return str(directory)
-
-
-def image_records(root: Path, pixels, pack: Callable[[dict[str, bytes]], bytes]) -> Path:
-    """`pixels` written as one ArrayRecord shard of image records under `root`/images, each packed by
-    `pack`: the reference checkout's packer here, and the one the checkout under test has where its
-    golden test writes the same records (tests/test_pipeline_golden.py)."""
-    from array_record.python.array_record_module import ArrayRecordWriter
-
-    image_root = root / "images"
-    image_root.mkdir()
-    writer = ArrayRecordWriter(str(image_root / "00.array_record"), "group_size:1")
-    for row in pixels:
-        writer.write(
-            pack(
-                {
-                    "image": row["image"].tobytes(),
-                    "shape": np.asarray([16, 16], "<i4").tobytes(),
-                    "caption": row["caption"].encode(),
-                    "label": np.asarray(row["label"], np.int32).tobytes(),
-                }
-            )
-        )
-    writer.close()
-    return image_root
