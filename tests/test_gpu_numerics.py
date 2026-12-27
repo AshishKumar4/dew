@@ -83,7 +83,7 @@ def numerics_cells(tmp_path_factory) -> list[Cell]:
                functools.partial(precision_policy.compensated_primitives_hold_under_jit, shape), fault=OWN)
           for shape in precision_policy.COMPENSATED_SHAPES),
         Cell("a frozen FP8 site's products take no FP8 GEMM whose sum is narrower",
-             when(fp8_base.FP8_CORES, "this GPU has no FP8 tensor cores", isolated(tmp_path_factory)(
+             when(lambda: fp8_base.FP8_CORES, "this GPU has no FP8 tensor cores", isolated(tmp_path_factory)(
                  fp8_base.a_frozen_sites_products_take_no_fp8_gemm_whose_sum_is_narrower, "fp8")), fault=OWN),
         *(Cell(f"the {kind} audio encoder compiles with its mask built in the same jit",
                lambda kind=kind: audio.encoder_compiles_on_gpu_with_the_mask_built_in_the_same_jit(
@@ -126,7 +126,7 @@ def grouped_cells(_) -> list[Cell]:
 def projection_cells() -> list[Cell]:
     """A projection on a GPU host's CPU, without the grouped matmuls' kernels."""
     return [Cell(f"a projection on a GPU host's CPU runs without the Triton kernels: {implementation}",
-                 when(triton_runs(), PALLAS, functools.partial(
+                 when(triton_runs, PALLAS, functools.partial(
                      moe_precision.a_projection_on_the_cpu_of_a_gpu_host_runs_without_the_triton_kernels,
                      implementation)), fault=OWN, at_run=ON_THE_HOST)
             for implementation in ("auto", "pallas")]
