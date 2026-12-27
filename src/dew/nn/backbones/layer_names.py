@@ -191,7 +191,10 @@ class StoredRow(HeldRow):
     pool's export of a banked store holds one row of it at a time, not a copy of every bank."""
 
     def __init__(self, bank, index: tuple[int, ...], sent=None):
-        self.bank, self.index, self._sent = bank, index, sent
+        self.bank, self._sent = bank, sent
+        # Host indexing, device reads and a transfer of this row must all name the same region.
+        shape = np.shape(bank)[:len(index)]
+        self.index = tuple(range(size)[at] for size, at in zip(shape, index, strict=True))
 
     @property
     def dtype(self) -> np.dtype:
