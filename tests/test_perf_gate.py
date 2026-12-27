@@ -139,7 +139,9 @@ def test_a_full_disk_loses_the_environment_least_recently_asked_for_a_call(tmp_p
 def test_each_short_disk_loses_an_environment_and_one_with_room_none(tmp_path, monkeypatch):
     """Environments on two disks, the least recently asked for on the one with room: the other, short of the
     room asked for, loses its own (its disk was not read)."""
-    with run_from("environments", "tools") as environments, tempfile.TemporaryDirectory(dir="/dev/shm") as other:
+    with run_from("environments", "tools") as environments:
+        pass
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as other:
         roomy, short = tmp_path / "roomy", Path(other) / "short"
         assert tmp_path.stat().st_dev != Path(other).stat().st_dev
         for folder, hours in (roomy, 40), (short, 9):
