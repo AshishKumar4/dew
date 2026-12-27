@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import rime as _rime
 from jax import lax
+from jax.core import ShapedArray
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _facts
@@ -171,11 +172,12 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
     """The key of Rime's planner's verdict on a call (`verdict`): its target `sm`, the context a trace reads
     (`options.trace_context`, a launch's: the GPU assumed, the mesh, the run's numerics among it), and what
     the planner traces of the call (`asked`) as a hook's trace is keyed (`tuning.held_key`: a field hook by
-    its fields), each array in it by its type (a tracer's, its placement among it), each scalar and abstract
-    value as it is, a function by what it computes (its code, its defaults and what it closes over, each
-    keyed so: a launch a call builds anew, closing over its statics, keyed alike for every call alike), a
-    partial by its function and arguments, a dataclass by its fields' keys, and any other leaf by its
-    identity; the objects keyed by identity returned apart."""
+    its fields), each array in it by its type (a tracer's, its placement among it), an abstract value by its
+    shape, dtype and weak type alone however it is stated (a struct, a tracer's aval: one call probed under
+    both asks once), each scalar as it is, a function by what it computes (its code, its defaults and what it
+    closes over, each keyed so: a launch a call builds anew, closing over its statics, keyed alike for every
+    call alike), a partial by its function and arguments, a dataclass by its fields' keys, and any other leaf
+    by its identity; the objects keyed by identity returned apart."""
     from dew.nn.kernels import options, tuning
 
     held: list = []
@@ -207,6 +209,8 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
     def abstract(leaf):
         if isinstance(leaf, _ARRAYS):
             return jax.typeof(leaf)
+        if isinstance(leaf, _ABSTRACT):
+            return "abstract", tuple(leaf.shape), jnp.dtype(leaf.dtype), leaf.weak_type
         if isinstance(leaf, (types.FunctionType, functools.partial)):
             return by_parts(leaf)
         if isinstance(leaf, _PLAIN) or callable(leaf):
@@ -223,9 +227,12 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
 _ARRAYS = (jax.Array, np.ndarray)
 """The leaves a verdict's key holds by their type (`verdict_key`): arrays, a tracer among them."""
 
-_PLAIN = (jax.ShapeDtypeStruct, np.generic, np.dtype, bool, int, float, complex, str, bytes, enum.Enum)
-"""The leaves a verdict's key holds as they are (`verdict_key`): an abstract value, a scalar, a dtype, a
-name."""
+_ABSTRACT = (jax.ShapeDtypeStruct, ShapedArray)
+"""The abstract values a verdict's key holds by their shape, dtype and weak type (`verdict_key`): a launch's
+operands planned unplaced (`launch`), stated as a struct by one caller and as a tracer's aval by another."""
+
+_PLAIN = (np.generic, np.dtype, bool, int, float, complex, str, bytes, enum.Enum)
+"""The leaves a verdict's key holds as they are (`verdict_key`): a scalar, a dtype, a name."""
 
 
 def declined_here(launch: Callable, *operands) -> str | None:
