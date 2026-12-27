@@ -20,7 +20,6 @@ ok` and the run ending `LOCKPROOF all ok`; any step that does not hold raises, a
 
 from __future__ import annotations
 
-import errno
 import os
 import subprocess
 import sys
@@ -74,15 +73,9 @@ def child(role: str, directory: Path) -> None:
 
         index = int(role.removeprefix("publisher"))
         waited(directory / "go")
-        try:
-            with swapped(directory / "release", lambda written, held, release: set()) as staging:
-                for part in range(PARTS):
-                    (staging / f"part{part}").write_text(f"{index}:{part}\n" * 512)
-        except OSError as refused:
-            # A release another publisher made is replaced only by an exchange, which Windows has none of.
-            if refused.errno != errno.ENOSYS:
-                raise
-            (directory / f"refused{index}").touch()
+        with swapped(directory / "release", lambda written, held, release: set()) as staging:
+            for part in range(PARTS):
+                (staging / f"part{part}").write_text(f"{index}:{part}\n" * 512)
     elif role.startswith("writer"):
         index = int(role.removeprefix("writer"))
         with Unlocking(directory / "data.lock", "a+") as guard, \
@@ -207,8 +200,6 @@ def publication(root: Path) -> None:
     assert len(owners) == 1, f"a release mixed publishers' files: {owners}"
     for name in parts:
         assert (release / name).read_text() == f"{next(iter(owners))}:{name.removeprefix('part')}\n" * 512
-    refused = sorted(path.name for path in directory.glob("refused*"))
-    assert not refused, refused
 
 
 def integrity(root: Path) -> None:
