@@ -110,6 +110,7 @@ from dew.nn.flops import (
     parameter_flops,
     projection_flops,
 )
+from dew.nn.host_memory import fetched
 from dew.nn.kept_slices import ExpertBank, Kept, StackedLeaf, with_slices
 from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
@@ -867,6 +868,12 @@ def _refuse_unadaptable(model: nn.Module) -> None:
                         "flax.nnx.LoRA beside it")
 
 
+def _held_factors(module: nn.Module) -> tuple[jax.Array, jax.Array]:
+    """Both factors on the device, even when only one is offloaded."""
+    a, b = (meta.unbox(module.get_variable("params", name)) for name in LOW_RANK_FACTORS)
+    return fetched((a, b))
+
+
 def _scale(target: Target, rslora: bool) -> float:
     return target.alpha / (math.sqrt(target.rank) if rslora else target.rank)
 
@@ -876,6 +883,7 @@ def _merged(kernel, a, b, scale: float, experts: Groups | None = None) -> jax.Ar
     leaves an export reads as it writes them (a bank's rows, `stored_layers`) the merge it builds as it
     writes it (`Deferred`)."""
     def updated(kernel, a, b) -> jax.Array:
+        kernel, a, b = fetched((kernel, a, b))
         if experts is None:
             return _updated(kernel, a, b, scale)
         rows = np.asarray(experts.ids)
@@ -1142,7 +1150,8 @@ class _Branch:
                 raise ValueError(f"{'/'.join((*root, *module.path))} holds a leaf the adapter trains slices "
                                  f"{list(slices)} of alone, which {type(module).__name__} reads whole")
             if context.method_name == "kept":
-                return Kept(slices, jnp.asarray(meta.unbox(module.get_variable("params", KEPT_EXPERTS))))
+                selected = meta.unbox(module.get_variable("params", KEPT_EXPERTS))
+                return Kept(slices, jnp.asarray(fetched(selected)))
         if context.method_name == "applied_kernel":
             # A model asks for the kernel its submodule multiplies by
             # (`CausalTransformer.applied_kernel`): a target's carries the
@@ -1157,7 +1166,7 @@ class _Branch:
                                  "with its adapter's update, one kernel for every row; an adapter set adds "
                                  "each row's own, so serve this model one adapter at a time")
             child = getattr(module, name)
-            a, b = (meta.unbox(child.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
+            a, b = _held_factors(child)
             return _updated(kernel, a, b, _scale(target, self.rslora))
         target = (_stored_target(self.targets, root, module.path)
                   if context.method_name in ("__call__", "_linear") else None)
@@ -1175,7 +1184,7 @@ class _Branch:
             raise TypeError(f"{'/'.join(root + module.path)} contracts with batch dims")
         if module.has_variable("params", "lora_A"):
             # A frozen FP8 site holds no kernel past init (`_fp8_packed`); its factors hold their shapes.
-            a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
+            a, b = _held_factors(module)
         else:
             # Each factor declares its kernel's axes on its side of the rank, as its kernel's box names
             # them (`nn.get_partition_spec`, empty for a kernel that names none).
@@ -1220,13 +1229,14 @@ class _Branch:
                 or module.dot_general not in (None, float32_dot_general)
                 or module.promote_dtype is not promote_dtype):
             return None
-        a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
+        a, b = _held_factors(module)
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
         # The dtype the layer promotes its operands and bias to, and the adapter its factors (`_low_rank`).
         dtype = jnp.dtype(canonicalize_dtype(x, kernel, a, b, bias, dtype=module.dtype))
         case = low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype, launched_whole(x, kernel, a, b, bias))
         if selection.select(low_rank.LOW_RANK, case).kernel != "fused":
             return None
+        kernel, bias = fetched((kernel, bias))
         x, kernel, a, b, bias = promote_dtype(x, kernel, a, b, bias, dtype=module.dtype)
         rows = x.reshape(-1, x.shape[-1])
         out = low_rank.low_rank(rows, kernel, a, b, _scale(target, self.rslora), out_dtype=x.dtype,
@@ -1240,7 +1250,7 @@ class _Branch:
         target's scale (a set's at each adapter's own where those holding any differ), of the experts it
         adapts, and where its branch drops its input, the dropout's key for the call."""
         variants = self._variants
-        a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
+        a, b = _held_factors(module)
         scale: float | tuple[float, ...] = _scale(target, self.rslora)
         if self.bound.names:
             scales = _stored_target(self.bound.scales, self.root, module.path) or ()

@@ -105,10 +105,12 @@ def decision_plan(bundle: PretrainedDecision) -> ReleasePlan | Unwritable:
     places it, its head's files, its decision tokenizer in the format's folder and its record the
     backbone's with the facts the format's files cannot state; why none writes it where the format holds
     another family than its backbone's, or holds no task of the bundle's (`DecisionFormat.stated`)."""
-    from dew.interop.layouts import Unwritable
+    from dew.interop.layouts import Unwritable, unwritten_products
 
     chosen = decision_format(bundle.head.release_format)
     refused = _holds(chosen, bundle.config)
+    if refused is None:
+        refused = unwritten_products(bundle.variables)
     if refused is not None:
         return refused
     stated = chosen.stated(bundle)

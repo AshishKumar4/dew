@@ -708,12 +708,14 @@ class Decide(SavedRunTask, InItsForm):
         its run's native release; None where it does."""
         from dew.decision.formats import format_unstated
         from dew.inference.tasks import saved_model, saved_settings
+        from dew.interop.layouts import unwritten_products
 
         # The record's model is the backbone the head reads (`from_saved`).
         backbone = saved_model(run.record, None).build()
         head = Head.from_record(saved_settings(run.record, DecideSettings).head,
                                 DecisionModel.head_size(backbone)[0])
-        return format_unstated(head.release_format, backbone)
+        reason = format_unstated(head.release_format, backbone)
+        return reason if reason is not None else unwritten_products(run.stored(ema=None))
 
     @classmethod
     def source_kind(cls, run: SavedRun) -> "type[PretrainedDecision]":
