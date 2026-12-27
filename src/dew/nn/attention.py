@@ -496,7 +496,13 @@ def _triton_selected(op, operands, *, backward, **options):
         else:
             q, k = _triton_tile(values[0], config.block_q, config.block_k, config.num_stages, backward=False)
             tile = dataclasses.replace(config, block_q=q, block_k=k)
-        return op.replace(config=tile)(*values, **options)
+        output = op.replace(config=tile)(*values, **options)
+        if options.get("return_residuals"):
+            # Tokamax batches the saved operands with the result. In particular a key
+            # shared across mapped queries is batched when its pullback is tuned.
+            out, residuals = output
+            return out, (residuals, out, *values)
+        return output
 
     return selected(*operands)
 
@@ -523,8 +529,7 @@ def triton_attention(query, key, value, causal: bool):
         return _triton_selected(op, (q, k, v), backward=False, **options)
 
     def forward(q, k, v):
-        out, residuals = _triton_selected(op, (q, k, v), backward=False, return_residuals=True, **options)
-        return out, (residuals, out, q, k, v)
+        return _triton_selected(op, (q, k, v), backward=False, return_residuals=True, **options)
 
     def backward(saved, dout):
         residuals, out, q, k, v = saved
