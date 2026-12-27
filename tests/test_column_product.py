@@ -82,6 +82,18 @@ ON_BLOCKS = ((0, 128), (256, 384))
 """Spans on every recipe's blocks along the width: 128-column weight blocks, 32 and 16 cotangent blocks."""
 
 
+def test_fetching_a_host_bias_keeps_the_resident_kernel_eligible_for_its_compute_copy():
+    from dew.training.narrow import program_reads
+
+    layer = Dense(16, dtype=jnp.bfloat16)
+    rows = jnp.ones((3, 32), jnp.bfloat16)
+    pinned = rows.sharding.with_memory_kind("pinned_host")
+    tree = {"params": {"kernel": jnp.ones((32, 16)), "bias": jax.device_put(np.ones(16, np.float32), pinned)}}
+    reads = program_reads(jax.make_jaxpr(layer.apply)(tree, rows), tree, ("params",))
+    assert ("kernel",) in reads.once
+    np.testing.assert_array_equal(jax.jit(layer.apply)(tree, rows), np.full((3, 16), 33, np.float32))
+
+
 def _recipe_call(recipe: str, scaling: str = "current"):
     """A 384-column bfloat16 Dense over a 128-deep kernel of small integers, its largest in a column no read
     keeps, its numerics `recipe`'s (its tensor `scaling`), one-hot rows and a one-hot cotangent of each

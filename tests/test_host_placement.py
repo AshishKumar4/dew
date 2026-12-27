@@ -1327,11 +1327,11 @@ def test_a_packed_output_projection_keeps_its_columns_on_a_mesh_that_does_not_di
     from dew.interop.drawn import held_tables
     from dew.objectives.lm import LMObjective
 
-    loaded = Pretrained.load(_w4a16_qwen3(tmp_path / "source", untied=0.01),
+    loaded = Pretrained.load(_w4a16_qwen3(tmp_path / "source", untied=0.01, activations=True),
                              dtype="bfloat16", packed_weights=True)
     objective = LMObjective(loaded.model, 7, variables=loaded.variables, ema_decay=None)
     mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
-    layout = dataclasses.replace(DEVICE, host_parameters=("quantization/lm_head/kernel",), stage_local=False)
+    layout = dataclasses.replace(DEVICE, host_parameters=("quantization/lm_head",), stage_local=False)
     state, _, _ = Trainer(objective, optax.sgd(0.01), key=3, mesh=mesh,
                           advanced=TrainerAdvanced(layout=layout)).place()
     packed = state.variables["quantization"]["lm_head"]["kernel"]
