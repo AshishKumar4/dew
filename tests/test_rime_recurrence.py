@@ -109,9 +109,13 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
 
         wanted = jax.jit(jax.grad(loss, argnums=tuple(range(6))))(qv, kv, u, w, g, h0)
         table, decayed = _packed_table(spans, length), None if decay == "none" else g
+        scores = None
+        if decay == "per_key_dim":
+            _, scores = composites.recurrence_chunk_o(
+                q, k, v_new, entering, decayed, table, decay=decay, score_tape=True)
         exits, dh0, dv_new = composites.recurrence_chunk_bwd_dq_dh(
             q, k, dout, w if delta_rule else None, decayed, dfinal, table, decay=decay, delta_rule=delta_rule,
-            q_scale=scale)
+            q_scale=scale, scores=scores)
         found = composites.recurrence_chunk_bwd_wy_key(
             q * scale, k, v_new, dout, entering, exits, dv_new if delta_rule else None, decayed, table,
             decay=decay,
@@ -173,6 +177,69 @@ def test_a_key_decay_scales_only_the_memory_entering_its_document():
         child = 0.25 if entries is None else 0.5
         np.testing.assert_array_equal(gradient[0, [0, 2 * CHUNK - 1], 0, 0], [0.25, child])
         assert entering[0, 0, 0, 0, 0] == 1
+
+
+def test_the_readouts_rounded_operand_preserves_the_live_state_and_its_gradient():
+    """The readout multiplies by a rounded state. An entering memory between
+    adjacent token values must survive a scan and its rematerialized pullback.
+    """
+    from dew.nn.kernels import rime_delta
+    from dew.nn.residuals import Residual, recomputing
+
+    shape = (1, CHUNK + 3, 1, 16)
+    q = jnp.ones(shape, jnp.bfloat16)
+    zeros = jnp.zeros_like(q)
+    initial = jnp.full((1, 1, 16, 16), 0.5 + 2 ** -10, jnp.float32)
+
+    def read(state):
+        return rime_delta.local_rule(q, zeros, zeros, None, None, state, scale=1.0, delta=False, wide=True)
+
+    def trained(state):
+        values, pull = jax.vjp(read, state)
+        return values, pull(jax.tree.map(jnp.ones_like, values))[0]
+
+    out, final = read(initial)
+    np.testing.assert_array_equal(out, np.full(shape, 8, np.float32))
+    np.testing.assert_array_equal(final, initial)
+    # Both columns meet the query at 0.5 even though the first carry
+    # retains a low bit. Their difference has zero query derivative.
+    state = initial.at[..., 1].set(0.5)
+
+    def contrast(x):
+        y, _ = rime_delta.local_rule(x, zeros, zeros, None, None, state, scale=1.0, delta=False, wide=True)
+        return y[0, 0, 0, 0] - y[0, 0, 0, 1]
+
+    value, dq = jax.value_and_grad(contrast)(q)
+    np.testing.assert_array_equal(value, 0.0)
+    np.testing.assert_array_equal(dq, np.zeros_like(q))
+    for names in ((), (Residual.DELTA_MEMORY,)):
+        with recomputing(names):
+            (output, exit_state), derivative = trained(initial)
+        np.testing.assert_array_equal(output, out)
+        np.testing.assert_array_equal(exit_state, final)
+        np.testing.assert_array_equal(derivative, np.full(initial.shape, shape[1] + 1, np.float32))
+
+
+def test_keywise_score_rounding_is_the_same_for_retained_and_remade_memory():
+    """Two reads cancel after rounding their shared score, although the fp32 sum is nonzero."""
+    from dew.nn.kernels import rime_delta
+    from dew.nn.residuals import Residual, recomputing
+
+    values = jnp.ones((1, 2, 1, 16), jnp.bfloat16)
+    q = jnp.zeros_like(values).at[0, :, 0, 0].set(jnp.array([0.5, -0.5], values.dtype))
+    q = q.at[0, 0, 0, 1].set(1 / 512)
+    k = jnp.zeros_like(q).at[0, 0, 0, :2].set(0.5)
+    gates = jnp.ones(values.shape[:3], jnp.float32)
+
+    def read(v):
+        return rime_delta.local_rule(q, k, v, jnp.zeros_like(q, jnp.float32), gates, None, scale=0.25)[0]
+
+    for names in ((), (Residual.DELTA_MEMORY,)):
+        with recomputing(names):
+            out, pull = jax.vjp(read, values)
+            (gradient,) = pull(jnp.ones_like(out))
+        np.testing.assert_array_equal(out[:, 0], -out[:, 1])
+        np.testing.assert_array_equal(gradient, np.zeros_like(values))
 
 
 def _fused_decode_operands(tokens: int | None) -> tuple:
