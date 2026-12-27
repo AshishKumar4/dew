@@ -47,6 +47,14 @@ def exchange_share(slots: int, shards: int) -> int:
     return -(-slots // shards)
 
 
+def rounds_taken[Rows: (int, jax.Array)](rows: Rows, share: int) -> Rows:
+    """The exchange rounds `rows` rows a pair of devices sends take, `share` rows a round
+    (`exchange_share`): the rounds a routing takes (its most rows a pair, traced) and the most it may take (a
+    capacity's most rows, or every slot's) by one rule, so the loop over its rounds (`overflow_rounds`)
+    states that most beside the rounds it takes."""
+    return -(-rows // share)
+
+
 class Runs(NamedTuple):
     """One device's runs of an exchange over the expert axis (`_exchanged`), as many a peer, peer by peer:
     where each starts in this device's own buffer (`here`), its rows (`sizes`) and where it starts in the
@@ -436,9 +444,12 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
                     wire_mxfp8: bool = False, takes_rows: bool = True
                     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """An exchange's rounds (`moe._rounds`) folded into one total and largest magnitudes, as one bound loop
-    over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take): stages captures
-    for the active binder arm via `make_jaxpr` without tracing plain rows during typed-only MXFP8 inference
-    (rows 17855, 17915, 18801, 18808, 18922, 19144)."""
+    over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take, `rounds_taken`):
+    stages captures for the active binder arm via `make_jaxpr` without tracing plain rows during typed-only
+    MXFP8 inference (rows 17855, 17915, 18801, 18808, 18922, 19144). Its loop's condition, forward and back,
+    states that most beside the rounds taken, which no value reaches past, so a step's FLOP count reads its
+    rounds' work at that bound (`dew.telemetry.instrumentation._counted_trips`, `StepFlops.bounded`) where
+    the rounds alone, data, left it none."""
     rebuilt, rebuilt_held, send_avals, _ = _staged(routed)
     runs, runs_held, runs_avals, runs_tree = _staged(runs_of, jax.ShapeDtypeStruct((), jnp.int32))
     runs_out = jax.tree.unflatten(runs_tree, runs_avals)
@@ -502,7 +513,7 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
                                       runs_held)
 
         total, observed = initial_carry(send, rows_aval, obs_avals)
-        _, total, observed = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
+        _, total, observed = jax.lax.while_loop(_within(rounds, most_rounds), round_of,
                                                 (jnp.int32(0), total, observed))
         return total, observed
 
@@ -532,7 +543,7 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 
     def pulled(saved, operands, cotangent, live):
         p_call, p_consts, _, _ = get_plain()
-        stages = _Rounds(runs, p_call, rebuilt, landing_rows, share, axes, pre_plain is None,
+        stages = _Rounds(runs, p_call, rebuilt, landing_rows, share, most_rounds, axes, pre_plain is None,
                          p_consts)
         return _overflow_pulled(stages, saved, operands, cotangent, live)
 
@@ -541,16 +552,23 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
     return loop(rounds, leaves, wide, runs_held, plain_consts, rebuilt_held)
 
 
+def _within(rounds: jax.Array, most_rounds: int) -> Callable[[tuple], jax.Array]:
+    """An overflow loop's condition (`overflow_rounds`, `_overflow_pulled`): its round below the `rounds` the
+    routing takes and below the `most_rounds` it may take, which a FLOP count reads its trips by."""
+    return lambda carry: (carry[0] < rounds) & (carry[0] < most_rounds)
+
+
 class _Rounds(NamedTuple):
     """An overflow loop's staged parts (`overflow_rounds`): a round's runs from its start, its staged plain
-    projection, the sent rows rebuilt from the tokens, the landed rows' count, a round's share of rows,
-    the exchange's axes, and whether plain captures were staged lazily."""
+    projection, the sent rows rebuilt from the tokens, the landed rows' count, a round's share of rows, the
+    most rounds the routing may take, the exchange's axes, and whether plain captures were staged lazily."""
 
     runs: Callable
     plain_call: Callable
     rebuilt: Callable
     landing_rows: int
     share: int
+    most_rounds: int
     axes: tuple[str, ...]
     lazy_plain: bool
     lazy_consts: list
@@ -562,7 +580,7 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     pulls through `stages.plain_call`, accumulates `d_send` and parameter/captured sums in fp32, and pulls
     `d_send` back into `rebuilt_held`."""
     del saved
-    runs, plain_call, rebuilt, landing_rows, share, axes, lazy_plain, lazy_consts = stages
+    runs, plain_call, rebuilt, landing_rows, share, most_rounds, axes, lazy_plain, lazy_consts = stages
     rounds, leaves, wide, runs_held, cur_plain, rebuilt_held = operands
     # Saved a device apart (an unchecked `shard_map`'s residual), the count is made every device's again: a
     # compiler takes the exchanges of a loop whose condition it sees is the same on all of them.
@@ -602,8 +620,7 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     # each device's share once a device; the sent rows' as they are.
     zeros = (varying_like(jnp.zeros(send.shape, send.dtype), send),
              [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in moving])
-    _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
-                                         (jnp.int32(0), *zeros))
+    _, d_send, sums = jax.lax.while_loop(_within(rounds, most_rounds), round_of, (jnp.int32(0), *zeros))
     _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
     d_leaves, d_wide, d_plain = formed(sums)
     (d_rebuilt,) = pull_send(d_send)

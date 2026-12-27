@@ -48,6 +48,7 @@ from dew.optim import (
 )
 from dew.registry import models, optimizers
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+from dew.training.inspection import Inspection
 
 pytestmark = pytest.mark.mesh
 
@@ -67,11 +68,13 @@ def decoder(**fields):
 
 
 def trainer(model, optimizer, mesh: MeshSpec, devices: int, *, variables=None, ema: float | None = 0.9,
-            checkpoints=None, key: int = 0, stage_local: bool = True) -> Trainer:
+            checkpoints=None, key: int = 0, stage_local: bool = True, inspection: Inspection | None = None
+            ) -> Trainer:
     objective = LMObjective(model, SEQ, ema_decay=ema) if variables is None else LMObjective(
         model, SEQ, ema_decay=ema, variables=variables)
     run = Trainer(objective, optimizer, key=jax.random.key(key), mesh=mesh,
-                  advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD, stage_local=stage_local)),
+                  advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD, stage_local=stage_local),
+                                           inspection=inspection),
                   checkpoints=checkpoints,
                   tracker=None)
     run.device_mesh = mesh.build(jax.devices()[:devices])
@@ -851,6 +854,17 @@ def test_a_one_stage_start_takes_its_held_runs_over_stacked_where_the_state_keep
     np.testing.assert_array_equal(np.asarray(mixed), np.stack([first[0, 0], first[0, 1] + 100.0])[None])
 
 
+def residual_looped(core_read: bool, steps: int, **fields):
+    """A decoder whose four layers loop `steps` times under residual reads, its sub-blocks of two alike."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    rule = ResidualReads(block_size=2, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
+                         adapter_rank=4, memory_lanes=1, identity_keys=True, core_read=core_read)
+    return decoder(loop=Loop(steps=steps, layers=(0, 4), step_norm=False, remat=steps > 1,
+                             backprop_steps=steps, gathered=False, rule=rule, sampler="exp"), **fields)
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_one_stage_residual_read_loop_holds_its_alike_sub_blocks_stacked_and_reads_them_in_place():
     """A one-stage stage-local run of a residual-read loop whose sub-blocks repeat (`block_size=2` over a
@@ -859,16 +873,7 @@ def test_a_one_stage_residual_read_loop_holds_its_alike_sub_blocks_stacked_and_r
     keeping its layers apart, it validates over the runs a validation pass cuts (`decoder_stages._unread`),
     and it trains on par with that run (check 1). A decode over the state so stored, whose residual reads run
     a layer at a time, reads every layer of the run as the layers handed it."""
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.pass_rules import ResidualReads, TimeReads
-
-    def looped(core_read: bool, steps: int):
-        rule = ResidualReads(block_size=2, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
-                             adapter_rank=4, memory_lanes=1, identity_keys=True, core_read=core_read)
-        return decoder(loop=Loop(steps=steps, layers=(0, 4), step_norm=False, remat=steps > 1,
-                                 backprop_steps=steps, gathered=False, rule=rule, sampler="exp"))
-
-    model = looped(core_read=True, steps=2)
+    model = residual_looped(core_read=True, steps=2)
     variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32)))
     validation = {"val": token_rows(VOCAB, BATCH, SEQ + 1, seed=99)}
     temporaries = {}
@@ -881,7 +886,7 @@ def test_a_one_stage_residual_read_loop_holds_its_alike_sub_blocks_stacked_and_r
     assert set(held.variables["params"]["stages"]["layers_0_3"]) == {"layers_0", "layers_1"}
     assert_trains_as_unstaged(model, ADAM, "a residual-read block stacked at its period")
 
-    decoding = looped(core_read=False, steps=1)
+    decoding = residual_looped(core_read=False, steps=1)
     variables = nn.unbox(decoding.init(jax.random.key(1), jnp.zeros((1, SEQ), jnp.int32)))
     state, _, _ = _placed(trainer(decoding, ADAM, MeshSpec(), 1, variables=variables, ema=None))
     assert "stages" in state.variables["params"]
@@ -889,3 +894,34 @@ def test_a_one_stage_residual_read_loop_holds_its_alike_sub_blocks_stacked_and_r
     (read, _), (want, _) = (decoding.apply(tree, tokens, train=False, decode=True, mutable=["cache"])
                             for tree in (state.variables, variables))
     np.testing.assert_array_equal(np.asarray(read), np.asarray(want))
+
+
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_one_stage_residual_read_loop_holds_its_layers_as_every_pass_of_it_reads_them():
+    """A one-stage stage-local residual-read loop whose passes read its sub-blocks apart lays its store out
+    as they read it, decided by what holds alike where the store is laid out and in each pass
+    (`looping.groups_sub_blocks`): under dropout its passes draw each layer's masks apart, so its store
+    holds each layer apart too and no step cuts and restacks a run, where it held the block stacked at its
+    period and every step cut it apart and stacked it back (`decoder_stages._held_apart`); its step holds no
+    more than the run keeping its layers apart. A watch of its reads, its passes' alone, leaves the store
+    stacked at its period, which a watched step reads apart, and the run trains."""
+    dropped = residual_looped(core_read=False, steps=2, dropout_rate=0.1)
+    variables = nn.unbox(dropped.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32)))
+    temporaries = {}
+    for local in (True, False):
+        run = trainer(dropped, ADAM, MeshSpec(), 1, variables=variables, ema=None, stage_local=local)
+        run.fit(stream(), steps=1, log_every=1)
+        temporaries[local] = run.executable.memory_analysis().temp_size_in_bytes
+    held, _, _ = _placed(trainer(dropped, ADAM, MeshSpec(), 1, variables=variables, ema=None))
+    assert "stages" not in held.variables["params"]
+    assert temporaries[True] <= temporaries[False], temporaries
+
+    watched = residual_looped(core_read=False, steps=2)
+    variables = nn.unbox(watched.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32)))
+    watching = functools.partial(trainer, watched, ADAM, MeshSpec(), 1, variables=variables, ema=None,
+                                 inspection=Inspection(modules=("DepthAttention",), every=1))
+    held, _, _ = _placed(watching())
+    assert set(held.variables["params"]["stages"]["layers_0_3"]) == {"layers_0", "layers_1"}
+    state = watching().fit(stream(), steps=2, log_every=1)
+    assert int(state.step) == 2
+    assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(state.variables["params"]))
