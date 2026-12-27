@@ -17,10 +17,10 @@ from collections.abc import Callable, Sequence
 
 import jax
 import jax.extend.core as jax_core
-from jax.core import Tracer as _Tracer
 import jax.numpy as jnp
 import numpy as np
 import rime as _rime
+from jax.core import Tracer as _Tracer
 
 TILE = (2, 3)
 """The extent a hook's tile is traced at: any extent of two or more along each axis traces the same program.

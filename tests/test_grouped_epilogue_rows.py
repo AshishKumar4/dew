@@ -91,7 +91,7 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
         acc = jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
         return (acc * closed_gain + closed_bias).astype(jnp.bfloat16)
 
-    with (jax.transfer_guard("disallow"), generation.assumed("sm100"),
+    with (jax.transfer_guard_device_to_host("disallow"), generation.assumed("sm100"),
           generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
         eager_closed = run_closed(lhs, rhs)
         jax.jit(run_closed).trace(lhs, rhs)
