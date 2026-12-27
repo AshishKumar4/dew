@@ -364,7 +364,11 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         jax.monitoring.record_event("/dew/rime/plan", composite=name, target=planning.target_sm)
         plan = composite_plan(planning.target_sm, name, decomposition, clean, args)
         planning.verdicts.append((name, _verdict(plan)))
-        return decomposition(*args, **clean)
+        # Its results as the planner's probe reads them, their types alone: the decomposition traced once
+        # for every call alike (`_results_of`, as the plan's), never again for each launch a probe traces.
+        tree, results = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
+        return jax.tree.unflatten(tree, [lax.full(result.shape, 0, result.dtype, sharding=result.sharding)
+                                         for result in results])
     if _MEANING.get():
         return decomposition(*args, **clean)
     composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
@@ -411,8 +415,7 @@ def _stated_work(work: WorkRule, decomposition: Callable, attrs: Mapping[str, At
     Once for each rule, decomposition, attributes and operand types (`_work_of`)."""
     from dew.telemetry.instrumentation import BOUNDED, HARDWARE_FLOPS, MODEL_FLOPS, UNSIZED
 
-    stated = _work_of(work, decomposition, tuple(sorted(attrs.items())),
-                      tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
+    stated = _work_of(work, decomposition, tuple(sorted(attrs.items())), _types(operands))
     if isinstance(stated, str):
         _log.info("a Rime launch's work goes unsized in the step's FLOP count: %s", stated)
         return {UNSIZED: "1"}
@@ -450,8 +453,23 @@ def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[s
     once for each composite, attributes, operand types and device."""
     from dew._rime.rows_dispatch import target_facts
 
-    return _plan_of(sm, target_facts(sm), name, decomposition, tuple(sorted(attrs.items())),
-                    tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
+    return _plan_of(sm, target_facts(sm), name, decomposition, tuple(sorted(attrs.items())), _types(operands))
+
+
+def _types(operands: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
+    """A composite's operands as its plan and its results are keyed by them: each one's shape and dtype."""
+    return tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands)
+
+
+@functools.lru_cache(maxsize=1024)
+def _results_of(decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
+                operands: tuple[jax.ShapeDtypeStruct, ...],
+                ) -> tuple[jax.tree_util.PyTreeDef, tuple[jax.ShapeDtypeStruct, ...]]:
+    """`decomposition`'s results at `operands` under `attrs`: their tree and types, traced once
+    (`jax.eval_shape`) for every plan and planner's probe of a call alike."""
+    results = jax.eval_shape(functools.partial(decomposition, **dict(attrs)), *operands)
+    leaves, tree = jax.tree.flatten(results)
+    return tree, tuple(leaves)
 
 
 @functools.lru_cache(maxsize=1024)
@@ -459,8 +477,8 @@ def _plan_of(sm: str, facts: tuple[int, int], name: str, decomposition: Callable
              attrs: tuple[tuple[str, AttrInput], ...],
              operands: tuple[jax.ShapeDtypeStruct, ...]) -> XlaCompositePlanDict:
     sm_count, shared = facts
-    result_types = jax.tree.leaves(jax.eval_shape(functools.partial(decomposition, **dict(attrs)), *operands))
-    return _rime.codegen_plan_xla_composite(sm, name, operands, tuple(result_types), dict(attrs),
+    _, results = _results_of(decomposition, attrs, operands)
+    return _rime.codegen_plan_xla_composite(sm, name, operands, results, dict(attrs),
                                             sm_count=sm_count, smem_per_block_optin=shared)
 
 
