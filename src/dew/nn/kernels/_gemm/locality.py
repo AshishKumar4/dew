@@ -77,7 +77,6 @@ class LogicalProgram(FieldHook):
 
     text: str
     read: tuple[bool, ...]
-    drop_axes: tuple[tuple[int, ...], ...]
     out_dtype: jnp.dtype
     row_unit: int
     col_unit: int
@@ -85,11 +84,7 @@ class LogicalProgram(FieldHook):
     def __call__(self, lane: jax.Array, *sides: jax.Array) -> jax.Array:
         from dew._rime import hooks as rime_hooks
 
-        live_sides = [
-            jnp.squeeze(side, axis=drop) if drop else side
-            for side, live, drop in zip(sides, self.read, self.drop_axes, strict=True)
-            if live
-        ]
+        live_sides = [side for side, live in zip(sides, self.read, strict=True) if live]
         rows = jnp.arange(lane.shape[0], dtype=jnp.int32)[:, None]
         cols = jnp.arange(lane.shape[1], dtype=jnp.int32)[None, :]
         (made,) = rime_hooks.apply(self.text, [lane], live_sides, rows=rows, cols=cols)
@@ -179,21 +174,19 @@ def local_hook(
             return hook, 1, source.unit
         return None
     row_name, col_name = tile_axes
+    is_prologue = col_name == "depth"
     tile_sides: list[tuple[jax.ShapeDtypeStruct, tuple[str | None, ...]]] = []
-    drop_axes: list[tuple[int, ...]] = []
     for side, axes in zip(sides, side_axes, strict=True):
-        # Strip `'groups'` when translating a per-group tile hook (e.g. `gemm_t` epilogue).
+        # XLA `transposed_mainloop` hands prologues repeated block/group sides (`sides.rows`); keep whole
+        # planning for undeclared prologues with sides outside `(rows, depth)`.
+        if is_prologue and any(ax not in tile_axes for ax in axes):
+            return None
+        # Strip `'groups'` when translating a per-group epilogue (`gradient_epilogue` vmaps over groups).
         stripped = tuple(ax for ax in axes if ax != "groups")
-        dims = tuple(
-            shape[0] if ax == row_name else shape[1] if ax == col_name
-            else (shape[1] // span if (span := blocks_of(ax)) is not None else 1)
-            for ax in stripped
-        )
+        if any(ax not in tile_axes for ax in stripped):
+            return None
+        dims = tuple(shape[0] if ax == row_name else shape[1] for ax in stripped)
         tile_sides.append((jax.ShapeDtypeStruct(dims, side.dtype), stripped))
-        drop_axes.append(tuple(
-            i for i, ax in enumerate(stripped)
-            if ax not in (row_name, col_name) and blocks_of(ax) is None
-        ))
     try:
         prog = rime_hooks.program(
             hook, 1, tile_sides, tile_axes, jnp.dtype(in_dtype), (jnp.dtype(out_dtype),), tile=shape,
@@ -205,8 +198,7 @@ def local_hook(
     if units is None:
         return None
     row_unit, col_unit = units
-    logical = LogicalProgram(prog.text, prog.read, tuple(drop_axes), jnp.dtype(out_dtype), row_unit, col_unit)
-    return logical, row_unit, col_unit
+    return LogicalProgram(prog.text, prog.read, jnp.dtype(out_dtype), row_unit, col_unit), row_unit, col_unit
 
 
 _SUMMED_ROWS = -1
