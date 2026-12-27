@@ -1876,14 +1876,14 @@ def qkv_widths(config: Mapping[str, object]) -> tuple[int, int, int]:
     """The contiguous query, key and value row counts of a fused projection."""
     head_dim = _records.integer(config['head_dim'], 'head_dim')
     query = _records.integer(config['num_heads'], 'num_heads') * head_dim
-    key = _records.integer(config['num_kv_heads'], 'num_kv_heads') * head_dim
-    value = _records.integer(config['num_kv_heads'], 'num_kv_heads') * _records.integer(
+    key = kv_heads(config) * head_dim
+    value = kv_heads(config) * _records.integer(
         config.get('value_head_dim') or head_dim, 'value_head_dim')
     return query, key, value
 
 
-def _key_runs(config: Mapping[str, object]) -> int:
-    """A grouped qkv's runs: one a key head."""
+def kv_heads(config: Mapping[str, object]) -> int:
+    """A decoder record's key heads (`num_kv_heads`): a grouped qkv's runs, one a key head."""
     return _records.integer(config['num_kv_heads'], 'num_kv_heads')
 
 
@@ -1891,7 +1891,7 @@ def _key_run_widths(config: Mapping[str, object]) -> tuple[int, int, int]:
     """One run's query, key and value rows: its key head's group of query heads, then the key and
     value head."""
     head_dim = _records.integer(config['head_dim'], 'head_dim')
-    return (_records.integer(config['num_heads'], 'num_heads') // _key_runs(config) * head_dim, head_dim,
+    return (_records.integer(config['num_heads'], 'num_heads') // kv_heads(config) * head_dim, head_dim,
             _records.integer(config.get('value_head_dim') or head_dim, 'value_head_dim'))
 
 
@@ -1905,7 +1905,7 @@ def grouped_qkv(name: str, owner: Callable[[str, Mapping[str, object]], Mapping[
     of one key head, and MiMo-V2.6's fused qkv the run vLLM pre-shards it in
     (`_shard_fp8_qkv_proj`), a layer's runs its own geometry where `owner` gives one (`Packed.owner`)."""
     weight, bias = (Packed(f'{name}.{leaf}', tuple(f'.self_attn.{part}.{leaf}' for part in _QKV), 0,
-                           widths=_key_run_widths, chunks=_key_runs, owner=owner)
+                           widths=_key_run_widths, chunks=kv_heads, owner=owner)
                     for leaf in ('weight', 'bias'))
     return weight, bias
 

@@ -60,6 +60,7 @@ from dew.state import TrainState
 from dew.telemetry.instrumentation import compiled_memory
 from dew.telemetry.room import admission, available, spare_bytes, unclaimed
 from dew.training.live_buffers import UNPLACED, Fused, LiveInterval, assignment_of
+from dew.training.narrow import dict_keys
 
 if TYPE_CHECKING:
     from rime._rime import RematSpanDict
@@ -160,7 +161,7 @@ def gathered_layer_bytes(objective, variables: Variables, *,
 
     def leaf_dtype(path, leaf) -> jnp.dtype:
         if copies:
-            keys = tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
+            keys = dict_keys(path)
             if keys and keys[0] == "params" and (narrowed := copies.get(keys[1:])) is not None:
                 return jnp.dtype(narrowed)
         return jnp.dtype(leaf.dtype)
@@ -182,7 +183,8 @@ def gathered_layer_bytes(objective, variables: Variables, *,
                                   strict=True):
         names = [str(key.key) for key in path[1:] if isinstance(key, jax.tree_util.DictKey)]
         found = [index for index, name in enumerate(names) if group_layers(name) is not None]
-        if found and (mark.dtype == jnp.int8 or (mark.dtype == jnp.int32 and _keys(path) not in exchanged)):
+        if found and (mark.dtype == jnp.int8
+                      or (mark.dtype == jnp.int32 and dict_keys(path) not in exchanged)):
             layer = tuple(names[:found[-1] + 1])
             layers[layer] = layers.get(layer, 0) + math.prod(leaf.shape) * leaf.dtype.itemsize
     return max(layers.values(), default=None)
@@ -228,11 +230,6 @@ def _expert_dimension(axes: LogicalAxes) -> int | None:
     return stacked if len(axes) - stacked >= 2 and over_experts(axes[stacked:]) else None
 
 
-def _keys(path) -> tuple[str, ...]:
-    """A tree path's dictionary keys, its collection's first."""
-    return tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
-
-
 def exchanged_banks(objective, layers: Variables, mesh: Mesh | AbstractMesh) -> frozenset[tuple[str, ...]]:
     """The paths (`_keys`) of `layers`' banks, a tree as its networks read each layer (`stored_layers`), whose
     experts' rows a step exchanges on `mesh`: a parameter its modules declare an entry of each expert leads
@@ -244,7 +241,7 @@ def exchanged_banks(objective, layers: Variables, mesh: Mesh | AbstractMesh) -> 
     its stack's dimensions."""
     with objective.boxes():
         return frozenset(
-            _keys(path) for path, leaf in jax.tree_util.tree_flatten_with_path(layers)[0]
+            dict_keys(path) for path, leaf in jax.tree_util.tree_flatten_with_path(layers)[0]
             if leaf.ndim > 1 and over_experts(declared_axes(path, leaf.ndim) or ())
             and exchange_axes(declared_dispatch(path), leaf.shape[0], expert_axes(leaf.shape[0], mesh), mesh))
 
