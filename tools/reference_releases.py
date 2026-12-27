@@ -62,7 +62,6 @@ RELEASES: Mapping[str, Mapping[str, str]] = {
     "diffusers": {"diffusers": tested("diffusers")},
     # The pipelines diffusers 0.34.0 builds read transformers 4's text towers.
     "diffusers-pipelines": {"diffusers": tested("diffusers"), "transformers": "4.49.0"},
-    "diffusers-limits": {"diffusers": tested("diffusers"), "mpmath": "1.3.0"},
     "diffusers-0.40": {"diffusers": "0.40.0"},
     # The DC-AE fixture's first two variants (tools/diffusers_dc_ae_reference.py), as 0.34.0 recorded them.
     "diffusers-0.34": {"diffusers": "0.34.0"},
@@ -70,14 +69,9 @@ RELEASES: Mapping[str, Mapping[str, str]] = {
     # tower, the test extra's releases (diffusers_wan_reference).
     "diffusers-wan": {"diffusers": tested("diffusers"), "transformers": tested("transformers")},
     "rae": {"diffusers": "0.40.0", "transformers": "4.57.1"},
-    "gptqmodel": {"gptqmodel": "7.5.0"},
-    "trl": {"trl": "1.12.0"},
     # The suite's locked PEFT, which tests/test_lora_peft.py and tests/test_lora.py run in the test.
     "peft": {"peft": "0.21.2", "transformers": tested("transformers"), "torch": "2.14.0"},
     "verl": {"verl": "0.9.0"},
-    # verl at the revision its agentic tools require of their install (verl_interop_reference's REVISION).
-    "verl-agentic": {
-        "verl": "git+https://github.com/volcengine/verl@12ebe0cb4d300c58449fb6c675379e8700015c51"},
     # The serving engines Dew's serving bench runs in-process (tools/serving_vllm_engine.py,
     # tools/serving_sglang_engine.py), each in its own interpreter.
     "vllm": {"vllm": "0.30.0"},

@@ -183,19 +183,6 @@ def on_the_host():
     return jax.default_device(jax.devices("cpu")[0])
 
 
-@contextlib.contextmanager
-def on_a_v5e():
-    """A TPU v5e's abstract mesh and target, its modules lowered from the host's CPU: a TPU module's lowering
-    reads its default device's backend, which a tier's prepare's compile-only GPU is none of, and its
-    target, which that prepare assumes its node's GPU for."""
-    from jax.sharding import AbstractDevice, AbstractMesh
-
-    device = AbstractDevice(device_kind=targets.TARGETS["v5e"].device_kind, num_cores=1, platform="tpu")
-    with on_the_host(), generation.assumed("v5e"), jax.sharding.use_abstract_mesh(
-            AbstractMesh((1,), ("data",), abstract_device=device)):
-        yield
-
-
 def pulled_across_forms(fn, primals: tuple, cotangent) -> dict:
     """`fn`'s pullback of `cotangent` at `primals`, formed (`jax.vjp`) under each of the run's forms
     (`numerics.Numerics.forms`) and called under each, as a program calls a pullback wherever it holds it:

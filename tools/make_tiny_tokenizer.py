@@ -9,8 +9,7 @@ template TRL trains Qwen3 with (`chat_template.jinja`, copied from TRL 1.12
 `trl/chat_templates/qwen3_training.jinja`, Apache-2.0) and the eos token.
 Its BPE trainer sees the template's literal words and a few sentences of
 ordinary text, so the fixture conversation tokenizes into word pieces
-rather than bytes; characters outside that corpus read as `<unk>`, which
-the TRL parity fixture (tests/fixtures/rl/chat.npz) was written against.
+rather than bytes; characters outside that corpus read as `<unk>`.
 
 `tiny-tools` holds the ChatML template with tool-call ids
 (`tests/fixtures/tokenizers/tiny-tools/chat_template.jinja`) over a BPE

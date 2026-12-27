@@ -13,15 +13,6 @@ tests compare bit for bit: the beta tables, and each case's rates, sigmas and
 conditioning (`transform_inputs`, the model's integer thousandths) at 33
 times from 0 to 1, with the conditioning also at CONDITIONED random times.
 
-`python tools/flaxdiff_schedules_reference.py seeds OUTPUT.npz` records each
-site over the seeds check 1 declares (`record_case`): FlaxDiff's float32
-outputs and their float64 truth. The truth is FlaxDiff's own program run on
-the inputs widened where it computes in its inputs' dtype (the continuous
-cosine, the tangent grid), its weight's function 1 + sigma^2 / sigma_max^2 on
-that grid (FlaxDiff's expression for it cancels as sigma grows, in float64
-too), and the same formulas in float64 on FlaxDiff's own float64 betas where
-it fixes float32 (a beta table's rates and P2 weights).
-
 Cases:
 - `exp/default`: 1000 steps at the default beta_end and P2 weights;
 - `exp/clipped`: 8 steps, every beta clipped at a beta_end of 0.5, P2 weights
@@ -39,7 +30,6 @@ import sys
 import types
 from pathlib import Path
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 # Its neighbours by name whether it runs or a test imports it.
@@ -64,8 +54,6 @@ GENERAL = {"cosine_general/default": {}, "cosine_general/bounded": {"sigma_min":
            "cosine_general/steep": {"kappa": 2.0}}
 CONDITIONED = 4096
 """The random times each tangent grid's conditioning is also recorded at, drawn from seed 0."""
-ROWS = 64
-"""The times, or a beta table's steps, of one seed's draw."""
 
 
 def schedulers() -> dict[str, types.ModuleType]:
@@ -109,88 +97,5 @@ def main(destination: Path) -> None:
                                         "general": GENERAL})
 
 
-def time_draw(seed: int) -> dict[str, np.ndarray]:
-    """A seed's ROWS times, uniform on [0, 1)."""
-    return {"t": np.random.default_rng(seed).uniform(0, 1, ROWS).astype(np.float32)}
-
-
-def evaluated(evaluate):
-    """`evaluate(steps)`'s outputs at a draw's times as FlaxDiff computes them, and their float64
-    truth, the same program on the times widened."""
-    def outputs(inputs):
-        reference = jax.tree.map(np.asarray, evaluate(jnp.asarray(inputs["t"])))
-        with jax.enable_x64(new_val=True):
-            truth = jax.tree.map(np.asarray, evaluate(jnp.asarray(inputs["t"].astype(np.float64))))
-        return reference, truth
-
-    return outputs
-
-
-def table_site(module, arguments: dict):
-    """An exponential beta table's site: a draw of ROWS of its steps, FlaxDiff's float32 rates and P2
-    weights at them, and the float64 truth, its formulas on FlaxDiff's own float64 betas."""
-    scheduler = module.ExpNoiseScheduler(**arguments)
-    timesteps = arguments["timesteps"]
-    k, gamma = arguments.get("p2_loss_weight_k", 1), arguments.get("p2_loss_weight_gamma", 1)
-    bars = np.cumprod(1 - module.exp_beta_schedule(timesteps, 0.008, arguments.get("beta_end", 0.999)))
-    truth = {"sqrt_alpha_cumprod": np.sqrt(bars), "sqrt_one_minus_alpha_cumprod": np.sqrt(1 - bars),
-             "p2_loss_weights": (k + bars / (1 - bars)) ** -gamma}
-
-    def draw(seed):
-        # Every step of the table, as the table's comparison read it whole, and a seed's ROWS more.
-        drawn = np.random.default_rng(seed).integers(0, timesteps, ROWS)
-        return {"index": np.concatenate([np.arange(timesteps), drawn]).astype(np.int32)}
-
-    def evaluate(inputs):
-        index = inputs["index"]
-        return ({name: np.asarray(getattr(scheduler, name))[index] for name in truth},
-                {name: values[index] for name, values in truth.items()})
-
-    return draw, evaluate
-
-
-def seeds(destination: Path) -> None:
-    """Every site over the seeds check 1 declares (`record_case`), with its provenance."""
-    from recorded_references import provenance, record_case, save
-
-    modules = schedulers()
-    # tests/ is on the path once recorded_references is imported.
-    from diffusion_support import flaxdiff_times
-
-    arrays = {}
-    for case, arguments in EXP.items():
-        arrays.update(record_case(case, *table_site(modules["exp"], arguments)))
-    continuous = modules["cosine"].CosineContinuousNoiseScheduler()
-
-    def rates(steps):
-        alpha, sigma = continuous.get_rates(steps, shape=(-1,))
-        return {"alpha": alpha, "sigma": sigma, "weight": continuous.get_schedule_weights(steps, shape=(-1,))}
-
-    arrays.update(record_case("cosine_continuous", time_draw, evaluated(rates)))
-    for case, arguments in GENERAL.items():
-        general = modules["cosine"].CosineGeneralNoiseScheduler(**arguments)
-
-        def grid(inputs, general=general):
-            """FlaxDiff's float32 sigmas and weights at a draw's times, and their float64 truth: its grid
-            in float64, and its weight's function there, 1 + sigma^2 / sigma_max^2, without the
-            cancellation its own expression has (1 / (1 + (1 - sigma^2) / sigma^2) for sigma^2)."""
-            steps = jnp.asarray(inputs["t"])
-            reference = {"sigma": np.asarray(general.get_sigmas(steps)),
-                         "weight": np.asarray(general.get_schedule_weights(steps, shape=(-1,)))}
-            with jax.enable_x64(new_val=True):
-                sigma = np.asarray(general.get_sigmas(jnp.asarray(inputs["t"].astype(np.float64))))
-            return reference, {"sigma": sigma, "weight": 1 + sigma ** 2 / general.sigma_max ** 2}
-
-        # The evidence alone, over draws the test makes again (`flaxdiff_times`), as their outputs would
-        # take megabytes.
-        arrays.update(record_case(case, flaxdiff_times, grid, store_inputs=False, summary=True))
-    save(destination, {**arrays, "provenance": provenance(
-        REPO, COMMIT, "cpu", f"python tools/flaxdiff_schedules_reference.py seeds {destination}")},
-        reference=f"{REPO} {COMMIT}", license="MIT")
-
-
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "seeds":
-        seeds(Path(sys.argv[2]))
-    else:
-        main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]))
