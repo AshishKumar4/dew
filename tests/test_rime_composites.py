@@ -1300,19 +1300,24 @@ def _named_step(rows: int, depth: int, width: int, *, transposed: bool = True):
 
 
 @NATIVE_RIME
-@pytest.mark.parametrize(("rows", "width", "depth", "calls"), [
-    (1, 2080, 1024, {"gemm"}), (4, 2080, 1024, {"gemm"}), (64, 2080, 1024, {"gemm"}),
-    (64, 1024, 16384, {"splitk_gemv", "splitk_gemv_merge"}),
+@pytest.mark.parametrize(("rows", "width", "depth", "deterministic"), [
+    (1, 2080, 1024, False), (4, 2080, 1024, False), (64, 2080, 1024, False),
+    (64, 1024, 16384, False), (64, 1024, 16384, True),
 ])
-def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(rows, width, depth, calls):
-    """At width 2080 a GEMM beats both GEMVs once the merge is charged. A deep projection
-    amortizes a split and its FP32 merge. Check the emitted launches, storage and product together.
+def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
+        request, rows, width, depth, deterministic):
+    """A draw can split the depth inside a GEMM. When deterministic ops exclude its atomic
+    sum, the deep projection amortizes a separate GEMV and fixed-order merge. Check the
+    emitted launches, storage and product together.
     """
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
     from dew.nn import moe
     from dew.nn.kernels import gemm, generation
+
+    request.getfixturevalue("with_deterministic_ops" if deterministic else "without_deterministic_ops")
+    calls = {"splitk_gemv", "splitk_gemv_merge"} if deterministic else {"gemm"}
 
     def step(x, matrix):
         return gemm.gemm(x, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16)
