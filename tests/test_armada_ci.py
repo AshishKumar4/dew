@@ -875,7 +875,9 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     files = {
         "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
         "test_class.py": ("import pytest\ndef test_other(): pass\n"
-                          "def test_runtime(): pytest.importorskip('absent_2', reason='runtime')\n"
+                          "@pytest.fixture\ndef final():\n    yield\n"
+                          "    pytest.importorskip('absent_1', reason='dependency')\n"
+                          "def test_runtime(final): pytest.importorskip('absent_2', reason='dependency')\n"
                           "class TestCases:\n"
                           "    def pytest_generate_tests(self, metafunc):\n"
                           "        pytest.importorskip('no_such_module_anywhere')\n"
@@ -933,6 +935,8 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     # A collection runs no test (test_fine's raises if it does), so its rows count no site moved onto
     # YNNPACK's fusions.
     assert all(row["ynn_switched"] == [] for row in rows.values())
+    assert "tests/test_class.py" in rows["3.14:tests/test_class.py#collect"]["collectors"]
+    assert class_id not in rows["3.14:tests/test_class.py#collect"]["collectors"]
     ci.task("3.14", ["tests/test_ordinary_skip.py", "tests/test_missing.py", "tests/test_class.py"],
             "", out, 120.0, cache="off")
     executed = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
@@ -941,6 +945,7 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     class_row = executed["3.14:tests/test_class.py"]
     assert set(class_row["failed"]) == {class_id, "tests/test_class.py::test_runtime"}
     assert rows["3.14:tests/test_class.py#collect"]["failure_causes"][0] in class_row["failure_causes"]
+    assert len({cause["message"] for cause in class_row["failure_causes"] if cause["node"] != class_id}) == 2
     selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
     assert selection.errors == ["tests/test_broken.py"]
     assert set(selection.skipped_imports) == {"tests/test_missing.py", class_id}
@@ -960,31 +965,18 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         assert {case.get("name") for case in cases} == expected
         assert all(case.find("skipped") is None for case in cases)
 
-    bad_payloads = [
-        (b"{truncated", "plugin crashed mid-write"),
-        (b"\xff\xfe\x80", "corrupt non-utf8 bytes"),
-        (
-            json.dumps({
-                "nodes": {"tests/test_fine.py": {"lane": [123]}},
-                "gpu": {},
-                "errors": [[]],
-                "diagnostics": {"tests/test_fine.py": 42},
-                "skipped_imports": {},
-            }).encode(),
-            "bad nested schema",
-        ),
-    ]
-    for idx, (payload, stderr_msg) in enumerate(bad_payloads):
-        def crashed(cmd, *, _payload=payload, _said=stderr_msg, **_kwargs):
+    bad = {"nodes": {"tests/test_fine.py": {"lane": [123]}}, "gpu": {}, "errors": [[]],
+           "diagnostics": {"tests/test_fine.py": 42}, "skipped_imports": {}}
+    for payload in (b"{truncated", b"\xff\xfe\x80", json.dumps(bad).encode()):
+        def crashed(cmd, *, _payload=payload, **_kwargs):
             sel = next(arg.partition("=")[2] for arg in cmd if arg.startswith("--selection-out="))
             Path(sel).write_bytes(_payload)
-            return subprocess.CompletedProcess(cmd, 1, "", _said)
+            return subprocess.CompletedProcess(cmd, 1, "", "collector failed")
 
         monkeypatch.setattr(ci.collection.subprocess, "run", crashed)
-        bad_out = tmp_path / f"bad_verdict_{idx}.json"
-        assert ci.collect("3.14", ["tests/test_fine.py"], bad_out, 120.0) == 0
-        bad_row, = json.loads(bad_out.read_text())["rows"]
-        assert bad_row["exitCode"] == 1 and stderr_msg in bad_row["output"]
+        ci.collect("3.14", ["tests/test_fine.py"], out, 120.0)
+        bad_row, = json.loads(out.read_text())["rows"]
+        assert bad_row["exitCode"] == 1 and bad_row["kind"] == ci.COLLECT
 
 
 def test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named(

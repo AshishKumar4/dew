@@ -1621,7 +1621,10 @@ def collect(python: str, tests: list[str], out: Path, deadline: float) -> int:
     output = done.stdout + done.stderr
     errors: dict[str, str] = {}
     skipped: dict[str, dict[str, str]] = {}
+    collectors: dict[str, list[str]] = {}
     if isinstance(found, ci.collection.Selection):
+        for node in found.collectors:
+            collectors.setdefault(ci.grading.owning(node), []).append(node)
         for name in found.errors:
             if name in tests:
                 errors[name] = found.diagnostics.get(name, "")
@@ -1640,12 +1643,13 @@ def collect(python: str, tests: list[str], out: Path, deadline: float) -> int:
     # A collection runs no test, so it moved no site onto YNNPACK's fusions: counted, not unknown.
     rows = []
     for name in tests:
-        causes = ci.grading.import_causes(skipped.get(name, {}))
+        causes = ci.grading.import_causes(skipped.get(name, {}).items())
         if name in errors:
             causes.append({"node": name, "kind": "collect", "message": errors[name]})
         nodes = sorted({item["node"] for item in causes})
         rows.append({"name": ci.row(python, name, ci.COLLECT), "exitCode": int(bool(causes)),
                      "seconds": seconds, "output": "\n".join(item["message"] for item in causes),
+                     "collectors": collectors.get(name, []),
                      "ynn_switched": [], "cells": {},
                      **({**ci.grading.red_as(ci.COLLECT, nodes), "failure_causes": causes} if causes else {})})
     ci.running.write_verdict(out, rows)

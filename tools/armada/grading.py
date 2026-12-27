@@ -5,7 +5,7 @@ collection, its exit, and the task's deadline, what makes the row red and what t
 import json
 import traceback
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 STALE = "stale"
 """The kind of a row with no verdict of its tests: one its plan kept on a green record its task did not find
@@ -62,7 +62,7 @@ def import_skip(call) -> str | None:
     if (isinstance(error, pytest.skip.Exception)
             and any(frame.f_code is pytest.importorskip.__code__
                     for frame, _ in traceback.walk_tb(error.__traceback__))):
-        return f"SKIPPED on a missing import: {error}"
+        return f"{call.when}: {error}"
     return None
 
 
@@ -74,9 +74,9 @@ def red_as(kind: str, nodes: list[str]) -> dict:
     return {"kind": kind, "failed": nodes}
 
 
-def import_causes(skips: Mapping[str, str]) -> list[dict]:
+def import_causes(skips: Iterable[tuple[str, str]]) -> list[dict]:
     """The precise collector or test responsible for each dependency skip."""
-    return [{"node": node, "kind": "import", "message": reason} for node, reason in skips.items()]
+    return [{"node": node, "kind": "import", "message": reason} for node, reason in skips]
 
 
 def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], deselected: bool,
@@ -102,7 +102,7 @@ def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], d
 def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: Mapping[str, int],
            reported: bool, returncode: int | None, expired: float | None, running: str | None,
            started: bool = True, reached: str | None = None, first_selected: Sequence[str] | None = None,
-           import_skips: Mapping[str, str] | None = None
+           import_skips: Sequence[tuple[str, str]] = ()
            ) -> tuple[list[str], list[tuple[ET.Element, str, ET.Element]], dict]:
     """Test file `name`'s grade in its task (ci.py's `tested`): what makes its row red, its failed cases, and
     what turned it red (`red_as`). `own` contains the file's cases across all processes. Only the last
@@ -120,7 +120,7 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     failed = [(case, node.tag, node) for case in own for node in case if node.tag in ("failure", "error")]
     red = [f"{kind.upper()} {case.get('classname')}::{case.get('name')}: {node.get('message')}"
            for case, kind, node in failed]
-    skipped = import_causes(import_skips or {})
+    skipped = import_causes(import_skips)
     deselected = bool(counted) and counted["collected"] == counted["deselected"]
     # The executed log's visits name files: a test node's row is spent where its file's test was running.
     spent = expired is not None and (owning(name) == running or running is None)

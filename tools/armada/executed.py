@@ -48,7 +48,7 @@ collected: dict[str, int] = {}
 is 0."""
 deselected: dict[str, int] = {}
 """Each test file's tests the selection set aside, as pytest reports it (`pytest_deselected`)."""
-import_skips: dict[str, str] = {}
+import_skips: list[tuple[str, str]] = []
 SHARED_SCOPES = ("session", "package")
 """The fixture scopes whose making and ending serve every file after them: they run for every file."""
 
@@ -83,7 +83,7 @@ def pytest_make_collect_report(collector):
     try:
         report = yield
         if report.skipped and (reason := grading.import_skip(report.call)):
-            import_skips[report.nodeid] = reason
+            import_skips.append((report.nodeid, reason))
         return report
     finally:
         if module:
@@ -92,7 +92,7 @@ def pytest_make_collect_report(collector):
 
 def pytest_runtest_makereport(item, call):
     if reason := grading.import_skip(call):
-        import_skips[item.nodeid] = reason
+        import_skips.append((item.nodeid, reason))
 
 
 def pytest_collectreport(report):

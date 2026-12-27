@@ -648,7 +648,7 @@ class Processes:
     segments: int
     first_selected: list[str]
     first_elig: dict[str, Any] = dataclasses.field(default_factory=dict)
-    import_skips: dict[str, str] = dataclasses.field(default_factory=dict)
+    import_skips: set[tuple[str, str]] = dataclasses.field(default_factory=set)
 
 
 RECORDS = "DEW_RECORDS"
@@ -696,7 +696,7 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
     last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict] | None = None
     first_selected: list[str] = []
     first_elig: dict[str, Any] = {}
-    import_skips: dict[str, str] = {}
+    import_skips: set[tuple[str, str]] = set()
     captures = []
     recycles = 0
     opens: list[set[str] | None] = []
@@ -728,13 +728,13 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
             first_elig = (ci.read_json(elig_file) or {}).get("by_file", {})
         done, _ = ci.reported_cases(report)
-        if isinstance(provenance, dict):
-            import_skips.update(provenance)
+        if isinstance(provenance, list):
+            import_skips.update((node, reason) for node, reason in provenance)
         else:
             for case in done:
                 if case.find("skipped") is not None:
                     node = ci.grading.node_of(case) if case.get("classname") else ci.grading.file_of(case)
-                    import_skips[node] = f"{node} skipped without a collection record"
+                    import_skips.add((node, "skipped without a collection record"))
         stopped = recycled.read_text() if recycled.is_file() else None
         if (expired or stopped is None or returncode != ci.INTERRUPTED
                 or stopped not in {ci.grading.node_of(case) for case in done}):
@@ -850,8 +850,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                                                reported, returncode, deadline if expired else None,
                                                running, pid.is_file(), running,
                                                processes.first_selected if processes.segments > 1 else None,
-                                               {node: reason for node, reason in processes.import_skips.items()
-                                                if node == owner or ci.grading.holds(name, node)})
+                                               [(node, reason) for node, reason in processes.import_skips
+                                                if node == owner or ci.grading.holds(name, node)])
         unobserved, seconds = name not in shares, shares.get(name, 0.0)
         ran.append({"name": ci.row(python, name, group), "exitCode": 1 if red else 0, "seconds": seconds,
                     "output": "\n".join(red + ([dump[:12000]] if dump else [])
