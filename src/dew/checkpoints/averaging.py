@@ -160,15 +160,17 @@ def _held(leaf, sharding):
     if sharding is None:
         return _on_host(leaf)
     held = Held.of(leaf)
-    return Held(held.shape, {index: _on_host(block) for index, block in held.shards.items()})
+    shards = {index: _on_host(block) for index, block in held.shards.items()}
+    return dataclasses.replace(held, shards=shards, stored=_mean_dtype(held.stored))
 
 
 def _mean_of(mean, taken, count: int, directory: str, first: str):
     """The running mean `mean` with the `count`th run's `taken` (`_held`'s), block by block (`_taken`)."""
     if isinstance(mean, np.ndarray):
         return _taken(mean, taken, count, directory, first)
-    return type(mean)(mean.shape, {index: _taken(block, taken.shards[index], count, directory, first)
-                                   for index, block in mean.shards.items()})
+    shards = {index: _taken(block, taken.shards[index], count, directory, first)
+              for index, block in mean.shards.items()}
+    return dataclasses.replace(mean, shards=shards)
 
 
 def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
@@ -200,14 +202,16 @@ def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
     return thaw(tree), base, (directory, pinned, run.averaged(ema))
 
 
+def _mean_dtype(dtype: np.dtype) -> np.dtype:
+    """Accumulate real and imaginary components in fp32 even on a rank with no shards."""
+    if jnp.issubdtype(dtype, jnp.complexfloating):
+        return np.dtype(np.complex64)
+    return np.dtype(np.float32) if jnp.issubdtype(dtype, jnp.inexact) else dtype
+
+
 def _on_host(leaf) -> np.ndarray:
-    """`leaf` on the host, a floating one in fp32, bf16 and the float8 types among them, which
-    NumPy's own type hierarchy does not count as floating, and a complex one in complex64, both of its
-    components fp32."""
     value = np.asarray(leaf)
-    if jnp.issubdtype(value.dtype, jnp.complexfloating):
-        return value.astype(np.complex64)
-    return value.astype(np.float32) if jnp.issubdtype(value.dtype, jnp.inexact) else value
+    return value.astype(_mean_dtype(value.dtype), copy=False)
 
 
 def _taken(held: np.ndarray, leaf: np.ndarray, count: int, directory: str, first: str) -> np.ndarray:

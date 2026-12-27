@@ -28,10 +28,19 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew import _cache
 from dew.batch import FROZEN, Variables, unboxed
-from dew.distributed.regions import Region, held_where_placed, host_read, joined, on_every_host, regions
+from dew.distributed.regions import Region, host_read, joined, local_parts, local_source
 from dew.nn.kernels.options import program
 from dew.nn.protocols import GATHERED_COPY
-from dew.nn.sharding import boxed, boxed_axes, declared_axes, parameter_path, spec_partitions
+from dew.nn.sharding import (
+    boxed,
+    boxed_axes,
+    current_boxes,
+    declared_axes,
+    dense_entry,
+    looked_up,
+    parameter_path,
+    spec_partitions,
+)
 
 Names = tuple[str, ...]
 
@@ -53,10 +62,11 @@ class HeldRows:
     def of(cls, layout, mesh, shapes) -> HeldRows:
         """The draw's vocabulary extents, including a device-resident receiver's unpadded ones."""
         entries, ranks = [], []
-        with layout._declared(shapes):
+        # The model declares its logical rows even where no layout rule splits them.
+        with boxed({**current_boxes(), **boxed_axes(shapes)}):
             for path, leaf in jax.tree_util.tree_flatten_with_path(shapes)[0]:
                 axes = declared_axes(path, len(np.shape(leaf))) or ()
-                if "vocab" not in axes:
+                if "vocab" not in axes or not looked_up(path, leaf.ndim):
                     continue
                 held = layout.held_shape(mesh, path, np.shape(leaf))
                 for axis, name in enumerate(axes):
@@ -68,7 +78,9 @@ class HeldRows:
     @classmethod
     def placed(cls, held: Variables, draw: Callable[[], Variables]) -> HeldRows:
         """A served tree's host tables by their complete paths. Device-only trees need no draw."""
+        from dew.nn.dense import QUANTIZATION
         from dew.nn.host_memory import on_host
+        from dew.quantization import bank_axes
 
         hosted = [(path, leaf.shape)
                   for path, leaf in jax.tree_util.tree_flatten_with_path(held)[0]
@@ -79,7 +91,7 @@ class HeldRows:
         own = {tuple(parameter_path(path)): np.shape(leaf)
                for path, leaf in jax.tree_util.tree_flatten_with_path(unboxed(drawn))[0]}
         entries = []
-        with boxed(boxed_axes(drawn)):
+        with boxed(bank_axes(boxed_axes(drawn), held)):
             for path, shape in hosted:
                 names = tuple(parameter_path(path))
                 # A policy can serve a frozen base merged into params, or keep it
@@ -87,9 +99,12 @@ class HeldRows:
                 source = names
                 if names not in own and names[:1] in (("params",), (FROZEN,)):
                     source = (FROZEN if names[0] == "params" else "params", *names[1:])
-                original = own.get(source, ())
-                if len(original) == len(shape):
-                    keys = tuple(jax.tree_util.DictKey(name) for name in source)
+                # A coded table's fields have the dense parameter's row dimensions.
+                # Its last dimension is a feature or scale, never a vocabulary.
+                original = (dense_entry(own.get, source[1:-1]) if source[:1] == (QUANTIZATION,)
+                            else own.get(source))
+                keys = path if source == names else tuple(jax.tree_util.DictKey(name) for name in source)
+                if original is not None and len(original) == len(shape) and looked_up(keys, len(shape)):
                     entries.extend((names, axis, original[axis], shape[axis])
                                    for axis, name in enumerate(declared_axes(keys, len(shape)) or ())
                                    if name == "vocab")
@@ -317,21 +332,23 @@ def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None):
     made of the parts of `leaf` it holds, cast, and zeros past them (`jax.make_array_from_callback`): a
     host array's as it is, and an array's (one in host memory, whose slice in a program a GPU computes in
     device memory, or on other devices) read off its own shards that reach it alone (`regions.joined`), so
-    no host holds the table whole on the way; an array of which some process's devices hold less than its
-    shards read gathered first (`_parts`, `regions.held_where_placed`), as a server's move of its weights
-    between meshes gathers them (row 19597)."""
+    no host holds the table whole on the way. The processes exchange only the regions missing from their
+    destination shards (`regions.local_parts`)."""
     dtype = np.dtype(leaf.dtype if dtype is None else dtype)
     if isinstance(leaf, Tracer):
         return _padded(leaf, shape, dtype)
     if sharding is None:
         return program(_padded, static_argnums=(1, 2))(leaf, shape, dtype)
+    local = isinstance(leaf, jax.Array) and local_source(leaf)
     if (isinstance(leaf, jax.Array) and sharding.memory_kind != "pinned_host"
-            and leaf.sharding.memory_kind in (None, "device") and not (
-                leaf.committed and leaf.sharding.device_set != sharding.device_set)):
+            and leaf.sharding.memory_kind in (None, "device")
+            and (leaf.sharding.device_set == sharding.device_set or (
+                not leaf.committed and sharding.is_fully_addressable))):
         return program(_padded, static_argnums=(1, 2), out_shardings=sharding)(leaf, shape, dtype)
-    parts = _parts(leaf, sharding, shape)
+    parts = (local_parts(leaf, sharding, shape, local=local, phase="resizing a host table")
+             if isinstance(leaf, jax.Array) else {tuple((0, n) for n in np.shape(leaf)): np.asarray(leaf)})
     return jax.make_array_from_callback(
-        shape, sharding, lambda index: joined(parts, _bounds(index, shape), dtype))
+        shape, sharding, lambda index: joined(parts, _bounds(index, shape), dtype), dtype=dtype)
 
 
 def _padded(leaf: jax.Array, shape: tuple[int, ...], dtype: np.dtype) -> jax.Array:
@@ -340,25 +357,6 @@ def _padded(leaf: jax.Array, shape: tuple[int, ...], dtype: np.dtype) -> jax.Arr
     cut = tuple(slice(0, min(own, held)) for own, held in zip(leaf.shape, shape, strict=True))
     widths = [(0, held - part.stop) for part, held in zip(cut, shape, strict=True)]
     return jnp.pad(leaf[cut], widths).astype(dtype)
-
-
-def _parts(leaf, sharding, shape: tuple[int, ...]) -> dict[Region, jax.Array | np.ndarray]:
-    """The parts `leaf` is read from for its shards of `shape` placed by `sharding` (`padded_leaf`), each by
-    its region: an array's distinct shards on this process's devices where every process's hold all its
-    shards read (`held_where_placed`); one gathered to every process's host first otherwise
-    (`on_every_host`, every process calling it, as each reads the leaf in the same order); a host array
-    whole."""
-    whole = tuple((0, extent) for extent in np.shape(leaf))
-    if not isinstance(leaf, jax.Array):
-        return {whole: np.asarray(leaf)}
-    if not (leaf.is_fully_addressable or held_where_placed(leaf.sharding, leaf.shape, sharding, shape)):
-        (gathered,) = on_every_host([leaf], phase="a table read whole")
-        return {whole: gathered}
-    lies = regions(leaf.sharding, leaf.shape)
-    parts: dict[Region, jax.Array | np.ndarray] = {}
-    for shard in leaf.addressable_shards:
-        parts.setdefault(lies[shard.device], shard.data)
-    return parts
 
 
 def _bounds(index: tuple[slice, ...] | None, shape: tuple[int, ...]) -> Region:
