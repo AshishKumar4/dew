@@ -109,23 +109,25 @@ def test_attention_benchmark_filters_vendor_support(with_deterministic_ops, monk
 
     # The benchmark must identify the arm it actually ran, even when its first choice cannot serve.
     import jax
+    import numpy as np
 
     unavailable: set[str] = set()
     measured: list[str] = []
+    tags = ("rime", "flash", "cudnn")
 
     def kernel(name):
         return SimpleNamespace(refused=lambda facts, forced: "unavailable" if name in unavailable else None)
 
     def samples(call, *, warmup, repeats):
         if repeats:
-            measured.append(call())
+            measured.append(tags[int(call())])
         return [0.001] * repeats
 
     # Use the production G4 shapes for selection without allocating or timing their tensors on CPU.
     monkeypatch.setattr(tool, "ATTENTION", SimpleNamespace(kernel=kernel))
-    monkeypatch.setattr(jax.random, "normal", lambda key, shape, dtype: jax.ShapeDtypeStruct(shape, dtype))
-    monkeypatch.setattr(tool, "attention_fn", lambda name, *args, **kw: lambda: name)
-    monkeypatch.setattr(tool, "_selected", lambda name, fn, *args: (fn, fn()))
+    monkeypatch.setattr(jax.random, "normal",
+                        lambda key, shape, dtype: np.broadcast_to(np.array(0, dtype), shape))
+    monkeypatch.setattr(tool, "attention_fn", lambda name, *args, **kw: lambda q, k, v: tags.index(name))
     monkeypatch.setattr(tool, "samples", samples)
     with generation.assumed(generation.gpu_target("g4")):
         for width, winner in ((128, "cudnn"), (256, "flash"), (256, "cudnn")):

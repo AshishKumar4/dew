@@ -123,7 +123,8 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     # A file whose cases say it is red whole already (a failed case, a skip on a missing import) keeps it.
     partial = (expired is not None and not spent and bool(own) and not failed and not skipped
                and (selected is None or reported_tests < selected))
-    unstarted = expired is None and not started and not reported and returncode != 0 and not (failed or skipped)
+    unstarted = (expired is None and not started and not reported and returncode != 0
+                 and not (failed or skipped))
     exited = [] if (expired is not None and not spent) or unstarted else \
         exit_red(returncode, cases, own, deselected, name, reached)
     unaccounted = ([] if exited or unreached or unstarted or (reported and (own or deselected))
