@@ -63,7 +63,7 @@ from .linear import (
     sequence_split,
 )
 from .mixer_base import MixerBase, MixerContext
-from .precision import at_least_fp32, float32_dot_general
+from .precision import at_least_fp32, float32_dot_general, widened
 from .residuals import DELTA_RULE_RESIDUALS
 from .sharding import LogicalAxes
 
@@ -189,7 +189,7 @@ class KimiDeltaAttention(nn.Module):
         from zeros (`recurrence.gated`)."""
         B, S, _ = x.shape
         gate = self.f_b_proj(self.f_a_proj(x))
-        gate = gate.astype(at_least_fp32(gate.dtype)).reshape(B, S, self.num_heads, self.head_dim)
+        gate = widened(gate).reshape(B, S, self.num_heads, self.head_dim)
         bias = jnp.reshape(self.dt_bias, (self.num_heads, self.head_dim))
         decay, _ = recurrence.gated(self._gates, gate, self.A_log[:, None], bias, None, valid)
         return decay

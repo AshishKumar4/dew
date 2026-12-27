@@ -37,7 +37,6 @@ from dew._records import finite
 from dew.batch import COORDINATES_FIELD, Variables
 from dew.diffusion.block import CanvasGeneration, refuse_ill_formed, through_eos
 from dew.diffusion.process import Conditioning
-from dew.diffusion.schedules import common
 from dew.interop.weights import decoding_storage
 from dew.layout import (
     TOKEN_LAYOUT_FIELDS,
@@ -60,6 +59,7 @@ from dew.nn.inputs import (
     unruled_fields,
 )
 from dew.nn.kernels.options import program
+from dew.nn.precision import widened
 from dew.nn.protocols import ShiftsLogits, TokenModel, forward_method
 from dew.nn.sharding import explicit_spec
 from dew.sampling.decoding import top_k_kept
@@ -105,10 +105,10 @@ class LogLinear(MaskingSchedule):
     eps: float = 1e-3
 
     def masked_fraction(self, t):
-        return (1 - self.eps) * common.times(t)
+        return (1 - self.eps) * widened(t)
 
     def alpha_prime(self, t):
-        return jnp.full_like(common.times(t), -(1 - self.eps))
+        return jnp.full_like(widened(t), -(1 - self.eps))
 
 
 @dataclass(frozen=True)
@@ -157,7 +157,7 @@ class DiscreteProcess:
         The weight is exactly zero at t = 0. Nothing is masked there, so no
         token contributes, and the quotient itself is undefined.
         """
-        t = common.times(t)
+        t = widened(t)
         return jnp.where(t > 0, -self.schedule.alpha_prime(t) / self.schedule.masked_fraction(t), 0.0)
 
     def times(self, steps: int) -> jax.Array:

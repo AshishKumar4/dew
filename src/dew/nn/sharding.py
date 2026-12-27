@@ -909,9 +909,9 @@ def widened_whole(weight: jax.Array | None) -> jax.Array | None:
     shards in fp32, the widening's transpose rounding their total once to the weight's own dtype, where a
     narrow weight's partials each rounded before they added (a bf16 conv's taps and bias, a norm's scale).
     The kernels in the map widen their loads of it as they would; None stays None."""
-    from dew.nn.precision import at_least_fp32  # it imports this module
+    from dew.nn.precision import widened  # it imports this module
 
-    return None if weight is None else weight.astype(at_least_fp32(weight.dtype))
+    return None if weight is None else widened(weight)
 
 
 def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Sequence[jax.Array | None],

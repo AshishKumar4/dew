@@ -72,7 +72,7 @@ from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.grouped_rows import gather_rows, rows_permuted
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import widened
 from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.residuals import offered_p
 from dew.nn.sharding import computed_from
@@ -1357,7 +1357,7 @@ def _scalars_lifted(staged, values, acc) -> tuple:
 def _widened(value: jax.Array) -> jax.Array:
     """A lifted scalar's value as its vector holds it (`_scalars_lifted`): a float at least fp32, exactly, so
     the cotangents of its columns sum wide before the one rounding to its dtype; any other as it is."""
-    return value.astype(at_least_fp32(value.dtype)) if jnp.issubdtype(value.dtype, jnp.floating) else value
+    return widened(value) if jnp.issubdtype(value.dtype, jnp.floating) else value
 
 
 def _lifts(program, scalars: frozenset, width: int) -> tuple[tuple, tuple] | None:

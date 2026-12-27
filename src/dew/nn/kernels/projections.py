@@ -46,7 +46,7 @@ from dew.nn.kernels.gemm import (
 from dew.nn.kernels.grouped_rows import as_given, as_groups
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
-from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand
+from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand, widened
 from dew.nn.residuals import GATHERED_WEIGHTS, RETAINED, Residual, keeps_gathered, offer
 from dew.nn.sharding import (
     auto_part,
@@ -210,7 +210,7 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
     # The whole matrix's tensor scale alone (`NvFp4Block.quantized`'s, of its largest magnitude), no
     # quantization of it.
     matrix = reductions_dropped(sums_taken(matrix))
-    largest = jnp.max(jnp.abs(matrix.astype(at_least_fp32(matrix.dtype))))
+    largest = jnp.max(jnp.abs(widened(matrix)))
     return columns(matrix), {"weight_scale": jax.lax.stop_gradient(bits.nvfp4_tensor_scale(largest))}
 
 
@@ -1694,7 +1694,7 @@ def _whole_scale(values: jax.Array, given: jax.Array | None, split: tuple[str, .
     split the rows the whole tensor's own (`bits.nvfp4_own_scale`); None, the share's own, elsewhere."""
     if given is not None or not split:
         return given
-    return jax.lax.stop_gradient(bits.nvfp4_own_scale(values.astype(at_least_fp32(values.dtype)), split))
+    return jax.lax.stop_gradient(bits.nvfp4_own_scale(widened(values), split))
 
 
 def _span_edges(spans: Sequence[int]) -> list[tuple[int, int]]:
@@ -2278,7 +2278,7 @@ def bias_epilogue(bias: jax.Array, width: int, out_dtype, *, rounded_once: bool 
     and for an output of a dtype no epilogue adds in."""
     if not _column_bias(bias, width):
         return None
-    return _column_hook(bias.astype(at_least_fp32(bias.dtype)), out_dtype, rounded_once=rounded_once)
+    return _column_hook(widened(bias), out_dtype, rounded_once=rounded_once)
 
 
 def bias_hook(lhs: jax.Array, rhs: jax.Array, bias: jax.Array | None, out_dtype, precision: PrecisionLike, *,

@@ -31,6 +31,7 @@ from ..precision import (
     head_product,
     rounds_to_bf16,
     scaled_logits,
+    widened,
 )
 from ..protocols import COPIES, BoundedNorm, OutputTable, Projection, QuantizesInputs
 from ..sharding import LogicalAxes, declared
@@ -167,7 +168,7 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
         logits = head.dot_general(states, kernel, (((states.ndim - 1,), (0,)), ((), ())),
                                   precision=head.precision)
     # The head's own dtype stands for the compute's where the model states none (a float64 truth's).
-    computed, logits = logits.dtype, logits.astype(at_least_fp32(logits.dtype))
+    computed, logits = logits.dtype, widened(logits)
     return scaled_logits(logits, _scored(token_gains(decoder), width),
                          _scored(decoder.head_bias_value if decoder.head_bias else None, width)), computed
 

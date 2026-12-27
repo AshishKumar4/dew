@@ -64,6 +64,7 @@ from dew._rime import cost, op_work as _rime_op_work, terms
 from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag, iter_subterms
 from dew.algebra import engine, extract
 from dew.algebra.forms import Program, Refused, aval
+from dew.nn.precision import widened
 from dew.telemetry import derivations
 
 _MINUS_ONE = Token.scalar(Token.literal(-1.0))
@@ -431,10 +432,9 @@ def _laid(operand: Token, before: tuple, after: tuple, dimensions) -> Token | No
 
 
 def _token_power(power: Callable, exponent):
-    from dew.nn.precision import at_least_fp32
 
     factor = power(exponent)
-    return factor.astype(at_least_fp32(factor.dtype))
+    return widened(factor)
 
 
 _APPLIED: tuple[tuple[Callable, Callable], ...] = (

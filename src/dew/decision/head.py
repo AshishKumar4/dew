@@ -47,6 +47,7 @@ from dew.nn.precision import (
     exact_float32,
     scaled_logits,
     span_means,
+    widened,
 )
 from dew.nn.scatter import DROPPED, gather_positions
 from dew.registry import Record, component, from_record, import_path, record_fields
@@ -249,7 +250,7 @@ class DecisionHead(_TypedHead):
         marked = gather_positions(x, inputs.markers.reshape(batch, count * width))
         hidden = gelu_exact_torch(self.scorer_hidden(self.scorer_norm(marked)))
         scores = self.scorer_out(hidden)[..., 0].reshape(batch, count, width)
-        return scores.astype(at_least_fp32(scores.dtype))
+        return widened(scores)
 
 
 # The type embedding's rows: noul 0, choice 1, score 2, read through KINDS' order,
@@ -524,7 +525,7 @@ class JointSchemaHead(_TypedHead):
         residual = self.scorer_out(gelu_exact_torch(self.scorer_hidden(features)))[..., 0]
         joint = jnp.exp(jnp.minimum(self.joint_logit_scale, math.log(100.0))) * joint_cosine + residual
         scores = prior + logistic(self.residual_gate) * joint
-        return _laid_back(scores.astype(at_least_fp32(scores.dtype)), inputs)
+        return _laid_back(widened(scores), inputs)
 
 
 def row_ends(inputs: DecisionInputs) -> jax.Array:
@@ -745,7 +746,7 @@ class SlotReadout(_TypedHead):
         lines = states if spanned is None else spanned.astype(states.dtype)
         # Pooled in at least fp32, each product in the readout's compute dtype under the run's precision,
         # summed in at least fp32 (row 12919).
-        pooled = span_means(lines.astype(at_least_fp32(lines.dtype)), inputs.option_spans[:, :, :real])
+        pooled = span_means(widened(lines), inputs.option_spans[:, :, :real])
         compute = _compute(states.dtype, self.dtype)
         score = computed_einsum("bqd,kd->bqk", answers, slots[:real], dtype=compute)
         query = computed_einsum("bqd,hd->bqh", answers, q, dtype=compute)
