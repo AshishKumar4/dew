@@ -988,6 +988,24 @@ def rebased_config(config: Mapping[str, object], before: nn.Module, after: nn.Mo
     return merged
 
 
+def unwritten_products(variables: Mapping[str, object]) -> Unwritable | None:
+    """Whether a stored projection changes more than its matrix.
+    BitNet's ternary product also quantizes each input token to int8.
+    A dense family tensor cannot carry that operation.
+    """
+    from flax.traverse_util import flatten_dict
+
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels.formats import TernaryWeights
+
+    packed = variables.get(QUANTIZATION)
+    if isinstance(packed, Mapping):
+        for path, value in flatten_dict(dict(packed)).items():
+            if isinstance(value, TernaryWeights):
+                return Unwritable(f"{'/'.join(path)} uses a ternary product with per-token int8 inputs")
+    return None
+
+
 def source_layout(model: nn.Module) -> SourceLayout | Unwritable:
     """The layout `model` is written in as its family's release, or what it cannot write (`Unwritable`):
     the one answer every writer asks (a run's export, a bundle's save, a decision's release). A decoder's

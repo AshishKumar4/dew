@@ -602,9 +602,13 @@ class RunModel:
     @functools.cached_property
     def layout(self) -> SourceLayout | Unwritable:
         """What its family's release writes it in, or why none does (`dew.interop.layouts.source_layout`)."""
-        from dew.interop.layouts import source_layout
+        from dew.interop.layouts import Unwritable, source_layout, unwritten_products
 
-        return source_layout(self.model)
+        layout = source_layout(self.model)
+        if isinstance(layout, Unwritable):
+            return layout
+        reason = unwritten_products(self.run.stored(ema=None))
+        return layout if reason is None else reason
 
     @functools.cached_property
     def bundle(self) -> RecordedBundle:
