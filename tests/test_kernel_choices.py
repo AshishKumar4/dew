@@ -703,11 +703,11 @@ def f3_lhs(p, w, sizes):
         y = gemm.gemm(gp, w, group_sizes=sizes, out_dtype=jnp.bfloat16)
     return jnp.sum(y.astype(jnp.float32))
 def f4_vmap(p_bat, q):
+    gp = sharding.gathered_over(p_bat, PartitionSpec(None, "fsdp", None), "fsdp")
     def one(p):
-        gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
         with kernels.use(grouped_matmul="xla"):
-            return gemm.gemm(gp, q, out_dtype=jnp.bfloat16)
-    return jnp.sum(jax.vmap(one)(p_bat).astype(jnp.float32))
+            return gemm.gemm(p, q, out_dtype=jnp.bfloat16)
+    return jnp.sum(jax.vmap(one)(gp).astype(jnp.float32))
 r1 = jax.grad(lambda p, q0, q1: jnp.sum(
     p.astype(jnp.float32) @ q0.astype(jnp.float32) + p.astype(jnp.float32) @ q1.astype(jnp.float32)),
     (0, 1, 2))(a2, b2, c2)
