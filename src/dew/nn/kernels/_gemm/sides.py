@@ -170,11 +170,11 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
     if fn is None or isinstance(fn, Parted | Formed | Residualized):
         return fn, arrays, axes_of
     if isinstance(fn, ColumnLocal):
-        inner, field = fn.hook, "hook"
+        inner = fn.hook
     elif isinstance(fn, StatedEpilogue | StatedPrologue):
-        inner, field = fn.fn, "fn"
+        inner = fn.fn
     else:
-        inner, field = fn, None
+        inner = fn
     if not rime_hooks.has_dynamic_capture(inner):
         return fn, arrays, axes_of
     in_avals = [jax.ShapeDtypeStruct(tile_shape, jnp.dtype(tile_dtype))] * lanes
@@ -189,7 +189,12 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
         target_shape, side_axes = layout
         extra_arrays.append(operand if operand.shape == target_shape else operand.reshape(target_shape))
         extra_axes.append(side_axes)
-    wrapped = lifted.fn if field is None else dataclasses.replace(fn, **{field: lifted.fn})
+    if isinstance(fn, ColumnLocal):
+        wrapped: Callable = dataclasses.replace(fn, hook=lifted.fn)
+    elif isinstance(fn, StatedEpilogue | StatedPrologue):
+        wrapped = dataclasses.replace(fn, fn=lifted.fn)
+    else:
+        wrapped = lifted.fn
     return wrapped, (*arrays, *extra_arrays), (*axes_of, *extra_axes)
 
 

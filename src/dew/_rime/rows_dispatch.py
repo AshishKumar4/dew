@@ -10,7 +10,6 @@ from typing import NamedTuple, NotRequired, Protocol
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import rime as _rime
 from jax.typing import DTypeLike
 from typing_extensions import TypedDict

@@ -12,7 +12,9 @@ route is chosen."""
 
 import dataclasses
 import functools
+import inspect
 import math
+import types
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -21,8 +23,7 @@ import jax.extend.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 import rime as _rime
-from jax.core import Tracer as _Tracer
-from jax.core import eval_jaxpr as _eval_jaxpr
+from jax.core import Tracer as _Tracer, eval_jaxpr as _eval_jaxpr
 
 TILE = (2, 3)
 """The extent a hook's tile is traced at: any extent of two or more along each axis traces the same program.
@@ -187,11 +188,11 @@ def is_dynamic_capture(const) -> bool:
             or (isinstance(const, np.ndarray) and const.ndim > 0))
 
 
-def has_dynamic_capture(obj) -> bool:
-    """Fast recursive check for any dynamic/device/non-scalar array captured by `obj` (closures,
-    defaults, partials, or callable attributes), avoiding tracing hooks that capture none."""
+def has_dynamic_capture(target) -> bool:
+    """Fast recursive check for any dynamic/device/non-scalar array captured by `target` (closures,
+    defaults, partials, methods, or callable instances), avoiding tracing hooks that capture none."""
     seen: set[int] = set()
-    stack: list[object] = [obj]
+    stack: list[object] = [target]
     while stack:
         cur = stack.pop()
         if cur is None or isinstance(cur, bool | int | float | str | bytes | type):
@@ -207,32 +208,25 @@ def has_dynamic_capture(obj) -> bool:
             stack.extend(cur.args)
             if cur.keywords:
                 stack.extend(cur.keywords.values())
-            continue
-        if isinstance(cur, tuple | list | set | frozenset):
+        elif isinstance(cur, types.FunctionType):
+            stack.extend(inspect.getclosurevars(cur).nonlocals.values())
+            if cur.__defaults__:
+                stack.extend(cur.__defaults__)
+            if cur.__kwdefaults__:
+                stack.extend(cur.__kwdefaults__.values())
+        elif isinstance(cur, types.MethodType):
+            stack.append(cur.__func__)
+            stack.append(cur.__self__)
+        elif isinstance(cur, tuple | list | set | frozenset):
             stack.extend(cur)
-            continue
-        if isinstance(cur, dict):
+        elif isinstance(cur, dict):
             stack.extend(cur.values())
-            continue
-        closure = getattr(cur, "__closure__", None)
-        if closure:
-            for cell in closure:
-                try:
-                    stack.append(cell.cell_contents)
-                except ValueError:
-                    pass
-        defaults = getattr(cur, "__defaults__", None)
-        if defaults:
-            stack.extend(defaults)
-        kwdefaults = getattr(cur, "__kwdefaults__", None)
-        if kwdefaults:
-            stack.extend(kwdefaults.values())
-        bound_self = getattr(cur, "__self__", None)
-        if bound_self is not None:
-            stack.append(bound_self)
-        obj_dict = getattr(cur, "__dict__", None)
-        if isinstance(obj_dict, dict):
-            stack.extend(obj_dict.values())
+        elif dataclasses.is_dataclass(cur):
+            for field in dataclasses.fields(cur):
+                stack.append(getattr(cur, field.name))
+        elif (callable(cur) and not isinstance(cur, types.BuiltinFunctionType)
+              and any("__dict__" in base.__dict__ for base in type(cur).__mro__)):
+            stack.extend(vars(cur).values())
     return False
 
 
@@ -253,6 +247,9 @@ def static_const_key(consts: Sequence) -> tuple[tuple[tuple[str, object], ...] |
     return tuple(key), None
 
 
+_Structure = tuple[jax.tree_util.PyTreeDef]
+
+
 @dataclasses.dataclass(frozen=True)
 class _LiftedCall:
     """Closure-free callable replaying a traced hook whose dynamic captures were lifted into trailing
@@ -261,17 +258,17 @@ class _LiftedCall:
     jaxpr: jax_core.Jaxpr
     static_consts: tuple
     captured_slots: tuple[tuple[int, tuple[int, ...]], ...]
-    out_tree: jax.tree_util.PyTreeDef
+    out_tree: _Structure
 
     def __call__(self, *args):
         n_cap = len(self.captured_slots)
         base = args[:-n_cap]
         lifted = args[-n_cap:]
         consts = list(self.static_consts)
-        for (slot, orig_shape), arr in zip(self.captured_slots, lifted, strict=True):
-            consts[slot] = arr if arr.shape == orig_shape else arr.reshape(orig_shape)
+        for (slot, orig_shape), operand in zip(self.captured_slots, lifted, strict=True):
+            consts[slot] = operand if operand.shape == orig_shape else operand.reshape(orig_shape)
         flat_out = _eval_jaxpr(self.jaxpr, consts, *jax.tree.leaves(base))
-        return jax.tree.unflatten(self.out_tree, flat_out)
+        return jax.tree.unflatten(self.out_tree[0], flat_out)
 
 
 class Lifted(NamedTuple):
@@ -348,12 +345,10 @@ def lift_captures(
     extra_jvp_dyn = bool(jvp_dyn) and any(id(c) not in primal_ids for c in jvp_dyn)
     if not extra_jvp_dyn:
         static_list = list(closed.consts)
-        captured_slots = tuple(
-            (i, tuple(c.shape) if hasattr(c, "shape") else ()) for i, c in primal_slots
-        )
+        captured_slots = tuple((i, tuple(c.shape)) for i, c in primal_slots)
         for i, _ in primal_slots:
             static_list[i] = None
-        lifted_fn = _LiftedCall(closed.jaxpr, tuple(static_list), captured_slots, out_tree)
+        lifted_fn = _LiftedCall(closed.jaxpr, tuple(static_list), captured_slots, (out_tree,))
         return Lifted(lifted_fn, tuple(c for _, c in primal_slots), layouts, ())
 
     assert jvp_closed is not None
