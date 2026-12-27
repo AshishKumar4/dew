@@ -309,6 +309,9 @@ def _linear_steps(query, key, value, g, beta, state, starts, chunks, forks, entr
 
     form = recurrence.staged_update(hooks, "f32", "f32", dk, active=False, last=True, outputs=True)
 
+    # Keep only the selected memory. A checkpoint around the table update itself
+    # would save a complete copy of all the slots for every chunk.
+    @jax.checkpoint
     def advance(memory, streams):
         q, k, v, log, write = streams
         call = recurrence.Step(memory, query=q, key=k, value=v, log_decay=log, beta=write)
@@ -316,34 +319,19 @@ def _linear_steps(query, key, value, g, beta, state, starts, chunks, forks, entr
         return final, output
 
     streams = (query, key, value, g, beta)
-    initial = (state if state is not None and forks is None else jnp.zeros(shape, jnp.float32))
-    initial = varying_like(initial, *streams)
+    initial = state if state is not None and forks is None else jnp.zeros(shape, jnp.float32)
     if forks is None:
+        initial = varying_like(initial, *streams)
         count = -(-length // chunked.CHUNK)
 
         def blocks(x):
             padded = zero_padded(x.astype(jnp.float32), 1, count * chunked.CHUNK)
             return padded.reshape(batch, count, chunked.CHUNK, *x.shape[2:]).swapaxes(0, 1)
 
-        final, output = jax.lax.scan(jax.checkpoint(advance), initial, jax.tree.map(blocks, streams))
+        final, output = jax.lax.scan(advance, initial, jax.tree.map(blocks, streams))
         return output.swapaxes(0, 1).reshape(batch, -1, heads, dv)[:, :length], final
 
-    at, valid, _ = chunked._laid(chunks, length)
-    tokens = jax.tree.map(lambda x: chunked._chunked(x, at, valid), streams)
-    loaded, saved, docs = chunked._forks(forks, batch, chunks.shape[1])
-    rows = jax.tree.map(lambda x: x.swapaxes(0, 1), (tokens, valid[..., 0], loaded, saved, docs, turns))
-    stored = varying_like(jnp.zeros((batch, held, *shape[1:]), jnp.float32), initial)
-
-    def step(carry, row):
-        memory, stored = carry
-        streams, some, load, store, document, frame = row
-        memory = chunked.enter_slot(memory, stored, state, entries, some, load, document, frame)
-        after, output = advance(memory, streams)
-        return (after, chunked.leave_slot(stored, after, some, store)), output
-
-    (final, stored), output = jax.lax.scan(jax.checkpoint(step), (initial, stored), rows)
-    tokens = chunked._tokened(output.swapaxes(0, 1), at, valid, length, jnp.float32)
-    return tokens, stored if leaves else final
+    return chunked.walk_slots(advance, streams, initial, chunks, forks, state, entries, turns, held, leaves)
 
 
 def _whole_fragment(x, axis: int = -1):
@@ -372,7 +360,8 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
     tokens' writes). The output in fp32 where its caller reads it `wide`."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
     if loads is None:
-        chunks = None if starts is None or staged else chunked.dense_table(*starts.shape, starts)
+        batch, length = value.shape[:2]
+        chunks = None if starts is None or staged else chunked.dense_table(batch, length, starts)
         forks = None
     else:
         assert firsts is not None and stores is not None, "a forked call gives its documents' slots"

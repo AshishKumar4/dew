@@ -39,7 +39,7 @@ from dew.nn import norms
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
 from dew.nn.inputs import cu_seqlens
 from dew.nn.kernels import recurrence_coupled, setting
-from dew.nn.precision import accurate_exp, at_least_fp32, exact_products, l2norm, rounds_products
+from dew.nn.precision import accurate_exp, at_least_fp32, exact_products, l2norm
 from dew.nn.precision_values import asks_default_precision
 from dew.nn.programs import holes
 from dew.nn.residuals import recomputed_memory, recurrence_output
@@ -710,7 +710,7 @@ def upstream_precision(dtype) -> bool:
     dtype = jnp.dtype(dtype)
     if dtype.itemsize == 2:
         return exact_products(None, dtype)
-    return asks_default_precision(None, configured=True)
+    return dtype == jnp.float32 and asks_default_precision(None, configured=True)
 
 
 def _port_precision(case) -> bool:
@@ -1681,9 +1681,7 @@ def fast_rounding(dtype) -> bool:
     (JAX's default precision for an fp32 product, and fla's) where the run's declaration lets a route round
     them (`dew.nn.precision.rounds_products`: its fast forms at no more than the default precision; a run at
     'highest' keeps an fp32 product whole)."""
-    if jnp.dtype(dtype).itemsize == 2:
-        return generation.numerics().forms == 'fast'
-    return rounds_products()
+    return generation.numerics().forms == 'fast' and upstream_precision(dtype)
 
 
 def simple_gla(hooks: recurrence.Hooks) -> bool:
