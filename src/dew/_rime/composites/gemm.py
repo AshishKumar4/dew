@@ -10,6 +10,7 @@ import rime as _rime
 from jax import lax
 
 from dew._devices import deterministic_ops_requested
+from dew.nn.sharding import rows_taken
 
 from .common import (
     AttrInput,
@@ -168,7 +169,7 @@ def _prepare_gemm_inputs(
     elif has_a_scales and a_scales is not None and b_scales is not None:
         a = _dequantize_gemm_operand(a, a_scales, scale_mode)
         b = _dequantize_gemm_operand(b, b_scales, scale_mode)
-    a_eff = a[gather_idx] if gather_idx is not None else a
+    a_eff = rows_taken(a, gather_idx) if gather_idx is not None else a
     return a_eff, b, (a_tscale, b_tscale, b_col_scales), out_tscale_buf, bias, residual, accum, out_dt
 
 
@@ -187,7 +188,7 @@ def _apply_epilogue_scales_f32(
     if b_col is not None:
         col = b_col.astype(jnp.float32)
         if group_ids is not None and col.ndim == 2:
-            col = col[group_ids]
+            col = rows_taken(col, group_ids)
             if routed is not None:
                 col = jnp.where(routed[:, None], col, jnp.float32(1.0))
         acc = acc * col
@@ -403,7 +404,7 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     groups = offsets.shape[0] - 1
     if accum is not None and rows_at is not None:
         # The output a scattered row accumulates into lies where it lands.
-        accum = accum[rows_at]
+        accum = rows_taken(accum, rows_at)
     if bank_first is not None:
         # A bank's matrices from `first` on: group `g` multiplies matrix `first + g`, with its own bias.
         w = lax.dynamic_slice_in_dim(w, bank_first[0], groups, axis=0)
@@ -438,7 +439,7 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
                          for output, (_, _, span) in zip(made, hooks.info(hook)["outputs"], strict=True))
         return made[0] if len(made) == 1 else made
     if bias is not None:
-        bias = jnp.where(routed[:, None], bias[group_ids], jnp.zeros((), bias.dtype))
+        bias = jnp.where(routed[:, None], rows_taken(bias, group_ids), jnp.zeros((), bias.dtype))
     if accum is not None:
         acc = acc + accum.astype(jnp.float32)
     made = _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
@@ -527,8 +528,8 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
     if a_scales is not None and b_scales is not None:
         a = _kernel_gradient_operand(a, a_scales, scale_mode)
         b = _kernel_gradient_operand(b, b_scales, scale_mode)
-    a_eff = a[gather_a] if gather_a is not None else a
-    b_eff = b[gather_b] if gather_b is not None else b
+    a_eff = rows_taken(a, gather_a) if gather_a is not None else a
+    b_eff = rows_taken(b, gather_b) if gather_b is not None else b
     groups = offsets.shape[0] - 1
     group_ids, routed = _row_groups(offsets, a_eff.shape[0])
     # Weight gradient: dW[g, n, k] = sum_{m in g} A_eff[m, n] * B_eff[m, k], no row outside every group read.
@@ -581,6 +582,27 @@ def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
     return _dequantize_gemm_operand(x, scales, scale_mode).T
 
 
+def _product_parts(target_sm: str, kind: str, m: int, n: int, k: int, dtype, output_dtype: str,
+                   *, gather_mode: str = "none", groups: int = 1) -> int:
+    """Ask the planner for a partition count with the same device facts as composite admission."""
+    from dew._rime.rows_dispatch import target_facts
+
+    sms, shared = target_facts(target_sm)
+    plan = _rime.codegen_plan_gemm_launch(
+        target_sm, m, n, k, kind=kind, dtype=_dtype_tag(dtype), output_dtype=output_dtype,
+        gather_mode=gather_mode, groups=groups, persistent=kind != "splitk_gemv", allow_split_k=True,
+        sm_count=sms, smem_per_block_optin=shared)
+    splits = plan["splits"]
+    assert isinstance(splits, int), plan
+    return splits
+
+
+def gemv_parts(target_sm: str, x, width: int, output_dtype: jnp.dtype) -> int:
+    """Proposed partial count for the dense draw. Its explicit FP32 merge has a fixed sum order."""
+    return _product_parts(target_sm, "splitk_gemv", x.shape[0], width, x.shape[1],
+                          x.dtype, _dtype_tag(output_dtype))
+
+
 def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
     """The parts Rime's plan of `grouped_tgmm`'s FP32 sums of `a` (`[M, N]`) and `b` (`[M, K]`) over `groups`
     groups splits their rows into at `target_sm` (`codegen_plan_gemm_launch`), or those `grouped_tgmm`
@@ -588,13 +610,8 @@ def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
     several takes its sums as FP32 and rounds them once after."""
     if (asked := _parts_asked()) is not None:
         return asked
-    plan = _rime.codegen_plan_gemm_launch(target_sm, a.shape[0], a.shape[1], b.shape[1], kind="tgmm",
-                                          dtype=_dtype_tag(a.dtype), output_dtype="f32",
-                                          gather_mode=gather_mode, groups=groups, allow_split_k=True)
-    # The binding's plan states its splits as its planner's u32 (its stub types the dict's values `object`).
-    splits = plan["splits"]
-    assert isinstance(splits, int), plan
-    return splits
+    return _product_parts(target_sm, "tgmm", a.shape[0], a.shape[1], b.shape[1], a.dtype, "f32",
+                          gather_mode=gather_mode, groups=groups)
 
 
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
@@ -633,7 +650,7 @@ def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accum
         x_exp = jnp.repeat(x, slots, axis=0)
         valid = (routes >= 0) & (routes < w.shape[0])
         safe_r = jnp.where(valid, routes, jnp.int32(0))
-        w_sel = w[safe_r]  # [M_out, N, K]
+        w_sel = rows_taken(w, safe_r)  # [M_out, N, K]
         acc = jnp.einsum("mk,mnk->mn", x_exp.astype(jnp.float32), w_sel.astype(jnp.float32))
         acc = jnp.where(valid[:, None], acc, jnp.float32(0.0))
     else:
@@ -647,7 +664,7 @@ def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accum
     bias = None
     if raw_bias is not None:
         if routed and safe_r is not None and valid is not None and raw_bias.ndim == 2:
-            bias = jnp.where(valid[:, None], raw_bias[safe_r], jnp.float32(0.0))
+            bias = jnp.where(valid[:, None], rows_taken(raw_bias, safe_r), jnp.float32(0.0))
         else:
             bias = raw_bias
     if accum is not None:
@@ -667,6 +684,17 @@ def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "
         accumulate=accumulate, round_pre_act=round_pre_act,
         requested_splits=requested_splits, uses_pdl=uses_pdl, accurate=accurate,
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
+
+
+def _merge_gemv(partials: jax.Array, *, output_dtype: str, io_dtype: str) -> jax.Array:
+    del io_dtype
+    return jnp.sum(partials, axis=1).astype(_dtype_from_tag(output_dtype))
+
+
+def splitk_gemv_merge(partials: jax.Array, *, io_dtype: jnp.dtype, output_dtype: jnp.dtype) -> jax.Array:
+    """Sum a dense GEMV's [rows, splits, width] FP32 partials and round once to the output type."""
+    return _emit("rime.splitk_gemv_merge", _merge_gemv, partials,
+                 io_dtype=_dtype_tag(io_dtype), output_dtype=_dtype_tag(output_dtype))
 
 
 def _syrk_decomp(*operands: jax.Array, accumulate: bool, uses_pdl: bool, requested_tile: int = 0,

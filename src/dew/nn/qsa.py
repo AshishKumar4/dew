@@ -623,8 +623,9 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
                 jnp.broadcast_to(c_firsts[:, None, :], comp.shape), kept)
             return off + jnp.int32(chunk), new_s, new_v, new_f, next_s, max_s, zero_gap, max_agr
 
+        # Below `total` too, which `max_live` never passes: the most chunks a step's FLOP count reads.
         _, final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma = jax.lax.while_loop(
-            lambda c: c[0] < max_live, body, init)
+            lambda c: (c[0] < max_live) & (c[0] < total), body, init)
         return finish(final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma)
 
     # One pass over the table takes no branch either: a GPU reads its predicate back on the host.

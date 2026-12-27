@@ -31,7 +31,7 @@ def _flowed_value(x, coefficient, denoised, dt, sigma_t):
     the source takes it, at its speed (BIBLE 6), the step's fraction of its level rounded once; under the
     accurate ones its rounding held."""
     fraction = dt / sigma_t
-    if numerics().forms != "accurate":
+    if not numerics().accurate:
         return x + (x - coefficient * denoised) * fraction
     # The source's x + derivative dt, its difference taken at half scale where x or x_0 nears the float's
     # range (their difference past it, the step finite as DDIM's form is, `_euler_step`; a normal value halved

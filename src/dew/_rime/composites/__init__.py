@@ -1,13 +1,13 @@
 """StableHLO `rime.*` composite emitters with exact portable JAX decompositions.
 
 Each function emits a `stablehlo.composite` op (`version=1`) via `jax.lax.composite`
-whose name, operand order, result order, and attribute types match `librime_xla.a`
+whose name, operand order, result order, and attribute types match `librime_xla.so`
 (`rime-xla/src/stage4_{rows,families,gemm,attention,recurrence}.rs`) and
 `RimeCompositeRewriter` (`rime_composite_rewriter.cc`).
 
-On GPU builds carrying `@rime_xla`, XLA rewrites each admitted `rime.*` composite into
-a native `CustomKernelThunk` (with TMA, PDL, and cluster launches). On CPU, TPU, or
-declined shapes, XLA inlines the exact portable decomposition body.
+On GPU builds loading `librime_xla.so` from the `rime` wheel, XLA rewrites each admitted
+`rime.*` composite into a native `CustomKernelThunk` (with TMA, PDL, and cluster launches).
+On CPU, TPU, or declined shapes, XLA inlines the exact portable decomposition body.
 """
 
 from __future__ import annotations
@@ -47,24 +47,28 @@ from .common import (
     CompositeDeclined,
     CompositeOut,
     Launch,
+    Quote,
     declined,
     declined_here,
     in_meaning,
     launch,
     meaning,
     planned,
-    rime_composites_supported,
+    quote,
+    quote_here,
     verdict,
 )
 from .gemm import (
     batched_gemm,
     gemm,
+    gemv_parts,
     grouped_gmm,
     grouped_tgmm,
     linear_ce,
     linear_ce_merge,
     packing,
     splitk_gemv,
+    splitk_gemv_merge,
     syrk,
     tgmm_parts,
 )
@@ -113,6 +117,7 @@ __all__ = [
     "Gate",
     "Launch",
     "Prologue",
+    "Quote",
     "Rotary",
     "Spans",
     "attention_decode_direct",
@@ -135,6 +140,7 @@ __all__ = [
     "gated_read",
     "gather_row",
     "gemm",
+    "gemv_parts",
     "grouped_gmm",
     "grouped_tgmm",
     "in_meaning",
@@ -150,6 +156,8 @@ __all__ = [
     "packed_slot_bits",
     "packing",
     "planned",
+    "quote",
+    "quote_here",
     "recurrence_chunk_bwd_dq_dh",
     "recurrence_chunk_bwd_wy_key",
     "recurrence_chunk_h",
@@ -159,7 +167,6 @@ __all__ = [
     "recurrence_step",
     "recurrence_step_staged",
     "reduction",
-    "rime_composites_supported",
     "router",
     "row_chain",
     "row_map",
@@ -169,6 +176,7 @@ __all__ = [
     "selective_scan_bwd",
     "sinkhorn",
     "splitk_gemv",
+    "splitk_gemv_merge",
     "swiglu",
     "syrk",
     "tgmm_parts",

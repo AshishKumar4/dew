@@ -584,7 +584,7 @@ class Pretrained(decoders.ReleaseRecord):
         natively, and "causal" turns a release's back off. A saved model states it in its own config. `dex`
         attaches DEX (`with_dex`) from key 0. `packed_weights` serves a quantized source's weights as
         their codes, frozen NVFP4 matrices and MXFP8 banks (`quantized_loads.packed_banks`, exactly its
-        values) in `QUANTIZATION` that their layers multiply (`gemm.nvfp4_product`, `gemm._rime_mxfp8`) and an
+        values) in `QUANTIZATION` the layers use (`gemm.nvfp4_product`, `gemm.PackedCase.packed`) and an
         export decodes: an MXFP4, NVFP4 or MXFP8 source's routed experts and a ModelOpt source's
         W4A16_NVFP4 Linears; one its format packs none of stays dense, named in the log.
         A saved Dew run loads as `dew export` writes it, at `step` with `ema` (`released_run`).

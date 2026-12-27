@@ -1213,7 +1213,7 @@ def _attention_bwd(blocks: BlockSizes, call: _Call, saved: tuple, operands: tupl
         # Dew: summed over its queries as the reference's softmax VJP sums them (`fp32_sum`), compensated and
         # rounded once under the accurate forms alone (`compensated_sum`).
         sinks_exp = -_weights(sinks[..., None].astype(jnp.float32), peak, inverse)
-        summed = compensated_sum if generation.numerics().forms == "accurate" else fp32_sum
+        summed = compensated_sum if generation.numerics().accurate else fp32_sum
         dsinks = summed(sinks_exp * di, (sinks_exp.ndim - 1,)).astype(sinks.dtype)
     (dq, dk, dv), dsinks = with_gradients_formed((dq, dk, dv), dsinks)
     return (

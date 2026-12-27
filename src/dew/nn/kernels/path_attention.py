@@ -43,7 +43,7 @@ def _attended(scores, value, gate, scale: float, starts):
     forms (`generation.numerics`) fp32's plain sums (`within_documents`) and difference, fla's; in the
     accurate forms compensated (`scan.compensated`), a pair's difference taken from both halves
     (`compensated_difference`)."""
-    if gate is not None and generation.numerics().forms == "accurate":
+    if gate is not None and generation.numerics().accurate:
         gate = jnp.moveaxis(gate, 2, 1)
         restarts = (None if starts is None
                     else jnp.broadcast_to(jnp.asarray(starts, bool)[:, None], gate.shape))

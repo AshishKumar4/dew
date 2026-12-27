@@ -377,7 +377,7 @@ def oja_edge(state, key, value, beta):
     ids=['a correction past the largest', 'a gated value past the least', 'an ungated read past the largest'])
 @pytest.mark.usefixtures('accurate_forms')
 def test_an_oja_decode_tokens_gate_scales_its_formed_correction(state, key, value, beta, expected):
-    """A decode token of Oja's rule (`oja_edge`) under the accurate forms (`generation.exact_sums`), its
+    """A decode token of Oja's rule (`oja_edge`) under the accurate forms (`Numerics.accurate`), its
     memory and output exact in fp32: the gated correction `beta k - beta v^T S^T` one exact sum, which neither
     its ungated parts past fp32's largest (2^128) nor `beta v` past its least (2^-160) loses; the fast forms
     sum it in fp32 as the reference does."""
@@ -388,7 +388,7 @@ def test_an_oja_decode_tokens_gate_scales_its_formed_correction(state, key, valu
 @pytest.mark.usefixtures('accurate_forms')
 def test_an_oja_decode_tokens_gate_gradient_sums_its_terms_exactly():
     """The gate's derivative of a decode token of Oja's rule (`oja_edge`) under the accurate forms
-    (`generation.exact_sums`) at a memory `[2^31, 2, 0, 0]`, values of 1/2 and a key of 2^30: its write's `k`
+    (`Numerics.accurate`) at a memory `[2^31, 2, 0, 0]`, values of 1/2 and a key of 2^30: its write's `k`
     2^30 and its erase's read `v^T S^T` 2^30 + 1, summed exactly, give twice its second output's -1, where
     each rounded apart cancelled to zero."""
     def second(beta):

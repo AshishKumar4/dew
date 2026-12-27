@@ -35,7 +35,7 @@ application to the entering state, so neither pairwise grouping nor large offset
 recurrence stays finite (row 14200) and steps below the entering state's last place survive (79g's review:
 four steps of 0.98 into a memory of 2^25 left it as it was). Under the fast forms, the default, a rated
 step is fp32's own product, TTT's prefix fp32's running sum and Titans' momentum walk fp32's own steps, as
-the references' are; under the accurate forms (`generation.exact_sums`) the step is one exact product rounded
+the references' are; under the accurate forms (`Numerics.accurate`) the step is one exact product rounded
 once (`aligned_sum`: keys of 2^70 and updates of 2^69 under a rate of 2^-20 write 2^119), the prefix
 double-float's and the momentum walk two-band double-floats'. The inner LayerNorm's
 scaled quotient (`_scaled_ratio`) keeps its value in range where its unscaled intermediate would overflow
@@ -183,7 +183,7 @@ def _ttt(form: TTT, affine, entering, at):
     # Each real token's gradient at the memory entering the mini-batch.
     update = real_gradients(k, v, k @ entering[0] + entering[1], real, weight, bias, form.epsilon)
     # Each real token's step its rate, key and update's product (under the accurate forms one exact product
-    # rounded once, `generation.exact_sums`), the bias's its rate's; an absent token steps nothing.
+    # rounded once, `Numerics.accurate`), the bias's its rate's; an absent token steps nothing.
     live = real[..., None, None]
     rated = _product(eta[..., None, None], k[..., :, None], update[..., None, :])
     steps = (jnp.where(live, -rated, 0), jnp.where(live, -(eta[..., None] * update)[..., None, :], 0))
@@ -218,9 +218,9 @@ def _titans(form: Titans, affine, entering, at):
 
 def _product(*factors) -> jax.Array:
     """`factors`' product (broadcasting): under the fast forms fp32's own, left to right; under the accurate
-    forms (`generation.exact_sums`) one exact product rounded once (`aligned.aligned_sum`), no partial product
+    forms (`Numerics.accurate`) one exact product rounded once (`aligned.aligned_sum`), no partial product
     leaving the range its value does not."""
-    if generation.exact_sums():
+    if generation.numerics().accurate:
         return aligned_sum([list(factors)])
     return functools.reduce(jnp.multiply, factors)
 
@@ -401,13 +401,13 @@ def _prefix_added_value(axis: int, entering: jax.Array, steps: jax.Array) -> jax
 @contracted("test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order")
 def _prefix_added(axis: int, entering: jax.Array, steps: jax.Array) -> jax.Array:
     """`entering + cumsum(steps, axis)`: under the fast forms fp32's running sum; under the accurate forms
-    (`generation.exact_sums`) in two-band double-float coordinates (`_prefix_added_value`, row 14200) as a
+    (`Numerics.accurate`) in two-band double-float coordinates (`_prefix_added_value`, row 14200) as a
     linear map of both whose transpose is its adjoint, the reverse prefix in the same coordinates: each
     step's cotangent the cotangents from its own on, the entering value's all of them, so a small cotangent
     between cancelling large ones is kept, where JAX's transpose of the bands' arithmetic, or a reverse
     running sum in fp32, cancels it away. Every order of it is the map's, its transpose's the prefix's
     again."""
-    if not generation.exact_sums():
+    if not generation.numerics().accurate:
         entered, stepped = sharding.varied_alike([jnp.expand_dims(entering, axis), steps])
         return entered + jnp.cumsum(stepped, axis=axis)
     entering_aval, steps_aval = jax.typeof(entering), jax.typeof(steps)
@@ -442,7 +442,7 @@ def _banded_products(a, b, c, x, y) -> tuple:
 
 
 BANDED = _Numbers(_split_bands, _scale_bands, _add_bands, _banded_products)
-"""The accurate forms' walk (`generation.exact_sums`): two-band double-floats (rows 14199, 14200), a sum in
+"""The accurate forms' walk (`Numerics.accurate`): two-band double-floats (rows 14199, 14200), a sum in
 range its value though its terms leave fp32's."""
 
 PLAIN = _Numbers(lambda value: value, operator.mul, operator.add, lambda a, b, c, x, y: (a * x, b * x, c * y))
@@ -548,9 +548,9 @@ def _lower_tri_walk_value(spec: tuple[tuple[int, bool], ...], m00, m10, m11, ini
     """Lower-triangular 2-state affine walk `X_t = m00_t X_{t-1} + sum u0_t`,
     `Y_t = m11_t Y_{t-1} + m10_t X_{t-1} + sum u1_t`: `spec` pairs `(target, paired)` for each drive term in
     `terms` (`vec` or `(gate, vec)`). Under the run's fast forms in fp32 (`PLAIN`), as the in-context
-    memories' references step it; under its accurate forms (`generation.exact_sums`) in two-band double-float
+    memories' references step it; under its accurate forms (`Numerics.accurate`) in two-band double-float
     coordinates (`BANDED`, rows 14199, 14200), recombined once."""
-    if not generation.exact_sums():
+    if not generation.numerics().accurate:
         return _lower_tri_walk_states(PLAIN, spec, m00, m10, m11, init0, init1, *terms)
     x_b, y_b = _lower_tri_walk_states(BANDED, spec, m00, m10, m11, init0, init1, *terms)
     if _sequential(m00.shape[-1]):
@@ -662,9 +662,9 @@ def _lower_tri_adjoint_value(spec: tuple[tuple[int, bool], ...], live: tuple[int
                              extra: int, shape_axes: tuple[int, ...], r00, r10, r11, xp, yp, gx, gy,
                              *r_terms) -> tuple[jax.Array, ...]:
     """Reverse adjoint walk and slot contractions: in unrecombined two-band double-floats under the run's
-    accurate forms (`generation.exact_sums`, row 14200), else in fp32, as its walk
+    accurate forms (`Numerics.accurate`, row 14200), else in fp32, as its walk
     (`_lower_tri_walk_value`)."""
-    banded = generation.exact_sums()
+    banded = generation.numerics().accurate
     lam_x, lam_y = _reverse_walk_states(r00, r10, r11, gx, gy, axis, banded=banded)
     return _pullback_slots(spec, live, r00, r10, r11, xp, yp, lam_x, lam_y, r_terms, axis=axis,
                            extra=extra, shape_axes=shape_axes, banded=banded)

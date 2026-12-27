@@ -282,6 +282,12 @@ ANSWERS = "dew: stacks on request, pid"
 """What a rank of `dew launch` says once it answers for its stacks (`dew._faults.answers_stacks`), its
 pid and its reader's after it, which its launcher asks for them (`dew._cli.launch.StackWatch`)."""
 
+STALLS = "DEW_STALL_SOCKET"
+"""The socket a rank of `dew launch` connects its runtime's rendezvous stall records to
+(`dew._faults.reports_stalls`, XLA's `XLA_RENDEZVOUS_STALL_FD`): its launcher's own, or on another host the
+one the rank's ssh forwards to it (`dew._cli.launch.Process.stall`). A channel apart from the rank's output,
+which no line the rank writes reaches (row 19440)."""
+
 
 @dataclasses.dataclass(frozen=True)
 class HostShare:

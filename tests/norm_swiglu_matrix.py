@@ -26,7 +26,6 @@ import jax.numpy as jnp
 from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact, with_gradients
 
-from dew._rime import composites
 from dew.nn import activations, norms
 from dew.nn.kernels import gated_read, generation, selection
 
@@ -208,7 +207,7 @@ CASES = (
     ('sm90', 'rms_norm', 'collapsed', 'bfloat16', 'wide'),
     ('sm90', 'swiglu', 'apart', 'bfloat16', 'beyond'),
     ('sm90', 'swiglu', 'packed', 'bfloat16', 'wide'),
-) if composites.rime_composites_supported() else ()
+)
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("norm_swiglu")`, regenerated where the axes or the route's support change)."""
 

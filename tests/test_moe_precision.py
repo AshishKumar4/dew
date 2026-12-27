@@ -424,7 +424,6 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
     gated product it chains alike, the chain keeping that activation as its residual, where the rung ran the
     projections apart (row 17029); its value and gradients the same either way."""
     from dew import kernels
-    from dew._rime import composites
     from dew.nn import programs
     from dew.nn.moe import ExpertMLP
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
@@ -453,13 +452,12 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
         assert gated_launches(jax.make_jaxpr(loss)(params, x)) == 1
         with recomputing((), retained=(kept,)):
             assert gated_launches(jax.make_jaxpr(loss)(params, x)) == 1
-        # The gated product's own launch where its op names it (Rime's, where this jaxlib lowers it).
-        if composites.rime_composites_supported():
-            with kernels.use(swiglu="rime"):
-                trained = jax.make_jaxpr(step)(params, x)
-            assert any(eqn.primitive.name == "composite" and eqn.params["name"] == "rime.swiglu"
-                       for eqn in programs.equations(trained.jaxpr)), trained
-            assert not gated_launches(trained)
+        # The gated product's own launch where its op names it.
+        with kernels.use(swiglu="rime"):
+            trained = jax.make_jaxpr(step)(params, x)
+        assert any(eqn.primitive.name == "composite" and eqn.params["name"] == "rime.swiglu"
+                   for eqn in programs.equations(trained.jaxpr)), trained
+        assert not gated_launches(trained)
         with kernels.use(gated_mlp="apart"), generation.routes() as routes:
             apart = jax.make_jaxpr(step)(params, x)
         assert any(route.choice == "swiglu" for route in routes)

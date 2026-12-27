@@ -417,7 +417,7 @@ def _mapped(form: Callable, count: int) -> Callable:
 def policy() -> str:
     """The generated policy the run's numerics name (`generate.POLICIES`): the accurate forms' "accurate",
     the fast ones' "default"."""
-    return "accurate" if numerics().forms == "accurate" else "default"
+    return "accurate" if numerics().accurate else "default"
 
 
 def numerics():

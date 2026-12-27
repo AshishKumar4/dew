@@ -44,12 +44,16 @@ def required(stages: tuple[generation.Choice, ...]) -> tuple[generation.Choice, 
 
 
 class RimeLaunch(NamedTuple):
-    """A call's one Rime launch (`_rime_admitted`): the composite that runs it (`plan`) and the function of
-    the call's array operands that launches it at them (`launch`, `operands`: `_rime_launch`'s)."""
+    """The exact launch the planner priced and the arguments the dispatcher gives it."""
 
-    plan: Callable
     launch: Callable
     operands: tuple
+    quote: _rime_composites.Quote
+
+    @classmethod
+    def planned(cls, sm: str, launch: Callable, operands: tuple) -> RimeLaunch:
+        """Keep the price with the exact callable and operands that earned it."""
+        return cls(launch, operands, _rime_composites.quote(sm, launch, launch, *operands))
 
 
 type HookPrograms = tuple[Program | None, Program | None] | str
@@ -151,43 +155,6 @@ def _rime_gemv_candidate(case: GroupedCase) -> bool:
     hooks = options['hooks']
     return (options['trans_rhs'] and hooks.epilogue is None and hooks.prologue is None
             and not hooks.out_dtypes and args[0].dtype == args[1].dtype)
-
-
-def _gemv_beats_gemm(case: GroupedCase) -> bool:
-    """Price Rime's actual planned `splitk_gemv` vs dense `rime.gemm` from their planner-derived tile
-    geometries, SM occupancy, HBM traffic (including split-K partial reduction), and compute rates."""
-    import rime as _rime
-
-    from dew._rime import facts as cost
-    from dew.nn.kernels.gemm_route import plan_roofline_seconds
-
-    sm = rows_dispatch.target_sm()
-    if sm is None:
-        return False
-    rows, depth, width = case.extents
-    dtype = "bf16" if jnp.dtype(case.product.compute) == jnp.bfloat16 else "f16"
-    out_dt = jnp.dtype(case.stated[1]['out_dtype'])
-    out_tag = "f32" if out_dt == jnp.float32 else ("bf16" if out_dt == jnp.bfloat16 else "f16")
-    try:
-        gemv = _rime.codegen_plan_gemm_launch(
-            sm, rows, width, depth, kind="splitk_gemv", dtype=dtype, output_dtype=out_tag, b_layout="nk",
-        )
-        dense = _rime.codegen_plan_gemm_launch(
-            sm, rows, width, depth, kind="dense", dtype=dtype, output_dtype=out_tag, b_layout="nk",
-        )
-    except ValueError:
-        return False
-    rates = cost.rates(case.target, device=True)
-    if not rates.device or not rates.tensor:
-        return False
-    elem = float(jnp.dtype(case.product.compute).itemsize)
-    out_elem = float(out_dt.itemsize)
-    sms = max(1, case.target.multiprocessors or 1)
-    gemv_s = plan_roofline_seconds(gemv, rows, width, depth, w_bytes=elem, a_bytes=elem,
-                                   out_bytes=out_elem, rates=rates, sms=sms, is_gemv=True)
-    dense_s = plan_roofline_seconds(dense, rows, width, depth, w_bytes=elem, a_bytes=elem,
-                                    out_bytes=out_elem, rates=rates, sms=sms, is_gemv=False)
-    return gemv_s <= dense_s
 
 
 def _two_part(case: GroupedCase) -> bool:
@@ -371,43 +338,50 @@ def _rime_programs(case: GroupedCase) -> HookPrograms:
 
 
 def _rime_admitted(case: GroupedCase) -> RimeLaunch | selection.Refusal:
-    """`case`'s one Rime launch, or the refusal of Rime's GEMMs: the decode GEMV (`_rime_gemv`,
-    `_rime_gemv_launch`, which reads no target), or the GEMM `_rime_launch` makes of it at the target where
-    it carries nothing Rime's launch does not take (`_rime_unfit`) and Rime's own planner takes that launch
-    at its operands (`composites.verdict`, as XLA's pass plans it), its verdicts the refusal
-    (`rows_dispatch.plan_refused`: a decline under the row tracking the GEMM's plan). Asked once a call
-    (`GroupedCase.rime`): the Rime selector's needs, its refusal and the launch read the one answer (row
-    19505)."""
+    """Ask the target for the stated GEMM and, on decode, its eligible GEMV.
+    Keep the cheapest admitted launch for both selection and dispatch.
+    """
     if (unfit := _rime_unfit(case)) is not None:
         return selection.Refusal('rime', f"Rime's GEMMs do not take {unfit}", INHERENT)
-    if _rime_gemv_candidate(case) and _gemv_beats_gemm(case):
-        gemv_launch, gemv_ops = _rime_gemv_launch(case)
-        gemv_refused = rows_dispatch.plan_refused(
-            lambda sm: _rime_composites.verdict(sm, gemv_launch, gemv_launch, *gemv_ops), "GEMM")
-        if gemv_refused is None:
-            return RimeLaunch(_rime_composites.splitk_gemv, gemv_launch, gemv_ops)
     plan = (_rime_composites.grouped_tgmm if _is_gradient(case)
             else _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm)
     taken: list[RimeLaunch] = []
 
     def declined(sm: str) -> str | None:
-        launch, operands = _rime_launch(case, plan, sm)
-        reason = _rime_composites.verdict(sm, launch, launch, *operands)
-        if reason is None:
-            taken.append(RimeLaunch(plan, launch, operands))
-        return reason
+        best = RimeLaunch.planned(sm, *_rime_launch(case, plan, sm))
+        if _rime_gemv_candidate(case):
+            gemv = _rime_gemv(case, sm)
+            if gemv.quote.beats(best.quote):
+                best = gemv
+        taken.append(best)
+        return best.quote.reason
 
     refused = rows_dispatch.plan_refused(declined, "GEMM")
     return taken[0] if refused is None else refused
 
 
-def _rime_gemv_launch(case: GroupedCase) -> tuple[Callable, tuple]:
-    """The decode GEMV's launch at `case`'s operands (`splitk_gemv`), `(launch, operands)`: its tokens times
-    its one matrix, a function of the call's array operands as `_rime_launch`'s is."""
+def _rime_gemv(case: GroupedCase, sm: str) -> RimeLaunch:
+    """Compare the unsplit GEMV with the proposed split and its actual merge launch."""
     args, options = case.stated
     out_dtype = jnp.dtype(options['out_dtype'])
-    return ((lambda tokens, other: _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype)),
-            tuple(args[:2]))
+    operands = tuple(args[:2])
+
+    def direct(tokens, other):
+        return _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype)
+
+    single = RimeLaunch.planned(sm, direct, operands)
+    if single.quote.reason is not None:
+        return single
+    parts = _rime_composites.gemv_parts(sm, args[0], case.extents[2], out_dtype)
+    if parts == 1:
+        return single
+
+    def split(tokens, other):
+        sums = _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype, requested_splits=parts)
+        return _rime_composites.splitk_gemv_merge(sums, io_dtype=tokens.dtype, output_dtype=out_dtype)
+
+    paired = RimeLaunch.planned(sm, split, operands)
+    return paired if paired.quote.beats(single.quote) else single
 
 
 def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, tuple]:
@@ -527,7 +501,7 @@ def batched_launched(lhs: jax.Array, rhs: jax.Array, *, out_dtype, trans_rhs: bo
     if selection.forced(generation.Choice.GROUPED_MATMUL) not in (None, RIME.name):
         return None
     out_dt = jnp.dtype(out_dtype)
-    accurate = generation.numerics().forms == "accurate"
+    accurate = generation.numerics().accurate
 
     def launch(a: jax.Array, b: jax.Array) -> jax.Array:
         return _rime_composites.batched_gemm(a, b, output_dtype=out_dt, accurate=accurate)
@@ -560,8 +534,6 @@ APART = Apart()
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True, portable=True)
 
 RIME = selection.Kernel[GroupedCase]('rime', (
-    _Need('rime_runtime', lambda _: _rime_composites.rime_composites_supported(),
-          "the active JAX build does not support Rime composites across vmap/checkify", row=INHERENT),
     _Need('direction', _rime_direction,
           "a derivative Rime's GEMMs do not take (an input gradient reading its matrix the other way, a "
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
@@ -571,8 +543,7 @@ RIME = selection.Kernel[GroupedCase]('rime', (
     selection.analysed('rime', lambda case: None if isinstance(case.rime, RimeLaunch) else case.rime,
                        INHERENT),
 ), generic=True, rime=True)
-"""Rime's GEMMs (`dew._rime.composites`, `GroupedCase.rime`) where the active JAX lowers its composites
-(`rime_composites_supported`, as every Rime selector reads it), its hooks are Rime's element programs
+"""Rime's GEMMs (`dew._rime.composites`, `GroupedCase.rime`) where its hooks are Rime's element programs
 (`GroupedCase.programs`, a hook they do not say refused under its own code, row 19967) and Rime's own
 planner takes the launch."""
 

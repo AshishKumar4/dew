@@ -129,11 +129,46 @@ def test_an_nvfp4_matrix_of_no_whole_stages_multiplies_as_its_values(kernel, gro
     _held(matrix, values, rows, sizes=sizes, cotangent=cotangent, gpu="sm90", kernel=kernel)
 
 
-def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
-    """`gemm.nvfp4_product`: a cotangent narrowed to bfloat16 first rounds -511/512 to -1, summing to 0."""
-    matrix = formats.NvFp4.quantized(jnp.ones((256, 128), jnp.float32))
-    cotangent = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
-    _held(matrix, np.ones((256, 128)), jnp.zeros((8, 256), jnp.float32), cotangent=cotangent)
+@pytest.mark.parametrize("dtype, split", [
+    (jnp.float32, False), (jnp.bfloat16, False),
+    pytest.param(jnp.bfloat16, True, marks=pytest.mark.mesh(devices=2)),
+])
+def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision(dtype, split):
+    """A gathered matrix sums routes before rounding. Token 3's first two contributions
+    are +1 and -511/512 in different routes. The others cancel within each product.
+    """
+    weights = jnp.ones((256, 128), jnp.float32)
+    dy = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
+    dy = dy.at[0, 1].set(0).at[2, 0].set(0)
+    rows = jnp.broadcast_to(jnp.arange(4, dtype=dtype)[:, None], (4, 256))
+    table = jnp.asarray([3, 2, 3, 0, 2, 3, 3, 2], jnp.int32)
+    expected = np.broadcast_to(np.array([1, 0, 3, 3])[:, None] / 512, rows.shape)
+
+    @jax.jit
+    def run(x, matrix, picks, cotangent):
+        def product(tokens):
+            return gemm.gemm(tokens, matrix, gather=picks, compute=jnp.bfloat16, out_dtype=jnp.float32,
+                             precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
+
+        out, pull = jax.vjp(product, x)
+        return out, pull(cotangent)[0]
+
+    matrices = (formats.NvFp4.quantized(weights), formats.MxFp8Bank.of(weights))
+    mesh = jax.make_mesh((2 if split else 1,), ("data",), axis_types=(AxisType.Explicit,))
+    routes = ({"nvfp4": "xla", "grouped_matmul": "xla"} if split else
+              {"nvfp4": "packed", "grouped_matmul": "rime"})
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**routes):
+        placement = PartitionSpec("data") if split else PartitionSpec()
+        x, picks, cotangent = (jax.device_put(value, placement) for value in (rows, table, dy))
+        for matrix in matrices:
+            held = jax.device_put(matrix, NamedSharding(mesh, PartitionSpec()))
+            # A sharded table can route a replicated source as well as disjoint token shards.
+            source = jax.reshard(x, PartitionSpec()) if split and isinstance(matrix, formats.MxFp8Bank) else x
+            out, gradient = run(source, held, picks, cotangent)
+            assert gradient.sharding.is_equivalent_to(source.sharding, source.ndim)
+            reference = np.asarray(rows, np.float32)[np.asarray(table), :128] * 256
+            np.testing.assert_array_equal(np.asarray(out), reference)
+            np.testing.assert_array_equal(np.asarray(gradient, np.float32), expected)
 
 
 SPANS = ((5, 70), (130, 161))
@@ -230,28 +265,37 @@ def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
     np.testing.assert_array_equal(np.asarray(got, np.float64), placed)
 
 
-@pytest.mark.parametrize(("kernel", "gathered", "held"), [
-    ("packed", False, 4), ("packed", True, 4), ("xla", True, 4), ("packed", False, 1), ("xla", False, 1),
-    ("packed", False, 3), ("xla", False, 3)])
-def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel, gathered, held):
-    """`gemm.nvfp4_product` on a scanned packed load's stack (row 4861): the packed launch's `first` reading
-    the layer's experts in place, else decoded; `gathered`: a scanned MoE layer's gather (row 5391). Of a
-    layer `held` matrices its two groups read, 96 of its 128 rows routed (row 17892), its unrouted rows none
-    of it: one they share, that layer's matrix's call (the packed launch read the next layer's for its second
-    group, XLA's product was handed two groups of its one); three, its first two's call (each layer's three
-    strode in place, XLA's product handed all three for two groups)."""
-    banks = [nvfp4_bank(20 + 4 * layer, held, 256, 128)[0] for layer in range(3)]
+@pytest.mark.parametrize(("choice", "kernel", "gathered", "held"), [
+    ("nvfp4", "packed", False, 4), ("nvfp4", "packed", True, 4), ("nvfp4", "xla", True, 4),
+    ("nvfp4", "packed", False, 1), ("nvfp4", "xla", False, 1),
+    ("nvfp4", "packed", False, 3), ("nvfp4", "xla", False, 3),
+    ("grouped_matmul", "rime", True, 1), ("grouped_matmul", "xla", False, 3)])
+def test_a_stack_of_packed_banks_reads_only_the_selected_layers_experts(choice, kernel, gathered, held):
+    """Scanned layers stride over all stored experts and multiply only the participating ones.
+    Two routes can share one matrix or read two of three. Check the pullback and unrouted rows.
+    """
+    def expert_bank(layer):
+        matrix, values = nvfp4_bank(20 + 4 * layer, held, 256, 128)
+        if choice == "grouped_matmul":
+            return formats.MxFp8Bank.of(jnp.asarray(values, jnp.bfloat16))
+        return matrix
+
+    banks = list(map(expert_bank, range(3)))
     stack = jax.tree.map(lambda *fields: jnp.stack(fields), *banks)
     sizes = jnp.asarray([40, 0, 56, 24] if held == 4 else [40, 56], jnp.int32)
     rows, cotangent = _ints(21, 128, 256), _ints(22, 128, 128)
     table = jnp.asarray(np.random.default_rng(23).integers(0, 100, 128), jnp.int32) if gathered else None
 
     def pulled(rows, matrix, layer=None):
-        out, pull = jax.vjp(lambda x: gemm.nvfp4_product(x, matrix, sizes, table, layer=layer,
-                                                         out_dtype=jnp.float32, interpret_on_cpu=True), rows)
+        def product(x):
+            return gemm.gemm(x, matrix, sizes, gather=table, layer=layer, compute=jnp.bfloat16,
+                             out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT,
+                             interpret_on_cpu=True)
+
+        out, pull = jax.vjp(product, rows)
         return out, pull(cotangent)[0]
 
-    with generation.assumed("sm90"), generation.chosen(nvfp4=kernel), generation.routes() as routes:
+    with generation.assumed("sm90"), generation.chosen(**{choice: kernel}), generation.routes() as routes:
         # One program for the stack at a traced layer and one for a bank, each run at every layer: three eager
         # traces of the interpreted kernel a layer ran past a group's target (row 12471's file).
         stacked = jax.jit(lambda layer: pulled(rows, stack, layer))
@@ -263,7 +307,7 @@ def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel,
                 assert np.asarray(got_leaf).tobytes() == np.asarray(want_leaf).tobytes(), layer
             if held != 4:
                 assert np.any(np.asarray(got[0])[:96]) and not np.any(np.asarray(got[0])[96:]), layer
-    assert {route.kernel for route in routes if route.choice == "nvfp4"} == {kernel}, routes
+    assert {route.kernel for route in routes if route.choice == choice} == {kernel}, routes
 
 
 @pytest.mark.parametrize("columned", [False, True], ids=["scale a matrix", "scale a column"])
@@ -539,16 +583,18 @@ def _routed_on_an_h100(rows: int, matrix: formats.NvFp4, sizes, mesh: AbstractMe
     return {route.kernel for route in routes if route.choice == "nvfp4"}
 
 
-@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "xla")])
+@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (4096, "xla")])
 def test_an_nvfp4_banks_route_reads_the_rows_each_of_its_experts_multiplies(each, kernel):
-    """An expert bank's product on an H100 is sized by the rows one of its matrices multiplies
-    (`gemm.PackedCase.cell`), as its receipts timed one matrix: at 64 rows a matrix, their largest decode, it
-    decodes each stage in place, and past them the bank. Sized by the call's rows, a served block of 4096
-    routed rows over 128 experts, 32 a matrix, wrote every layer's bank out in bfloat16 each step."""
+    """Hopper decode reads the bank in place. Prefill can instead amortize one BF16 decode."""
     experts = 4
     bank, _ = nvfp4_bank(3, experts, 512, 128)
     whole = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,))
-    assert _routed_on_an_h100(each * experts, bank, jnp.full((experts,), each, jnp.int32), whole) == {kernel}
+    sizes = jnp.full((experts,), each, jnp.int32)
+    assert _routed_on_an_h100(each * experts, bank, sizes, whole) == {kernel}
+    if kernel == "xla":
+        # The ordinary product's Rime quote cannot price an explicitly portable product.
+        with generation.chosen(grouped_matmul="xla"):
+            assert _routed_on_an_h100(each * experts, bank, sizes, whole) == {"packed"}
 
 
 def _looped_temporaries(layers: int) -> int:
@@ -567,7 +613,8 @@ def _looped_temporaries(layers: int) -> int:
 
     shapes = (jax.ShapeDtypeStruct((256 * experts, width), jnp.bfloat16),
               jax.ShapeDtypeStruct((experts,), jnp.int32), (bank,) * layers)
-    return lowered_for(looped, shapes, "sm90").compile().memory_analysis().temp_size_in_bytes
+    with generation.chosen(nvfp4="xla"):
+        return lowered_for(looped, shapes, "sm90").compile().memory_analysis().temp_size_in_bytes
 
 
 @COMPILES_ON_CPU
@@ -578,7 +625,7 @@ def test_a_looped_cores_decoded_banks_live_for_one_product_each():
     last: a served 12-layer core's 36 matrices, 648 MiB each."""
     decoded = 16 * 1024 * 1024 * jnp.dtype(jnp.bfloat16).itemsize
     one, four = _looped_temporaries(1), _looped_temporaries(4)
-    assert four - one < decoded, (one, four, decoded)
+    assert one >= decoded and four - one < decoded, (one, four, decoded)
 
 
 @COMPILES_ON_CPU
@@ -1161,8 +1208,8 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
                 return None
             stated = ir.DictAttr(op.attributes["composite_attributes"])
             attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
-            mode = ir.StringAttr(attrs["scale_mode"]).value if "scale_mode" in attrs else None
-            return mode, "prologue_b" in attrs
+            mode = ir.StringAttr(attrs["scale_mode"]).value
+            return mode, "prologue_b" in attrs, ir.StringAttr(attrs["gather_mode"]).value
 
         return reached_operations(lowered, read)
 
@@ -1182,8 +1229,21 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
             ).lower(rows, sizes, gather)
         nv_modes = composite_modes(nv_lowered)
         mx_modes = composite_modes(mx_lowered)
-        assert nv_modes == [("nvfp4_w", False)], (sm, nv_modes)
-        assert mx_modes == [("mxfp8_w", False)], (sm, mx_modes)
+        assert nv_modes == [("nvfp4_w", False, "gathered_rows")], (sm, nv_modes)
+        assert mx_modes == [("mxfp8_w", False, "gathered_rows")], (sm, mx_modes)
+    # At 128 rows per matrix the native weight-only tiles win. Larger groups here amortize
+    # the prologue. Charging only the weight-only alternative would decode the entire bank.
+    for each, depth in ((128, 512), (4096, 256)):
+        large, large_values = nvfp4_bank(19, 4, depth, 128)
+        large_mx = formats.MxFp8Bank.of(jnp.asarray(large_values, jnp.bfloat16))
+        tokens = jax.ShapeDtypeStruct((4 * each, depth), jnp.bfloat16)
+        with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+            for matrix, mode in ((large, "nvfp4_w"), (large_mx, "mxfp8_w")):
+                lowered = jax.jit(lambda x, b, sz: gemm.gemm(x, b, sz, out_dtype=jnp.bfloat16)).lower(
+                    tokens, matrix, jax.ShapeDtypeStruct((4,), jnp.int32))
+                expected = (mode, False, "none") if each == 128 else ("none", True, "none")
+                assert composite_modes(lowered) == [expected]
+
     with generation.assumed("sm103"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
         got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(
             x, bank, sz, g, out_dtype=jnp.float32, interpret_on_cpu=True))(rows, sizes, gather)

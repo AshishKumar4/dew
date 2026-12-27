@@ -17,7 +17,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from generation_support import RIME_LAUNCHES
 from interop_support import assert_restores
 from model_support import attending
 from reference_error import assert_as_exact, dew_path, with_gradients
@@ -157,7 +156,6 @@ def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product(on
         assert len(jax.tree.leaves(state["intermediates"])) == model.num_layers * len(sites) > 0
 
 
-@RIME_LAUNCHES
 def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     """Split and whole gated reads use the same norm and projection launches in both directions."""
     from jax.sharding import PartitionSpec
@@ -220,7 +218,6 @@ def _readers(compiled, count):
         yield shapes, outputs, stats
 
 
-@RIME_LAUNCHES
 @pytest.mark.parametrize("mode", ["narrow", "wide", "training", "split", "host"])
 def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode):
     """Keep the stream projection and gated read native through partitioning and host lookups.
@@ -296,10 +293,13 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
                    for inputs, outputs in shared), consumers
 
 
-@RIME_LAUNCHES
-@pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts"])
+@pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts", "one tile",
+                                  "hopper"])
 def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
-    """The optimized projection reads the scale and row statistic along with the unscaled input."""
+    """Check shared statistics on Blackwell and register use in a wide Hopper training step. A fused norm
+    replays for each tile of N its product stages, so Rime joins it where N is one tile ("one tile": 128
+    columns, where the product must read the scale and row statistic beside its input) and may keep it
+    apart where N spans several (1536 columns); either way the forward and both pullbacks are there."""
     from kernel_compile import lowered_for
 
     from dew.nn.backbones.decoder_block import _read_prenormed, residual_normed
@@ -307,7 +307,8 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
     from dew.nn.kernels import gemm
     from dew.nn.norms import RMSNorm
 
-    rows, depth, width = 512, 1024, 1536
+    hopper = kind == "hopper"
+    rows, depth, width = (32768, 2560, 4096) if hopper else (512, 1024, 128 if kind == "one tile" else 1536)
     matrix = (4, depth, width) if kind == "experts" else (depth, width)
     matrix_dtype = jnp.float32 if kind == "master" else jnp.bfloat16
     args = (jax.ShapeDtypeStruct((2, rows // 2, depth), jnp.bfloat16),
@@ -315,7 +316,8 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
             jax.ShapeDtypeStruct((4,), jnp.int32))
 
     def projected(x, scale, w, sizes):
-        norm = RMSNorm(dtype=x.dtype, scale_after_cast=True).bind({"params": {"scale": scale}})
+        norm = RMSNorm(dtype=x.dtype, scale_after_cast=not hopper, scale_offset=hopper)
+        norm = norm.bind({"params": {"scale": scale}})
         # Isolate the weight pullback from the checkpoint boundary in the other training case.
         prenorm = residual_normed if kind in ("direct", "weights") else _read_prenormed
         normalized = prenorm(norm, x)
@@ -325,16 +327,37 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
         return Dense(width, use_bias=False, dtype=x.dtype).apply({"params": {"kernel": w}}, normalized)
 
     def trained(x, scale, w, sizes):
-        if kind == "weights":
+        if kind == "weights" or hopper:
             out, pull = jax.vjp(lambda x, scale, w: projected(x, scale, w, sizes), x, scale, w)
         else:
             out, pull = jax.vjp(lambda x, scale: projected(x, scale, w, sizes), x, scale)
         return out, *pull(out)
 
     with generation.chosen(rms_norm="rime", grouped_matmul="rime"):
-        lowered = lowered_for(trained if kind in ("train", "weights") else projected, args, "sm103")
-    launches = [(set(inputs), stats) for inputs, _, stats in _readers(lowered.compile(), rows)]
-    product, = [stats for shapes, stats in launches if {matrix, (depth,), (rows, depth)} <= shapes]
+        call = trained if kind in ("train", "weights", "hopper") else projected
+        compiled = lowered_for(call, args, "sm90" if hopper else "sm103").compile()
+    consumers = list(_readers(compiled, rows))
+    launches = [(set(inputs), stats) for inputs, _, stats in consumers]
+    fused = [stats for shapes, stats in launches if {matrix, (depth,), (rows, depth)} <= shapes]
+    if hopper or (not fused and kind != "one tile"):
+        from dew.nn.kernels import assembled
+
+        # The cost model may choose a separate norm. Identify the forward and the pullbacks the call
+        # takes by their input pairs and results, irrespective of the chosen gate or tile.
+        x, y = (rows, depth), (rows, width)
+        made = [({x, matrix}, y)]
+        if kind in ("train", "weights", "hopper"):
+            made.append(({y, matrix}, x))
+        if kind in ("weights", "hopper"):
+            made.append(({x, y}, matrix))
+        for pair, output in made:
+            assert any(pair <= set(inputs) and any(shape[-2:] == output for shape in outputs)
+                       for inputs, outputs, _ in consumers), (pair, output, consumers)
+        if hopper:
+            binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime"]
+            assert len(binaries) == len(consumers) and all(b.frame == 0 for b in binaries), binaries
+        return
+    product, = fused
     assert product, launches
     if kind in ("train", "weights"):
         assert any(product & stats for shapes, stats in launches
@@ -355,7 +378,6 @@ def _decoder_step(model, batch, length):
     return step, (variables, ids, logits), "sm90"
 
 
-@RIME_LAUNCHES
 def test_a_gated_decoders_step_on_a_split_mesh_takes_every_norms_launch():
     """Decoder, embedding and site norms all launch on sharded rows."""
     from jax.sharding import PartitionSpec
@@ -376,7 +398,6 @@ def test_a_gated_decoders_step_on_a_split_mesh_takes_every_norms_launch():
     assert norms and all(kernel == "rime" for _, kernel in norms), norms
 
 
-@RIME_LAUNCHES
 def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
     from kernel_compile import lowered_for
 
@@ -410,7 +431,6 @@ def test_a_collapsed_norm_reads_streams_of_any_leading_rank(groups):
         np.testing.assert_array_equal(np.asarray(held).reshape(6, 8), np.asarray(flattened))
 
 
-@RIME_LAUNCHES
 def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
     """The unweighted RMS JVP runs one fused forward and its tangent in XLA."""
     from kernel_compile import lowered_for

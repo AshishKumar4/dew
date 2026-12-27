@@ -207,13 +207,82 @@ def test_the_peak_is_dews_dense_bf16_figure_for_a_named_device(tmp_path):
     traced(tmp_path, [("Stream #14(Compute)", "cublas_gemm", 0, 1, 15)])
     time = attributed(tmp_path, entry=BENCHMARK)
     assert time["peak_gflops"] == 500e3
-    assert time["mfu_bf16_of_device_time"] == time["mfu_mixed_of_device_time"] == 0.5
+    assert time["mfu_bf16_of_device_time"] == 0.5
+    # An expression with only the output type cannot establish input precision.
+    assert time["mfu_mixed_of_device_time"] is None
     assert time["bf16_equiv_throughput_tflops"] == 250.0
     time = attributed(tmp_path, entry={"model_flops_per_step": 2.5e11})
     assert time["xprof_peak_gflops"] == 3742430.0
     assert (time["peak_gflops"], time["mfu_bf16_of_device_time"], time["mfu_mixed_of_device_time"],
             time["gemm_lost_ms"], time["gemm_fraction_of_peak"]) == (None, None, None, None, None)
     assert time["device_busy_ms_per_step"] == 1.0
+
+    # The original BF16 utilization also holds under mixed accounting when both inputs are known.
+    captured(tmp_path, [("15", "custom-call", "custom-call.1589", GEMM, "", "1", 1000.0, "")])
+    work = 2 * 1024 * 4096 * 3584
+    config = {"gemm_backend_config": {"dot_dimension_numbers": {"lhs_contracting_dimensions": ["1"]}}}
+    module = MODULE.replace('custom_call_target="__cublas$lt$matmul"',
+                            'custom_call_target="__cublas$lt$matmul", backend_config=' + json.dumps(config))
+    time = attributed(tmp_path, module, entry={**BENCHMARK, "model_flops_per_step": work})
+    assert time["mfu_mixed_of_device_time"] == time["mfu_bf16_of_device_time"] == round(work / 5e11, 4)
+
+
+def test_a_step_with_native_scaled_products_charges_each_issues_own_peak(tmp_path):
+    """The products have identical BF16 outputs. Their plans select different tensor arithmetic."""
+    import jax
+    import jax.numpy as jnp
+    from kernel_compile import lowered_for
+
+    from dew._rime import composites
+    from dew.nn.kernels.generation import gpu_target
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    width = 2048
+    source = jax.ShapeDtypeStruct((width, width), jnp.bfloat16)
+    mx = jax.eval_shape(lambda x: composites.block_quantize(x, format="mxfp8"), source)
+    nv = jax.eval_shape(lambda x: composites.block_quantize(x, format="nvfp4", tensor_scale=1.0), source)
+
+    def products(a, b, c, d):
+        return (composites.gemm(a[0], b[0], a[1], b[1], scale_mode="mxfp8", output_dtype=jnp.bfloat16),
+                composites.gemm(c[0], d[0], c[1], d[1], scale_mode="nvfp4", output_dtype=jnp.bfloat16))
+
+    program = lowered_for(products, (mx, mx, nv, nv), "sm103").compile()
+    calls = [name for name, op in hlo_instructions(program).items() if op.target == "__rime$kernel"]
+    captured(tmp_path, [("15", "custom-call", name, "", "", "1", 10.0, "") for name in calls])
+    traced(tmp_path, [("Stream #1", name, i / 100, (i + 1) / 100, 15, name) for i, name in enumerate(calls)])
+    work = 2 * width ** 3
+    target = gpu_target("sm103")
+    report = attributed(tmp_path, program.as_text(), entry={"device": target.device_kind,
+                                                           "model_flops_per_step": 2 * work})
+    assert report["by_kind_ms"]["gemm"] == 0.02
+    assert report["fp8_gemm_flops_per_step"] == report["nvfp4_gemm_flops_per_step"] == work
+    launches = {record["precision"]: record for record in report["gemms_by_lost_time"]}
+    prices = {mode: work / target.peaks[mode] for mode in ("fp8", "nvfp4")}
+    for mode, seconds in prices.items():
+        assert launches[mode]["fraction_of_peak"] == round(seconds / 1e-5, 3)
+    assert report["mfu_mixed_of_device_time"] == round(sum(prices.values()) / 2e-5, 4)
+
+
+def test_the_row_capacity_of_a_grouped_product_is_not_its_measured_work(tmp_path):
+    """Unrouted rows contribute no work. The plan can only state an upper bound."""
+    import jax
+    import jax.numpy as jnp
+    from kernel_compile import lowered_for
+
+    from dew._rime import composites
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    rows = jax.ShapeDtypeStruct((4096, 256), jnp.bfloat16)
+    offsets = jax.ShapeDtypeStruct((5,), jnp.int32)
+    program = lowered_for(composites.grouped_tgmm, (rows, rows, offsets), "sm103").compile()
+    ops = hlo_instructions(program)
+    calls = [name for name, op in ops.items() if op.target == "__rime$kernel" and op.bounded]
+    assert calls
+    captured(tmp_path, [("15", "custom-call", name, "", "", "1", 10.0, "") for name in calls])
+    report = attributed(tmp_path, program.as_text(), entry=BENCHMARK)
+    assert report["gemm_fraction_of_peak"] is None and report["gemm_lost_ms"] is None
+    assert not report["gemms_by_lost_time"]
+    assert all(op["kind"] == "gemm" and op["gflops"] is None for op in report["top_ops"])
 
 
 def test_the_step_program_is_the_one_the_device_timeline_spent_most_on(tmp_path):

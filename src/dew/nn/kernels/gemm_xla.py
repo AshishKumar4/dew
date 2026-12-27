@@ -14,7 +14,7 @@ from dew.nn.kernels._gemm import hooks, quantized, sides
 from dew.nn.kernels.grouped_rows import gather_rows, routed_rows, scattered
 from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import effective_precision, precision_names
-from dew.nn.sharding import explicit_spec
+from dew.nn.sharding import explicit_spec, rows_taken
 
 
 @dataclasses.dataclass(frozen=True)
@@ -169,7 +169,7 @@ def as_tuple(outs) -> tuple:
 def gathered(operands: tuple, tables: tuple) -> tuple:
     """Each of `operands`' rows at its table's entries (`gemm._gemm_t`'s `gather`; None, the operand as it
     is), by XLA."""
-    return tuple(operand if table is None else operand[gather_rows(table)]
+    return tuple(operand if table is None else rows_taken(operand, gather_rows(table))
                  for operand, table in zip(operands, tables, strict=True))
 
 
@@ -213,7 +213,7 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     if not call.dense:
         # A row past the routed ones multiplies nothing. A dense call routes every row, and its mask
         # was a select XLA kept, the rows read and written again before the product.
-        from .grouped_rows import select_placed
+        from ..contracted import select_placed
 
         lhs = select_placed(routed_rows(group_sizes, lhs.shape[0])[:, None], lhs)
     compute, precision, stored = call.compute, call.precision, (epilogue_arrays, call.epilogue_axes)

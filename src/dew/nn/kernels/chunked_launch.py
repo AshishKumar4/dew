@@ -243,7 +243,7 @@ def entry_write(key, value, weight, *, values_first: bool = False) -> jax.Array:
     broadcast against the write: the one form the portable walk's opening, the template's chunks
     (`ForkedChunks.entries`) and the TPU forked scan take. Under the fast forms one product of the keys and
     values at the run's precision summed in fp32 (`precision.computed_einsum`), weighed; under the accurate
-    forms (`generation.exact_sums`) its terms summed aligned to the largest (`aligned.aligned_sum`), so a sum
+    forms (`Numerics.accurate`) its terms summed aligned to the largest (`aligned.aligned_sum`), so a sum
     in range is its value though its terms leave fp32's range. Of rank zero it is zero, the memory it enters
     unchanged (row 8967: an aligned sum of no terms raised)."""
     dtype = jnp.result_type(jnp.float32, weight, key, value)
@@ -251,7 +251,7 @@ def entry_write(key, value, weight, *, values_first: bool = False) -> jax.Array:
         width = (value.shape[-2], key.shape[-1]) if values_first else (key.shape[-1], value.shape[-1])
         shape = jnp.broadcast_shapes(jnp.shape(weight), key.shape[:-2] + width)
         return jnp.zeros(shape, dtype)
-    if generation.exact_sums():
+    if generation.numerics().accurate:
         return aligned_sum(entry_terms(key, value, weight, values_first=values_first))
     contraction = '...vr,...rk->...vk' if values_first else '...rk,...rv->...kv'
     product = computed_einsum(contraction, *((value, key) if values_first else (key, value)), dtype=dtype)
@@ -709,7 +709,7 @@ def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, sc
     Compensated, a second output (`rest`), the float64 sum's remainder below its fp32 rounding, so a range's
     exponent is the his' difference and the los' (`algebra.apart`): a steep step's rounding otherwise loses
     the mild steps after it. 'reverse', the decay's gradient, sums from the end token by token in fp32, as
-    fla's reverse cumulative sum does; under the run's accurate forms (`generation.exact_sums`) compensated,
+    fla's reverse cumulative sum does; under the run's accurate forms (`Numerics.accurate`) compensated,
     each running sum a `(hi, lo)` pair (`compensated_add`) stored rounded once."""
     start, count = _chunk_of(chunk_ref, chunk, aligned)
     if form != "reverse":
@@ -730,7 +730,7 @@ def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, sc
                 write_rows(_rows(lo_ref, start, chunk), count, remainder)
         return
 
-    exact = generation.exact_sums()
+    exact = generation.numerics().accurate
 
     def step(i, total):
         row = start + count - 1 - i

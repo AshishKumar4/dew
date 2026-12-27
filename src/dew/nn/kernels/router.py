@@ -255,7 +255,7 @@ def _differentiated(form: RouterForm, counted: bool = False):
     decomposition = functools.partial(_routing, form, counted)
 
     def launched(logits, *bias):
-        accurate = generation.numerics().forms == "accurate"
+        accurate = generation.numerics().accurate
         return _rime_composites.router(logits, *bias, meaning=decomposition,
                                        emit_counts=counted, accurate=accurate, **form.attrs())
 

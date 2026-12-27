@@ -23,7 +23,6 @@ from kernel_matrix import AXES, matrix_cell
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from scipy.special import softmax
 
-from dew._rime import composites
 from dew.nn.kernels import generation
 from dew.nn.kernels.router import ROUTER
 from dew.nn.kernels.selection import KernelRefused
@@ -145,7 +144,7 @@ CASES = (
     # 8192 experts, a width only Rime's router launch takes (row 19671).
     ('sm90', '8192', '8', 'normalized'),
     ('sm80', '8192', '2', 'scored'),
-) if composites.rime_composites_supported() else ()
+)
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the selector serves
 (`kernel_matrix.covering("router")`, regenerated where the axes or the selector's support change)."""
 

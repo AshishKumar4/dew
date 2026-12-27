@@ -20,6 +20,7 @@ VARIABLES = frozenset({
     "DEW_DERIVED_DIR",  # dew.algebra.extract.directory
     "DEW_PROCESS_COUNT",  # dew.clusters.PROCESS_COUNT
     "DEW_PROCESS_ID",  # dew.clusters.PROCESS_ID
+    "DEW_STALL_SOCKET",  # dew._pool.STALLS
     "DEW_DATA_CACHE",  # dew.data.cache.AUTOMATIC
     "DEW_STORAGE_CONFIG",  # dew.data.storage's stores
     "DEW_WIDE_CPU_ARITHMETIC",  # dew.nn.precision.WIDE_CPU_ARITHMETIC
@@ -39,10 +40,10 @@ store's location changes no value a trace or a price computes, so their keys hol
 the suite gives each test its own, and every trace, kernel identity and stored rewrite keyed by them was
 each test's alone, written and never read."""
 
-PLACE = frozenset({"DEW_PROCESS_COUNT", "DEW_PROCESS_ID", "DEW_POOL_WRITTEN"})
-"""Of `VARIABLES`, those a process learns its place in its run by, or tells of its memory pool (its share and
-what named it, which a report states): no trace or price reads them, and each process of a run holds its own,
-so a key that held them named one program apart on each."""
+PLACE = frozenset({"DEW_PROCESS_COUNT", "DEW_PROCESS_ID", "DEW_POOL_WRITTEN", "DEW_STALL_SOCKET"})
+"""Of `VARIABLES`, those a process learns its place in its run by, reaches its launcher by, or tells of its
+memory pool (its share and what named it, which a report states): no trace or price reads them, and each
+process of a run holds its own, so a key that held them named one program apart on each."""
 
 KEYED = VARIABLES - LOCATIONS - PLACE
 """Dew's variables that may change what a trace or a price computes, by value: what a trace's key and a

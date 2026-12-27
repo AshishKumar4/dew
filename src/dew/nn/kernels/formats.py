@@ -1577,7 +1577,7 @@ class MxFp8Bank(_Packed):
     `[..., width, depth]` float8_e4m3fn and untiled `scales` `[..., width, depth // 32]` float8_e8m0fnu):
     1.03125 bytes/param, quantized once before serving (`dew.quantization.mxfp8_experts`) or read from a
     checkpoint that stores it so (`dew.interop.quantized_loads.packed_banks`), and consumed directly by
-    Rime's GEMM reading its planes where they lie (`gemm._rime_mxfp8`), never decoded a step."""
+    Rime's GEMM reading its planes where they lie (`gemm.PackedCase.packed`), never decoded a step."""
 
     codes: jax.Array | np.ndarray
     scales: jax.Array | np.ndarray

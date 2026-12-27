@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, RIME_LAUNCHES, interprets
+from generation_support import COMPILES_ON_CPU, interprets
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.router import ROUTER
@@ -24,7 +24,6 @@ COUNTED = {"normalized, ties": (8, 3, True, [0.0, 1.0, 1.0, 0.5, 1.0, 0.0, 0.0, 
 row of 60 experts, and a row of NaN scores."""
 
 
-@RIME_LAUNCHES
 @pytest.mark.parametrize(("experts", "top_k", "normalized", "logits"), COUNTED.values(), ids=COUNTED)
 def test_a_routers_launch_counts_one_rows_slots_as_its_dispatch_would(experts, top_k, normalized, logits):
     """The router's histogram agrees with binning its actual choices, including ties."""
@@ -42,7 +41,6 @@ def test_a_routers_launch_counts_one_rows_slots_as_its_dispatch_would(experts, t
     np.testing.assert_array_equal(weights, plain_weights)
 
 
-@RIME_LAUNCHES
 def test_a_router_counts_across_token_rows_only_on_its_launch():
     module = Router(num_experts=8, in_features=4, top_k=2)
     x = jnp.asarray(np.random.default_rng(14177).standard_normal((2, 3, 4)), jnp.float32)
@@ -67,7 +65,6 @@ FORMS = {
 }
 
 
-@RIME_LAUNCHES
 @pytest.mark.parametrize("form", list(FORMS))
 def test_a_router_of_each_form_takes_rimes_launch_as_its_xla_route_routes(form):
     """Compare biased, grouped choices and weights against the router's XLA implementation."""
@@ -110,7 +107,6 @@ def test_a_router_of_each_form_takes_rimes_launch_as_its_xla_route_routes(form):
                         truth_fn=reference)
 
 
-@RIME_LAUNCHES
 @COMPILES_ON_CPU
 def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device(monkeypatch):
     """The gate is planned once with two local sequences and the entire bias, then launched on those rows."""
@@ -164,7 +160,6 @@ def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device(monk
     assert planned == [router_call.operands]
 
 
-@RIME_LAUNCHES
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("tokens", "capacity"), [(1, None), (32, None), (32, 0.5)])
 def test_a_moe_step_reads_its_routers_counts_and_counts_no_slots_again(tokens, capacity):
