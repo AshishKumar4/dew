@@ -252,8 +252,8 @@ def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="
     end = outer + blocks * WINDOW_READS.block_size
     loop = Loop(6, layers=(outer, end), step_norm=False, remat=remat, backprop_steps=4, sampler="exp",
                 exits=exits, gathered=gathered, rule=WINDOW_READS)
-    return tiny(**{"num_layers": end + outer, "dtype": dtype, "loop": loop, "remat": CHUNKED if remat else None,
-                   "mixture": Mixture(experts=4, top_k=2), **fields})
+    return tiny(**{"num_layers": end + outer, "dtype": dtype, "loop": loop,
+                   "remat": CHUNKED if remat else None, "mixture": Mixture(experts=4, top_k=2), **fields})
 
 
 @pytest.mark.parametrize("blocks", [2, 4], ids=["one run", "two runs"])
