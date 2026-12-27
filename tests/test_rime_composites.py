@@ -1316,13 +1316,13 @@ def _named_step(rows: int, depth: int, width: int, *, transposed: bool = True):
 
 
 @NATIVE_RIME
-@pytest.mark.parametrize(("rows", "expected_call"), [(1, "splitk_gemv"), (4, "gemm")])
+@pytest.mark.parametrize(("rows", "expected_call"), [(1, "splitk_gemv"), (4, "splitk_gemv"), (64, "gemm")])
 def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(rows, expected_call):
     """A draw's rows (`moe.inference_exchanges`) by a matrix lying depth-contiguous (`gemm`'s
-    `transpose_rhs`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) at 1 row and
-    `rime.gemm` at multi-row draws (`rows >= 2`) by default, reading the matrix where it lies with no
-    matrix-sized copy (no pad, no transpose), its value the product's (sm103, compile-only; its sums
-    interpreted on a CPU)."""
+    `transpose_rhs`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) across
+    1-row and small multi-row decode batches where derived pricing prefers it, and `rime.gemm` once
+    batch rows outgrow GEMV's 32-row tile, reading the matrix where it lies with no matrix-sized copy
+    (no pad, no transpose), its value the product's (sm103, compile-only; its sums interpreted on CPU)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
