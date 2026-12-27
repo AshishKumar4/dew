@@ -9,8 +9,17 @@ import time
 from pathlib import Path
 
 import pytest
-from armada_support import (ON_SRC, cached, commit, fetcher, interpreter, lifetime_task, loaded, reusable_now,
-                            written)
+from armada_support import (
+    ON_SRC,
+    cached,
+    commit,
+    fetcher,
+    interpreter,
+    lifetime_task,
+    loaded,
+    reusable_now,
+    written,
+)
 
 
 @pytest.fixture

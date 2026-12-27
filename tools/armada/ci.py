@@ -368,8 +368,8 @@ TIER_GPU = "DEW_TIER_GPU"
 GPU_LANE = ("tools/armada/ci.py", "tools/armada/lanes.py", "tools/armada/running.py", "tools/armada/pins.py")
 """The modules a GPU lane's file runs under beyond what every file's run shares (`SHARED`), each by its code
 (`code_of`): the environment a file runs in on a GPU (a user's process's, `VARIANTS`; its pool's fraction,
-preallocation and threads, `lanes.gpu_lane`), its share and deadline, its prepare (`lanes.gpu_prepared`) and the
-process that runs it (`running.tested`), where a CPU task's are the session's (row 15331: the lane's
+preallocation and threads, `lanes.gpu_lane`), its share and deadline, its prepare (`lanes.gpu_prepared`)
+and the process that runs it (`running.tested`), where a CPU task's are the session's (row 15331: the lane's
 environment moved to lanes.py, which its key did not read, and an edit to it reused a green row)."""
 
 

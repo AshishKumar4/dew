@@ -17,7 +17,6 @@ import signal
 import socket
 import stat
 import subprocess
-import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -195,8 +194,7 @@ def told(out: Path, code: int) -> int:
             lines = (found.get("output") or "").strip().splitlines()
             shown = (lines if len(lines) <= 2 * ci.TOLD_LINES
                      else [*lines[:ci.TOLD_LINES], "...", *lines[-ci.TOLD_LINES:]])
-            with _console() as console:
-                console.say("\n".join([f"RED {found['name']}", *(f"  | {line}" for line in shown)]))
+            _say("\n".join([f"RED {found['name']}", *(f"  | {line}" for line in shown)]))
     config = ci.REPO / ".armada.json"
     red = int(json.loads(config.read_text()).get("task", {}).get("redExit", 0)) if config.is_file() else 0
     return code or (red if any(found["exitCode"] for found in rows) else 0)
@@ -344,8 +342,7 @@ def reused_rows(python: str, tests: list[str], group: str, common: str, network:
                                    inline=inline, replacement=True, held_class=held_class, until=until))]
     if rows:
         classes = ci.reused_classes(network, held_class=held_class)
-        print(f"{len(rows)} files ran green on these inputs on {', '.join(classes)}; "
-              "their rows are reused")
+        _say(f"{len(rows)} files ran green on these inputs on {', '.join(classes)}; their rows are reused")
     return rows
 
 
@@ -443,7 +440,7 @@ def _console() -> Iterator[_Console]:
     """Do not change the launcher's inherited file status flags or acquire Python's stdout lock.
     A pipe or terminal gets its own open file description. A socket has nonblocking sends.
     A regular file must keep the caller's offset."""
-    fd = sys.stdout.fileno()
+    fd = 1  # The launcher's stdout, even when Python is capturing output in memory.
     mode = os.fstat(fd).st_mode
     if stat.S_ISSOCK(mode):
         with socket.socket(fileno=os.dup(fd)) as sock:
@@ -456,6 +453,12 @@ def _console() -> Iterator[_Console]:
             os.close(private)
     else:
         yield _Console(fd, lambda data: os.write(fd, data))
+
+
+def _say(message: str) -> None:
+    """A supervisor message outside the relay, even when a preceding run filled the launcher's pipe."""
+    with _console() as console:
+        console.say(message)
 
 
 def _run_group(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
@@ -948,7 +951,7 @@ def read_json(path: Path) -> dict | None:
     try:
         found = json.loads(path.read_text())
     except json.JSONDecodeError as cut:
-        print(f"ci: {path} holds no whole JSON ({cut}): read as none", flush=True)
+        _say(f"ci: {path} holds no whole JSON ({cut}): read as none")
         return None
     return found if isinstance(found, dict) else None
 
