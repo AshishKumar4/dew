@@ -54,7 +54,6 @@ from dew.nn.activations import GatedActivation, Situ
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture, layer_scalar_mode
 from dew.nn.backbones.layer_plan import LayerKind
-from dew.nn.hyper_connections import HyperConnections
 from dew.nn.mixers import AttentionMixer, MixerBase
 from dew.nn.rope import RopeScaling, YarnScaling
 from dew.nn.sharding import boxed_axes
@@ -331,7 +330,6 @@ type Ramp = Llama3Ramp | YarnRamp
 
 type KindFields = NativeFields[LayerKind]
 type MixtureFields = NativeFields[Mixture]
-type HyperConnectionsFields = NativeFields[HyperConnections]
 type SituFields = NativeFields[Situ]
 type DecoderFields = NativeFields[CausalTransformer]
 

@@ -40874,7 +40874,7 @@ null,
 1159917568,
 "task"
 ],
-"tests/test_precision_policy.py::test_a_raise_and_lowering_by_powers_of_two_are_ieee_from_the_bits_on_a_flushing_cpu": [
+"tests/test_precision_policy.py::test_a_raise_by_powers_of_two_and_a_binade_are_ieee_from_the_bits_on_a_flushing_cpu": [
 0.101,
 0.242,
 1159917568,
