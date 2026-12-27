@@ -832,12 +832,19 @@ def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_e
     path.write_text(json.dumps(record))
     legacy = Checkpoints(str(tmp_path / "frozen"))
     assert identical(legacy.restore(second, 6)[0].variables, second.variables)
-    leaves = flatten_dict(second.variables)
+    # A layout can replicate a frozen table after sizing it for this mesh's
+    # vocabulary rule. The legacy step did not record that physical extent.
+    whole = dataclasses.replace(layout, frozen_whole=True)
+    trainer = Trainer(objective, optax.sgd(0.1), key=3, advanced=TrainerAdvanced(layout=whole),
+                      mesh=MeshSpec(fsdp=5).build(jax.devices()[:5]), checkpoints=legacy)
+    replicated = trainer.place()[0]
+    assert identical(legacy.restore(replicated, 6)[0].variables, second.variables)
+    leaves = flatten_dict(replicated.variables)
     active = leaves[table]
-    assert isinstance(active, jax.Array)
+    assert isinstance(active, jax.Array) and active.sharding.is_fully_replicated
     leaves[table] = jax.ShapeDtypeStruct((175, *active.shape[1:]), active.dtype, sharding=active.sharding)
     with pytest.raises(ValueError):
-        legacy.restore(dataclasses.replace(second, variables=unflatten_dict(leaves)), 6)
+        legacy.restore(dataclasses.replace(replicated, variables=unflatten_dict(leaves)), 6)
 
 
 def test_a_prefix_stores_name_of_a_host_table_is_that_of_its_own_rows_however_many_devices_pad_it():

@@ -250,22 +250,11 @@ class HeldRows:
     def held_shape(self, names: Names, shape: Sequence[int], *, template=None) -> tuple[int, ...]:
         """`shape`, of the leaf at `names`, with each table axis holding its own rows or more (another
         placement's padding) at its held rows. An earlier step recorded only its logical extent. A shared
-        frozen store can predate its placement, so recover the padding from the template's table shards."""
-        from dew.mesh import vocabulary_held
-        from dew.nn.host_memory import on_host
-
+        frozen store can predate its placement, so recover the padding from the template's mesh."""
         held = list(shape)
         for axis, rows, kept in self.axes(names, len(shape)):
-            if kept is None:
-                sharding = getattr(template, "sharding", None)
-                if isinstance(sharding, NamedSharding) and on_host(template):
-                    split = spec_partitions(sharding.spec, len(shape))[axis]
-                    kept, = vocabulary_held((rows,), ("vocab",), rules=(("vocab", split),),
-                                            mesh=sharding.mesh)
-                else:
-                    kept = rows
             if held[axis] >= rows:
-                held[axis] = kept
+                held[axis] = _legacy_extent(template, axis, rows) if kept is None else kept
         return tuple(held)
 
     def own_size(self, tree) -> int:
@@ -355,6 +344,23 @@ _READ: contextvars.ContextVar[HeldRows] = _cache.untraced(
 """The tables the read in context holds (`HeldRows.reading`). The checkpoint's reader asks it on the host
 and no trace does (`_cache.untraced`), so a program traced within a read keeps its kernels' prices and
 lowerings."""
+
+
+def _legacy_extent(template, axis: int, rows: int) -> int:
+    """An old step saved neither the padding nor the vocabulary rule. That rule rounds up to a
+    product of parameter axes before `frozen_whole` or `min_shard` can replicate the table. Accept
+    only an actual next multiple on this mesh, never another whole shard of extra rows."""
+    from dew.distributed.placement import parameter_axes
+    from dew.nn.host_memory import on_host
+
+    sharding = getattr(template, "sharding", None)
+    if not isinstance(sharding, NamedSharding) or not on_host(template):
+        return rows
+    mesh, size = sharding.mesh, template.shape[axis]
+    widths = {1}
+    for name in parameter_axes(mesh.axis_names):
+        widths |= {count * mesh.shape[name] for count in widths}
+    return size if any(0 <= size - rows < count and size % count == 0 for count in widths) else rows
 
 
 def _whole_along(leaf, shape: tuple[int, ...]):

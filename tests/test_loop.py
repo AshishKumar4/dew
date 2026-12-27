@@ -1788,6 +1788,25 @@ def test_a_training_step_rounding_its_gradients_stochastically_traces_each_later
                for traced in instruction.traced)
 
 
+@pytest.mark.usefixtures("scanned_stacks")
+def test_a_residual_read_loop_steps_the_layers_that_follow_its_scanned_exits():
+    """Each exit and the final coda share a scope. A resident AdamW step probes
+    that coda for an in-backward update, splitting all its training streams."""
+    from dew.nn.pass_rules import PassReads
+
+    loop = Loop(4, step_norm=False, layers=(2, 6), rule=ResidualReads(2, PassReads(4), previous_weight=.25))
+    model = tiny(num_layers=8, loop=loop, dtype="bfloat16")
+    task = LMObjective(model, 8, pass_weights="mean")
+    trainer = Trainer(task, optax.adamw(1e-3), key=3, remat="full", split=1,
+                      mesh=MeshSpec().build(jax.devices()[:1]), advanced=TrainerAdvanced(layout=Layout()))
+    before = trainer.initial_state().variables["params"]["layers_7"]
+    trained = trainer.fit(token_rows(VOCAB, 2, 9), steps=1)
+    after = trainer.stored(trained).variables["params"]["layers_7"]
+    assert int(trained.updates) == 1
+    assert any(not np.array_equal(x, y) for x, y in zip(jax.tree.leaves(before), jax.tree.leaves(after),
+                                                        strict=True))
+
+
 def test_a_training_step_drawing_dropout_masks_keeps_its_passes_under_the_scan():
     """Dropout in the decoder or an adapter retains the scan and its exact mask replay."""
     from block_support import wrapped
