@@ -132,18 +132,21 @@ def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
               "spinning.start()\nstarted.wait()\nprint(sys.argv[1], file=sys.stderr, flush=True)\n"
               "print(spinning.native_id, 'piped', sep='\\n', flush=True)\nsys.stdin.read()\n")
     report = "\n".join(f"stream {n} waits for event {n + 1} on device {n % 4}" for n in range(256))
-    with tempfile.TemporaryFile() as held:
-        process = subprocess.Popen([sys.executable, "-c", source, report], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=held, text=True)
-    try:
-        computing = int(process.stdout.readline())
-        pid = tmp_path / "pid"
-        pid.write_text(str(process.pid))
-        assert (ci.stalls.printed(pid), process.stdout.readline()) == (report, "piped\n")
-        threads = {thread.tid: thread for thread in ci.stalls.activity(pid)}
-    finally:
-        process.kill()
-        process.wait()
+    reader, writer = os.pipe()
+    with os.fdopen(reader) as streamed:
+        with os.fdopen(writer, "w") as output, tempfile.TemporaryFile() as held:
+            process = subprocess.Popen([sys.executable, "-c", source, report], stdin=subprocess.PIPE,
+                                       stdout=output, stderr=held)
+        try:
+            computing = int(streamed.readline())
+            pid = tmp_path / "pid"
+            pid.write_text(str(process.pid))
+            captured = ci.stalls.printed(pid)
+            threads = {thread.tid: thread for thread in ci.stalls.activity(pid)}
+        finally:
+            process.kill()
+            process.wait()
+        assert (captured, streamed.read()) == (report, "piped\n")
     # The waiting thread sleeps in the kernel, and the computing one used ten times its CPU at least: a
     # sleeping thread may be charged a clock tick (0.01 s) on a busy host, so no reading of its time is
     # exactly none (0.01 s against the computing thread's 1.0).
