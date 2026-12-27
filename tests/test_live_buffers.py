@@ -721,46 +721,88 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
     from dew.training.live_buffers import RimePlan
     from dew.training.memory import LiveProfile
 
-    def tensor(kind, size, first, last, name="", names=(), number=None, shape=(4, 4)):
+    def tensor(kind, size, first, last, name="", names=(), number=None, shape=(4, 4), *, host=False):
+        life = {"first": first, "last": last, "name": name, "source": None, "names": list(names)}
         return {"bytes": size, "shape": list(shape), "dtype": "f32", "kind": kind, "number": number,
-                "first": first, "last": last, "name": name, "source": None, "names": list(names)}
+                "memory_space": "pinned_host" if host else "device",
+                "in_workspace": not host and kind in ("temporary", "workspace"),
+                **life, "lifetimes": [] if first is None else [life]}
 
     forward, backward = "jit(step)/jvp(loss)", "jit(step)/transpose(jvp(loss))"
-    tensors = [tensor("parameter", 64, 0, 3, number=0), tensor("parameter", 32, 0, 3, number=1, shape=(8,)),
-               tensor("temporary", 256, 0, 3, f"{forward}/dot_general", ("h",), shape=(8, 8)),
+    tensors = [tensor("parameter", 64, 0, 7, number=0), tensor("parameter", 32, 0, 4, number=1, shape=(8,)),
+               tensor("temporary", 256, 0, 9, f"{forward}/dot_general", ("h",), shape=(8, 8)),
                tensor("temporary", 128, 1, 1, f"{forward}/tanh"),
-               tensor("temporary", 512, 2, 3, f"{backward}/dot_general"),
-               tensor("workspace", 1024, 2, 2, f"{backward}/dot_general", shape=(1024,)),
-               tensor("output", 64, 3, 3, f"{backward}/reduce_sum", number=0),
-               tensor("temporary", 96, 0, 3, f"{forward}/while/body/dynamic_update_slice"),
+               tensor("temporary", 512, 7, 9, f"{backward}/dot_general"),
+               tensor("workspace", 1024, 7, 7, f"{backward}/dot_general", shape=(1024,)),
+               tensor("output", 64, 9, 10, f"{backward}/reduce_sum", number=0),
+               tensor("temporary", 96, 2, 9, f"{forward}/while/body/dynamic_update_slice", ("stack",)),
                tensor("temporary", 8, 0, 0, None),
                # An input the compile keeps that no step reads (`keep_unused`): Rime states no steps of it.
                tensor("parameter", 16, None, None, number=2),
                # Both passes read h through a view. A slice of an entry argument shares its storage too.
-               tensor("temporary", 128, 1, 3, shape=(4, 8)),
-               tensor("temporary", 32, 2, 2, shape=(2, 4))]
+               tensor("temporary", 128, 1, 9, shape=(4, 8)),
+               tensor("temporary", 32, 7, 7, shape=(2, 4)),
+               tensor("temporary", 4096, 0, 7, f"{forward}/q_proj", ("q_proj",), host=True),
+               tensor("temporary", 512, 10, 10, f"{backward}/add"),
+               tensor("output", 64, 15, 15, f"{backward}/reduce_sum", number=1)]
     for index, each in enumerate(tensors):
         each["storage"] = index
     tensors[10]["storage"], tensors[11]["storage"] = 2, 0
-    steps = [{"kind": "kernel", "reads": [0, 1], "writes": [2, 7, 8]},
-             {"kind": "kernel", "reads": [10], "writes": [3]},
-             {"kind": "library", "reads": [10, 11], "writes": [4, 5]},
-             {"kind": "kernel", "reads": [4, 10, 7], "writes": [6]}]
+    # Two independent scans reuse slot 7. The second stack is not live at the first peak.
+    first = tensors[7]["lifetimes"][0]
+    second = {**first, "first": 11, "last": 15, "names": ["later"]}
+    tensors[7].update(last=15, lifetimes=[first, second])
+
+    def step(kind, reads, writes, *, data=None, fills=()):
+        name = next((tensors[i]["name"] for i in writes if tensors[i]["name"]), None)
+        return {"kind": kind, "name": name, "reads": reads, "writes": writes,
+                "write_names": [None if tensors[i]["kind"] == "workspace" else tensors[i]["name"]
+                                for i in writes],
+                "data_reads": reads if data is None else data, "fills": fills}
+
+    steps = [step("kernel", [0, 1], [2, 8, 12]), step("kernel", [10], [3]),
+             step("zero", [], [7], fills=[7]), step("loop_start", [7, 1], [], data=[]),
+             step("kernel", [1, 7], [7], data=[1], fills=[7]), step("loop_end", [], [7]),
+             step("loop_start", [10, 7, 11, 12], [], data=[]),
+             step("library", [10, 7, 11, 12], [4, 5]), step("loop_end", [], [4]),
+             step("kernel", [4, 10, 7], [6]), step("kernel", [6], [13]),
+             step("copy", [], [7], fills=[7]), step("loop_start", [7], [], data=[]),
+             step("kernel", [7], [7], data=[], fills=[7]), step("loop_end", [], [7]),
+             step("kernel", [7], [14])]
     plan = {"format": 1, "temporary_bytes": 2048, "tensors": tensors, "steps": steps,
-            "loops": [{"start": 0, "end": 0, "stacked": [7]}]}
+            "loops": [{"start": 3, "end": 5, "stack_lifetimes": [{"storage": 7, "complete": True, **first}]},
+                      {"start": 6, "end": 8, "stack_lifetimes": []},
+                      {"start": 12, "end": 14, "stack_lifetimes": [{"storage": 7, "complete": True,
+                                                                  **second}]}]}
     read = RimePlan(json.loads(json.dumps(plan)))
 
     live, allocation = read.peak()
     assert sorted((buffer.instruction, buffer.kind, buffer.role) for buffer in live) == sorted([
         ("tensor 2", "temporary", ""), ("tensor 4", "temporary", ""), ("tensor 5", "temporary", "workspace"),
         ("tensor 7", "temporary", ""), ("tensor 6", "output", ""), ("tensor 0", "parameter", ""),
-        ("tensor 1", "parameter", ""), ("tensor 9", "parameter", "")])
-    assert 9 not in {interval.buffer for interval in read.intervals()}
+        ("tensor 1", "parameter", ""), ("tensor 9", "parameter", ""), ("tensor 14", "output", "")])
+    assert {9, 12}.isdisjoint(interval.buffer for interval in read.intervals())
     assert allocation == {"allocated": 2048, "arrays": 1888, "tables": 0, "no_peak": 0, "unattributed": 160}
 
     profile = LiveProfile.of(read.intervals(), frozenset({(1, 0)}))
     held = {buffer.buffer: buffer for buffer in profile.held}
-    assert held[2].residual and held[2].until == 2 and not held[3].residual and held[7].stack == (0, 0)
+    assert held[2].residual and held[2].until == 2 and not held[3].residual
+    assert {b.names: (b.stack, b.start, b.end) for b in profile.held if b.storage == 7} == {
+        ("stack",): ((0, 0), 2, 10), ("later",): ((2, 0), 11, 16)}
     assert held[2].scaled is None and held[8].op_name == ""
     assert profile.most == 1888
     assert profile.frees(lambda op_name, names: "h" in names) == 256
+    assert profile.frees(lambda op_name, names: "stack" in names) == 96
+    assert profile.frees(lambda op_name, names: "later" in names) == 0
+    # A partially rewritten stack retains the incoming allocation, as does
+    # a fused consumer with a forward result alongside the backward's.
+    plan["loops"][0]["stack_lifetimes"][0]["complete"] = False
+    partial = LiveProfile.of(RimePlan(plan).intervals(), frozenset())
+    assert partial.frees(lambda op_name, names: "stack" in names) == 0
+    plan["loops"][0]["stack_lifetimes"][0]["complete"] = True
+    tensors[3]["lifetimes"].append({**tensors[3]["lifetimes"][0], "first": 7, "last": 7})
+    steps[7]["writes"].append(3)
+    steps[7]["write_names"].append(tensors[3]["name"])
+    joined = LiveProfile.of(RimePlan(plan).intervals(), frozenset())
+    assert joined.most == 1888 + 128
+    assert joined.frees(lambda op_name, names: "stack" in names) == 0
