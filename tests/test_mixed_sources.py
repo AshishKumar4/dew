@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, RIME_LAUNCHES, rime_routes
+from generation_support import COMPILES_ON_CPU, rime_routes
 from jax.core import ShapedArray
 from kernel_compile import lowered_for
 from reference_error import assert_rows_near
@@ -411,7 +411,6 @@ def test_a_reads_meaning_forms_each_weight_rows_terms_once(path):
     assert not rowed, rowed
 
 
-@RIME_LAUNCHES
 def test_a_gpus_read_states_its_route_xlas_arithmetic_with_why_rimes_launch_does_not_take_it():
     """A read on a GPU (an H100's, its launch's meaning on this host) states its selector's route
     (`mixed_sources.MIXED_SOURCES`): Rime's launch for a float32 read, and for a float64 one XLA's
@@ -453,7 +452,6 @@ def test_a_whole_read_named_rimes_takes_its_launch_and_one_named_none_xlas_arith
             sources, operands["starts"], at, tables, norm_eps=1e-6))(values)
 
 
-@RIME_LAUNCHES
 def test_a_named_mixed_read_shifts_the_given_stream_and_its_gradient():
     """A separately supplied stream takes the departure once, even for a partial last source whose
     state is distinct. Its cotangent goes to that stream, independently of the source's."""
@@ -481,7 +479,6 @@ def test_a_named_mixed_read_shifts_the_given_stream_and_its_gradient():
                                  named, scaled=2e-5)
 
 
-@RIME_LAUNCHES
 def test_reads_alike_ask_rimes_planner_of_their_launch_once():
     """Two real mixed reads with the same outputs share a planner trace. Asking for the stream too
     needs another. A fresh context variable gives the four calls their own trace context even on a

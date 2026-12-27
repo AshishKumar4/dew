@@ -98,7 +98,7 @@ def lowering_platform(device) -> str | None:
 
 
 def is_rime_composite(equation: jcore.JaxprEqn) -> bool:
-    """Whether `equation` is a `stablehlo.composite` lowered by `librime_xla.a` (`rime.*`)."""
+    """Whether `equation` is a `stablehlo.composite` lowered by `librime_xla.so` (`rime.*`)."""
     return equation.primitive.name == "composite" and str(equation.params.get("name", "")).startswith("rime.")
 
 

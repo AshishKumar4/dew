@@ -243,13 +243,11 @@ _PLAIN = (np.generic, np.dtype, bool, int, float, complex, str, bytes, enum.Enum
 
 
 def declined_here(launch: Callable, *operands) -> str | None:
-    """Why Rime does not run `launch`'s composites at `operands` (abstract) where the call is traced: the
-    active JAX lowers no Rime composite, no target names Rime's GPU, or its planner declines them
-    (`verdict`, keyed by the launch itself); None where they run."""
+    """Why Rime does not run `launch`'s composites at `operands` (abstract) where the call is traced: no
+    target names Rime's GPU, or its planner declines them (`verdict`, keyed by the launch itself); None
+    where they run."""
     from dew._rime.rows_dispatch import target_sm
 
-    if not rime_composites_supported():
-        return "the active JAX build does not lower Rime composites"
     if (sm := target_sm()) is None:
         return "no target names Rime's GPU"
     return verdict(sm, launch, launch, *operands)
@@ -509,19 +507,6 @@ def _first_split(whole: jax.Array, splits: int, axis: int, empty: float = 0.0) -
     return jnp.where(first, laid, jnp.float32(empty))
 
 
-@functools.lru_cache(maxsize=1)
-def rime_composites_supported() -> bool:
-    """Whether this JAX build supports `lax.composite` across `vmap` and `checkify`."""
-    from jax._src import checkify
-    from jax._src.interpreters import batching
-    from jax._src.lax.lax import composite_p
-
-    return (
-        composite_p in batching.fancy_primitive_batchers
-        and composite_p in checkify.error_checks
-    )
-
-
 XLA_PASSTHROUGH = "rime.xla_passthrough"
 """Unadmitted `stablehlo.composite` name wrapping forced-XLA calls on CUDA targets so Stage 5
 `RimeFusionRewriter` treats them as opaque even under direct `jax.jit().compile()`, while
@@ -559,7 +544,7 @@ def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None)
 
     from dew.nn.kernels import generation
 
-    if _PLANNING.get() is not None or _MEANING.get() or not rime_composites_supported():
+    if _PLANNING.get() is not None or _MEANING.get():
         return fn(*args)
     if generation.assumption() is not None and generation.lowering_capability() is None:
         return fn(*args)

@@ -348,11 +348,6 @@ def declined_launches(source: str | hlo.Module | hlo.NativeModule | jax.stages.C
     """Each launch a compiled module planned that XLA's Rime pass declined after partitioning, its composite
     inlined in its place and its decomposition run (`DECLINED`, row 20259): by its composite's name and why.
     The module records these even when XLA's inliner leaves no attribute on an instruction."""
-    from dew._rime.composites import rime_composites_supported
-
-    # A build without the composite pass has no module attribute binding either.
-    if not rime_composites_supported():
-        return ()
     if isinstance(source, jax.stages.Compiled):
         modules = hlo.compiled_modules(source)
     else:

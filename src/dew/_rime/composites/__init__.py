@@ -1,13 +1,13 @@
 """StableHLO `rime.*` composite emitters with exact portable JAX decompositions.
 
 Each function emits a `stablehlo.composite` op (`version=1`) via `jax.lax.composite`
-whose name, operand order, result order, and attribute types match `librime_xla.a`
+whose name, operand order, result order, and attribute types match `librime_xla.so`
 (`rime-xla/src/stage4_{rows,families,gemm,attention,recurrence}.rs`) and
 `RimeCompositeRewriter` (`rime_composite_rewriter.cc`).
 
-On GPU builds carrying `@rime_xla`, XLA rewrites each admitted `rime.*` composite into
-a native `CustomKernelThunk` (with TMA, PDL, and cluster launches). On CPU, TPU, or
-declined shapes, XLA inlines the exact portable decomposition body.
+On GPU builds loading `librime_xla.so` from the `rime` wheel, XLA rewrites each admitted
+`rime.*` composite into a native `CustomKernelThunk` (with TMA, PDL, and cluster launches).
+On CPU, TPU, or declined shapes, XLA inlines the exact portable decomposition body.
 """
 
 from __future__ import annotations
@@ -53,7 +53,6 @@ from .common import (
     launch,
     meaning,
     planned,
-    rime_composites_supported,
     verdict,
 )
 from .gemm import (
@@ -159,7 +158,6 @@ __all__ = [
     "recurrence_step",
     "recurrence_step_staged",
     "reduction",
-    "rime_composites_supported",
     "router",
     "row_chain",
     "row_map",

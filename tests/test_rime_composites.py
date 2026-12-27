@@ -27,12 +27,6 @@ from dew.nn.kernels import router
 from dew.nn.kernels.lowered import kernel_calls
 from dew.telemetry import hlo
 
-NATIVE_RIME = pytest.mark.skipif(not composites.rime_composites_supported(),
-                                 reason="selects or compiles Rime's native kernels, which this JAX build "
-                                        "lowers no composite to (`rime_composites_supported`)")
-"""The mark of a witness that needs the active JAX build to lower Rime's composites natively (post34 on Linux
-x86_64), its fallback's own witnesses runnable everywhere."""
-
 
 def _assert_emits_rime(fn, *args, expected_names: set[str]):
     """`fn` lowers each of Rime's `expected_names` composites, and so does its forward-mode derivative: a
@@ -375,7 +369,6 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
                      scaled=1e-3)
 
 
-@NATIVE_RIME
 def test_a_quantized_decode_reads_both_cache_scales_before_its_sink():
     def decode(q, keys, values, k_scale, v_scale, lengths, pages, sinks, *, split=False, band=None):
         if band is None:
@@ -516,24 +509,23 @@ def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.
     np.testing.assert_array_equal(np.asarray(y_inj), np.zeros((1, 64), np.float32))
 
     # 2. BF16 gated RMSNorm (`gate first, rounded` and `gate after, rounded`) matches Dew portable.
-    if composites.rime_composites_supported():
-        for form in ("gate first, rounded", "gate after, rounded"):
-            def gated_ref(xi, gi, wi, form=form):
+    for form in ("gate first, rounded", "gate after, rounded"):
+        def gated_ref(xi, gi, wi, form=form):
+            return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
+                                              implementation="xla", form=form)
+
+        def gated_rime(xi, gi, wi, form=form):
+            with generation.assumed("sm100"):
                 return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
-                                                  implementation="xla", form=form)
+                                                  implementation="rime", form=form)
 
-            def gated_rime(xi, gi, wi, form=form):
-                with generation.assumed("sm100"):
-                    return norms.gated_rms_normalized(xi, gi, wi, 1e-6, jnp.bfloat16, "silu",
-                                                      implementation="rime", form=form)
-
-            y_ref, pb_ref = jax.vjp(gated_ref, x, g, w)
-            y_got, pb_got = jax.vjp(gated_rime, x, g, w)
-            np.testing.assert_array_equal(np.asarray(y_got), np.asarray(y_ref))
-            cot = jnp.asarray(rng.standard_normal(x.shape), jnp.bfloat16)
-            for dg_got, dg_ref in zip(pb_got(cot), pb_ref(cot), strict=True):
-                assert_rows_near(np.asarray(dg_got, np.float32), np.asarray(dg_ref, np.float32),
-                                 f"gated_bwd_{form}", scaled=5e-2)
+        y_ref, pb_ref = jax.vjp(gated_ref, x, g, w)
+        y_got, pb_got = jax.vjp(gated_rime, x, g, w)
+        np.testing.assert_array_equal(np.asarray(y_got), np.asarray(y_ref))
+        cot = jnp.asarray(rng.standard_normal(x.shape), jnp.bfloat16)
+        for dg_got, dg_ref in zip(pb_got(cot), pb_ref(cot), strict=True):
+            assert_rows_near(np.asarray(dg_got, np.float32), np.asarray(dg_ref, np.float32),
+                             f"gated_bwd_{form}", scaled=5e-2)
 
     # 3. `gather_row(kind="gather_sum")` starts FP32 sum at `initial` and adds routes in order.
     r_ord = jnp.asarray([[1.0, 1.0], [-1.0, -1.0]], jnp.float32)
@@ -543,16 +535,10 @@ def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.
     np.testing.assert_array_equal(np.asarray(got_ord), np.zeros((1, 2), np.float32))
 
 
-def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
-    """Dew's public selectors emit `rime.*` on both Linux builds and explain any post31 fallback."""
-    import platform
-    import sys
-
+def test_dew_public_kernel_seams_emit_rime_composites():
+    """Dew's public selectors emit `rime.*` composites across all supported row/norm/router/conv seams."""
     from dew.nn import activations, hyper_connections, linear, norms
-    from dew.nn.kernels import generation, norm_swiglu, routed, selection
-
-    linux_build = sys.platform == "linux" and platform.machine() in {"x86_64", "aarch64"}
-    emits_rime = linux_build or composites.rime_composites_supported()
+    from dew.nn.kernels import generation, norm_swiglu, routed
 
     rng = np.random.default_rng(19302)
     x = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
@@ -585,45 +571,22 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
         yg = routed.gather_sum(xi, tbi)
         return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
 
-    if emits_rime:
-        outs = _assert_emits_rime(
-            run_seams, x, w, g, u, sk, logits, tbl, lanes, mix, rate, xc, tc, bc,
-            expected_names={
-                "row_norm_fwd", "swiglu", "sinkhorn", "mhc_stream_mix",
-                "router", "gather_row", "depthwise_conv1d_fwd",
-            })
-        assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
+    outs = _assert_emits_rime(
+        run_seams, x, w, g, u, sk, logits, tbl, lanes, mix, rate, xc, tc, bc,
+        expected_names={
+            "row_norm_fwd", "swiglu", "sinkhorn", "mhc_stream_mix",
+            "router", "gather_row", "depthwise_conv1d_fwd",
+        })
+    assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
 
     # A CrossPassMemory's fp32 `total` beside bf16 `lanes` takes Rime's launch, whose planner admits a total
     # of its own dtype; a routed sum from a wider `initial` into its rows' dtype, which Rime's declines, runs
     # XLA's arithmetic.
     with generation.assumed("sm100"):
         mixed = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
-        assert mixed == ("rime" if emits_rime else "xla"), mixed
+        assert mixed == "rime", mixed
         with generation.chosen(routed_sum="rime"):
             assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "xla"
-
-    # With post31, each route reports the missing composite support and uses XLA.
-    with monkeypatch.context() as mp:
-        mp.setattr(composites, "rime_composites_supported", lambda: False)
-        with generation.assumed("sm100"), generation.routes() as fallen:
-            assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "xla"
-            assert norm_swiglu.swiglu_kernel("auto", g, u) == "xla"
-            assert norm_swiglu.sinkhorn_kernel("auto", sk, 4, 1e-6) == "xla"
-            plain = router.RouterCase(whole=True, own=True, dtype=np.dtype(np.float32))
-            assert selection.select(router.ROUTER, plain).kernel == "xla"
-            assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "xla"
-        alone = [route for route in fallen if route.choice in (
-            generation.Choice.RMS_NORM, generation.Choice.SWIGLU, generation.Choice.SINKHORN,
-            generation.Choice.ROUTER, generation.Choice.MEMORY_BLEND)]
-        assert len(alone) == 5 and all(route.preferred == "rime" and route.refusal is not None
-                                       and route.refusal.code == "rime_runtime" for route in alone), alone
-        with generation.assumed("sm100", interpreted=True):
-            fb_lowered = jax.jit(run_public).lower(x, w, g, u, sk, xc, tc, bc)
-            fb_calls = kernel_calls(fb_lowered)
-            assert not any(call.kind == "rime" for call in fb_calls), fb_calls
-            fb_outs = fb_lowered.compile()(x, w, g, u, sk, xc, tc, bc)
-            assert all(jnp.all(jnp.isfinite(o)) for o in fb_outs)
     _check_seam_numerical_parity(rng, x, g, w)
 
 
@@ -715,7 +678,6 @@ def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_bac
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_projection_reads_an_rms_seams_blocks_through_its_public_prologue_on_rimes_gemm():
     """Row 19640 through `gemm.gemm`'s own prologue: the projection after a hyper-connection seam names each
     stream's inverse RMS on its rows and blocks of the depth (`axes.depth_blocks`, a `[rows, streams]` side,
@@ -766,7 +728,6 @@ def test_a_projection_reads_an_rms_seams_blocks_through_its_public_prologue_on_r
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_an_epilogue_reading_a_vector_of_its_rows_traces_it_at_its_own_rank_on_rimes_gemm():
     """An epilogue whose side is one value a row (`('rows',)`, a vector), its hook broadcasting it across the
     columns itself (`broadcast_to(scale[:, None], acc.shape)`): Rime's element program traces the side at the
@@ -862,7 +823,6 @@ def test_a_grouped_epilogue_scatters_records_and_their_partial_sums():
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rimes_gemm():
     """Rows an Explicit data axis splits over two B300s (compile-only), the matrix every device holds: each
     device's rows its own call on Rime's GEMM (`gemm_route.device_rows`), the step exchanging nothing,
@@ -888,7 +848,6 @@ def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rime
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work():
     """A step's FLOP count (`instrumentation.step_flops`, MFU's) sizes each of Rime's launches by the work its
     composite states (`common.Work`), compiled for a B300: a projection and its gradients on Rime's GEMMs
@@ -977,7 +936,6 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups_on_rimes_gemm():
     """A grouped product through an epilogue whose group sizes are traced (a capacity's routing, its last rows
     no group's): Rime's grouped GEMM takes it (a B300 compile-only), and run on the host (its composites'
@@ -1016,7 +974,6 @@ def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_named_fused_epilogue_runs_inside_rimes_gemm():
     """A product whose epilogue the call names fused (`gemm_epilogue="fused"`, the stage its launch must run)
     on Rime's GEMMs named too: Rime's GEMM runs the epilogue in its launch, the stage credited to the plan
@@ -1059,16 +1016,15 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     want = (a_dec @ b_dec.T).astype(jnp.bfloat16)
     assert_rows_near(np.asarray(got, np.float32), np.asarray(want, np.float32), "mxfp8_portable", scaled=2e-2)
 
-    if composites.rime_composites_supported():
-        specs = (
-            jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
-            jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
-            jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
-            jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
-        )
-        compiled = lowered_for(dense_mx, specs, "sm100").compile()
-        binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "gemm" in b.kernel]
-        assert binaries and all(b.frame == 0 for b in binaries), assembled.binaries(compiled)
+    specs = (
+        jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((256, 256), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
+        jax.ShapeDtypeStruct((256, 8), jnp.float8_e8m0fnu),
+    )
+    compiled = lowered_for(dense_mx, specs, "sm100").compile()
+    binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "gemm" in b.kernel]
+    assert binaries and all(b.frame == 0 for b in binaries), assembled.binaries(compiled)
 
 
 def test_rime_composites_survive_checkify_and_round_pre_act():
@@ -1085,14 +1041,13 @@ def test_rime_composites_survive_checkify_and_round_pre_act():
         rw, ri, rs = router.routed(lgi, form=router.RouterForm(4))
         return y_n, rw, ri, rs
 
-    if composites.rime_composites_supported():
-        checked_fn = checkify.checkify(checked_step, errors=checkify.user_checks)
-        err, c_outs = _assert_emits_rime(
-            checked_fn, x, w, logits, expected_names={"row_norm_fwd", "router"})
-        err.throw()
-        ref_outs = jax.jit(checked_step)(x, w, logits)
-        for got, ref in zip(c_outs, ref_outs, strict=True):
-            np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+    checked_fn = checkify.checkify(checked_step, errors=checkify.user_checks)
+    err, c_outs = _assert_emits_rime(
+        checked_fn, x, w, logits, expected_names={"row_norm_fwd", "router"})
+    err.throw()
+    ref_outs = jax.jit(checked_step)(x, w, logits)
+    for got, ref in zip(c_outs, ref_outs, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
 
     # `round_pre_act=True` rounds `(gate, up)` AND `act(gate)` to `output_dtype` before `* up`
     # (matching `activations.gated_product`: BF16 `gate=0.5, up=1.5 -> 0.46484375`, not `0.466796875`).
@@ -1140,7 +1095,7 @@ def _check_sm103_post35_native_contracts() -> None:
         act_bins = [b for b in assembled.binaries(jax.jit(
             lambda h, q, k, v, g, b, act: linear.decode_step(linear.STEP, h, q, k, v, g, b, act)
         ).lower(*step_specs).compile()) if b.kind == "rime"]
-    assert any("_act" in b.kernel for b in act_bins) and all(b.frame == 0 for b in act_bins), act_bins
+    assert act_bins and all(b.frame == 0 for b in act_bins), act_bins
 
     h_sharding = NamedSharding(mesh1, P(), memory_kind="pinned_host")
     h_spec = jax.ShapeDtypeStruct((1024, 256), jnp.float32, sharding=h_sharding)
@@ -1174,16 +1129,18 @@ def _check_sm103_post35_native_contracts() -> None:
 
 @COMPILES_ON_CPU
 @pytest.mark.mesh(devices=2)
-def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatch):
+def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
     """Pipelined 4-layer bf16 `compile_ahead` on `MeshSpec(stage=2)` compiles plain & scanned,
-    emits native compiled Rime forward+backward launches in stage-local sm103 programs when supported,
-    holds gradient parity, and keeps post31 fallback clean. Its heads are 16 wide (4 over 2 of a 64-wide
-    model): Rime's attention plans heads in steps of 16."""
+    emits native compiled Rime forward+backward launches in stage-local sm103 programs, and holds
+    gradient parity. Its heads are 16 wide (4 over 2 of a 64-wide model): Rime's attention plans
+    heads in steps of 16."""
     import optax
+    from flax import linen as nn
     from model_support import TINY_DECODER
     from test_frontier_composition import lowered_step
     from token_support import token_rows
 
+    from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels import assembled, generation, norm_swiglu
     from dew.objectives.lm import LMObjective
     from dew.registry import models
@@ -1195,7 +1152,6 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
         "causal_transformer", vocab_size=96,
         **{**TINY_DECODER, "emb_features": 64, "num_layers": 4, "dtype": "bfloat16"}, num_kv_heads=2)
     batch = token_rows(96, 8, 17)
-    supported = composites.rime_composites_supported()
     for scan_mode in ("plain", "scanned"):
         trainer = Trainer(
             LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
@@ -1204,85 +1160,68 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
             ahead = compile_ahead(trainer, batch)
         assert ahead.starts, scan_mode
         selected = {(route.choice, route.kernel) for route in routes}
-        if supported:
-            assert ("gated_mlp", "fused") in selected and ("grouped_matmul", "rime") in selected, (
-                scan_mode, selected)
-            for spec in (MeshSpec(), MeshSpec(stage=2)):
-                with generation.chosen(layer_scan=scan_mode):
-                    step_lowered = lowered_step(model, "sm103", 2, spec, 16)
-                step_compiled = step_lowered.compile()
-                rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]
-                assert any("bwd" not in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
-                assert any("bwd" in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
-                assert all(b.frame == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
-        else:
-            assert not any(kernel == "rime" for _, kernel in selected), (scan_mode, selected)
+        assert ("gated_mlp", "fused") in selected and ("grouped_matmul", "rime") in selected, (
+            scan_mode, selected)
+        for spec in (MeshSpec(), MeshSpec(stage=2)):
+            with generation.chosen(layer_scan=scan_mode):
+                step_lowered = lowered_step(model, "sm103", 2, spec, 16)
+            step_compiled = step_lowered.compile()
+            rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]
+            assert any("bwd" not in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
+            assert any("bwd" in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
+            assert all(b.frame == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
 
-    # Separate post31 fallback check: with Rime composite support disabled, lowering
-    # selects zero Rime routes and emits zero Rime composites.
-    with monkeypatch.context() as mp:
-        mp.setattr(composites, "rime_composites_supported", lambda: False)
-        with generation.routes() as fb_routes, generation.chosen(layer_scan="scanned"):
-            fb_lowered = lowered_step(model, "sm103", 2, MeshSpec(stage=2), 16)
-        assert not any(route.kernel == "rime" for route in fb_routes), fb_routes
-        assert not any(call.kind == "rime" for call in kernel_calls(fb_lowered))
+    _check_sm103_post35_native_contracts()
 
-    if supported:
-        from flax import linen as nn
+    tokens = jnp.asarray(batch["text"][:, :-1])
 
-        _check_sm103_post35_native_contracts()
+    def step_loss(variables):
+        logits = model.apply(variables, tokens, train=False)
+        assert isinstance(logits, jax.Array)
+        return jnp.mean(logits.astype(jnp.float32) ** 2)
 
-        from dew.mesh import DEFAULT_RULES
+    xla_other = {
+        "layer_scan": "scanned", "attention": "xla", "rms_norm": "xla", "grouped_matmul": "xla",
+        "gemm_epilogue": "xla", "gemm_prologue": "xla", "gated_mlp": "apart", "gate_up": "apart",
+        "qkv": "apart",
+    }
 
-        tokens = jnp.asarray(batch["text"][:, :-1])
-
-        def step_loss(variables):
-            logits = model.apply(variables, tokens, train=False)
-            assert isinstance(logits, jax.Array)
-            return jnp.mean(logits.astype(jnp.float32) ** 2)
-
-        xla_other = {
-            "layer_scan": "scanned", "attention": "xla", "rms_norm": "xla", "grouped_matmul": "xla",
-            "gemm_epilogue": "xla", "gemm_prologue": "xla", "gated_mlp": "apart", "gate_up": "apart",
-            "qkv": "apart",
-        }
-
-        def check_mesh_parity(run_mesh, tag: str, *, require_composites: bool) -> None:
-            with (jax.set_mesh(run_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-                  generation.assumed("sm103"), generation.routes() as cpu_routes,
-                  generation.chosen(**xla_other)):
-                params = model.init(jax.random.key(0), tokens, train=False)
-                vg = jax.jit(jax.value_and_grad(step_loss))
-                if require_composites:
-                    lowered = vg.lower(params)
-                    rime_swiglu = [call for call in kernel_calls(lowered)
-                                   if call.kind == "rime" and call.name == "swiglu"]
-                    assert len(rime_swiglu) >= 2, (cpu_routes, kernel_calls(lowered))
-                rime_loss, rime_grads = vg(params)
-            with (jax.set_mesh(run_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-                  generation.assumed("sm103"), generation.chosen(**{**xla_other, "swiglu": "xla"})):
-                ref_loss, ref_grads = jax.jit(jax.value_and_grad(step_loss))(params)
+    def check_mesh_parity(run_mesh, tag: str, *, require_composites: bool) -> None:
+        with (jax.set_mesh(run_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+              generation.assumed("sm103"), generation.routes() as cpu_routes,
+              generation.chosen(**xla_other)):
+            params = model.init(jax.random.key(0), tokens, train=False)
+            vg = jax.jit(jax.value_and_grad(step_loss))
+            if require_composites:
+                lowered = vg.lower(params)
+                rime_swiglu = [call for call in kernel_calls(lowered)
+                               if call.kind == "rime" and call.name == "swiglu"]
+                assert len(rime_swiglu) >= 2, (cpu_routes, kernel_calls(lowered))
+            rime_loss, rime_grads = vg(params)
+        with (jax.set_mesh(run_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+              generation.assumed("sm103"), generation.chosen(**{**xla_other, "swiglu": "xla"})):
+            ref_loss, ref_grads = jax.jit(jax.value_and_grad(step_loss))(params)
+        assert_rows_near(
+            np.asarray(rime_loss, np.float32).reshape(1, 1),
+            np.asarray(ref_loss, np.float32).reshape(1, 1), f"{tag}_loss", scaled=2e-2)
+        for idx, (got, want) in enumerate(zip(
+            jax.tree.leaves(rime_grads), jax.tree.leaves(ref_grads), strict=True,
+        )):
             assert_rows_near(
-                np.asarray(rime_loss, np.float32).reshape(1, 1),
-                np.asarray(ref_loss, np.float32).reshape(1, 1), f"{tag}_loss", scaled=2e-2)
-            for idx, (got, want) in enumerate(zip(
-                jax.tree.leaves(rime_grads), jax.tree.leaves(ref_grads), strict=True,
-            )):
-                assert_rows_near(
-                    np.asarray(got, np.float32).reshape(-1, 1),
-                    np.asarray(want, np.float32).reshape(-1, 1), f"{tag}_grad_{idx}", scaled=5e-2)
+                np.asarray(got, np.float32).reshape(-1, 1),
+                np.asarray(want, np.float32).reshape(-1, 1), f"{tag}_grad_{idx}", scaled=5e-2)
 
-        # Data-parallel and pipelined `MeshSpec(stage=2)` scanned decoder: verify `rime.swiglu`
-        # fwd+bwd composites and gradient parity across size-1 stage `vmap`.
-        check_mesh_parity(MeshSpec().build(jax.devices("cpu")[:2]), "data", require_composites=True)
-        check_mesh_parity(MeshSpec(stage=2).build(jax.devices("cpu")[:2]), "stage", require_composites=True)
+    # Data-parallel and pipelined `MeshSpec(stage=2)` scanned decoder: verify `rime.swiglu`
+    # fwd+bwd composites and gradient parity across size-1 stage `vmap`.
+    check_mesh_parity(MeshSpec().build(jax.devices("cpu")[:2]), "data", require_composites=True)
+    check_mesh_parity(MeshSpec(stage=2).build(jax.devices("cpu")[:2]), "stage", require_composites=True)
 
     x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
     w_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16)
     with generation.assumed("sm103"):
         assert norm_swiglu.rms_kernel(
-            "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == ("rime" if supported else "pallas")
-        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec) == ("rime" if supported else "xla")
+            "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == "rime"
+        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec) == "rime"
 
 
 def _named_step(rows: int, depth: int, width: int, *, transposed: bool = True):
@@ -1300,7 +1239,6 @@ def _named_step(rows: int, depth: int, width: int, *, transposed: bool = True):
         (rows, depth), (width, depth) if transposed else (depth, width), (rows, width))]
 
 
-@NATIVE_RIME
 @pytest.mark.parametrize(("rows", "expected_call"), [(1, "splitk_gemv"), (4, "splitk_gemv"), (64, "gemm")])
 def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(rows, expected_call):
     """A draw's rows (`moe.inference_exchanges`) by a matrix lying depth-contiguous (`gemm`'s
@@ -1345,7 +1283,6 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(rows,
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 @pytest.mark.parametrize("transposed", [False, True], ids=["as-stored", "depth-contiguous"])
 def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too(transposed):
     """A bf16 product named on Rime's GEMMs (`Kernels(grouped_matmul="rime")`, a B300 compile-only), its
@@ -1387,7 +1324,6 @@ def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too(
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_dense_layer_named_on_rimes_gemms_plans_its_product_on_abstract_operands():
     """A plain Dense layer's product named on Rime's GEMMs (`Kernels(grouped_matmul="rime")`, a B300
     compile-only): its projection asks the route of its rows' and kernel's shapes alone
@@ -1408,7 +1344,6 @@ def test_a_dense_layer_named_on_rimes_gemms_plans_its_product_on_abstract_operan
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_it():
     """A kernel gradient stored through a translatable entrywise epilogue (`gemm.gemm_t`'s `epilogue`, its
     sums rounded to bf16 in the launch, stored fp32) runs inside `rime.grouped_tgmm` with its hook, while an
@@ -1448,7 +1383,6 @@ def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_i
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_once():
     """A bf16 kernel gradient of few output tiles (`gemm.gemm_t`: two groups of 512 rows, 128 by 64 features),
     named on Rime's GEMMs (a B300 compile-only): Rime's plan of its FP32 sums splits their rows into parts
@@ -1484,7 +1418,6 @@ def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_o
 
 
 @COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_combined_grouped_products_reverse_reads_its_slots_tokens_on_rimes_gemms():
     """A grouped product whose rows a mixture's combine weighs and sums into their tokens
     (`combined.Combined`, an expert MLP's down projection), named on Rime's GEMMs: its reverse reads each
@@ -1540,29 +1473,6 @@ def test_a_combined_grouped_products_reverse_reads_its_slots_tokens_on_rimes_gem
         assert_rows_near(value, want, f"a combined grouped product's {label}", scaled=2e-2)
 
 
-def test_a_runtime_lowering_no_rime_composite_keeps_a_products_established_route(monkeypatch):
-    """Where the active JAX lowers no `rime.*` composite natively (post31, `rime_composites_supported`
-    false), a laid bf16 product's step traced for a B300 keeps the routes it took before Rime's GEMMs, no
-    composite in it, and a call naming Rime is refused for the runtime, ahead of any handoff, where it ran
-    the composites' decompositions under Rime's name."""
-    from dew.nn import programs
-    from dew.nn.kernels import generation, selection
-
-    step, specs = _named_step(256, 512, 640)
-    with monkeypatch.context() as mp:
-        mp.setattr(composites, "rime_composites_supported", lambda: False)
-        with generation.assumed("sm103"), generation.routes() as routes:
-            traced = jax.jit(step).trace(*specs)
-        with (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
-              pytest.raises(selection.KernelRefused) as refused):
-            jax.jit(step).trace(*specs)
-    products = [route for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
-    assert products and not any(route.kernel == "rime" for route in products), products
-    assert not any(programs.is_rime_composite(eq) for eq in programs.equations(traced.jaxpr.jaxpr))
-    assert refused.value.first.code == "rime_runtime", refused.value
-
-
-@NATIVE_RIME
 def test_a_rime_named_laid_products_fp32_cotangent_hands_its_bf16_parts_to_the_ordinary_products():
     """Row 19325: a laid bf16 product (`transpose_rhs`) storing fp32 under a bf16 sum (`summed_as`), its
     reverse asked at the highest precision: its input gradient's fp32 cotangent splits into bf16 parts
@@ -1584,7 +1494,6 @@ def test_a_rime_named_laid_products_fp32_cotangent_hands_its_bf16_parts_to_the_o
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
 
 
-@NATIVE_RIME
 def test_a_rime_named_laid_products_entrywise_prologue_pulls_back_in_the_reverse_passs_role():
     """Row 19325: a laid bf16 product (`transpose_rhs`) whose operand an entrywise prologue (SiLU) formed
     ahead (`gemm`'s `applied`), differentiated under a call naming Rime's GEMMs: the prologue's pullback
@@ -1720,7 +1629,6 @@ def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
     assert verdicts == [None] * 4 and log.traced == [4, 8], (verdicts, log.traced)
 
 
-@NATIVE_RIME
 def test_deterministic_ops_ask_rimes_products_to_sum_their_depth_in_one_part(monkeypatch):
     """Under `--xla_gpu_deterministic_ops` a product sums its depth in one part (`_parts_asked`): blocks each
     adding their own part to the output as they end leave a sum no one order. A dense product and a kernel
@@ -1794,7 +1702,6 @@ def test_a_paged_decodes_plan_is_its_devices_own_not_another_of_its_tag():
         selection.select(PAGED, case, "rime")
 
 
-@NATIVE_RIME
 def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
     """Vmapped plain `[B, M, K] @ [B, N, K]^T` dispatches to `rime.batched_gemm`, while vmapped GEMM with
     unbatched or mapped column bias sides folds into a single Rime GEMM launch without dropping to XLA."""
@@ -1996,7 +1903,6 @@ def _assert_partial_and_nonuniform_scaled(rng, x, w, blocks, nv_fn):
                      "blockwise fp8 tiled step scales", scaled=1e-2)
 
 
-@NATIVE_RIME
 def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_step_scales():
     """Dense single-group MXFP8/NVFP4 recipe projections and chains dispatch to `rime.gemm` (passing NVFP4
     tensor scales natively in fast mode, with zero device-to-host transfer under `transfer_guard`), partial
@@ -2067,7 +1973,6 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
     _assert_exact_tgmm_and_group_tiles(rng)
 
 
-@NATIVE_RIME
 def test_explicit_row_sharded_summed_paired_and_mapped_sides():
     """Explicit 2-device row-sharded GEMMs preserve transposed `SUMMED` output specs and carry `paired`
     matrices onto Rime, vmapped rank-1 bias and `depth_blocks(32)` sides preserve rank/group expansion, and

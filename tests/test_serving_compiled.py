@@ -17,7 +17,6 @@ from model_support import allocated_cache, initialized
 from serving_support import MESHES, placed
 
 from dew import _cache, _records
-from dew._rime import composites
 from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_programs import Programs
@@ -388,8 +387,6 @@ def test_a_servers_admitting_step_of_narrow_heads_over_short_pages_reads_the_poo
     assert _table_reads(step_compiled(server, target), 1024 // 16) == items, target
 
 
-@pytest.mark.skipif(not composites.rime_composites_supported(),
-                    reason="this JAX build lowers no composite to Rime's native kernels")
 def test_a_server_named_on_rimes_gemms_starts_and_admits_over_its_weights_as_stored():
     """A bf16 server's programs opened for a B300, as a server opens them (`Programs.open`), under
     `grouped_matmul="rime"`: the step that admits a prompt takes each dense matrix in the order a checkpoint

@@ -19,7 +19,6 @@ import numpy as np
 import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
-from generation_support import RIME_LAUNCHES
 from jax.sharding import NamedSharding, PartitionSpec as P
 from recording import RecordingTracker
 
@@ -688,7 +687,6 @@ def test_a_loop_no_backend_counts_is_counted_by_its_counter_past_what_the_count_
     assert flops is not None and flops.hardware == flops.model == 5 * 2 * 8 ** 3 and not flops.unsized
 
 
-@RIME_LAUNCHES
 def test_a_step_counts_the_launches_xlas_rime_pass_declined():
     """A compiled module XLA's Rime pass wrote its declined launches into (`DECLINED`: each one's composite
     and why) counts them among its step's FLOPs (`StepFlops.declined`), logged as train/declined_launches

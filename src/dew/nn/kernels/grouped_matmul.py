@@ -560,8 +560,6 @@ APART = Apart()
 XLA = selection.Kernel[GroupedCase]('xla', (), generic=True, portable=True)
 
 RIME = selection.Kernel[GroupedCase]('rime', (
-    _Need('rime_runtime', lambda _: _rime_composites.rime_composites_supported(),
-          "the active JAX build does not support Rime composites across vmap/checkify", row=INHERENT),
     _Need('direction', _rime_direction,
           "a derivative Rime's GEMMs do not take (an input gradient reading its matrix the other way, a "
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
@@ -571,8 +569,7 @@ RIME = selection.Kernel[GroupedCase]('rime', (
     selection.analysed('rime', lambda case: None if isinstance(case.rime, RimeLaunch) else case.rime,
                        INHERENT),
 ), generic=True, rime=True)
-"""Rime's GEMMs (`dew._rime.composites`, `GroupedCase.rime`) where the active JAX lowers its composites
-(`rime_composites_supported`, as every Rime selector reads it), its hooks are Rime's element programs
+"""Rime's GEMMs (`dew._rime.composites`, `GroupedCase.rime`) where its hooks are Rime's element programs
 (`GroupedCase.programs`, a hook they do not say refused under its own code, row 19967) and Rime's own
 planner takes the launch."""
 
