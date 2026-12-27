@@ -940,9 +940,13 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():
 
 def test_a_sweep_learns_the_cost_of_xlas_kernels_apart_from_its_launches():
     """A B300's launches ran as priced and the XLA fusions beside them five times slower. The next sweep ranks
-    a launch alone above one priced cheaper with fusions beside it, and still prices a launch as it ran."""
+    a launch alone above one priced cheaper with fusions beside it, as does a prior whose launch family is
+    uncalibrated, and still prices a launch as it ran. XLA's work priced uncalibrated on a half-clock node
+    takes twice its seconds, beside its launches' gaps."""
     import math
     import types
+
+    from dew._rime import facts
 
     mixed = tuning_run._Priced(tuning_run._Side(1.0e-4), tuning_run._Side(1.0e-4))
     alone = tuning_run._Priced(tuning_run._Side(2.5e-4))
@@ -956,9 +960,19 @@ def test_a_sweep_learns_the_cost_of_xlas_kernels_apart_from_its_launches():
     ranked, _ = tuning_run._ranked(["mixed", "alone"], {"mixed": mixed, "alone": alone}, "mixed", calibration,
                                    B300, "recurrence")
     assert ranked[0] == "alone", ranked
+    priors = [tuning_run._prior_estimate(entry, None, "b300", "recurrence", fusions=calibration.fused())
+              for entry in (mixed, alone)]
+    assert priors[0].mu_seconds > priors[1].mu_seconds, priors
     launch = tuning_run._estimate_priced(
         calibration.fitted(), tuning_run._Priced(tuning_run._Side(1.0e-4)), "b300", "recurrence")
     assert round(math.exp(launch.log_mu) / 1.0e-4, 2) == 1.0, launch
+    half = facts.silicon_profile(B300, sm_clock_mhz=1016.0)
+    native, fitted = tuning_run._Side(1.0e-4), calibration.fitted()
+    beside, apart = (tuning_run._estimate_priced(fitted, price, "b300", "recurrence", profile=half)
+                     for price in (tuning_run._Priced(native, tuning_run._Side(2.0e-6, launches=2)),
+                                   tuning_run._Priced(native)))
+    xla = beside.mu_seconds - apart.mu_seconds
+    assert round(xla / (4.0e-6 + 2 * half.launch_gap_seconds), 3) == 1.0, (xla, half.launch_gap_seconds)
 
 
 def test_every_process_takes_rank_zeros_word_on_the_oracle(monkeypatch):
