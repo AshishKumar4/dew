@@ -122,10 +122,11 @@ def shipped() -> str:
 
 DERIVING = ("dew.algebra", "dew.nn.programs", "dew.nn.precision_values", "dew.nn.division_primitive",
             "dew.nn.kernels.targets", "dew._rime.facts", "dew._rime.op_work",
-            "dew._rime.algebra", "dew._rime.algebra_proofs")
+            "dew._rime.algebra", "dew._rime.algebra_proofs", "dew._rime.cost", "dew._rime.pricing",
+            "dew._rime.terms")
 """The packages and modules whose code in `derive`'s closure a derivation runs, keyed (`key`): the algebra's
 (its rules, engine, extractor, codec and pricing), the dtype and precision tables its proofs and prices
-read, and the templates' pricing, product modes, device facts and the program forms it prices. What else
+read, and the native pricing inputs, product modes, device facts and term representation. What else
 the closure imports a derivation reads as values (its context, `setting.context`: a target's pricing facts,
 the run's numerics; its traced program, by its digest), so no other module's edit moves an entry."""
 
