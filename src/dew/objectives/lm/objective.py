@@ -430,12 +430,11 @@ def _prepared(tokens: ModelInputs | jax.Array, coordinates: Coordinates | None =
 
 def prompt_batch(prompt: Sequence[int] | Sequence[Sequence[int]]) -> ModelInputs:
     """One prompt's ids, or several prompts of any lengths, as one left-padded
-    request (`pad_token_rows`): its rows, and an attention mask where they differ, the host's arrays put on
-    the device as they are, which compiles nothing (a run compiled ahead compiles no program of its own)."""
+    request (`pad_token_rows`). Keep its rows and any padding mask on the host until the sampler places
+    the request on its mesh, so gathering its programs ahead transfers no tokens."""
     rows = ([np.asarray(prompt).tolist()] if np.ndim(prompt[0]) == 0
             else [np.asarray(row).tolist() for row in prompt])
-    tokens, fields = pad_token_rows(rows)
-    return ModelInputs(jax.device_put(tokens), jax.device_put(fields))
+    return ModelInputs(*jax.tree.map(np.asarray, pad_token_rows(rows)))
 
 
 @dataclass(frozen=True)
@@ -679,7 +678,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
     untraced: ClassVar[Mapping[str, str]] = {
         "samples": "its preview's budget and sampling (`preview`, `task_settings`), which its loss, draw and "
-                   "optimizer do not read"}
+                   "optimizer do not read",
+        "_prompt": "the preview's token rows and padding, which the loss, draw and optimizer do not read"}
 
     saved_task = TextGeneration
     settings = TextSettings
@@ -767,6 +767,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         self.balance = balance
         self.inputs = InputSpec(sample=Field.indexing(TEXT_KEY, (self.context + 1,), self.model,
                                                       variable_axes=(0,)))
+        if samples is not None and samples.max_new_tokens > 0:
+            self._prompt = prompt_batch(samples.prompt)
 
     @property
     def reads_pass_counts(self) -> bool:
@@ -1574,8 +1576,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             if settings is None or not self.draws_preview:
                 return None
             weights = self.evaluation_variables(params, step)
-            prompt = prompt_batch(settings.prompt)
-            return self.policy(weights, settings.sampling), prompt, settings.max_new_tokens
+            return self.policy(weights, settings.sampling), self._prompt, settings.max_new_tokens
 
         def generate(prepared: tuple[TextGeneration, ModelInputs, int]
                      ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:

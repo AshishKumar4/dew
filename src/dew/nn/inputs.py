@@ -1724,7 +1724,8 @@ class Request:
         if plan.count == plan.rows:
             return padded
         valid = token_validity(padded.token_fields)
-        valid = (jnp.ones(padded.tokens.shape, bool) if valid is None else jnp.asarray(valid, bool)
+        xp = np if isinstance(padded.tokens, np.ndarray) else jnp
+        valid = (xp.ones(padded.tokens.shape, bool) if valid is None else xp.asarray(valid, bool)
                  ) & ~plan.padding[:, None]
         return replace(padded, token_fields=with_validity(padded.token_fields, valid))
 

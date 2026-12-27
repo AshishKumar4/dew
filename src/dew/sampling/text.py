@@ -1148,13 +1148,12 @@ def check_inputs(model: nn.Module, ids: np.ndarray, fields: dict[str, np.ndarray
 def _validated(model: nn.Module, ids: np.ndarray, fields: dict[str, np.ndarray],
                conditioning: dict[str, jax.Array | np.ndarray], max_new_tokens: int, sampling: Sampling,
                n: int) -> ModelInputs:
-    """Host checks shared by every caller; returns device inputs whose validity
-    field is present only where a prompt is actually padded."""
+    """Check the host rows before placement (`RowPlan.place`). A padded prompt alone carries validity.
+    Already resident conditioning stays on its devices."""
     valid = check_inputs(model, ids, fields, max_new_tokens, sampling, n)
-    token_fields = with_validity({name: jax.tree.map(jnp.asarray, value) for name, value in fields.items()},
-                                 None if valid.all() else jnp.asarray(valid))
-    prepared = ModelInputs(jnp.asarray(ids, jnp.int32), token_fields,
-                           {name: jnp.asarray(value) for name, value in conditioning.items()})
+    token_fields = with_validity(fields, None if valid.all() else valid)
+    prepared = ModelInputs(*jax.tree.map(np.asarray, (ids.astype(np.int32, copy=False), token_fields)),
+                           conditioning=conditioning)
     prepared.validate()
     return prepared
 
