@@ -918,16 +918,9 @@ GATED_DELTA: Op[PortCase] = Op(
     Choice.GATED_DELTA_RULE,
     (RIME_DELTA, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True, portable=True)),
     declared={
-        (sm, (device, tokens, heads, 128, per_key, jnp.dtype(jnp.bfloat16), bound, False, product)):
-            (FLA_PORT, f"FLA 0.5.2, {shape} on {device}")
-        for sm, device, tokens, heads, per_key, bounds, products, shape in (
-            ('sm86', 'NVIDIA A10', (1, 4096), (16, 32, 128), False, (None,), ('forward',),
-             'benchmark_recurrence qwen3-next-gdn'),
-            ('sm86', 'NVIDIA A10', (1, 4096), (32, 32, 128), True, (None,), ('forward',),
-             'benchmark_recurrence kimi-linear-kda'),
-            ('sm90', 'NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), False, (None, 7),
-             ('training',), 'GDN'))
-        for bound in bounds for product in products
+        ('sm90', ('NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), 128, False, jnp.dtype(jnp.bfloat16),
+                  bound, False, 'training')): (FLA_PORT, "FLA 0.5.2, GDN on NVIDIA H100 80GB HBM3")
+        for bound in (None, 7)
     })
 """The delta rule's selector: the measured winner on the calls above, otherwise Rime's chunked
 launches where its planner takes the call on the target, else the port on any
