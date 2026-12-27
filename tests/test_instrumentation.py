@@ -648,6 +648,46 @@ def a_run_prepared_on_a_gpu_keeps_its_picks_where_the_policy_puts_them(tmp_path)
     assert not (cache / "xla_gpu_per_fusion_autotune_cache_dir").exists()
 
 
+LOOPED = """
+HloModule m
+
+body {
+  p = (s32[], f32[8,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = f32[8,8] get-tuple-element(p), index=1
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  y = f32[8,8] dot(x, x), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT t = (s32[], f32[8,8]) tuple(next, y)
+}
+
+cond {
+  p = (s32[], f32[8,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(5)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY e {
+  x = f32[8,8] parameter(0)
+  zero = s32[] constant(0)
+  start = (s32[], f32[8,8]) tuple(zero, x)
+  w = (s32[], f32[8,8]) while(start), condition=cond, body=body
+  ROOT r = f32[8,8] get-tuple-element(w), index=1
+}
+"""
+"""A loop whose trips no backend states (a TPU executable's), its counter counting from 0 by 1 below 5, its
+body one 8x8x8 product."""
+
+
+def test_a_loop_no_backend_counts_is_counted_by_its_counter_past_what_the_count_keeps():
+    """A count keeps of each computation only what it sizes and what calls a computation (`_counted`); a loop
+    whose trips no backend states (`known_trip_count`) is read off its counter, its condition, its body's
+    step and its start in its caller, which the count reads whole for it: its body's product five times."""
+    flops = hlo_flops(LOOPED)
+    assert flops is not None and flops.hardware == flops.model == 5 * 2 * 8 ** 3 and not flops.unsized
+
+
 @RIME_LAUNCHES
 def test_a_step_counts_the_launches_xlas_rime_pass_declined():
     """A compiled module XLA's Rime pass wrote its declined launches into (`DECLINED`: each one's composite

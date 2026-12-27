@@ -39,7 +39,7 @@ import json
 import logging
 import re
 import weakref
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Set as AbstractSet
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
@@ -60,6 +60,29 @@ XLA_COMMIT = "97b8433b3ed82b78b742f751d2c7f510e5d78d25"
 change regenerates it at."""
 
 
+class NativeInstruction(Protocol):
+    """An instruction of a module XLA's bindings hold (`jaxlib._hlo.HloInstruction`), read by its proto."""
+
+    @property
+    def name(self) -> str: ...
+
+    def as_serialized_proto(self) -> bytes: ...
+
+
+class NativeComputation(Protocol):
+    """A computation of a module XLA's bindings hold (`jaxlib._hlo.HloComputation`)."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def unique_id(self) -> int: ...
+
+    def instructions(self) -> Sequence[NativeInstruction]: ...
+
+    def root_instruction(self) -> NativeInstruction: ...
+
+
 class NativeModule(Protocol):
     """An HLO module XLA's bindings hold (`jaxlib._hlo.HloModule`: a compiled executable's `hlo_modules()`,
     `module_from_text`'s), read a computation and an instruction at a time (`walk`); serialized whole only
@@ -72,6 +95,10 @@ class NativeModule(Protocol):
     def frontend_attributes(self) -> Mapping[str, str]: ...
 
     def as_serialized_hlo_module_proto(self) -> bytes: ...
+
+    def computations(self) -> Sequence[NativeComputation]: ...
+
+    def entry_computation(self) -> NativeComputation: ...
 
 
 class Instruction(NamedTuple):
@@ -308,13 +335,13 @@ class Module:
 
 def walk(module: NativeModule | Module | bytes) -> Module:
     """`module` read (`Module`): a compiled executable's (`compiled_modules`), `module_from_text`'s, or a
-    serialization (`_native`); one read already is itself. Each instruction is its own proto, so a module
-    past the 2 GiB one protobuf holds (a large program's kernels' configs) reads as any other. An
+    serialization (`native_module`); one read already is itself. Each instruction is its own proto, so a
+    module past the 2 GiB one protobuf holds (a large program's kernels' configs) reads as any other. An
     executable's module's schedule is one XLA verified: a sequence for each live computation no fusion calls
     (`make_nonfusion_computations`)."""
     if isinstance(module, Module):
         return module
-    native: Any = _native(module)
+    native: Any = native_module(module)
     computations = [held._replace(instructions=tuple(_after_their_own(
         list(held.instructions), lambda each: each.id,
         lambda each: (*each.operand_ids, *each.control_predecessor_ids))))
@@ -342,16 +369,19 @@ def computations_held(module: NativeModule | Module | bytes) -> tuple[Computatio
     (most of the time a server's start spent reading its steps)."""
     if isinstance(module, Module):
         return module.computations
-    native: Any = _native(module)
+    return tuple(computation_held(computation) for computation in native_module(module).computations())
+
+
+def computation_held(computation: NativeComputation) -> Computation:
+    """One computation of a module as XLA's bindings hold it (`computations_held`'s), its instructions each
+    decoded through XLA's schema: what a reader keeping little of each reads it by, a computation at a
+    time, and again where it looks past what it kept (`dew.telemetry.instrumentation._read`'s count)."""
     decoded = message_class("xla.HloInstructionProto").FromString
-    held = []
-    for computation in native.computations():
-        protos: tuple[Any, ...] = tuple(decoded(instruction.as_serialized_proto())
-                                        for instruction in computation.instructions())
-        root = computation.root_instruction().name
-        root_id = next(each.id for each in protos if each.name == root)
-        held.append(Computation(computation.unique_id, computation.name, root_id, protos))
-    return tuple(held)
+    protos: tuple[Any, ...] = tuple(decoded(instruction.as_serialized_proto())
+                                    for instruction in computation.instructions())
+    root = computation.root_instruction().name
+    root_id = next(each.id for each in protos if each.name == root)
+    return Computation(computation.unique_id, computation.name, root_id, protos)
 
 
 def custom_calls(module: NativeModule, classify: Callable[[str], str | None]
@@ -380,7 +410,7 @@ def custom_calls(module: NativeModule, classify: Callable[[str], str | None]
             yield family, target, dtype, proto.backend_config
 
 
-def _native(module: NativeModule | Module | bytes) -> NativeModule:
+def native_module(module: NativeModule | Module | bytes) -> NativeModule:
     """`module` as XLA's bindings hold it: a read one's (`Module.native`), and a serialization (an
     `xla.HloModuleProto`'s bytes, as a record keeps it) read as XLA reads it
     (`XlaComputation.get_hlo_module`)."""
@@ -418,13 +448,13 @@ def _after_their_own[T](unordered: list[T], key: Callable[[T], Hashable],
 def collective_groups(module: NativeModule | Module | bytes, collectives: AbstractSet[tuple[str, str]]
                       ) -> dict[tuple[str, str], tuple[tuple[int, ...], ...]]:
     """The device groups of `collectives` (each by its computation's name and its own) in `module`
-    (`_native`'s), as XLA's own reader states them: each group the positions in the module's device
+    (`native_module`'s), as XLA's own reader states them: each group the positions in the module's device
     assignment that take part together, however its schema writes them (listed, an iota, over a mesh's axes:
     `HloInstruction.replica_groups`), a collective-permute's pairs a group each (`source_target_pairs`), none
     where every device takes part."""
     if not collectives:
         return {}
-    native: Any = _native(module)
+    native: Any = native_module(module)
     within = {computation for computation, _ in collectives}
     found = {}
     for computation in native.computations():
