@@ -1036,7 +1036,7 @@ def nvfp4_quotient(dtype):
     from dew.nn.kernels.generation import numerics
 
     if dtype == jnp.float32:
-        return correctly_rounded_divide if numerics().forms == "accurate" else jnp.divide
+        return correctly_rounded_divide if numerics().accurate else jnp.divide
 
     def quotient(numerator, denominator):
         # The float32 operand widened from its bits, which a flushing convert would zero (a subnormal scale).
@@ -1139,7 +1139,7 @@ def nvfp4_fast(dtype) -> bool:
     run's numerics (`_cache.NUMERICS`), so no program traced under one forms is another's."""
     from dew.nn.kernels.generation import numerics
 
-    return jnp.dtype(dtype) == jnp.float32 and numerics().forms != "accurate"
+    return jnp.dtype(dtype) == jnp.float32 and not numerics().accurate
 
 
 def nvfp4_encode_scale(tensor: jax.Array) -> jax.Array:

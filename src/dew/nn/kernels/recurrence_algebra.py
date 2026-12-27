@@ -264,13 +264,13 @@ LEFT_CHUNK = 8
 
 def _remembered_left(entered, cotangent, issue: Issue, name: str, shape: tuple[int, ...]):
     """`cotangent @ entered^T`, the readout's gradient in its decayed operand: under the fast forms one
-    product issued; under the accurate forms (`generation.exact_sums`) over the read width in pieces of
+    product issued; under the accurate forms (`Numerics.accurate`) over the read width in pieces of
     LEFT_CHUNK, each piece's product issued and the pieces summed rounded once (`compensated_sum`), so its
     rounding is a piece's whatever order a backend's product sums in, not XLA:CPU's order over the whole
     width, which loses C's gradient under deep decays (row 4543). Summed back to the decayed operand's
     `shape` where `entered`'s batch axes broadcast it (`unbroadcast`)."""
     width = entered.shape[-1]
-    piece = LEFT_CHUNK if generation.exact_sums() else width
+    piece = LEFT_CHUNK if generation.numerics().accurate else width
     pieces = [issue(name, cotangent[..., start:start + piece],
                     jnp.swapaxes(entered[..., start:start + piece], -1, -2))
               for start in range(0, width, piece)]

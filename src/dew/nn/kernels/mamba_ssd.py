@@ -262,7 +262,7 @@ def _chunk_cumsum_kernel(dt_ref, a_ref, *refs, length: int, chunk: int, bh: int,
     softplus and limit, for one chunk of `BH` heads: the step, zero past the row's end, and `A dt`
     cumulated over the chunk, all fp32 in mamba_ssm's heads-first layout, every decay a kernel reads a
     difference of two of these sums (`_difference`): under the fast forms mamba_ssm's one fp32 running sum,
-    one word; under the accurate forms (`exact_sums`, `generation.exact_sums`) a pair `(hi, lo)`, the running
+    one word; under the accurate forms (`exact_sums`, `Numerics.accurate`) a pair `(hi, lo)`, the running
     sums of its exactly summed high parts and of its low parts (`_extracted`): the rounded sum alone gave 530
     times the recurrence's distance from float64 after a steep step (row 2066).
 
@@ -1326,7 +1326,7 @@ ssd_scan = derivatives.bind(
 `dt` `[B, T, H]` through its bias, softplus and limit, `A` `[H]`, `B` and `C` `[B, T, G, N]` in `x`'s
 dtype, `D` `[H]`, each row's initial state `h0` `[B, H, P, N]` and each token's document `seq` `[B, T]`
 int32 (mamba_ssm's `seq_idx`, counted from 0 at the initial state's) or None, over chunks of `chunk`
-tokens, its decay's and D's sums exact where `exact_sums` (the accurate forms', `generation.exact_sums`), else
+tokens, its decay's and D's sums exact where `exact_sums` (the accurate forms', `Numerics.accurate`), else
 mamba_ssm's. A forked call (`recurrence_chunk.Chunk.loads`) it takes none of: its state passing takes a
 memory at a sequence's first chunk alone, where a forked document takes its own mid-chunk. `y` and the final
 state are fp32. P, N and the chunk are powers of two of at least 16. Its numbers are mamba_ssm's: operands in

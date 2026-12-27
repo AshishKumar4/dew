@@ -68,7 +68,7 @@ def probabilities(logits: jax.Array, where: jax.Array | None = None) -> jax.Arra
     from dew.nn.kernels.generation import numerics
 
     # The reverse its forward's forms take, whenever its pullback runs (`softmax_tangent`'s `accurate`).
-    return _probabilities[numerics().forms == "accurate"](widened(logits, where))
+    return _probabilities[numerics().accurate](widened(logits, where))
 
 
 def _softmax(logits: jax.Array) -> jax.Array:
@@ -96,7 +96,7 @@ def softmax_tangent(probability: jax.Array, d_logits: jax.Array, *,
     from dew.nn.kernels.generation import linear_map, numerics
 
     moving = sharding.placed_like(sharding.varying_like(d_logits, probability), probability)
-    accurate = numerics().forms == "accurate" if accurate is None else accurate
+    accurate = numerics().accurate if accurate is None else accurate
     moved = _softmax_moved if accurate else _softmax_direct
     return linear_map(moved, moved, probability, moving)
 
@@ -599,7 +599,7 @@ def group_divergence(logits: jax.Array, groups: jax.Array, classes: jax.Array,
     # takes no part of, so neither its value nor its gradient is NaN.
     any_mapped = jnp.any(mapped, axis=-1, keepdims=True)
     shown = jnp.where(any_mapped, logits, 0.0)
-    if numerics().forms == "accurate":
+    if numerics().accurate:
         member_probabilities = probabilities(shown, mapped | ~any_mapped)
     else:
         _, mass, shifted = partition(widened(shown, mapped | ~any_mapped))

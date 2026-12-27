@@ -1707,7 +1707,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
     use_dense = dense and not tables and matrices.codes.shape[0] == 1
     native_scales = (tensor_scaled and (epilogue is None or epilogue is SUMMED) and not scalars
                      and out_forms is None and len(dtypes) == 1 and weight_factors is None
-                     and generation.numerics().forms != "accurate")
+                     and not generation.numerics().accurate)
     finish, tiles, sides, axes = _scaled_epilogue_setup(
         rows, tensor_scaled=tensor_scaled, native_scales=native_scales, epilogue=epilogue,
         scalars=scalars, weight_factors=weight_factors)

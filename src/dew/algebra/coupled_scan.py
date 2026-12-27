@@ -19,7 +19,7 @@ a(r, t) lam_r m(s, r)` and `b_t` its sum from the entering momentum (`_decayed_f
 logarithm, so its sums are running products a token at a time. In the run's fast forms (the default,
 `numerics.Numerics.forms`) each is a float, every product a matrix product and the solve one triangular solve
 (`_floats_stepped`): the references' arithmetic (fla's `chunk_momentum_delta_rule`, in float32) at
-their accuracy. In the accurate forms (`setting.accurate`) each sum is a scaled value (`dew.algebra.scaled`)
+their accuracy. In the accurate forms (`Numerics.accurate`) each sum is a scaled value (`dew.algebra.scaled`)
 held at its own range: a decay past float32's least normal is kept, and no sum is divided by another's
 (`_exponential`). Each term a sum weighs is brought into it once, the memory's and the outputs' terms summed
 in scaled arithmetic and landed once (`_sum`, `_summed`): a term past float32's range where the result is not
@@ -69,7 +69,7 @@ from dew.algebra.scan import (
     token_terms,
 )
 from dew.nn.float_bits import exact_power2
-from dew.nn.kernels import setting
+from dew.nn.kernels import generation
 from dew.nn.precision import at_least_fp32, power2
 from dew.nn.sharding import varying_like
 
@@ -462,10 +462,10 @@ def _prepared(first, second, lam, b, u, c, q, r, cut, *, base2: bool,
     """A chunk's values that read no state (`Chunked`), from its tokens' parts (`_chunk_parts`): in the fast
     forms (the default) floats, the decays the scan's own exponentials (`scan._exp`) zero where `cut`, their
     sums the float running products (`_decayed_floats`) and every overlap a matrix product, the references'
-    arithmetic at their accuracy; in the accurate forms (`setting.accurate`) scaled values, each kept past
+    arithmetic at their accuracy; in the accurate forms (`Numerics.accurate`) scaled values, each kept past
     float32's range. One layout, its parts read alike in either (`_laid_out`)."""
     q = reader_scale * q
-    if setting.accurate():
+    if generation.numerics().accurate:
         alpha, mu = _exponential(first, base2, cut), _exponential(second, base2, cut)
         # Each overlap `C_t . B_s` a key at a time in scaled arithmetic, never rounded alone beneath the least
         # normal before its weight (2^-150 over 2^100).
