@@ -110,16 +110,15 @@ def _run_passes() -> dict[str, Option]:
 
 
 def rime_passes_disabled() -> str | None:
-    """The Rime XLA:GPU pass(es) the current compile context disables, or None: both `RIME_REWRITER_PASS`
-    where a block open here compiles as XLA writes it (`compiled_with(without_pass(..., RIME_REWRITER_PASS))`,
-    a reference arm's), else `RIME_FUSION_PASS` alone on any explicit `xla` kernel choice so explicit
-    `rime.*` composites stay active (`RIME_COMPOSITE_PASS`)."""
+    """The Rime XLA:GPU pass(es) the current compile context disables, or None: any Rime pass
+    excluded by `compiled_with` (`RIME_FUSION_PASS`, `RIME_COMPOSITE_PASS`, or both), plus
+    `RIME_FUSION_PASS` on any explicit `xla` kernel choice so explicit `rime.*` composites stay
+    active (`RIME_COMPOSITE_PASS`)."""
     disabled = set(str(compiler_options().get(DISABLED_PASSES, "")).split(","))
-    if {RIME_FUSION_PASS, RIME_COMPOSITE_PASS} <= disabled:
-        return RIME_REWRITER_PASS
-    if any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
-        return RIME_FUSION_PASS
-    return None
+    passes = [name for name in (RIME_FUSION_PASS, RIME_COMPOSITE_PASS) if name in disabled]
+    if RIME_FUSION_PASS not in passes and any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
+        passes.insert(0, RIME_FUSION_PASS)
+    return ",".join(passes) if passes else None
 
 
 def compiler_options() -> dict[str, Option]:
@@ -736,6 +735,22 @@ type Relowered = list[tuple[jax.stages.Wrapped, jax.stages.Lowered, tuple, Facts
 launches refused when it traced (`refusals.refusal_snapshot`) and the facts its trace read
 (`_facts.recording`)."""
 
+def _carried_context() -> Callable[[], contextlib.AbstractContextManager[None]]:
+    """Capture JAX/Flax traced states (`_cache.carried`) together with active `compiled_with`
+    options so `compiled_together`/`compiled_passes` compile, relower, and fingerprint each staged
+    call under the pass exclusions active when it was staged."""
+    carried, scoped = _cache.carried(), _COMPILED_WITH.get()
+    if not scoped:
+        return carried
+
+    @contextlib.contextmanager
+    def enter() -> Iterator[None]:
+        with carried(), _records.scoped(_COMPILED_WITH, scoped):
+            yield
+
+    return enter
+
+
 @dataclasses.dataclass
 class _Lowering:
     """A call lowered within `compiled_together`: its program, the reservation its executable is kept by
@@ -1282,7 +1297,7 @@ class OuterProgram:
         if (together := _TOGETHER.get()) is not None:
             abstract, dynamic, named = self._keyed(args, kwargs, _abstract_signature)
             shapes = _Shapes(abstract)
-            enter = _cache.carried()
+            enter = _carried_context()
             outputs, pending, joined = self._together(together, (shapes, snapshot), args, kwargs, enter)
             values = shapes_of(outputs)
             if (requested := _REQUESTED.get()) is not None:
@@ -1858,8 +1873,14 @@ class OuterProgram:
                 self.execution_context(), jax.sharding.get_mesh()), dynamic, named
 
     def execution_context(self) -> tuple:
-        """JAX keys its effort levels on a jit, but leaves them out of its trace context."""
-        return jax_config.trace_context(), compiler_policy(self.options)
+        """JAX keys its effort levels on a jit, but leaves them out of its trace context, and ambient
+        `compiled_with` Rime pass exclusions live in a Python ContextVar. Keep the default (no active
+        ambient pass exclusion) canonicalized to the 2-tuple so default keys stay unchanged."""
+        policy = compiler_policy(self.options)
+        disabled = rime_passes_disabled()
+        if disabled is None:
+            return jax_config.trace_context(), policy
+        return jax_config.trace_context(), policy, disabled
 
 
 def _given_tuple(given) -> tuple:

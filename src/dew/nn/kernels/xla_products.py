@@ -192,66 +192,25 @@ def _forced_xla_product[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | N
     return fn(*args)
 
 
-def _align_explicit_dot(
-    lhs: jax.Array, rhs: jax.Array, dimension_numbers, out_placed: jax.sharding.NamedSharding | None,
-) -> tuple[jax.Array, jax.Array, tuple[str, ...]]:
-    """Move Explicit collectives (one-sided contracted gathers and free-axis gathers where two operands
-    claim the same axis) outside `rime.xla_passthrough` so the wrapped dot is strictly shard-local."""
-    from ..sharding import explicit_placement, holds_partial, mesh_axes, spec_partitions
-
-    if holds_partial(lhs) or holds_partial(rhs):
-        return lhs, rhs, ()
-    left, right = explicit_placement(jax.typeof(lhs)), explicit_placement(jax.typeof(rhs))
-    if left is None or right is None:
-        return lhs, rhs, ()
-    (left_c, right_c), (left_b, right_b) = dimension_numbers
-    lefts = list(spec_partitions(left.spec, lhs.ndim))
-    rights = list(spec_partitions(right.spec, rhs.ndim))
-    explicit = set(left.mesh.explicit_axes)
-    summed = tuple(dict.fromkeys(
-        name for a, b in zip(left_c, right_c, strict=True)
-        for name in mesh_axes(lefts[a]) if name in explicit and name in mesh_axes(rights[b])
-    ))
-    for a, b in zip(left_c, right_c, strict=True):
-        shared_l = tuple(n for n in mesh_axes(lefts[a]) if n in summed or n not in explicit)
-        lefts[a] = (shared_l[0] if len(shared_l) == 1 else shared_l) if shared_l else None
-        shared_r = tuple(n for n in mesh_axes(rights[b]) if n in summed or n not in explicit)
-        rights[b] = (shared_r[0] if len(shared_r) == 1 else shared_r) if shared_r else None
-    if out_placed is not None:
-        out_rank = lhs.ndim + rhs.ndim - len(left_c) - len(right_c) - len(left_b)
-        out_parts = iter(spec_partitions(out_placed.spec, out_rank))
-        for d_l, d_r in zip(left_b, right_b, strict=True):
-            lefts[d_l] = rights[d_r] = next(out_parts)
-        for d in (d for d in range(lhs.ndim) if d not in left_c and d not in left_b):
-            lefts[d] = next(out_parts)
-        for d in (d for d in range(rhs.ndim) if d not in right_c and d not in right_b):
-            rights[d] = next(out_parts)
-    if lefts != list(spec_partitions(left.spec, lhs.ndim)):
-        lhs = jax.sharding.reshard(lhs, jax.sharding.NamedSharding(
-            left.mesh, left.spec.update(partitions=tuple(lefts))))
-    if rights != list(spec_partitions(right.spec, rhs.ndim)):
-        rhs = jax.sharding.reshard(rhs, jax.sharding.NamedSharding(
-            right.mesh, right.spec.update(partitions=tuple(rights))))
-    return lhs, rhs, summed
-
-
 def xla_contracted_dot(
     lhs: jax.Array, rhs: jax.Array, *, dimension_numbers, precision: PrecisionLike = None,
     preferred_element_type: Dtype | None = None, placed: jax.sharding.NamedSharding | None = None,
 ) -> jax.Array:
-    """A dense `dot_general` under `accumulated` and `_forced_xla_product`: where Explicit axes split
-    a contracted dimension on both operands under forced `grouped_matmul="xla"`, run the local dot
-    inside `shard_map` with its non-manual output placement and emit `jax.lax.psum` outside
-    `rime.xla_passthrough` so post51 preserves composite identity on the local dot (row 20502)."""
-    from ..sharding import contracted_alike, explicit_placement, mapped_part
+    """A dense `dot_general` under `accumulated` and `_forced_xla_product`: aligns Explicit placements
+    through `sharding.contracted_placement`, and when Explicit axes split a contracted dimension on both
+    operands under forced `grouped_matmul="xla"`, runs the local dot inside `shard_map` with its
+    non-manual output placement and emits `jax.lax.psum` outside `rime.xla_passthrough` so post51
+    preserves composite identity on the local dot (row 20502)."""
+    from ..sharding import contracted_placement, explicit_placement, mapped_part
     from . import selection
 
-    lhs, rhs, contracted_placed = contracted_alike(lhs, rhs, dimension_numbers)
+    forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == "xla"
+    lhs, rhs, contracted_placed, summed = contracted_placement(
+        lhs, rhs, dimension_numbers, separate_collectives=forced_xla)
     out_placed = contracted_placed if contracted_placed is not None else placed
-    if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
-        lhs, rhs, summed = _align_explicit_dot(lhs, rhs, dimension_numbers, out_placed)
+    if forced_xla and summed and out_placed is not None:
         left, right = explicit_placement(jax.typeof(lhs)), explicit_placement(jax.typeof(rhs))
-        if summed and out_placed is not None and left is not None and right is not None:
+        if left is not None and right is not None:
             def run_local(a: jax.Array, b: jax.Array) -> jax.Array:
                 local_out = jax.sharding.NamedSharding(
                     jax.sharding.get_abstract_mesh(), out_placed.spec)

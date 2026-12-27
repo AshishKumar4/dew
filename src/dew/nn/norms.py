@@ -16,6 +16,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import linen as nn, struct
 from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
@@ -132,8 +133,19 @@ def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_c
     return (rounding(y, dtype) if after_cast else y).astype(dtype)
 
 
-_xla_rms_normalized = normalized_in_fp32(_rms_body, static_argnums=(3, 4, 5, 6, 7, 8))
-"""`_rms_body` as the module calls it: its residuals recomputed (`normalized_in_fp32`)."""
+_xla_rms_normalized_static = normalized_in_fp32(_rms_body, static_argnums=(2, 3, 4, 5, 6, 7, 8))
+_xla_rms_normalized_dynamic = normalized_in_fp32(_rms_body, static_argnums=(3, 4, 5, 6, 7, 8))
+
+
+def _xla_rms_normalized(x, scale, epsilon, dtype, scale_offset: bool, scale_after_cast: bool,
+                        fp32_statistics: bool, activation=None, weight_first: bool = False):
+    """`_rms_body` as the module calls it: its residuals recomputed (`normalized_in_fp32`), keeping
+    Python-scalar `epsilon` static so compiled HLO matches base and routing traced/array `epsilon`
+    dynamically."""
+    call = (_xla_rms_normalized_dynamic if isinstance(epsilon, jax.Array | np.ndarray)
+            else _xla_rms_normalized_static)
+    return call(x, scale, epsilon, dtype, scale_offset, scale_after_cast, fp32_statistics,
+                activation, weight_first)
 
 
 def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
@@ -170,6 +182,22 @@ def _xla_norm[T](implementation: str, call: Callable[..., T],
 
         return xla_passthrough(call, *operands)
     return call(*operands)
+
+
+def _xla_bound_norm(implementation: str, portable: Callable, data: tuple, epsilon, scale):
+    """Bind and dispatch an XLA norm keeping `scale` as the last operand (`derivatives.bind`'s
+    parameter barrier) and keeping scalar `epsilon` static so base HLO and cache keys stay
+    unchanged while passing traced/array `epsilon` before `scale` so `xla_passthrough` closes
+    over no tracer."""
+    if isinstance(epsilon, jax.Array | np.ndarray):
+        body, operands = portable, (*data, epsilon, scale)
+    else:
+        def body(*args):
+            return portable(*args[:-1], epsilon, args[-1])
+        operands = (*data, scale)
+    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=body),
+                Realization(body, launch=True))
+    return _xla_norm(implementation, call, *operands)
 
 
 @rows_weighed_first
@@ -219,7 +247,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     def portable(x, branch, *rest):
         from .hyper_connections import gated_write  # the streams' module reads this one's norms
 
-        *injected, scale, eps = rest
+        *injected, eps, scale = rest
         stream = (x if branch is None else x + branch if not injected
                   else gated_write(x, injected[0], branch))
         return stream, _xla_rms_normalized(stream, scale, eps, dtype, scale_offset, scale_after_cast,
@@ -237,15 +265,13 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                                            weight_first=weight_first)
         return norm_swiglu.stream_rms_norm(
             x, output, scale, epsilon, dtype, scale_offset, scale_after_cast,
-            lambda *args: portable(*args, epsilon), inject=injection, axes=axes,
+            lambda *args: portable(*args[:-1], epsilon, args[-1]), inject=injection, axes=axes,
             weight_first=weight_first, epilogue=activation)
     # The weight's gradient, a reduction over every row, through the rule (a launch of its meaning,
     # `derivatives.bind`): XLA otherwise put it off to the step's end, each layer's normalized rows held to it
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027).
-    operands = (x, output, scale, epsilon) if injection is None else (x, output, injection, scale, epsilon)
-    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
-                Realization(portable, launch=True))
-    return _xla_norm(implementation, call, *operands)
+    data = (x, output) if injection is None else (x, output, injection)
+    return _xla_bound_norm(implementation, portable, data, epsilon, scale)
 
 
 @rows_weighed_first
@@ -270,7 +296,7 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
                                               axes=axes, epilogue=activation, weight_offset=scale_offset,
                                               after_cast=scale_after_cast, weight_first=weight_first)
 
-    def portable(streams, pre, scale, eps):
+    def portable(streams, pre, eps, scale):
         read = collapse_by(pre, streams)
         return read, _xla_rms_normalized(read, scale, eps, dtype, scale_offset, scale_after_cast,
                                          fp32_statistics, activation, weight_first)
@@ -279,12 +305,10 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
         each = norm_swiglu.collapsed_weights(streams, pre)
         return norm_swiglu.collapsed_rms_norm(
             streams, each, scale, epsilon, dtype, scale_offset, scale_after_cast,
-            lambda streams, pre, scale: portable(streams, pre, scale, epsilon), axes=axes,
+            lambda streams, pre, scale: portable(streams, pre, epsilon, scale), axes=axes,
             weight_first=weight_first, epilogue=activation)
     # The weight's gradient through the rule, as `stream_rms_normalized`'s.
-    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
-                Realization(portable, launch=True))
-    return _xla_norm(implementation, call, streams, pre, scale, epsilon)
+    return _xla_bound_norm(implementation, portable, (streams, pre), epsilon, scale)
 
 
 class Injected(NamedTuple):
@@ -311,7 +335,7 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     """
     from .kernels import norm_swiglu
 
-    def portable(x, gate, scale, eps):
+    def portable(x, gate, eps, scale):
         wide = at_least_fp32(x.dtype)
         x = x.astype(wide)
         if form != 'gate after':
@@ -330,10 +354,8 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     if chosen == 'rime':
         return norm_swiglu.gated_rms_norm(
             x, gate, scale, epsilon, dtype, activation,
-            lambda x, gate, scale: portable(x, gate, scale, epsilon), axes=axes, form=form)
-    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
-                Realization(portable, launch=True))
-    return _xla_norm(implementation, call, x, gate, scale, epsilon)
+            lambda x, gate, scale: portable(x, gate, epsilon, scale), axes=axes, form=form)
+    return _xla_bound_norm(implementation, portable, (x, gate), epsilon, scale)
 
 
 @functools.partial(normalized_in_fp32, static_argnums=(3, 4, 5, 6, 7))
@@ -423,7 +445,9 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
         return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False,
                                     portable=lambda x, scale: _unweighted_rms(x, eps), axes=axes,
                                     inverse_rounded=True)
-    return _xla_norm(implementation, _unweighted_rms, x, eps)
+    if isinstance(eps, jax.Array | np.ndarray):
+        return _xla_norm(implementation, _unweighted_rms, x, eps)
+    return _xla_norm(implementation, lambda v: _unweighted_rms(v, eps), x)
 
 
 def residual_rmsnorm(x, eps: float):

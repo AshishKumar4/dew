@@ -516,10 +516,27 @@ def test_explicit_tp_xla_passthrough_and_gemm_t():
                                 sharding=NamedSharding(ft_mesh, PartitionSpec("fsdp", "tp")))
     w_ft = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
                                 sharding=NamedSharding(ft_mesh, PartitionSpec("tp", "fsdp")))
+    x_free_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                     sharding=NamedSharding(tp_mesh, PartitionSpec("tp", None)))
+    w_free_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                     sharding=NamedSharding(tp_mesh, PartitionSpec(None, "tp")))
     with generation.assumed("sm103"), jax.set_mesh(ft_mesh):
         ft_compiled = jax.jit(_inner_xla_only).lower(x_ft, w_ft).compile()
-    (ft_mod,) = hlo.compiled_modules(ft_compiled)
-    assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(ft_mod))
+        ft_grad_compiled = jax.jit(jax.grad(_inner_xla_grad, argnums=(0, 1))).lower(x_ft, w_ft).compile()
+        ft_dx_shape, ft_dw_shape = jax.eval_shape(
+            jax.grad(_inner_xla_grad, argnums=(0, 1)), x_ft, w_ft)
+    with generation.assumed("sm103"), jax.set_mesh(tp_mesh):
+        free_compiled = jax.jit(_inner_xla_only).lower(x_free_tp, w_free_tp).compile()
+        free_grad_compiled = jax.jit(
+            jax.grad(_inner_xla_grad, argnums=(0, 1))
+        ).lower(x_free_tp, w_free_tp).compile()
+        free_dx_shape, free_dw_shape = jax.eval_shape(
+            jax.grad(_inner_xla_grad, argnums=(0, 1)), x_free_tp, w_free_tp)
+    for compiled in (ft_compiled, ft_grad_compiled, free_compiled, free_grad_compiled):
+        (mod,) = hlo.compiled_modules(compiled)
+        assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(mod))
+    assert ft_dx_shape.sharding == x_ft.sharding and ft_dw_shape.sharding == w_ft.sharding
+    assert free_dx_shape.sharding == x_free_tp.sharding and free_dw_shape.sharding == w_free_tp.sharding
 
 
 def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
@@ -596,8 +613,37 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
     assert not any(op.custom_call_target == "__rime$kernel"
                    for op in hlo.instructions(hlo.compiled_modules(both_off)[0]))
 
-    # Row 20506: traced `eps` across `residual_rmsnorm`, `unweighted_rmsnorm`, `stream_rms_normalized`,
-    # and `gated_rms_normalized` lowers and compiles cleanly on CUDA without `UnexpectedTracerError`.
+    # Warm dispatch, `Fetched`, and `compiled_passes` separate ambient `compiled_with` pass
+    # exclusions from unforced calls without altering default execution_context keys (F6, F7).
+    jitted_dot = options.jit(lambda a, b: a @ b)
+    fetched_dot = options.Fetched(jitted_dot)
+    no_rime = options.without_pass(None, options.RIME_REWRITER_PASS)
+    with compiling_for("sm103", mesh):
+        assert len(jitted_dot.execution_context()) == 2
+        with options.compiled_with(no_rime):
+            warm_xla_exe = jitted_dot.executable(x, x)
+            xla_ctx = jitted_dot.execution_context()
+        warm_rime_exe = jitted_dot.executable(x, x)
+        assert xla_ctx != jitted_dot.execution_context()
+        assert fetched_dot.program.execution_context() != xla_ctx
+
+        batched_dot = options.jit(lambda a, b: a @ b)
+
+        def warm_xla_pass():
+            with options.compiled_with(no_rime):
+                return batched_dot(x, x)
+
+        xla_pass, rime_pass = options.compiled_passes([warm_xla_pass, lambda: batched_dot(x, x)])
+    for exe in (warm_xla_exe, xla_pass[0].executable):
+        assert not any(op.custom_call_target == "__rime$kernel"
+                       for op in hlo.instructions(hlo.compiled_modules(exe)[0]))
+    for exe in (warm_rime_exe, rime_pass[0].executable):
+        assert any(op.custom_call_target == "__rime$kernel"
+                   for op in hlo.instructions(hlo.compiled_modules(exe)[0]))
+
+    # Row 20506 + F2: traced `eps` across `residual_rmsnorm`, `unweighted_rmsnorm`,
+    # `stream_rms_normalized`, and `gated_rms_normalized` lowers and compiles cleanly on CUDA
+    # without `UnexpectedTracerError`, and preserves `scale` as the final parameter-barrier operand.
     def gated_xla(a, g, sc, eps):
         return norms.gated_rms_normalized(a, g, sc, eps, jnp.bfloat16, "silu", implementation="xla")
 
@@ -607,14 +653,38 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
                                            implementation="xla")
 
     with compiling_for("sm103", mesh):
+        stream_grad_fn = jax.grad(
+            lambda a, sc, e: jnp.sum(stream_xla(a, sc, e)[1].astype(jnp.float32)), argnums=(0, 1))
+        gated_grad_fn = jax.grad(
+            lambda a, g, sc, e: jnp.sum(gated_xla(a, g, sc, e).astype(jnp.float32)), argnums=(0, 2))
+        stream_grad_lowered = jax.jit(stream_grad_fn).lower(x, s, eps_sds)
+        gated_grad_lowered = jax.jit(gated_grad_fn).lower(x, x, s, eps_sds)
         norm_compiled = {
             "residual": jax.jit(norms.residual_rmsnorm).lower(x, eps_sds).compile(),
             "unweighted": jax.jit(
                 lambda a, e: norms.unweighted_rmsnorm(a, e, implementation="xla")
             ).lower(x, eps_sds).compile(),
             "stream": jax.jit(stream_xla).lower(x, s, eps_sds).compile(),
+            "stream_grad": stream_grad_lowered.compile(),
             "gated": jax.jit(gated_xla).lower(x, x, s, eps_sds).compile(),
+            "gated_grad": gated_grad_lowered.compile(),
         }
     for name, compiled in norm_compiled.items():
         (nmod,) = hlo.compiled_modules(compiled)
         assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(nmod)), name
+    from jax.extend.mlir import ir
+
+    for name, lowered in (("stream_grad", stream_grad_lowered), ("gated_grad", gated_grad_lowered)):
+        barrier_shapes: list[set[tuple[int, ...]]] = []
+
+        def _visit(op, out=barrier_shapes):
+            if op.name == "stablehlo.optimization_barrier":
+                out.append({
+                    tuple(ir.RankedTensorType(arg.type).shape)
+                    for arg in op.operands if isinstance(arg.type, ir.RankedTensorType)
+                })
+            return ir.WalkResult.ADVANCE
+
+        lowered.compiler_ir("stablehlo").operation.walk(_visit)
+        assert any((256, 256) in shapes and (256,) in shapes for shapes in barrier_shapes), (
+            name, barrier_shapes)
