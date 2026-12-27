@@ -377,25 +377,34 @@ def _on_a_b300(model, tokens: tuple[int, int], *, scan: str = "scanned", **kerne
         return jax.jit(_step(model, scan=scan)).lower(*given).compile()
 
 
-def test_an_offloading_rungs_spans_and_windows_offload_on_a_b300():
+B300_OFFLOADS = {"a span's own, saving": ("saving", False, False),
+                 "a span's own, offloading": ("offloading", False, False),
+                 "a cut window's endpoints, saving": ("saving", True, False),
+                 "a cut window's endpoints, offloading": ("offloading", True, False),
+                 "a cut window's banks a pass, offloading": ("offloading", True, True)}
+"""The B300 compiles of `test_an_offloading_rungs_spans_and_windows_offload_on_a_b300`, a case each (each
+compile a cold train's minutes): a rung saving or offloading a residual, its passes recomputed by none or a
+cut window's, its reads gated a step apart."""
+
+
+@pytest.mark.parametrize("case", list(B300_OFFLOADS))
+def test_an_offloading_rungs_spans_and_windows_offload_on_a_b300(case):
     """A looped step's compile for a B300, its whole stack its loop's block, holds host memory only under a
     rung that offloads a residual (`RematPolicy.offload`): a span's own, where its passes are recomputed by
     none, and the endpoints of a cut window's recomputed passes, whether it keeps one history of them or, its
     reads gated a step apart (`ResidualReads.step_gate`), a bank a pass."""
     from test_loop import tiny
 
+    named, recomputed, gated = B300_OFFLOADS[case]
     kept = (Residual.K_PROJ, Residual.V_PROJ)
-    saving = RematPolicy(save=(Residual.Q_PROJ, *kept), spanned_local=True)
-    offloading = RematPolicy(save=kept, offload=(Residual.Q_PROJ,), spanned_local=True)
-    recomputed, unrecomputed = {"steps": 3, "remat": True, "backprop_steps": 2}, {"steps": 2, "remat": False}
-    for rung, loop, gated in ((saving, unrecomputed, False), (offloading, unrecomputed, False),
-                              (saving, recomputed, False), (offloading, recomputed, False),
-                              (offloading, recomputed, True)):
-        rule = dataclasses.replace(WINDOW_READS, block_size=2, step_gate=gated)
-        model = tiny(num_layers=4, dtype="float32", remat=rung,
-                     loop=Loop(**loop, layers=(0, 4), step_norm=False, sampler="exp", rule=rule))
-        used = _on_a_b300(model, (4, 12), attention="xla").memory_analysis().host_temp_size_in_bytes
-        assert (used > 0) is (rung is offloading), (rung, loop, gated, used)
+    rung = {"saving": RematPolicy(save=(Residual.Q_PROJ, *kept), spanned_local=True),
+            "offloading": RematPolicy(save=kept, offload=(Residual.Q_PROJ,), spanned_local=True)}[named]
+    loop = {"steps": 3, "remat": True, "backprop_steps": 2} if recomputed else {"steps": 2, "remat": False}
+    rule = dataclasses.replace(WINDOW_READS, block_size=2, step_gate=gated)
+    model = tiny(num_layers=4, dtype="float32", remat=rung,
+                 loop=Loop(**loop, layers=(0, 4), step_norm=False, sampler="exp", rule=rule))
+    used = _on_a_b300(model, (4, 12), attention="xla").memory_analysis().host_temp_size_in_bytes
+    assert (used > 0) is (named == "offloading"), (case, used)
 
 
 def test_a_layers_taps_add_to_it_whichever_mapping_holds_it():

@@ -695,16 +695,14 @@ def _typed(params) -> collections.Counter:
     return collections.Counter((leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(params))
 
 
-COUNTED_CASES = [pytest.param(name, remat, count, id=name if count is None else f"{name}, {count} of them"
-                              + (", recomputed" if remat else ""))
-                 for name, by_remat in COUNTS.items() for remat, counts in by_remat.items()
-                 for count in counts or (None,)]
-"""Each loop of `COUNTS` at each of its counts, its passes recomputed or not, a case of its own: a loop held
-to no count its program's structure alone."""
+COUNTED_CASES = [pytest.param(name, remat, counts, id=name + (", recomputed" if remat else ""))
+                 for name, by_remat in COUNTS.items() for remat, counts in by_remat.items()]
+"""Each loop of `COUNTS`, its passes recomputed or not, a case of its own held at each of its counts by its
+one program, traced once for all of them: a loop held to no count its program's structure alone."""
 
 
-@pytest.mark.parametrize(("name", "remat", "count"), COUNTED_CASES)
-def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, remat, count):
+@pytest.mark.parametrize(("name", "remat", "counts"), COUNTED_CASES)
+def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, remat, counts):
     """One program of a count of passes given per call, up to its loop's own, computes what a loop of that
     many does at each count: its logits, exits, gates, which passes ran, and the gradients its cut leaves; a
     first pass's exit scored alone run once after the passes and skipped at a count of one, its passes
@@ -731,9 +729,9 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, rema
         ran, stepped = (sum(_span_scan(eqn, reverse=False) for eqn in equations(each))
                         for each in (forward.jaxpr, program))
         assert ran and stepped == ran, (ran, stepped)
-    if count is not None:
+    for count in counts:
         assert_as_exact(counted, dew_path(_looped(name, count)),
-                        lambda seed: (*plain(seed), jnp.int32(count)),
+                        lambda seed, count=count: (*plain(seed), jnp.int32(count)),
                         f"{count} of {COUNTED_CAP} passes per call, recomputed {remat}, over {name}",
                         seeds=COUNTED_SEEDS, truth_fn=_looped(name, count, jnp.float64))
 
