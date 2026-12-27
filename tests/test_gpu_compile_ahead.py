@@ -770,8 +770,10 @@ def doubled(x):
                           compiler_params=pltriton.CompilerParams())(x)
 
 
-# Drawn on the host, so the only program a process needs is `doubled`'s.
-x = np.arange(128 * 128, dtype=np.float32).reshape(128, 128)
+# Drawn on the host and put on the GPU, whichever backend is the process's default, so the only program a
+# process needs is `doubled`'s.
+drawn = np.arange(128 * 128, dtype=np.float32).reshape(128, 128)
+x = jax.device_put(drawn, jax.devices("gpu")[0])
 mode, path = sys.argv[1], sys.argv[2]
 with Compiles(None) as compiles:
     if mode == "cache":
@@ -783,7 +785,7 @@ with Compiles(None) as compiles:
     else:
         with kept(path):
             out = owned_program(doubled)(x)
-print(json.dumps({"ok": bool(np.array_equal(np.asarray(out), x * 2 + 1)),
+print(json.dumps({"ok": bool(np.array_equal(np.asarray(out), drawn * 2 + 1)),
                   "hits": sum(event == "/jax/compilation_cache/cache_hits" for event in events),
                   "misses": sum(event == "/jax/compilation_cache/cache_misses" for event in events),
                   "compiled": len(compiles.seconds)}))
@@ -791,7 +793,7 @@ print(json.dumps({"ok": bool(np.array_equal(np.asarray(out), x * 2 + 1)),
 """A Pallas program on this GPU, in a process of its own sharing one cache: compiled into the persistent cache
 (`cache`), kept by `keeping` and saved to `path` (`keep`), or run from the file (`run`); whether it answered
 exactly, how many programs its cache served and had none of, and how many it compiled (`Compiles`, which
-hears a compile whether or not the cache keeps it)."""
+hears a compile whether or not the cache keeps it). The GPU's whichever backend is the process's default."""
 
 
 @pytest.mark.compiles_at_run(reason=AT_RUN)
@@ -807,5 +809,11 @@ def test_a_gpu_process_keeps_a_program_its_cache_serves_and_another_runs_it_comp
     keep = fresh(SERVED_KEPT, "keep", path, cache_dir=tmp_path / "cache")
     run = fresh(SERVED_KEPT, "run", path, cache_dir=tmp_path / "other")
     assert keep["ok"] and keep["hits"] and not keep["misses"], keep
+    assert run["ok"] and not run["hits"] and not run["misses"] and not run["compiled"], run
+    # Kept by a process whose default backend is its CPU, beside the GPU it compiles for: the file is the
+    # GPU's, its program kept, which a GPU's process runs compiling nothing.
+    beside = str(tmp_path / "beside.dew-aot")
+    assert fresh(SERVED_KEPT, "keep", beside, cache_dir=tmp_path / "beside", platforms="cpu,cuda")["ok"]
+    run = fresh(SERVED_KEPT, "run", beside, cache_dir=tmp_path / "again")
     assert run["ok"] and not run["hits"] and not run["misses"] and not run["compiled"], run
 

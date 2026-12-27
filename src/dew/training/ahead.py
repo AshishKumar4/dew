@@ -566,10 +566,7 @@ class AheadOfTime:
                 _same_fields(path, companion, label)
                 companions.append(companion.executable)
         _current(path, "step", [step.executable, *companions])
-        if step.executable.device_ids is None or any(
-                probe.device_ids is None for probe in (step.probes or {}).values()):
-            raise ValueError(f"{path} holds a step or runtime probe saved without its device assignment; "
-                             "compile it ahead again")
+        _assigned(path, [step.executable, *(step.probes or {}).values()])
         return step
 
     def loaded(self, devices: Sequence | None = None) -> jax.stages.Compiled:
@@ -1068,6 +1065,7 @@ class AheadPrograms:
             )
         _current(path, "programs", [*programs.programs.values(),
                                     *(each.executable for each in (programs.kept or {}).values())])
+        _assigned(path, (programs.probes or {}).values())
         return programs
 
     def loaded(self) -> dict[str, jax.stages.Compiled]:
@@ -1167,6 +1165,14 @@ def _current(path: str | Path, what: str, held: Sequence[object]) -> None:
                          "load: compile them ahead again")
 
 
+def _assigned(path: str | Path, held: Iterable[Executable]) -> None:
+    """Refuse the file at `path` where an executable it loads onto its recorded devices (a step, a runtime
+    probe, `held`) was saved without them, by an earlier Dew: it is compiled again (`probes_handed`)."""
+    if any(executable.device_ids is None for executable in held):
+        raise ValueError(f"{path} holds a step or runtime probe saved without its device assignment; compile "
+                         "it ahead again")
+
+
 def host_cpu() -> str | None:
     """This host's processor as a CPU target states it (`BuildTarget.cpu`): as XLA's CPU compile, which
     chooses a program's code by it, reads it to key its own persistent programs
@@ -1214,6 +1220,8 @@ class Keeping:
     def __init__(self) -> None:
         self.kept: dict[str, KeptProgram] = {}
         self.refused: dict[str, str] = {}
+        self.platform: str | None = None
+        """The platform the programs kept run on, the first's, whatever the default: the file's (`save`)."""
 
     def heard(self, program: OuterProgram, lowered: jax.stages.Lowered,
               executable: jax.stages.Compiled) -> None:
@@ -1231,9 +1239,9 @@ class Keeping:
         loaded = communicators.loaded_program(executable)
         if loaded is None:
             # Compiled for devices this process has not loaded (a compile-only GPU's), refused before it is
-            # serialized: no program of its default backend.
+            # serialized: no program any of its backends runs.
             self.refused[named] = "it was compiled for devices this process has not loaded (a compile-only " \
-                                  "target's), outside the process's default backend"
+                                  "target's)"
             return
         try:
             serialized = Executable.of(executable)
@@ -1243,25 +1251,25 @@ class Keeping:
             self.refused[named] = f"its executable does not serialize: {refusal}"
             return
         ran = loaded.devices
-        if not set(ran) <= set(jax.devices()):
-            # The file's target is the process's default backend's (`save`), which this program is none of.
-            self.refused[named] = f"it runs on {sorted({device.platform for device in ran})} devices, " \
-                                  "outside the process's default backend"
+        if self.platform not in (None, ran[0].platform):
+            self.refused[named] = f"it runs on {ran[0].platform} devices, beside programs kept for " \
+                                  f"{self.platform} ones, the file's target"
             return
+        self.platform = ran[0].platform
         devices = tuple(device.id for device in ran)
         # By its devices too (`options.placed`): one program kept for two of a host's devices is two.
         self.kept[options.placed(fingerprint, devices)] = KeptProgram(program.called, serialized, devices)
 
     def save(self, path: str | Path) -> AheadPrograms:
-        """Write the programs kept so far to `path` with this process's target, for `kept` in a process of
-        it; returns what it wrote. Each program it could not keep is logged with its reason (`refused`). The
-        target states what its programs need of a device (`programs_need`), not the limit of the GPU that
-        kept them, so a smaller GPU that admits them loads them (row 8711, as rows 8094 and 8371 for a
-        build compiled ahead)."""
+        """Write the programs kept so far to `path` with the target of the devices they run on (`platform`),
+        for `kept` in a process of it; returns what it wrote. Each program it could not keep is logged with
+        its reason (`refused`). The target states what its programs need of a device (`programs_need`), not
+        the limit of the GPU that kept them, so a smaller GPU that admits them loads them (row 8711, as rows
+        8094 and 8371 for a build compiled ahead)."""
         for named, reason in self.refused.items():
             _log.warning("the program %s is not kept, and compiles where the file is handed: %s", named,
                          reason)
-        devices = jax.devices()
+        devices = jax.devices(self.platform)
         need = programs_need(devices[0], [(kept.executable.memory, 0, 0) for kept in self.kept.values()])
         target = dataclasses.replace(BuildTarget.of(devices), memory=need)
         cpu_stated(target, devices)
