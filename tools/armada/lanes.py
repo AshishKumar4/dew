@@ -80,7 +80,7 @@ def test_files() -> list[str]:
 def network_files(python: str) -> dict[str, int]:
     """Each test file of this checkout with tests marked network, and how many: what the network lane runs
     (`gpu_lane`)."""
-    return ci.collection.selected(python, "network", ci.test_files()).counts()
+    return ci.collection.selected(python, "network", ci.test_files(), network=True).counts()
 
 
 def file_keys(prefix: str, files: list[str], token: str, *, held: str = "", exclude: str = "",
@@ -166,7 +166,7 @@ def lane_units(python: str, tests: list[str], within: float | None = None,
     files = sorted({ci.grading.owning(name.partition("#")[0]) for name in tests})
     _, marks = ci.invocation.selected(list(ci.invocation.SELECTION), network)
     selected = ci.collection.selected(python, marks, files, within, tolerant=True,
-                                      tier_gpu=os.environ.get(ci.TIER_GPU))
+                                      tier_gpu=os.environ.get(ci.TIER_GPU), network=network)
     reading = ci.run_keys.Reading()
     units = {}
     for name in tests:
