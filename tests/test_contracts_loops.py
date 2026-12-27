@@ -242,15 +242,17 @@ CHUNKED = dataclasses.replace(REMAT_POLICIES["minimal_with_context"], spanned_lo
 """A rung under which a span's reverse recomputes its sub-blocks, two at once."""
 
 
-def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="float32", blocks=2, **fields):
-    """A decoder of experts looping its middle sub-blocks six passes, its gradient cut to the last four, its
-    passes recomputed under `CHUNKED` where `remat`, else keeping what they save."""
+def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="float32", blocks=2,
+            outer=1, **fields):
+    """A decoder of experts looping its sub-blocks six passes, its gradient cut to the last four, its
+    passes recomputed under `CHUNKED` where `remat`, else keeping what they save. The window has `outer`
+    layers on either side."""
     from test_loop import tiny
 
-    end = 1 + blocks * WINDOW_READS.block_size
-    loop = Loop(6, layers=(1, end), step_norm=False, remat=remat, backprop_steps=4, sampler="exp",
+    end = outer + blocks * WINDOW_READS.block_size
+    loop = Loop(6, layers=(outer, end), step_norm=False, remat=remat, backprop_steps=4, sampler="exp",
                 exits=exits, gathered=gathered, rule=WINDOW_READS)
-    return tiny(**{"num_layers": end + 1, "dtype": dtype, "loop": loop, "remat": CHUNKED if remat else None,
+    return tiny(**{"num_layers": end + outer, "dtype": dtype, "loop": loop, "remat": CHUNKED if remat else None,
                    "mixture": Mixture(experts=4, top_k=2), **fields})
 
 
@@ -259,11 +261,10 @@ def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does(blo
     """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts
     (`loop_window._dedup_window_passes`) computes what the window keeping its residuals does, at counts of 2,
     4 and 6 passes: its loss, logits, routers' scores and gradients, and its derivative forward."""
-    # Each six-layer bank spans two three-layer sub-blocks. A pair of
-    # eight-channel heads keeps their attention and the top-two expert
-    # routes distinct without widening every gradient of all 33 windows.
-    recomputed, kept = (_window(remat=remat, blocks=blocks, bank_layers=6, emb_features=16,
-                                num_heads=2, mlp_features=32) for remat in (True, False))
+    # The first case crosses both boundaries of the window. The second
+    # crosses the bank boundary inside it, with two full banks of experts.
+    recomputed, kept = (_window(remat=remat, blocks=blocks, bank_layers=6, outer=int(blocks == 2))
+                        for remat in (True, False))
     assert_as_exact(_each(_step(recomputed, forward=True)), dew_path(_each(_step(kept))),
                     _windows(_draws(kept), lambda place: (2, 4, 6)[place % 3]),
                     "a window's one history of endpoints",
