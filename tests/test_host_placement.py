@@ -1076,6 +1076,16 @@ def test_a_vocabulary_keeps_its_logical_optimizer_axes_and_declared_extent(tmp_p
         with jax.set_mesh(table.sharding.mesh), nn.logical_axis_rules(DEFAULT_RULES), objective.boxes():
             ids = jnp.asarray([[-1, vocab - 1, -vocab, 0]])
             (_, looked), gradient = jax.jit(jax.value_and_grad(read, has_aux=True))(table, ids)
+            # A byte indexes every data token. The vocabulary and its padded size
+            # are both larger than the byte's range.
+            byte_model = model.clone(vocab_size=257)
+            values = np.arange(260 * width, dtype=np.float32).reshape(260, width)
+            held = jax.device_put(values, table.sharding)
+            tokens = jnp.asarray([[0, 1, 255]], jnp.uint8)
+            byte_rows = jax.jit(lambda x, indices: byte_model.apply(
+                {"params": {"embed_tokens": {"embedding": x}}}, indices,
+                method=byte_model.token_embeddings))(held, tokens)
+            np.testing.assert_array_equal(byte_rows[0], values[[0, 1, 255]])
         np.testing.assert_array_equal(looked[0], np.asarray(table)[[vocab - 1, vocab - 1, 0, 0]])
         expected = np.zeros(table.shape, table.dtype)
         expected[vocab - 1] = 2
