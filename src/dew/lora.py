@@ -302,19 +302,22 @@ class LoRA:
         targets: dict[Path, Target] = {}
         leaves: dict = {}
         experts = _bound_experts(bound, variables)
-        keys = jax.random.split(request_key(key), len(bound))
-        for name, factor_key in zip(sorted(bound), keys, strict=True):
+        # Split in source-name order, including aliases of expert banks.
+        keys = None if _shaped(source) else jax.random.split(request_key(key), len(bound))
+        for position, name in enumerate(sorted(bound)):
             held = experts.get(bound[name].paths[0][:-1])
             factors = _factors(name, bound[name], variables, self.rank, held)
             if factors.module in targets:
                 # Another expert's name of a bank whose factor pair one draw makes, at its first name's key.
                 continue
-            shape_a, shape_b = factors.shapes(self.rank)
             targets[factors.module] = Target(self.rank, scaling, held)
-            _insert_factors(leaves, factors.module,
-                            (INIT_A_EXPERTS if factors.experts else INIT_A)(factor_key, shape_a,
-                                                                            FACTOR_DTYPE),
-                            INIT_B(factor_key, shape_b, FACTOR_DTYPE))
+            if keys is None:
+                factors.declare(leaves, self.rank)
+            else:
+                a, b = factors.shapes(self.rank)
+                init = INIT_A_EXPERTS if factors.experts else INIT_A
+                _insert_factors(leaves, factors.module, init(keys[position], a, FACTOR_DTYPE),
+                                INIT_B(keys[position], b, FACTOR_DTYPE))
         bases = {} if base is None else dict.fromkeys(_components(bound) or {""}, base)
         trained = _trained(layouts or _own_layouts(variables), self.trained, variables)
         return Adapter.bound(model, overlay(source, leaves), targets, self.rslora, self.dropout, bound,
@@ -1015,8 +1018,10 @@ class _Bound:
         added: dict = {}
         for path, experts in self.slices.items():
             if not _holds(whole, (*path[:-1], KEPT_EXPERTS)):
-                rows = _own_leaf(whole, path)[np.asarray(experts)]
-                _insert(added, (*path[:-1], KEPT_EXPERTS), jnp.asarray(rows))
+                bank = _own_leaf(whole, path)
+                rows = (jax.ShapeDtypeStruct((len(experts), *bank.shape[1:]), bank.dtype)
+                        if isinstance(bank, jax.ShapeDtypeStruct) else jnp.asarray(bank[np.asarray(experts)]))
+                _insert(added, (*path[:-1], KEPT_EXPERTS), rows)
         return overlay(variables, added) if added else variables
 
     def exported(self, layout: WeightLayout, variables: Variables) -> np.ndarray:
@@ -1450,7 +1455,8 @@ def _fp8_packed(model: nn.Module, variables: Variables) -> dict:
     record = next((wrapper for wrapper in records if isinstance(wrapper, InputQuantization)), None)
     if record is None or not record.frozen_fp8:
         return dict(variables)
-    packed = record.packed(variables[FROZEN])
+    base = variables[FROZEN]
+    packed = jax.eval_shape(record.packed, base) if _shaped(base) else record.packed(base)
     sites = {tuple(site.split("/")) for site in record.frozen_fp8}
     frozen = select(variables[FROZEN], lambda path: not (path[-1] == "kernel" and path[:-1] in sites))
     return {**variables, FROZEN: frozen, QUANTIZATION: overlay(variables.get(QUANTIZATION, {}), packed)}
@@ -1496,10 +1502,9 @@ class _View:
         plan = self.plan(adapted, variables)
         if not (plan.cuts or plan.splits):
             return variables
-        leaves = jax.tree.leaves(variables)
-        if any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in leaves):
+        if _shaped(variables):
             return jax.eval_shape(functools.partial(self._read, plan=plan), variables)
-        if not all(isinstance(leaf, jax.Array) for leaf in leaves):
+        if not all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(variables)):
             # A store some of whose leaves the host holds (`dew.inference.banks`) is read where they lie.
             return self._read(variables, plan)
         return self.program(variables, plan=plan)
@@ -1817,9 +1822,8 @@ def _insert(tree: dict, path: Path, value) -> None:
 
 
 
-# --------------------------------------------------------------------------
-# Source modules and their factor layouts
-# --------------------------------------------------------------------------
+def _shaped(tree) -> bool:
+    return any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(tree))
 
 
 @dataclass(frozen=True)
@@ -1842,6 +1846,10 @@ class _Factors:
     a: WeightLayout
     b: WeightLayout
     experts: int = 0
+
+    def declare(self, leaves: dict, rank: int) -> None:
+        for name, shape in zip(FACTORS, self.shapes(rank), strict=True):
+            _insert(leaves, (*self.module, name), jax.ShapeDtypeStruct(shape, FACTOR_DTYPE))
 
     def shapes(self, rank: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Return the tree's `lora_A` and `lora_B` shapes at `rank` (`factor_shapes`)."""
@@ -2028,10 +2036,6 @@ def _component(components: frozenset[str], module: str) -> tuple[str, str]:
     return (component, relative) if component in components else ("", module)
 
 
-# --------------------------------------------------------------------------
-# PEFT configuration
-# --------------------------------------------------------------------------
-
 _INERT_FIELDS = frozenset({"task_type", "inference_mode", "auto_mapping", "peft_version", "init_lora_weights",
                            "eva_config", "target_modules", "exclude_modules", "layers_to_transform",
                            "layers_pattern", "runtime_config", "megatron_core", "qalora_group_size"})
@@ -2156,11 +2160,6 @@ def _config(lora: Adapter, named: Mapping[str, Target], base: AdapterBase | None
                    lora.rslora, lora.dropout, base, tuple(sorted(trained))).written(sorted(named))
 
 
-# --------------------------------------------------------------------------
-# What LoRA.apply, LoRA.load and Adapter.save read and write the files with
-# --------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class _Entry:
     """Holds one adapted source module as a file names it, with its component's config."""
@@ -2212,6 +2211,7 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     whole (`read`'s second) is restored into its leaves by its binding in `sources` (the source's, `layouts`
     by default), the store held as the model's own tree where a run of it holds one of them (`_holding`)."""
     entries, tensors = read
+    abstract = _shaped(variables)
     sources = layouts if sources is None else sources
     components = _components(layouts)
     settings = {(entry.config.rslora, entry.config.dropout) for entry in entries}
@@ -2261,6 +2261,9 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
                              f"and its bank's other experts of {target.rank} and {target.alpha}: one factor "
                              "pair holds a bank's experts at one rank and scale")
         bound[entry.module] = layout
+        if abstract:
+            factors.declare(leaves, rank)
+            continue
         shape_a, shape_b = factors.shapes(rank)
         row = factors.a.expert_index
         if row is None:
@@ -2278,7 +2281,10 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
     trained = {name: _source_layout(sources, name) for name in tensors}
     source = _holding(model, variables,
                       frozenset(path for layout in trained.values() for path in layout.paths))
-    restored = _restored(shapes, trained, tensors)
+    if abstract:
+        for name, binding in trained.items():
+            binding.check_shape(tensors[name])
+    restored = {} if abstract else _restored(shapes, trained, tensors)
     saved = sorted({name for held in entries for name in held.config.trained})
     return Adapter.bound(model, overlay(overlay(source, leaves), restored), targets, rslora, dropout, bound,
                          bases, trained, saved)

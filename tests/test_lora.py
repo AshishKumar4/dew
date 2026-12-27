@@ -252,7 +252,8 @@ def test_a_source_fine_tunes_through_its_own_adapted_bundle(decoder, reference, 
     from dew.sampling import Sampling
 
     source = decoder
-    tuned = source.adapt(LoRA(rank=2, modules=("q_proj", "v_proj")), key=0)
+    spec = LoRA(rank=2, modules=("q_proj", "v_proj"))
+    tuned = source.adapt(spec, key=0)
     assert source.adapter is None and tuned.adapter is not None
     tokens = np.asarray(reference["input_ids"])
     rows = 2 * jax.device_count()
@@ -276,6 +277,11 @@ def test_a_source_fine_tunes_through_its_own_adapted_bundle(decoder, reference, 
     trained = thaw(state.variables)
     tuned.adapter.save(state.variables, tmp_path / "adapter")
     read = LoRA.load(source.model, source.variables, tmp_path / "adapter", layouts=source.layouts)
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        planned = Pretrained.load(LLAMA, dtype="float32", weights=False).adapt(
+            dataclasses.replace(spec, source=str(tmp_path / "adapter")), key=0)
+    assert planned.variables == jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), read.variables)
     for name, leaf in flat_tree(thaw(read.variables)).items():
         np.testing.assert_array_equal(np.asarray(leaf), np.asarray(flat_tree(trained)[name]), err_msg=name)
     # The export is the merged weights in the source's layout, so the reload is
@@ -450,9 +456,14 @@ def test_a_fresh_adapter_is_the_identity_and_matches_by_suffix(decoder, referenc
     """PEFT's target_modules: a suffix names every projection under it; B
     starts at zero so the adapted forward is the base forward; A is drawn
     on +-1/sqrt(fan_in). An unset alpha is PEFT's own default, twice the rank."""
-    adapter = LoRA(rank=3, modules=("q_proj", "layers.1.mlp.up_proj")).apply(
-        decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+    spec = LoRA(rank=3, modules=("q_proj", "layers.1.mlp.up_proj"))
+    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
     variables = adapter.variables
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        declared = Pretrained.load(LLAMA, dtype="float32", weights=False).adapt(spec, key=0)
+    assert declared.adapter is not None and declared.adapter.targets == adapter.targets
+    assert declared.variables == jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
     assert set(adapter.targets) == {("params", "layers_0", "self_attn", "q_proj"),
                                     ("params", "layers_1", "self_attn", "q_proj"),
                                     ("params", "layers_1", "mlp", "up_proj")}

@@ -8,6 +8,7 @@ registry's `{"class": ..., "fields": ...}` whose fields `recorded_fields` wrote.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -19,10 +20,14 @@ from flax import linen as nn
 from typing_extensions import TypeVar
 
 from dew import _records
+from dew._cache import untraced
 from dew.batch import Variables
 from dew.nn.progress import END, Progress
 from dew.nn.sharding import boxed_axes
 from dew.registry import component, to_record
+
+SOURCE_SHAPES = untraced(contextvars.ContextVar("source_shapes", default=False))
+"""Prepare the model and its conditioning sources from geometry alone for an ahead build."""
 
 Raw = TypeVar("Raw")
 """One item of a modality's raw data: a prompt, a waveform."""

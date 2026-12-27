@@ -575,7 +575,9 @@ def token_coordinates(shape: tuple[int, ...], given: Coordinates | None = None, 
         return given
     if not flat:
         return None
-    return coordinates(shape, segments=segments, valid=valid, positions=positions, right_padded=right_padded)
+    host = all(field is None or isinstance(field, np.ndarray) for field in given_fields.values())
+    return coordinates(shape, segments=segments, valid=valid, positions=positions, right_padded=right_padded,
+                       xp=np if host else jnp)
 
 
 def field_coordinates(fields: Mapping[str, jax.Array | np.ndarray | Coordinates],

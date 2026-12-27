@@ -13,7 +13,6 @@ import dataclasses
 import functools
 from typing import Annotated, ClassVar
 
-import jax
 import jax.numpy as jnp
 
 from dew.config import MetricConfig, ObjectiveConfig, Prepared, RunConfig
@@ -119,10 +118,9 @@ class JepaRunConfig(RunConfig):
         adapted = {}
         if self.lora is not None:
             # A fresh encoder's draw from the run's key, frozen under the factors that train.
-            key = jax.random.key(self.trainer.key)
-            base = encoder.init(key, jnp.zeros((1, *sample.shape)),
-                                jnp.arange(mask.num_context, dtype=jnp.int32)[None])
-            adapter = self.lora.apply(encoder, base, key=jax.random.fold_in(key, 1))
+            base, key = self.trainer.adapter_draw(lambda _, draw: encoder.init(
+                draw, jnp.zeros((1, *sample.shape)), jnp.arange(mask.num_context, dtype=jnp.int32)[None]))
+            adapter = self.lora.apply(encoder, base, key=key)
             encoder, adapted = adapter.model, {"encoder_variables": adapter.variables}
         objective = self.objective.build(encoder=encoder, predictor=predictor, mask=mask, sample=sample,
                                          **ramp, **adapted)
