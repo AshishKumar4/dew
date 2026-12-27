@@ -326,6 +326,8 @@ class StepSizes:
     """The tokens of each piece a step lays its prompts in end to end, the oldest prompt first, as many
     pieces of one as it takes and the rest the next step's (`Server._laned`), so its rows are pieces, none
     padded but a prompt's last; None where a row is a prompt, each padded to the longest one's width."""
+    recurrent: bool = False
+    """A prompt spanning lanes passes recurrent state between them. Prefer whole rows on equal work."""
 
     @property
     def whole(self) -> Held:
@@ -500,8 +502,6 @@ class StepSizes:
         """What sizes the step that prefills each of `spans`, a prompt's tokens `(start, end)` a row and the
         most a piece of it holds (0 for no bound), which it is padded to where that is short of its bucket;
         and pieces that go on from those, up to the token `through`, where one is given."""
-        if self.lane is not None:
-            return Piece(self.lane if spans else 0)
         width = max((min(shape_bucket(end - start, LEAST_PIECE), self.capacity,
                          most if end - start <= most else self.capacity) for start, end, most in spans),
                     default=0)
@@ -520,12 +520,14 @@ class StepSizes:
     def laned(self, lanes: int, *, counted: bool) -> AdmittedSize:
         """The admission of `lanes` lanes a group."""
         width = self.lane if lanes and self.lane is not None else 0
-        return AdmittedSize(lanes, Piece(width), (), counted=counted, alone=False)
+        return AdmittedSize(lanes, Piece(width), counted=counted, laned=True)
 
-    def waiting(self, pieces: Sequence[NextPiece], lost: Callable[[int, int], float] | None) -> Waiting:
+    def waiting(self, pieces: Sequence[NextPiece], lost: Callable[[int, int], float] | None, *,
+                laned: bool) -> Waiting:
         """What a program takes to prefill `pieces`, the next of their prompts, and what they lose at each
         count and width, where that is told (`stand_in`): any that takes a lane, where they lie in lanes."""
-        if self.lane is not None:
+        if laned:
+            assert self.lane is not None, "an admission laid in lanes"
             return Waiting(self.lane, self.lane, Piece(self.lane), ending=True, lost=lost)
         spans = [(piece.start, piece.end, piece.most) for piece in pieces]
         return Waiting(max(piece.end - piece.start for piece in pieces),

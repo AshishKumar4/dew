@@ -204,9 +204,9 @@ def most_segments(h, added: bool, turned: bool):
     return None if forked is None else Forked.most_segments(forked[0])
 
 
-def forked_replay(replay, operands, given, forked, held: int):
+def forked_replay(replay, operands, given, forked, held: int, *, leaves: bool = False):
     """A forked walk token by token (the chunked op's `_walk`'s replay): its outputs and the row's last
-    memory."""
+    memory, or the stored ones where it `leaves` them."""
     loads, stores, begun, adds, entry, turning = forked
     # The carries typed as every operand that reaches them varies (a checked `shard_map`'s manual axes).
     reaching = (given, *jax.tree.leaves(operands), *jax.tree.leaves(forked))
@@ -220,13 +220,23 @@ def forked_replay(replay, operands, given, forked, held: int):
         return (h, table, *units), outputs
 
     units = () if turning is None else (varying_like(jnp.asarray(1., given.dtype), *reaching),)
-    (h, _, *units), outputs = jax.lax.scan(chunked, (varying_like(jnp.zeros_like(given[0]), *reaching),
-                                                     table, *units), (operands, loads, stores, begun))
+    (h, table, *units), outputs = jax.lax.scan(chunked, (varying_like(jnp.zeros_like(given[0]), *reaching),
+                                                         table, *units), (operands, loads, stores, begun))
+    if leaves:
+        return outputs, table
     return outputs, h if not units else h * units[0]
 
 
+def exit_cotangents(cotangent, last, table):
+    """Seed the backward walk at the memories the caller reads. The table has a slot axis that the
+    row's last memory lacks. A stored memory also gathers the gradients of every document it enters."""
+    if cotangent.ndim == last.ndim:
+        return cotangent, jnp.zeros_like(table)
+    return jnp.zeros_like(last), cotangent
+
+
 def forked_adjoint(forms, operands, given, forked, entering, table, d_outputs, d_final):
-    """A forked walk backward (the chunked op's `_walk`'s adjoint), from the row's last memory: each chunk's
+    """A forked walk backward (the chunked op's `_walk`'s adjoint), from its returned memories: each chunk's
     token walk from the memory entering it differentiated with its hooks (`_hooks`), the table it reads the
     walk's last (each slot stored once, before every document that loads it), so a stored slot's cotangent
     gathers each document that took it up and joins the walk's at the token that stored it, and a given
@@ -269,9 +279,10 @@ def forked_adjoint(forms, operands, given, forked, entering, table, d_outputs, d
             d_walked = jax.tree.map(lambda x: x * cot_unit, d_walked)
         return (d_entering, d_walked), d_chunk
 
-    zeros = jax.tree.map(jnp.zeros_like, (table, given, entry))
+    d_last, d_table = exit_cotangents(d_final, given[0], table)
+    seeds = (d_table, jnp.zeros_like(given), jax.tree.map(jnp.zeros_like, entry))
     (_, (_, d_given, d_entry)), d_operands = jax.lax.scan(
-        chunked, (d_final, zeros), (operands, entering, d_outputs, loads, stores, begun), reverse=True)
+        chunked, (d_last, seeds), (operands, entering, d_outputs, loads, stores, begun), reverse=True)
     return d_operands, (d_given, loads, stores, begun, *(() if adds is None else (adds,)),
                         *(() if entry is None else d_entry),
                         *(() if turning is None else tuple(jnp.zeros_like(part) for part in turning)))

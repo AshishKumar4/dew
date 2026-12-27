@@ -16,9 +16,10 @@ the run's dtype and kernel choices, so a new kind needs no backbone branch.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, ClassVar
 
+import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
@@ -301,6 +302,13 @@ class MixerBase:
         it declares `mixed_step`."""
         return None if self.mixed_step else f"{type(self).__name__}'s cache, which a mixed step does not run"
 
+    def lane_states(self, ctx: MixerContext, dtype: jnp.dtype) -> frozenset[str] | None:
+        """The leaves of a row's own state, by name, that the mixer this kind builds over `ctx`, computing in
+        `dtype`, hands from one lane of a prompt to the next where a mixed call lays its prompts in lanes
+        (`dew.nn.lanes`), none where it reads earlier tokens from their keys alone; None where it takes each
+        piece of a call as a row's own, or would on the kernels the run names."""
+        return None
+
     def generation_refusal(self) -> str | None:
         """Why a generation loop cannot run the mixer this kind builds, or None
         (`dew.nn.protocols.Generating`): by default nothing refuses it."""
@@ -334,3 +342,22 @@ class MixerBase:
         """The block's mixer factory for this value at this layer's geometry."""
         raise NotImplementedError(
             f"{type(self).__name__} names a mixer kind but builds no mixer")
+
+
+def joined_lane_states(mixers: Iterable[tuple[MixerBase, MixerContext]], dtype: jnp.dtype
+                       ) -> frozenset[str] | None:
+    """The leaves of a row's own state that `mixers`, beside or after one another in a decoder computing in
+    `dtype` and each with the context it is built over, hand from one lane of a prompt to the next between
+    them (`MixerBase.lane_states`), those that keep no cache aside; None where some one hands none of its own
+    on."""
+    held: frozenset[str] = frozenset()
+    asked: list[tuple[MixerBase, MixerContext]] = []
+    for mixer, ctx in mixers:
+        if not mixer.keeps_cache or (mixer, ctx) in asked:
+            continue
+        asked.append((mixer, ctx))
+        states = mixer.lane_states(ctx, dtype)
+        if states is None:
+            return None
+        held |= states
+    return held

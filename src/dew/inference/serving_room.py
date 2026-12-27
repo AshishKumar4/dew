@@ -253,7 +253,8 @@ def stand_in(size: AdmittedSize, waiting: Waiting, compiled: Iterable[AdmittedSi
     it was compiled for, and one a cut goes on in is compiled for pieces that do."""
     def takes(held: AdmittedSize) -> bool:
         piece = size.piece if held.piece.width >= waiting.tokens else waiting.on
-        return (held.fields == size.fields and held.counted == size.counted and held.alone <= size.alone
+        return (held.fields == size.fields and held.counted == size.counted and held.laned == size.laned
+                and held.alone <= size.alone
                 and held.piece.width >= waiting.least and held.piece.slots >= piece.slots
                 and held.piece.continues >= piece.continues)
 
