@@ -33,6 +33,30 @@ def drawn(seed: int, rows: int) -> tuple[Decisions, np.ndarray, np.ndarray]:
     return artifact, predicted[scored], gold[scored]
 
 
+def test_a_warmed_metric_scores_the_last_partial_batch_without_another_compile():
+    import jax
+    from reference_error import assert_rows_near
+
+    from dew.decision import Brier
+    from dew.nn.kernels.options import collecting
+    from dew.telemetry.compiles import executable_only
+
+    metric = Brier()
+    batch, _, _ = drawn(9, 9)
+    with collecting():
+        metric.metric_programs(jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), batch),
+                               jax.local_devices()[0])
+    scored = batch.unscored(np.arange(9) >= 5)
+    with executable_only():
+        total, count = metric(scored, {})
+    active = np.asarray(scored.scored, bool)
+    probabilities = np.asarray(scored.probabilities)[active]
+    probabilities /= probabilities.sum(axis=-1, keepdims=True)
+    expected = np.sum((probabilities - np.asarray(scored.targets)[active]) ** 2)
+    assert_rows_near([total], [expected], "Brier score of the gathered rows", scaled=1e-6)
+    assert count == int(np.sum(active))
+
+
 def test_macro_f1_pools_each_class_over_a_pass_and_keeps_questions_classes_apart():
     """Macro F1 over three batches merged is each class's F1 over the pooled questions, averaged over the
     classes they are or are answered as, two questions' options of the same key two classes; the count

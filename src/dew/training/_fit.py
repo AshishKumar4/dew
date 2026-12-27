@@ -225,6 +225,8 @@ class FitPlan:
     window: int = 1
     """The batches an update adds up (`Trainer.accumulation`): what the run's planned updates and its
     explicit step lists' committed updates count past (`AtSteps`)."""
+    after_programs: Callable[[TrainState], None] | None = None
+    """Programs a configured run applies to the returned state, collected over its shapes."""
 
     @property
     def validation(self) -> bool:

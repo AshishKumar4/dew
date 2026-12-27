@@ -1374,14 +1374,14 @@ def test_a_window_resumed_part_full_closes_within_a_step_and_its_plan_holds_ever
     assert (int(committed.count), filled(state)) == (1, 1)
 
     planned, charged = trainer._compiled.planned, {}
-    fits, parts = planning.step_fits, planned.candidate.prepared_live
+    fits, parts = planning.step_fits_admitted, planned.candidate.prepared_live
 
     def charging(executable, mesh, held=0, built=0, *, placed=True):
         charged[id(executable)] = (held, built)
         return fits(executable, mesh, held, built, placed=placed)
 
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(planning, "step_fits", charging)
+        patched.setattr(planning, "step_fits_admitted", charging)
         planned.fits(trainer.device_mesh, 1000, 200)
     assert parts > 0
     assert (charged[id(planned.commit.executable)], charged[id(planned.prepare.executable)]) == (
