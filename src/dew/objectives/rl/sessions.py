@@ -821,7 +821,8 @@ def planned_rows(plans: Sequence[Planned], width: int) -> int:
     return windows_needed(lengths, width, keys=[key for plan in shared for key in plan.keys(layout)])
 
 
-def per_entry_routing(session: Session, decoder: RoutingEntries, passes: int | None) -> Session:
+def per_entry_routing(session: Session, decoder: RoutingEntries, passes: int | None, *,
+                      capacity: RoutingEntries | None = None) -> Session:
     """`session` with each call's routing record (`Draw.routed_experts`, each site's where it is keyed) an
     entry each time a layer of the policy runs, `physical` the stack layer each runs
     (`dew.nn.protocols.RoutingEntries`): a record of one entry a stack layer (an engine's that replays a
@@ -840,6 +841,7 @@ def per_entry_routing(session: Session, decoder: RoutingEntries, passes: int | N
     if served is None or len(served) > len(physical):
         raise ValueError(f"the policy cannot replay a draw of {passes} passes")
     layers = max(physical) + 1
+    engine = decoder if capacity is None else capacity
 
     def read(record: np.ndarray) -> np.ndarray:
         # The engine may have allocated more passes than this call ran.
@@ -850,11 +852,11 @@ def per_entry_routing(session: Session, decoder: RoutingEntries, passes: int | N
             return per_entry(np.asarray(record), physical)
         slots = served
         if width != len(served):
-            two = decoder.routing_entries(2)
+            two = engine.routing_entries(2)
             added = 0 if two is None else len(two) - layers
             if not added or width < len(served) or (width - layers) % added:
                 raise ValueError(f"the routing record's {width} slots do not hold the served visits")
-            slots = decoder.routing_entries(1 + (width - layers) // added)
+            slots = engine.routing_entries(1 + (width - layers) // added)
             if slots is None or len(slots) != width:
                 raise ValueError(f"the routing record's {width} slots disagree with the loop schedule")
         if slots == served == physical:

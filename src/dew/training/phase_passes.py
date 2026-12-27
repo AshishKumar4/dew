@@ -491,7 +491,7 @@ class PhasePasses[L, E]:
             return self.base
         if passes not in self.built:
             variant = self.base.substituted(_counted(self.base, passes, self.horizons))
-            variant._phase_source = weakref.ref(self.base)
+            variant._phase_source = weakref.ref(variant), weakref.ref(self.base)
             self.built.setdefault(passes, variant)
         return self.built[passes]
 

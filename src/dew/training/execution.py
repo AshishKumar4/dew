@@ -214,6 +214,7 @@ def _after(device: tuple[DeviceStep, ...], objective, variables, batch, executio
     for step in device:
         batch = step(batch)
     admitted = objective.admit_device(batch) if device else None
+    admitted = objective.admit_at(batch, execution.updates, admitted)
     stats, aux = objective._loss(variables, batch, execution)
     return stats, (aux, admitted)
 

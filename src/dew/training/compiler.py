@@ -173,14 +173,18 @@ def admit_batch[L, E](objective: Objective[L, E], batch: Batch, updates: jax.Arr
     compile again."""
     from jax._src import core as jax_core
 
-    objective.admit_at(batch, updates)
     if _HOST_ADMITTED.get() or has_device_steps:
         return
     if any(isinstance(leaf, (jax.ShapeDtypeStruct, jax_core.Tracer)) for leaf in jax.tree.leaves(batch)):
         objective.admit_shapes(batch)
         return
+    def admit() -> None:
+        objective.admit(batch)
+        if (valid := objective.admit_at(batch, updates)) is not None and not bool(valid):
+            raise ValueError("the batch is not valid at this update")
+
     with under():
-        agreed("batch admission", lambda: objective.admit(batch))
+        agreed("batch admission", admit)
 
 
 def freshly_held(state: TrainState) -> TrainState:

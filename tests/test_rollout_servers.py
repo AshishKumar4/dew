@@ -859,8 +859,9 @@ class _Fleet(_JSONEngine):
             state["version"] = int(body["new_version"])
             answer = {"success": True}
         elif self.path == "/set_loop_passes":
-            state["passes"] = body["num_passes"]
-            answer = {"success": True}
+            if not state.get("refuse"):
+                state["passes"] = body["num_passes"]
+            answer = {"success": not state.get("refuse")}
         elif self.path == "/close_session":
             answer = {"success": True}
         elif self.path == "/inference/v1/generate":
@@ -928,6 +929,13 @@ def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_s
             drawn = [server.submit((1, 3, 4), 8, key=key, loop_passes=2).result(timeout=30) for key in (1, 2)]
         assert [(draw.version, draw.loop_passes, draw.tokens) for draw in drawn] == [(1, 2, (5, 2))] * 2
         server.close_session("session-7")
+        fleet[1].state["refuse"] = True
+        with pytest.raises(RuntimeError):
+            server.submit((1, 3), 8, key=1, loop_passes=3).result(timeout=30)
+        server.load({}, 1)
+        with pytest.raises(ValueError):
+            server.submit((1, 3), 8, key=1)
+        fleet[1].state["refuse"] = False
         server.after_rollout()
         server.load({}, 2)
         assert server.version == 2
@@ -1004,7 +1012,11 @@ def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
 
         with pytest.raises(ValueError):
             scheduler(state, third, jax.random.key(2), objective=phase(GRPOObjective(model, 15)))
-        fixed = scheduler(state, third, jax.random.key(2), objective=phase(objective))
+        variant = phase(objective)
+        with pytest.raises(ValueError):
+            scheduler(state, third, jax.random.key(2),
+                      objective=variant.substituted([model.clone(tie_embeddings=False)]))
+        fixed = scheduler(state, third, jax.random.key(2), objective=variant)
         assert LOOP_PASSES not in fixed
         assert all((engine.state["passes"], engine.state["version"]) == (2, 0) for engine in fleet)
     finally:

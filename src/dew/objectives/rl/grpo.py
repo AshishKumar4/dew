@@ -560,7 +560,10 @@ class GRPOObjective(TokenScorer):
         The policy's log-probabilities are recomputed from the rollout's own
         ids, so every term uses the tokens that were actually sampled.
         """
-        self.admit_at(batch, step.updates)
+        if not step._admitted and (valid := self.admit_at(batch, step.updates)) is not None:
+            from jax.experimental import checkify
+
+            checkify.check(valid, "empty teacher support before its decay")
         terms = self._terms(variables, batch, qk_stats=step.qk_stats, watched=step.watched is not None,
                             progress=self.progress(step), amax=step.amax)
         mask = terms.mask
@@ -655,28 +658,25 @@ class GRPOObjective(TokenScorer):
         return (self.oprd_lambda > 0 and self.oprd_top_k > 0
                 and (self.oprd_decay_steps is None or updates < self.oprd_decay_steps))
 
-    def admit_at(self, batch: Batch, updates: jax.Array) -> None:
-        """Only the decayed teacher can omit its entire support. The trainer
-        checks the clock when it admits a call, including one reusing a step
-        compiled at another update. A direct loss checks it here as well.
+    def admit_at(self, batch: Batch, updates: jax.Array, prior: jax.Array | None = None) -> jax.Array | None:
+        """A zero-width support marks an expired teacher. The committed
+        clock decides whether this call may use such a batch, including
+        calls reusing a step compiled at a different update.
         """
-        from jax._src import core as jax_core
-
-        if not self.oprd_lambda or IDS_KEY not in batch or self._distilled(batch):
-            return
-        if not isinstance(updates, jax.ShapeDtypeStruct | jax_core.Tracer):
-            committed = int(updates)
-            if self.distills_at(committed):
-                raise ValueError(f"the teacher still scores {self.oprd_top_k} ids at update {committed}")
+        if not self.oprd_lambda or self._distilled(batch):
+            return prior
+        if self.oprd_decay_steps is None:
+            raise ValueError("an active teacher needs nonempty support")
+        valid = updates >= self.oprd_decay_steps
+        return valid if prior is None else prior & valid
 
     def _distilled(self, batch) -> bool:
         """A scheduler packs an empty support pair once the teacher has decayed.
         A missing column still fails the same way as in a run with no decay.
         """
         empty = (*jnp.shape(batch[IDS_KEY]), 0)
-        return not (self.oprd_decay_steps is not None and self.oprd_top_k and all(
-            key in batch and jnp.shape(batch[key]) == empty
-            for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)))
+        return not all(key in batch and jnp.shape(batch[key]) == empty
+                       for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY))
 
     def proximal_and_oprd(self, params: Variables, teacher_params: Variables, batch, *,
                           progress: Progress = END) -> tuple[jax.Array, jax.Array, jax.Array]:

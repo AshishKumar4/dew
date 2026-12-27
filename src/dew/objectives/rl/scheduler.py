@@ -850,6 +850,7 @@ class RolloutScheduler:
         self.metrics: dict[str, float] = {}
         self._branch: str | None = None
         self._full_depth: int | None = None
+        self._capacity: RoutingEntries | None = None
         self._routing: RoutingEntries | None = None
         """The stack layer each entry of the routing record of the policy the call trains runs
         (`dew.nn.protocols.RoutingEntries`), each admitted rollout's records read so (`_settle`); None where
@@ -871,7 +872,7 @@ class RolloutScheduler:
                 # Static phases have their own objective. Bind the server to
                 # the original actor and run the step's actual depth below.
                 source = objective._phase_source
-                root = objective if source is None else source()
+                root = objective if source is None or source[0]() is not objective else source[1]()
                 if root is not None:
                     actor, _ = _rollout_actor(root)
                     if actor is served:
@@ -1117,7 +1118,7 @@ class RolloutScheduler:
                 raise ValueError(f"the session drew at {call.loop_passes} passes, expected {expected}")
         # Its routing records read as the policy replays them before its group plans its rows (row 19904).
         if self._routing is not None:
-            rollout = per_entry_routing(rollout, self._routing, entry.passes)
+            rollout = per_entry_routing(rollout, self._routing, entry.passes, capacity=self._capacity)
         group.done.append(dataclasses.replace(rollout, task=group.task.id, group=group.label,
                                               sample=sample.index, attempt=sample.attempt))
         # The future is done; its callback may still be on the resolving thread.
@@ -1256,6 +1257,8 @@ class RolloutScheduler:
         actor, subtree = _rollout_actor(objective)
         model = None if actor is None else actor.model
         self._routing = model if isinstance(model, RoutingEntries) else None
+        engine = self.acquisition.objective.model if isinstance(self.acquisition, Asynchronous) else model
+        self._capacity = engine if isinstance(engine, RoutingEntries) else None
         loop = model.loop if isinstance(model, Looped) else None
         self._full_depth = None if loop is None else loop.steps
         share = _objective_shares(objective, self.share)
@@ -1264,8 +1267,9 @@ class RolloutScheduler:
         penalized = actor is not None and actor.reward_kl > 0
         mesh = mesh_of(state.variables)
         partition = DataPartition() if mesh is None else DataPartition.of(mesh)
-        snapshot = Snapshot(state.variables, int(state.step), int(state.updates), key, self._branch,
-                            objective)
+        policy = (part(state.variables, subtree) if subtree is not None
+                  and isinstance(self.acquisition, Asynchronous) else state.variables)
+        snapshot = Snapshot(policy, int(state.step), int(state.updates), key, self._branch, objective)
         self.acquisition.begin(snapshot, partition)
         entries = _within(mesh, "rollout preparation", lambda: self.acquisition.entries(batch, self.tasks_of))
         # The call's batch and each opened ahead of it (`Asynchronous.entries`) at the step it trains at.

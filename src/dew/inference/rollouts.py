@@ -1181,6 +1181,7 @@ class _RequestServer:
         self._running: int | None = None
         """The count last set on every replica. None means no confirmed count."""
         self._switching = False
+        self._depth_changed = False
         self._launch: Callable[[], None] | None = None
         self._cohort: int | None = None
         """The scheduler's agreed depth, fixed for every turn of every admitted session."""
@@ -1218,7 +1219,7 @@ class _RequestServer:
                 raise ValueError(f"the current rollout runs {self._cohort} passes, got {loop_passes}")
             return self._cohort
         if loop_passes is None:
-            if self._running is not None or any(r.passes is not None for r in self._outstanding.values()):
+            if self._depth_changed or any(r.passes is not None for r in self._outstanding.values()):
                 raise ValueError("after switching engine depth, give the full count for an unabridged draw")
             return None
         if not self._passes:
@@ -1274,11 +1275,16 @@ class _RequestServer:
     @contextlib.contextmanager
     def _switched(self, passes: int | None) -> Iterator[None]:
         """Complete a reserved switch. No following draw sees a partial fleet."""
+        if passes is not None:
+            # Even a failed switch can change a subset of the engines.
+            # A later publication restores weights, never their depth.
+            self._depth_changed = True
         try:
             yield
         except BaseException as error:
             with self._changed:
-                self._unserved = f"{type(error).__name__}: {error}"
+                if self._launch is not None:
+                    self._unserved = f"{type(error).__name__}: {error}"
                 self._running = self._cohort = None
             raise
         else:
@@ -1320,20 +1326,25 @@ class _RequestServer:
 
         def retired() -> None:
             with self._changed:
-                del self._outstanding[future]
+                self._outstanding.pop(future, None)
                 self._changed.notify_all()
 
         def ended(sent: Future[Draw]) -> None:
-            retired()
             if sent.cancelled():
                 future.cancel()
                 future.set_running_or_notify_cancel()
-                return
-            failure = sent.exception()
-            settled(future, sent.result() if failure is None else failure)
+            else:
+                failure = sent.exception()
+                settled(future, sent.result() if failure is None else failure)
+            if future.cancelled():
+                # A cancellation that interrupted a running request settled
+                # its public future before the worker left the network.
+                retired()
 
         def finished(done: Future[Draw]) -> None:
-            if done.cancelled() and not sending.cancel():
+            if sending.done():
+                retired()
+            elif done.cancelled() and not sending.cancel():
                 request.abort()
                 with self._changed:
                     self._changed.notify_all()
@@ -1349,8 +1360,8 @@ class _RequestServer:
             except RuntimeError:
                 retired()
                 raise
-        sending.add_done_callback(ended)
         future.add_done_callback(finished)
+        sending.add_done_callback(ended)
         return future
 
     def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:

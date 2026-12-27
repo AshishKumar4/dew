@@ -284,8 +284,8 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         """The actor's admission (`GRPOObjective.admit`) of the batch its policy and its critic read."""
         self.actor.admit(batch)
 
-    def admit_at(self, batch: Batch, updates: jax.Array) -> None:
-        self.actor.admit_at(batch, updates)
+    def admit_at(self, batch: Batch, updates: jax.Array, prior: jax.Array | None = None) -> jax.Array | None:
+        return self.actor.admit_at(batch, updates, prior)
 
     def admit_shapes(self, batch: Batch) -> None:
         """Delegate post-`DeviceStep` shape admission to the actor (`GRPOObjective.admit_shapes`)."""

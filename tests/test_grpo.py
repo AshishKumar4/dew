@@ -506,6 +506,17 @@ def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_poli
     expected = np.concatenate((wide[0, :6], stack[0, 1:3]))
     np.testing.assert_array_equal(records, np.broadcast_to(expected, records.shape))
 
+    # An exit coda that the short phase drops still occupies capacity
+    # in the serving model's record.
+    from dew.objectives.rl.sessions import per_entry_routing
+
+    full = decoder.clone(loop=Loop(4, layers=(1, 3), exits=(2,), step_norm=False))
+    short = full.with_passes(2)
+    call = Call((1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0, routed_experts=wide[:, :13])
+    session = Session("31", "31", 0, 0, (call,), Status.COMPLETED, 1.0)
+    replayed = per_entry_routing(session, short, None, capacity=full)
+    np.testing.assert_array_equal(replayed.calls[0].routed_experts, wide[:, :6])
+
 
 COUNT_HIGH = 11
 """The counting language's top id over test_scenario_learning's rule (`counted`): eight ids, each token
@@ -759,6 +770,21 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     with pytest.raises(ValueError):
         trainer.compile(state, expired)
     assert float(grpo_loss(scheduled, params, None, expired, updates=4)) == float(alone)
+    from jax.experimental import checkify
+
+    checked = jax.jit(checkify.checkify(lambda at: grpo_loss(scheduled, params, None, expired, updates=at)))
+    for at in (3, 4):
+        error, _ = checked(jnp.asarray(at))
+        assert (error.get() is None) == (at == 4)
+
+    # The source columns are valid. Only the compiled transform removes
+    # them, after host admission, on each part of a split step.
+    _, state, step = stepping(distilled, change="teacher removed", objective=scheduled, split=3)
+    for at in (0, 4):
+        state = dataclasses.replace(state, updates=jnp.asarray(at, state.updates.dtype))
+        state, _, _, _, accepted, committed = step(state, distilled)
+        assert bool(committed.admitted) == bool(accepted) == (at == 4)
+        assert int(state.updates) == at + int(at == 4)
 
 
 # --- a head's selected columns, its table split over devices --------------------
@@ -1177,6 +1203,8 @@ def flagged(batch):
 
 CHANGES = {
     "heads assembled": assembled,
+    "teacher removed": lambda batch: {**batch, **{key: batch[key][..., :0]
+                                                 for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)}},
     "an id past the head": lambda batch: {**batch, HEAD_IDS_KEY: batch[HEAD_IDS_KEY].at[..., 0].set(16)},
     "a probability of nan": lambda batch: {
         **batch, HEAD_LOG_PROBS_KEY: batch[HEAD_LOG_PROBS_KEY].at[..., 0].set(jnp.nan)},
