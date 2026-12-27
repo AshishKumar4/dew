@@ -54,8 +54,30 @@ from dew import _cache
 from dew._facts import Held
 from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
+from dew.nn.derivatives import (
+    Realization,
+    Statement,
+    Tiling,
+    bind,
+    marked,
+    with_gradients_formed,
+    zero_cotangent,
+)
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
+from dew.nn.kernels._gemm import epilogue_vjp, quantized, sides as hook_sides
+from dew.nn.kernels._gemm.factored import factored
+from dew.nn.kernels._gemm.hooks import (
+    ColumnLocal,
+    Hooks,
+    Parted,
+    Residualized,
+    StatedPrologue,
+    given_hook,
+    held_outputs,
+    kept_outputs,
+    launch_parts,
+    stated_forms,
+)
 from dew.nn.kernels.axes import GROUPS
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
@@ -76,7 +98,6 @@ from dew.nn.kernels.gemm_xla import (
     transposed_mainloop,
     xla_mainloop,
 )
-from dew.nn.kernels.grouped_cells import NVFP4_DECODE_ROWS
 from dew.nn.kernels.grouped_rows import (
     Gather,
     as_given,
@@ -104,20 +125,6 @@ from dew.nn.kernels.product import (
     formed,
 )
 from dew.nn.kernels.routed import tokens_summed
-from dew.nn.kernels.templates.gemm import epilogue_vjp, quantized, sides as hook_sides
-from dew.nn.kernels.templates.gemm.factored import factored
-from dew.nn.kernels.templates.gemm.hooks import (
-    ColumnLocal,
-    Hooks,
-    Parted,
-    Residualized,
-    StatedPrologue,
-    given_hook,
-    held_outputs,
-    kept_outputs,
-    launch_parts,
-    stated_forms,
-)
 from dew.nn.precision import at_least_fp32, rounded_operand, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
 from dew.nn.sharding import launched_whole, placed_zeros, varying_like
@@ -336,7 +343,7 @@ def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | No
 def _grouped_bound(function):
     """Preserve the named product and prologue pullback when a primal, forward or pullback runs later."""
     from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.templates.gemm import pulled
+    from dew.nn.kernels._gemm import pulled
 
     return pulled.PULLED.bound(grouped_matmul.GROUPED.bound(function))
 
@@ -418,6 +425,11 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
                 compute, read_options, wide_rows=gather is not None, emit_operand=not call.keep_applied)
         if gather is not None:
             d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
+        if d_lhs is not None:
+            from ..sharding import holds_sum, placed_like
+
+            if not holds_sum(tokens):
+                d_lhs = placed_like(d_lhs, tokens)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
     # it through the existing prologue when the derivative ran apart.
     formed = applied if call.keep_applied else emitted
@@ -432,7 +444,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     active_wanted = tuple(i for i, p in enumerate(places) if p in wanted and d_products[i] is not None)
     by_index = _gradients_together(multiplied, active_wanted, (d_products, matrices, given), group_sizes,
                                    compute, unnarrowed, tabled) or {}
-    gradients = [None if p not in wanted else jnp.zeros_like(own) if dp is None
+    gradients = [None if p not in wanted else zero_cotangent(own) if dp is None
                  else by_index[i] if i in by_index else as_given(_kernel_gradient(
                      multiplied[0], dp, m, group_sizes, *multiplied[1:], compute, w, tabled), own)
                  for i, (p, dp, m, own, w) in enumerate(zip(places, d_products, matrices, given, unnarrowed,
@@ -669,7 +681,7 @@ def _interpreted(product: Callable, interpret_on_cpu: bool, *operands) -> jax.Ar
 
 
 def ternary_weight_product(lhs: jax.Array, weights, group_sizes: jax.Array | None = None, **kw) -> jax.Array:
-    from .templates.gemm import ternary
+    from ._gemm import ternary
     return ternary.ternary_weight_product(lhs, weights, group_sizes, **kw)
 
 
@@ -677,14 +689,14 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
                    **kw) -> jax.Array:
     """`window.window_product`: a lossless bfloat16 window's product, decoded in the template's stages
     (row 5387)."""
-    from .templates.gemm import window as window_module
+    from ._gemm import window as window_module
     return window_module.window_product(lhs, window, group_sizes, **kw)
 
 
 def fp8_codes_product(lhs: jax.Array, rhs: jax.Array, **kw) -> jax.Array:
     """`converted.fp8_codes_product`: FP8 codes' product, converted in the template's stages where no tensor
     core multiplies FP8 (row 8548)."""
-    from .templates.gemm import converted
+    from ._gemm import converted
     return converted.fp8_codes_product(lhs, rhs, **kw)
 
 
@@ -745,7 +757,8 @@ def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tu
 def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, out_dtype,
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None,
             epilogue: Callable | None = None, epilogue_sides: tuple = ((), ()), summed_as=None,
-            stages: tuple[generation.Choice, ...] = ()) -> jax.Array:
+            stages: tuple[generation.Choice, ...] = (),
+            unreduced: frozenset[str] = frozenset()) -> jax.Array:
     """Multiply in the joint operand dtype and apply the store after the complete gradient sum."""
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import cells_mapped, product_dtype, transposed_hooks
@@ -753,7 +766,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     # Each device computes its gradient cells over the full contraction.
     if (mapped := cells_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
-            interpret_on_cpu=interpret_on_cpu, stages=stages), lhs, rhs, group_sizes,
+            interpret_on_cpu=interpret_on_cpu, stages=stages, unreduced=unreduced), lhs, rhs, group_sizes,
             (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
             out_dtype=out_dtype)) is not None:
         return mapped
@@ -762,7 +775,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
     epilogue_arrays, epilogue_axes = epilogue_sides
     portable = functools.partial(transposed_mainloop, Transposed(
-        prologue, prologue_axes, epilogue, epilogue_axes, compute, dense, precision, out_dtype))
+        prologue, prologue_axes, epilogue, epilogue_axes, compute, dense, precision, out_dtype,
+        unreduced=unreduced))
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays, *, interpret):
         group_sizes = held(group_sizes)
@@ -785,14 +799,15 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         direct = not interpret and not targets.tpu(generation.gpu_target())
         return portable(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays, direct_bf16=direct)
 
-    from .templates.gemm import batched
+    from ._gemm import batched
 
     call = batched.batched_gemm_t(
         lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
-        lambda lf, rf, s, pa, ep, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
-                                                    out_dtype=out_dtype, precision=precision,
-                                                    interpret_on_cpu=interpret_on_cpu, epilogue=epilogue,
-                                                    epilogue_sides=ep, summed_as=summed_as, stages=stages),
+        lambda lf, rf, s, pa, ep, *, dense, prologue=prologue, prologue_axes=prologue_axes: _gemm_t(
+            lf, rf, None if dense else s, prologue, pa, prologue_axes,
+            out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu,
+            epilogue=epilogue, epilogue_sides=ep, summed_as=summed_as, stages=stages,
+            unreduced=unreduced),
         portable, dense=dense, prologue=(prologue, prologue_axes), epilogue_axes=epilogue_axes,
         required=bool(grouped_matmul.required(stages)))
     # Its `custom_vmap` dispatch bound by its meaning, so reverse-mode higher orders differentiate `portable`
@@ -822,9 +837,12 @@ def _gradients_together(multiplied: tuple, indices: Sequence[int], products: tup
     rows, prologue = multiplied[0], multiplied[1]
     table, read = plain['tables']
     d_products, matrices, given = (tuple(seq[i] for i in indices) for seq in products)
+    from dew.nn.sharding import holds_sum
+
     if (len(indices) < 2 or prologue is not None or read is not None or plain['first'] is not None
             or plain['transpose_rhs'] or any(works[i] is not None for i in indices)
-            or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1):
+            or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1
+            or any(holds_sum(own) for own in given)):
         return None
     from dew.nn.kernels.gemm_route import kernel_gradients_beside
 
@@ -910,12 +928,45 @@ NVFP4_READ = RimeRead(NVFP4_PACKING, _nvfp4_read)
 block scales the read's one side."""
 
 
+def _rime_weight_only_or_read(rows: jax.Array, stored: jax.Array, scales: jax.Array, sizes: jax.Array,
+                              gather, first, *, dense: bool, read: RimeRead, scale_mode: str,
+                              weight_bits: float, depth: int, scale_out: float | None = None) -> jax.Array:
+    """Run grouped weight-only Rime GEMM (`scale_mode`) when planner-derived pricing prefers it and Rime
+    admits the launch; otherwise read the packed/coded bank through `read` (`rime_read`)."""
+    from dew.nn.kernels.gemm_route import weight_only_preferred
+
+    count = rows.shape[0] if gather is None else gather.shape[0]
+    width = stored.shape[-2]
+    if not dense and weight_only_preferred(
+        count, width, depth, sizes.shape[0], scale_mode=scale_mode, weight_bits=weight_bits,
+    ):
+        from dew._rime import composites as rime
+
+        def _wo_launch(r, w, sc, sz, g, f):
+            r_bf = r.astype(jnp.bfloat16)
+            w_g, sc_g = (jax.lax.stop_gradient(as_groups(each)) for each in (w, sc))
+            if scale_mode == "nvfp4_w":
+                w_g = jax.lax.bitcast_convert_type(w_g, jnp.uint8).reshape(*w_g.shape[:-1], w_g.shape[-1] * 4)
+            scales_u8 = jax.lax.bitcast_convert_type(sc_g, jnp.uint8)
+            tables = () if g is None else (g.astype(jnp.int32),)
+            made = rime.grouped_gmm(r_bf, w_g, group_offsets(sz), scales_u8, *tables,
+                                    scale_mode=scale_mode, output_dtype=jnp.dtype(jnp.float32),
+                                    gather_mode='gathered_rows' if tables else 'none',
+                                    first=None if f is None else jnp.reshape(f, (1,)))
+            assert isinstance(made, jax.Array), "an unpaired product has one output"
+            return made if scale_out is None else made * jnp.float32(scale_out)
+
+        if rime.declined_here(_wo_launch, *_abstract(rows, stored, scales, sizes, gather, first)) is None:
+            return _wo_launch(rows, stored, scales, sizes, gather, first)
+    return rime_read(rows, stored, sizes, scales, read=read, dense=dense, gather=gather, first=first)
+
+
 def _rime_packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
                  dense: bool) -> jax.Array:
-    """The NVFP4 product's launch at its operands (`nvfp4_product`'s order): Rime's read of its words where
-    they lie (`rime_read` of `NVFP4_READ`), its rows `gather`'s where given, a stack's layer's from
-    `first`."""
-    return rime_read(rows, words, sizes, scales, read=NVFP4_READ, dense=dense, gather=gather, first=first)
+    """The NVFP4 product's launch at its operands (`nvfp4_product`'s order)."""
+    return _rime_weight_only_or_read(
+        rows, words, scales, sizes, gather, first, dense=dense, read=NVFP4_READ,
+        scale_mode="nvfp4_w", weight_bits=4.5, depth=words.shape[-1] * 8, scale_out=1.0 / bits.NVFP4_OWED)
 
 
 @functools.cache
@@ -939,10 +990,10 @@ block scales the read's one native `float8_e8m0fnu` side."""
 
 def _rime_mxfp8(rows: jax.Array, codes: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
                 dense: bool) -> jax.Array:
-    """The MXFP8 product's launch at its operands (`_rime_packed`'s order): Rime's read of its codes where
-    they lie (`rime_read` of `MXFP8_READ`), its native `float8_e8m0fnu` scales the read's side, its rows
-    `gather`'s where given, a stack's layer's from `first`."""
-    return rime_read(rows, codes, sizes, scales, read=MXFP8_READ, dense=dense, gather=gather, first=first)
+    """The MXFP8 product's launch at its operands (`_rime_packed`'s order)."""
+    return _rime_weight_only_or_read(
+        rows, codes, scales, sizes, gather, first, dense=dense, read=MXFP8_READ,
+        scale_mode="mxfp8_w", weight_bits=8.25, depth=codes.shape[-1])
 
 
 @dataclasses.dataclass(eq=False)
@@ -969,10 +1020,10 @@ class PackedCase:
 
     @property
     def decode_sized(self) -> bool:
-        """Whether each of its matrices multiplies `NVFP4_DECODE_ROWS` rows or fewer on average: its packed
-        bytes, read once, its time, where a matrix decoded whole once a call writes and reads it again in
-        bfloat16 (a served step of 4096 routed rows over 128 experts is 32 a matrix, row 19912)."""
-        return self.rows <= NVFP4_DECODE_ROWS * self.matrices
+        """Whether in-place packed reads beat decoding the bank once to bfloat16 (`packed_decode_sized`)."""
+        from dew.nn.kernels.gemm_route import packed_decode_sized
+
+        return packed_decode_sized(self.rows, self.matrices, self.dense, self.operands)
 
 
 PACKED = selection.Kernel[PackedCase]('packed', (
@@ -1276,7 +1327,7 @@ def _summed_on(route: generation.Route, program: str | None, read: Callable) -> 
 
 
 def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes: tuple,
-                    out_forms: tuple | None, shape: tuple[int, int]
+                    out_forms: tuple | None, shape: tuple[int, int], *, group_tiles: bool = False
                     ) -> tuple[str | None, Callable[[tuple], tuple], str | None]:
     """A scaled product's `epilogue` of its fp32 sums and `sides` (each on its `axes` of the launch's), its
     outputs in `dtypes` stored as `out_forms` state, as Rime's element program in its launch
@@ -1289,7 +1340,7 @@ def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes
     from dew.nn.kernels import grouped_matmul
 
     hooks = Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
-                  out_forms=out_forms)
+                  out_forms=out_forms, group_tiles=group_tiles)
     try:
         program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0], shape)
     except rime_hooks.Untranslatable as untranslatable:
@@ -1362,9 +1413,10 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         def launch(lhs, kernel, sizes, row_scales, column_scales, *sides):
             from dew._rime import composites as rime
 
-            # Rime reads a scale a column (`[groups, depth / 128, width]`): a weight block's, each of its
-            # columns.
-            columns = column_scales if per == 1 else jnp.repeat(column_scales, per, axis=-1)
+            # Rime reads 128×128 weight block scales directly (`input_tiled_scales = true`) when the last
+            # axis holds `ceil(N / 128) != N`; only repeat for non-128 block widths or single-column N.
+            columns = (column_scales if per == 1 or (per == 128 and kernel.shape[1] > 1)
+                       else jnp.repeat(column_scales, per, axis=-1))
             made = rime.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
                                     columns.astype(jnp.float32), *read(sides), scale_mode='step_scales_1x128',
                                     output_dtype=_scaled_stored(program, epilogue, dtypes), hook=program)
@@ -1498,50 +1550,60 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
                   banks: int = 1) -> ScaledPlan:
     """Select and bind a gradient from the same code and scale layouts, hook and side operands: Rime's
     block-scaled kernel gradient (`rime.grouped_tgmm`, its operands transposed, their blocks along the rows
-    it contracts) where `op` names Rime, its epilogue on its fp32 sums in XLA (a kernel gradient's launch
-    takes no program); else the decoded operands' `gemm_t`. `banks` matrices side by side, each its own
-    output."""
+    it contracts) where `op` names Rime, its epilogue in the launch where Rime's element programs say it,
+    else on its fp32 sums in XLA; else the decoded operands' `gemm_t`. `banks` matrices side by side, each
+    its own output."""
     sides, axes = hook_sides.gradient_sides(epilogue.sides)
     stored = jnp.dtype(out_dtype)
-    summed_dtype = stored if epilogue.fn is None else jnp.dtype(jnp.float32)
     mode = _scale_mode(lhs.codes)
+    shape = (lhs.codes.shape[0], rhs.codes.shape[0])
+    program, read, untranslated = (
+        (*NO_PROGRAM, None) if epilogue.fn is None
+        else _scaled_program(epilogue.fn, _abstract(*sides), axes, (stored,), None, shape, group_tiles=True)
+    )
 
-    def finished(summed, values):
-        out = (summed if epilogue.fn is None else hook_sides.gradient_epilogue(
+    def finished(summed, values, *, in_kernel: bool):
+        out = (summed if epilogue.fn is None or in_kernel else hook_sides.gradient_epilogue(
             epilogue.fn, summed, values, axes).astype(stored))
         return out if banks == 1 else tuple(jnp.split(out, banks, axis=-1))
 
-    def launched(lhs, rhs):
+    def launched(lhs, rhs, prog, read_sides):
+        summed_dtype = stored if prog is not None or epilogue.fn is None else jnp.dtype(jnp.float32)
+
         def launch(lhs_codes, lhs_scales, rhs_codes, rhs_scales, group_blocks, *values):
             from dew._rime import composites as rime
 
             summed = rime.grouped_tgmm(lhs_codes, rhs_codes, group_offsets(group_blocks * SCALE_DEPTH),
-                                       *_laid_alike(lhs, lhs_scales, rhs, rhs_scales), scale_mode=mode,
-                                       output_dtype=summed_dtype)
-            return finished(summed, values)
+                                       *_laid_alike(lhs, lhs_scales, rhs, rhs_scales), *read_sides(values),
+                                       scale_mode=mode, output_dtype=summed_dtype, hook=prog)
+            return finished(summed, values, in_kernel=prog is not None)
 
         return launch
 
     def portable(lhs, rhs):
+        summed_dtype = stored if epilogue.fn is None else jnp.dtype(jnp.float32)
+
         def decoded_product(lhs_codes, lhs_scales, rhs_codes, rhs_scales, group_blocks, *values):
             pairs = ((lhs, lhs_codes, lhs_scales), (rhs, rhs_codes, rhs_scales))
             rows, columns = (dataclasses.replace(each, codes=codes, scales=scales).decoded(decoded).T
                              for each, codes, scales in pairs)
             sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-            return finished(gemm_t(rows, columns, sizes, out_dtype=summed_dtype), values)
+            return finished(gemm_t(rows, columns, sizes, out_dtype=summed_dtype), values, in_kernel=False)
 
         # Either route's decoded product a protected span the algebra pass keeps whole (`ScaledPlan`'s).
         return marked(Protected(), decoded_product)
 
     abstract = (*_abstract(lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks), *_abstract(*sides))
-    # A kernel gradient's launch takes no program (row 20075): its epilogue XLA's on its fp32 sums.
-    untranslated = None if epilogue.fn is None else "a kernel gradient's epilogue"
-    case = ScaledCase(_rime_declined(launched(lhs, rhs), *abstract), untranslated)
+    summed_refusal = None if program is None else _rime_declined(launched(lhs, rhs, *NO_PROGRAM), *abstract)
+    case = ScaledCase(_rime_declined(launched(lhs, rhs, program, read), *abstract), untranslated,
+                      summed_refusal)
     route = selection.decided(op, case)
+    ran = _summed_on(route, program, read)
 
     def run(lhs, rhs, group_blocks, *values):
         operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks, *values)
-        return _scaled_run(generation.published(route), launched(lhs, rhs), portable(lhs, rhs), *operands)
+        return _scaled_run(generation.published(route), launched(lhs, rhs, *ran), portable(lhs, rhs),
+                           *operands)
 
     return ScaledPlan(route, (lhs, rhs, group_blocks, *sides), run)
 
@@ -1582,21 +1644,13 @@ class ScaledPlan(NamedTuple):
         return self.run(*inputs)
 
 
-def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.Op = MXFP8,
-                epilogue: Hook | None = None, scalars: tuple = (), forms: tuple | None = None,
-                gather=None, decoded=None, weight_factors: Side | None = None) -> ScaledPlan:
-    """Bind concrete or abstract (`Laid`) codes and scales: Rime's block-scaled grouped GEMM where its
-    selector names Rime, its rows gathered by `gather`'s table (codes and scales alike), its epilogue in its
-    launch where Rime's programs say it (`_scaled_program`), else on its fp32 sums in XLA; else the decoded
-    operands' product in XLA. A joined NVFP4 bank supplies its members' individual tensor scales as a
-    column side. The selected route is published only when used."""
-    tables = () if gather is None else (gather_rows(gather),)
-    dtypes = tuple(map(jnp.dtype, dtypes))
-    tensor_scaled = block_format(lhs.codes.dtype) == NVFP4_BLOCKS
-    op = NVFP4_BLOCK_OP if tensor_scaled else mx_op
-    if decoded is None:
-        decoded = jnp.float32 if op is MXFP8 else jnp.bfloat16
-    rows = tables[0].shape if tables else lhs.codes.shape[:1]
+def _scaled_epilogue_setup(
+    rows: tuple[int, ...], *, tensor_scaled: bool, native_scales: bool, epilogue: Hook | None,
+    scalars: tuple, weight_factors: Side | None,
+) -> tuple[Callable | None, tuple, tuple, tuple]:
+    """Resolve the epilogue hook, tile operands, side specs, and axes for `scaled_plan`."""
+    if native_scales:
+        return None, (), (), ()
     if tensor_scaled:
         row = Side(jax.ShapeDtypeStruct(rows, jnp.float32), ("rows",))
         factors = (row, weight_factors or row, *(row for _ in scalars))
@@ -1605,25 +1659,84 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
         sides = tiles + tuple(side.value for side in factors)
         if weight_factors is not None:
             tiles += (weight_factors.value,)
+        return finish, tiles, sides, axes
+    finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
+    return finish, tiles, tiles, (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles)
+
+
+def _scaled_epilogue_operands(
+    lhs, matrices, sides: tuple, rows: tuple[int, ...], *, tensor_scaled: bool, native_scales: bool,
+    scalars: tuple, weight_factors: Side | None,
+) -> tuple[tuple, tuple]:
+    """Split tensor scale operands into native `F32[1]` device scales or broadcast hook sides."""
+    if native_scales:
+        return (bits.nvfp4_given_scale(lhs.scale).reshape(1),
+                bits.nvfp4_given_scale(matrices.scale).reshape(1)), sides
+    if not tensor_scaled:
+        return (), sides
+
+    def row_scale(scale):
+        return jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
+
+    if weight_factors is None:
+        weight = row_scale(matrices.scale)
     else:
-        finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
-        sides = tiles
-        axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
+        weight = sides[-1] * bits.nvfp4_given_scale(matrices.scale)
+        sides = sides[:-1]
+    return (), (*sides, row_scale(lhs.scale), weight, *map(row_scale, scalars))
+
+
+def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.Op = MXFP8,
+                epilogue: Hook | None = None, scalars: tuple = (), forms: tuple | None = None,
+                gather=None, decoded=None, weight_factors: Side | None = None,
+                dense: bool = False) -> ScaledPlan:
+    """Bind concrete or abstract (`Laid`) codes and scales: Rime's block-scaled dense (`rime.gemm`) or
+    grouped (`rime.grouped_gmm`) GEMM where its selector names Rime, its rows gathered by `gather`'s table
+    (codes and scales alike), plain NVFP4 tensor scales passed natively (`has_a_tensor_scale` /
+    `has_b_tensor_scale`) in fast mode, its epilogue in its launch where Rime's programs say it
+    (`_scaled_program`), else on its fp32 sums in XLA; else the decoded operands' product in XLA. A joined
+    NVFP4 bank supplies its members' individual tensor scales as a column side. The selected route is
+    published only when used."""
+    tables = () if gather is None else (gather_rows(gather),)
+    dtypes = tuple(map(jnp.dtype, dtypes))
+    tensor_scaled = block_format(lhs.codes.dtype) == NVFP4_BLOCKS
+    op = NVFP4_BLOCK_OP if tensor_scaled else mx_op
+    if decoded is None:
+        decoded = jnp.float32 if op is MXFP8 else jnp.bfloat16
+    rows = tables[0].shape if tables else lhs.codes.shape[:1]
     out_forms = quantized.forms_of(forms, dtypes) or None
+    use_dense = dense and not tables and matrices.codes.shape[0] == 1
+    native_scales = (tensor_scaled and (epilogue is None or epilogue is SUMMED) and not scalars
+                     and out_forms is None and len(dtypes) == 1 and weight_factors is None
+                     and generation.numerics().forms != "accurate")
+    finish, tiles, sides, axes = _scaled_epilogue_setup(
+        rows, tensor_scaled=tensor_scaled, native_scales=native_scales, epilogue=epilogue,
+        scalars=scalars, weight_factors=weight_factors)
     shape = (rows[0], matrices.codes.shape[-2])
     program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms, shape)
     mode = _scale_mode(lhs.codes)
+    ep_scale_count = 2 if native_scales else 0
 
     def launched(lhs, matrices, program, read):
         def launch(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
             from dew._rime import composites as rime
 
-            gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
-            made = rime.grouped_gmm(
-                lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH),
-                *_laid_alike(lhs, lhs_scales, matrices, mat_scales), *gather_arg, *read(side_args),
-                scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none',
-                output_dtype=_scaled_stored(program, finish, dtypes), hook=program)
+            gather_arg = rest[:len(tables)]
+            ep_scale_args = rest[len(tables):len(tables) + ep_scale_count]
+            side_args = rest[len(tables) + ep_scale_count:]
+            lhs_sc, mat_sc = _laid_alike(lhs, lhs_scales, matrices, mat_scales)
+            if use_dense:
+                made = rime.gemm(
+                    lhs_codes, mat_codes[0], lhs_sc, mat_sc[0], *ep_scale_args, *read(side_args),
+                    scale_mode=mode, output_dtype=_scaled_stored(program, finish, dtypes),
+                    has_a_tensor_scale=native_scales, has_b_tensor_scale=native_scales, hook=program)
+            else:
+                made = rime.grouped_gmm(
+                    lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH),
+                    lhs_sc, mat_sc, *gather_arg, *ep_scale_args, *read(side_args),
+                    scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none',
+                    output_dtype=_scaled_stored(program, finish, dtypes),
+                    has_a_tensor_scale=native_scales, has_b_tensor_scale=native_scales, hook=program)
             return _scaled_outputs(made, side_args, finish, program, dtypes, out_forms)
 
         return launch
@@ -1632,7 +1745,9 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
         def decoded_product(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
             from dew.nn.kernels import launches
 
-            gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
+            gather_arg = rest[:len(tables)]
+            ep_scale_args = rest[len(tables):len(tables) + ep_scale_count]
+            side_args = rest[len(tables) + ep_scale_count:]
             sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
             lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded(decoded)
             mat_val = launches.tied(dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales),
@@ -1640,33 +1755,28 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
             values = lhs_val if not gather_arg else lhs_val[gather_arg[0]]
             summed = xla_products.xla_ragged_dot(values, mat_val, sizes, precision=jax.lax.Precision.DEFAULT,
                                                  preferred_element_type=jnp.float32, transposed=True)
+            if native_scales:
+                a_ts, b_ts = ep_scale_args
+                summed = summed * (a_ts[0] * b_ts[0])
             return _finished(summed, side_args, finish, dtypes, out_forms)
 
         # Protect the decoded dot so fusion cannot reroute it to the declined launch.
         return marked(Protected(), decoded_product)
 
+    ep_scale_abs = (jax.ShapeDtypeStruct((1,), jnp.float32),) * ep_scale_count
     abstract = _abstract(lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables,
-                         *sides)
+                         *ep_scale_abs, *sides)
     summed = None if program is None else _rime_declined(launched(lhs, matrices, *NO_PROGRAM), *abstract)
     case = ScaledCase(_rime_declined(launched(lhs, matrices, program, read), *abstract), untranslated, summed)
     route = selection.decided(op, case)
-    # The launch its route runs: its epilogue's program in it, or its fp32 sums for XLA's epilogue.
     ran = _summed_on(route, program, read)
 
     def run(lhs, matrices, group_blocks, *sides):
-        if tensor_scaled:
-            # A single scale is cheapest as a row vector. A joined matrix
-            # already holds the vector of its members' checked scales.
-            def row_scale(scale):
-                return jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
-
-            if weight_factors is None:
-                weight = row_scale(matrices.scale)
-            else:
-                weight = sides[-1] * bits.nvfp4_given_scale(matrices.scale)
-                sides = sides[:-1]
-            sides += (row_scale(lhs.scale), weight, *map(row_scale, scalars))
-        operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
+        ep_scales, hook_side_args = _scaled_epilogue_operands(
+            lhs, matrices, sides, rows, tensor_scaled=tensor_scaled, native_scales=native_scales,
+            scalars=scalars, weight_factors=weight_factors)
+        operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables,
+                    *ep_scales, *hook_side_args)
         return _scaled_run(generation.published(route), launched(lhs, matrices, *ran),
                            portable(lhs, matrices), *operands)
 
@@ -1716,6 +1826,35 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     return plan()
 
 
+def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
+                             epilogue, epilogue_arrays, epilogue_axes, dtypes, first, *, several: bool,
+                             transpose_rhs: bool, precision: PrecisionLike, dense: bool, summed_as: tuple,
+                             stages: tuple[generation.Choice, ...], derived: bool, paired=None):
+    """Whether Rime's GEMMs take a single device's row-sharded slice of a product."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.projections import device_rows as rows_held
+
+    rows = rows_held(lhs, split).shape[0]
+
+    def device_share(value, axes=None):
+        if value is None:
+            return None
+        shape = tuple(rows if axis == 'rows' else extent
+                      for axis, extent in zip(axes or (None,) * value.ndim, value.shape, strict=True))
+        return jax.ShapeDtypeStruct(shape, value.dtype)
+
+    sizes = jax.ShapeDtypeStruct((1 if dense else group_sizes.shape[0],), jnp.int32)
+    call, product = _gemm_call(
+        device_share(lhs, ('rows', None)), device_share(rhs), sizes, prologue,
+        tuple(map(device_share, prologue_arrays, prologue_axes)), prologue_axes, epilogue,
+        tuple(map(device_share, epilogue_arrays, epilogue_axes)), epilogue_axes, dtypes, several=several,
+        transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense,
+        paired=device_share(paired), first=device_share(first), gather=None, scatter=None,
+        summed_as=summed_as)
+    case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
+    return grouped_matmul.row_programs(case, lhs.shape[0])
+
+
 @combined.through
 def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
           epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret_on_cpu: bool,
@@ -1739,8 +1878,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         group_sizes = held(group_sizes)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, beside)
-        if not whole and gather is None and scatter is None and paired is None and not beside:
-            mapped = on_device_rows(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first)
+        if not whole and gather is None and scatter is None and not beside:
+            mapped = on_device_rows(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first)
             if mapped is not None:
                 return mapped
         call, product = _gemm_call(
@@ -1765,7 +1904,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                             scatter, beside, direct_bf16=direct)
         return launch()
 
-    def on_device_rows(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first):
+    def on_device_rows(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first):
         # A call a mesh splits by its rows alone (`gemm_route.device_rows`), each device's rows its own call
         # where Rime's GEMMs take that call: no exchange of a matrix every device holds, where the whole
         # call, split, ran XLA's program (row 19864). Elsewhere None, the call as it is.
@@ -1775,43 +1914,35 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         split = rows_split(lhs)
         if split is None:
             return None
-        programs = _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first)
+        programs = _local_rime_row_programs(
+            split, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
+            epilogue_arrays, epilogue_axes, dtypes, first, several=several, transpose_rhs=transpose_rhs,
+            precision=precision, dense=dense, summed_as=summed_as, stages=stages, derived=derived,
+            paired=paired)
         if programs is None:
             return None
         count = len(prologue_arrays)
+        forms = quantized.forms_of(stated_forms(epilogue), dtypes)
+        if forms and any(form is not None and form.transposed for form in forms):
+            row_axis = split[0] if len(split) else None
+            transposed_spec = jax.sharding.PartitionSpec(None, row_axis)
+            specs = tuple(
+                transposed_spec if form is not None and form.transposed else split for form in forms
+            )
+            out_specs = specs if several else specs[0]
+        else:
+            out_specs = None
 
         def local(lhs, rhs, sizes, *rest):
             return _gemm(lhs, rhs, sizes, prologue, rest[:count], prologue_axes, epilogue,
                          rest[count:count + len(epilogue_arrays)], epilogue_axes, dtypes, several=several,
                          transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-                         dense=dense, first=rest[-1], summed_as=summed_as, stages=stages, derived=derived,
-                         bound=programs)
+                         dense=dense, paired=rest[-2], first=rest[-1], summed_as=summed_as, stages=stages,
+                         derived=derived, bound=programs)
 
         return device_rows(local, lhs, rhs, group_sizes, (*prologue_arrays, *epilogue_arrays),
-                           (*prologue_axes, *epilogue_axes), dense=dense, extra=(first,))
-
-    def _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first):
-        # Whether Rime's GEMMs take a device's call: its rows a device's share, every operand abstract.
-        from dew.nn.kernels.projections import device_rows as rows_held
-
-        rows = rows_held(lhs, split).shape[0]
-
-        def device_share(value, axes=None):
-            if value is None:
-                return None
-            shape = tuple(rows if axis == 'rows' else extent
-                          for axis, extent in zip(axes or (None,) * value.ndim, value.shape, strict=True))
-            return jax.ShapeDtypeStruct(shape, value.dtype)
-
-        sizes = jax.ShapeDtypeStruct((1 if dense else group_sizes.shape[0],), jnp.int32)
-        call, product = _gemm_call(
-            device_share(lhs, ('rows', None)), device_share(rhs), sizes, prologue,
-            tuple(map(device_share, prologue_arrays, prologue_axes)), prologue_axes, epilogue,
-            tuple(map(device_share, epilogue_arrays, epilogue_axes)), epilogue_axes, dtypes, several=several,
-            transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense, paired=None,
-            first=device_share(first), gather=None, scatter=None, summed_as=summed_as)
-        case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
-        return grouped_matmul.row_programs(case, lhs.shape[0])
+                           (*prologue_axes, *epilogue_axes), dense=dense, extra=(paired, first),
+                           out_specs=out_specs)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  beside, *, direct_bf16: bool = False):
@@ -1821,19 +1952,46 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                             epilogue_axes, dtypes, several, paired=paired, first=first, beside=beside,
                             scatter=scatter)
 
-    from .templates.gemm import batched
+    from ._gemm import batched
 
-    scoped_kernel = tuning.one_call(kernel)
-    call = batched.batched_gemm(
-        lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        lambda lf, ri, s, pa, ea, *, dense: _gemm(
+    def run_folded(lf, ri, s, pa, ea, *, dense, prologue=prologue, prologue_axes=prologue_axes,
+                   epilogue=epilogue, epilogue_axes=epilogue_axes, paired=None):
+        return _gemm(
             lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
             transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-            dense=dense, summed_as=summed_as, selected=selected, stages=stages, derived=derived),
+            dense=dense, paired=paired, summed_as=summed_as, selected=selected, stages=stages,
+            derived=derived)
+
+    scoped_kernel = tuning.one_call(kernel)
+    native_batched = functools.partial(
+        _native_batched_gemm, dtypes=dtypes, several=several, transpose_rhs=transpose_rhs,
+        interpret_on_cpu=interpret_on_cpu, precision=precision, summed_as=summed_as)
+    call = batched.batched_gemm(
+        lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
+        run_folded,
         portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
-        named=selected is not None, required=bool(grouped_matmul.required(stages)))
+        named=selected is not None, required=bool(grouped_matmul.required(stages)),
+        native_batched=native_batched,
+        out_forms=quantized.forms_of(stated_forms(epilogue), dtypes) or None)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                 beside)
+
+
+def _native_batched_gemm(lhs_3d, rhs_3d, *, dtypes, several: bool, transpose_rhs: bool,
+                         interpret_on_cpu: bool, precision: PrecisionLike, summed_as: tuple):
+    """Run native `rime.batched_gemm` for vmapped plain `[B, M, K] @ [B, N, K]^T` products."""
+    if several or xla_products.interpreted(interpret_on_cpu) or _UNBUILT.get():
+        return None
+    from dew.nn.kernels import grouped_matmul
+
+    rhs_cast = rhs_3d.astype(lhs_3d.dtype)
+    whole = launched_whole(lhs_3d, rhs_cast)
+    product = declared(lhs_3d.dtype, precision, outputs=summed_as or dtypes,
+                       operands=(lhs_3d.dtype, rhs_3d.dtype))
+    launch = grouped_matmul.batched_launched(
+        lhs_3d, rhs_cast, out_dtype=dtypes[0], trans_rhs=transpose_rhs,
+        product=product, whole=whole, interpret=False)
+    return None if launch is None else launch(lhs_3d, rhs_cast)
 
 
 def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
@@ -2109,7 +2267,11 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     pair = (d_product, operand) if turned else (operand, d_product)
     if turned and options['gather'] is not None:
         options = {**options, 'gather': options['gather'][::-1]}
-    gradient = _gemm_t(*pair, sizes, *hooked, **options)
+    from dew.mesh import explicit_placement
+
+    placed = explicit_placement(jax.typeof(matrix))
+    unreduced = placed.spec.reduced if placed is not None else frozenset()
+    gradient = _gemm_t(*pair, sizes, *hooked, unreduced=unreduced, **options)
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] and not turned else gradient
     if plain['first'] is None:
         return gradient
@@ -2191,8 +2353,8 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
     of `prologue(...)` rounded to `compute`, an entrywise one's on its launch (`pulled.launched`, `plain` its
     call's options). Rows past the routed rows take zero cotangent; a whole prologue may read inputs past
     them, and only a row-independent VJP gives an unused row the first active one's (normalization at 0)."""
-    from .templates.gemm import pulled
-    from .templates.gemm.locality import independent_pullback
+    from ._gemm import pulled
+    from ._gemm.locality import independent_pullback
     entrywise = plain is not None and _entrywise(lhs, prologue, arrays, axes_of, {**plain, 'gather': None})
     prologue = _meaning_of(prologue)  # a bound prologue pulled back through its meaning, whole
     dtype = jnp.dtype(lhs.dtype if compute is None else compute)

@@ -1,13 +1,14 @@
 """Collect pytest node IDs, process and GPU marks, and structured file-level errors on the CPU."""
 
 import json
-import os
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import Any, NamedTuple
+
+ci: Any = __spec__.loader_state
 
 
 class Selection(NamedTuple):
@@ -86,31 +87,32 @@ def _parsed(path: Path) -> Selection | str:
 
 
 def collected(python: str, files: Sequence[str], within: float | None = None, *, marks: str | None = None,
-              tolerant: bool = False) -> tuple[Selection | str, subprocess.CompletedProcess[str]]:
+              tolerant: bool = False, tier_gpu: str | None = None, network: bool = False
+              ) -> tuple[Selection | str, subprocess.CompletedProcess[str]]:
     """Run one structured pytest collection pass via `pins`, `within` seconds at most, and return
     `(Selection | error, done)`."""
-    here = os.pathsep.join(
-        filter(None, [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH")])
-    )
     with tempfile.TemporaryDirectory() as scratch:
         result = Path(scratch, "selection.json")
         done = subprocess.run(
             [f".venv-{python}/bin/python", "-m", "pytest", "--collect-only", "-q",
              *(["-m", marks] if marks else []),
              *(["--continue-on-collection-errors"] if tolerant else []),
-             "-p", "pins", f"--selection-out={result}", *files],
+             "-p", "pins", f"--selection-out={result}", *([f"--tier-gpu={tier_gpu}"] if tier_gpu else []),
+             *files],
             capture_output=True, text=True, errors="replace", check=False, timeout=within,
-            env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": here})
+            env=ci.invocation.pytest_environment({"JAX_PLATFORMS": "cpu", **ci.VARIANTS[""]},
+                                                 network=network))
         return _parsed(result), done
 
 
 def selected(python: str, marks: str, files: Sequence[str], within: float | None = None,
-             tolerant: bool = False) -> Selection:
+             tolerant: bool = False, tier_gpu: str | None = None, network: bool = False) -> Selection:
     """What one collection pass selected. Tolerant collection still rejects interruption, plugin failure, or
     unattributable errors."""
     if not files:
         return Selection({}, {}, [])
-    selection, done = collected(python, files, within, marks=marks or None, tolerant=tolerant)
+    selection, done = collected(python, files, within, marks=marks or None, tolerant=tolerant,
+                                tier_gpu=tier_gpu, network=network)
     if isinstance(selection, Selection):
         if not selection.errors and done.returncode in (0, 5):
             return selection

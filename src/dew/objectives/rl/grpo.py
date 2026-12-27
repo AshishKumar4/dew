@@ -43,7 +43,7 @@ from dew.nn.protocols import (
 )
 from dew.nn.scatter import slice_sequence, token_placed
 from dew.nn.sharding import whole_along
-from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown
+from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown, Source
 from dew.objectives.lm.chunked import (
     centered_score_loss,
     final_read,
@@ -171,6 +171,25 @@ def _band(name: str, band) -> tuple[float, float] | None:
     return low, high
 
 
+def _teacher(model: nn.Module, passes: int | None) -> nn.Module:
+    """The bound starting policy at its fixed teacher depth, even in later, shorter training phases."""
+    if passes is None:
+        return model
+    loop = model.loop if isinstance(model, Looped) else None
+    if type(passes) is not int or passes < 1 or loop is None or passes > loop.steps:
+        raise ValueError(f"oprd_teacher_passes is a positive count of passes within the loop's "
+                         f"{None if loop is None else loop.steps}, or None, got {passes!r}")
+    if passes == loop.steps:
+        return model
+    if not isinstance(model, Looping):
+        raise ValueError("a different teacher depth requires a model that can change its loop")
+    horizon = loop.backprop_steps
+    teacher = model.with_passes(passes, backprop_steps=None if horizon is None else min(horizon, passes))
+    if not isinstance(teacher, nn.Module):
+        raise ValueError("the model cannot run the requested teacher depth")
+    return teacher
+
+
 class GRPOObjective(TokenScorer):
     """Trains a policy on sampled rollouts with the GRPO loss (arXiv:2402.03300, equation 4).
 
@@ -278,7 +297,7 @@ class GRPOObjective(TokenScorer):
     scored_fields = (PROMPT_KEY, LENGTH_KEY)
     """Validation scores the prompts alone, for their perplexity under the policy."""
 
-    def __init__(self, model: nn.Module, seq_len: int, beta: float = 0.0,
+    def __init__(self, model: nn.Module | Source[nn.Module], seq_len: int, beta: float = 0.0,
                  epsilon_low: float = 0.2, epsilon_high: float = 0.2,
                  dual_clip: float = 3.0, *, policy_loss: str = "ppo", aggregation: str = "token-mean",
                  behavior_importance: float | tuple[float, float] | None = None,
@@ -303,13 +322,6 @@ class GRPOObjective(TokenScorer):
                              f"{oprd_top_k!r}")
         if type(oprd_chunk_tokens) is not int or oprd_chunk_tokens < 1:
             raise ValueError(f"oprd_chunk_tokens is a positive count of tokens, got {oprd_chunk_tokens!r}")
-        looped = model.loop if isinstance(model, Looped) else None
-        if oprd_teacher_passes is not None and (
-                type(oprd_teacher_passes) is not int or oprd_teacher_passes < 1
-                or looped is None or oprd_teacher_passes > looped.steps):
-            raise ValueError(f"oprd_teacher_passes is a positive count of passes within the loop's "
-                             f"{None if looped is None else looped.steps}, or None, got "
-                             f"{oprd_teacher_passes!r}")
         if policy_loss not in POLICY_LOSSES:
             raise ValueError(f"policy_loss must be one of {POLICY_LOSSES}, got {policy_loss!r}")
         if aggregation not in AGGREGATIONS:
@@ -330,19 +342,7 @@ class GRPOObjective(TokenScorer):
         self.oprd_teacher_passes = oprd_teacher_passes
         self.score_centering = score_centering
         super().__init__(model, seq_len, balance=balance, **options)
-        # The rollout's teacher keeps the starting policy's execution depth
-        # when a later training phase shortens the student. Set it statically
-        # so implicit and explicitly unrolled loops use the same schedule.
-        self._teacher_model = model
-        if oprd_teacher_passes is not None and looped is not None and oprd_teacher_passes != looped.steps:
-            if not isinstance(model, Looping):
-                raise ValueError("a different teacher depth requires a model that can change its loop")
-            horizon = looped.backprop_steps
-            trained = None if horizon is None else min(horizon, oprd_teacher_passes)
-            teacher = model.with_passes(oprd_teacher_passes, backprop_steps=trained)
-            if teacher is None:
-                raise ValueError("the model cannot run the requested teacher depth")
-            self._teacher_model = teacher
+        self._teacher_model = _teacher(self.model, oprd_teacher_passes)
         # The reference is the starting policy, frozen at unit decay, where a KL term reads it, or the
         # reverse distillation scores it as its teacher (`distills_at`).
         distills = self.oprd_lambda > 0 and self.oprd_top_k > 0
@@ -560,10 +560,6 @@ class GRPOObjective(TokenScorer):
         The policy's log-probabilities are recomputed from the rollout's own
         ids, so every term uses the tokens that were actually sampled.
         """
-        if not step._admitted and (valid := self.admit_at(batch, step.updates)) is not None:
-            from jax.experimental import checkify
-
-            checkify.check(valid, "empty teacher support before its decay")
         terms = self._terms(variables, batch, qk_stats=step.qk_stats, watched=step.watched is not None,
                             progress=self.progress(step), amax=step.amax)
         mask = terms.mask
@@ -630,6 +626,21 @@ class GRPOObjective(TokenScorer):
                                                                     importance)
                 metrics.update({"oprd": Ratio(distilled, mass), **distillation})
                 objective = Ratio(objective.total + weight * distilled, mass)
+            elif (valid := self.admit_at(batch, step.updates)) is not None:
+                from jax.core import Tracer
+                from jax.experimental import checkify
+
+                check = checkify.debug_check if isinstance(valid, Tracer) else checkify.check
+                check(valid, "empty teacher support before its decay")
+
+                # A plain jit drops diagnostics. Even when every sequence
+                # was rejected, propagate invalidity through the unmasked
+                # policy so its derivative cannot look like a valid update.
+                def invalid(scores):
+                    return jnp.sum(scores, dtype=objective.total.dtype) * jnp.nan
+
+                total = jax.lax.cond(valid, lambda _: objective.total, invalid, terms.policy)
+                objective = Ratio(total, jnp.where(valid | (mass > 0), mass, 1))
         statistics, effects = objective, None
         if self.balance is not None:
             # The router positions that count are the response tokens the policy's forward reads: a token's

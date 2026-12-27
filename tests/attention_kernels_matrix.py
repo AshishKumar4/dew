@@ -3,6 +3,7 @@ generations, kernels (`flash`, `triton`, `cudnn`, `rime`, `tpu`, the split forwa
 masks."""
 
 import contextlib
+import importlib
 import os
 from typing import get_args
 
@@ -18,8 +19,7 @@ from reference_error import assert_as_exact
 
 from dew.nn import attention, attention_kernels
 from dew.nn.kernels import generation, selection
-from dew.nn.kernels.lowered import custom_calls
-from dew.telemetry.instrumentation import custom_call_kind
+from dew.nn.kernels.lowered import kernel_calls
 
 CHOICE = "attention"
 REFERENCE = "reference"
@@ -31,7 +31,9 @@ DOCUMENTS = 4
 SEEDS = 8
 HEADS = {"mha": (8, 8), "gqa-8-2": (8, 2)}
 VENDOR = frozenset({"attention", "packed_attention"})
-"""The launches a vendor's fused attention lowers to, cuDNN's or FlashAttention's (`custom_call_kind`)."""
+"""The kinds of kernel call a vendor's fused attention lowers to, cuDNN's or FlashAttention's
+(`lowered.kernel_calls`), which reads them alike: whose each is, `_vendors` reads by the targets
+FlashAttention's wheel registers."""
 
 
 def _kept(mask: str) -> np.ndarray:
@@ -143,10 +145,10 @@ CASES = (
     ('sm90', 'rime', '128', 'mha', 'causal', 'float16'),
     ('v5e', 'tpu', '64', 'mha', 'full', 'float32'),
     ('sm90', 'cudnn', '256', 'mha', 'causal', 'bfloat16'),
-    ('sm90', 'flash', '128', 'mha', 'full', 'bfloat16'),
     ('sm90', 'triton', '64', 'mha', 'causal', 'bfloat16'),
-    ('sm90', 'flash_inference', '256', 'mha', 'full', 'bfloat16'),
+    ('sm90', 'flash', '128', 'mha', 'full', 'bfloat16'),
     ('sm90', 'cudnn_inference', '128', 'mha', 'documents', 'bfloat16'),
+    ('sm90', 'flash_inference', '256', 'mha', 'full', 'bfloat16'),
     ('v5e', 'tpu', '256', 'mha', 'documents', 'bfloat16'),
     ('sm80', 'rime', '64', 'mha', 'causal', 'bfloat16'),
 )
@@ -182,15 +184,32 @@ def a_kernels_training_step_is_on_par(case: tuple[str, ...]) -> None:
         _forward_is_on_par(named, "-".join(case), draw, keep)
 
 
+def _vendors(calls) -> set[str]:
+    """Whose launches `calls` make (a lowered program's kernel calls, `lowered.kernel_calls`: its custom calls
+    and its `rime.*` composites alike): 'rime' for Rime's, a composite or its launch; 'flash' for a fused
+    attention whose target FlashAttention's wheel registers (`dew_flash_attn.TARGETS`); 'cudnn' for any other
+    fused attention (cuDNN's, the only other the kernel calls read as one)."""
+    flash = importlib.import_module("dew_flash_attn").TARGETS
+    found = set()
+    for call in calls:
+        if call.kind == "rime":
+            found.add("rime")
+        elif call.kind in VENDOR:
+            found.add("flash" if call.name in flash else "cudnn")
+    return found
+
+
 def _forward_is_on_par(named: dict[str, str], label: str, draw, keep) -> None:
-    """A split route's undifferentiated call (`attention_kernels.primal_alone`): lowered to its vendor's fused
-    attention and no Rime launch, and on par with XLA's attention from float64 truth."""
+    """A split route's undifferentiated call (`attention_kernels.primal_alone`): lowered to its own vendor's
+    fused attention alone, FlashAttention's or cuDNN's as the route names it, no other's and no Rime launch,
+    and on par with XLA's attention from float64 truth."""
     import tier_wire
 
+    vendor = attention_kernels.primal_alone(named["kernel"])[0]
     forward = jax.jit(_attended(named, named["kernel"]))
     if not tier_wire.preparing():
-        kinds = {custom_call_kind(call.target) for call in custom_calls(forward.lower(*_spec(named)[:3]))}
-        assert kinds & VENDOR and "rime" not in kinds, sorted(map(str, kinds))
+        calls = kernel_calls(forward.lower(*_spec(named)[:3]))
+        assert _vendors(calls) == {vendor}, (vendor, [(call.kind, call.name) for call in calls])
     assert_as_exact(forward, jax.jit(_attended(named, REFERENCE)), lambda seed: draw(seed)[:3],
                     f"{label} undifferentiated", seeds=SEEDS, terms=_forward_terms(keep))
 

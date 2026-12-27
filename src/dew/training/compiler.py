@@ -55,7 +55,7 @@ from dew.state import (
     taken as window_taken,
     together,
 )
-from dew.telemetry.compiles import Compiles, Ledger, Program, Span, owning
+from dew.telemetry.compiles import Compiles, Costs, Ledger, Program, Span, owning
 from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training import kept_steps
@@ -87,7 +87,6 @@ from dew.training.distributed import (
 )
 from dew.training.guided import Trials, guided_compile
 from dew.training.memory import (
-    admission,
     admitted_or_missed,
     ceiling_headroom,
     climb_to,
@@ -96,6 +95,7 @@ from dew.training.memory import (
     local_devices,
     memory_record,
     pipelines,
+    pool_record,
     remat_admits,
     remat_stated as remat_stated_by,
     remat_topmost,
@@ -365,11 +365,9 @@ def placed_plan(compiled: Compiled, planned: Planned, probes: Sequence[Mapping[s
     (row 8962: a headroom and a charge of two judgements in one record); and the placed judgement whole
     (`placed`): those headrooms with its copies built, and the bytes it held beside the step that the
     allocators did not."""
-    held_out, built = charged
-    stats = compiled_memory(planned.judged)
-    # Its admitted terms the placed judgement's too (`room.admission`), beside them as it placed.
-    admitted = None if stats is None else list(admission(stats, held_out, built))
-    placed = {"headroom": room.headroom, **({} if room.commit is None else {"commit": room.commit})}
+    held_out, _ = charged
+    admitted = None if room.admitted is None else list(room.admitted)
+    placed = room.margins()
     probes = [*probes[:own], {**probes[own], **placed, "beside": None if admitted is None else admitted[1],
                               "admitted": admitted}, *probes[own + 1:]]
     memory = memory_record(planned.executable, local_devices(mesh), held_out, fits=True)
@@ -1193,11 +1191,6 @@ class StepCompiler[L, E](Ladder[L, E]):
                         self._base_rung = (self.rung_now(), self.current())
                     self.at(held.planned.at)
                     self.ahead = None
-                    held.keep()
-                    memory = memory_record(held.planned.executable, local_devices(settings.device_mesh),
-                                           charged[0], fits=True)
-                    return self._taken(stepping, held.planned,
-                                       dataclasses.replace(held.compiled, memory=memory))
                 probes, own = held.probes()
                 # Compare the same step before and after placement. The commit has its own headroom.
                 before = probes[own]["headroom"]
@@ -1214,7 +1207,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 # A probe is searched again where some process fell short at it and placement covered every
                 # such process's shortfall; all processes enter the search together, including ranks without
                 # allocator readings.
-                every = from_every_process(coverage)
+                every = [] if held.ahead else from_every_process(coverage)
                 reopened = [] if len({len(each) for each in every}) != 1 else [
                     probes[index] for index, column in enumerate(zip(*every, strict=True))
                     if any(covers is not None for covers in column) and False not in column]
@@ -1598,7 +1591,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             return keep
         companions = {role: each for role, each in planned.inventory() if role != "step"}
         probes, own = settled_probe(plan, planned)
-        taken_ahead = {**record(plan, "plan"), "probes": [{**probes[own], "ahead": True}]}
+        taken_ahead = {**record(plan, "plan"), "probes": [probes[own]]}
         packaged = functools.partial(kept_steps.packaged, planned.executable, companions, key=key,
                                      plan=taken_ahead, links=links, copies=dict(planned.candidate.copies),
                                      mesh=mesh)
@@ -2069,7 +2062,10 @@ class StepCompiler[L, E](Ladder[L, E]):
                 self.ahead = None
             return None
         assert isinstance(first, int)
-        loaded = self._load_pretraced(ahead, devices, has_sampled, has_prepare, on_cpu)
+        began = time.perf_counter()
+        with owning() as owner, Costs(owner) as costs:
+            loaded = self._load_pretraced(ahead, devices, has_sampled, has_prepare, on_cpu)
+        seconds = time.perf_counter() - began
         if loaded is None:
             # Actual communicator/memory load refusal on an admitted artifact: retire it and its links so
             # live planning measures fresh links and never retries the rejected binary (rows 18878, 18907).
@@ -2114,7 +2110,25 @@ class StepCompiler[L, E](Ladder[L, E]):
             def keep() -> None:
                 self._keep_plan(batch, rung, first, policy)
                 write_rung()
-        return planned, flops, ahead.plan, validation, keep
+        plan = self._loaded_plan(ahead, planned, mesh, room, extra, seconds, costs)
+        return planned, flops, plan, validation, keep
+
+    @staticmethod
+    def _loaded_plan(ahead: AheadOfTime, planned: Planned, mesh: Mesh, room: Room, extra: int,
+                     seconds: float, costs: Costs) -> dict[str, JSON]:
+        """The file describes its builder's search. This run loaded one candidate,
+        under its own allocator and with no trace or compile to charge to it."""
+        probe = Probe.read(planned.split, planned.candidate, planned.rung, room.fit, room.headroom,
+                           planned.judged, planned.candidate.held + extra)
+        probe = dataclasses.replace(probe, ahead=True, compile_seconds=seconds, spent=costs.elapsed,
+                                    admitted=room.admitted, commit=room.commit, prepare=room.prepare,
+                                    beside=None if room.admitted is None else room.admitted[1])
+        plan = planned.record()
+        if isinstance(ahead.plan, dict):
+            for name in ("kernels", "autotuned", "layers_whole_for"):
+                if name in ahead.plan:
+                    plan[name] = ahead.plan[name]
+        return {**plan, "probes": [probe.record()], "pool": pool_record(local_devices(mesh))}
 
     @staticmethod
     def _load_pretraced(

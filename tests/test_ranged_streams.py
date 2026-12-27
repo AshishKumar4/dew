@@ -669,6 +669,19 @@ def test_a_looped_qwen4_exp_model_exports_its_reads_and_router_deltas_and_reads_
     assert any(name.startswith("model.loop_") for name in names), sorted(names)
     assert deltas == {f"model.layers.{layer}.mlp.gate.pass_delta": (2, 4, 64) for layer in (1, 2)}, deltas
 
+    from dew.interop import loop_release
+
+    original = dict(jax.tree_util.tree_leaves_with_path(variables["params"]))
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        for weights in (False, True):
+            narrow = Pretrained.load(saved, param_dtype="bfloat16", weights=weights, on_host=True)
+            restored = dict(jax.tree_util.tree_leaves_with_path(narrow.variables["params"]))
+            for path, leaf in original.items():
+                if loop_release.own(tuple(str(getattr(key, "key", key)) for key in path)):
+                    assert restored[path].dtype == np.float32
+                    if weights:
+                        np.testing.assert_array_equal(restored[path], leaf, err_msg=str(path))
+
     back = Pretrained.load(saved, dtype="float32")
     assert back.model == model
     for passes in (2, 4):

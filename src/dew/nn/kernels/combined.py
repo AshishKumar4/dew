@@ -21,9 +21,9 @@ import jax
 import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
+from dew.nn.kernels._gemm.hooks import Parted
 from dew.nn.kernels.grouped_rows import Gather, rows_permuted
 from dew.nn.kernels.routed import gather_sum, routed_kernel
-from dew.nn.kernels.templates.gemm.hooks import Parted
 from dew.nn.precision import at_least_fp32, widened_reduction
 
 
@@ -197,7 +197,7 @@ def read(cotangent, saved, scatter, *, epilogue, first, named) -> tuple:
     reads it row by row, or a stack's layer's input gradient, whose launch reads no slots, no table then; a
     combined product's tokens' cotangent read through each slot's token (`Combined.rows`), of a call of no
     epilogue and no stacked layer, whose reverse weighs the slots' rows (`pulled`, `scaled_operand`)."""
-    from dew.nn.kernels.templates.gemm import hooks, quantized
+    from dew.nn.kernels._gemm import hooks, quantized
 
     if isinstance(scatter, Combined):
         return cotangent, saved, scatter.rows

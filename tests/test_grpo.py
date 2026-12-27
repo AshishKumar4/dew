@@ -357,6 +357,32 @@ def test_ppo_samples_its_actor_at_the_pass_count_the_step_scores():
     expected = scored_as(objective.actor, state, batch, subtree="policy")
     assert_rows_near(np.asarray(batch[OLD_LOG_PROBS_KEY]), expected, "one-pass PPO", scaled=1e-5)
 
+    from test_rl_methods import Served, varying
+
+    from dew.data.dataset import DataPartition, Loader, replayed
+    from dew.objectives.rl.scheduler import Asynchronous
+
+    class Publisher(Served):
+        def load(self, variables, updates):
+            expected = state.variables["params"]["policy"]
+            jax.tree.map(np.testing.assert_array_equal, variables["params"], expected)
+            super().load(variables, updates)
+
+    serving = Publisher({"0": varying(0)})
+    acquisition = Asynchronous(serving, serving, objective.actor, width=8, rows=2, ahead=0, max_lag=0)
+    scheduler = RolloutScheduler(acquisition, groups=2, scorer=objective, estimates_advantages=False)
+    loader = Loader(train=replayed(lambda _: iter([{"task_id": np.array([0])}])),
+                    val=None, records=None, batch=1)
+    try:
+        (task,) = scheduler.tasks(loader).train(DataPartition())
+        with pytest.raises(ValueError):
+            scheduler(state, task, jax.random.key(5), objective=GRPOObjective(model, 7))
+        remote = scheduler(state, task, jax.random.key(5), objective=objective)
+        expected = scored_as(objective.actor, state, remote, subtree="policy")
+        np.testing.assert_array_equal(remote[OLD_LOG_PROBS_KEY], expected)
+    finally:
+        scheduler.close()
+
 
 def test_a_ppo_rollout_splits_its_rows_and_its_loss_states_its_actors_pooled_statistics():
     """A PPO rollout splits its rows as the scheduler packing them does (`PPORollout.splits_rows`), so its
@@ -772,10 +798,26 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     assert float(grpo_loss(scheduled, params, None, expired, updates=4)) == float(alone)
     from jax.experimental import checkify
 
-    checked = jax.jit(checkify.checkify(lambda at: grpo_loss(scheduled, params, None, expired, updates=at)))
+    def after_decay(at):
+        return grpo_loss(scheduled, params, None, expired, updates=at)
+
+    staged = jax.jit(after_decay)
+    assert not np.isfinite(staged(jnp.asarray(3)))
+    np.testing.assert_array_equal(staged(jnp.asarray(4)),
+                                  jax.jit(lambda: grpo_loss(plain, params, None, distilled, updates=4))())
+    checked = jax.jit(checkify.checkify(after_decay))
     for at in (3, 4):
         error, _ = checked(jnp.asarray(at))
         assert (error.get() is None) == (at == 4)
+
+    # A rejected sequence contributes no policy gradient. Even if they
+    # all fail the band, missing active-teacher columns are still invalid.
+    filtered = GRPOObjective(TinyHead(vocab_size=16), 11, oprd_lambda=0.5, oprd_decay_steps=4,
+                             oprd_top_k=4, geometric_mask=(0.99, 1.01))
+    rejected = {**expired, BEHAVIOR_LOG_PROBS_KEY: expired[OLD_LOG_PROBS_KEY] - 1}
+    gradient = jax.jit(jax.grad(lambda p, at: grpo_loss(filtered, p, None, rejected, updates=at)))
+    assert any(not np.isfinite(leaf).all() for leaf in jax.tree.leaves(gradient(params, jnp.asarray(3))))
+    assert all(np.all(leaf == 0) for leaf in jax.tree.leaves(gradient(params, jnp.asarray(4))))
 
     # The source columns are valid. Only the compiled transform removes
     # them, after host admission, on each part of a split step.
@@ -1332,14 +1374,14 @@ def test_a_window_resumed_part_full_closes_within_a_step_and_its_plan_holds_ever
     assert (int(committed.count), filled(state)) == (1, 1)
 
     planned, charged = trainer._compiled.planned, {}
-    fits, parts = planning.step_fits, planned.candidate.prepared_live
+    fits, parts = planning.step_fits_admitted, planned.candidate.prepared_live
 
     def charging(executable, mesh, held=0, built=0, *, placed=True):
         charged[id(executable)] = (held, built)
         return fits(executable, mesh, held, built, placed=placed)
 
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(planning, "step_fits", charging)
+        patched.setattr(planning, "step_fits_admitted", charging)
         planned.fits(trainer.device_mesh, 1000, 200)
     assert parts > 0
     assert (charged[id(planned.commit.executable)], charged[id(planned.prepare.executable)]) == (

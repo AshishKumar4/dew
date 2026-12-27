@@ -1008,7 +1008,7 @@ class PretrainedDecoder(Pretrained):
             return cls(wrapper, variables, None, layout.config, None,
                        record_fields(wrapper, MultimodalTransformer),
                        dict(decoders.GENERATION_DEFAULTS) if generation_config is None else generation_config,
-                       export_adapter=lambda _, values, __: layout.tensors(values), tokenizer=tokenizer)
+                       export_adapter=lambda _, values, __: layout.writer(values), tokenizer=tokenizer)
         decoder = from_record(CausalTransformer, model)
         # The layout's own writer reads a decoder bundle's export (`source_layout`), which encodes through
         # its family.

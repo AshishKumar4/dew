@@ -277,7 +277,7 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     held.update(router="fused", sinkhorn="pallas", swiglu="pallas", rms_norm="pallas",
                 short_conv="mosaic_gpu", diagonal_scan="mosaic_gpu", selective_scan="mosaic_gpu",
                 gated_delta_rule="mosaic_gpu", ssd="mosaic_gpu", delta_decode="step", wkv4="mosaic_gpu",
-                grouped_matmul="cutlass", syrk="mosaic", layer_scan="plain")
+                grouped_matmul="cutlass", gated_mlp="wide", syrk="mosaic", layer_scan="plain")
     (tmp_path / "pinned" / "run.json").write_text(json.dumps(pinned))
     loaded = LMRunConfig.load(str(tmp_path / "pinned"))
     assert loaded.diagnostics.kernels == Kernels(attention="xla")

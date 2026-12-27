@@ -38,9 +38,9 @@ from reference_error import assert_as_exact, with_gradients
 
 from dew.mesh import DEFAULT_RULES
 from dew.nn.kernels import gemm, generation, grouped_matmul, selection, targets
+from dew.nn.kernels._gemm import ternary, window
 from dew.nn.kernels.formats import Bf16Window, TernaryWeights
 from dew.nn.kernels.hooks import Hook, Side
-from dew.nn.kernels.templates.gemm import ternary, window
 from dew.nn.sharding import placing
 
 ROWS, DEPTH, WIDTH = 256, 256, 384
@@ -283,6 +283,8 @@ CASES = (
     ('sm90', 'rime', 'dense', 'k-major', 'plain', 'bfloat16'),
     ('sm90', 'rime', 'dense', 'window', 'plain', 'bfloat16'),
     ('sm80', 'rime', 'dense', 'ternary', 'plain', 'bfloat16'),
+    ('sm90', 'rime', 'dense', 'n-major', 'paired', 'bfloat16'),
+    ('sm80', 'rime', 'grouped', 'k-major', 'paired', 'float16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("gemm")`, regenerated where the axes or the route's support change)."""

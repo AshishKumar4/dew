@@ -102,12 +102,29 @@ def _step(model, *, scan: str | None = None, forward: bool = False):
             return jnp.sum(logits * cotangent) + 0.01 * balance, (logits, scores)
 
         with generation.chosen(**({} if scan is None else {"layer_scan": scan})):
-            gradients, (logits, scores) = jax.grad(loss, has_aux=True)(variables["params"])
-            along = (jax.jvp(lambda params: loss(params)[0], (variables["params"],), (tangent,))[1] if forward
-                     else sum(jnp.vdot(leaf, held) for leaf, held in zip(
-                         jax.tree.leaves(tangent), jax.tree.leaves(gradients), strict=True)))
+            if forward:
+                # Apply the same linear map in both directions. Its
+                # transpose is what grad constructs, without running
+                # a second primal just to take the directional derivative.
+                value, push, (logits, scores) = jax.linearize(loss, variables["params"], has_aux=True)
+                along = push(tangent)
+                gradients, = jax.linear_transpose(push, tangent)(jnp.ones_like(value))
+            else:
+                gradients, (logits, scores) = jax.grad(loss, has_aux=True)(variables["params"])
+                along = sum(jnp.vdot(leaf, held) for leaf, held in zip(
+                    jax.tree.leaves(tangent), jax.tree.leaves(gradients), strict=True))
         return along, logits, scores, gradients
     return run
+
+
+def _window_shapes(model, shape: tuple[int, int]):
+    """One step's operands for tracing or lowering. A tangent has its
+    parameters' tree and a cotangent has one row per predicted logit.
+    """
+    ids = jax.ShapeDtypeStruct(shape, jnp.int32)
+    variables = jax.eval_shape(lambda x: nn.unbox(model.init(jax.random.key(0), x, train=True)), ids)
+    scores = jax.ShapeDtypeStruct((*shape, model.vocab_size), jnp.float32)
+    return variables, ids, scores, variables["params"], jax.ShapeDtypeStruct((), jnp.int32)
 
 
 def _endpoint_rows(program, passes: int, stream: tuple[int, ...]) -> int:
@@ -255,9 +272,9 @@ def test_a_cut_residual_read_window_keeps_one_history_of_endpoints(blocks):
     `[passes, sub-blocks, ...]` history of its passes' endpoints, each pass's end the next one's start, where
     two adjacent banks a pass kept them twice: traced, never compiled."""
     recomputed = _window(remat=True, blocks=blocks, bank_layers=6)
-    variables, tokens, *rest = jax.eval_shape(lambda: _first_window(_draws(recomputed)))
-    program = jax.make_jaxpr(_step(recomputed))(variables, tokens, *rest, jnp.int32(6)).jaxpr
-    assert _endpoint_rows(program, 4, (*tokens.shape, recomputed.emb_features)) == blocks
+    shape = (2, 12)
+    program = jax.make_jaxpr(_step(recomputed))(*_window_shapes(recomputed, shape)).jaxpr
+    assert _endpoint_rows(program, 4, (*shape, recomputed.emb_features)) == blocks
 
 
 def _gathering(model, **objective):
@@ -354,9 +371,8 @@ def _on_a_b300(model, tokens: tuple[int, int], *, scan: str = "scanned", **kerne
     from jax.sharding import NamedSharding, PartitionSpec
 
     mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
-    held = jax.eval_shape(lambda: (*_drawn(model, tokens)(0), jnp.int32(4)))
-    given = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
-        leaf.shape, leaf.dtype, sharding=NamedSharding(mesh, PartitionSpec())), held)
+    placement = NamedSharding(mesh, PartitionSpec())
+    given = jax.tree.map(lambda leaf: leaf.update(sharding=placement), _window_shapes(model, tokens))
     with generation.assumed("sm103"), generation.chosen(**kernels), jax.set_mesh(mesh):
         return jax.jit(_step(model, scan=scan)).lower(*given).compile()
 
@@ -716,12 +732,14 @@ def test_a_looped_mixtures_routing_record_holds_an_entry_each_time_a_layer_runs(
 def _distilling_loop():
     """The looped mixture, its parameters, and a GRPO objective over rows of eight ids that distills its
     reference on its own top ids (OPRD)."""
+    from dew.inference.tasks import ResumedSource
     from dew.objectives.rl.grpo import GRPOObjective
 
     model, _ids, variables = _tiny_looped_moe()
-    return model, variables, GRPOObjective(model, seq_len=7, policy_loss="cispo", beta=0.02, oprd_lambda=0.1,
-                                           oprd_decay_steps=2, oprd_top_k=4, oprd_chunk_tokens=4,
-                                           oprd_teacher_passes=3, variables=variables)
+    resumed = ResumedSource(model, variables, (), None)
+    return model, variables, GRPOObjective(resumed, seq_len=7, policy_loss="cispo", beta=0.02,
+                                           oprd_lambda=0.1, oprd_decay_steps=2, oprd_top_k=4,
+                                           oprd_chunk_tokens=4, oprd_teacher_passes=3)
 
 
 def _routed_session(sample: int, tokens: tuple[int, ...], reward: float):
@@ -780,7 +798,6 @@ def test_distillations_columns_score_beside_the_proximal_policy_under_the_record
     frozen = nudged_tree(variables, 5)
     plain = {name: value for name, value in packed.items()
              if name not in (LOOP_PASSES, ROUTED_EXPERTS_KEY, ROUTED_KEY)}
-    _, ids, log_probs = scored_rows_with_oprd(short, variables, frozen, plain, updates)
     inputs = jnp.asarray(plain[IDS_KEY], jnp.int32)
     layout = packed_coordinates(plain)
 
@@ -788,11 +805,16 @@ def test_distillations_columns_score_beside_the_proximal_policy_under_the_record
         return actor.token_scores(params, inputs, coordinates=layout, logits=True).logits
 
     _, expected = jax.lax.top_k(logits(short, variables), 4)
-    selected = jnp.take_along_axis(logits(objective, frozen), expected, axis=-1)
     live = trained[:, 1:]
-    np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
-    assert_rows_near(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
-                     "teacher log-probabilities on the shorter student's support", scaled=2e-5)
+    # A shorter teacher is an explicit choice, independent of the student phase.
+    same = GRPOObjective(model, 7, oprd_lambda=0.1, oprd_top_k=4, oprd_teacher_passes=1,
+                         variables=variables).substituted((short.model,))
+    for student, teacher in ((short, objective), (same, short)):
+        _, ids, log_probs = scored_rows_with_oprd(student, variables, frozen, plain, updates)
+        np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
+        selected = jnp.take_along_axis(logits(teacher, frozen), expected, axis=-1)
+        assert_rows_near(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
+                         "teacher log-probabilities on the shorter student's support", scaled=2e-5)
     rounded = Session("t0", "g0", 0, 0, first.calls, Status.COMPLETED, 1.0 + 1e-8)
     assert not varies([first, rounded]) and varies([first, second])
     with pytest.raises(ValueError):

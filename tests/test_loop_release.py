@@ -65,6 +65,16 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
     np.testing.assert_array_equal(np.asarray(loaded.model.apply(loaded.variables, ids)),
                                   np.asarray(looped.model.apply(looped.variables, ids)))
 
+    from test_rl_methods import varying
+
+    from dew.objectives.rl import GRPOObjective, pack
+
+    batch = pack(varying(0), width=9, rows=2)
+    objective = GRPOObjective(loaded, 8, oprd_lambda=0.1, oprd_top_k=4)
+    _, top, teacher = objective.proximal_and_oprd(loaded.variables, loaded.variables, batch)
+    live = top[..., 0] >= 0
+    assert np.count_nonzero(live) == 4 and np.isfinite(np.asarray(teacher)[live]).all()
+
     for served in (jnp.float32, jnp.bfloat16):
         pushed = _published(looped, looped.variables, jnp.dtype(served)).export()
         for name in own:
@@ -141,14 +151,28 @@ def test_a_wrappers_loop_loads_back_with_its_language_model_read_alone(tmp_path)
     language = source.model.language_model
     looped_language = language.clone(loop=Loop(3, step_norm=False, layers=(1, language.num_layers),
                                                rule=dataclasses.replace(READS, adapter_rank=0)))
+    from dew.interop import PretrainedDecoder
+    from dew.interop.layouts import SourceLayout, source_layout
+
     looped = source.with_model(source.model.clone(language_model=looped_language), key=3)
-    looped.save(tmp_path / "release")
+    release = PretrainedDecoder.from_model(looped.model, looped.variables)
+    release.save(tmp_path / "release")
     saved = load_shards(tmp_path / "release")
-    assert loop_release.loop_tensors(saved, "model.language_model.")
+    own = loop_release.loop_tensors(saved, "model.language_model.")
+    assert own
+    layout = source_layout(looped.model)
+    assert isinstance(layout, SourceLayout)
+    direct = layout.tensors(looped.variables)
+    assert set(saved) == set(direct)
+    for name in own:
+        np.testing.assert_array_equal(saved[name], direct[name], err_msg=name)
+    wrapped = Pretrained.load(tmp_path / "release", param_dtype="bfloat16")
     text = Pretrained.load(tmp_path / "release", dtype="float32", text_only=True)
     assert text.model.loop == looped_language.loop
     want = flatten_dict(dict(looped.variables["params"]["language_model"]))
-    got = flatten_dict(dict(text.variables["params"]))
-    for path, leaf in want.items():
-        if loop_release.own(path):
-            np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf), err_msg=str(path))
+    for params in (text.variables["params"], wrapped.variables["params"]["language_model"]):
+        got = flatten_dict(dict(params))
+        for path, leaf in want.items():
+            if loop_release.own(path):
+                np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf), strict=True,
+                                              err_msg=str(path))

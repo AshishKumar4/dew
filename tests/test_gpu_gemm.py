@@ -13,7 +13,7 @@ import test_gemm_blockwise as gemm_blockwise
 import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
 from arm_store import ShapedAlike
-from gpu_flow import Cell, covering, in_parts, parted, run_cells
+from gpu_flow import Cell, by_turn, covering, in_parts, parted, run_cells
 from jax.experimental.pallas import fuser
 from reference_error import ahead_arm, assert_as_exact
 from test_gemm_template import rms_norm as template_rms_norm
@@ -138,26 +138,23 @@ def _scale_edge_cells() -> tuple[Cell, ...]:
     )
 
 
-def _chain_cells() -> tuple[Cell, ...]:
+def _chain_cells() -> list[Cell]:
     """Compare the fused value and gradients with the projections apart on each recipe's GPU."""
     at_run = "bitwise output and gradient comparisons need the compiled chain and separate projections to run"
-    return (
+    return covering([
         *(Cell(f"a blockwise GELU chain on {chip} holds Check 1 with exact gradients: {rows} rows",
                functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
                                  interpret=False, chip=chip), chip,
                native={"launch": "blockwise fp8 chain", "epilogue": "codes and scales",
                        "rows": "whole row tiles" if rows == 256 else "a partial last share"})
           for chip, rows in (("sm90", 256), ("sm90", 384), ("sm100", 384))),
-        Cell("the blockwise FP8 recipe on Blackwell's block-scaled products holds check 1",
-             gemm_blockwise.a_blockwise_recipe_on_blackwell_holds_check_1, "sm100",
-             native={"launch": "blockwise fp8 mx", "pass": "training step"}),
         *(Cell(f"a {recipe} chain is its projections apart: {'gated' if gated else 'ungated'}",
                functools.partial(gemm_nvfp4_chain.a_block_scaled_chain_is_its_projections_apart, recipe,
                                  gated, interpret=False),
                "sm100", at_run=at_run, native={"launch": f"{recipe} chain", "epilogue": "codes and scales",
                                                "activation": "swiglu" if gated else "gelu"})
           for recipe in ("mxfp8", "nvfp4", "blockwise_fp8") for gated in (False, True)),
-    )
+    ])
 
 
 def _encode_cells() -> tuple[Cell, ...]:
@@ -204,8 +201,12 @@ CUBLAS_BF16 = "cuBLASLt's dense bf16 product stored in bf16, which no CPU dot co
 
 
 KERNEL_PARTS = 6
-"""The kernels flow's parts (`in_parts`): six, so each part's prepare, its native tail and fallback cells
+"""The kernels flow's parts (`by_turn`): six, so each part's prepare, its native tail and fallback cells
 among them, stays within a prepare group's bound beside the join matrix's (rows 12759, 13037)."""
+
+CHAIN_PARTS = 4
+"""The GEMM chains flow's parts (`by_turn`), keeping Blackwell block-scaled chain cells balanced across
+emulated GPU shards."""
 
 JOIN_PARTS = 2
 """The join matrix's parts (`in_parts_on_its_gpus`), so each part's prepare stays within a prepare group's
@@ -216,12 +217,10 @@ GEMM_PARTS = 3
 GPU among them, end within a part's bound."""
 
 
-@in_parts(KERNEL_PARTS)
-@pytest.mark.generations("sm80", "sm90", "sm100", beside=True)
-def test_the_gemm_kernels_run_on_this_gpu(part):
-    """`gpu_flow.covering`: each kept for a GPU-only fault by name, the fewest others covering native axes,
-    the rest the CPU's, interpreted and compile-gated."""
-    run_cells(parted(covering([
+def _kernel_cells() -> list[Cell]:
+    """The GEMM kernels flow's cells (`gpu_flow.covering`): each kept for a GPU-only fault by name, the fewest
+    others covering native axes, the rest the CPU's, interpreted and compile-gated."""
+    return covering([
         Cell("a fused projection trains its producer and epilogue",
              a_fused_projection_trains_its_producer_and_epilogue, "sm90",
              native={"launch": "fuser's stages", "pass": "training"}),
@@ -231,14 +230,35 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
         Cell("the blockwise FP8 kernel gradient's portable arm sums exactly",
              gemm_blockwise.a_blockwise_kernel_gradients_portable_arm_sums_exactly,
              native={"launch": "blockwise portable", "pass": "gradient"}),
-        *_chain_cells(),
         *(Cell(f"the NVFP4 product's packed kernel holds every order: {name}",
                functools.partial(contracts_gemm.test_an_nvfp4_products_kernels_hold_every_order, "packed"),
                name, fault="the NVFP4 packed decode compiled (its traced form, row 3733)",
                native={"launch": "nvfp4 packed"})
           for name in ("sm90", "sm80")),
         *_syrk_and_tail_cells(),
-    ]), part, KERNEL_PARTS))
+    ])
+
+
+@in_parts(*by_turn(KERNEL_PARTS, _kernel_cells), "sm80", "sm90", "sm100", beside=True)
+def test_the_gemm_kernels_run_on_this_gpu(part):
+    """The GEMM kernels flow (`_kernel_cells`), a part of it each (`KERNEL_PARTS`): its unpinned cells on an
+    A100, an H100, a B200 and any GPU, each pinned one on its own."""
+    run_cells(parted(_kernel_cells(), part, KERNEL_PARTS))
+
+
+@in_parts(*by_turn(CHAIN_PARTS, _chain_cells), "sm90", "sm100")
+def test_the_gemm_chains_run_on_this_gpu(part):
+    """The GEMM chain flow (`_chain_cells`), split across `CHAIN_PARTS` parts so Blackwell block-scaled chain
+    checks stay balanced on emulated GPU tiers."""
+    run_cells(parted(_chain_cells(), part, CHAIN_PARTS))
+
+
+@pytest.mark.generations("sm100")
+def test_the_blockwise_fp8_recipe_holds_on_blackwell():
+    """The blockwise FP8 recipe on Blackwell's block-scaled products holds check 1 in its own GPU cell."""
+    run_cells((Cell("the blockwise FP8 recipe on Blackwell's block-scaled products holds check 1",
+                    gemm_blockwise.a_blockwise_recipe_on_blackwell_holds_check_1, "sm100",
+                    native={"launch": "blockwise fp8 mx", "pass": "training step"}),))
 
 
 @kernel_matrix.in_parts_on_its_gpus("gemm", GEMM_PARTS)

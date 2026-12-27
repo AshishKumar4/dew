@@ -1491,15 +1491,16 @@ def _reading_blocks(size: int, *types: str):
 
 
 @attending("reference")
-@pytest.mark.parametrize("stack, spans", [
-    (functools.partial(_reading_hybrid, 2, shared=True), {None: {2}, 2: set()}),
-    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), {6: {2}}),
-    (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), {None: {3}}),
-    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), {6: {3}}),
-    (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), {2: {2}})],
+@pytest.mark.parametrize("stack, spans, seeds", [
+    (functools.partial(_reading_hybrid, 2, shared=True), {None: {2}, 2: set()}, 8),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), {6: {2}}, 8),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), {None: {3}}, 8),
+    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), {6: {3}}, 8),
+    # The adapter and query gradients of one-layer reads need more independent draws (seeds_for).
+    (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), {2: {2}}, 512)],
     ids=["hybrid", "runs of two sub-blocks", "a run beside one unlike",
          "two-layer periods", "one-layer periods"])
-def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(stack, spans):
+def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(stack, spans, seeds):
     """A residual-read pass's sub-blocks run as one scan of their period (`_reading_hybrid`, its attention
     reading its prelude's keys), as scans of as many as a run holds (`spans`), beside a last sub-block of
     other layers by itself, or, where a run holds two layers at most, each sub-block's like layers as runs of
@@ -1510,9 +1511,10 @@ def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_trac
 
     # Share the abstract tree and the float64 program. Each layout keeps its own draws and float32
     # reference: the prelude's runs affect both initialization and the rounding of its gradients.
-    model, ids = stack(), jnp.zeros((2, 8), jnp.int32)
-    tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+    model, ids = stack(), jax.ShapeDtypeStruct((2, 8), jnp.int32)
+    tree = jax.eval_shape(lambda x: model.init(jax.random.key(0), x), ids)
     truth = _logits_and_gradients(model.clone(dtype=jnp.float64))
+    move = jax.jit(moved_reads)
     for bound, expected in spans.items():
         looped = model.clone(bank_layers=bound)
         program = jax.make_jaxpr(functools.partial(looped.apply, train=True))(tree, ids)
@@ -1524,12 +1526,12 @@ def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_trac
 
         def draw(seed, given=given):
             variables, tokens, cotangent = given(seed)
-            return moved_reads(variables, seed), tokens, cotangent
+            return move(variables, seed), tokens, cotangent
 
         reference = dew_path(_logits_and_gradients(looped, train=False))
         assert_as_exact(_logits_and_gradients(looped), reference, draw,
                         f"a residual-read pass's sub-blocks scanned and traced apart, bank_layers={bound}",
-                        seeds=UNROLLED_SEEDS, truth_fn=truth)
+                        seeds=seeds, truth_fn=truth)
 
 
 @pytest.mark.parametrize("rung, shared", [("full", False), ("saving", False), ("offloading", False),
@@ -1963,8 +1965,9 @@ a layout's declared draws."""
 @pytest.mark.parametrize(("axes", "seeds"), [({"fsdp": 8}, None), ({"expert": 2, "fsdp": 4}, EXCHANGE_SEEDS)],
                          ids=["fsdp", "expert exchange"])
 def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(axes, seeds):
-    """A gathered block's experts and dense matrices on eight devices (`gathered_matrices_move_once`)."""
-    gathered_matrices_move_once(axes, 8, seeds=seeds)
+    """Exercise the GPU's compute copies on the eight-device CPU mesh too."""
+    with generation.chosen(narrow_copies="on"):
+        gathered_matrices_move_once(axes, 8, seeds=seeds)
 
 
 @pytest.mark.mesh(devices=2)

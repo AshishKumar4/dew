@@ -1214,6 +1214,9 @@ def _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe) 
         mp.setattr(Executable, "loaded", spy_load)
         done = fit_reloaded.fit(batch, steps=1, log_every=1)
     assert int(done.step) == 1 and fit_reloaded.executable is fit_exe
+    (admitted,) = fit_reloaded.plan["probes"]
+    assert admitted["ahead"] and "compiled" not in admitted["spent"]
+    assert admitted["headroom"] == fit_reloaded.plan["placed"]["headroom"]
     assert loaded_in_agreed == [True], loaded_in_agreed
     assert any(not placed and held_b > 0 for held_b, _, placed in fit_calls), fit_calls
     assert any(placed for _, _, placed in fit_calls), fit_calls
@@ -2171,6 +2174,11 @@ def test_programs_built_for_the_host_cpu_load_onto_it_whatever_the_process_lists
             jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=placed)).compile()
     programs = AheadPrograms(BuildTarget.of(host[:1]), {"doubled": Executable.of(doubled)}, tuned=True,
                              at_run=())
+    # A local metric runs on its own device even when the loader lists its peer first.
+    metric = Executable.of(doubled, target=host[:2])
+    answered = metric.loaded(host[1::-1])(x)
+    assert answered.devices() == {host[0]}
+    np.testing.assert_array_equal(answered, x * 2)
     listed = jax.devices
     # A process listing another device first, the host's first CPU among its CPUs.
     monkeypatch.setattr(jax, "devices", lambda backend=None: listed(backend) if backend else listed()[1:])

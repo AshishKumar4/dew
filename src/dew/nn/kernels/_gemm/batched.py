@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Callable
 
@@ -31,35 +32,93 @@ def _broadcast_rows(array: jax.Array, axis_size: int, rows_each: int, is_batched
     return expanded.reshape(axis_size * rows_each, *array.shape[1:])
 
 
+def _wrap_row_local(hook: Callable, expanded: tuple[bool, ...], folded_axes: tuple[tuple, ...],
+                    lanes: int) -> Callable | None:
+    """Wrap a `ColumnLocal(rows_local=True)` hook so mapped non-row sides folded onto `'groups'` keep
+    their original per-row rank when evaluated over the folded matrix (both on XLA and inside Rime's
+    element-program tracer). Hooks declaring non-None `out_forms` (e.g. `SUMMED`) stay unfolded."""
+    from .hooks import ColumnLocal, StatedEpilogue, StatedPrologue, stated_forms
+
+    if any(form is not None for form in (stated_forms(hook) or ())):
+        return None
+    inner = hook.source if isinstance(hook, tuning.Prepared) else hook
+    stated = inner if isinstance(inner, (StatedEpilogue, StatedPrologue)) else None
+    col_local = stated.fn if stated is not None else inner
+    if not (isinstance(col_local, ColumnLocal) and col_local.rows_local):
+        return None
+    fn = col_local.hook
+    side_axes = tuple(
+        0 if exp or 'rows' in ax or 'groups' in ax else None
+        for exp, ax in zip(expanded, folded_axes, strict=True)
+    )
+    in_axes = (0,) * lanes + side_axes
+
+    def per_row(*row_args):
+        row_lanes = tuple(a[None] for a in row_args[:lanes])
+        row_sides = tuple(
+            s if (exp or ax is None) else s[None]
+            for s, exp, ax in zip(row_args[lanes:], expanded, side_axes, strict=True)
+        )
+        out = fn(*row_lanes, *row_sides)
+        return jax.tree.map(lambda leaf: leaf[0], out)
+
+    wrapped = ColumnLocal(jax.vmap(per_row, in_axes=in_axes), rows_local=True, unit=col_local.unit)
+    return dataclasses.replace(stated, fn=wrapped) if stated is not None else wrapped
+
+
 def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: tuple, axis_size: int,
-                 rows_each: int) -> tuple | None:
-    """`hook`'s sides as a launch folding `axis_size` calls of `rows_each` rows each into one takes them,
-    where the hook may be called at the folded rows: none, or one its maker declares row- and column-local
-    (`ColumnLocal(rows_local=True)`), which reads no extent and computes each row from that row alone (row
-    15226), each side of the call's own rows, folding its calls' rows together. None where the call cannot
-    fold so: another hook (called only at each call's own signature, so the call runs unfolded), a side of
-    no rows (a folded grouped launch would hand it back spread across a tile), of the groups', or whose rows
-    are not the call's (a row of one, broadcast)."""
-    from .hooks import ColumnLocal
+                 rows_each: int, *, grouped: bool = False,
+                 lanes: int = 1) -> tuple[Callable | None, tuple, tuple] | None:
+    """`hook`'s folded callable, sides and axes as a launch folding `axis_size` calls of `rows_each` rows
+    each into one takes them, where the hook may be called at the folded rows: none, or one its maker
+    declares row- and column-local (`ColumnLocal(rows_local=True)`). Unbatched column-only sides stay
+    shared; mapped non-row sides fold onto `'groups'` when `grouped` (`rhs` is batched), replacing a leading
+    singleton `None` in place or wrapping the hook row-by-row to preserve each side's original rank."""
+    from .hooks import ColumnLocal, StatedEpilogue, StatedPrologue
 
     if hook is None:
-        return arrays
+        return None, arrays, axes_of
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
+    if isinstance(source, (StatedEpilogue, StatedPrologue)):
+        source = source.fn
     if not (isinstance(source, ColumnLocal) and source.rows_local):
         return None
-    folded = []
+    folded, folded_axes, expanded = [], [], []
     for array, axes, mapped in zip(arrays, axes_of, batched, strict=True):
         if 'groups' in axes:
             return None
         if 'rows' not in axes:
-            return None
+            if mapped:
+                if not grouped:
+                    return None
+                if axes and axes[0] is None and array.shape[1] == 1:
+                    folded.append(array[:, 0])
+                    folded_axes.append(('groups', *axes[1:]))
+                    expanded.append(False)
+                else:
+                    folded.append(array)
+                    folded_axes.append(('groups', *axes))
+                    expanded.append(True)
+                continue
+            folded.append(array)
+            folded_axes.append(tuple(axes))
+            expanded.append(False)
+            continue
         at = axes.index('rows')
         if array.shape[at + int(bool(mapped))] != rows_each:
             return None
         each = array if mapped else jnp.broadcast_to(array, (axis_size, *array.shape))
         beside = jnp.moveaxis(each, 0, at)
         folded.append(beside.reshape(*beside.shape[:at], axis_size * rows_each, *beside.shape[at + 2:]))
-    return tuple(folded)
+        folded_axes.append(tuple(axes))
+        expanded.append(False)
+    folded_ax_tuple = tuple(folded_axes)
+    if any(expanded):
+        wrapped = _wrap_row_local(hook, tuple(expanded), folded_ax_tuple, lanes)
+        if wrapped is None:
+            return None
+        return wrapped, tuple(folded), folded_ax_tuple
+    return hook, tuple(folded), folded_ax_tuple
 
 
 def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, args: tuple, *,
@@ -120,14 +179,27 @@ def _each_element(one: Callable, mapped: list, fixed: list):
     return local(mapped, fixed)
 
 
+def _unfold_output(y: jax.Array, form, axis_size: int, rows_each: int) -> jax.Array:
+    """Restore the batch axis of a folded GEMM output according to its declared form."""
+    from . import quantized
+
+    if form is not None and quantized._form(form).transposed:
+        return jnp.moveaxis(y.reshape(*y.shape[:-1], axis_size, rows_each), -2, 0)
+    return y.reshape(axis_size, rows_each, *y.shape[1:])
+
+
 def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,
                  hooks: tuple = (None, (), None, ()), named: bool = False,
-                 required: bool = False) -> Callable:
-    """Wrap `_gemm`'s dispatched call with `custom_vmap` so a dense `vmap` folds into one dense or grouped
-    GEMM launch (row 6104) where its `hooks` (prologue and its sides' axes, epilogue and its sides' axes) may
-    be called at the folded rows (`_folded_hook`); any other runs unfolded, its hooks at each call's own
-    signature (row 15226), as does a call whose route was selected for it (`named`), which keeps that route
-    (`_unfolded_vmap`)."""
+                 required: bool = False, native_batched: Callable | None = None,
+                 out_forms: tuple | None = None) -> Callable:
+    """Wrap `_gemm`'s dispatched call with `custom_vmap` so a dense `vmap` runs native `rime.batched_gemm`
+    (`native_batched`) or folds into one dense or grouped GEMM launch (row 6104) where its `hooks` (prologue
+    and its sides' axes, epilogue and its sides' axes) may be called at the folded rows (`_folded_hook`); any
+    other runs unfolded, its hooks at each call's own signature (row 15226), as does a call whose route was
+    selected for it (`named`), which keeps that route (`_unfolded_vmap`)."""
+    from dew.nn.kernels import grouped_matmul
+
+    @grouped_matmul.GROUPED.bound
     def called(*args):
         # Imported where it is read: a dense layer's import loads no launch body (Mosaic GPU's among them).
         from dew.nn import derivatives
@@ -136,22 +208,28 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
         # `custom_vmap` traces it with fresh tracers of them.
         settled = derivatives.settled_through(dispatch_fn, args)
         return _with_committed(_vmapped_gemm(settled, run_gemm, portable_fn, dense=dense, hooks=hooks,
-                                             named=named, required=required), *args)
+                                             named=named, required=required,
+                                             native_batched=native_batched, out_forms=out_forms), *args)
 
     return called
 
 
 def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,
-                  hooks: tuple, named: bool, required: bool) -> Callable:
+                  hooks: tuple, named: bool, required: bool,
+                  native_batched: Callable | None = None, out_forms: tuple | None = None) -> Callable:
     """`batched_gemm`'s `custom_vmap` of `dispatch_fn` and its batching rule."""
+    from dew.nn.kernels import grouped_matmul
+
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
     @jax.custom_batching.custom_vmap
+    @grouped_matmul.GROUPED.bound
     def dispatched(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                    beside):
         return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                            scatter, beside)
 
     @dispatched.def_vmap
+    @grouped_matmul.GROUPED.bound
     def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays,
                   paired, first, gather, scatter, beside):
         args = (lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -159,24 +237,51 @@ def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callab
         if not any(jax.tree.leaves(in_batched)):
             plain_out = dispatch_fn(*args)
             return plain_out, jax.tree.map(lambda _: False, plain_out)
-        lhs_b, rhs_b, sizes_b, pro_b, epi_b, *_ = in_batched
+        lhs_b, rhs_b, sizes_b, pro_b, epi_b, paired_b, *_ = in_batched
         from dew.nn.kernels import generation, selection
 
         forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == 'xla'
-        if (dense and not sizes_b and not named and paired is None and first is None and gather is None
-                and scatter is None and not beside and not (rhs_b and forced_xla)):
+        batched_w = bool(rhs_b) or (paired is not None and bool(paired_b))
+        if (dense and not sizes_b and not named and first is None and gather is None
+                and scatter is None and not beside and not (batched_w and forced_xla)):
+            if (native_batched is not None and rhs_b and paired is None
+                    and prologue is None and epilogue is None):
+                lhs_3d = lhs if lhs_b else jnp.broadcast_to(lhs[None], (axis_size, *lhs.shape))
+                native = native_batched(lhs_3d, rhs[:, 0])
+                if native is not None:
+                    return native, True
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
-            fold = functools.partial(_folded_hook, axis_size=axis_size, rows_each=rows_each)
-            before = fold(prologue, prologue_arrays, prologue_axes, tuple(pro_b))
-            after = fold(epilogue, epilogue_arrays, epilogue_axes, tuple(epi_b))
+            fold = functools.partial(_folded_hook, axis_size=axis_size, rows_each=rows_each,
+                                     grouped=batched_w)
+            before = fold(prologue, prologue_arrays, prologue_axes, tuple(pro_b), lanes=1)
+            after = fold(epilogue, epilogue_arrays, epilogue_axes, tuple(epi_b),
+                         lanes=2 if paired is not None else 1)
             if before is not None and after is not None:
+                before_hook, before_arrs, before_ax = before
+                after_hook, after_arrs, after_ax = after
                 lhs_flat = _broadcast_rows(lhs, axis_size, rows_each, bool(lhs_b))
-                if rhs_b:
-                    rhs_in, sizes_in = rhs[:, 0], np.full((axis_size,), rows_each, np.int32)
+                if batched_w:
+                    rhs_in = (rhs[:, 0] if rhs_b
+                              else jnp.broadcast_to(rhs[0][None], (axis_size, *rhs.shape[1:])))
+                    paired_in = (None if paired is None
+                                 else paired[:, 0] if paired_b
+                                 else jnp.broadcast_to(paired[0][None], (axis_size, *paired.shape[1:])))
+                    sizes_in = np.full((axis_size,), rows_each, np.int32)
                 else:
-                    rhs_in, sizes_in = rhs, jnp.asarray([axis_size * rows_each], jnp.int32)
-                flat_out = run_gemm(lhs_flat, rhs_in, sizes_in, before, after, dense=not rhs_b)
-                batched_out = jax.tree.map(lambda y: y.reshape(axis_size, rows_each, *y.shape[1:]), flat_out)
+                    rhs_in, paired_in = rhs, paired
+                    sizes_in = jnp.asarray([axis_size * rows_each], jnp.int32)
+                flat_out = run_gemm(lhs_flat, rhs_in, sizes_in, before_arrs, after_arrs,
+                                    dense=not batched_w, prologue=before_hook, prologue_axes=before_ax,
+                                    epilogue=after_hook, epilogue_axes=after_ax, paired=paired_in)
+                if isinstance(flat_out, tuple):
+                    forms = out_forms if out_forms is not None else (None,) * len(flat_out)
+                    batched_out = tuple(
+                        _unfold_output(y, form, axis_size, rows_each)
+                        for y, form in zip(flat_out, forms, strict=True)
+                    )
+                else:
+                    form0 = out_forms[0] if out_forms else None
+                    batched_out = _unfold_output(flat_out, form0, axis_size, rows_each)
                 return batched_out, jax.tree.map(lambda _: True, batched_out)
         return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched,
                               named=named or required, dense=dense)
@@ -206,12 +311,16 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
     grouped `gemm_t` launch (row 6104) where its `prologue` (and its sides' axes) may be called at the
     folded rows (`_folded_hook`, `batched_gemm`'s rule), its epilogue's sides (`epilogue_axes`) folded too:
     one a mapped matrix's each group's, one shared whole (`_folded_sides`, row 17738); unfolded otherwise."""
+    from dew.nn.kernels import grouped_matmul
+
     hook, hook_axes = prologue
     @jax.custom_batching.custom_vmap
+    @grouped_matmul.GROUPED.bound
     def dispatched(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays):
         return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
 
     @dispatched.def_vmap
+    @grouped_matmul.GROUPED.bound
     def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, tables,
                   epilogue_arrays):
         args = (lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
@@ -223,14 +332,17 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
         forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == 'xla'
         if dense and not sizes_b and all(table is None for table in tables) and not forced_xla:
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
-            before = _folded_hook(hook, prologue_arrays, hook_axes, tuple(pro_b), axis_size, rows_each)
+            before = _folded_hook(hook, prologue_arrays, hook_axes, tuple(pro_b), axis_size, rows_each,
+                                  grouped=True, lanes=1)
             if before is not None:
+                before_hook, before_arrs, before_ax = before
                 lhs_flat = _broadcast_rows(lhs, axis_size, rows_each, bool(lhs_b))
                 rhs_flat = _broadcast_rows(rhs, axis_size, rows_each, bool(rhs_b))
                 sizes_in = np.full((axis_size,), rows_each, np.int32)
                 after = _folded_sides(epilogue_arrays, epilogue_axes, tuple(epilogue_b))
-                return run_gemm_t(lhs_flat, rhs_flat, sizes_in, before, after,
-                                  dense=False)[:, None, :, :], True
+                grad = run_gemm_t(lhs_flat, rhs_flat, sizes_in, before_arrs, after,
+                                  dense=False, prologue=before_hook, prologue_axes=before_ax)
+                return grad[:, None, :, :], True
         return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched,
                               named=required, dense=dense)
 

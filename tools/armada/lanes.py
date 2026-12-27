@@ -80,16 +80,7 @@ def test_files() -> list[str]:
 def network_files(python: str) -> dict[str, int]:
     """Each test file of this checkout with tests marked network, and how many: what the network lane runs
     (`gpu_lane`)."""
-    return ci.collected(python, "network")
-
-
-def collected(python: str, marks: str, files: list[str] | None = None,
-              within: float | None = None) -> dict[str, int]:
-    """Each test file of this checkout (of `files`, where given) with tests pytest's `-m marks` selects, and
-    how many, as pytest collects it on the CPU (collection.py): of `files`, one that does not collect has
-    none and stops no other's reading, within `within` seconds where a lane has a deadline."""
-    return ci.collection.selected(python, marks, ci.test_files() if files is None else files, within,
-                                  tolerant=files is not None).counts()
+    return ci.collection.selected(python, "network", ci.test_files(), network=True).counts()
 
 
 def file_keys(prefix: str, files: list[str], token: str, *, held: str = "", exclude: str = "",
@@ -153,9 +144,9 @@ def borrowed_records(names: list[str], python: str, held: str, token: str,
                               names, exclude=held, strict=strict, until=until)
 
 
-VARIANTS = {"users": ("users_process", {"DEW_TEST_USERS_ARITHMETIC": "1"})}
-"""A GPU lane's processes of a file beside its own, by name: the mark of the tests one runs and the
-environment it runs under. XLA reads a process's flags once, so tests that must open under a user's flags
+VARIANTS = {"": {"DEW_TEST_USERS_ARITHMETIC": "0"}, "users": {"DEW_TEST_USERS_ARITHMETIC": "1"}}
+"""The environments of a GPU lane's arithmetic modes (pins.Selected). XLA reads a process's flags once,
+so tests that must open under a user's flags
 (no deterministic ops, JAX's own matmul precision) are a process of their own: under its word the suite's
 conftest runs the marked GPU tests and skips the others, as without it it skips the marked ones, so both
 processes select and cut a file alike and each test runs in one."""
@@ -167,21 +158,30 @@ def booked_cpus() -> int:
     return int(os.environ.get("OMP_NUM_THREADS") or 0) or max(1, len(os.sched_getaffinity(0)))
 
 
-def lane_units(python: str, tests: list[str], within: float | None = None) -> dict[str, tuple[str, str, str]]:
-    """Each process a GPU lane runs for `tests`, by its name, as its file, its group and its variant: each
-    test's own, and after it one for each of `VARIANTS` whose marked tests its file holds, as pytest collects
-    the lane's files on the CPU, once a mark. A file with none of a variant's tests starts no process for it;
-    one that holds some never goes without it (a variant no lane ran is tests that ran nowhere, silently)."""
-    files = sorted({name.partition("#")[0] for name in tests})
-    holding = {variant: ci.collected(python, mark, files, within)
-               for variant, (mark, _) in ci.VARIANTS.items()}
+def lane_units(python: str, tests: list[str], within: float | None = None,
+               network: bool = False) -> dict[str, tuple[str, str, str]]:
+    """Collect the lane once on the CPU. Apply the same GPU pins and recorded cut as the run, then
+    start only the processes with tests in that part. A failed or empty collection still needs the
+    lane's own process to report it."""
+    files = sorted({ci.grading.owning(name.partition("#")[0]) for name in tests})
+    _, marks = ci.invocation.selected(list(ci.invocation.SELECTION), network)
+    selected = ci.collection.selected(python, marks, files, within, tolerant=True,
+                                      tier_gpu=os.environ.get(ci.TIER_GPU), network=network)
+    reading = ci.run_keys.Reading()
     units = {}
     for name in tests:
         file, _, group = name.partition("#")
-        units[name] = (file, group, "")
-        # A test node's (`file::test`) collection counts under its file.
-        units |= {f"{file}#{ci.varied(group, variant)}": (file, group, variant)
-                  for variant, files_ in holding.items() if ci.grading.owning(file) in files_}
+        owner = ci.grading.owning(file)
+        modes = {node: "" if mode == "lane" else mode
+                 for mode, nodes in selected.nodes.get(owner, {}).items()
+                 for node in nodes if ci.grading.holds(file, node)}
+        nodes = sorted(modes)
+        if group and nodes:
+            index, count = map(int, group.split("/"))
+            nodes = ci.session.kept(nodes, reading.cut(owner, count))[index - 1]
+        for variant in sorted({modes[node] for node in nodes} or {""}):
+            key = f"{file}#{ci.varied(group, variant)}" if variant else name
+            units[key] = (file, group, variant)
     return units
 
 
@@ -234,16 +234,16 @@ def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, de
     threads, wire = str(max(1, ci.booked_cpus() // processes)), ci.tier_wire()
 
     def prepared(name: str, verdict: Path) -> int:
-        """Run `name` within the remaining prepare time, reserving its grace period, time for the group to
-        finish and the reader's final ten seconds. Report an unstarted row if no time remains."""
+        """Run `name` within the remaining prepare time, reserving its grace and group shutdown.
+        Report an unstarted row if no time remains."""
         file, group, variant = units[name]
-        if (mine := left() - ci.session.GRACE - ci.SETTLE - 10.0) <= 0:
+        if (mine := left() - ci.session.GRACE - ci.SETTLE) <= 0:
             why = "not prepared: its lane's prepare had no time left for it"
             ci.running.write_verdict(verdict, [ci.stale_row(python, file, ci.varied(group, variant), why)])
             return 0
         return ci.tested(python, [file], group, verdict, mine, "off", ci.session.GRACE, "",
                          {"JAX_PLATFORMS": "cpu", wire.PREPARE: "1", "OMP_NUM_THREADS": threads,
-                          **(ci.VARIANTS[variant][1] if variant else {}), wire.UNIT: name},
+                          **ci.VARIANTS[variant], wire.UNIT: name},
                          recorded=False, variant=variant)
 
     with concurrent.futures.ThreadPoolExecutor(processes) as pool:
@@ -369,7 +369,7 @@ def _run_lane_units(
                 unit_deadline = deadline if rem is None else min(deadline, rem)
                 running[pool.submit(ci.tested, python, [file], group, verdicts[fits], unit_deadline, cache,
                                     ci.session.GRACE, common,
-                                    {**environ, **(ci.VARIANTS[variant][1] if variant else {})}, None,
+                                    {**environ, **ci.VARIANTS[variant]}, None,
                                     network, variant=variant, publish_by=task_ends,
                                     held_class=held_class,
                                     on_local_verdict=lambda name=fits: on_unit_verdict(name))] = fits
@@ -432,7 +432,7 @@ def _lane_preflight(
         held = ci.run_keys.device_class(network, timeout=rem)
         if (rem := left()) is not None and rem <= 0:
             return None
-        units = ci.lane_units(python, tests, rem)
+        units = ci.lane_units(python, tests, rem, network)
     except subprocess.TimeoutExpired as error:
         print(f"gpu lane preflight timed out before starting units: {error}", file=sys.stderr)
         return None

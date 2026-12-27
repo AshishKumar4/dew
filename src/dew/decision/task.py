@@ -29,7 +29,7 @@ from dew._files import write_atomically
 from dew._records import JSON, json_value, record
 from dew.batch import Batch, Variables, part, thaw
 from dew.checkpoints import Checkpoints
-from dew.data.dataset import DataPartition, Reader
+from dew.data.dataset import DataPartition, Reader, closed
 from dew.data.mixing import CorpusCounts
 from dew.data.pipeline import Pack, Refused, Rejected, cut_counts, cut_unit
 from dew.data.text import Tokenizer
@@ -1578,17 +1578,25 @@ class Decide(SavedRunTask, InItsForm):
 
         return DecisionObjective(self, temperatures=self.calibration.temperatures)
 
+    def calibration_programs(self, reader: Reader) -> None:
+        """Collect the same logits as calibration, on its reader's full padded batch shape."""
+        from dew.distributed.batches import split_fields
+
+        source = reader(DataPartition())
+        try:
+            batch = next(source, None)
+            if batch is not None:
+                inputs = jax.eval_shape(self._scoring._laid_out, split_fields(batch)[0])
+                self._forward(self.variables, inputs)
+        finally:
+            closed(source)
+
     def _scored(self, reader: Reader) -> list[Scored]:
         """Each answered question of `reader`'s rows, with its raw logits and its
         gold distribution in the order the row shows its options."""
         scored = []
-        # The rows a window of the scoring objective's batches holds, as its reader packs them (`bounds`).
-        segments = self._scoring.bounds.segments
         for batch in reader(DataPartition()):
-            inputs = laid_out(batch, segments, spans_in_context=self.layout.spans_in_context,
-                              whole_blocks=whole_blocks_of(self.layout),
-                              attention=self.layout.attention, fork_depth=fork_depth(self.layout),
-                              joint_forks=joint(self.layout))
+            inputs = self._scoring._laid_out(batch)
             logits = np.asarray(self._forward(self.variables, inputs)[0])
             answered = (np.asarray(batch["scored"])
                         & (np.asarray(Objective.row_weights(batch, len(logits))) > 0)[:, None])

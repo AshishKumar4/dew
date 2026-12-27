@@ -856,6 +856,9 @@ class _Fleet(_JSONEngine):
         body = json.loads(raw) if raw else None
         self.calls.append((self.path, body, self.headers.get("X-Session-Id")))
         state = self.state
+        if state.get("generation_only") and self.path != "/inference/v1/generate":
+            self.answer(404, {})
+            return
         if self.path == "/update_weight_version":
             state["version"] = int(body["new_version"])
             answer = {"success": True}
@@ -905,6 +908,32 @@ def fleet():
         for listener in listeners:
             listener.shutdown()
             listener.server_close()
+
+
+def test_a_generation_only_replica_names_the_launch_weights_only_until_the_first_push(fleet):
+    """A token service without RL control routes starts at vLLM's default
+    stamp. A load at that same trainer version still ends the launch.
+    """
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling import Sampling
+
+    engine = fleet[0]
+    engine.state["passes"] = 1
+    engine.state["generation_only"] = True
+    server = VLLMGenerateServer(engine.url, Sampling(top_k=2, eos_token_ids=(2,)),
+                                lambda variables, version: None, version=7)
+    try:
+        server.launched()
+        assert server.submit((1, 3), 2, key=1).result(timeout=30).version == 7
+        server.load({}, 7)
+        for stale in ("default", 8):
+            engine.state["version"] = stale
+            with pytest.raises(ValueError):
+                server.submit((1, 3), 2, key=2).result(timeout=30)
+        engine.state["version"] = 7
+        assert server.submit((1, 3), 2, key=3).result(timeout=30).version == 7
+    finally:
+        server.close()
 
 
 def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_sleeps_between_rollouts(fleet):
@@ -991,7 +1020,9 @@ def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
                                 lambda _variables, _version: None, version=0, loop_passes=True)
     source = Served({str(task): varying(task) for task in range(3)})
     acquisition = Asynchronous(source, server, objective, width=16, rows=2, ahead=1)
-    scheduler = RolloutScheduler(acquisition, groups=2, scorer=objective)
+    completed = {}
+    scheduler = RolloutScheduler(acquisition, groups=2, scorer=objective,
+                                 on_group_complete=lambda task, _, depth: completed.update({task.id: depth}))
     state = trainer_of(objective).initial_state()
     loader = Loader(train=replayed(lambda _: ({"task_id": np.array([i])} for i in range(3))),
                     val=None, records=None, batch=1)
@@ -1020,6 +1051,7 @@ def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
         fixed = scheduler(state, third, jax.random.key(2), objective=variant)
         assert LOOP_PASSES not in fixed
         assert all((engine.state["passes"], engine.state["version"]) == (2, 0) for engine in fleet)
+        assert completed == {"0": 2, "1": 3, "2": 2}
     finally:
         scheduler.close()
         server.close()

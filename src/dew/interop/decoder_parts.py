@@ -27,6 +27,7 @@ from flax.traverse_util import flatten_dict
 from dew import _records
 from dew._model_types import SANDWICH_NORMS
 from dew.batch import unboxed
+from dew.interop import drawn
 from dew.interop.codecs import CODEC_FIELDS
 from dew.interop.config_records import HF_METADATA, NativeFields, native_fields
 from dew.interop.layouts import (
@@ -55,9 +56,8 @@ from dew.nn.backbones.decoder_block import Mixture, layer_scalar_mode
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.hyper_connections import HyperConnections
 from dew.nn.mixers import AttentionMixer, MixerBase
-from dew.nn.protocols import prediction_depths
 from dew.nn.rope import RopeScaling, YarnScaling
-from dew.nn.sharding import boxed_axes, drawn_axes
+from dew.nn.sharding import boxed_axes
 from dew.registry import from_record, to_record
 
 if TYPE_CHECKING:
@@ -2465,14 +2465,16 @@ def check_decoder_tree(variables: Mapping[str, object],
     """`check_tree` against a decoder or its media wrapper, whose `init` reads one row of token ids
     (a wrapper's conditioners then build the smallest media their towers take), and the axes that one
     draw declares each parameter in (`decoder_axes`'s table, without a second trace)."""
-    return boxed_axes(check_tree(variables, model, np.zeros((1, 2 + prediction_depths(model)), np.int32)))
+    boxed = drawn.boxed(model, tokens=2)
+    check_tree(variables, boxed)
+    return boxed_axes(boxed)
 
 
 def decoder_axes(model) -> dict[tuple[str, ...], tuple[str | None, ...]]:
     """The axes a decoder or its media wrapper draws each parameter in, read off its init traced for
     shapes alone over one row of token ids (`boxed_axes`): the table a loaded tree of it is placed by,
     as a run's objective holds its own (`Objective.parameter_axes`)."""
-    return drawn_axes(model.init, jax.ShapeDtypeStruct((1, 2 + prediction_depths(model)), np.int32))
+    return boxed_axes(drawn.boxed(model, tokens=2))
 
 
 def _at_path(node: Mapping[str, object] | None, path: Sequence[str]) -> Mapping[str, object] | None:

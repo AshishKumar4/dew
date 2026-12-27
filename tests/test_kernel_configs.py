@@ -78,6 +78,61 @@ def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_bl
     assert not (errors := failures(found)), "\n".join(errors)
 
 
+@pytest.mark.parametrize("target", TRITON_TARGETS)
+def test_triton_attention_trains_wide_heads_within_each_gpus_block(target):
+    """Compile the public attention call with its pullback at both mma.sync scratch budgets."""
+    import attention_kernels_matrix as matrix
+
+    def training(width, dtype, heads, mask):
+        case = dict(zip(matrix.AXES["attention_kernels"],
+                        (target, "triton", width, heads, mask, dtype), strict=True))
+        return matrix._step(case, "triton"), matrix._spec(case)
+
+    cases = [support.KernelCase("causal fp32", lambda: training("256", "float32", "mha", "causal")),
+             support.KernelCase("grouped bf16", lambda: training("256", "bfloat16", "gqa-8-2", "full")),
+             support.KernelCase("grouped fp32", lambda: training("128", "float32", "gqa-8-2", "full"))]
+    found = compile_kernels(cases, target)
+    assert not failures(found), found
+    for record in found:
+        kernels = record["resources"]
+        assert len(kernels) >= 2 and all(frame == 0 for _, frame in kernels.values()), record
+
+
+def test_a_vmapped_triton_pullback_reuses_the_vendors_tuning_for_shared_keys():
+    """Only the query and values vary across this outer batch. The VJP still sees batched saved keys."""
+    import tokamax
+
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.kernels.tuning import Timings
+
+    def vendor(q, k, v):
+        return tokamax.dot_product_attention(q * q.shape[-1] ** -0.5, k, v, scale=1.,
+                                             is_causal=True, implementation="triton")
+
+    def step(run):
+        return lambda q, k, v: jax.vjp(run, q, k, v)[1](q)
+
+    def broadcast(run):
+        return jax.vmap(step(run), in_axes=(0, None, 0))
+
+    def shape(*dimensions):
+        return jax.ShapeDtypeStruct(dimensions, jnp.bfloat16)
+
+    q, k = shape(1, 128, 4, 64), shape(1, 128, 2, 64)
+    batch = shape(2, *q.shape), k, shape(2, *k.shape)
+    # Tokamax traces the unmapped call to establish the result shape before its batching rule.
+    calls = (lowered_for(step(vendor), (q, k, k), "sm80"),
+             lowered_for(broadcast(vendor), batch, "sm80"))
+    timing = tokamax.BenchmarkData(1., 1., (1.,), {})
+    picks = tuple((bound, Timings({bound.heuristics_config: timing}))
+                  for call in calls for bound in tokamax.autotuning.get_bound_args(call))
+    device, = generation.compile_only_gpus("sm80")
+    read = functools.partial(scaled_dot_product_attention, causal=True, implementation="triton")
+    with (tokamax.AutotuningResult(device.device_kind, picks),
+          tokamax.config.autotuning_cache_miss_fallback("error")):
+        lowered_for(broadcast(read), batch, "sm80").compile()
+
+
 @pytest.mark.parametrize("case_index", [0, 1], ids=["kda", "kda-keys-256"])
 @pytest.mark.parametrize("target", TRITON_TARGETS)
 def test_kimi_delta_attentions_kernels_compile_on_tritons_compiler_within_each_gpus_block(target, case_index):

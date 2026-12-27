@@ -907,7 +907,8 @@ def _vllm_set_loop_passes(engines: Sequence[str], passes: int, timeout: float) -
     _refused(-1, engines, _on_every(engines, switch))
 
 
-def _authoritative_version(spans: object, tokens: int, expected: int, *, required: bool) -> int:
+def _authoritative_version(spans: object, tokens: int, expected: int, *, required: bool,
+                           unstamped: bool) -> int:
     """The one weight version vLLM says drew a draw of `tokens` ids (`weight_versions`: spans covering
     `[0, tokens)` in order, each naming the version that drew it), refused where the spans leave an id
     uncovered, overlap, name two versions or another than the `expected` one the draw was sent under (where
@@ -936,6 +937,10 @@ def _authoritative_version(spans: object, tokens: int, expected: int, *, require
     if len(named) != 1:
         raise ValueError(f"one draw drawn by several weight versions: {spans!r}")
     (version,) = named
+    # EngineCore starts at "default". It can name the declared launch
+    # checkpoint only until a first publication, even at the same version.
+    if unstamped and version == "default":
+        return expected
     try:
         drawn = int(version)
     except ValueError as error:
@@ -1667,7 +1672,11 @@ class VLLMGenerateServer(_RequestServer):
     (`/set_loop_passes`), and each draw's answer must state the count it ran.
     With `require_version`, each draw's answer must state the one weight
     version that drew it (`weight_versions`), the one it was sent under;
-    a stated one is checked wherever given. With `colocated_sleep`, its
+    a stated one is checked wherever given. A token-only service needs no
+    dev routes. Its initial `default` spans name the launch checkpoint until
+    the first push. Version stamping, pass switching, explicit controls and
+    replica weight pushes use vLLM's RL routes (VLLM_SERVER_DEV_MODE=1).
+    With `colocated_sleep`, its
     replicas sleep at `sleep_level` once a rollout's draws are admitted
     (`after_rollout`), freeing their GPUs to the training step beside them,
     and wake as the next weights are pushed, their weights before the push
@@ -1698,10 +1707,12 @@ class VLLMGenerateServer(_RequestServer):
         self._routing = routing
         self._timeout = timeout
         self._require_version = require_version
-        control = tuple(control_engines) or (weights.engines if isinstance(weights, _Replicas) else roots)
-        self._control = tuple(root.rstrip("/") for root in control)
+        replicas = tuple(control_engines) or (weights.engines if isinstance(weights, _Replicas) else ())
+        self._control = tuple(root.rstrip("/") for root in (replicas or roots))
         self._launch_agreed = False
-        if version >= 0:
+        controlled = replicas or require_version or loop_passes or colocated_sleep
+        self._unstamped = version >= 0 and not controlled
+        if version >= 0 and controlled:
             self._launch = functools.partial(_stamp_versions, self._control, version, timeout)
         self._colocated_sleep, self._sleep_level = colocated_sleep, sleep_level
         self._sleeping = False
@@ -1765,6 +1776,7 @@ class VLLMGenerateServer(_RequestServer):
             agreed("vllm wake weights", lambda: _vllm_wake(self._control, ("weights",), self._timeout)
                    if jax.process_index() == 0 else None)
         super()._publish(variables, version)
+        self._unstamped = False
         if self._sleeping:
             agreed("vllm wake cache", lambda: _vllm_wake(self._control, ("kv_cache",), self._timeout)
                    if jax.process_index() == 0 else None)
@@ -1812,7 +1824,7 @@ class VLLMGenerateServer(_RequestServer):
         tokens = tuple(int(token) for token in choice["token_ids"])
         probabilities = _sampled_log_probs(tokens, choice["logprobs"]["content"])
         drawn_by = _authoritative_version(choice.get("weight_versions"), len(tokens), version,
-                                          required=self._require_version)
+                                          required=self._require_version, unstamped=self._unstamped)
         passes = _authoritative_passes(choice, request.passes)
         # vLLM defines sampling_mask in entrypoints/scale_out/token_in_token_out (at 1c0eee9).
         mask = choice.get("sampling_mask")

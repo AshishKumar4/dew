@@ -115,10 +115,20 @@ mkdir {tmp_path}/other && tar xzf {tmp_path}/b.tgz -C {tmp_path}/other && mv -T 
 """)
     (bin_ / "curl").chmod(0o755)
     environ["NVGPU_LEAN_CACHE"] = str(cache)
-    ran = subprocess.run(["bash", str(script), "sh", "-c", "echo $FROM_ACCEL $FROM_ENV"],
-                         env=environ, capture_output=True, text=True, check=False)
-    assert ran.returncode == 0, ran.stderr
-    assert ran.stdout.split() == ["first", "first"]
+    # The emulator can see the whole host. The job's reservation and its own smaller memory
+    # budget must both reach the launched command, including through the deadline supervisor.
+    reservation = 36 << 30
+    environ["ARMADA_MEMORY_BYTES"] = str(reservation)
+    for requested in (None, 12 << 30, 48 << 30):
+        if requested is None:
+            environ.pop("NVGPU_LEAN_MEMORY_BYTES", None)
+        else:
+            environ["NVGPU_LEAN_MEMORY_BYTES"] = str(requested)
+        ran = subprocess.run(["bash", str(script), "sh", "-c",
+                              "echo $FROM_ACCEL $FROM_ENV $NVGPU_LEAN_MEMORY_BYTES", "--task-deadline=30"],
+                             env=environ, capture_output=True, text=True, check=False)
+        assert ran.returncode == 0, ran.stderr
+        assert ran.stdout.split() == ["first", "first", str(min(requested or reservation, reservation))]
     assert sorted(path.name for path in cache.iterdir() if "bundle" in path.name) == [published.name]
     # A bootstrap download that stalls past `--task-deadline` tears down its whole child process group
     # through `tools/armada/child_groups.py`, removes staging, and hands off `DEW_TASK_DEADLINE_AT=0` (19208).
