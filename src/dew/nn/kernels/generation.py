@@ -28,7 +28,6 @@ from dew import _keys
 from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
 from dew.nn.kernels.targets import (
     TARGETS,
-    Architecture,
     GpuTarget,
     architecture,
     capability,
@@ -1512,13 +1511,6 @@ def rime_capability() -> tuple[int, int] | None:
         return capability(assumed_here.generation) if assumed_here.rime else None
     platform, cc = _lowering_target(placed_device())
     return capability('sm' + cc.replace('.', '')) if _rime_lowers(platform) and cc is not None else None
-
-
-def lowering_architecture() -> Architecture | None:
-    """The instruction family a call's kernels lower for (`lowering_capability`'s generation's), whose
-    lowering's facts a kernel's count reads (`Architecture.control`); None where `lowering_capability` is."""
-    found = lowering_generation()
-    return None if found is None else architecture(found)
 
 
 def lowering_generation() -> str | None:

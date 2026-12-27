@@ -379,11 +379,6 @@ def per_share(position: bytes) -> Mapping[str, object]:
     return {} if read is None else read[1]
 
 
-OTHER_READS = (ENVELOPE, RAMPED, STEP_PHASES)
-"""The keys of the positions Dew writes of reads other than a per-share one: a global order's (`decode`), a
-ramp's over an elastic read (`ramped`) and phases' (`phased`)."""
-
-
 def reader_position(position: bytes) -> None:
     """`position`, one a Dew read wrote, read whole by its own decoder (`per_share_read`'s for another
     read's, `share_parts` for a share's own), a damaged one refused."""
@@ -395,10 +390,9 @@ def reader_position(position: bytes) -> None:
 def per_share_read(position: bytes) -> tuple[bool, Mapping[str, object]] | None:
     """A per-share read's saved `position`, its bytes parsed once: whether it is an elastic read's
     (`REPLICATED`), and what it holds (its plan's record and iterator, which `share_parts` reads whole); None
-    for a position of another read Dew writes (`OTHER_READS`), read whole by its own parser, a damaged one
-    refused, which a per-share read takes for another lowering's (`dew.data.readers`). Bytes of no JSON
-    object are no position a Dew read writes, refused (row 17475's review: any other kind was taken for a
-    share's own)."""
+    for a position of another read Dew writes, read whole by its own parser, a damaged one refused, which a
+    per-share read takes for another lowering's (`dew.data.readers`). Bytes of no JSON object are no position
+    a Dew read writes, refused (row 17475's review: any other kind was taken for a share's own)."""
     try:
         stored = record(json.loads(position), "saved per-share position")
     except (UnicodeDecodeError, json.JSONDecodeError) as unread:
