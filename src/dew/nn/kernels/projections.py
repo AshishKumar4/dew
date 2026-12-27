@@ -2045,17 +2045,16 @@ _fused_bias = bind(
 
 
 def _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision) -> jax.Array | None:
-    """A batched projection's members as uniform groups (`grouped_rows`, Appendix C row 4): one grouped GEMM
-    where a launch takes any of its products, as a dense one's (DeepSeek V4's `o_a_proj`, a `DenseGeneral`
-    over its groups; spec alignment SA20261119pm F36); None where none does. One member is the dense product
-    it is, probed and run as one: the dense product's cells, not one group's (head review of 0099a4701 F3),
-    its bank of one handed on as held (row 14192)."""
-    rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
-    one = matrices.shape[0] == 1
-    probed = jax.ShapeDtypeStruct(matrices.shape[1:], matrices.dtype) if one else matrices
-    sizes = None if one else jnp.full((matrices.shape[0],), count, jnp.int32)
-    if not launched(rows, probed, out_dtype, precision):
+    """A batched projection's members as uniform groups (`grouped_rows`, Appendix C row 4): decides
+    admission purely from abstract shapes before transposing operands or allocating group counts."""
+    _, _, _, _, _, _, groups, count, depth, width, _ = _grouped_geometry(
+        lhs.shape, rhs.shape, dimension_numbers)
+    rows_type = jax.ShapeDtypeStruct((groups * count, depth), lhs.dtype)
+    probed = jax.ShapeDtypeStruct((depth, width) if groups == 1 else (groups, depth, width), rhs.dtype)
+    if not launches(rows_type, probed, out_dtype, precision, whole=not automatic_axes()):
         return None
+    rows, matrices, count, shape = grouped_rows(lhs, rhs, dimension_numbers)
+    sizes = None if groups == 1 else jnp.full((groups,), count, jnp.int32)
     return gemm(rows, matrices, sizes, out_dtype=out_dtype, precision=precision).reshape(shape)
 
 
@@ -2382,28 +2381,31 @@ def _recipe_general(lhs, rhs, dimension_numbers, recipe, out_dtype, tensor_scale
     return out.reshape(shape)
 
 
+def _grouped_geometry(lhs_shape: tuple[int, ...], rhs_shape: tuple[int, ...], dimension_numbers):
+    """Pure shape-only grouped-GEMM layout of `dot_general`, shared across admission and materialization."""
+    (contracted, against), (batched, batched_rhs) = (tuple(map(tuple, pair)) for pair in dimension_numbers)
+    free = tuple(axis for axis in range(len(lhs_shape)) if axis not in contracted + batched)
+    free_rhs = tuple(axis for axis in range(len(rhs_shape)) if axis not in against + batched_rhs)
+    groups = math.prod(lhs_shape[axis] for axis in batched)
+    count = math.prod(lhs_shape[axis] for axis in free)
+    depth, width = extents(lhs_shape, rhs_shape, dimension_numbers)
+    shape = (*(lhs_shape[axis] for axis in (*batched, *free)), *(rhs_shape[axis] for axis in free_rhs))
+    return contracted, against, batched, batched_rhs, free, free_rhs, groups, count, depth, width, shape
+
+
 def grouped_rows(lhs: jax.Array, rhs: jax.Array, dimension_numbers
                  ) -> tuple[jax.Array, jax.Array, int, tuple]:
     """A layer's product (`jax.lax.dot_general`'s `dimension_numbers`) laid out as a grouped GEMM's operands:
     its rows `[groups * count, depth]` (each batch member's free rows, `count` a member, in turn), its
     matrices `[groups, depth, width]` (a member's kernel each), or a product batching none its one matrix
-    `[depth, width]`, the rows a group, and the result's shape in `dot_general`'s order (batch, `lhs`'s free
-    axes, `rhs`'s): Appendix C row 4's batch axes as uniform groups, the one layout the recipe's and the
-    template's products read. A kernel already so laid out is its matrices as it is, no copy of it made, which
-    a scan over a model's layers then forwards from its stacked weights to the products' derivatives (row
-    14192)."""
-    (contracted, against), (batched, batched_rhs) = (tuple(map(tuple, pair)) for pair in dimension_numbers)
-    free = [axis for axis in range(lhs.ndim) if axis not in contracted + batched]
-    free_rhs = [axis for axis in range(rhs.ndim) if axis not in against + batched_rhs]
-    groups = math.prod(lhs.shape[axis] for axis in batched)
-    count = math.prod(lhs.shape[axis] for axis in free)
-    depth, width = extents(lhs.shape, rhs.shape, dimension_numbers)
+    `[depth, width]`, the rows a group, and the result's shape in `dot_general`'s order."""
+    (contracted, against, batched, batched_rhs, free, free_rhs,
+     groups, count, depth, width, shape) = _grouped_geometry(lhs.shape, rhs.shape, dimension_numbers)
     rows = jnp.transpose(lhs, (*batched, *free, *contracted)).reshape(groups * count, depth)
     order = (*batched_rhs, *against, *free_rhs)
     laid = rhs if order == tuple(range(rhs.ndim)) else jnp.transpose(rhs, order)
     held = (groups, depth, width) if batched else (depth, width)
     matrices = laid if laid.shape == held else laid.reshape(held)
-    shape = (*(lhs.shape[axis] for axis in (*batched, *free)), *(rhs.shape[axis] for axis in free_rhs))
     return rows, matrices, count, shape
 
 

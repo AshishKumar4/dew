@@ -41,20 +41,23 @@ def takes_launch(generation_name: str) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class QuantizeCase:
-    """A quantization as its selector reads it (`QUANTIZE`): the source's `dtype`, its rows (its leading
-    axes together; with `transpose`, its last but one axis, each group's) and `depth` (its last axis),
-    whether the blocks run along its rows (`transpose`), whether a launch reads it whole (`whole`), and
-    where the source is a gated activation the launch would form from a joined product (`gated`), the
-    activation and the dtype it is stored in (`gated`, None where the source is quantized as it is)."""
+    """One normalized quantization descriptor shared across admission (`QUANTIZE`/`declined`) and emission:
+    source `dtype`, logical `(rows, depth)` (the hidden width when gated), `transpose`, `whole`, optional
+    translated gated activation `prologue` (or `program_error` when untranslatable), `slices`, `accurate`,
+    `tiled`, `kept_dtype`, and `scale_group_blocks`."""
 
     dtype: np.dtype
     rows: int
     depth: int
     transpose: bool
     whole: bool
-    gated: tuple | None = None
+    prologue: str | None = None
+    program_error: str | None = None
     slices: tuple[int, ...] = ()
     accurate: bool = False
+    tiled: bool = False
+    kept_dtype: np.dtype | None = None
+    scale_group_blocks: int = 1
 
 
 def supports(format: str) -> tuple[Requirement[QuantizeCase], ...]:
@@ -89,30 +92,32 @@ def supports(format: str) -> tuple[Requirement[QuantizeCase], ...]:
 
 
 def _untranslatable(case: QuantizeCase) -> str | None:
-    """Why Rime's element programs state none of `case`'s gated activation (`gated_program`); None where they
-    state it, or where the source is quantized as it is."""
-    if case.gated is None:
-        return None
-    program = gated_program(*case.gated)
-    return None if isinstance(program, str) else str(program)
+    """Why Rime's element programs state none of `case`'s gated activation; None where they state it or
+    where the source is quantized as it is."""
+    return case.program_error
 
 
-def _quantized(x, *scale, format: str, transpose: bool, slices: tuple[int, ...] = (),
-               accurate: bool = False):
-    """A source's quantization as its launch makes it (`rime.block_quantize`), an NVFP4 one's tensor scale
-    beside it."""
-    return composites.block_quantize(x, format=format, transpose=transpose,
-                                     tensor_scale_buf=scale[0] if scale else None, slices=slices,
-                                     accurate=accurate)
+def _quantized(x, *scale, format: str, case: QuantizeCase):
+    """A source's quantization as its launch makes it (`rime.block_quantize`), sharing `case`'s full
+    normalized descriptor across admission and emission."""
+    return composites.block_quantize(
+        x, format=format, transpose=case.transpose, tiled_scales=case.tiled,
+        tensor_scale_buf=scale[0] if scale else None,
+        prologue=case.prologue, input_parts=2 if case.prologue is not None else 1,
+        kept_dtype=case.kept_dtype, scale_group_blocks=case.scale_group_blocks,
+        slices=case.slices, accurate=case.accurate)
 
 
 def declined(case: QuantizeCase, format: str, sm: str) -> str | None:
-    """Why Rime's planner on `sm` declines `format`'s quantization of `case`'s source, a `[rows, depth]`
-    source of its dtype (`composites.Launch.declined`); None where it takes it."""
+    """Why Rime's planner on `sm` declines `format`'s quantization of `case` (`composites.Launch.declined`);
+    None where it takes it."""
+    if case.program_error is not None:
+        return case.program_error
     scale = (jax.ShapeDtypeStruct((), jnp.float32),) if format == "nvfp4" else ()
+    width = case.depth * 2 if case.prologue is not None else case.depth
     return composites.launch(
-        _quantized, jax.ShapeDtypeStruct((case.rows, case.depth), case.dtype), *scale,
-        format=format, transpose=case.transpose, slices=case.slices, accurate=case.accurate).declined(sm)
+        _quantized, jax.ShapeDtypeStruct((case.rows, width), case.dtype), *scale,
+        format=format, case=case).declined(sm)
 
 
 SUPPORTS = supports("mxfp8")
@@ -133,7 +138,7 @@ def quantized(x: jax.Array, *, transpose: bool, live: jax.Array | None = None, r
     `rounded_to`, the dtype each value is first rounded to; its `tiled`, the scales in their block-scale
     tiles); None where XLA's arithmetic does. Its derivative is zero, a rounding's: the launch reads `x` past
     a gradient stop."""
-    if not launched(QUANTIZE, x, transpose=transpose):
+    if not launched(QUANTIZE, x, transpose=transpose, tiled=tiled):
         return None
     return launch(jax.lax.stop_gradient(x), transpose=transpose, live=live, rounded_to=rounded_to,
                   tiled=tiled)
@@ -145,7 +150,8 @@ def quantized_both(x: jax.Array, *, live: jax.Array | None = None, rounded_to=No
     """`x`'s MXFP8 codes and scales blocked along its last axis, then along its rows with the codes written
     transposed (`quantized`'s two orientations, each `tiled` as given), from one launch that reads `x` once,
     where the selector takes the launch for both; None where XLA's arithmetic does either."""
-    if not all(launched(QUANTIZE, x, transpose=transpose) for transpose in (False, True)):
+    if not all(launched(QUANTIZE, x, transpose=transpose, tiled=place)
+               for transpose, place in zip((False, True), tiled, strict=True)):
         return None
     codes, scales, codes_t, scales_t = rime_quantized(
         jax.lax.stop_gradient(x), format="mxfp8", dual_orientation=True, tiled_scales=tiled[0],
@@ -153,19 +159,40 @@ def quantized_both(x: jax.Array, *, live: jax.Array | None = None, rounded_to=No
     return (codes, _scaled(scales)), (codes_t, _scaled(scales_t))
 
 
-def launched(op: Op[QuantizeCase], x, *, transpose: bool, whole: bool | None = None,
-             gated: tuple | None = None, slices: tuple[int, ...] = ()) -> bool:
-    """Whether `op` (`QUANTIZE`, `nvfp4_quantize.QUANTIZE`) runs its launch on `x` (blocked along its rows
-    with `transpose`, each group's), as its selector decides (`QuantizeCase`); `whole`, whether the launch
-    reads its source whole where `x` is a spec of what it quantizes (`launched_whole` of `x` where None);
-    `gated`, where `x` is a gated activation the launch would form, the activation and its dtype."""
-    if transpose and x.ndim < 2:
-        return False
+def quantize_case(x, *, transpose: bool, whole: bool | None = None,
+                  gated: tuple | None = None, slices: tuple[int, ...] = (),
+                  tiled: bool = False, kept_dtype: np.dtype | None = None,
+                  scale_group_blocks: int = 1, source_dtype=None) -> QuantizeCase:
+    """Build one normalized `QuantizeCase` descriptor on `x`'s real logical domain."""
     rows = x.shape[-2] if transpose else math.prod(x.shape[:-1])
+    depth = x.shape[-1] if x.ndim else 0
     norm_slices = tuple(int(i) for i in slices)
     norm_slices = () if (not norm_slices or norm_slices == (0,)) else norm_slices
-    case = QuantizeCase(jnp.dtype(x.dtype), rows, x.shape[-1] if x.ndim else 0, transpose,
-                        launched_whole(x) if whole is None else whole, gated, norm_slices, setting.accurate())
+    prologue: str | None = None
+    program_error: str | None = None
+    if gated is not None:
+        activation, out_dtype = gated
+        translated = gated_program(activation, out_dtype, tuple(x.shape))
+        if isinstance(translated, str):
+            prologue = translated
+        else:
+            program_error = str(translated)
+    return QuantizeCase(
+        jnp.dtype(x.dtype if source_dtype is None else source_dtype), rows, depth, transpose,
+        launched_whole(x) if whole is None else whole, prologue, program_error, norm_slices,
+        setting.accurate(), tiled, None if kept_dtype is None else jnp.dtype(kept_dtype), scale_group_blocks)
+
+
+def launched(op: Op[QuantizeCase], x, *, transpose: bool, whole: bool | None = None,
+             gated: tuple | None = None, slices: tuple[int, ...] = (),
+             tiled: bool = False, kept_dtype: np.dtype | None = None,
+             scale_group_blocks: int = 1) -> bool:
+    """Whether `op` (`QUANTIZE`, `nvfp4_quantize.QUANTIZE`) runs its launch on `x` (blocked along its rows
+    with `transpose`, each group's), as its selector decides (`QuantizeCase`)."""
+    if transpose and x.ndim < 2:
+        return False
+    case = quantize_case(x, transpose=transpose, whole=whole, gated=gated, slices=slices,
+                         tiled=tiled, kept_dtype=kept_dtype, scale_group_blocks=scale_group_blocks)
     return select(op, case).kernel == 'rime'
 
 
@@ -215,56 +242,75 @@ def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept
           scale_group_blocks: int = 1, transpose: bool = False) -> tuple[jax.Array, ...] | None:
     """The MXFP8 codes and E8M0 scales of `activation(gate, up)` of a joined product `[..., rows, 2 *
     width]` (its gate's columns, then its up's) from one launch where the quantization's selector takes the
-    activation's quantization (`QUANTIZE`, the activation's shape and dtype its case, and whether Rime's
-    element programs state it, `gated_program`), as `formats.MxFp8.gated` lays them, and where `kept` the
-    activation itself (`gated_launch`'s); None where XLA's activation does, its quantization then its own.
-    Its derivative is zero, a rounding's: the launch reads `joined` past a gradient stop."""
+    activation's quantization (`QUANTIZE`, sharing one normalized descriptor across admission and emission);
+    None where XLA's activation does, its quantization then its own."""
     width = joined.shape[-1] // 2
     hidden = jax.ShapeDtypeStruct((*joined.shape[:-1], width), jnp.dtype(out_dtype))
-    along = hidden.shape[-2] if transpose else width
-    if along % MXFP8.depth or not launched(QUANTIZE, hidden, transpose=transpose,
-                                            whole=launched_whole(joined), gated=(activation, out_dtype)):
+    if transpose and hidden.ndim < 2:
         return None
-    whole = tiled and formats.whole_scale_tiles(hidden, MXFP8.depth, transpose=transpose)
+    along = hidden.shape[-2] if transpose else width
+    if along % MXFP8.depth:
+        return None
+    whole_tiles = tiled and formats.whole_scale_tiles(hidden, MXFP8.depth, transpose=transpose)
+    case = quantize_case(
+        hidden, transpose=transpose, whole=launched_whole(joined), gated=(activation, out_dtype),
+        tiled=whole_tiles, kept_dtype=jnp.dtype(out_dtype) if kept else None,
+        scale_group_blocks=scale_group_blocks, source_dtype=joined.dtype)
+    if select(QUANTIZE, case).kernel != 'rime':
+        return None
     codes, scales, *values = gated_launch(
-        jax.lax.stop_gradient(joined), activation, out_dtype=out_dtype, tiled=whole, kept=kept,
-        scale_group_blocks=scale_group_blocks, transpose=transpose)
-    return codes, formats.laid_scales(scales, tiled, whole), *values
+        jax.lax.stop_gradient(joined), activation, out_dtype=out_dtype, tiled=whole_tiles, kept=kept,
+        scale_group_blocks=scale_group_blocks, transpose=transpose, program=case.prologue)
+    return codes, formats.laid_scales(scales, tiled, whole_tiles), *values
 
 
-@functools.lru_cache(maxsize=256)
-def gated_program(activation, out_dtype) -> str | ValueError:
-    """The gated activation's element program over the joined product's halves (`hooks.program`, its two
-    lanes the gate's and the up's in fp32, its output the activation stored in `out_dtype`), once an
-    activation and dtype; where none of Rime's states it, why (`hooks.Untranslatable`)."""
+def _gated_program_impl(activation, dtype: np.dtype, shape: tuple[int, ...]) -> str | ValueError:
     from dew._rime import hooks
-
-    dtype = jnp.dtype(out_dtype)
 
     def hidden(gate, up):
         return activation(gate.astype(dtype), up.astype(dtype)).astype(dtype)
 
     try:
-        return hooks.program(hidden, 2, (), ("rows", "columns"), jnp.float32, (dtype,)).text
+        return hooks.program(hidden, 2, (), ("rows", "columns"), jnp.float32, (dtype,),
+                             tile=shape, allow_captures=False).text
     except hooks.Untranslatable as untranslatable:
         return untranslatable
 
 
+@functools.lru_cache(maxsize=256)
+def _gated_program_cached(activation, dtype: np.dtype, shape: tuple[int, ...]) -> str | ValueError:
+    return _gated_program_impl(activation, dtype, shape)
+
+
+def gated_program(activation, out_dtype, shape: tuple[int, ...] | None = None) -> str | ValueError:
+    """The gated activation's element program over the joined product's halves (`hooks.program`, bound on
+    its real logical domain `shape` so shape-dependent activations reflect the real half-width); where none
+    of Rime's states it, why (`hooks.Untranslatable`)."""
+    from dew._rime import hooks
+
+    dtype = jnp.dtype(out_dtype)
+    domain = hooks.TILE if shape is None else tuple(int(d) for d in shape)
+    if type(activation).__hash__ is object.__hash__:
+        return _gated_program_cached(activation, dtype, domain)
+    return _gated_program_impl(activation, dtype, domain)
+
+
 def gated_launch(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept: bool = False,
-                 scale_group_blocks: int = 1, transpose: bool = False) -> tuple[jax.Array, ...]:
+                 scale_group_blocks: int = 1, transpose: bool = False,
+                 program: str | None = None) -> tuple[jax.Array, ...]:
     """`launch`'s quantization of `activation(gate, up)`, each value the activation of the joined product's
-    gate and up columns (`joined`, `[..., rows, 2 * width]`) in `out_dtype` (a gated MLP's hidden activation
-    as its layer stores it, `activations.gated_product`'s): one launch reading both halves of each row
-    (`rime.block_quantize`'s prologue, `gated_program`), the activation never stored but where `kept`.
-    Codes `[..., rows, width]`, scales `[..., rows, width / 32]` or, `tiled`, in their block-scale tiles;
-    where `kept`, the activation `[..., rows, width]` in `out_dtype` too, stored by the same launch (a gated
-    MLP's hidden activation a remat policy names, row 17029). `scale_group_blocks` 4 shares one
-    power-of-two scale across four blocks (the blockwise recipe's grouped down product's,
-    `grouped_coded`). With `transpose`, block along tokens for the down weight gradient."""
-    program = gated_program(activation, out_dtype)
-    assert isinstance(program, str), "a gated launch's activation is one of Rime's element programs (`gated`)"
+    gate and up columns (`joined`, `[..., rows, 2 * width]`) in `out_dtype`: one launch reading both halves
+    of each row (`rime.block_quantize`'s prologue, `gated_program`), the activation never stored but where
+    `kept`."""
+    resolved = (
+        gated_program(activation, out_dtype, (*joined.shape[:-1], joined.shape[-1] // 2))
+        if program is None else program
+    )
+    assert isinstance(resolved, str), (
+        "a gated launch's activation is one of Rime's element programs (`gated`)"
+    )
     codes, scales, *hidden = rime_quantized(
-        joined, format="mxfp8", transpose=transpose, tiled_scales=tiled, prologue=program, input_parts=2,
+        joined, format="mxfp8", transpose=transpose, tiled_scales=tiled, prologue=resolved, input_parts=2,
         kept_dtype=jnp.dtype(out_dtype) if kept else None, scale_group_blocks=scale_group_blocks,
         accurate=setting.accurate())
     return codes, _scaled(scales), *hidden

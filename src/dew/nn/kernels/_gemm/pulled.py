@@ -174,7 +174,8 @@ def _program(hook, sides: list[tuple[hooks.SideTile, hooks.Placing]],
     """The pullback's element program (`hooks.program`, no lanes, every operand a side); where none of
     Rime's states it, why (its selector's refusal)."""
     try:
-        return hooks.program(hook, 0, sides, ("rows", "columns"), jnp.float32, out_dtypes)
+        return hooks.program(hook, 0, sides, ("rows", "columns"), jnp.float32, out_dtypes,
+                             allow_captures=False)
     except hooks.Untranslatable as untranslatable:
         return untranslatable
 

@@ -12,7 +12,7 @@ launch where the products it feeds run block-scaled (`mx_quantize.takes_launch`)
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels import bits, generation
+from dew.nn.kernels import bits, generation, setting
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.mx_quantize import QuantizeCase, e4m3, launched, rime_quantized, supports, takes_launch
 from dew.nn.kernels.product import NVFP4
@@ -36,7 +36,7 @@ def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, 
     scale carries a derivative. The launch takes the rounded operands as constants."""
     from dew.nn.kernels.formats import live_rows
 
-    if not launched(QUANTIZE, x, transpose=transpose, slices=slices):
+    if not launched(QUANTIZE, x, transpose=transpose, slices=slices, tiled=tiled):
         return None
     tensor = (bits.nvfp4_own_scale(live_rows(x, live).astype(jnp.float32)) if tensor_scale is None
               else bits.nvfp4_given_scale(tensor_scale))
@@ -57,7 +57,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, live: jax.Array 
     block in `(codes, scales)`."""
     codes, scales = rime_quantized(
         x, format="nvfp4", transpose=transpose, tiled_scales=tiled, live=live,
-        tensor_scale_buf=tensor, slices=slices, accurate=generation.numerics().forms == "accurate")
+        tensor_scale_buf=tensor, slices=slices, accurate=setting.accurate())
     return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
 
 

@@ -414,7 +414,7 @@ def _epilogue_programs_impl(fn: Callable[[jax.Array], jax.Array], real_shape: tu
 
     def made(each: Callable) -> str:
         return hooks.program(each, 1, (), ("rows", "columns"), jnp.float32, (jnp.float32,),
-                             tile=real_shape).text
+                             tile=real_shape, allow_captures=False).text
 
     try:
         programs = (made(fn), made(slope))

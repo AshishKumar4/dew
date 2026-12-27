@@ -1011,3 +1011,59 @@ def gated_quantizations(program) -> int:
     quantizations = (eqn.params for eqn in programs.equations(program.jaxpr)
                      if eqn.params.get("name") == "rime.block_quantize")
     return sum(any(key == "prologue" for key, _, _ in params["attributes"]) for params in quantizations)
+
+
+def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
+    """A gated MXFP8 quantization binds its activation on the real logical half-width (not the [2, 3] probe),
+    shares one normalized descriptor between admission and emission, handles unhashable callables, and
+    declines captured device arrays without any device-to-host copy."""
+    from dew.nn.kernels import mx_quantize
+
+    rng = np.random.default_rng(20643)
+    joined = jnp.asarray(rng.normal(size=(256, 256)), jnp.bfloat16)
+
+    def width_scaled(gate, up):
+        return gate * up / gate.shape[-1]
+
+    class _UnhashableAct:
+        __hash__ = None
+
+        def __call__(self, gate, up):
+            return gate * up / gate.shape[-1]
+
+    def expected(x):
+        half = x.shape[-1] // 2
+        g, u = x[..., :half].astype(jnp.bfloat16), x[..., half:].astype(jnp.bfloat16)
+        return formats.MxFp8.quantized((g * u / half).astype(jnp.bfloat16))
+
+    ref = expected(joined)
+    for act in (width_scaled, _UnhashableAct()):
+        with (generation.assumed("sm100"), generation.chosen(mx_quantize="rime"),
+              generation.routes() as routes):
+            got = jax.jit(lambda x, act=act: formats.MxFp8.gated(x, act, out_dtype=jnp.bfloat16))(joined)
+        assert [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE] == ["rime"], routes
+        np.testing.assert_array_equal(
+            np.asarray(got.decoded(jnp.float32)), np.asarray(ref.decoded(jnp.float32)))
+
+    # Distinct logical half-widths cache distinct element programs rather than sharing one fixed probe.
+    p128 = mx_quantize.gated_program(width_scaled, jnp.bfloat16, (256, 128))
+    p256 = mx_quantize.gated_program(width_scaled, jnp.bfloat16, (256, 256))
+    assert isinstance(p128, str) and isinstance(p256, str) and p128 != p256
+
+    # Captured concrete device array falls back cleanly to XLA with zero D2H copy during admission/tracing.
+    device_gain = jnp.asarray(rng.uniform(0.5, 1.5, size=(128,)), jnp.float32)
+
+    def with_gain(x):
+        return formats.MxFp8.gated(x, lambda g, u: g * u * device_gain, out_dtype=jnp.bfloat16)
+
+    with (jax.transfer_guard("disallow"), generation.assumed("sm100"),
+          generation.chosen(mx_quantize="rime"), generation.routes() as routes):
+        jax.jit(with_gain).trace(joined)
+    assert any(r.choice == generation.Choice.MX_QUANTIZE and r.kernel == "xla" for r in routes), routes
+    with generation.assumed("sm100"), generation.chosen(mx_quantize="rime"):
+        fallback = jax.jit(with_gain)(joined)
+    ref_gain = formats.MxFp8.quantized(
+        (joined[..., :128] * joined[..., 128:] * device_gain).astype(jnp.bfloat16))
+    np.testing.assert_array_equal(
+        np.asarray(fallback.decoded(jnp.float32)), np.asarray(ref_gain.decoded(jnp.float32)))
+

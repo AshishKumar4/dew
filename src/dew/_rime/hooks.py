@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 
 import jax
 import jax.extend.core as jax_core
+from jax.core import Tracer as _Tracer
 import jax.numpy as jnp
 import numpy as np
 import rime as _rime
@@ -166,21 +167,24 @@ def side_operands(sides: Sequence, axes_of: Sequence[Sequence[str | None]]) -> t
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Program:
-    """One translation of a hook. Each live side entry corresponds to one operand of the emitted program."""
+    """One translation of a hook. Each live side entry corresponds to one operand of the emitted program,
+    followed by any concrete captured arrays lifted to typed side operands."""
 
     text: str
     read: tuple[bool, ...]
+    captured: tuple[jax.Array, ...] = dataclasses.field(default=(), compare=False, hash=False)
 
     def operands(self, sides: Sequence, axes_of: Sequence[Sequence[str | None]]) -> tuple:
         """The entries the launch passes in the same order as the builder declared them."""
         entries = side_operands(sides, axes_of)
-        return tuple(side for side, live in zip(entries, self.read, strict=True) if live)
+        return (*(side for side, live in zip(entries, self.read, strict=True) if live), *self.captured)
 
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
             unsigned: Sequence[int] = (), tile: tuple[int, ...] = TILE,
-            out_spans: Sequence[int | None] | None = None) -> Program:
+            out_spans: Sequence[int | None] | None = None,
+            allow_captures: bool = True) -> Program:
     """The program and live sides of `fn` over `lanes` tiles of `tile_dtype` (each `TILE`; those
     `unsigned` names uint32, a packed operand's codes of each stream, `Packing`'s) and of each side's
     tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of one and
@@ -188,7 +192,8 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
     reads it), its outputs stored as `out_dtypes` (or summed over `out_spans` runs of columns in FP32 where
     given), the tile lying on `tile_axes` (an epilogue's `('rows', 'columns')`, a prologue's
     `('rows', 'depth')`). Its lanes traced at `tile` (`TILE`'s where unstated): a hook reading no shape of
-    its own traces one program at any tile."""
+    its own traces one program at any tile. When `allow_captures` is true, concrete captured device arrays
+    are lifted to typed side operands (`Program.captured`) without copying them to the host."""
     entries = [entry for side, axes in sides for entry in _entries(side, axes, tile_axes)]
     traced = _traced(fn, lanes, sides, tile_dtype, unsigned, tile)
     outs = traced.jaxpr.outvars
@@ -198,7 +203,7 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
     if len(spans) != len(out_dtypes):
         raise Untranslatable(f"a hook stating {len(spans)} output spans for {len(out_dtypes)} outputs")
     try:
-        return _built(traced, lanes, unsigned, entries, out_dtypes, spans)
+        return _built(traced, lanes, unsigned, entries, out_dtypes, spans, tile, allow_captures)
     except _rime.HookRefused as refused:
         # Rime's builder refuses what no element program states (`hooks::HookError`: an operation of a kind
         # it does not take, a program past its nodes or sides, a side held whole of too many entries); any
@@ -206,16 +211,36 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
         raise Untranslatable(f"a hook Rime's element programs do not state: {refused}") from refused
 
 
+def _captured_side(value: jax.Array, axes: tuple[int, ...],
+                   tile: tuple[int, ...]) -> tuple[tuple[bool, str, str], tuple[int, ...]]:
+    """Map a captured concrete array's active tile axes to its Rime side placement and shape."""
+    active = tuple(i for i, size in enumerate(value.shape) if size != 1)
+    if len(axes) != len(active):
+        raise Untranslatable(f"a captured array of {value.shape} does not match its tile axes {axes}")
+    if axes == ():
+        return (False, "-", "-"), ()
+    if len(tile) == 2 and axes == (0,) and value.shape[active[0]] == tile[0]:
+        return (False, "*", "-"), (tile[0],)
+    if len(tile) == 2 and axes == (1,) and value.shape[active[0]] == tile[1]:
+        return (False, "-", "*"), (tile[1],)
+    if (len(tile) == 2 and axes == (0, 1)
+            and (value.shape[active[0]], value.shape[active[1]]) == tile):
+        return (False, "*", "*"), tile
+    raise Untranslatable(f"a captured array of {value.shape} on axes {axes} over tile {tile}")
+
+
 def _built(traced, lanes: int, unsigned: Sequence[int],
            entries: Sequence[tuple[jax.ShapeDtypeStruct, tuple[bool, str, str]] | _Declared],
-           out_dtypes: Sequence, out_spans: tuple[int | None, ...]) -> Program:
-    """`program`'s canonical text and live-operand mask of `traced` (its lanes, then each entry of its
-    sides, `_entries`), built by Rime's builder."""
+           out_dtypes: Sequence, out_spans: tuple[int | None, ...],
+           tile: tuple[int, ...], allow_captures: bool) -> Program:
+    """`program`'s canonical text, live-operand mask, and lifted captured arrays of `traced` (its lanes,
+    then each entry of its sides, `_entries`), built by Rime's builder."""
     builder = _rime.HookBuilder(lanes, list(unsigned))
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
         env[var] = builder.lane(lane)
-    invar_live = iter(_side_reads(traced.jaxpr, lanes, entries))
+    invar_live_tuple, positions = _side_reads(traced.jaxpr, lanes, entries)
+    invar_live = iter(invar_live_tuple)
     invars = iter(traced.jaxpr.invars[lanes:])
     read: list[bool] = []
     for entry in entries:
@@ -229,13 +254,25 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
                     if used:
                         env[var] = builder.entry(side, at)
         else:
-            tile, place = entry
+            side_tile, place = entry
             var, used = next(invars), next(invar_live)
             read.append(used)
             if used:
-                env[var] = builder.side(tag(tile.dtype), *place)
+                env[var] = builder.side(tag(side_tile.dtype), *place)
+    captured: list[jax.Array] = []
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
-        env[var] = _constant(builder, value)
+        if var not in positions:
+            continue
+        if isinstance(value, _Tracer):
+            raise Untranslatable("a hook captures a traced array, which no element program holds")
+        if isinstance(value, jax.Array):
+            if not allow_captures:
+                raise Untranslatable("a hook captures a device array where no lifted sides pass")
+            place, target_shape = _captured_side(value, positions[var], tile)
+            env[var] = builder.side(tag(value.dtype), *place)
+            captured.append(value if value.shape == target_shape else value.reshape(target_shape))
+        else:
+            env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
     for var, dtype, span in zip(traced.jaxpr.outvars, out_dtypes, out_spans, strict=True):
         output_value = _read(builder, env, var)
@@ -245,7 +282,7 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
             builder.output_summed(output_value, int(span))
         else:
             builder.output(output_value, tag(dtype))
-    return Program(builder.finish(), tuple(read))
+    return Program(builder.finish(), tuple(read), tuple(captured))
 
 
 def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
@@ -266,7 +303,7 @@ def _side_reads(
     body,
     lanes: int,
     entries: Sequence[tuple[jax.ShapeDtypeStruct, tuple[bool, str, str]] | _Declared],
-) -> tuple[bool, ...]:
+) -> tuple[tuple[bool, ...], dict]:
     """Follow each result's row and column back to its live inputs. An element program ignores
     views, so each operand must be read at the same coordinate its launch supplies. Singleton
     axes have no coordinate and may be freely inserted or removed."""
@@ -332,17 +369,14 @@ def _side_reads(
         expected = tuple(i for i, used in enumerate(varying) if used)
         if len(positions[var]) == len(expected) and positions[var] != expected:
             raise Untranslatable("a hook moves a side across its tile")
-    return tuple(var in positions for var in body.invars[lanes:])
+    return tuple(var in positions for var in body.invars[lanes:]), positions
 
 
 def _constant(builder, value) -> int:
-    """A constant the program holds: one value, broadcast however its function laid it, a number of any
-    width (a bfloat16's or an fp8's among them, which NumPy's own types do not count) or a predicate; an
-    unsigned word's an unsigned constant (`int`)."""
-    from jax.core import Tracer
-
-    if isinstance(value, Tracer):
-        raise Untranslatable("a hook captures a traced array, which a static element program does not hold")
+    """A host literal constant the program holds: one value, broadcast however its function laid it, a
+    number of any width or a predicate; never reads a device array back to host."""
+    if isinstance(value, (_Tracer, jax.Array)):
+        raise Untranslatable("a hook captures a device or traced array, which no constant holds")
     values = np.unique(np.asarray(value))
     if values.size != 1:
         raise Untranslatable("a constant array of several values, which an element's program does not hold")
@@ -379,8 +413,11 @@ def _unsigned(dtype) -> bool:
 
 
 def _narrowed(builder, value: int, dtype) -> int:
-    """`value`, held as FP32, rounded to `dtype` where that is a narrower float (its program's `round`)."""
+    """`value` narrowed to `dtype` where narrower than 32 bits: narrow floats rounded via `round`,
+    narrow unsigned integers masked to their bit width so uint8/uint16 arithmetic wraps cleanly."""
     dtype = jnp.dtype(dtype)
+    if _unsigned(dtype) and dtype.itemsize < 4:
+        return builder.binary("band", value, builder.integer((1 << 8 * dtype.itemsize) - 1))
     if not jnp.issubdtype(dtype, jnp.floating) or dtype.itemsize >= 4:
         return value
     return builder.round(tag(dtype), value)
@@ -432,13 +469,17 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
 
 
 def _power(builder, value: int, exponent: int, dtype) -> int:
-    """`value ** exponent` as products (a reciprocal of them where negative), each rounded to `dtype` as XLA's
-    program multiplies it (`_narrowed`)."""
+    """`value ** exponent` as products (a reciprocal of them where negative), each narrowed to `dtype` as
+    XLA's program multiplies it (`_narrowed`)."""
+    unsigned = _unsigned(dtype)
     if exponent == 0:
-        return builder.constant(1.0)
+        return builder.integer(1) if unsigned else builder.constant(1.0)
+    if unsigned and exponent < 0:
+        raise Untranslatable("a negative integer power of an unsigned value")
+    op = "imul" if unsigned else "mul"
     made = value
     for _ in range(abs(exponent) - 1):
-        made = _narrowed(builder, builder.binary("mul", made, value), dtype)
+        made = _narrowed(builder, builder.binary(op, made, value), dtype)
     return builder.unary("recip", made) if exponent < 0 else made
 
 
@@ -465,8 +506,8 @@ def _converted(builder, value: int, source, target) -> int:
         return builder.binary("band", value, builder.integer((1 << 8 * target.itemsize) - 1))
     if _unsigned(source) and jnp.issubdtype(target, jnp.floating):
         return _narrowed(builder, builder.convert("to_f32", value), target)
-    if jnp.issubdtype(source, jnp.floating) and target == jnp.uint32:
-        return builder.convert("to_u32", value)
+    if jnp.issubdtype(source, jnp.floating) and _unsigned(target):
+        return _narrowed(builder, builder.convert("to_u32", value), target)
     if not (jnp.issubdtype(source, jnp.floating) and jnp.issubdtype(target, jnp.floating)):
         raise Untranslatable(f"a conversion from {source} to {target}, which no element program holds")
     if target.itemsize >= 4:

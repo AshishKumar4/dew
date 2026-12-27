@@ -33,3 +33,79 @@ def test_a_scaled_grouped_products_whole_output_epilogue_runs_on_its_sums():
         route)
 
 
+def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d2h():
+    """Uint8 side arithmetic narrows after every operation so 255 + uint8(1) wraps to 0 (matching JAX/XLA),
+    and concrete closed-over device arrays lift to typed Rime side operands without D2H copies."""
+    from dew._rime import hooks as rime_hooks
+    from dew.nn.kernels.hooks import Side
+
+    rows, depth, width = 64, 64, 64
+    rng = np.random.default_rng(20644)
+    lhs = jnp.asarray(rng.normal(size=(rows, depth)), jnp.bfloat16)
+    rhs = jnp.asarray(rng.normal(size=(depth, width)), jnp.bfloat16)
+
+    # 1. Uint8 side wrap-around: add, sub, mul, bitwise not, and shift left all narrow to 8 bits.
+    sentinels = jnp.asarray(np.resize(np.array([255, 0, 1, 128, 16], np.uint8), (width,)), jnp.uint8)
+
+    def u8_epilogue(acc, mask):
+        wrapped_add = (mask + jnp.uint8(1)) == jnp.uint8(0)
+        wrapped_sub = (mask - jnp.uint8(1)) == jnp.uint8(255)
+        wrapped_mul = (mask * jnp.uint8(16)) == jnp.uint8(0)
+        wrapped_not = (~mask) == jnp.uint8(255)
+        wrapped_shl = (mask << jnp.uint8(1)) == jnp.uint8(0)
+        keep = wrapped_add | wrapped_sub | wrapped_mul | wrapped_not | wrapped_shl
+        return jnp.where(keep, acc, jnp.float32(0.0))
+
+    prog = rime_hooks.program(
+        u8_epilogue, 1, [(jax.ShapeDtypeStruct((width,), jnp.uint8), ("columns",))],
+        ("rows", "columns"), jnp.float32, (jnp.float32,), tile=(rows, width))
+    acc_probe = jnp.asarray(rng.normal(size=(rows, width)), jnp.float32)
+    (eval_u8,) = rime_hooks.apply(
+        prog.text, [acc_probe], [sentinels],
+        rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
+        cols=jnp.arange(width, dtype=jnp.int32)[None, :])
+    np.testing.assert_array_equal(np.asarray(eval_u8), np.asarray(u8_epilogue(acc_probe, sentinels)))
+
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+        got_u8 = jax.jit(lambda a, b, m: gemm.gemm(
+            a, b, epilogue=Hook(u8_epilogue, (Side(m, ("columns",)),)), out_dtype=jnp.float32,
+            precision=jax.lax.Precision.DEFAULT))(lhs, rhs, sentinels)
+    assert any(r.choice == generation.Choice.GROUPED_MATMUL and r.kernel == "rime" for r in routes), routes
+    ref_u8 = u8_epilogue(jax.lax.dot_general(
+        lhs, rhs, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32), sentinels)
+    np.testing.assert_array_equal(np.asarray(got_u8), np.asarray(ref_u8))
+
+    # 2. Closed-over concrete device arrays (vector bias + scalar gain) lift to typed side operands
+    # without copying to host under transfer_guard("disallow"), and differentiate cleanly w.r.t. (lhs, rhs).
+    closed_bias = jnp.asarray(rng.normal(size=(width,)), jnp.float32)
+    closed_gain = jnp.asarray(0.75, jnp.float32)
+
+    def closed_epilogue(acc):
+        return acc * closed_gain + closed_bias
+
+    def run_closed(a, b):
+        return gemm.gemm(a, b, epilogue=Hook(closed_epilogue), out_dtype=jnp.bfloat16,
+                         precision=jax.lax.Precision.DEFAULT)
+
+    def ref_closed(a, b):
+        acc = jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        return (acc * closed_gain + closed_bias).astype(jnp.bfloat16)
+
+    with (jax.transfer_guard("disallow"), generation.assumed("sm100"),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+        eager_closed = run_closed(lhs, rhs)
+        jax.jit(run_closed).trace(lhs, rhs)
+    assert any(r.choice == generation.Choice.GROUPED_MATMUL and r.kernel == "rime" for r in routes), routes
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="rime"):
+        got_closed = jax.jit(run_closed)(lhs, rhs)
+        grads_got = jax.jit(jax.grad(lambda a, b: run_closed(a, b).astype(jnp.float32).sum(), (0, 1)))(
+            lhs, rhs)
+    grads_ref = jax.jit(jax.grad(lambda a, b: ref_closed(a, b).astype(jnp.float32).sum(), (0, 1)))(lhs, rhs)
+    expected_closed = np.asarray(ref_closed(lhs, rhs), np.float32)
+    np.testing.assert_array_equal(np.asarray(eager_closed, np.float32), expected_closed)
+    np.testing.assert_array_equal(np.asarray(got_closed, np.float32), expected_closed)
+    for g_got, g_ref in zip(grads_got, grads_ref, strict=True):
+        np.testing.assert_array_equal(np.asarray(g_got, np.float32), np.asarray(g_ref, np.float32))
+
+
+
