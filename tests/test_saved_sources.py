@@ -702,10 +702,14 @@ def test_a_run_from_a_saved_chat_format_decision_run_loads_its_head_or_draws_a_n
 
 
 @attending("reference")
+@pytest.mark.mesh(devices=3)
 @pytest.mark.parametrize("component", ["backbone", "head"])
 def test_a_joint_head_preserves_its_ternary_projections_and_calibration(tmp_path, component):
-    """The release keeps the activation rule in either component, even without the run."""
+    """The release keeps the activation rule in either component, even without the run. A task over a live
+    state, whose three devices hold its host token table padded past the vocabulary, releases the table's
+    own rows, and that release answers alike."""
     import jax.numpy as jnp
+    import optax
     from decision_support import brief_joint_row, fitted
 
     from dew.batch import unboxed
@@ -713,9 +717,11 @@ def test_a_joint_head_preserves_its_ternary_projections_and_calibration(tmp_path
     from dew.data.text import HFTokenizer
     from dew.decision import Choice, DecisionObjective, Example, JointSchemaHead, Specials
     from dew.decision.calibration import Calibration, Temperatures
+    from dew.distributed.placement import Layout, MeshSpec
     from dew.nn.kernels.formats import TernaryWeights
     from dew.quantization import QUANTIZATION
     from dew.state import TrainState
+    from dew.training import Trainer, TrainerAdvanced
 
     fixtures = Path(__file__).parent / "fixtures" / "hf"
     tokenizer = HFTokenizer(str(fixtures / "qwen38-dense-tiny"), local_files_only=True)
@@ -725,9 +731,10 @@ def test_a_joint_head_preserves_its_ternary_projections_and_calibration(tmp_path
                     [Example("refund", question, {"team": "A"})])
     model = decoder.model.clone(emb_features=256, head_dim=64, vocab_size=tokenizer.vocab_size,
                                 max_seq_len=layout.max_len)
-    objective = DecisionObjective(
-        model, tokenizer=tokenizer, layout=layout,
+    deciding = functools.partial(
+        DecisionObjective, model, tokenizer=tokenizer, layout=layout,
         head=JointSchemaHead(256, width=16, routing_layers=1, layers=1, heads=2, feedforward=32))
+    objective = deciding()
     variables = unboxed(objective.init(jax.random.key(1)))
     params = variables["params"][component]
     if component == "backbone":
@@ -756,6 +763,21 @@ def test_a_joint_head_preserves_its_ternary_projections_and_calibration(tmp_path
     shutil.rmtree(root)
     restored = Decide.from_pretrained(release, dtype="bfloat16")
     np.testing.assert_array_equal(restored("refund", question)["team"].probabilities, expected)
+
+    trained = deciding(variables=variables)
+    hosted = Layout(min_shard=1, tolerance=1.0, host_parameters=("params/backbone/embed_tokens/embedding",))
+    placed = Trainer(trained, optax.sgd(0.1), key=3, mesh=MeshSpec(fsdp=3).build(jax.devices()[:3]),
+                     advanced=TrainerAdvanced(layout=hosted)).place()[0]
+
+    def rows(tree) -> int:
+        return tree["params"]["backbone"]["embed_tokens"]["embedding"].shape[0]
+
+    assert (rows(variables), rows(placed.variables)) == (289, 291)
+    dataclasses.replace(trained.pipeline(placed), calibration=task.calibration).save_pretrained(
+        tmp_path / "live")
+    live = Decide.from_pretrained(tmp_path / "live", dtype="bfloat16")
+    assert rows(live.variables) == 289
+    np.testing.assert_array_equal(live("refund", question)["team"].probabilities, expected)
 
 
 @pytest.mark.mesh(devices=8)

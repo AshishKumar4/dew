@@ -10,7 +10,6 @@ from typing import NamedTuple, NotRequired, Protocol
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import rime as _rime
 from jax.typing import DTypeLike
 from typing_extensions import TypedDict
@@ -393,14 +392,6 @@ class ActivationAnalysis(NamedTuple):
     epilogue: Epilogue
 
 
-def is_dynamic_capture(const) -> bool:
-    """Whether a jaxpr constant must be carried as a dynamic operand rather than inspected on host or
-    folded into a static Rime element program: tracers, JAX arrays, or non-scalar NumPy arrays."""
-    from jax._src import core
-
-    return isinstance(const, core.Tracer | jax.Array) or (isinstance(const, np.ndarray) and const.ndim > 0)
-
-
 def _epilogue_programs_impl(fn: Callable[[jax.Array], jax.Array], real_shape: tuple[int, ...]) -> Epilogue:
     from dew._rime import hooks
 
@@ -425,97 +416,37 @@ def _epilogue_programs_cached(fn: Callable[[jax.Array], jax.Array], real_shape: 
     return _epilogue_programs_impl(fn, real_shape)
 
 
-def _static_const_key(consts: tuple) -> tuple[tuple[tuple[str, object], ...] | None, str | None]:
-    key: list[tuple[str, object]] = []
-    for const in consts:
-        if isinstance(const, np.ndarray | np.generic):
-            if not (jnp.issubdtype(const.dtype, jnp.number) or const.dtype == np.bool_):
-                return None, f"activation captures a non-numeric constant of {const.dtype}"
-            key.append((jnp.dtype(const.dtype).name, const.item()))
-        elif isinstance(const, bool | int | float):
-            key.append((type(const).__name__, const))
-        else:
-            return None, f"activation captures unsupported constant of {type(const).__name__}"
-    return tuple(key), None
-
-
-def _lift_traced_activation(fn: Callable, closed, jvp_closed,
-                            primal_dyn: tuple, jvp_dyn: tuple) -> tuple[Callable, tuple]:
-    """Lift dynamic captures from `(closed, jvp_closed)` into explicit operands, routing to
-    `declared_tangent` only when the JVP rule itself captures dynamic values outside `closed.consts`."""
-    from jax._src import core
-    from jax._src.interpreters import partial_eval as pe
-
-    if not primal_dyn and not jvp_dyn:
-        return fn, ()
-    closed_ids = {id(c) for c in closed.consts}
-    extra_jvp_dyn = any(id(c) not in closed_ids for c in jvp_dyn)
-    p_jaxpr = pe.convert_constvars_jaxpr(closed.jaxpr)
-    if not extra_jvp_dyn:
-        return (lambda z, *consts: core.eval_jaxpr(p_jaxpr, (), *consts, z)[0]), tuple(closed.consts)
-    from dew.nn.derivative_kinds import KernelGlue
-    from dew.nn.derivatives import contracted, declared_tangent
-
-    j_jaxpr = pe.convert_constvars_jaxpr(jvp_closed.jaxpr)
-    n_p = len(closed.consts)
-
-    def _lifted_primal(z, *consts):
-        return core.eval_jaxpr(p_jaxpr, (), *consts[:n_p], z)[0]
-
-    def _lifted_tangent(primals, tangents):
-        z, *consts = primals
-        y_out, dy_out = core.eval_jaxpr(j_jaxpr, (), *consts[n_p:], z, tangents[0])
-        if n_p:
-            _, dc_out = jax.jvp(lambda *cs: _lifted_primal(z, *cs),
-                                tuple(consts[:n_p]), tuple(tangents[1:1 + n_p]))
-            dy_out = dy_out + dc_out
-        return y_out, dy_out
-
-    lifted = contracted("test_a_declared_derivative_holds_every_order")(
-        declared_tangent(KernelGlue(), _lifted_primal, _lifted_tangent))
-    return lifted, (*closed.consts, *jvp_closed.consts)
-
-
 def analyze_activation(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, ...],
                        dtype: DTypeLike = jnp.float32, *,
                        with_epilogue: bool = False) -> ActivationAnalysis:
-    """Analyze a norm activation once on its real `(shape, dtype)` domain: lift dynamic captures into
-    explicit operands without inspecting device array values, and (when `with_epilogue`) translate static
-    fp32 element programs."""
-    probe = jax.ShapeDtypeStruct(shape, jnp.dtype(dtype))
-    closed = jax.make_jaxpr(fn)(probe)
-    jvp_closed = jax.make_jaxpr(lambda z, dz: jax.jvp(fn, (z,), (dz,)))(probe, probe)
-    primal_dyn = tuple(c for c in closed.consts if is_dynamic_capture(c))
-    jvp_dyn = tuple(c for c in jvp_closed.consts if is_dynamic_capture(c))
-    lifted_fn, operands = _lift_traced_activation(fn, closed, jvp_closed, primal_dyn, jvp_dyn)
+    """Analyze a norm activation once on its real `(shape, dtype)` domain through the shared
+    `hooks.lift_captures` policy, and (when `with_epilogue`) translate static fp32 element programs."""
+    from dew._rime import hooks
+
+    lifted = hooks.lift_captures(fn, (jax.ShapeDtypeStruct(shape, jnp.dtype(dtype)),), with_jvp=True)
     if not with_epilogue:
-        return ActivationAnalysis(lifted_fn, operands, Epilogue(None, None))
-    if primal_dyn or jvp_dyn:
+        return ActivationAnalysis(lifted.fn, lifted.operands, Epilogue(None, None))
+    if lifted.operands:
         return ActivationAnalysis(
-            lifted_fn, operands,
+            lifted.fn, lifted.operands,
             Epilogue(None, "activation captures a dynamic, device, or non-scalar array operand, "
                            "which a static element program does not hold"))
-    const_key, refusal = _static_const_key((*closed.consts, *jvp_closed.consts))
+    const_key, refusal = hooks.static_const_key(lifted.static_consts)
     if const_key is None:
-        return ActivationAnalysis(lifted_fn, operands, Epilogue(None, refusal))
+        return ActivationAnalysis(lifted.fn, lifted.operands, Epilogue(None, refusal))
     if type(fn).__hash__ is object.__hash__:
         epilogue = _epilogue_programs_cached(fn, shape, const_key)
     else:
         epilogue = _epilogue_programs_impl(fn, shape)
-    return ActivationAnalysis(lifted_fn, operands, epilogue)
+    return ActivationAnalysis(lifted.fn, lifted.operands, epilogue)
 
 
-def epilogue_programs(fn: Callable[[jax.Array], jax.Array], *,
-                      shape: tuple[int, ...] | None = None) -> Epilogue:
+def epilogue_programs(fn: Callable[[jax.Array], jax.Array], *, shape: tuple[int, ...]) -> Epilogue:
     """A norm's elementwise activation as Rime's row norm takes it (`RowNormDesc.epilogue`): its program on
     the fp32 normalized rows and its slope's (`jax.jvp` of it, entrywise), derived on the real domain
-    `shape` (or `hooks.TILE` when omitted) without probing fabricated dimensions or inspecting device array
-    values; none, and why, where either primal or slope is none of Rime's element programs or captures a
-    traced, device, or non-scalar array operand."""
-    from dew._rime import hooks
-
-    real_shape = hooks.TILE if shape is None else shape
-    return analyze_activation(fn, real_shape, jnp.float32, with_epilogue=True).epilogue
+    `shape` without probing fabricated dimensions or inspecting device array values; none, and why, where
+    either primal or slope is none of Rime's element programs or captures a dynamic operand."""
+    return analyze_activation(fn, shape, jnp.float32, with_epilogue=True).epilogue
 
 
 def norm_rime_desc(x: _ArrayLike, scale: _ArrayLike | None, branch: _ArrayLike | None = None,

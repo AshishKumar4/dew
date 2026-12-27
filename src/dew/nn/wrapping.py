@@ -5,6 +5,7 @@ backbone with a head over its final states, two modules over one variables tree 
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Self
 
@@ -297,6 +298,11 @@ class HeadedModel:
         if not isinstance(self.backbone, CrossAttending) or self.backbone.cross_attention is None:
             return None
         return self.backbone.cross_attention.context_length
+
+    def token_parts(self, boxed: Callable[[nn.Module], Variables]) -> dict[str, Variables]:
+        """The parts that read tokens, by name, each as `boxed` draws its module (`dew.interop.drawn.boxed`):
+        the backbone; a head reads its final states."""
+        return {"backbone": boxed(self.backbone)}
 
     def table(self, variables: Variables) -> jax.Array | np.ndarray:
         """Return the backbone's head as `[V, D]` rows (`VocabularyRows`), which a head may read."""
