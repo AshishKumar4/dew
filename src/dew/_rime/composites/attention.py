@@ -1418,11 +1418,13 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
              if value is not None}
     inputs = _decode_operands(q, kv_lens, cache, spans, bias, None, None)
     count = len(inputs)
-    rows, queries, heads, _ = q.shape
 
     def launched(*operands: jax.Array) -> jax.Array:
+        # Read the query inside the span. Capturing its caller's tracer prevents planner replay.
+        query = operands[0]
+        rows, queries, heads, _ = query.shape
         partials, sums = _split_kv(operands[:count], splits, split_attrs)
-        merged, _ = attention_decode_merge(partials, sums, out_dtype=q.dtype,
+        merged, _ = attention_decode_merge(partials, sums, out_dtype=query.dtype,
                                            sinks=operands[count] if len(operands) > count else None,
                                            accurate=accurate,
                                            uses_pdl=uses_pdl)
