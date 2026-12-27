@@ -835,7 +835,8 @@ class Trainer(Generic[Loss, Effects]):
         _restoring.reset_objective(self)
         with selecting(self.checkpoints):
             start = self._started()
-            state, shardings, position = self._placed(start, positioned=True)
+            with self._taking():
+                state, shardings, position = self._placed(start, positioned=True)
             checkpoints, resume = self.checkpoints, start.resume
             training = None if checkpoints is None or resume is None else checkpoints.training(resume)
         # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
@@ -934,8 +935,7 @@ class Trainer(Generic[Loss, Effects]):
         `positioned`, the data position a resume continues from; `fit` reads that alone, before it
         places the state (`Checkpoints.position`), and restores the state alone. A run handed a step
         compiled ahead builds it with the programs compiled with the step (`_taking`)."""
-        with self._taking():
-            state, shardings, position = self._placing(start, positioned=positioned)
+        state, shardings, position = self._placing(start, positioned=positioned)
         return self._configured(state), shardings, position
 
     def _configured(self, state: TrainState) -> TrainState:
@@ -1298,7 +1298,6 @@ class Trainer(Generic[Loss, Effects]):
             # A display of this fit's own: one before it may have run other steps.
             self._display = TrainingDisplay()
             profile, profiler = self.profile, owned_capture(self.profile)
-            ahead = self._compiler.ahead
             # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
             # (`dew._cleanup.exited`).
             def closing(primary: BaseException | None) -> None:
@@ -1316,29 +1315,24 @@ class Trainer(Generic[Loss, Effects]):
                 if primary is None and error is not None:
                     raise error
 
-            with exited(closing):
-                # A run handed a step compiled ahead runs every program compiled with it as compiled
-                # (`_taking`).
-                with self._taking(), streaming.noting(self):
-                    trained = self._training_loop(plan, run, profiler, profile, scope, state)
-                # The state a checkpoint would hold: the step rebuilds its narrow copies.
-                trained = dataclasses.replace(trained, compute=None)
-                # Whether this fit trained or found the run complete, inside the lifecycle, so a selection
-                # that fails is the run's outcome.
-                if plan.restore_best and run.preempted is None:
-                    trained = self._best_model(trained, run)
-        if run.preempted is not None:
-            raise Preempted(run.preempted)
-        # One stage's scan holds its runs stacked for its step alone: the state a run returns holds them on
-        # their stored layers, as every reader by layer name reads them, at no device's cost but the copy.
-        with contextlib.nullcontext() if ahead is None else ahead.taking():
-            returned = trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
-            # The state the fit returns draws on as its run drew, whichever copy of it this is (row 17806).
-            if self.phase_passes.sampled is not None:
-                self._pass_draws.bind(returned, run.passes_words)
-            if after is not None:
-                after(returned)
-        return returned
+            # One inventory from placement through return. Checkpoint saves and
+            # the final stored state can use the same unstack executables.
+            with self._taking():
+                with exited(closing):
+                    with streaming.noting(self):
+                        trained = self._training_loop(plan, run, profiler, profile, scope, state)
+                    trained = dataclasses.replace(trained, compute=None)
+                    if plan.restore_best and run.preempted is None:
+                        trained = self._best_model(trained, run)
+                if run.preempted is not None:
+                    raise Preempted(run.preempted)
+                returned = (trained if self._staging.stages > 1 else
+                            self._staging.stored(trained, consumed=True))
+                if self.phase_passes.sampled is not None:
+                    self._pass_draws.bind(returned, run.passes_words)
+                if after is not None:
+                    after(returned)
+                return returned
 
     def _fit_plan(
         self,
