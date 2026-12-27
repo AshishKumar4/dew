@@ -6,7 +6,6 @@ import inspect
 import os
 import secrets
 import stat
-import subprocess
 import sys
 from pathlib import Path
 
@@ -309,10 +308,10 @@ def test_a_lock_that_is_no_regular_file_is_refused_without_waiting(tmp_path):
 
 def test_dews_file_locks_hold_across_processes_and_tree_removal_stays_inside_its_tree(tmp_path):
     """Dew's locks (`dew._files.locked`, `Unlocking`, retention's pins) and its removal of a discarded tree,
-    proved across processes by tools/locking_proof.py: pins share, an exclusive lock refuses both kinds at once and frees on its holder's close, a waited lock comes
-    only after its holder's release, a release's publication lock excludes another process's and concurrent
-    publishers leave one's release whole, records written under the lock stay whole, and a link out of a
-    removed tree keeps its target's file."""
+    proved across processes by tools/locking_proof.py: pins share, an exclusive lock refuses both kinds at
+    once and frees on its holder's close, a waited lock comes only after its holder's release, a release's
+    publication lock excludes another process's and concurrent publishers leave one's release whole, records
+    written under the lock stay whole, and a link out of a removed tree keeps its target's file."""
     from tool_support import load
 
     # Each step raises where it does not hold.

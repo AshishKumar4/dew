@@ -276,9 +276,9 @@ def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None],
 @contextlib.contextmanager
 def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float], None]]:
     """A wait of a run's last save for room (`waited`): what process 0 calls with the seconds to wait, which
-    ends early once the room its directory states grows past what it held when the wait began, on SIGUSR1,
-    or on Enter where the process's input is a terminal. Every process takes SIGUSR1's handler while it waits, so a signal
-    sent to any process ends no process; the main thread alone may take one, which it gives back."""
+    ends early once the room its directory states grows past what it held when the wait began, on SIGUSR1, or
+    on Enter where the process's input is a terminal. Every process takes SIGUSR1's handler while it waits, so
+    a signal sent to any process ends no process; the main thread alone may take one, which it gives back."""
     asked = threading.Event()
     main = threading.current_thread() is threading.main_thread()
     previous = signal.signal(signal.SIGUSR1, lambda number, frame: asked.set()) if main else None
