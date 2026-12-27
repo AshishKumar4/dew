@@ -36,7 +36,7 @@ def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, 
     scale carries a derivative. The launch takes the rounded operands as constants."""
     from dew.nn.kernels.formats import live_rows
 
-    if not launched(QUANTIZE, x, transpose=transpose, slices=slices):
+    if not launched(QUANTIZE, x, transpose=transpose, slices=slices, tiled=tiled):
         return None
     tensor = (bits.nvfp4_own_scale(live_rows(x, live).astype(jnp.float32)) if tensor_scale is None
               else bits.nvfp4_given_scale(tensor_scale))

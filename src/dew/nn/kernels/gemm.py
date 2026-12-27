@@ -1,5 +1,4 @@
-"""The grouped GEMM template (docs/design/kernel-templates.md): one grouped matmul with a prologue and an
-epilogue.
+"""The grouped GEMM template (docs/design/kernel-templates.md): one grouped matmul with its hooks.
 
 `gemm(lhs, rhs, group_sizes)` multiplies each group's rows of `lhs` `[rows, depth]` by its matrix of
 `rhs` `[groups, depth, width]` (or `[groups, width, depth]` with `transpose_rhs`), a dense product
@@ -13,11 +12,10 @@ rounded to `lhs`'s dtype; the epilogue's `fn(acc, *side_tiles)` each fp32 accumu
 rounding, returning one output or a tuple (`out_dtypes`). A side operand is a `hooks.Side`, its `axes`
 naming per dimension the launch axis it follows ('rows', 'depth' for the prologue's; 'rows', 'columns' for
 the epilogue's), 'groups' for one value a group, or None for a dimension of one the hook broadcasts; the
-kernels load each side tile at
-their own origins, a `groups` axis at the tile's group, handing the hook each row its group's value, and
-the hook broadcasts a vector itself (`ms[:, None]`). The epilogue applies to every row: a row past the
-routed ones sums nothing, so `gemm(..., epilogue=Hook(e))` is `e` of the plain product, and a function
-`jax.experimental.pallas.fuser` hands over keeps its value (`fused`).
+kernels load each side tile at their own origins, a `groups` axis at the tile's group, handing the hook each
+row its group's value, and the hook broadcasts a vector itself (`ms[:, None]`). The epilogue applies to
+every row: a row past the routed ones sums nothing, so `gemm(..., epilogue=Hook(e))` is `e` of the plain
+product, and a function `jax.experimental.pallas.fuser` hands over keeps its value (`fused`).
 
 Each call runs the first of the implementations that takes it, in a fixed order
 (`grouped_matmul.GROUPED`: a pair's products apart, then Rime's GEMMs wherever Rime's planner takes the
@@ -174,9 +172,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     `compute` rounds both operands before multiplication, passing tangents through unrounded.
     The input cotangent accumulates in fp32 before rounding to the input dtype.
     A traced `layer` selects matrices in place from stacked weights. Its gradient fills that layer
-    and is zero everywhere else.
-    `paired` supplies a second matrix of the same shape. Its accumulator is either a second output
-    or the second argument of `epilogue(acc, paired_acc, *sides)`.
+    and is zero everywhere else. `paired` supplies a second matrix of the same shape. Its accumulator is
+    either a second output or the second argument of `epilogue(acc, paired_acc, *sides)`.
     `gather` indexes rows of `lhs`. Row sides follow the gathered order. The reverse pass sums routes
     per token in FP32, after the prologue's rounding. `gathered` gives those routes as `[tokens, k]`.
     `scatter` permutes output rows. The pullback gathers through the same table.
@@ -219,6 +216,10 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
              'dense': group_sizes is None and layer is None}
     groups_read = not banks_shared(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
     rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
+    rows_n = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
+    before, prologue_arrays, prologue_axes, after, epilogue_arrays, epilogue_axes = hook_sides.lifted(
+        (before, prologue_arrays, prologue_axes), (after, epilogue_arrays, epilogue_axes),
+        (rows_n, lhs.shape[1], rhs.shape[-2 if transpose_rhs else -1]), read, 1 if paired is None else 2)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     # One output whose epilogue states its form (`hooks.Formed`) runs as its tuple of one, which a launch
@@ -247,10 +248,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         config = XlaConfig(transpose_rhs, precision, compute if straight else None, plain['dense'])
         lhs = lhs if gather is None else rows_gathered_wide(lhs, gather)
-        out = xla_mainloop(config, lhs if straight else lhs.astype(compute), rhs, group_sizes,
-                           before, prologue_arrays, prologue_axes, after, epilogue_arrays,
-                           epilogue_axes, dtypes, several, paired=paired, first=first,
-                           beside=beside, scatter=scatter)
+        out = xla_mainloop(config, lhs if straight else lhs.astype(compute), rhs, group_sizes, before,
+                           prologue_arrays, prologue_axes, after, epilogue_arrays, epilogue_axes, dtypes,
+                           several, paired=paired, first=first, beside=beside, scatter=scatter)
         return tuple(out[residuals:]) if residuals else out
 
     selected_value = _grouped_bound(value)
@@ -1081,8 +1081,7 @@ PACKED = selection.Kernel[PackedCase]('packed', (
 NVFP4: selection.Op[PackedCase] = selection.Op(generation.Choice.NVFP4, (
     PACKED, selection.Kernel('xla', (), generic=True, portable=True)), PackedCase.preferred)
 """Compare the admitted packed reads with decoding one bank for the ordinary product.
-A named packed route only compares packed reads. A named XLA route decodes directly.
-"""
+A named packed route only compares packed reads. A named XLA route decodes directly."""
 
 
 MXFP8_BANK: selection.Op[PackedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
