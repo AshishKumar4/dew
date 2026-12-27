@@ -365,6 +365,7 @@ def _packed_run(source: Path, directory: Path, steps: int):
 
 
 @attending("xla")
+@pytest.mark.mesh(devices=2)
 def test_a_resumed_run_over_packed_experts_trains_on_bitwise_as_an_uninterrupted_run(tmp_path):
     """A run over an MXFP4 GPT-OSS served packed: two steps, a resume and a third land where three
     uninterrupted steps do, every leaf of the state bitwise, the banks among them restored as written."""
