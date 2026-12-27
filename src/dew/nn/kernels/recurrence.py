@@ -1141,7 +1141,7 @@ def _rime_staged(hooks: Hooks, call: Step, dtype, *, last: bool, outputs: bool) 
     (`step`)."""
     from dew._rime import rows_dispatch as _rime_rows
 
-    if not _rime_rows.rime_ready() or (sm := _rime_rows.target_sm()) is None:
+    if (sm := _rime_rows.target_sm()) is None:
         return None
     form, _ = _rime_staged_form(hooks, call, dtype, sm, last=last, outputs=outputs)
     return form
@@ -1264,8 +1264,7 @@ def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
     """Whether `step` maps directly onto `rime.recurrence_step` (`rime_step_declined`)."""
     from dew._rime import rows_dispatch as _rime_rows
 
-    return (operands.value is not None and _rime_rows.rime_ready()
-            and (sm := _rime_rows.target_sm()) is not None
+    return (operands.value is not None and (sm := _rime_rows.target_sm()) is not None
             and rime_step_declined(hooks, operands.state.shape, operands.state.dtype,
                                    operands.value.dtype, sm) is None)
 
