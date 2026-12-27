@@ -541,7 +541,7 @@ def _encoded(made: _Forms) -> Callable[..., Mapping[str, object]]:
                 "report": [report.equations, list(report.admitted),
                            [list(pair) for pair in sorted(report.fired.items())],
                            list(report.limits), report.iterations, report.nodes, report.limited,
-                           value(report.before), value(report.after)]}
+                           value(report.after)]}
     return encoded
 
 
@@ -563,7 +563,7 @@ def _assembled(record: Mapping, *, decoded: stored._Decoded, value: Callable, re
             or not all(isinstance(mapped, bool) and not (mapped and output is None)
                        for mapped, output in zip(record["mapped"], region.outputs, strict=True))):
         raise ValueError("an entry whose forms' counts are not its region's")
-    equations, admitted, fired, limits, iterations, nodes, limited, before, after = record["report"]
+    equations, admitted, fired, limits, iterations, nodes, limited, after = record["report"]
     if not (all(isinstance(held, list) for held in (admitted, fired, limits))
             and all(stored.integral(number) for number in (equations, iterations, nodes, *limits))
             and len(limits) == 2 and isinstance(limited, bool)
@@ -572,11 +572,11 @@ def _assembled(record: Mapping, *, decoded: stored._Decoded, value: Callable, re
                     and stored.integral(pair[1]) for pair in fired)):
         raise ValueError("an entry whose report is not a derivation's")
     floors = tuple(map(value, record["floors"]))
-    before, after = value(before), value(after)
-    if not all(number is None or isinstance(number, numbers.Real) for number in (*floors, before, after)):
+    after = value(after)
+    if not all(number is None or isinstance(number, numbers.Real) for number in (*floors, after)):
         raise ValueError("an entry whose floors or costs are not numbers")
     report = engine.AlgebraReport(equations, tuple(admitted), dict(fired), tuple(limits), iterations, nodes,
-                                   limited, before, after, time.perf_counter() - began, reused=True)
+                                   limited, after, time.perf_counter() - began, reused=True)
 
     def parts(field: str, sides: tuple[int, ...], arity: int, optional: frozenset[int]) -> tuple:
         # Each part of a reduction's, None or `arity` terms, the ones `optional` places may be None.

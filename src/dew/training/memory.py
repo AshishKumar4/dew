@@ -1589,13 +1589,12 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
     return {"limit": min(limits, default=None), **stated}
 
 def rewrite_record(made) -> dict[str, JSON]:
-    """A region the algebra rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
-    `records.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes
-    and limits, its price before and after, its seconds, the roots its splice took, and whether an earlier
-    window of its structure derived it."""
+    """A region the algebra derived as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
+    `derivations.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes
+    and limits, the price of the forms taken, its seconds, and whether they were read from the store."""
     fired: dict[str, JSON] = dict(made.fired)
     limits: list[JSON] = list(made.limits)
     admitted: list[JSON] = list(made.admitted)
     return {"equations": made.equations, "admitted": admitted, "fired": fired, "iterations": made.iterations,
-            "nodes": made.nodes, "limits": limits, "limited": made.limited, "before": made.before,
-            "after": made.after, "seconds": made.seconds, "spliced": made.spliced, "reused": made.reused}
+            "nodes": made.nodes, "limits": limits, "limited": made.limited, "after": made.after,
+            "seconds": made.seconds, "reused": made.reused}

@@ -50,9 +50,8 @@ SATURATION = Saturation(growth=64, depth=4)
 @dataclasses.dataclass(frozen=True)
 class AlgebraReport:
     """What one region's rewrite did: the equations it read, the sets admitted and the matches each fired,
-    its limits, its iterations and nodes, whether a limit stopped it, the region's price before and after in
-    seconds, the seconds this program's rewrite of it took, the roots whose cheaper form the program took
-    (`spliced`), and whether an earlier window of its structure derived its forms (`reused`)."""
+    its limits, its iterations and nodes, whether a limit stopped it, the price of the forms taken in seconds
+    (`after`), the seconds this took, and whether the forms were read from the store (`reused`)."""
 
     equations: int
     admitted: tuple[str, ...]
@@ -61,10 +60,8 @@ class AlgebraReport:
     iterations: int
     nodes: int
     limited: bool
-    before: float | None
     after: float | None
     seconds: float
-    spliced: int = 0
     reused: bool = False
 
 
@@ -92,7 +89,6 @@ def report_from_rust(raw: SaturationReportDict, began: float, *, after: float | 
         iterations=raw["iterations"],
         nodes=raw["nodes"],
         limited=raw["limited"],
-        before=None,
         after=after,
         seconds=time.perf_counter() - began,
     )

@@ -1,4 +1,4 @@
-"""What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a window's, a
+"""What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a
 derivation's, a scan's token or chunk programs'), each stored derivation's lookup by its outcome
 (`dew.algebra.stored`), each exact extraction's solve by
 its verdict's (`dew.algebra.extract`, `verdicts`, which a session's receipt reads) and each marked
@@ -102,7 +102,7 @@ def _add(rewritten: Iterable[AlgebraReport]) -> None:
 
 
 def record_rewrite(made: AlgebraReport) -> None:
-    """Record one region's rewrite as each program traces (a window's, a derivation's)."""
+    """Record one region's rewrite as each program traces."""
     _add((made,))
 
 

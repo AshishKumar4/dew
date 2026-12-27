@@ -606,7 +606,6 @@ class Rules:
     families: tuple[RuleFamily, ...] = ()
     dev: bool = False                        # dev time alone (stable: each candidate's error measured first;
                                              # reuse: buys no speed), unless a scope enables it
-    aid: bool = False                        # only aids saturation (identities, contracted)
 
 RULES: Mapping[str, Rules]                   # every registered set, by name
 def register(rules: Rules) -> None: ...

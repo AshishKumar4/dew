@@ -116,7 +116,6 @@ class Rules:
     receipt: str
     families: tuple[RuleFamily, ...] = ()
     dev: bool = False
-    aid: bool = False
     compiled: _rime.RimeCompiledRuleset | None = None
 
     @property
@@ -132,7 +131,6 @@ class Rules:
         receipt: str,
         *,
         dev: bool = False,
-        aid: bool = False,
     ) -> Rules:
         """Compiles a runtime ruleset through Rust `rime_algebra::ast::compile_runtime_ruleset`."""
         egglog_id = f"custom_rs_{next(_CUSTOM_COUNTER)}"
@@ -145,7 +143,6 @@ class Rules:
             receipt,
             families,
             dev=dev,
-            aid=aid,
             compiled=compiled["compiled"],
         )
 
@@ -444,8 +441,7 @@ def _load_sourced_rulesets() -> dict[str, Rules]:
             )
             for fam in spec["families"]
         )
-        sourced[name] = Rules(name, rounding, spec["egglog_id"], _RECEIPTS[name], families,
-                              dev=spec["dev"], aid=spec["aid"])
+        sourced[name] = Rules(name, rounding, spec["egglog_id"], _RECEIPTS[name], families, dev=spec["dev"])
     return sourced
 
 
