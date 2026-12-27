@@ -224,13 +224,12 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     # sums a contraction (XLA's own on a CPU, row 5448).
     if call.dense:
         left, right = lhs.astype(compute), rhs.astype(compute)
-        product = functools.partial(jax.lax.dot_general, dimension_numbers=(((0,), (0,)), ((), ())),
-                                    precision=precision,
-                                    out_sharding=xla_products.ragged_placement(((lhs, 1), (rhs, 1))))
         target = (direct_dtype(left, 0, right, 0, call.out_dtype, precision, wide)
                   if direct_bf16 and call.epilogue is None else wide)
-        out = xla_products._forced_xla_product(
-            lambda a, b: accumulated(product, a, b, preferred_element_type=target), left, right)[None]
+        out = xla_products.xla_contracted_dot(
+            left, right, dimension_numbers=(((0,), (0,)), ((), ())), precision=precision,
+            preferred_element_type=target,
+            placed=xla_products.ragged_placement(((lhs, 1), (rhs, 1))))[None]
         return stored_through(call.epilogue, out, call.out_dtype, stored)
     placed = xla_products.ragged_placement((None, (lhs, 1), (rhs, 1)), group_sizes)
     summed = xla_products.contracted_rows(lhs.astype(compute), rhs.astype(compute), group_sizes,

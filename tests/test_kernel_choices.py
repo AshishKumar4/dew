@@ -463,19 +463,60 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
     assert not collective_axes(exp_compiled, exp_mesh), collective_axes(exp_compiled, exp_mesh)
 
+
+def test_explicit_tp_xla_passthrough_and_gemm_t():
+    """Explicit TP contractions (`P(None,'tp') @ P('tp',None)`, `gemm.gemm_t` on `P('tp',None)`, and
+    2D `P('fsdp','tp') @ P('tp','fsdp')`) keep local dots in `rime.xla_passthrough` and run
+    `jax.lax.psum` outside it (row 20502)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from sharded import collective_axes
+
+    from dew.nn.kernels import gemm
+    from dew.telemetry import hlo
+
+    def inner_xla_only(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
+
+    def inner_xla_grad(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return jnp.sum(gemm.gemm(a, b, out_dtype=jnp.bfloat16).astype(jnp.float32))
+
+    def inner_xla_gemm_t(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return gemm.gemm_t(a, b, None, out_dtype=jnp.bfloat16)
+
     tp_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("tp",),
                    axis_types=(AxisType.Explicit,))
     x_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
                                 sharding=NamedSharding(tp_mesh, PartitionSpec(None, "tp")))
     w_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
                                 sharding=NamedSharding(tp_mesh, PartitionSpec("tp", None)))
+    lhs_t = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16,
+                                 sharding=NamedSharding(tp_mesh, PartitionSpec("tp", None)))
     with generation.assumed("sm103"), jax.set_mesh(tp_mesh):
         tp_compiled = jax.jit(inner_xla_only).lower(x_tp, w_tp).compile()
         tp_grad_compiled = jax.jit(jax.grad(inner_xla_grad, argnums=(0, 1))).lower(x_tp, w_tp).compile()
-    for compiled in (tp_compiled, tp_grad_compiled):
+        tp_t_compiled = jax.jit(inner_xla_gemm_t).lower(lhs_t, lhs_t).compile()
+    for compiled in (tp_compiled, tp_grad_compiled, tp_t_compiled):
         (tp_mod,) = hlo.compiled_modules(compiled)
         assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(tp_mod))
-    assert collective_axes(tp_compiled, tp_mesh) == {("all-reduce", ("tp",))}
+    assert collective_axes(tp_compiled, tp_mesh) == {("all-reduce", frozenset({"tp"}))}
+    assert collective_axes(tp_t_compiled, tp_mesh) == {("all-reduce", frozenset({"tp"}))}
+
+    ft_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 4)).reshape(2, 2), ("fsdp", "tp"),
+                   axis_types=(AxisType.Explicit, AxisType.Explicit))
+    x_ft = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(ft_mesh, PartitionSpec("fsdp", "tp")))
+    w_ft = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(ft_mesh, PartitionSpec("tp", "fsdp")))
+    with generation.assumed("sm103"), jax.set_mesh(ft_mesh):
+        ft_compiled = jax.jit(inner_xla_only).lower(x_ft, w_ft).compile()
+    (ft_mod,) = hlo.compiled_modules(ft_compiled)
+    assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(ft_mod))
 
 
 def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
@@ -539,6 +580,22 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
                for op in hlo.instructions(hlo.compiled_modules(unforced_exe)[0]))
     assert not any(op.custom_call_target == "__rime$kernel"
                    for op in hlo.instructions(hlo.compiled_modules(taken_exe)[0]))
+
+    # Without ambient force, `overrides`/`option_key` preserve XLA's last-value-wins semantics when
+    # compile-time `xla_disable_hlo_passes` overrides an embedded jit pass list (no `compiled_once`
+    # collision between `"cse"` and `"rime-fusion-rewriter,cse"`).
+    with compiling_for("sm103", mesh), compiling.compiled_once():
+        emb_dot = jax.jit(
+            lambda a, b: a @ b,
+            compiler_options={options.DISABLED_PASSES: options.RIME_FUSION_PASS},
+        ).lower(x, x)
+        cse_only = compiling.xla_compiled(emb_dot, {options.DISABLED_PASSES: "cse"})
+        both_off = compiling.xla_compiled(
+            emb_dot, {options.DISABLED_PASSES: f"{options.RIME_FUSION_PASS},cse"})
+    assert any(op.custom_call_target == "__rime$kernel"
+               for op in hlo.instructions(hlo.compiled_modules(cse_only)[0]))
+    assert not any(op.custom_call_target == "__rime$kernel"
+                   for op in hlo.instructions(hlo.compiled_modules(both_off)[0]))
 
     # Row 20506: traced `eps` across `residual_rmsnorm`, `unweighted_rmsnorm`, `stream_rms_normalized`,
     # and `gated_rms_normalized` lowers and compiles cleanly on CUDA without `UnexpectedTracerError`.

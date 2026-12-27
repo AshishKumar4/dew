@@ -216,16 +216,10 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                                     weight_offset=scale_offset, after_cast=scale_after_cast,
                                     weight_first=weight_first)
 
-    traced_eps = isinstance(epsilon, jax.core.Tracer)
-
     def portable(x, branch, *rest):
         from .hyper_connections import gated_write  # the streams' module reads this one's norms
 
-        if traced_eps:
-            *rest, eps = rest
-        else:
-            eps = epsilon
-        *injected, scale = rest
+        *injected, scale, eps = rest
         stream = (x if branch is None else x + branch if not injected
                   else gated_write(x, injected[0], branch))
         return stream, _xla_rms_normalized(stream, scale, eps, dtype, scale_offset, scale_after_cast,
@@ -241,15 +235,14 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
             return x, norm_swiglu.rms_norm(x, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                            body, axes=axes, total=total, epilogue=activation,
                                            weight_first=weight_first)
-        return norm_swiglu.stream_rms_norm(x, output, scale, epsilon, dtype, scale_offset, scale_after_cast,
-                                           portable, inject=injection, axes=axes, weight_first=weight_first,
-                                           epilogue=activation)
+        return norm_swiglu.stream_rms_norm(
+            x, output, scale, epsilon, dtype, scale_offset, scale_after_cast,
+            lambda *args: portable(*args, epsilon), inject=injection, axes=axes,
+            weight_first=weight_first, epilogue=activation)
     # The weight's gradient, a reduction over every row, through the rule (a launch of its meaning,
     # `derivatives.bind`): XLA otherwise put it off to the step's end, each layer's normalized rows held to it
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027).
-    operands = (x, output, scale) if injection is None else (x, output, injection, scale)
-    if traced_eps:
-        operands = (*operands, epsilon)
+    operands = (x, output, scale, epsilon) if injection is None else (x, output, injection, scale, epsilon)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))
     return _xla_norm(implementation, call, *operands)
@@ -277,24 +270,21 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
                                               axes=axes, epilogue=activation, weight_offset=scale_offset,
                                               after_cast=scale_after_cast, weight_first=weight_first)
 
-    traced_eps = isinstance(epsilon, jax.core.Tracer)
-
-    def portable(streams, pre, scale, *extra):
-        eps = extra[0] if traced_eps else epsilon
+    def portable(streams, pre, scale, eps):
         read = collapse_by(pre, streams)
         return read, _xla_rms_normalized(read, scale, eps, dtype, scale_offset, scale_after_cast,
                                          fp32_statistics, activation, weight_first)
 
     if chosen == 'rime':
         each = norm_swiglu.collapsed_weights(streams, pre)
-        return norm_swiglu.collapsed_rms_norm(streams, each, scale, epsilon, dtype, scale_offset,
-                                              scale_after_cast, portable, axes=axes,
-                                              weight_first=weight_first, epilogue=activation)
+        return norm_swiglu.collapsed_rms_norm(
+            streams, each, scale, epsilon, dtype, scale_offset, scale_after_cast,
+            lambda streams, pre, scale: portable(streams, pre, scale, epsilon), axes=axes,
+            weight_first=weight_first, epilogue=activation)
     # The weight's gradient through the rule, as `stream_rms_normalized`'s.
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))
-    operands = (streams, pre, scale, epsilon) if traced_eps else (streams, pre, scale)
-    return _xla_norm(implementation, call, *operands)
+    return _xla_norm(implementation, call, streams, pre, scale, epsilon)
 
 
 class Injected(NamedTuple):
@@ -321,10 +311,7 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     """
     from .kernels import norm_swiglu
 
-    traced_eps = isinstance(epsilon, jax.core.Tracer)
-
-    def portable(x, gate, scale, *extra):
-        eps = extra[0] if traced_eps else epsilon
+    def portable(x, gate, scale, eps):
         wide = at_least_fp32(x.dtype)
         x = x.astype(wide)
         if form != 'gate after':
@@ -341,12 +328,12 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     chosen = norm_swiglu.gated_rms_kernel(implementation, x, gate, scale, dtype, activation, axes=axes,
                                           form=form)
     if chosen == 'rime':
-        return norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation, portable, axes=axes,
-                                          form=form)
+        return norm_swiglu.gated_rms_norm(
+            x, gate, scale, epsilon, dtype, activation,
+            lambda x, gate, scale: portable(x, gate, scale, epsilon), axes=axes, form=form)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))
-    operands = (x, gate, scale, epsilon) if traced_eps else (x, gate, scale)
-    return _xla_norm(implementation, call, *operands)
+    return _xla_norm(implementation, call, x, gate, scale, epsilon)
 
 
 @functools.partial(normalized_in_fp32, static_argnums=(3, 4, 5, 6, 7))

@@ -356,8 +356,9 @@ def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
 
     lowering = lowered._lowering
     embedded = dict(lowering._compiler_options_kvs) if isinstance(lowering, pxla.MeshComputation) else {}
-    values = kernel_options.merged(embedded, options)
-    if target_devices(lowered) is not None and (disabled := kernel_options.rime_passes_disabled()) is not None:
+    values = {**embedded, **(options or {})}
+    if (target_devices(lowered) is not None
+            and (disabled := kernel_options.rime_passes_disabled()) is not None):
         values = kernel_options.without_pass(values, disabled)
     return values
 
