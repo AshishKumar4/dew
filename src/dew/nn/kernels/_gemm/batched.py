@@ -340,8 +340,9 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
                 rhs_flat = _broadcast_rows(rhs, axis_size, rows_each, bool(rhs_b))
                 sizes_in = np.full((axis_size,), rows_each, np.int32)
                 after = _folded_sides(epilogue_arrays, epilogue_axes, tuple(epilogue_b))
-                return run_gemm_t(lhs_flat, rhs_flat, sizes_in, before_arrs, after,
-                                  dense=False, prologue=before_hook, prologue_axes=before_ax)[:, None, :, :], True
+                grad = run_gemm_t(lhs_flat, rhs_flat, sizes_in, before_arrs, after,
+                                  dense=False, prologue=before_hook, prologue_axes=before_ax)
+                return grad[:, None, :, :], True
         return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched,
                               named=required, dense=dense)
 
