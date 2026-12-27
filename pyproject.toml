@@ -29,11 +29,9 @@ dependencies = [
     # take an input whose sharding names reduced axes.
     "flax>=0.12.10.post3,<0.12.11",
     # Dew's JAX fork and its native wheels come from pypi.dewml.dev (docs/installation.md).
-    "jax>=0.12.2.post52,<0.12.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-    "jax>=0.12.2.post31,<0.12.3; sys_platform != 'linux' or (platform_machine != 'x86_64' and platform_machine != 'aarch64')",
+    "jax>=0.12.2.post52,<0.12.3",
     # Keep each machine's jaxlib and plugins on the same release as its Python package.
-    "jaxlib==0.12.2.post52; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-    "jaxlib==0.12.2.post31; sys_platform != 'linux' or (platform_machine != 'x86_64' and platform_machine != 'aarch64')",
+    "jaxlib==0.12.2.post52",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
     # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64 by Dew's package index (pypi.dewml.dev).
     "rime>=0.2.23rc8,<0.3",
@@ -82,7 +80,7 @@ dependencies = [
     "gcsfs>=2026.6.0",
     "s3fs>=2026.6.0",
     "pyarrow>=25.0.1",
-    "array-record>=0.8.3; sys_platform != 'win32'",
+    "array-record>=0.8.3",
     # dew.nn.kernels.report reads each Mosaic GPU kernel's binary from
     # the protobuf its executable serializes; grain and orbax-checkpoint already
     # depend on it.
@@ -96,11 +94,6 @@ dependencies = [
     # (pypi.dewml.dev), makes its JAX user contexts importable without its
     # autotuner and ops, which `import dew` makes first (dew._cache).
     "tokamax==0.0.15.post1",
-    # dew._files.locked on Windows: LockFileEx's shared and exclusive locks, waited for or not, through
-    # portalocker's Win32Locker, which needs pywin32 (its win32 extra); POSIX locks with fcntl.flock. A
-    # maintained library's lock rather than Dew's own ctypes binding of kernel32's; 4.4's
-    # Win32Locker takes a fresh OVERLAPPED a call and locks from the file's first byte.
-    "portalocker[win32]>=4.4; sys_platform == 'win32'",
 ]
 license = "MIT"
 # Third-party code Dew carries keeps its notice: each file translated or
@@ -138,20 +131,16 @@ dew = "dew._cli.main:main"
 # here, not through jax's own `cuda12` extra, which pins the release's plugins (jaxlib's version). They are
 # built with jaxlib from the same release on both Linux architectures. Each GPU lock resolves
 # for every machine at once, carrying each machine's pins under its markers (tools/lock_environment.sh).
-cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post52; platform_machine == 'x86_64' or (sys_platform == 'linux' and platform_machine == 'aarch64')",
-          "jax-cuda12-pjrt==0.12.2.post52; platform_machine == 'x86_64' or (sys_platform == 'linux' and platform_machine == 'aarch64')",
-          "jax-cuda12-plugin[with-cuda]==0.12.2.post31; platform_machine != 'x86_64' and (sys_platform != 'linux' or platform_machine != 'aarch64')",
-          "jax-cuda12-pjrt==0.12.2.post31; platform_machine != 'x86_64' and (sys_platform != 'linux' or platform_machine != 'aarch64')",
-          "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
-cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post52; platform_machine == 'x86_64' or (sys_platform == 'linux' and platform_machine == 'aarch64')",
-          "jax-cuda13-pjrt==0.12.2.post52; platform_machine == 'x86_64' or (sys_platform == 'linux' and platform_machine == 'aarch64')",
-          "jax-cuda13-plugin[with-cuda]==0.12.2.post31; platform_machine != 'x86_64' and (sys_platform != 'linux' or platform_machine != 'aarch64')",
-          "jax-cuda13-pjrt==0.12.2.post31; platform_machine != 'x86_64' and (sys_platform != 'linux' or platform_machine != 'aarch64')",
-          "dew-flash-attn-cu13~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post52",
+          "jax-cuda12-pjrt==0.12.2.post52",
+          "dew-flash-attn-cu12~=0.3.12"]
+cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post52",
+          "jax-cuda13-pjrt==0.12.2.post52",
+          "dew-flash-attn-cu13~=0.3.12",
           # The SASS rules' disassembler (`sass.disassembler`) on a GPU host installed from the extra
           # alone, as on one the locks build (the `ci` extra's): a host's older toolkit on the PATH, CUDA 12.8's
           # on a B300, decodes no sm_103 cubin, and leaves its kernels' rules unread.
-          "nvidia-cuda-nvdisasm==13.4.92; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
+          "nvidia-cuda-nvdisasm==13.4.92"]
 tpu = ["libtpu==0.0.53.*", "requests"]
 # dew.telemetry.profile reads XProf's native converters, the same in 2.23.1
 # and 2.23.2. xprof 2.23.2 declares setuptools<70.0.0, which torch>=2.13's
@@ -187,7 +176,7 @@ test = [
     "py-spy",
     # tools/armada/natives.py reads a process a signal ends from outside it, each OS thread's native and Python
     # frames, a thread with no Python state too, beside py-spy (train 791's review F7: no fetch of its own).
-    "pystack==1.7.2; sys_platform == 'linux'",
+    "pystack==1.7.2",
     # Property, metamorphic and fuzz tests (docs/design/testing.md), under tests/conftest.py's
     # derandomized profile.
     "hypothesis",
@@ -322,21 +311,21 @@ torchax = ["torch>=2.14,<2.15", "torchax==0.0.14.dev20260922", "accelerate>=1.15
 # cuda12 lock's, through which the plugin's XLA links a Pallas-Triton kernel as the GPU's does: without it,
 # ptxas alone assembled SwigluBackward's (4096, 4) kernel at 80 registers and an 8-byte frame where the GPUs'
 # held 124 (row 15155, FS-CERT-LINK-a100).
-kernel-compile = ["jax-cuda12-plugin==0.12.2.post52; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "jax-cuda12-pjrt==0.12.2.post52; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "nvidia-cuda-nvcc-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "nvidia-nvjitlink-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "nvidia-cuda-nvcc==13.4.92; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "libtpu==0.0.53.*; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "nvidia-cuda-runtime-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'"]
+kernel-compile = ["jax-cuda12-plugin==0.12.2.post52; platform_machine == 'x86_64'",
+                  "jax-cuda12-pjrt==0.12.2.post52; platform_machine == 'x86_64'",
+                  "nvidia-cuda-nvcc-cu12~=12.9; platform_machine == 'x86_64'",
+                  "nvidia-nvjitlink-cu12~=12.9; platform_machine == 'x86_64'",
+                  "nvidia-cuda-nvcc==13.4.92; platform_machine == 'x86_64'",
+                  "libtpu==0.0.53.*; platform_machine == 'x86_64'",
+                  "dew-flash-attn-cu12~=0.3.12; platform_machine == 'x86_64'",
+                  "nvidia-cuda-runtime-cu12~=12.9; platform_machine == 'x86_64'"]
 # The test suite's one environment: every package a test file imports, so no test skips for want
 # of one. CI's jobs, armada's (tools/armada/install.sh), and the GPU fleet's jobs install
 # it under constraints.txt, locked in locks/ (tools/lock_environment.sh).
 ci = ["dewml[test,av,tfds,metrics,inference-clients,serve,environments,vision,augment,quantization,profile,torchax,gguf,curation]",
       # The compile gate's SASS rules disassemble the cubins it reads, wherever the suite runs: a CUDA 13 wheel,
       # laid out in nvidia/cu13, which JAX takes as its CUDA root only where it holds ptxas too.
-      "nvidia-cuda-nvdisasm==13.4.92; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
+      "nvidia-cuda-nvdisasm==13.4.92"]
 # The tutorial notebooks' environment outside Colab: the extras they import and a Jupyter kernel.
 # Tutorial 01, Diffusion from scratch, draws with matplotlib, which Colab installs.
 tutorials = ["dewml[streaming,interop,notebooks]", "matplotlib"]
@@ -350,6 +339,9 @@ notebooks = ["nbclient", "nbformat", "ipykernel"]
 # it tests every head: to require a newer one, raise it there first, in a landing of its own.
 [tool.uv]
 required-version = ">=0.13.4"
+# The machines Dew, its JAX build and Rime have wheels for: a universal lock resolves for these alone.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'",
+                "sys_platform == 'linux' and platform_machine == 'aarch64'"]
 
 [tool.ruff]
 target-version = "py312"

@@ -4,20 +4,18 @@
 
 Runs Dew's own calls (`dew._files.locked`, `unlocked`, `Unlocking`, `dew.data.retention.read_pin` and
 `evictable`, `dew._files._removed`) in this process and in children of it, each step said as `LOCKPROOF <step>
-ok` and the run ending `LOCKPROOF all ok`; any step that does not hold raises, and the run exits non-zero. The
-same program is tests/test_files.py's on Linux and check-install's on Windows, where `locked` is LockFileEx's
-lock and `_removed` removes a tree by its paths:
+ok` and the run ending `LOCKPROOF all ok`; any step that does not hold raises, and the run exits non-zero
+(tests/test_files.py's):
 
 - shared: a pin another process holds is shared with this one's, and keeps evicting off until both are closed;
 - exclusive: a lock another process holds exclusively refuses this one's shared and exclusive locks at once,
-  and is free the moment its holder closes the file (`Unlocking`), Windows' eventual release on close aside;
+  and is free the moment its holder closes the file (`Unlocking`);
 - waits: a lock waited for is taken only once its holder releases it, and then at once;
 - publication: a release's publication lock, on its descriptor, refuses another process's while held, and
   publishers of one release at once leave it one publisher's whole;
-- integrity: writers that append records in pieces, each record under the exclusive lock of a separate file
-  (a Windows lock is mandatory, so the data is never the locked file), leave every record whole;
-- tree: a tree removed with a link to a folder outside it (a junction on Windows) leaves that folder's file;
-- sandbox (Windows alone): the RL sandbox refuses before any process starts.
+- integrity: writers that append records in pieces, each record under the exclusive lock of a separate file,
+  leave every record whole;
+- tree: a tree removed with a link to a folder outside it leaves that folder's file.
 """
 
 from __future__ import annotations
@@ -209,10 +207,8 @@ def publication(root: Path) -> None:
     assert len(owners) == 1, f"a release mixed publishers' files: {owners}"
     for name in parts:
         assert (release / name).read_text() == f"{next(iter(owners))}:{name.removeprefix('part')}\n" * 512
-    # Linux exchanges a release in place (renameat2); macOS and Windows have no such call, so there the other
-    # publishers are refused before anything moves (`dew._files.exchange_directories`).
     refused = sorted(path.name for path in directory.glob("refused*"))
-    assert not refused or sys.platform != "linux", refused
+    assert not refused, refused
 
 
 def integrity(root: Path) -> None:
@@ -231,7 +227,7 @@ def integrity(root: Path) -> None:
 
 
 def tree(root: Path) -> None:
-    """A tree removed with a link to a folder outside it (a junction on Windows) leaves that folder's file."""
+    """A tree removed with a link to a folder outside it leaves that folder's file."""
     from dew._files import _removed
 
     directory = root / "tree"
@@ -242,43 +238,14 @@ def tree(root: Path) -> None:
     (discarded / "inner").mkdir(parents=True)
     (discarded / "inner" / "file.txt").write_text("gone")
     link = discarded / "inner" / "outward"
-    if sys.platform == "win32":
-        import _winapi
-
-        _winapi.CreateJunction(str(outside), str(link))
-    else:
-        link.symlink_to(outside, target_is_directory=True)
+    link.symlink_to(outside, target_is_directory=True)
     _removed(discarded)
     assert not os.path.lexists(discarded), "the discarded tree was left"
     assert (outside / "keep.txt").read_text() == "kept", "a folder linked from the tree lost its file"
 
 
-def sandbox(root: Path) -> None:
-    """On Windows, which enforces neither RLIMIT_CPU/AS nor a process group the sandbox owns, the RL sandbox
-    refuses before any process starts (`dew.rl.sandbox.launched`), and dew.rl imports there."""
-    import subprocess as spawning
-
-    from dew.rl import sandbox as rl_sandbox
-
-    def started(*_: object, **__: object) -> None:
-        raise AssertionError("the sandbox started a process on Windows")
-
-    # Every process the sandbox could start goes through subprocess's Popen: one started fails the proof.
-    kept = spawning.Popen
-    spawning.Popen = started
-    try:
-        rl_sandbox.launched((sys.executable, "-c", "pass"), rl_sandbox.SandboxLimits(), str(root))
-    except NotImplementedError as refused:
-        print(f"sandbox: refused before any process started: {refused}", flush=True)
-    else:
-        raise AssertionError("the sandbox did not refuse Windows")
-    finally:
-        spawning.Popen = kept
-
-
-STEPS = (shared, exclusive, waits, publication, integrity, tree,
-         *((sandbox,) if sys.platform == "win32" else ()))
-"""Every step, in order: the sandbox's refusal on Windows alone, where it refuses."""
+STEPS = shared, exclusive, waits, publication, integrity, tree
+"""Every step, in order."""
 
 
 def proved(root: Path) -> None:

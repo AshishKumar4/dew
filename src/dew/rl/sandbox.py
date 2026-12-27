@@ -122,15 +122,8 @@ def launched(command: tuple[str, ...], limits: SandboxLimits,
     started it ended, the models review).
 
     The launcher applies RLIMIT_CPU, RLIMIT_AS and no core dumps, then execs the command with a minimal
-    environment, which carries a measured parent's coverage startup alone. Refused on Windows before
-    anything starts: Windows enforces neither those limits nor a process group the sandbox owns, and a
-    sandboxed command never runs unbounded.
+    environment, which carries a measured parent's coverage startup alone.
     """
-    if sys.platform == "win32":
-        raise NotImplementedError(
-            "the RL sandbox runs on POSIX alone: its command's CPU time and memory are bounded by "
-            "RLIMIT_CPU and RLIMIT_AS before exec, and its processes ended as a group the sandbox owns, "
-            "neither of which Windows enforces")
     launcher = str(Path(__file__).with_name("_sandbox_exec.py"))
     # A measured parent's coverage startup passes on (`_sandbox_exec.saved_coverage`); nothing else does.
     traced = {name: os.environ[name] for name in ("COVERAGE_PROCESS_CONFIG", "COVERAGE_PROCESS_START")
@@ -257,10 +250,6 @@ class SubprocessEnvironment:
     limits: SandboxLimits = SandboxLimits()
 
     def __post_init__(self) -> None:
-        if sys.platform != "linux":
-            raise NotImplementedError(
-                "SubprocessEnvironment currently requires Linux resource and parent-death limits"
-            )
         if not self.command or any(not isinstance(part, str) or not part for part in self.command):
             raise ValueError("sandbox command must be a nonempty argv tuple")
 

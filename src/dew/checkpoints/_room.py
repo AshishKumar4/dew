@@ -20,7 +20,6 @@ import errno
 import logging
 import os
 import select
-import shutil
 import signal
 import sys
 import threading
@@ -45,22 +44,15 @@ MARGIN = 64 << 20
 
 FULL = (errno.ENOSPC, errno.EDQUOT)
 
-POSIX = os.name == "posix"
-"""Whether this platform states a directory's inodes (`os.statvfs`), has SIGUSR1 and selects on a terminal's
-input (`waking`)."""
-
 
 class Room:
-    """The room a directory holds: the bytes an unprivileged writer may take (`shutil.disk_usage`'s free,
-    `statvfs`'s `f_bavail * f_frsize` on POSIX), and on POSIX the inodes it may take (`f_favail`) and the
-    inodes the filesystem has (`f_files`), 0 of both elsewhere (none stated, none short); None for a
-    directory no local filesystem holds (a bucket's). A test passes a double."""
+    """The room a directory holds, as `os.statvfs` states it: the bytes an unprivileged writer may take
+    (`f_bavail * f_frsize`), the inodes it may take (`f_favail`) and the inodes the filesystem has
+    (`f_files`); None for a directory no local filesystem holds (a bucket's). A test passes a double."""
 
     def held(self, directory: str) -> tuple[int, int, int] | None:
         if "://" in directory:
             return None
-        if not POSIX:
-            return shutil.disk_usage(directory).free, 0, 0
         stat = os.statvfs(directory)
         return stat.f_bavail * stat.f_frsize, stat.f_favail, stat.f_files
 
@@ -268,7 +260,7 @@ def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None],
                 say(f"The run's last checkpoint, step {step}, finds {checkpoints.directory} full "
                     f"({_free(checkpoints)} bytes free of the {checkpoints._writing} it writes): tried again "
                     f"in {min(delay, left):.0f} s"
-                    + (f", at once on SIGUSR1 (kill -USR1 {os.getpid()}) or Enter" if POSIX else ""))
+                    f", at once on SIGUSR1 (kill -USR1 {os.getpid()}) or Enter")
                 waiting(min(delay, left))
             # Every process meets process 0 here, past its wait, before Orbax's save meets them at barriers
             # of a shorter patience than a wait's.
@@ -285,13 +277,12 @@ def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None],
 def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float], None]]:
     """A wait of a run's last save for room (`waited`): what process 0 calls with the seconds to wait, which
     ends early once the room its directory states grows past what it held when the wait began, on SIGUSR1,
-    or on Enter where the process's input is a terminal, both on POSIX (`POSIX`: no other platform has the
-    signal, nor selects on its input). Every process takes SIGUSR1's handler while it waits, so a signal
+    or on Enter where the process's input is a terminal. Every process takes SIGUSR1's handler while it waits, so a signal
     sent to any process ends no process; the main thread alone may take one, which it gives back."""
     asked = threading.Event()
-    main = POSIX and threading.current_thread() is threading.main_thread()
+    main = threading.current_thread() is threading.main_thread()
     previous = signal.signal(signal.SIGUSR1, lambda number, frame: asked.set()) if main else None
-    terminal = POSIX and sys.stdin is not None and sys.stdin.isatty()
+    terminal = sys.stdin is not None and sys.stdin.isatty()
 
     def wait(seconds: float) -> None:
         held = _bytes(checkpoints)
