@@ -4,10 +4,14 @@ hands itself here as `ci`: the names ci.py's code shares are read through it, so
 replaced for every caller."""
 
 import dataclasses
+import fcntl
 import hashlib
+import io
 import json
 import os
+import queue
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -376,22 +380,53 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     return status, output, expired, dump, None if left else closed, wrote
 
 
+def _pipe_output(pipe: io.FileIO, finished: int, output: bytearray, console: queue.SimpleQueue[bytes]) -> None:
+    """Keep the pipe independent of console backpressure and of a descendant holding its writer.
+
+    Closing the finish pipe requests a final snapshot. One nonblocking read of the pipe's capacity
+    covers every byte still buffered at that point, even without a newline or EOF.
+    """
+    fd = pipe.fileno()
+    os.set_blocking(fd, False)
+    capacity = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    poller.register(finished, select.POLLIN)
+    try:
+        while True:
+            ready = dict(poller.poll())
+            chunk = pipe.read(capacity)
+            if not chunk:
+                break
+            output.extend(chunk)
+            console.put(chunk)
+            if finished in ready:
+                break
+    finally:
+        os.close(finished)
+        console.put(b"")
+
+
+def _forward(console: queue.SimpleQueue[bytes]) -> None:
+    while chunk := console.get():
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+
+
 def _run_group(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
                pid: Path | None, spy: Path) -> tuple[int, str, bool, str, bool]:
     """Run and reap a pytest group. Retain its pipe for the artifact even when pytest captures nothing."""
-    lines: list[str] = []
-    done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                 errors="replace", env=dict(environment))
+    done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+                                 env=dict(environment))
     if pid is None:
         pid = ci.marked_pid(done.pid)
 
-    def read() -> None:
-        for line in done.stdout or ():
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            lines.append(line)
-
-    reader = threading.Thread(target=read, daemon=True)
+    finished, signal_end = os.pipe()
+    output = bytearray()
+    console = queue.SimpleQueue[bytes]()
+    writer = threading.Thread(target=_forward, args=(console,), daemon=True)
+    reader = threading.Thread(target=_pipe_output, args=(done.stdout, finished, output, console), daemon=True)
+    writer.start()
     reader.start()
     expired, dump, spent = False, "", 0.0
     try:
@@ -408,8 +443,12 @@ def _run_group(command: list[str], environment: Mapping[str, str], deadline: flo
     if left := ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
                                     interrupt=signal.SIGINT, settle=ci.SETTLE):
         print(f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL", flush=True)
-    reader.join(10)
-    return done.returncode, "".join(lines), expired, dump, bool(left)
+    os.close(signal_end)
+    reader.join()
+    done.stdout.close()
+    if not expired:
+        writer.join(10)
+    return done.returncode, output.decode(errors="replace"), expired, dump, bool(left)
 
 
 def evidence_name(python: str, tests: list[str], group: str) -> str:
