@@ -68,21 +68,18 @@ class Selected:
         self.diagnostics: dict[str, list[str]] = {}
         self.skipped_imports: dict[str, list[str]] = {}
 
-    def pytest_collectreport(self, report):
+    @pytest.hookimpl(wrapper=True)
+    def pytest_make_collect_report(self, collector):
+        # pytest removes the call (and its exception) before dispatching pytest_collectreport.
+        report = yield
         owner = grading.owning(report.nodeid)
         if report.failed:
             self.errors.add(owner)
             if text := report.longreprtext:
                 self.diagnostics.setdefault(owner, []).append(text)
-        elif report.skipped:
-            raw_reason = (
-                str(report.longrepr[2])
-                if isinstance(report.longrepr, tuple) and len(report.longrepr) >= 3
-                else str(report.longreprtext or report.longrepr or "")
-            )
-            reason = raw_reason.removeprefix("Skipped: ")
-            if reason.startswith("could not import"):
-                self.skipped_imports.setdefault(owner, []).append(f"SKIPPED on a missing import: {reason}")
+        elif report.skipped and (reason := grading.import_skip(report.call)):
+            self.skipped_imports.setdefault(owner, []).append(reason)
+        return report
 
     def pytest_collection_finish(self, session):
         nodes: dict[str, dict[str, list[str]]] = {}

@@ -1809,17 +1809,23 @@ from pathlib import Path
 import natives
 capture = natives.Capture(Path(sys.executable).with_name("py-spy"))
 try:
-    rank = subprocess.run([sys.executable, sys.argv[1]], env={**os.environ, **capture.variables},
-                          stdout=sys.stderr, check=False)
+    rank = subprocess.Popen([sys.executable, sys.argv[1]], env={**os.environ, **capture.variables},
+                            stdout=sys.stderr)
+    rank.wait()
+    killed = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                              env={**os.environ, **capture.variables})
+    killed.kill()
+    killed.wait()
 finally:
     stacks = capture.stacks()
-print(json.dumps([rank.returncode, capture.evidence(), "aborts_as_a_rank" in stacks]))
+print(json.dumps([rank.returncode, capture.evidence(str(rank.pid)), "aborts_as_a_rank" in stacks,
+                  capture.evidence(str(killed.pid))["natives"]]))
 """
     done = subprocess.run(
         [sys.executable, "-c", crash, str(rank)], capture_output=True, text=True, check=False, env={
             **os.environ, "PYTHONPATH": str(ROOT / "tools/armada"), "TMPDIR": str(tmp_path), PROCESS_ID: "0"})
     assert done.stdout and json.loads(done.stdout) == [
-        -signal.SIGABRT, {"capture": "armed", "natives": "read"}, True], done.stdout + done.stderr
+        -signal.SIGABRT, {"capture": "armed", "natives": "read"}, True, "unread"], done.stdout + done.stderr
     assert not [*tmp_path.glob("dew-natives-*"), *tmp_path.glob("dew-capture-*")]
 
 
