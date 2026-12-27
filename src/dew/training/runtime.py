@@ -57,22 +57,21 @@ if TYPE_CHECKING:
 
 
 EXECUTION_TIMEOUT = "30m"
-"""How long one device execution of a process pool may run before XLA ends
-its process: the stated bound on a rank that stalls alive.
+"""Default timeout for XLA:GPU dispatch and device completion in a process pool.
 
 A rank that stalls without failing, blocked on a read or on a compile that
 waits for peers, leaves the other ranks inside a collective or a
 communicator's setup. The coordination service knows a process that died (its
 heartbeats, `end_pool_on_failure`), not one that is alive and stalled, whose
-agent heartbeats on; no GPU backend times that out and no process reports it,
-so the pool would hang for ever with every process alive. Each source of such
+agent heartbeats on. Without the execution bounds the pool could hang with
+every process alive. Each source of such
 a stall failing on its own is the cause's fix (row 5402); a data read's
 already does (`dew.data.storage.IDLE_SECONDS`). XLA's execution
-watchdog ends a process whose execution runs past this, and `dew launch`,
-srun or the scheduler then stops the rest. An execution is a whole step or
-sampling loop, which can run for minutes, so the bound is generous;
-`--xla_gpu_execution_terminate_timeout` in XLA_FLAGS or `xla_flags` sets
-another."""
+watchdogs end a process stuck dispatching work or waiting for the GPU, and
+`dew launch`, srun or the scheduler then stops the rest. A step or sampling
+loop can run for minutes. `--xla_gpu_execution_terminate_timeout` sets both
+bounds unless the run sets `--xla_gpu_device_execution_terminate_timeout`
+independently."""
 
 
 def prepare_process(wandb: Wandb | None = None,
@@ -237,6 +236,15 @@ def _join_process_pool(environment: ClusterEnvironment | None, joins: bool) -> N
                          node=slurm_node_gpus())
     if not joins:
         return
+    # XLA releases its host watchdog once dispatch finishes. A collective
+    # already enqueued on a GPU can still wait forever for a stalled rank.
+    if cuda_plugin():
+        timeout = xla_flag("xla_gpu_execution_terminate_timeout")
+        if timeout is None:
+            timeout = EXECUTION_TIMEOUT
+            apply_xla_flags(f"--xla_gpu_execution_terminate_timeout={timeout}")
+        if xla_flag("xla_gpu_device_execution_terminate_timeout") is None:
+            apply_xla_flags(f"--xla_gpu_device_execution_terminate_timeout={timeout}")
     joining = joining_of(environment)
     jax.distributed.initialize(
         coordinator_address=joining.coordinator_address, num_processes=joining.process_count,
@@ -270,11 +278,6 @@ def _joined() -> None:
     # formed: jax.process_count() would open the backend.
     if pool_size() > 1:
         end_pool_on_failure()
-    # XLA parses its flags by the time the backend opens, which the
-    # first line below does. The watchdog is the CUDA plugin's, and a TPU
-    # host's libtpu need not know its flag.
-    if cuda_plugin() and xla_flag("xla_gpu_execution_terminate_timeout") is None:
-        apply_xla_flags(f"--xla_gpu_execution_terminate_timeout={EXECUTION_TIMEOUT}")
     pooled(joins=True)
     _log.info(
         "Joined the JAX process pool: process %s of %s", jax.process_index(), jax.process_count()
