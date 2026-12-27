@@ -64,17 +64,21 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
 
 @pytest.mark.parametrize("key_heads,per_key", [(16, False), (32, True)])
 def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(key_heads, per_key):
-    """The measured A10 and Hopper calls take the native forward and
-    backward. A named port still owns both products on the same inputs."""
+    """Only H100 training takes the measured port. An explicit kernel owns both products."""
     args = _delta_operands(key_heads, 32, per_key)
 
     def choices(device, run):
         return set(_measured_routes(Choice.GATED_DELTA_RULE, device, run, *args))
 
+    hopper = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    assert choices(hopper, _gated_delta) == {("rime", False)}
+    assert choices(hopper, _delta_gradients) == {("rime", False), ("fla", True)}
     for call in (_gated_delta, _delta_gradients):
         assert choices("sm86", call) == choices("sm90", call) == {("rime", False)}
         with generation.chosen(gated_delta_rule="fla"):
             assert choices("sm86", call) == {("fla", False)}
+        with generation.chosen(gated_delta_rule="rime"):
+            assert choices(hopper, call) == {("rime", False)}
 
 
 def test_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
