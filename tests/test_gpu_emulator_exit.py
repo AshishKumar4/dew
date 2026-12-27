@@ -1,7 +1,7 @@
 """A process whose emulated GPU failed does not vouch for its tests (tools/nvgpu_lean_run.sh's
 NVGPU_LEAN_EXIT_STATUS): CUDA launches return before they run, so one that faults after a test's last
-read fails the context with every test green and pytest's report written, and the wait that learns of it,
-a runtime's as it is torn down, tells nobody."""
+read fails the context with every test green and pytest's report written. The wait that learns of it, a
+runtime's as it is torn down, tells nobody, and where nothing waits the process ends before it is known."""
 
 import os
 import subprocess
@@ -43,15 +43,16 @@ def test_a_launch_nothing_reads():
             cuda.cuModuleLoadData(ctypes.byref(module), PTX),
             cuda.cuModuleGetFunction(ctypes.byref(function), module, b"fault")] == [0] * 6
     cuda.cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0, None, None, None)
-    cuda.cuCtxSynchronize()
 '''
+WAIT = "    cuda.cuCtxSynchronize()\n"
 
 
 @pytest.mark.skipif("NVGPU_LEAN_GPU" not in os.environ, reason="a GPU that nvgpu-lean emulates")
-def test_a_context_that_fails_after_a_green_report_reddens_its_row(tmp_path):
+@pytest.mark.parametrize("last", [WAIT, ""], ids=["waited", "unwaited"])
+def test_a_context_that_fails_after_a_green_report_reddens_its_row(tmp_path, last):
     """The launcher this lane runs in names the status, so the child ends with it: its report says one test
     and no failure, and its row is red for its exit alone."""
-    (tmp_path / "test_unread.py").write_text(UNREAD)
+    (tmp_path / "test_unread.py").write_text(UNREAD + last)
     report = tmp_path / "report.xml"
     ended = subprocess.run([sys.executable, "-m", "pytest", "-q", "--noconftest", "-p", "no:cacheprovider",
                             f"--rootdir={tmp_path}", f"--junitxml={report}", "test_unread.py"], cwd=tmp_path,
