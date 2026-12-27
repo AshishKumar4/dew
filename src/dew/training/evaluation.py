@@ -929,7 +929,7 @@ def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate
             from dew._devices import deviceless
 
             target = mesh.devices.flat[0]
-            device = target if deviceless(target) else jax.local_devices()[0]
+            device = target if deviceless(target) else mesh.local_devices[0]
             for metric in local:
                 metric.metric_programs(_pick(_artifacts(produced), metric.reads), device)
 

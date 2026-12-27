@@ -870,7 +870,10 @@ class Trainer(Generic[Loss, Effects]):
     def _taking(self) -> contextlib.AbstractContextManager[None]:
         """The block a run builds its start and its first step's copies in: a run handed a step compiled
         ahead runs the programs compiled with it as compiled (`AheadOfTime.taking`), compiling none."""
-        return contextlib.nullcontext() if self._compiler.ahead is None else self._compiler.ahead.taking()
+        ahead = self._compiler.ahead
+        if ahead is None:
+            return contextlib.nullcontext()
+        return ahead.taking(tuple(self.device_mesh.devices.flat))
 
     def _ready(self) -> None:
         """Ready the process (`ready_process`) on the runtime probes of a step compiled ahead it holds
@@ -1803,7 +1806,7 @@ class Trainer(Generic[Loss, Effects]):
         started = FitStarted(current, steps,
             None if checkpoints is None or position is None else checkpoints.source(current),
             self._staging.tables.own_size(state.variables["params"]), mesh.devices.size,
-            jax.devices()[0].device_kind, jax.process_count(), dict(mesh.shape),
+            mesh.devices.flat[0].device_kind, jax.process_count(), dict(mesh.shape),
             split_share(state.variables), seed=self.seed, tokens=plan.tokens, examples=self._shape.examples,
             cadences=plan.recorded(self._config, self.accumulation, clocked=self._shape.examples is not None),
             groups=self._groups(state), compilation_cache=run.compilation_cache)

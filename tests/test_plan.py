@@ -1919,7 +1919,8 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
         split=t_base._shape.split, rung=base_info.rung, examples=base_info.examples,
     )
     ahead1 = AheadOfTime(
-        target.generation, len(devs), dict(mesh.shape), "a" * 64, Executable.of(t_base.executable),
+        target.generation, len(devs), dict(mesh.shape), "a" * 64,
+        Executable.of(t_base.executable, target=devs),
         flops=t_base.step_flops, argument_bytes=0, output_bytes=0, alias_bytes=0, temp_bytes=0,
         code_bytes=0, links=dict(links), target=target, plan=t_base.plan,
         built=BuildTarget.of(devs), pretrace_key=key1, copies=(),
