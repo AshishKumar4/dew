@@ -100,7 +100,8 @@ def collected(python: str, files: Sequence[str], within: float | None = None, *,
              "-p", "pins", f"--selection-out={result}", *([f"--tier-gpu={tier_gpu}"] if tier_gpu else []),
              *files],
             capture_output=True, text=True, errors="replace", check=False, timeout=within,
-            env=ci.running.pytest_environment({"JAX_PLATFORMS": "cpu", **ci.VARIANTS[""]}, network))
+            env=ci.invocation.pytest_environment({"JAX_PLATFORMS": "cpu", **ci.VARIANTS[""]},
+                                                 network=network))
         return _parsed(result), done
 
 
