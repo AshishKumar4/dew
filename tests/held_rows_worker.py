@@ -50,7 +50,11 @@ def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
     shared = distributed("rank" if pooled else "device")
 
     def update(weight, source, other=None):
+        # The first participant holds both operands together, the last on two devices.
+        local_rows = [jax.device_put(rows + i, first if not i or jax.process_index() == ranks[0] else second)
+                      for i in range(2)]
         return {**jax.device_put(weights(weight), second), "table": source, "local": source,
+                "separate": Stacked(local_rows, (2,)),
                 "stack": Stacked([source, rows + 1], (2,)),
                 "joined": Stacked([source, source if other is None else other], (2,)),
                 "bank": Stacked([StoredRow(shared, (i,)) for i in range(4)], (4,)),
@@ -64,6 +68,10 @@ def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
     served["local"] = jax.device_put(np.zeros_like(rows), local)
     if pooled:
         served["table"] = distributed("rank")
+    stack = np.stack((rows, rows + 1))
+    served["separate"] = (jax.make_array_from_callback(stack.shape, NamedSharding(mesh, P("rank")),
+                                                        lambda i: stack[i]) if pooled
+                           else jax.device_put(stack, first))
     server = ScoringServer(Named("before"), served)
     other = None
     if len(ranks) < jax.process_count():
@@ -91,13 +99,23 @@ def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
         server.reload(Named("after"), update(2.0, source, other))
     assert len(transfers) == 1
     np.testing.assert_array_equal(server.variables["bank"], rows)
+    for shard in server.variables["separate"].addressable_shards:
+        np.testing.assert_array_equal(shard.data, stack[shard.index])
     if pooled:
         different = {**update(3.0, source), "selected": StoredRow(source, (jax.process_index(),))}
         with pytest.raises(ValueError):
             server.reload(Named("different"), different)
+        # A partial row and an unsliced operand can share one distributed program.
+        together = {**update(2.0, source), "separate": Stacked([
+            StoredRow(served["separate"], (1,)), shared], (2,))}
+        server.reload(Named("after"), together)
+        for shard in server.variables["separate"].addressable_shards:
+            np.testing.assert_array_equal(shard.data, stack[::-1][shard.index])
     if incomplete is not None:
         with pytest.raises(ValueError):
             server.reload(Named("incomplete"), update(3.0, incomplete))
+        _partial(server, update(2.0, source), incomplete, rows, pooled=pooled)
+        server.reload(Named("after"), update(2.0, source, other))
     np.testing.assert_array_equal(server.variables["stack"], np.stack((rows, rows + 1)))
     np.testing.assert_array_equal(server.variables["joined"], np.stack((rows, rows)))
     np.testing.assert_array_equal(server.variables["local"], rows)
@@ -108,6 +126,28 @@ def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
     reply = server.submit("score")
     server.run()
     return reply.result() == ("after", "after", "score", 2.0) and server.variables["w"].devices() == {first}
+
+
+def _partial(server, chosen, incomplete, rows, *, pooled):
+    """A row or a run may be complete even though the bank holding it is not."""
+    import numpy as np
+    import pytest
+    from test_serving_engine import Named
+
+    from dew.nn.backbones.layer_names import Stacked, StoredRow
+
+    chosen["selected"] = StoredRow(incomplete, (-1 if pooled else 0,))
+    if pooled:
+        # Ranks 2 and 3 own the last two rows. Repeat and reorder them in the target bank.
+        order = [-1, -2, -1, -2, -2, -1, -2, -1]
+        chosen["joined"] = Stacked([StoredRow(incomplete, (i,)) for i in order], (2, 4))
+        server.reload(Named("after"), chosen)
+        np.testing.assert_array_equal(server.variables["joined"], rows[order].reshape(2, 4, 4))
+        with pytest.raises(ValueError):
+            server.reload(Named("missing"), {**chosen, "selected": StoredRow(incomplete, (1,))})
+    else:
+        server.reload(Named("after"), chosen)
+    np.testing.assert_array_equal(server.variables["selected"], rows[-1 if pooled else 0])
 
 
 def _target(ranks=(0, 1)):

@@ -999,6 +999,17 @@ def test_a_server_of_a_runs_host_table_its_devices_do_not_divide_draws_and_reloa
     tail = jax.tree.map(np.asarray, scaled(resident.variables, 1.0))
     (path,) = [path for path in flatten_dict(tail) if path[-4:] == table[-4:]]
     own = np.asarray(flatten_dict(tail)[path])
+    from dew.nn.backbones.layer_names import StoredRow
+
+    # Only the row handed to the server is a parameter of this model. The same bank
+    # also holds a table with values where this one's padding lies.
+    clean = np.pad(own, ((0, 2), *((0, 0),) * (own.ndim - 1)))
+    bank = np.stack((clean, clean.copy()))
+    bank[1, -1] = 1
+    servers[170].reload(unflatten_dict({**flatten_dict(tail), path: StoredRow(bank, (0,))}))
+    np.testing.assert_array_equal(table_of(servers[170].variables), clean)
+    with pytest.raises(ValueError):
+        servers[170].reload(unflatten_dict({**flatten_dict(tail), path: StoredRow(bank, (-1,))}))
     # Refused as the only reload of a tree its shapes take is refused: by the values past the table's rows,
     # handed at the served rows too (row 19596: a table of the served shape went unread there).
     for rows in (170, 176):

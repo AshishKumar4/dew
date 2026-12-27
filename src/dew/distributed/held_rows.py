@@ -19,7 +19,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -390,24 +390,30 @@ def _whole_along(leaf, shape: tuple[int, ...]):
                          memory_kind=sharding.memory_kind)
 
 
-def held_past(leaf, own: tuple[int, ...]) -> bool:
+def held_past(leaf, own: tuple[int, ...], *, rows: Collection[tuple[int, ...]] = ((),)) -> bool:
     """Whether `leaf` holds a value other than zero past its `own` shape, which a placement's padding holds
     zero: read where it lies, those of this process's shards of a placed array that reach past it alone,
-    each brought to the host whole, a host-memory shard being sliced on the device otherwise."""
+    each brought to the host whole, a host-memory shard being sliced on the device otherwise.
+    A selection of a bank's `rows` checks just those rows, including on a split leading axis."""
     blocks = ([(shard.index, shard.data) for shard in leaf.addressable_shards] if isinstance(leaf, jax.Array)
               else [(tuple(slice(None) for _ in own), leaf)])
     for index, block in blocks:
-        bounds = [part.indices(size)[:2] for part, size in zip(index, np.shape(leaf), strict=True)]
+        bounds = _bounds(index, np.shape(leaf))
         reaching = [(axis, size - start) for axis, ((start, stop), size) in enumerate(zip(bounds, own,
                                                                                            strict=True))
                     if stop > size]
         if not reaching:
             continue
-        held = host_read(block)
-        for axis, first in reaching:
-            if np.any(held[tuple(slice(max(0, first), None) if at == axis else slice(None)
-                                 for at in range(len(own)))]):
-                return True
+        held = None
+        for row in rows:
+            if not all(start <= at < end for at, (start, end) in zip(row, bounds, strict=False)):
+                continue
+            if held is None:
+                held = host_read(block)
+            part = held[tuple(at - start for at, (start, _) in zip(row, bounds, strict=False))]
+            for axis, first in reaching:
+                if np.any(part[(slice(None),) * (axis - len(row)) + (slice(max(0, first), None),)]):
+                    return True
     return False
 
 

@@ -45,14 +45,22 @@ def regions(sharding: Sharding, shape: tuple[int, ...]) -> dict[Device, Region]:
 
 
 @functools.cache
-def sources(sharding: Sharding, shape: tuple[int, ...], ranks: tuple[int, ...]) -> dict[Device, Region]:
-    """The senders on the ranks taking part. Each distinct shard needs one of its replicas here."""
+def sources(sharding: Sharding, shape: tuple[int, ...], ranks: tuple[int, ...],
+            leading: Region = ()) -> dict[Device, Region]:
+    """Senders on the participating ranks. Only shards intersecting the requested rows
+    need a replica here. Their bounds remain in the original bank's coordinates."""
     parts = regions(sharding, shape)
     here = {device: part for device, part in parts.items() if device.process_index in ranks}
-    if set(here.values()) != set(parts.values()):
+    absent = set(parts.values()) - set(here.values())
+    if any(size(shared(leading, part[:len(leading)])) for part in absent):
         raise ValueError(f"the participating processes need remote shards of an array of {list(shape)}; "
                          "supply a complete copy or include its holders")
     return here
+
+
+def row_region(index: tuple[int, ...]) -> Region:
+    """The leading coordinates of one row selected from a bank."""
+    return tuple((i, i + 1) for i in index)
 
 
 def shared(one: Region, other: Region) -> Region:
@@ -202,7 +210,7 @@ def local_parts(leaf: jax.Array, target: Sharding, shape: tuple[int, ...], *,
                 local: bool, phase: str, leading: Region = ()) -> dict[Region, jax.Array]:
     """The source shards held here and only the pieces missing for this rank's destination.
     Truncation and padding change the destination boundaries, never the sender's indices."""
-    lies = sources(leaf.sharding, leaf.shape, participants())
+    lies = sources(leaf.sharding, leaf.shape, participants(), leading)
     parts = {lies[shard.device]: shard.data for shard in leaf.addressable_shards}
     if local or (not leading and held_where_placed(leaf.sharding, leaf.shape, target, shape)):
         return parts
@@ -323,7 +331,7 @@ def _placed_here(leaf: jax.Array, target: Sharding, *, borrowed: bool, local: bo
     `borrowed`."""
     shape = leaf.shape[len(index):]
     there = regions(target, shape)
-    leading = tuple((i, i + 1) for i in index)
+    leading = row_region(index)
     held = local_parts(leaf, target, shape, local=local, phase=phase, leading=leading)
     parts: dict[Region, jax.Array | np.ndarray] = {**held}
     placed = []
