@@ -166,6 +166,32 @@ def test_an_mxfp4_gpt_oss_loaded_packed_without_its_weights_holds_the_banks_its_
     held = banks(weights=True)
     assert held and banks(weights=False) == held
 
+    # All banks have nonzero groups farther apart than one E4M3
+    # tensor scale permits. No packed product constrains this load.
+    _spread_powers(Path(source))
+    dense = Pretrained.load(source, dtype="float32", packed_weights=True)
+    decoded = Pretrained.load(source, dtype="float32")
+    jax.tree.map(np.testing.assert_array_equal, dense.variables, decoded.variables)
+
+
+def _spread_powers(source: Path, *, all_banks: bool = True) -> None:
+    """Give two nonzero groups of an expert incompatible exponents."""
+    from safetensors.numpy import load_file, save_file
+
+    path = source / "model.safetensors"
+    tensors = load_file(str(path))
+    for name in sorted(tensors):
+        if name.endswith("_blocks"):
+            blocks = tensors[name].copy()
+            scales = tensors[name.removesuffix("_blocks") + "_scales"].copy()
+            blocks[0, 0, :2] = 0x22
+            scales[0, 0, :2] = [118, 136]
+            tensors[name] = blocks
+            tensors[name.removesuffix("_blocks") + "_scales"] = scales
+            if not all_banks:
+                break
+    save_file(tensors, str(path))
+
 
 @attending("xla")
 def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
@@ -301,23 +327,34 @@ def test_an_mxfp4_gpt_oss_scanned_packed_is_its_unscanned_packed_load():
 
 def _packed_run(source: Path, directory: Path, steps: int):
     """A run of `steps` steps of the MXFP4 GPT-OSS at `source` served packed (`packed_weights`), its
-    parameters trained by SGD around its frozen banks, each step checkpointed, and the state it ends with."""
+    parameters trained by Adam around its frozen banks, each step checkpointed, and the state it ends with."""
     import optax
 
     from dew.checkpoints import Checkpoints
     from dew.data import Loading, Memory
     from dew.data.compile import compile
+    from dew.inference.tasks import ResumedStep, saved_model
+    from dew.nn.kernels.formats import NvFp4
     from dew.objectives.lm import LMObjective
+    from dew.quantization import QUANTIZATION
     from dew.training import Trainer
 
-    loaded = Pretrained.load(str(source), dtype="bfloat16", packed_weights=True)
-    objective = LMObjective(loaded.model, seq_len=8, ema_decay=None, variables=loaded.variables)
+    checkpoints = Checkpoints(str(directory), keep=3)
+    with checkpoints:
+        resumed = ResumedStep.of(checkpoints, str(directory))
+    if resumed is None:
+        loaded = Pretrained.load(str(source), dtype="bfloat16", packed_weights=True)
+        model, variables = loaded.model, loaded.variables
+    else:
+        model, variables = saved_model(resumed.run.record, None).build(), resumed.shapes
+        banks = jax.tree.leaves(variables[QUANTIZATION], is_leaf=lambda x: isinstance(x, NvFp4))
+        assert any(isinstance(bank, NvFp4) for bank in banks)
+    objective = LMObjective(model, seq_len=8, ema_decay=None, variables=variables)
     rows = [{"text": (np.arange(9, dtype=np.int32) + index) % PACKED_CONFIG["vocab_size"]}
             for index in range(16)]
     batches = compile(Memory(rows).shuffle(0).repeat().batch(8), read="memory",
                       loading=Loading(workers=0, threads=1, read_buffer=1))
-    checkpoints = Checkpoints(str(directory), keep=3)
-    state = Trainer(objective, optax.sgd(1e-2), key=0, checkpoints=checkpoints).fit(
+    state = Trainer(objective, optax.adam(1e-3), key=0, checkpoints=checkpoints).fit(
         batches, steps=steps, checkpoint_every=1, log_every=100)
     checkpoints.wait()
     return state
@@ -328,8 +365,10 @@ def test_a_resumed_run_over_packed_experts_trains_on_bitwise_as_an_uninterrupted
     """A run over an MXFP4 GPT-OSS served packed: two steps, a resume and a third land where three
     uninterrupted steps do, every leaf of the state bitwise, the banks among them restored as written."""
     source = _mxfp4_gpt_oss(tmp_path)
+    _spread_powers(source, all_banks=False)
     whole = _packed_run(source, tmp_path / "whole", 3)
     _packed_run(source, tmp_path / "resumed", 2)
+    source.rename(tmp_path / "removed")
     resumed = _packed_run(source, tmp_path / "resumed", 3)
     for left, right in zip(jax.tree.leaves((whole.variables, whole.opt_state)),
                            jax.tree.leaves((resumed.variables, resumed.opt_state)), strict=True):

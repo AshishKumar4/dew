@@ -391,7 +391,7 @@ class PackedWeight:
     requires_stack: bool = False
     """An individual projection served in this format only as a member of a routed expert bank."""
     unread_scales: bool = False
-    """Floating scales whose values decide whether this matrix is representable."""
+    """Packing depends on values the header has not determined."""
 
 
 def _paired_bank(pairs: Stored, scales: Stored, scale: Stored, *, signed_zeros: bool) -> PackedBank:
@@ -646,7 +646,16 @@ def _mxfp4_as_packed(tensors: Mapping[str, Stored], name: str) -> PackedWeight |
                 jax.ShapeDtypeStruct((experts,), np.float32),
             )
 
-        return PackedWeight(shape, shaped, rows)
+        # The exponent plane alone can prove that every subset of
+        # nonzero groups fits. Otherwise the codes decide which powers
+        # count, so a full read decides admission after it sees them.
+        fits = False
+        if unread.valued(scales):
+            powers = _bytes(scales, _E8M0_DTYPES).astype(np.int32) - 127
+            low, high = E4M3_POWERS
+            fits = bool((np.ptp(powers, axis=(1, 2)) <= high - low).all()
+                        and (powers >= high - 126).all() and (powers < 128).all())
+        return PackedWeight(shape, shaped, rows, unread_scales=not fits)
     powers = mxfp4_tensor_powers(blocks, scales)
     if powers is None:
         return "its experts' group powers span past one tensor scale's reach"

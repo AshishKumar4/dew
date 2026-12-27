@@ -1044,7 +1044,7 @@ class RunConfig:
         if self.source.packed_weights and placement.get("weights") is False:
             owner = None if self.objective is None else self.objective.bound.func
             objective = owner if isinstance(owner, type) and issubclass(owner, Objective) else Objective
-            build["packed_weights"] = self.trainer.source_layout(objective.model_tree)
+            build["packed_weights"] = self.trainer.source_layout(objective)
         return {**build, **placement, "param_dtype": stored}
 
     def built_fresh(self) -> None:

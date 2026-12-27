@@ -1421,7 +1421,8 @@ class Checkpoints:
         identity = _save or generation()
         enc = DELTA_ENCODING if (deltas or profile_deltas) else None
         custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
-                                profile_deltas=profile_deltas, delta_encoding=enc),
+                                profile_deltas=profile_deltas, delta_encoding=enc,
+                                variables=snapshot.tree.get("variables")),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
                   "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping)}
@@ -1819,7 +1820,8 @@ class Checkpoints:
                 force=True,
                 custom_metadata={
                     **step_record(state_tree, deltas, _laid, control, artifact, identity,
-                                  profile_deltas=profile_deltas, delta_encoding=enc),
+                                  profile_deltas=profile_deltas, delta_encoding=enc,
+                                  variables=snapshot.tree.get("variables")),
                     "profiles": profile_metadata,
                     "processes": jax.process_count(),
                     "placement": written,
@@ -2009,6 +2011,16 @@ class Checkpoints:
         values, _ = self.restore(typed, step=step)
         params = values.pop("variables")
         return merge(params, values["ema"]) if "ema" in values else params
+
+    def typed_variables(self, step: int, variables: Variables) -> Variables:
+        """Build the model's packed matrices on a read without a caller's template."""
+        from dew.checkpoints._packed import typed_variables
+        from dew.nn.dense import QUANTIZATION
+
+        if QUANTIZATION not in variables:
+            return variables
+        fields = self._custom_of(step).get("packed") or {}
+        return typed_variables(variables, fields)
 
     def stored(self, step: int | str | None = None) -> Variables:
         """Return what the checkpoint at `step` holds, without reading its values, each host table its

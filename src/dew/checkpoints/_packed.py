@@ -53,6 +53,49 @@ def _stored(tree):
     return jax.tree.map(lambda node: stored(node) if _packed(node) else node, tree, is_leaf=_packed)
 
 
+def packed_fields(variables) -> dict:
+    """Packed fields absent from the array tree, notably the true depth
+    of a weight whose words include stage padding. The planes identify
+    the matrix type and the stored digest still authenticates its form.
+    """
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels.formats import RECORDS
+
+    if not isinstance(variables, Mapping) or QUANTIZATION not in variables:
+        return {}
+    records = {description.type: description for description in RECORDS.values()}
+    leaves, _ = jax.tree_util.tree_flatten_with_path(variables[QUANTIZATION], is_leaf=_record)
+    return {"/".join(_names(path)): {field: getattr(node, field) for field in fields}
+            for path, node in leaves if _record(node) and (fields := records[type(node)].static)}
+
+
+def typed_variables(variables, fields: Mapping):
+    """Reconstruct packed matrices on a read without a typed template.
+    Shape and placement trees need the same nodes as a materialized
+    read. Only a materialized read holds the digest bytes to check.
+    """
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels.formats import RECORDS, record_of, restored
+
+    if QUANTIZATION not in variables:
+        return variables
+    formats = {frozenset((*record.leaves, "form")): cls for cls, record in RECORDS.items()}
+
+    def visit(node, path):
+        if not isinstance(node, Mapping):
+            return node
+        if "form" in node and (kind := formats.get(frozenset(node))) is not None:
+            leaves = {key: node[key] for key in RECORDS[kind].leaves}
+            bank = kind(**leaves, **fields.get("/".join(path), {}))
+            form = node["form"]
+            if isinstance(form, jax.Array | np.ndarray):
+                return restored(bank, record_of(bank, form))
+            return bank
+        return {name: visit(value, (*path, name)) for name, value in node.items()}
+
+    return {**variables, QUANTIZATION: visit(variables[QUANTIZATION], ())}
+
+
 def _stored_template(tree, stored):
     """A restore's template `tree` as the checkpoint holds it (`_stored`): each packed matrix the checkpoint
     holds its record (`formats.record_of`), and each record's digest asked in the shape `stored` (Orbax's

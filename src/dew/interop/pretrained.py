@@ -81,7 +81,6 @@ from dew.interop.routes import (
     unread_overrides,
 )
 from dew.interop.safetensors_io import MAX_SHARD_SIZE, LazyTensors, joined_tensors, tensor_specs
-from dew.interop.source_options import PackedLayout
 from dew.interop.saved_sources import (
     RunModel,
     RunPipeline,
@@ -94,6 +93,7 @@ from dew.interop.saved_sources import (
     released_source,
     saved_source,
 )
+from dew.interop.source_options import PackedLayout
 from dew.interop.streaming import SourceLeaf, WeightLayout, cast_as_read, materialize
 from dew.interop.towers import tower_layout
 from dew.interop.weights import AUTO, checkpoint_dtype, declared_dtype
@@ -577,10 +577,8 @@ class Pretrained(decoders.ReleaseRecord):
         their tensors read, and it saves as that checkpoint. A source that holds fewer keeps what it holds;
         one with none holds none.
 
-        Without `weights`, the variables are their shapes and dtypes alone (`jax.ShapeDtypeStruct`), read
-        from the source's headers through the same translation: what a run that resumes from its own
-        checkpoint builds its state around (`TrainerConfig.resumes`), as MaxText loads its base parameters
-        only for a run with no checkpoint.
+        Without `weights`, read shapes and dtypes (`jax.ShapeDtypeStruct`) from the source's headers.
+        On resume the selected step's collections decide which banks stayed packed.
 
         `modeling_overrides` is a record of the form a release's config states under that key, read through
         the same reader over the release's own, kind by kind: `{"attention": {"full_attention":
@@ -1287,6 +1285,11 @@ class _Options:
     dex: DifferentialExtension | None = None
     kind: type[Pretrained] = Pretrained
     """The kind of source the load was called on (`PretrainedDecoder.load`)."""
+
+    @property
+    def check_powers(self) -> bool:
+        """A full load computing off bfloat16 needs to know if a bank packs."""
+        return bool(self.packed_weights and self.weights and self.dtype != "bfloat16")
 
     def refuse_another(self, source: str, *kinds: type[Pretrained]) -> None:
         """Refuse `source`, which loads as one of `kinds`, where none is the kind asked for, before it reads a
@@ -2137,7 +2140,7 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
 
         @functools.cache
         def stored() -> Mapping[str, unread.Stored] | None:
-            return sources.stored_tensors(weight_source, config_root)
+            return sources.stored_tensors(weight_source, config_root, powers=options.check_powers)
 
         @functools.cache
         def headers() -> Mapping[str, unread.Stored] | None:
@@ -2402,7 +2405,8 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
     @functools.cache
     def stored() -> Mapping[str, unread.Stored] | None:
         # Read once, by the refusals and by a load of shapes alone.
-        return sources.stored_tensors(source, root) if gguf_header is None else gguf_header.shapes()
+        return (sources.stored_tensors(source, root, powers=options.check_powers)
+                if gguf_header is None else gguf_header.shapes())
 
     if routed is None:
         def inventory() -> Collection[str] | None:

@@ -30,7 +30,7 @@ from dew import _records
 from dew._cache import hub_answer, hub_commit, hub_storage, recorded_hub_answer
 from dew._files import inside
 from dew.interop import pickles
-from dew.interop.codecs import CT_PARTS
+from dew.interop.codecs import CT_PARTS, MXFP4_SUFFIXES
 from dew.interop.safetensors_io import (
     LazyTensors,
     header_specs,
@@ -551,13 +551,13 @@ def read_safetensors_slice(
     """Read one small metadata tensor by byte slice from a seekable safetensors `stream` at `offset`."""
     return stored_array(tensor_name, *stored_tensor(stream, tensor_name, offset=offset), filename)
 
-def stored_tensors(source: SourceReference, root: Path) -> LazyTensors[Stored] | None:
+def stored_tensors(source: SourceReference, root: Path, *, powers: bool = False) -> LazyTensors[Stored] | None:
     """`source`'s weight tensors at the snapshot `root` (`snapshot(weights=False)`) as their shapes and
     dtypes alone, read from their safetensors headers (`StoredWeights.specs`, a Hub source's over HTTP
     and cached), what a load without its weights translates: each tensor an `Unread` array, its shape
     and dtype, no value fetched or read, save a compressed weight's 2-element shape sidecar
-    (`codecs.CT_PARTS`'s) read by byte slice alone (`StoredWeights.sidecar`). None for a checkpoint of
-    PyTorch pickles alone."""
+    (`codecs.CT_PARTS`'s) read by byte slice alone (`StoredWeights.sidecar`). With `powers`, read MXFP4
+    exponent planes by range to decide packed product admission. None for PyTorch pickles alone."""
     stored = StoredWeights(source.name, root, source.subfolder or "")
     if not stored.files(""):
         return None
@@ -570,7 +570,9 @@ def stored_tensors(source: SourceReference, root: Path) -> LazyTensors[Stored] |
         {name: spec for name, (_, spec) in held.items()},
         lambda name: (
             stored.sidecar(held[name][0], name)
-            if name.endswith(CT_PARTS["shape"]) and held[name][1].shape == (2,)
+            if ((name.endswith(CT_PARTS["shape"]) and held[name][1].shape == (2,))
+                or (powers and name.endswith(MXFP4_SUFFIXES[1])
+                    and name.removesuffix(MXFP4_SUFFIXES[1]) + MXFP4_SUFFIXES[0] in held))
             else Unread(held[name][1].shape, held[name][1].dtype)
         ),
     )
