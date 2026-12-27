@@ -38,10 +38,16 @@ type Region = tuple[tuple[int, int], ...]
 """A part of an array: where it begins and ends along each axis."""
 
 
+def bounds(index: tuple[slice, ...] | None, shape: tuple[int, ...]) -> Region:
+    """The region of a shard, or the whole array when no index is given."""
+    if index is None:
+        return tuple((0, extent) for extent in shape)
+    return tuple(along.indices(extent)[:2] for along, extent in zip(index, shape, strict=True))
+
+
 def regions(sharding: Sharding, shape: tuple[int, ...]) -> dict[Device, Region]:
     """The part of an array of `shape` each device of `sharding` holds."""
-    return {device: tuple(along.indices(extent)[:2] for along, extent in zip(index, shape, strict=True))
-            for device, index in sharding.devices_indices_map(shape).items()}
+    return {device: bounds(index, shape) for device, index in sharding.devices_indices_map(shape).items()}
 
 
 @functools.cache
@@ -82,7 +88,7 @@ def held_where_placed(lies: Sharding, held: tuple[int, ...], target: Sharding,
     rows past its own, zeros) or cut there. The distinct parts a sharding makes of an array meet nowhere, so a
     part is held where what it shares with them adds up to it. Read off the whole placements, every process
     finds the same."""
-    whole = tuple((0, extent) for extent in held)
+    whole = bounds(None, held)
     parts: defaultdict[int, set[Region]] = defaultdict(set)
     for device, region in regions(lies, held).items():
         parts[device.process_index].add(region)
@@ -96,11 +102,22 @@ def joined(parts: Mapping[Region, jax.Array | np.ndarray], region: Region, dtype
     """The part `region` of an array on the host in `dtype`, made of the `parts` of it at hand, zeros where
     none holds it (a padded table's rows past its own), each part read off its own buffer (`host_read`)."""
     made = np.zeros([end - begin for begin, end in region], dtype)
+    deposit(made, region, parts)
+    return made
+
+
+def deposit(made: np.ndarray, region: Region, parts: Mapping[Region, jax.Array | np.ndarray], *,
+            scale: float = 1.0) -> None:
+    """Write the intersection of `parts` and this host shard directly into its final storage."""
     for held, values in parts.items():
         meet = shared(held, region)
         if size(meet):
-            made[_within(meet, region)] = host_read(values)[_within(meet, held)]
-    return made
+            source = host_read(values)[_within(meet, held)]
+            target = _within(meet, region)
+            if scale == 1.0:
+                made[target] = source
+            else:
+                np.multiply(source, scale, out=made[target], dtype=made.dtype)
 
 
 def joined_on(parts: Mapping[Region, jax.Array | np.ndarray], region: Region, dtype,
@@ -207,16 +224,25 @@ def on_every_host(held: Sequence[jax.Array | np.ndarray], *, phase: str) -> Sequ
 
 
 def local_parts(leaf: jax.Array, target: Sharding, shape: tuple[int, ...], *,
-                local: bool, phase: str, leading: Region = ()) -> dict[Region, jax.Array]:
+                local: bool, phase: str, leading: Region = (),
+                origin: tuple[int, ...] = ()) -> dict[Region, jax.Array]:
     """The source shards held here and only the pieces missing for this rank's destination.
-    Truncation and padding change the destination boundaries, never the sender's indices."""
+    For a component of a concatenation, `origin` translates the source shard
+    bounds along the destination axes. The bank selectors (`leading`) and
+    offsets within a source shard remain in the source coordinates."""
     lies = sources(leaf.sharding, leaf.shape, participants(), leading)
+    if origin:
+        offset = (0,) * len(leading) + origin
+        lies = {device: tuple((lo + start, hi + start)
+                              for (lo, hi), start in zip(block, offset, strict=True))
+                for device, block in lies.items()}
     parts = {lies[shard.device]: shard.data for shard in leaf.addressable_shards}
-    if local or (not leading and held_where_placed(leaf.sharding, leaf.shape, target, shape)):
+    if local or (not (leading or origin) and held_where_placed(leaf.sharding, leaf.shape, target, shape)):
         return parts
     there = {device: leading + part for device, part in regions(target, shape).items()}
-    with jax.set_mesh(None):
-        parts.update(_exchanged(leaf, _moves(lies, there), target, phase=phase))
+    if moves := _moves(lies, there):
+        with jax.set_mesh(None):
+            parts.update(_exchanged(leaf, moves, target, phase=phase))
     return parts
 
 

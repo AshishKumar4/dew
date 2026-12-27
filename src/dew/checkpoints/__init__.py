@@ -80,7 +80,7 @@ from dew.checkpoints._handlers import (
     _handler,
     _local_types,
 )
-from dew.checkpoints._integrity import _digest
+from dew.checkpoints._integrity import _digest, digest_paths
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
 from dew.checkpoints._legacy import (
     Migration,
@@ -1407,15 +1407,16 @@ class Checkpoints:
         landed(self)
         self._project()
         if isinstance(state, Mapping):
-            profiles, state_tree, frozen, deltas, profile_deltas = None, snapshot.tree, {}, {}, {}
+            profiles, state_tree, frozen, paths, deltas, profile_deltas = None, snapshot.tree, {}, {}, {}, {}
             payloads = {ONE_ITEM: state_tree}
         else:
             self._identify_run()
             # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
             self._hold(artifact, tokenizer)
             profiles = None if weights_only else _profiles_at(snapshot.tree)
-            held, frozen = self._frozen(snapshot.tree, _laid.held_apart, frozen_ema=_laid.frozen_ema,
-                                        rows=NO_TABLES if _laid.staging is None else _laid.staging.tables)
+            held, frozen, paths = self._frozen(
+                snapshot.tree, _laid.held_apart, frozen_ema=_laid.frozen_ema,
+                rows=NO_TABLES if _laid.staging is None else _laid.staging.tables)
             state_tree, deltas, profile_deltas = (
                 _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded)
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
@@ -1433,7 +1434,8 @@ class Checkpoints:
                                 full_tree=snapshot.tree),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
-                  "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping)}
+                  "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
+                  **({"frozen_paths": paths} if paths else {})}
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = _Save(scores, copy.deepcopy(custom),
@@ -1573,7 +1575,7 @@ class Checkpoints:
 
     def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
                 frozen_ema: bool = False, rows: HeldRows = NO_TABLES
-                ) -> tuple[Mapping[str, object], dict[str, dict[str, str]]]:
+                ) -> tuple[Mapping[str, object], dict[str, dict[str, str]], dict]:
         """Deduplicate frozen collections (and `ema['params']` when `frozen_ema`) into `FROZEN_STORE`, each
         by its digest, a host table's at its own rows (`rows`)."""
         trees = _variable_trees(state_tree)
@@ -1581,12 +1583,15 @@ class Checkpoints:
                                if (name != 'params' or (frozen_ema and path[-1] == 'ema'))
                                and jax.tree.leaves(value)}
                 for path, collections in trees.items()}
-        digests = {}
+        digests, paths = {}, {}
         for path in trees:
             tree = _named(path)
-            digests[tree] = {
-                name: _planes.frozen_store_key(_digest(value, rows.under((*path, name))), value, self.codec)
-                for name, value in held[tree].items()}
+            digests[tree] = {}
+            for name, value in held[tree].items():
+                digest = _digest(value, rows.under((*path, name)))
+                key = _planes.frozen_store_key(digest, value, self.codec)
+                digests[tree][name] = key
+                paths[key] = digest_paths(value)
         root = epath.Path(self.directory) / FROZEN_STORE
         recorded = {digest for values in digests.values() for digest in values.values()}
         if jax.process_index() == 0 and root.exists():
@@ -1613,7 +1618,7 @@ class Checkpoints:
             remaining = {name: value for name, value in collections.items() if name not in values}
             kept_tree = ({name: value for name, value in kept_tree.items() if name != path[0]}
                          if not remaining and len(path) == 1 else _with(kept_tree, path, remaining))
-        return kept_tree, digests
+        return kept_tree, digests, paths
 
     def _store(self, path: epath.Path, value: Variables, held_apart: bool) -> None:
         """One collection held apart written into the frozen store at `path` (`_frozen`)."""
@@ -1691,10 +1696,11 @@ class Checkpoints:
                     item=stored, restore_args=restore_args, partial_restore=not whole))
                 if whole:
                     tables = HeldRows.read().under((name,))
-                    original = tree if template is None else digest_records(tree, written)
+                    paths = custom.get("frozen_paths", {}).get(digest)
+                    before = tree if paths is not None or template is None else digest_records(tree, written)
                     direct = template is None or on_host or not tables.entries
                     recorded = tables.source if direct and tables.source is not None else tables
-                    found = _digest(original, recorded)
+                    found = _digest(before, recorded, paths=paths)
                     if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")

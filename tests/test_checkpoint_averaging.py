@@ -75,11 +75,17 @@ def weights(run: str, *, ema: bool | None = None):
 
 
 @attending("xla")
+@pytest.mark.mesh(devices=2)
 def test_a_ternary_checkpoint_average_keeps_the_per_token_input_quantizer(tmp_path):
-    from dew.checkpoints import NotOneModel
+    import gc
+    import weakref
+
+    from dew.checkpoints import NotOneModel, averaged_pinned
+    from dew.inference.tasks import SavedRun
     from dew.interop.drawn import initialized
     from dew.nn.dense import QUANTIZATION
     from dew.nn.kernels.formats import TernaryWeights
+    from dew.training import Layout
 
     decoder = model(emb_features=256, num_layers=1, head_dim=32, attention_bias=False)
     dense = initialized(decoder, jax.random.key(3))
@@ -115,13 +121,31 @@ def test_a_ternary_checkpoint_average_keeps_the_per_token_input_quantizer(tmp_pa
     identical = averaged([donors[-1], donors[-1]])
     np.testing.assert_array_equal(identical.model.build().apply(identical.variables, TOKENS),
                                   two.model.apply(two.variables, TOKENS))
-    blended = averaged(donors)
+    previous = []
+
+    class Donor(SavedRun):
+        def variables(self, **kwargs):
+            gc.collect()
+            assert all(ref() is None for ref in previous)
+            tree = super().variables(**kwargs)
+            if "k_proj" in (attention := tree.get("params", {}).get("layers_0", {}).get("self_attn", {})):
+                previous.extend(weakref.ref(leaf) for leaf in attention["k_proj"].values())
+            return tree
+
+    runs = [Donor.at(str(path)) for path in donors]
+    blended = averaged_pinned(runs, mesh=MeshSpec(tensor=2), layout=Layout(min_shard=1))
+    gc.collect()
+    assert len(previous) == 4 and all(ref() is None for ref in previous)
     expected = adapted(3, slice(0, 3), 1)
     target = expected.variables["params"]["layers_0"]["self_attn"]["k_proj"]
     target["lora_B"] = target["lora_B"].at[1:].multiply(2)
     correct = expected.model.apply(expected.variables, TOKENS)
     assert not np.array_equal(correct, decoder.apply(original, TOKENS))
-    np.testing.assert_array_equal(blended.model.build().apply(blended.variables, TOKENS), correct)
+    placed = jax.tree.map(lambda leaf, value: jax.device_put(value, leaf.sharding),
+                          blended.variables, thaw(expected.variables))
+    jax.tree.map(np.testing.assert_array_equal, blended.variables, placed)
+    np.testing.assert_array_equal(jax.jit(blended.model.build().apply)(blended.variables, TOKENS),
+                                  jax.jit(expected.model.apply)(placed, TOKENS))
     layer["k_proj"] = {"kernel": weight.decoded(jnp.float32)}
     other = saved("dense", dense)
     with pytest.raises(NotOneModel):

@@ -27,7 +27,7 @@ from dew.interop import Pretrained
 from dew.interop.pretrained import PretrainedPipeline
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.kernels import generation
-from dew.nn.kernels.options import program
+from dew.nn.kernels.options import owned_program
 from dew.objectives.base import Step
 from dew.objectives.diffusion import DiffusionObjective
 
@@ -95,22 +95,25 @@ def prompts(inputs) -> dict[str, str]:
     return {name: bytes(np.asarray(inputs[name], np.uint8)).decode() for name in SAVED if name in inputs}
 
 
-def encoded(encoder, params, tokens):
-    """`encoder`'s conditions of `tokens`, encoded by one program through Dew's compile point, as a pipeline
-    encodes them (`dew.nn.kernels.options.program`, which compiles a program once for its process): each
-    draw's prompts where its CLIP towers ran op by op, 147 s of the SDXL image walk's 263 (row 4625)."""
-    return program(encoder.encode)(params, tokens)
+class Calls:
+    """One pipeline's bound programs, reused across its draws and released with that load."""
 
+    def __init__(self, source):
+        self.source = source
+        self.encoder = source.inputs.conditions["conditioning"].encoder
+        self.text = owned_program(self.encoder.encode)
+        self.encode = owned_program(source.autoencoder.encode)
+        self.decode = owned_program(source.autoencoder.decode)
 
-def conditions(source, texts=SAVED, extended=False):
-    """The conditions of `texts`' prompt and negative, SDXL's second tower's with them where `extended`."""
-    encoder = source.inputs.conditions["conditioning"].encoder
-    params = source.variables["encoders"]["conditioning"]
-    positive = {"text": texts["prompt"], **({"second": texts["prompt_2"]} if extended else {})}
-    negative = {"text": texts["negative"], "negative": True,
-                **({"second": texts["negative_2"]} if extended else {})}
-    return ({"conditioning": encoded(encoder, params, encoder.tokenize([positive]))},
-            {"conditioning": encoded(encoder, params, encoder.tokenize([negative]))})
+    def condition(self, texts, extended, *, negative=False):
+        name = "negative" if negative else "prompt"
+        prompt = {"text": texts[name]}
+        if negative:
+            prompt["negative"] = True
+        if extended:
+            prompt["second"] = texts[f"{name}_2"]
+        params = self.source.variables["encoders"]["conditioning"]
+        return {"conditioning": self.text(params, self.encoder.tokenize([prompt]))}
 
 
 def task_kind(source, meta):
@@ -120,12 +123,14 @@ def task_kind(source, meta):
     return "inpaint" if "Inpaint" in name else "img2img" if "Img2Img" in name else "text"
 
 
-def selection(source, meta, texts=SAVED):
+def selection(calls, meta, texts=SAVED):
     """The conditions of `texts` and the times the source's call walks: all of
     them, or those its strength or the refiner's denoising_start selects,
     which is the caller's conversion."""
+    source = calls.source
     kind = task_kind(source, meta)
-    given, null = conditions(source, texts, kind.startswith("xl-") or kind == "refiner")
+    extended = kind.startswith("xl-") or kind == "refiner"
+    given, null = calls.condition(texts, extended), calls.condition(texts, extended, negative=True)
     steps = meta.get("steps", 2)
     process, times = source.schedule.sampling(steps)
     if kind == "refiner":
@@ -240,7 +245,8 @@ def diffusers_reads(task, source, export, model, variables, noise, given):
     assert_export_recomputes(jax.jit(dew), diffusers, draw, f"{task} trained UNet")
 
 
-def train_and_reload(task, source, reference, key, given, noise):
+def train_and_reload(task, calls, reference, key, given, noise):
+    source = calls.source
     objective = DiffusionObjective(source.model, source.process, source.inputs, autoencoder=source.autoencoder,
                                    variables=source.variables, unconditional_prob=0.0, ema_decay=None, steps=2)
     pixels = reference["pixels"][None] if "pixels" in reference else np.rint(reference["images"] * 255).astype(np.uint8)
@@ -267,15 +273,14 @@ def train_and_reload(task, source, reference, key, given, noise):
         source.save(saved, variables=trained)
         restored = bundle(saved)
         time = jnp.asarray([10])
-        before = program(source.model.apply)(trained, noise, time, **given)
-        loaded = program(restored.model.apply)(restored.variables, noise, time, **given)
+        before = owned_program(source.model.apply)(trained, noise, time, **given)
+        loaded = owned_program(restored.model.apply)(restored.variables, noise, time, **given)
         np.testing.assert_array_equal(loaded, before)
         diffusers_reads(task, source.source, saved, restored.model, restored.variables, noise, given)
-        if restored.autoencoder is None or source.autoencoder is None:
-            raise ValueError(f"the {task} pipeline holds no autoencoder")
-        np.testing.assert_array_equal(program(restored.autoencoder.decode)(restored.variables["autoencoder"],
-                                                                          noise),
-                                      program(source.autoencoder.decode)(trained["autoencoder"], noise))
+        if restored.autoencoder is None:
+            raise ValueError(f"the reloaded {task} pipeline holds no autoencoder")
+        decoded = owned_program(restored.autoencoder.decode)(restored.variables["autoencoder"], noise)
+        np.testing.assert_array_equal(decoded, calls.decode(trained["autoencoder"], noise))
         if source.finish is not None:
             if restored.finish is None:
                 raise ValueError(f"the {task} pipeline lost its safety checker on reload")
@@ -300,21 +305,22 @@ def check_pipeline(directory, streamed: bool = False):
     reference = dict(np.load(directory / "reference.npz"))
     meta = json.loads((directory / "reference.json").read_text()) if (directory / "reference.json").exists() else {}
     key = jax.random.PRNGKey(17)
-    source = bundle(directory)
-    qualified(directory.name, source, reference, meta, key)
+    calls = Calls(bundle(directory))
+    qualified(directory.name, calls, reference, meta, key)
     if streamed:
         # The streamed load, the update's: the whole one released here, one pipeline held at a time.
-        source = streamed_parity(directory, source, reference, meta, key)
+        calls = streamed_parity(directory, calls.source, reference, meta, key)
     print(json.dumps({"directory": str(directory), "walk": "held"}))
-    given, null, process, times = selection(source, meta)
+    source = calls.source
+    given, null, process, times = selection(calls, meta)
     prepared = public_start(source.text_to_image(), source, reference, meta, key, given, null, process, times)
     given, _ = walked(prepared, given, null)
     noise = jnp.asarray(reference["noise"])
-    training = train_and_reload(directory.name, source, reference, key, given, noise)
+    training = train_and_reload(directory.name, calls, reference, key, given, noise)
     print(json.dumps({"directory": str(directory), "reload": 0.0, "training": training}))
 
 
-def walk_leaves(name, source, meta, key, start, wanted=None, bypassed=False, allowed=False):
+def walk_leaves(name, calls, meta, key, start, wanted=None, bypassed=False, allowed=False):
     """Dew's leaves `wanted` (all of the task's `leaves`, by default) from `start`'s prompts, noise and
     pixels: the prompt's states, the autoencoder's encode of the pixels and decode of the noise, the walk's
     start (`public_start`), last latents and images before any safety checker through the public task call,
@@ -323,19 +329,20 @@ def walk_leaves(name, source, meta, key, start, wanted=None, bypassed=False, all
     recording keeps it. Only what the wanted leaves read is computed: the walk where a walk leaf is
     wanted."""
     wanted = leaves(name) if wanted is None else wanted
+    source = calls.source
     autoencoder = source.variables["autoencoder"]
     computed = {}
     if {"hidden", "pooled"} & set(wanted):
-        given, _ = conditions(source, prompts(start), task_kind(source, meta).startswith("xl-")
-                              or task_kind(source, meta) == "refiner")
-        computed.update(hidden=given["conditioning"].context, pooled=given["conditioning"].pooled)
+        kind = task_kind(source, meta)
+        prompt = calls.condition(prompts(start), kind.startswith("xl-") or kind == "refiner")["conditioning"]
+        computed.update(hidden=prompt.context, pooled=prompt.pooled)
     if "encoded" in wanted:
         pixels = unit_range(jnp.asarray(start["pixels"][None]))
-        computed["encoded"] = program(source.autoencoder.encode)(autoencoder, pixels, key)
+        computed["encoded"] = calls.encode(autoencoder, pixels, key)
     if "decoded" in wanted:
-        computed["decoded"] = program(source.autoencoder.decode)(autoencoder, jnp.asarray(start["noise"]))
+        computed["decoded"] = calls.decode(autoencoder, jnp.asarray(start["noise"]))
     if set(GROUPS["walk"]) & set(wanted):
-        given, null, process, times = selection(source, meta, prompts(start))
+        given, null, process, times = selection(calls, meta, prompts(start))
         task = source.text_to_image()
         prepared = public_start(task, source, start, meta, key, given, null, process, times, bypassed)
         walked = checking(task, 2.0) if allowed else replace(task, finish=None)
@@ -350,7 +357,7 @@ def walk_leaves(name, source, meta, key, start, wanted=None, bypassed=False, all
     return {leaf: np.asarray(computed[leaf]) for leaf in wanted}
 
 
-def qualified(name, source, reference, meta, key, label=""):
+def qualified(name, calls, reference, meta, key, label=""):
     """`source`'s walk through its public task call on par with its saved pipeline's own Diffusers
     pipeline over drawn prompts, noise and pixels (check 1, `walk_leaves` against the task's recording),
     each group of its leaves on its own seeds (`groups`, WALK_SEEDS), SDXL's image call from Dew's own
@@ -362,10 +369,11 @@ def qualified(name, source, reference, meta, key, label=""):
     from reference_error import as_given, assert_as_exact, indexed_recording, recording
 
     draw = draw_for(name)
+    source = calls.source
     mask = {"mask": reference["mask"]} if "mask" in reference else {}
 
     def dew(wanted, bypassed=False, allowed=False):
-        return as_given(lambda index, inputs: walk_leaves(name, source, meta, key, {**inputs, **mask}, wanted,
+        return as_given(lambda index, inputs: walk_leaves(name, calls, meta, key, {**inputs, **mask}, wanted,
                                                           bypassed, allowed))
 
     for group, held in groups(name).items():
@@ -391,15 +399,16 @@ def qualified(name, source, reference, meta, key, label=""):
                                                    leaves=("images",))
         assert_as_exact(dew(("images",), allowed=True), recorded, drawn,
                         f"{label}{name} images its finish allows", seeds=seeds, truth_fn=truth)
-        finished(source, reference, meta, key)
+        finished(calls, reference, meta, key)
 
 
-def finished(source, reference, meta, key):
+def finished(calls, reference, meta, key):
     """`source`'s public task call with its finish on, on the saved reference's inputs: each row blocked,
     every pixel -1, as its safety checker decides on the call's images unchecked, and every row blocked
     under a checker that flags every concept (the update's `blocking`). Its images unchecked are check 1's
     (`walk_leaves`); this is the decision the finish adds to them."""
-    given, null, process, times = selection(source, meta)
+    source = calls.source
+    given, null, process, times = selection(calls, meta)
     task = source.text_to_image()
     prepared = public_start(task, source, reference, meta, key, given, null, process, times)
 
@@ -439,8 +448,9 @@ def streamed_parity(directory, whole, reference, meta, key):
     for left, right in zip(jax.tree.leaves(streamed.variables), jax.tree.leaves(whole.variables),
                            strict=True):
         np.testing.assert_array_equal(np.asarray(left), np.asarray(right))
-    qualified(directory.name, streamed, reference, meta, key, label="streamed ")
-    return streamed
+    calls = Calls(streamed)
+    qualified(directory.name, calls, reference, meta, key, label="streamed ")
+    return calls
 
 
 def pipeline_arms(site, root=None):
@@ -461,10 +471,10 @@ def pipeline_arms(site, root=None):
     reference = np.load(directory / "reference.npz")
     meta = json.loads((directory / "reference.json").read_text()) if (directory / "reference.json").exists() else {}
     mask = {"mask": reference["mask"]} if "mask" in reference else {}
-    source, key, held = bundle(directory), jax.random.PRNGKey(17), groups(task)[group]
+    calls, key, held = Calls(bundle(directory)), jax.random.PRNGKey(17), groups(task)[group]
 
     def dew(dtype, inputs):
-        return walk_leaves(task, source, meta, key, {**inputs, **mask}, held)
+        return walk_leaves(task, calls, meta, key, {**inputs, **mask}, held)
 
     return RECORDINGS / f"{task}-{group}.npz", draw_for(task), dew, held
 
@@ -481,7 +491,8 @@ def grid_walker(directory):
     from diffusers_scheduler_pipeline_reference import STEPS, scheduler
 
     source = bundle(directory)
-    given, null = conditions(source)
+    calls = Calls(source)
+    given, null = calls.condition(SAVED, extended=False), calls.condition(SAVED, extended=False, negative=True)
 
     @functools.cache
     def walking(name):
