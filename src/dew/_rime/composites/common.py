@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import rime as _rime
 from jax import lax
+from jax.core import ShapedArray
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _facts
@@ -129,28 +130,35 @@ class Launch:
 
 def launch(run: Callable, *operands, **attrs) -> Launch:
     """`run(*operands, **attrs)`'s launches as Rime's planner is asked of them (`Launch`), each array operand
-    (a tracer, an abstract value) at its shape and dtype alone: a dispatch launches a shard's whole rows each
-    (a rows family's map), whose launches a planner reads at their rows' widths and dtypes, so they are
-    planned unplaced, never traced under a mesh's placement of the call's (an Explicit axis splitting its
-    rows, which a launch's flattening of them cannot keep)."""
-    def unplaced(operand):
-        return (jax.ShapeDtypeStruct(operand.shape, operand.dtype)
-                if isinstance(operand, (*_ARRAYS, jax.ShapeDtypeStruct)) else operand)
+    (a tracer, an abstract value) at its shape, dtype and weak type alone (`_unplaced`): a dispatch launches
+    a shard's whole rows each (a rows family's map), whose launches a planner reads at their rows' widths
+    and dtypes, so they are planned unplaced, never traced under a mesh's placement of the call's (an
+    Explicit axis splitting its rows, which a launch's flattening of them cannot keep)."""
+    return Launch(run, tuple(_unplaced(jax.typeof(operand) if isinstance(operand, _ARRAYS) else operand)
+                             for operand in operands), tuple(sorted(attrs.items())))
 
-    return Launch(run, tuple(unplaced(operand) for operand in operands), tuple(sorted(attrs.items())))
+
+def _unplaced(operand):
+    """An abstract value (`_ABSTRACT`: a struct, a tracer's aval) as Rime's planner is asked of it, a struct
+    at its shape, dtype and weak type alone; any other operand as it is."""
+    if isinstance(operand, _ABSTRACT):
+        return jax.ShapeDtypeStruct(operand.shape, operand.dtype, weak_type=operand.weak_type)
+    return operand
 
 
 def verdict(sm: str, asked, launch: Callable, *operands) -> str | None:
     """Why Rime's planner declines on `sm` the composites `launch` makes at `operands` (`declined`), None
     where it takes them: one trace of a call's launches for every call alike in a process (a model's layers
-    of one shape, its forward and its dispatch's own route; row 20216), by its key (`verdict_key`: `sm`, the
-    context a trace reads, `asked` and the operands' types), held beside the facts its trace read
-    (`_facts.recording`, a quantized model's rule at the layer among them), so it is taken again only where
-    each answers as it did (`_facts.still`, row 20275), and those facts read again where it is
-    (`_facts.replay`). The probe's routes are its own (`generation.routes(alone=True)`): its decisions (a
-    prologue's norm) no caller runs. The one cache of the planner's verdicts (row 20276)."""
+    of one shape, its forward and its dispatch's own route), by its key (`verdict_key`: `sm`, the context a
+    trace reads, `asked` and the operands' types, each abstract one probed as it is keyed, unplaced:
+    `_unplaced`), held beside the facts its trace read (`_facts.recording`, a quantized model's rule at the
+    layer among them), so it is taken again only where each answers as it did (`_facts.still`), and those
+    facts read again where it is (`_facts.replay`). The probe's routes are its own
+    (`generation.routes(alone=True)`): its decisions (a prologue's norm) no caller runs. The one cache of the
+    planner's verdicts."""
     from dew.nn.kernels import generation
 
+    operands = jax.tree.map(_unplaced, operands)
     place, held = verdict_key(sm, (asked, operands))
     for reason, reads, _ in _VERDICTS.get(place, ()):
         if _facts.still(reads):
@@ -171,11 +179,12 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
     """The key of Rime's planner's verdict on a call (`verdict`): its target `sm`, the context a trace reads
     (`options.trace_context`, a launch's: the GPU assumed, the mesh, the run's numerics among it), and what
     the planner traces of the call (`asked`) as a hook's trace is keyed (`tuning.held_key`: a field hook by
-    its fields), each array in it by its type (a tracer's, its placement among it), each scalar and abstract
-    value as it is, a function by what it computes (its code, its defaults and what it closes over, each
-    keyed so: a launch a call builds anew, closing over its statics, keyed alike for every call alike), a
-    partial by its function and arguments, a dataclass by its fields' keys, and any other leaf by its
-    identity; the objects keyed by identity returned apart."""
+    its fields), each array in it by its type (a tracer's, its placement among it), an abstract value by its
+    shape, dtype and weak type alone however it is stated (a struct, a tracer's aval: one call probed under
+    both asks once), each scalar as it is, a function by what it computes (its code, its defaults and what it
+    closes over, each keyed so: a launch a call builds anew, closing over its statics, keyed alike for every
+    call alike), a partial by its function and arguments, a dataclass by its fields' keys, and any other leaf
+    by its identity; the objects keyed by identity returned apart."""
     from dew.nn.kernels import options, tuning
 
     held: list = []
@@ -207,6 +216,8 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
     def abstract(leaf):
         if isinstance(leaf, _ARRAYS):
             return jax.typeof(leaf)
+        if isinstance(leaf, _ABSTRACT):
+            return "abstract", tuple(leaf.shape), jnp.dtype(leaf.dtype), leaf.weak_type
         if isinstance(leaf, (types.FunctionType, functools.partial)):
             return by_parts(leaf)
         if isinstance(leaf, _PLAIN) or callable(leaf):
@@ -223,9 +234,12 @@ def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
 _ARRAYS = (jax.Array, np.ndarray)
 """The leaves a verdict's key holds by their type (`verdict_key`): arrays, a tracer among them."""
 
-_PLAIN = (jax.ShapeDtypeStruct, np.generic, np.dtype, bool, int, float, complex, str, bytes, enum.Enum)
-"""The leaves a verdict's key holds as they are (`verdict_key`): an abstract value, a scalar, a dtype, a
-name."""
+_ABSTRACT = (jax.ShapeDtypeStruct, ShapedArray)
+"""The abstract values a verdict's key holds by their shape, dtype and weak type (`verdict_key`): a launch's
+operands planned unplaced (`launch`), stated as a struct by one caller and as a tracer's aval by another."""
+
+_PLAIN = (np.generic, np.dtype, bool, int, float, complex, str, bytes, enum.Enum)
+"""The leaves a verdict's key holds as they are (`verdict_key`): a scalar, a dtype, a name."""
 
 
 def declined_here(launch: Callable, *operands) -> str | None:
@@ -489,7 +503,7 @@ def _first_split(whole: jax.Array, splits: int, axis: int, empty: float = 0.0) -
     """`whole` in f32 as the first of `splits` along a new `axis`, `empty` in the others: a split launch's
     partials, where its meaning computes them all in one. Chosen by the split's index, neither padded nor
     scattered: on a mesh, XLA inlines a composite that holds a pad as arithmetic of its own, and launches
-    nothing (row 20153)."""
+    nothing."""
     laid = jnp.expand_dims(whole.astype(jnp.float32), axis)
     first = jnp.arange(splits).reshape([splits if at == axis else 1 for at in range(laid.ndim)]) == 0
     return jnp.where(first, laid, jnp.float32(empty))

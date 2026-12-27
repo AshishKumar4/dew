@@ -786,9 +786,9 @@ class Saturation:
   that has run its iterations, stops there, so one iteration may pass the count before it is read.
 - `growth` and `depth` (`SATURATION`: 64 and 4) sit above what the registered sets reach at their fixpoint, and
   are measured again when a set changes.
-- A scan's two derivations stop at the same limits (`Saturation.sized`): the token
-  programs' affine form and the chunk's forms each saturate within `growth` times the rows their e-graph holds
-  as registered and `depth` times their longest chain. Measured over the shipped scans' declarations (the scan,
+- A scan's two derivations stop at the same limits, as Rime reads `SATURATION`: nodes at `growth` times the
+  equations their e-graph holds as registered, iterations at `depth` times their longest chain, the token
+  programs' affine form and the chunk's forms each saturating within them. Measured over the shipped scans' declarations (the scan,
   join, recurrence and Kimi Linear tests' derivations, as this sizing landed): the fullest graph and the longest
   run each reached under half their limit, and none stopped. A token program a limit stops before its affine form is refused, the refusal
   naming the limits; a chunk graph a limit stops is extracted as it stands, each form in it the chunk's own.
