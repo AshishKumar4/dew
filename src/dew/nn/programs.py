@@ -649,7 +649,7 @@ def traced_as(traced: jax.stages.Traced, closed: jcore.Jaxpr) -> jax.stages.Trac
 
 def pickled(program: jcore.Jaxpr) -> bytes:
     """`program`, a closed jaxpr, as a pickle carries it to another process (a lowering worker's,
-    `dew.nn.kernels.lowering_workers`), which `unpickled` reads back: each variable one object
+    `dew.nn.kernels.lowering_workers`), which `pickle.loads` reads back: each variable one object
     however often the program reads it, each equation's primitive by the module attribute binding it, its
     parameters, literals and constants as a pickle carries them, its nested programs alike, its equations'
     names and contexts kept and their tracebacks left behind (no pickle carries one). A program of effects or
@@ -659,11 +659,6 @@ def pickled(program: jcore.Jaxpr) -> bytes:
     held = io.BytesIO()
     _ProgramPickler(held, protocol=pickle.HIGHEST_PROTOCOL).dump(program)
     return held.getvalue()
-
-
-def unpickled(carried: bytes) -> jcore.Jaxpr:
-    """The program `pickled` carried, its primitives the ones this process's modules bind."""
-    return pickle.loads(carried)
 
 
 def _program_part(part) -> tuple | NotImplementedType:

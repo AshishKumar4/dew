@@ -39,6 +39,7 @@ import contextvars
 import dataclasses
 import functools
 import math
+import pickle
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -955,7 +956,7 @@ class _Rewritten:
 
 def _rewritten_back(carried: bytes, structure) -> _Rewritten:
     """A `_Rewritten` a pickle carried (`_Rewritten.__reduce__`): its flat program alone."""
-    return _Rewritten(programs.unpickled(carried), structure)
+    return _Rewritten(pickle.loads(carried), structure)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)

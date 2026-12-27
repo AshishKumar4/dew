@@ -62,7 +62,7 @@ def _gemm_scaled_truth(partial, rows, columns):
 
 
 def _gemm_scaled(partial, rows, columns):
-    return precision.scaled_partial(partial, rows[:, None], columns[None, :])
+    return precision.twice_scaled(partial, rows[:, None], columns[None, :])
 
 
 def _gemm_scale_draw(seed, operands):
