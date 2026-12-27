@@ -10,7 +10,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964, 20616, 20653, 20654]
 - Low-precision and decode-size GEMMs. [483, 4518, 20643, 20652]
-- Performance measurements. [569, 1378, 20615, 20636, 20664]
+- Performance measurements. [569, 1378, 20615, 20636]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 20644, 20650, 20651]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 14190, 14493, 19611]
@@ -67,7 +67,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - RL: lossless records, composed methods and real publication. [729, 605, 20620, 20621, 20626, 20655, 20657]
-- Serving and RL measured where users run them. [5568, 20246, 20610, 20625, 20630]
+- Serving and RL measured where users run them. [5568, 20610, 20625, 20630]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [20623, 5625]
 - P0 findings. [16709]
 - Every decoder scans: one stacked program from training to serving. [20629]
@@ -94,10 +94,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 20613]
 - P0 findings. [16588]
-- dew-ops: the land queue, the GPU fleet and its tier. [19469, 20632, 20640]
 - Final post18 native wheels and Python correction. [19945]
-- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20635, 20641, 20642]
-- Dew's CI, test cache and compile-ahead tests. [11756, 14356, 20663]
+- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20635, 20641]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
 - P1 findings. [19771]
 - The whole suite's wall as CI's own cost. [20662]
+- dew-ops: the land queue, the GPU fleet and its tier. [19469]
+- Dew's CI, test cache and compile-ahead tests. [11756, 14356]
