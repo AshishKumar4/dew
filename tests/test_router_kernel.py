@@ -150,7 +150,9 @@ def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device(monk
             planned.append(tuple(operand.shape for operand in operands))
         return native(sm, name, operands, *args, **kwargs)
 
-    monkeypatch.setattr(common, "_VERDICTS", {})
+    # Start both admission and native planning cold, even after another
+    # test has lowered the same expert geometry.
+    common._VERDICTS.clear()
     common._plan_of.cache_clear()
     monkeypatch.setattr(rime, "codegen_plan_xla_composite", plan)
     with nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes:

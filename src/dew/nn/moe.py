@@ -590,7 +590,7 @@ class Router(nn.Module):
                           own=self._chooses_by_scores(tokens, media, routes, blocks),
                           dtype=jnp.dtype(logits.dtype), launch=launched)
         if select(ROUTER, case).kernel == 'rime':
-            local = functools.partial(routed, form=form, counted=counted)
+            local = functools.partial(routed, **dict(launched.attrs))
             if rows is None:
                 choices = local(logits, *side)
             else:
