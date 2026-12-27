@@ -81,8 +81,8 @@ def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], d
 
 
 def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: Mapping[str, int],
-           reported: bool, returncode: int | None, expired: float | None, running: str | None, started: bool = True,
-           reached: str | None = None, first_selected: Sequence[str] | None = None
+           reported: bool, returncode: int | None, expired: float | None, running: str | None,
+           started: bool = True, reached: str | None = None, first_selected: Sequence[str] | None = None
            ) -> tuple[list[str], list[tuple[ET.Element, str, ET.Element]], dict]:
     """Test file `name`'s grade in its task (ci.py's `tested`): what makes its row red, its failed cases, and
     what turned it red (`red_as`). `own` contains the file's cases across all processes. Only the last
@@ -119,11 +119,11 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     if first_selected is not None:
         chosen = {node for node in first_selected if holds(name, node)}
         selected = len(chosen)
-        missing = sorted(chosen - observed) if chosen else ["unreadable initial selection"]
+        missing = sorted(chosen - observed) if first_selected else ["unreadable initial selection"]
     # A file whose cases say it is red whole already (a failed case, a skip on a missing import) keeps it.
     partial = (expired is not None and not spent and bool(own) and not failed and not skipped
                and (selected is None or reported_tests < selected))
-    unstarted = expired is None and not started and not reported and returncode != 0
+    unstarted = expired is None and not started and not reported and returncode != 0 and not (failed or skipped)
     exited = [] if (expired is not None and not spent) or unstarted else \
         exit_red(returncode, cases, own, deselected, name, reached)
     unaccounted = ([] if exited or unreached or unstarted or (reported and (own or deselected))
@@ -152,8 +152,11 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     cause = ({} if not red else red_as(STALE, []) if unreached or unstarted or partial
              else red_as("deadline", []) if spent
              else red_as("whole", []) if whole else red_as("nodes", nodes))
-    if nodes and not cause["failed"]:
-        cause["failed_cases"] = nodes
+    if nodes:
+        cause["failure_messages"] = {node_of(case): node.get("message") or ""
+                                     for case, _, node in failed if case.get("classname")}
+        if not cause["failed"]:
+            cause["failed_cases"] = nodes
     return red, failed, cause
 
 

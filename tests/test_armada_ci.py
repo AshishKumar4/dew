@@ -924,8 +924,9 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pins", f"--tier-gpu={gpu}",
                         f"--junitxml={report}", "tests/test_marked.py"], check=True,
                        env={**os.environ, "PYTHONPATH": str(ROOT / "tools/armada")})
-        assert {case.get("name") for case in ET.parse(report).iter("testcase")
-                if case.find("skipped") is None} == expected
+        cases = list(ET.parse(report).iter("testcase"))
+        assert {case.get("name") for case in cases} == expected
+        assert all(case.find("skipped") is None for case in cases)
 
     bad_payloads = [
         (b"{truncated", "plugin crashed mid-write"),

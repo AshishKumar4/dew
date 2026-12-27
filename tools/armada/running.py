@@ -740,7 +740,7 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
 def row_tests(name: str, own: list[ET.Element],
               collection_info: Mapping[str, Any] = MappingProxyType({})) -> dict:
     """Row `name`'s tests, each by its node with its seconds (`tests`): its cases `own`, a run past a
-    recycle's earlier ones among them (`ran_in_processes`); those of them pytest skipped (`skipped`); that they
+    recycle's earlier ones among them (`ran_in_processes`); those pytest skipped (`skipped`); that they
     are the whole attempt's (`attempt_scope`), as trainci's timings read it; and the post-deselection
     `cpu_eligible`/`device_only` node IDs recorded during collection so fresh and cached rows alike carry
     skip eligibility without re-collecting (rows 14313, 18996)."""

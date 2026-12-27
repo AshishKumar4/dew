@@ -114,7 +114,7 @@ def test_a_row_run_past_a_recycle_is_keyed_by_what_each_of_its_processes_ran(ci,
         assert reusable_now(ci, ["tests/test_plain.py"]) == [held], ran
 
 
-@pytest.mark.parametrize("fail", [(), ("a",), ("a", "b")])
+@pytest.mark.parametrize("fail", [(), ("a",), ("a", "b"), ("a", "launch")])
 def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path, monkeypatch, fail):
     """A later process of one row (past its recycle bound) runs on the commit's checkout, not on
     what the process before it left: a tracked file it changed checked out again and a file it made removed
@@ -132,12 +132,24 @@ def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path
     interpreter(tmp_path, "3.12")
     monkeypatch.delenv("DEW_RECORDS", raising=False)
     monkeypatch.setattr(ci.run_keys, "record", lambda *args, **_kw: set())
+    if "launch" in fail:
+        watched = ci.watched_pytest
+        starts = 0
+
+        def launch(*args):
+            nonlocal starts
+            starts += 1
+            return watched(*args) if starts == 1 else (1, "", False, "", None, set(), {})
+
+        monkeypatch.setattr(ci, "watched_pytest", launch)
     out = tmp_path / "verdict.json"
     ci.tested("3.12", ["tests/test_recycled.py"], "", out, 600.0, "off", 5.0, "", {}, recycle_at=1,
               recorded=True)
     [row] = json.loads(out.read_text())["rows"]
     assert row["exitCode"] == int(bool(fail)), row["output"]
-    if fail:
+    if "launch" in fail:
+        assert row["kind"] == "whole" and row["failed_cases"] == ["tests/test_recycled.py::test_a"]
+    elif fail:
         assert row["kind"] == "nodes"
         assert set(row["failed"]) == {f"tests/test_recycled.py::test_{node}" for node in fail}
 

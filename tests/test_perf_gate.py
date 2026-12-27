@@ -108,31 +108,36 @@ def test_attention_benchmark_filters_vendor_support(with_deterministic_ops, monk
     assert not wide["served"] and supported["served"] and supported["forward_backward_ms"] > 0, supported
 
     # The benchmark must identify the arm it actually ran, even when its first choice cannot serve.
-    measured: set[str] = set()
-
-    def bind(name, *args, **kwargs):
-        def call(q, k, v):
-            measured.add(name)
-            return q + v
-        return call
+    import jax
 
     unavailable: set[str] = set()
+    measured: list[str] = []
 
     def kernel(name):
         return SimpleNamespace(refused=lambda facts, forced: "unavailable" if name in unavailable else None)
 
+    def samples(call, *, warmup, repeats):
+        if repeats:
+            measured.append(call())
+        return [0.001] * repeats
+
+    # Use the production G4 shapes for selection without allocating or timing their tensors on CPU.
     monkeypatch.setattr(tool, "ATTENTION", SimpleNamespace(kernel=kernel))
-    monkeypatch.setattr(tool, "attention_fn", bind)
-    config = tool.BenchmarkConfig(forward_only=True, sequence_lengths=(32,), head_dims=(64,),
-                                  batch_size=1, heads=2, causal=(True,), steps=2)
-    with generation.assumed("sm90"):
-        for winner in ("flash", "cudnn"):
+    monkeypatch.setattr(jax.random, "normal", lambda key, shape, dtype: jax.ShapeDtypeStruct(shape, dtype))
+    monkeypatch.setattr(tool, "attention_fn", lambda name, *args, **kw: lambda: name)
+    monkeypatch.setattr(tool, "_selected", lambda name, fn, *args: (fn, fn()))
+    monkeypatch.setattr(tool, "samples", samples)
+    with generation.assumed(generation.gpu_target("g4")):
+        for width, winner in ((128, "cudnn"), (256, "flash"), (256, "cudnn")):
+            config = tool.BenchmarkConfig(forward_only=True, sequence_lengths=(4096,), head_dims=(width,),
+                                          batch_size=1, heads=32, kv_groups=4, causal=(True,), steps=2)
             measured.clear()
             ours, vendor = tool.measure(tool.cases(config), config)
-            assert measured == {"rime", winner}
+            assert measured.count(winner) == measured.count("rime") == config.steps
             assert ours["forward_reference"] == vendor["implementation"] == winner
-            assert vendor["forward_ms"] > 0 and ours["forward_ratio"] > 0
-            unavailable.add(winner)
+            if winner == "flash":
+                unavailable.add("flash")
+        unavailable.add("cudnn")
         ours, vendor = tool.measure(tool.cases(config), config)
         assert not vendor["served"] and "forward_reference" not in ours
 
@@ -218,4 +223,4 @@ def test_a_step_compiled_ahead_for_an_absent_gpu_is_a_sample_of_its_planners_sec
     assert isinstance(seconds, float) and seconds > 0
     assert set(plan) == set(gate.SELECTED) and plan["split"] == 1
     # Its seconds by their parts: JAX's traces, lowerings and compiles, and the algebra's passes.
-    assert set(parts) == {"traced", "lowered", "compiled", "start"} and parts["compiled"] > 0
+    assert parts and set(parts) == {"traced", "lowered", "compiled", "start"} and parts["compiled"] > 0
