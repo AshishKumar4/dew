@@ -364,8 +364,10 @@ def contracted_placement(
     batch_axes = {n for entry in batch_owned for n in mesh_axes(entry)}
     if batch_axes:
         for a, b in zip(left_contracted, right_contracted, strict=True):
-            lefts[a] = _place(lefts[a], tuple(n for n in _axes(lefts[a]) if n in explicit and n not in batch_axes))
-            rights[b] = _place(rights[b], tuple(n for n in _axes(rights[b]) if n in explicit and n not in batch_axes))
+            lefts[a] = _place(lefts[a], tuple(
+                n for n in _axes(lefts[a]) if n in explicit and n not in batch_axes))
+            rights[b] = _place(rights[b], tuple(
+                n for n in _axes(rights[b]) if n in explicit and n not in batch_axes))
     for (d_l, d_r), out_entry in zip(zip(left_batch, right_batch, strict=True), batch_owned, strict=True):
         ordered = mesh_axes(out_entry)
         lefts[d_l] = _place(lefts[d_l], ordered)

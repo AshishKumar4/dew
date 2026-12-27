@@ -201,7 +201,7 @@ def xla_contracted_dot(
     operands under forced `grouped_matmul="xla"`, runs the local dot inside `shard_map` with its
     non-manual output placement and emits `jax.lax.psum` outside `rime.xla_passthrough` so post51
     preserves composite identity on the local dot (row 20502)."""
-    from dew.mesh import contracted_placement
+    from dew.mesh import contracted_placement, summed_over
 
     from ..sharding import explicit_placement, mapped_part
     from . import selection
@@ -209,7 +209,7 @@ def xla_contracted_dot(
     forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == "xla"
     lhs, rhs, contracted_placed, summed = contracted_placement(
         lhs, rhs, dimension_numbers, separate_collectives=forced_xla)
-    base_placed = (jax.sharding.NamedSharding(placed.mesh, placed.spec.update(unreduced=frozenset()))
+    base_placed = (jax.sharding.NamedSharding(placed.mesh, summed_over(placed.spec, frozenset()))
                    if placed is not None and placed.spec.unreduced else placed)
     out_placed = contracted_placed if contracted_placed is not None else base_placed
     keep_unreduced = (frozenset(placed.spec.unreduced) & set(summed)
@@ -224,7 +224,7 @@ def xla_contracted_dot(
         if left is not None and right is not None:
             def run_local(a: jax.Array, b: jax.Array) -> jax.Array:
                 local_out = jax.sharding.NamedSharding(
-                    jax.sharding.get_abstract_mesh(), out_placed.spec.update(unreduced=frozenset()))
+                    jax.sharding.get_abstract_mesh(), summed_over(out_placed.spec, frozenset()))
                 return accumulated(
                     functools.partial(jax.lax.dot_general, dimension_numbers=dimension_numbers,
                                       precision=precision, out_sharding=local_out),

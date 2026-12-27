@@ -263,7 +263,7 @@ def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
     """A kernel gradient of `as_groups(matrix)` in `matrix`'s own shape and Explicit cotangent placement."""
     import functools
 
-    from dew.mesh import explicit_placement, with_partitions
+    from dew.mesh import explicit_placement, summed_over, with_partitions
 
     from ..sharding import mapped_part, placed_like
 
@@ -284,7 +284,7 @@ def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
         shaped,
         jax.sharding.NamedSharding(
             target.mesh,
-            with_partitions(target.spec.update(unreduced=cur_unreduced), target.spec.partitions),
+            with_partitions(summed_over(target.spec, cur_unreduced), target.spec.partitions),
         ),
     )
 
