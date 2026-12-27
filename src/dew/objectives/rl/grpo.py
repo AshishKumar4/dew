@@ -560,7 +560,6 @@ class GRPOObjective(TokenScorer):
         The policy's log-probabilities are recomputed from the rollout's own
         ids, so every term uses the tokens that were actually sampled.
         """
-        valid = self.admit_at(batch, step.updates)
         terms = self._terms(variables, batch, qk_stats=step.qk_stats, watched=step.watched is not None,
                             progress=self.progress(step), amax=step.amax)
         mask = terms.mask
@@ -622,22 +621,26 @@ class GRPOObjective(TokenScorer):
             # One weight a step, whichever of its microbatches reads it.
             stated = Ratio(weight, jnp.ones_like(weight))
             metrics["oprd/lambda"] = stated
-            if valid is None:
+            if self._distilled(batch):
                 distilled, distillation = self.reverse_distillation(variables, batch, terms, effective, keep,
                                                                     importance)
                 metrics.update({"oprd": Ratio(distilled, mass), **distillation})
                 objective = Ratio(objective.total + weight * distilled, mass)
-            else:
+            elif (valid := self.admit_at(batch, step.updates)) is not None:
                 from jax.core import Tracer
                 from jax.experimental import checkify
 
-                # Empty columns are legal only past decay. A plain jit
-                # drops debug checks, so the verdict must also reach the
-                # tangent. A constant NaN branch would have zero gradient.
                 check = checkify.debug_check if isinstance(valid, Tracer) else checkify.check
                 check(valid, "empty teacher support before its decay")
-                factor = jnp.where(valid, 1, jnp.nan).astype(objective.total.dtype)
-                objective = Ratio(objective.total * factor, jnp.where(valid, mass, 1))
+
+                # A plain jit drops diagnostics. Even when every sequence
+                # was rejected, propagate invalidity through the unmasked
+                # policy so its derivative cannot look like a valid update.
+                def invalid(scores):
+                    total = jnp.sum(scores, dtype=objective.total.dtype) * jnp.nan
+                    return Ratio(total, jnp.ones_like(mass))
+
+                objective = jax.lax.cond(valid, lambda _: objective, invalid, terms.policy)
         statistics, effects = objective, None
         if self.balance is not None:
             # The router positions that count are the response tokens the policy's forward reads: a token's
