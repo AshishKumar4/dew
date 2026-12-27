@@ -864,8 +864,10 @@ def _check_compile_only_prepare_state_residency(make_model, one_mesh, toks, st, 
         return prep_mem if in_leaves <= 2 else step_mem
 
     one_dev = next(iter(one_mesh.devices.flat))
+    # Only preparation can miss. Compare the same step against both pools,
+    # without asking for a separate training program for every remat policy.
     co_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0),
-                    split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+                    split=2, remat="none", advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
     co_tr.phase_passes.read(((_NoopDeviceStep(),),))
     abs_st = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=a.sharding), st)
     with pytest.MonkeyPatch.context() as mp:
