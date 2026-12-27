@@ -6,18 +6,14 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
-
-import rime as _rime
 
 from dew._rime import terms
 from dew._rime.algebra import ArenaValue
 
 if TYPE_CHECKING:
     from rime._rime import SaturationReportDict
-
-    from dew.algebra import rules
 
 
 @dataclasses.dataclass(frozen=True)
@@ -54,20 +50,6 @@ class AlgebraReport:
     limited: bool
     after: float | None
     seconds: float
-
-
-def split_native_rulesets(
-    admitted: Sequence[rules.Rules],
-) -> tuple[list[str], list[tuple[str, _rime.RimeCompiledRuleset]]]:
-    """Splits built-in Rust ruleset names from runtime-compiled `Rules.declared(...)` rulesets."""
-    builtin: list[str] = []
-    extra: list[tuple[str, _rime.RimeCompiledRuleset]] = []
-    for group in admitted:
-        if group.compiled is not None:
-            extra.append((group.name, group.compiled))
-        else:
-            builtin.append(group.name)
-    return builtin, extra
 
 
 def report_from_rust(raw: SaturationReportDict, began: float, *, after: float | None = None) -> AlgebraReport:

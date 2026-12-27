@@ -1,5 +1,5 @@
-"""Dew's algebra (docs/design/algebra.md): a jaxpr held as an e-graph of terms (`dew._rime.terms`), rules
-applied in named sets (`rules`), and each value's cheapest form under a device's prices (`dew._rime.cost`);
+"""Dew's algebra (docs/design/algebra.md): a jaxpr held as an e-graph of terms (`dew._rime.terms`), Rime's
+rules applied in named sets, and each value's cheapest form under a device's prices (`dew._rime.cost`);
 each rewrite joins the one kernel report (`dew.telemetry.derivations.rewrites`). Its saturation stops at
 `SATURATION`'s limits (§6.6).
 
@@ -8,7 +8,7 @@ in `forms`, each extracted form's value `walks.evaluator`'s.
 
 Each submodule and name is loaded where it is first read (PEP 562's module `__getattr__`, the shared
 `dew._exports.lookup` over `_EXPORTS`), never with the package: importing one module of it
-(`dew.algebra.rules`, `dew.algebra.scan`) runs this file, and an eager import here loaded the cost model and
+(`dew.algebra.carry`, `dew.algebra.scan`) runs this file, and an eager import here loaded the cost model and
 with it the kernels' templates (their resources, emission and report) into every process that read any of it,
 so the test cache keyed every such test on them (3,891 rows moved on one change to the templates' resources,
 train 1107 to 1108)."""
@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from dew._exports import lookup as _lookup
 
 if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
-    from dew.algebra import engine, forms, rules, scan, walks
+    from dew.algebra import engine, forms, scan, walks
     from dew.algebra.engine import SATURATION, AlgebraReport, Saturation
     from dew.algebra.forms import Derived, Refused
     from dew.algebra.scan import Scan
@@ -26,7 +26,6 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
 _EXPORTS = {
     "engine": "dew.algebra.engine",
     "forms": "dew.algebra.forms",
-    "rules": "dew.algebra.rules",
     "scan": "dew.algebra.scan",
     "walks": "dew.algebra.walks",
     "SATURATION": "dew.algebra.engine",
@@ -48,7 +47,6 @@ __all__ = [
     "Scan",
     "engine",
     "forms",
-    "rules",
     "scan",
     "walks",
 ]

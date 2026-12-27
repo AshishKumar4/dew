@@ -21,21 +21,12 @@ from dew import algebra
 from dew._cache import ALGEBRA
 from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
-from dew.algebra import engine, extract, linear_scan, rules
+from dew.algebra import extract, linear_scan
 from dew.nn import activations
 from dew.nn.kernels import setting
 
-
-def _pattern(name: str, sort: str = "Term") -> dict:
-    return {"kind": "var", "name": name, "sort": sort}
-
-
-def _negated(operand: dict, params: dict) -> dict:
-    return {"kind": "call", "op": "TermUnary", "args": [operand, {"kind": "str", "value": "neg"}, params]}
-
-
-def _rewrite(left: dict, right: dict) -> dict:
-    return {"kind": "rewrite", "lhs": left, "rhs": right, "when": []}
+TERMS = ["identities", "contracted", "linear", "joined", "summed"]
+"""The term rule sets a region's job here runs: Rime's that no dev-time tool alone takes."""
 
 
 def _job(region, target, admitted, *, schedule="fused"):
@@ -125,8 +116,8 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert work_chk == greedy["total_work"]
 
 
-def test_native_algebra_product_work_sums_rules_and_scan_schedule(monkeypatch):
-    """Native product work (incl. 1-byte/4-bit dtypes), sums planning, runtime rules, and scan schedule."""
+def test_native_algebra_product_work_sums_and_scan_schedule():
+    """Native product work (incl. 1-byte/4-bit dtypes), sums planning, and scan schedule."""
     target_h100 = setting.target("sm90")
     target_a100 = setting.target("sm80")
     assert op_work.product_work(64, 128, 64, on=target_h100).operations == 64 * 128 * 64
@@ -139,37 +130,6 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule(monkeypatch):
     planned = pricing.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert planned.extent == (16, 32, 8) and planned.axes == (1,)
     assert planned.spreads == ((0, 1), (1, 2)) and planned.laid is None
-    # Behavioral witness for runtime-compiled rules: double negation splices when enabled,
-    # and stays untouched when omitted.
-    def double_neg(x):
-        return jax.lax.neg(jax.lax.neg(x))
-
-    x_var, p_var = _pattern("x"), _pattern("p", "i64")
-    runtime_rs = rules.Rules.declared(
-        "test_runtime_compile",
-        "exact",
-        (rules.RuleFamily("double neg", (_rewrite(_negated(_negated(x_var, p_var), p_var), x_var),),
-                          (double_neg, lambda x: x, rules.Drawn(((4,),)))),),
-        "test",
-    )
-    with monkeypatch.context() as scope:
-        scope.setattr(rules, "RULES", rules.RULES.copy())
-        rules.register(runtime_rs)
-        _, runtime = engine.split_native_rulesets(rules.admitted(accurate=True))
-    closed = jax.make_jaxpr(double_neg)(ShapedArray((16,), jnp.float32))
-    solve, _ = _job(terms.region(closed), target_h100, [])
-    without_rt, with_rt = solve(), solve(extra_rulesets=runtime)
-    assert decode_checked_dag(without_rt["dag"]) != Term.bundle((Term.leaf(0),))
-    assert decode_checked_dag(with_rt["dag"]) == Term.bundle((Term.leaf(0),))
-
-    # Invalid argument sorts and an unbound RHS are separate failures of a runtime rule.
-    integer = _pattern("x", "i64")
-    for name, bad in (("bad_sort", _rewrite(_negated(integer, _pattern("p")), integer)),
-                      ("unbound", _rewrite(_pattern("a"), _pattern("y")))):
-        family = rules.RuleFamily(name, (bad,), rules.Drawn(((4,),)))
-        with pytest.raises(ValueError):
-            rules.Rules.declared(name, "exact", (family,), "test")
-
     # A scan's schedule supplies its target, regardless of the ambient device.
     def price(target):
         return linear_scan.derive(
@@ -197,8 +157,7 @@ def _extract_through_pipe(path):
     import os
     from concurrent.futures import ThreadPoolExecutor
 
-    admitted = [rs.name for rs in rules.admitted(accurate=False)]
-    solve, _ = _job(_rms_region(), setting.target("sm90"), admitted, schedule="carry")
+    solve, _ = _job(_rms_region(), setting.target("sm90"), TERMS, schedule="carry")
     os.mkfifo(path)
     with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as reader:
         os.set_blocking(reader.fileno(), True)
@@ -386,7 +345,6 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
     """The three traced workloads keep their root contracts and pay at most their unrevised price.
     An exact RMS extraction leaves other threads free to run while the solver writes its log."""
     target = setting.target("sm90")
-    admitted = [rs.name for rs in rules.admitted(accurate=False)]
 
     x, matrix = ShapedArray((16, 64), jnp.float32), ShapedArray((32, 64), jnp.bfloat16)
     regions = (
@@ -396,7 +354,7 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
         _rms_region(),
     )
     for region in regions:
-        solve, price = _job(region, target, admitted)
+        solve, price = _job(region, target, TERMS)
         out = solve(compute_before=True, also_extract_stable=True, per_root_variants=4)
         assert decode_checked_dag(out["dag"]) is not None
         assert out["before_cost"] is not None
@@ -415,7 +373,7 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
         assert root is not None
         tb_eq.emit_root(name, root)
     assert _rime.native_algebra_check_equivalences(
-        *tb_eq.build(), reg_eq.equations, reg_eq.depth, admitted, [("lhs", "rhs"), ("lhs", "other")],
+        *tb_eq.build(), reg_eq.equations, reg_eq.depth, TERMS, [("lhs", "rhs"), ("lhs", "other")],
         *cost.region_payload(reg_eq), literals=cost.region_contract(reg_eq)[0],
     ) == ["reorders", "not_equal"]
 
