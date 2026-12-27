@@ -472,6 +472,34 @@ def test_a_one_token_window_compiles_the_attention_pullback(target, length, widt
     assert not declined_launches(compiled)
 
 
+def test_only_visible_keys_contribute_to_each_grouped_query_head():
+    """Four query heads share two key heads and two selected columns. They see 1, 2, 1 and 0 keys."""
+    from kernel_compile import lowered_for
+
+    from dew.telemetry.instrumentation import declined_launches
+
+    def step(q, k, v, valid, dy):
+        bits = jnp.broadcast_to(jnp.array([1 << 5, 1 << 3], jnp.int32)[None, :, None], (1, 2, 64))
+        call = functools.partial(attention.scaled_dot_product_attention, implementation="rime",
+                                 key_valid=valid, key_runs=attention_masks.KeyBits(bits, reads=2))
+        return with_gradients(call)(q, k, v, dy)
+
+    q = jnp.zeros((1, 64, 4, 64), jnp.bfloat16)
+    k = jnp.zeros((1, 64, 2, 64), q.dtype).at[:, 35].set(1)
+    v = (3 * k).at[:, 5].set(1)
+    valid = jnp.zeros((1, 4, 64), bool).at[:, :2, 35].set(True).at[:, 1:3, 5].set(True)
+    inputs = q, k, v, valid, jnp.zeros_like(q).at[..., 0].set(1)
+    compiled = lowered_for(step, jax.tree.map(jax.ShapeDtypeStruct.like, inputs), "sm103").compile()
+    assert not declined_launches(compiled)
+    out, dq, dk, dv = jax.jit(step)(*inputs)
+    expected_dv = np.zeros(k.shape, np.float32)
+    expected_dv[0, 5, :, 0], expected_dv[0, 35, :, 0] = (32, 64), (96, 0)
+    np.testing.assert_array_equal(out, np.broadcast_to(np.array([3, 2, 1, 0])[:, None], q.shape))
+    np.testing.assert_array_equal(dq, np.broadcast_to(np.array([0, 0.0625, 0, 0])[:, None], q.shape))
+    np.testing.assert_array_equal(dk, 0)
+    np.testing.assert_array_equal(dv, expected_dv)
+
+
 def test_one_visible_key_can_still_have_a_score_gradient():
     """Only a single-key softmax differentiated through its output alone has a constant weight."""
     from dew.nn import attention_rime

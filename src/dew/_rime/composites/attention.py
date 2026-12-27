@@ -59,9 +59,9 @@ def _present(fields: tuple) -> tuple[jax.Array, ...]:
 class Spans(NamedTuple):
     """Which keys each query sees beside the static mask (`rime.attention`'s `spans`): per batch row and
     query, the `runs` intervals `[start, end)` (int32 `[B, Sq]`, or `[B, Sq, runs]`), a key seen in any of
-    them; with `query_ids` and `key_ids` (int32 `[B, Sq]`, `[B, Skv]` or the blockwise walk's
-    `[B, Hq, Skv]`), the document id a key has to share;
-    with `bits` (int32 `[B, ceil(Skv / 32), Sq]`), the packed words whose bit `k % 32` of word `k // 32` a
+    them. Matching `query_ids` and `key_ids` restrict it to its document. Query ids are int32
+    `[B, Sq]` and key ids are int32 `[B, Skv]` or `[B, Hq or 1, Skv]` for per-query-head validity.
+    The `bits` (int32 `[B, ceil(Skv / 32), Sq]`) are packed words whose bit `k % 32` of word `k // 32` a
     key has to have set."""
 
     start: jax.Array
