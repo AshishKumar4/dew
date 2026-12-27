@@ -1479,30 +1479,7 @@ def test_an_expert_exchange_holds_every_order():
     """`expert_exchange._exchanged`, an exchange over the expert axis bound with its reverse over the runs
     each device holds. It differentiates both the source rows and the output buffer, which starts
     at zero on every row the exchange writes."""
-    from jax.sharding import PartitionSpec as P
-
-    from dew.nn import expert_exchange
-
-    table = jnp.asarray([[2, 0, 1, 1], [1, 2, 0, 1], [0, 1, 3, 0], [1, 1, 1, 1]], jnp.int32)
-    share, width = 3, 2
-    mesh = jax.make_mesh((4,), ("expert",), axis_types=(jax.sharding.AxisType.Auto,),
-                         devices=jax.devices()[:4])
-
-    def shard(operand, output):
-        me = jax.lax.axis_index("expert")
-        starts = jnp.cumsum(table, axis=1) - table
-        sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
-        received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
-        return expert_exchange._exchanged(operand, output, sent, received, axes=("expert",))
-
-    def exchanged(operand, output):
-        return jax.shard_map(shard, mesh=mesh, in_specs=P("expert"), out_specs=P("expert"))(operand, output)
-
-    operand, direction_operand = normal_draw(16619, (4 * 4, width), (4 * 4, width))
-    direction_output, cotangent = normal_draw(16620, (4 * 4 * share, width), (4 * 4 * share, width))
-    output = jnp.zeros((4 * 4 * share, width), jnp.float32)
-    assert_contract(exchanged, (operand, output), (direction_operand, direction_output), cotangent,
-                    "an expert exchange", taking=BOUND_ORDERS, placement="local")
+    _exchange_contract(2, 16619, "an expert exchange")
 
 
 @pytest.mark.mesh(devices=4)
@@ -1512,12 +1489,17 @@ def test_a_wired_expert_exchange_holds_every_order(recipe):
     (`expert_exchange.Wired`), differentiated as the rows' own exchange, its value there that exchange's
     (`Realization.differentiated_meaning`): every order, forward and reverse (row 17670: a reverse law alone
     refused its forward mode); its operand's and its output's, whose rows it writes are zeros."""
+    _exchange_contract(128, 17329, "a wired expert exchange", recipe)
+
+
+def _exchange_contract(width: int, seed: int, label: str, recipe: str | None = None):
+    """Exercise the GPU's ragged collective and its transpose at every order on the CPU mesh."""
     from jax.sharding import PartitionSpec as P
 
     from dew.nn import expert_exchange
 
     table = jnp.asarray([[2, 0, 1, 1], [1, 2, 0, 1], [0, 1, 3, 0], [1, 1, 1, 1]], jnp.int32)
-    share, width = 3, 128
+    share = 3
     mesh = jax.make_mesh((4,), ("expert",), axis_types=(jax.sharding.AxisType.Auto,),
                          devices=jax.devices()[:4])
 
@@ -1526,20 +1508,21 @@ def test_a_wired_expert_exchange_holds_every_order(recipe):
         starts = jnp.cumsum(table, axis=1) - table
         sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
         received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
-        held = expert_exchange.wired_rows(recipe, operand) if wired else None
-        return expert_exchange._exchanged(operand, output, sent, received, axes=("expert",),
-                                          wired=held)
+        held = expert_exchange.wired_rows(recipe, operand) if wired and recipe is not None else None
+        return expert_exchange._exchanged(operand, output, sent, received, axes=("expert",), wired=held)
 
     def exchanged(operand, output, *, wired: bool = True):
         return jax.shard_map(functools.partial(shard, wired=wired), mesh=mesh, in_specs=P("expert"),
                              out_specs=P("expert"))(operand, output)
 
-    operand, direction_operand = normal_draw(17329, (4 * 4, width), (4 * 4, width))
-    direction_output, cotangent = normal_draw(17330, (4 * 4 * share, width), (4 * 4 * share, width))
+    operand, direction_operand = normal_draw(seed, (4 * 4, width), (4 * 4, width))
+    direction_output, cotangent = normal_draw(seed + 1, (4 * 4 * share, width), (4 * 4 * share, width))
     output = jnp.zeros((4 * 4 * share, width), jnp.float32)
-    plain = functools.partial(exchanged, wired=False)
-    assert_contract(exchanged, (operand, output), (direction_operand, direction_output), cotangent,
-                    "a wired expert exchange", truth_fn=plain, plain_fn=plain, placement="local")
+    plain = None if recipe is None else functools.partial(exchanged, wired=False)
+    with generation.assumed("sm90"):
+        assert_contract(exchanged, (operand, output), (direction_operand, direction_output), cotangent,
+                        label, truth_fn=plain, plain_fn=plain, placement="local",
+                        taking=BOUND_ORDERS if recipe is None else None)
 
 
 OVERFLOWED = {
