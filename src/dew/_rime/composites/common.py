@@ -367,8 +367,7 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         # Its results as the planner's probe reads them, their types alone: the decomposition traced once
         # for every call alike (`_results_of`, as the plan's), never again for each launch a probe traces.
         tree, typed = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
-        return jax.tree.unflatten(tree, [lax.full(output.shape, 0, output.dtype, sharding=output.sharding)
-                                         for output in typed])
+        return jax.tree.unflatten(tree, [lax.full(output.shape, 0, output.dtype) for output in typed])
     if _MEANING.get():
         return decomposition(*args, **clean)
     composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
@@ -462,17 +461,22 @@ def _types(operands: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
 
 
 _Typed = tuple[jax.tree_util.PyTreeDef, tuple[jax.ShapeDtypeStruct, ...]]
-"""A decomposition's outputs as a probe takes them (`_results_of`): their tree and each one's type."""
+"""A decomposition's outputs as a probe takes them (`_results_of`): their tree and each one's type,
+unplaced."""
 
 
 @functools.lru_cache(maxsize=1024)
 def _results_of(decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
                 operands: tuple[jax.ShapeDtypeStruct, ...]) -> _Typed:
     """`decomposition`'s results at `operands` under `attrs`: their tree and types, traced once
-    (`jax.eval_shape`) for every plan and planner's probe of a call alike."""
-    leaves, tree = jax.tree.flatten(jax.eval_shape(functools.partial(decomposition, **dict(attrs)),
-                                                   *operands))
-    return tree, tuple(leaves)
+    (`jax.eval_shape`) for every plan and planner's probe of a call alike, each at its shape, dtype and weak
+    type alone (a context mesh's placement no part of the key, as the probe's operands are unplaced:
+    `_unplaced`), and outside any open planner, so nothing it traces adds a verdict."""
+    with scoped(_PLANNING, None):
+        leaves, tree = jax.tree.flatten(jax.eval_shape(functools.partial(decomposition, **dict(attrs)),
+                                                       *operands))
+    return tree, tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, weak_type=leaf.weak_type)
+                       for leaf in leaves)
 
 
 @functools.lru_cache(maxsize=1024)
