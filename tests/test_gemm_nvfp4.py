@@ -241,7 +241,9 @@ def test_a_stack_of_packed_banks_reads_only_the_selected_layers_experts(choice, 
     """
     def expert_bank(layer):
         matrix, values = nvfp4_bank(20 + 4 * layer, held, 256, 128)
-        return formats.MxFp8Bank.of(jnp.asarray(values, jnp.bfloat16)) if choice == "grouped_matmul" else matrix
+        if choice == "grouped_matmul":
+            return formats.MxFp8Bank.of(jnp.asarray(values, jnp.bfloat16))
+        return matrix
 
     banks = list(map(expert_bank, range(3)))
     stack = jax.tree.map(lambda *fields: jnp.stack(fields), *banks)
@@ -252,7 +254,8 @@ def test_a_stack_of_packed_banks_reads_only_the_selected_layers_experts(choice, 
     def pulled(rows, matrix, layer=None):
         def product(x):
             return gemm.gemm(x, matrix, sizes, gather=table, layer=layer, compute=jnp.bfloat16,
-                             out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
+                             out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT,
+                             interpret_on_cpu=True)
 
         out, pull = jax.vjp(product, rows)
         return out, pull(cotangent)[0]
