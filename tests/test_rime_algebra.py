@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 import sys
 
 import jax
@@ -37,10 +38,9 @@ def _rewrite(left: dict, right: dict) -> dict:
     return {"kind": "rewrite", "lhs": left, "rhs": right, "when": []}
 
 
-def test_a_stored_derivation_reads_back_under_its_own_name_alone(tmp_path):
+def test_a_stored_derivation_reads_back_under_its_own_name_alone(tmp_path, monkeypatch):
     """The catalogue owns verified derivations and its manifest entries. Foreign files block publication."""
     import hashlib
-    import json
     from pathlib import Path
 
     from tool_support import run_from
@@ -48,16 +48,16 @@ def test_a_stored_derivation_reads_back_under_its_own_name_alone(tmp_path):
     from dew import _files
 
     name, record = "a" * 40, {"format": stored.FORMAT, "ok": True}
-    framed = stored._framed(name, record)
+    directory = tmp_path / "derived"
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(directory))
+    current, old = Path(f"{name}.json"), Path("b" * 40 + ".json")
+    stored.written(name, record)
+    framed = (directory / current).read_bytes()
     assert stored._record(name, framed) == record
     for held, raw in (("b" * 40, framed), (name, framed[:-1] + bytes([framed[-1] ^ 1]))):
         with pytest.raises(stored.Torn):
             stored._record(held, raw)
 
-    directory = tmp_path / "derived"
-    directory.mkdir()
-    current, old = Path(f"{name}.json"), Path("b" * 40 + ".json")
-    (directory / current).write_bytes(framed)
     body = json.dumps({"format": 1, "forms": []})
     digest = hashlib.blake2b(f"{old.stem}\n{body}".encode(), digest_size=20).hexdigest()
     (directory / old).write_text(f"{digest}\n{body}")
@@ -507,7 +507,8 @@ def test_the_store_command_verifies_a_batch_of_verdicts_without_jax(tmp_path):
     name, other = "0" * 39 + "1", "0" * 39 + "2"
     verdicts = tmp_path / "verdicts"
     verdicts.mkdir()
-    raw = stored._framed(name, {"format": _rime.ALGEBRA_VERDICT_FORMAT, "optimum": 1.5, "chosen": [0.0, 1.0]})
+    payload = {"format": _rime.ALGEBRA_VERDICT_FORMAT, "optimum": 1.5, "chosen": [0.0, 1.0]}
+    raw = _rime.algebra_store_encode(_rime.algebra_store_key_hex(name), json.dumps(payload).encode())
     good, *written = (verdicts / f"{name}.json", verdicts / f"{other}.json", verdicts / f"{name}.bin",
                       tmp_path / f"{name}.json")
     for path in (good, *written):

@@ -21,13 +21,13 @@ its axes' names and types and none of their sizes (`_keys.unsized`), beside its 
 each output, opaque input and shaped term, its parameter slots normalized): a derivation reads whether an axis
 is explicit or manual (`terms.unplaced_equation`, a tangent sum's add), never its size, so a run on one device
 and one on eight read one entry (its forms in a process, which hold their mesh's avals, are kept per mesh,
-`setting.context`). Written whole (`dew._files.write_atomically`) and read back exactly: each chosen term
+`setting.context`). Rime writes each entry atomically. The reader reconstructs each chosen term
 through the Term language's constructors (`CONSTRUCTORS`, `get_callable_args`), its arguments as their
 literals, a vector as written (each typed vector a term of its own), each term once in a
 table its forms index (`_Writer`: a term its forms share is written once); the parameters, literals and shapes
 the derivation appended to its region past its trace by their primitive's name and their values' types, in
 their order (the shapes it appended, its appended literals' own, `_appended`), the region itself traced
-afresh. No value is pickled or evaluated. An entry's text is digested with its name (`_summed`), and one whose
+afresh. No value is pickled or evaluated. Rime binds each record to its name. A record whose
 digest is not its own is not decoded; an entry is checked against the region it extends as it decodes (each
 value of its kind, each term's leaf, literal, parameter and state in range, each state of a side its form
 reads, each count and part of its forms the region's) before any of it is taken, and the region extended once
@@ -61,7 +61,7 @@ import rime as _rime
 from jax.core import ShapedArray
 from jax.extend.core import Jaxpr, Primitive, primitives
 
-from dew import _code, _environment, _files, _keys
+from dew import _code, _environment, _keys
 from dew._builds import dew_cache_dir
 from dew._rime import terms
 from dew._rime.terms import Term
@@ -189,7 +189,7 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     such an entry is no state a run leaves, and none is ever read in its region's place."""
     try:
         found = _rime.algebra_store_read_from_dirs(
-            [directory(), shipped()], f"{name}.json", _store_key(name)
+            [directory(), shipped()], f"{name}.json", _rime.algebra_store_key_hex(name)
         )
     except _rime.StoreTornError:
         _log.info("the stored derivation %s is torn: derived afresh and written whole", name)
@@ -279,40 +279,21 @@ def entry(path: str | os.PathLike) -> bool:
     return True
 
 
-def _store_key(name: str) -> str:
-    """Domain-separated 32-byte BLAKE3 key hex binding `RIMEDER1` frames to `name`."""
-    return _rime.algebra_store_key_hex(name)
-
-
-def _decode_payload(payload: bytes, layout: int = FORMAT) -> dict:
+def _decode_payload(payload: bytes) -> dict:
     record = json.loads(payload.decode("utf-8"))
     fmt = record.get("format") if isinstance(record, dict) else None
-    if not isinstance(record, dict) or type(fmt) is not int or fmt != layout:
+    if type(fmt) is not int or fmt != FORMAT:
         raise ValueError("an entry of another layout")
     return record
 
 
-def _record(name: str, text: bytes, layout: int = FORMAT) -> dict:
-    """The record an entry `name` of `text` holds, BLAKE3-verified by `rime-algebra` (`RIMEDER1`)
-    before JSON decoding (`Torn` on checksum/magic/key failure) and checked against `layout`."""
+def _record(name: str, text: bytes) -> dict:
+    """Read a derivation after Rime verifies its frame and the key it belongs to."""
     try:
-        payload = _rime.algebra_store_decode(_store_key(name), text)
+        payload = _rime.algebra_store_decode(_rime.algebra_store_key_hex(name), text)
     except _rime.StoreTornError as err:
         raise Torn(str(err)) from None
-    return _decode_payload(payload, layout)
-
-
-def _framed(name: str, record: Mapping) -> bytes:
-    """`record` encoded as a self-verifying `RIMEDER1` BLAKE3 binary frame bound to `name`."""
-    body = json.dumps(record, sort_keys=True).encode("utf-8")
-    return _rime.algebra_store_encode(_store_key(name), body)
-
-
-def _write_framed(path: str, name: str, record: Mapping) -> None:
-    if _one_directory(directory(), shipped()):
-        raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
-    body = json.dumps(record, sort_keys=True).encode("utf-8")
-    _rime.algebra_store_write_file(path, _store_key(name), body)
+    return _decode_payload(payload)
 
 
 def stored(name: str, region: terms.Region, params_from: int, literals_from: int, shapes_from: int,
@@ -360,14 +341,12 @@ def encoded_parameter(primitive: Primitive, params: Mapping) -> list:
 def written(name: str, record: Mapping) -> None:
     """`record` written as the entry `name` in Dew's cache via Rust `rime-algebra`'s atomic `RIMEDER1`
     file store (`Unstated` where Dew's cache is the read-only store, `OSError` on write failure)."""
-    _write_framed(os.path.join(directory(), f"{name}.json"), name, record)
-
-
-def _write(path: str, text: str | bytes) -> None:
-    if _one_directory(directory(), shipped()):
+    cache = directory()
+    if _one_directory(cache, shipped()):
         raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    _files.write_atomically(path, text, durable=False)
+    path = os.path.join(cache, f"{name}.json")
+    body = json.dumps(record, sort_keys=True).encode("utf-8")
+    _rime.algebra_store_write_file(path, _rime.algebra_store_key_hex(name), body)
 
 
 def _appended(region: terms.Region, literals_from: int, shapes_from: int) -> None:
