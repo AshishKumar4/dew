@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 import wheels
-from tool_support import load
+from tool_support import load, run_from
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -107,7 +107,8 @@ def test_a_full_disk_loses_its_least_recently_asked_environments_until_there_is_
     """What nothing asked for in two days goes. While the disk holds less than the room asked for, so does the
     environment least recently asked for, wherever each is kept: never one asked for in the last hour, one a
     process holds, or one its owner made read-only."""
-    environments = load("environments")
+    with run_from("environments", "tools") as environments:
+        pass
     now, kept = time.time(), {}
     for name, hours in {"unused": 50, "sealed": 60, "held": 40, "older": 9, "newer": 5, "asked": 0.5}.items():
         # Its lock apart from it, as the CI agent keeps its own.
