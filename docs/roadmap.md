@@ -65,7 +65,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- RL: lossless records, composed methods and real publication. [729, 605, 20620, 20621, 20626, 20655, 20657]
+- RL: lossless records, composed methods and real publication. [729, 605, 20621]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [20623, 5625]
 - P0 findings. [16709]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
