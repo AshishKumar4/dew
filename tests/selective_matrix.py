@@ -14,17 +14,17 @@ from pathlib import Path
 
 import jax
 import jax.numpy as jnp
-from kernel_matrix import AXES, matrix_cell
+from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import as_given, assert_as_exact, declared_seeds, indexed_recording, recording
 from selective_support import SEEDED_CASES, selective_draw, selective_xla
 
 from dew.nn.kernels import generation, recurrence_selective
 from dew.nn.mixers.mamba import selective_scan as portable
 
-CHOICES = frozenset({"selective_scan"})
+CHOICES = frozenset({recurrence_selective.SELECTIVE.choice})
 """The generation.CHOICES entries the family's cells run (row 184)."""
 
-KERNELS = {"selective_scan": frozenset({"rime"})}
+KERNELS = {recurrence_selective.SELECTIVE.choice: frozenset({recurrence_selective.RIME_SELECTIVE.name})}
 """The kernels each choice's cells run under test (row 4513): Rime's walk."""
 
 SHARDED_SEEDS = 8
@@ -44,7 +44,7 @@ def _taken(case: tuple[tuple[str, str], ...]) -> bool:
     arrays = selective_draw(0, named["case"])
     with generation.assumed(named["generation"]), generation.routes() as found:
         jax.eval_shape(functools.partial(selective_xla, dtype=jnp.dtype(dtype), scan=scan), arrays)
-    return any(route.kernel == "rime" for route in found)
+    return any(route.choice in CHOICES and route.kernel in KERNELS[route.choice] for route in found)
 
 
 def supported(case: dict[str, str]) -> bool:
@@ -102,7 +102,8 @@ def a_selective_scan_is_as_exact_as_mamba_ssm(case: tuple[str, ...]) -> None:
     named = dict(zip(AXES["selective_scan"], case, strict=True))
     with generation.routes() as found:
         as_exact_as_mamba_ssm(named["case"])
-    assert {route.choice for route in found} <= CHOICES
+    ran_alone(found, (recurrence_selective.SELECTIVE.choice, recurrence_selective.RIME_SELECTIVE.name),
+              CHOICES, kept=())
 
 
 def per_shard(choice: str, kernel: str) -> dict:

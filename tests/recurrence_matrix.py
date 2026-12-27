@@ -30,7 +30,7 @@ import jax.numpy as jnp
 import numpy as np
 import tier_wire
 from delta_rule_support import fla_layer_side
-from kernel_matrix import AXES, matrix_cell
+from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import (
     FEWEST_SEEDS,
     assert_as_exact,
@@ -242,10 +242,11 @@ def supported(case: dict[str, str]) -> bool:
     """Whether the route serves `case` (tests/kernel_matrix.py): its kernel takes the case's training call
     (`_routed`, the route's own selectors: not refused, nor handed to another kernel); a kernel of another
     op's (`KERNELS`) is none of its form's."""
-    if case["kernel"] not in KERNELS[_op(FORMS[case["form"]])]:
+    choice, kernel = _op(FORMS[case["form"]]), case["kernel"]
+    if kernel not in KERNELS[choice]:
         return False
-    taken = _routed(tuple(case.items()), case["kernel"])
-    return taken is not None and any(kernel == case["kernel"] for _, kernel in taken)
+    taken = _routed(tuple(case.items()), kernel)
+    return taken is not None and (choice, kernel) in taken
 
 
 CASES = (
@@ -342,8 +343,7 @@ def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS) -> No
         # none.
         with generation.routes() as found:
             jax.block_until_ready(step(*_drawn(named, 0)))
-        assert {route.choice for route in found} <= CHOICES
-        assert any(route.kernel == named["kernel"] for route in found)
+        ran_alone(found, (_op(FORMS[named["form"]]), named["kernel"]), CHOICES, kept=())
     reference = _reference(named)
     upstream = reference.removeprefix("upstream ") if reference.startswith("upstream ") else None
     if _held_to_a_recording(upstream, site):
