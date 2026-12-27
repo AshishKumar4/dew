@@ -347,20 +347,17 @@ def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
 
 
 def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> dict:
-    """XLA receives the jit's options followed by the compile's, last value per key
-    (pxla.MeshComputation.compile), plus any ambient Rime XLA:GPU pass exclusions active on GPU
-    targets (`options.rime_passes_disabled`). A lowered module alone omits both."""
+    """XLA receives the jit's embedded options merged with the current effective scope
+    (`options.effective_compiler_options`) and explicit per-compile `options`, with
+    `DISABLED_PASSES` and `BACKEND_OPTIONS` unioned cleanly. A lowered module alone omits all three."""
     from jax._src.interpreters import pxla
 
     from dew.nn.kernels import options as kernel_options
 
     lowering = lowered._lowering
     embedded = dict(lowering._compiler_options_kvs) if isinstance(lowering, pxla.MeshComputation) else {}
-    values = {**embedded, **(options or {})}
-    if (target_devices(lowered) is not None
-            and (disabled := kernel_options.rime_passes_disabled()) is not None):
-        values = kernel_options.without_pass(values, disabled)
-    return values
+    ambient = kernel_options.effective_compiler_options(gpu=target_devices(lowered) is not None)
+    return kernel_options.merged(embedded, ambient, options)
 
 
 def option_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> str:
@@ -383,11 +380,14 @@ def _applied(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     options, but JAX leaves effort and rematerialization out of trace_context."""
     from jax._src import compiler, config
 
-    from dew.nn.kernels.options import DISABLED_PASSES, compiler_policy
+    from dew.nn.kernels.options import BACKEND_OPTIONS, DISABLED_PASSES, compiler_policy
 
     values = overrides(lowered, options)
     effort, _ = compiler_policy(values)
     applied = dict(options or {})
+    for key in (DISABLED_PASSES, BACKEND_OPTIONS):
+        if key in applied and key in values:
+            applied[key] = values[key]
     applied.update(effort)
     if not config.enable_remat_opt_pass.value:
         disabled = compiler.CompileOptions().executable_build_options.debug_options.xla_disable_hlo_passes
@@ -764,16 +764,18 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     run's own autotune level in XLA_FLAGS is kept: an offline compile then autotunes as the run asks, and a
     deviceless one or one beside the steps reads the cache alone at that level, which its level 0 turns off.
     Every program compiled here takes it, a run's step and every program it compiles ahead alike."""
-    devices = target_devices(lowered)
-    if devices is None:
-        return options
     from dew.nn.kernels import options as kernel_options
 
-    if kernel_options.rime_passes_disabled() is not None:
+    devices = target_devices(lowered)
+    ambient = kernel_options.effective_compiler_options(gpu=devices is not None)
+    if ambient:
+        merged_all = overrides(lowered, options)
         options = {
             **(options or {}),
-            kernel_options.DISABLED_PASSES: overrides(lowered, options)[kernel_options.DISABLED_PASSES],
+            **{key: merged_all[key] for key in ambient if key in merged_all},
         }
+    if devices is None:
+        return options
     if xla_flag(CUDNN_DEVICELESS) is None:
         options = {**(options or {}), CUDNN_DEVICELESS: CUDNN_DEVICELESS_WHERE_NONE}
     device = next(iter(devices))

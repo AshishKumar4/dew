@@ -586,6 +586,15 @@ def fred(x, w, dead, force=True):
                 return jnp.sum(call().astype(jnp.float32))
         return jnp.sum(call().astype(jnp.float32))
     return jax.grad(loss, (0, 1, 2))(x, w, dead)
+def fled(x, w, force=True):
+    def loss(p, q):
+        gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
+        call = lambda: gemm.gemm(gp, q, out_dtype=jnp.bfloat16)
+        if force:
+            with kernels.use(grouped_matmul="xla"):
+                return jnp.sum(call().astype(jnp.float32))
+        return jnp.sum(call().astype(jnp.float32))
+    return jax.grad(loss, (0, 1))(x, w)
 ref_mm = a2.astype(jnp.float32) @ b2.astype(jnp.float32)
 ref_g0, ref_g1 = jax.grad(
     lambda p, q: jnp.sum(p.astype(jnp.float32) @ q.astype(jnp.float32)), (0, 1))(a2, b2)
@@ -600,6 +609,10 @@ with jax.set_mesh(mesh):
         put(a2, mesh, "fsdp", None), put(b2, mesh, "fsdp", None), put(b2, mesh, "fsdp", None))
     rep_g0, rep_g1, _ = jax.jit(fred)(
         put(a2, mesh), put(b2, mesh, "fsdp", None), put(b2, mesh, "fsdp", None))
+    lhs_g0, lhs_g1 = jax.jit(fled)(put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"))
+    lhs_def_g0, lhs_def_g1 = jax.jit(lambda p, q: fled(p, q, False))(
+        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"))
+    lhs_rep_g0, lhs_rep_g1 = jax.jit(fled)(put(a2, mesh, "fsdp", None), put(b2, mesh))
 with jax.set_mesh(df_mesh):
     df_g0, df_g1, df_gd = jax.jit(lambda p, q, d: fred(p, q, d, False))(
         put(a2, df_mesh, ("data", "fsdp"), None),
@@ -615,13 +628,17 @@ print(json.dumps({
         "ft0": err(ft_g0, ref_g0), "ft1": err(ft_g1, ref_g1),
         "red0": err(red_g0, ref_g0), "red1": err(red_g1, ref_g1),
         "rep0": err(rep_g0, ref_g0), "rep1": err(rep_g1, ref_g1),
+        "lhs0": err(lhs_g0, ref_g0), "lhs1": err(lhs_g1, ref_g1),
+        "lhs_def0": err(lhs_def_g0, ref_g0), "lhs_def1": err(lhs_def_g1, ref_g1),
+        "lhs_rep0": err(lhs_rep_g0, ref_g0), "lhs_rep1": err(lhs_rep_g1, ref_g1),
         "df0": err(df_g0, ref_g0), "df1": err(df_g1, ref_g1),
         "b_one": err(b_one, ref_bmm), "b_rev": err(b_rev, ref_bmm),
         "free": err(free_out, ref_mm), "free0": err(free_g0, ref_g0), "free1": err(free_g1, ref_g1),
     },
     "dead": [float(np.max(np.abs(np.asarray(red_gd, np.float32)))),
              float(np.max(np.abs(np.asarray(df_gd, np.float32))))],
-    "specs": [list(g.sharding.spec) for g in (ft_g0, ft_g1, red_g1, red_gd, rep_g1, df_g1, free_g0, free_g1)],
+    "specs": [list(g.sharding.spec) for g in (ft_g0, ft_g1, red_g1, red_gd, rep_g1, df_g1,
+                                              lhs_g0, lhs_def_g0, lhs_rep_g0, free_g0, free_g1)],
 }))
 """
     got = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
@@ -631,7 +648,8 @@ print(json.dumps({
     assert got["dead"] == [0.0, 0.0], got
     assert got["specs"] == [
         ["fsdp", "tp"], ["tp", "fsdp"], ["fsdp", None], ["fsdp", None],
-        ["fsdp", None], ["fsdp", None], ["tp", None], [None, "tp"],
+        ["fsdp", None], ["fsdp", None], ["fsdp", None], ["fsdp", None],
+        ["fsdp", None], ["tp", None], [None, "tp"],
     ], got
 
 
@@ -753,7 +771,7 @@ def test_compiled_with_ambient_pass_keys_and_compiled_passes():
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
-    from dew.nn.kernels import options
+    from dew.nn.kernels import compiling, options
     from dew.telemetry import hlo
 
     mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
@@ -761,8 +779,24 @@ def test_compiled_with_ambient_pass_keys_and_compiled_passes():
     jitted_dot = options.jit(lambda a, b: a @ b)
     fetched_dot = options.Fetched(options.jit(lambda a, b: a @ b))
     no_rime = options.without_pass(None, options.RIME_REWRITER_PASS)
+    fusion_only = {options.DISABLED_PASSES: options.RIME_FUSION_PASS}
+    fusion_and_cse = {options.DISABLED_PASSES: f"{options.RIME_FUSION_PASS},cse"}
     with compiling_for("sm103", mesh):
         assert len(jitted_dot.execution_context()) == 2
+        lowered_dot = jitted_dot.lower(x, x)
+        assert compiling.option_key(lowered_dot, None) == ""
+        with options.compiled_with(fusion_only):
+            ctx_fusion = jitted_dot.execution_context()
+            key_fusion = compiling.option_key(lowered_dot, None)
+            tgt_fusion = compiling.targeted(lowered_dot, None)
+        with options.compiled_with(fusion_and_cse):
+            ctx_cse = jitted_dot.execution_context()
+            key_cse = compiling.option_key(lowered_dot, None)
+            tgt_cse = compiling.targeted(lowered_dot, None)
+        assert ctx_fusion != ctx_cse and key_fusion != key_cse
+        assert tgt_fusion is not None and tgt_cse is not None
+        assert "cse" not in str(tgt_fusion.get(options.DISABLED_PASSES, ""))
+        assert "cse" in str(tgt_cse.get(options.DISABLED_PASSES, ""))
         with options.compiled_with(no_rime):
             warm_xla_exe = jitted_dot.executable(x, x)
             xla_ctx = jitted_dot.execution_context()
@@ -777,10 +811,12 @@ def test_compiled_with_ambient_pass_keys_and_compiled_passes():
 
         xla_pass, rime_pass = options.compiled_passes([warm_xla_pass, lambda: batched_dot(x, x)])
     cpu_a = jnp.ones((8, 8), jnp.bfloat16)
-    with options.compiled_with(no_rime):
+    with options.compiled_with(fusion_only):
+        fetched_dot(cpu_a, cpu_a)
+    with options.compiled_with(fusion_and_cse):
         fetched_dot(cpu_a, cpu_a)
     fetched_dot(cpu_a, cpu_a)
-    assert len(fetched_dot._executables) == 2
+    assert len(fetched_dot._executables) == 3
     for exe in (warm_xla_exe, xla_pass[0].executable):
         assert not any(op.custom_call_target == "__rime$kernel"
                        for op in hlo.instructions(hlo.compiled_modules(exe)[0]))

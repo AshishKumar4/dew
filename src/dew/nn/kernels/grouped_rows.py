@@ -259,29 +259,26 @@ def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct | np.ndarray) -> jax.Sh
     return jax.ShapeDtypeStruct(grouped_shape(shape) if len(shape) >= 2 else shape, array.dtype)
 
 
-def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
-    """A kernel gradient of `as_groups(matrix)` in `matrix`'s own shape and Explicit cotangent placement."""
+def as_cotangent_placement(gradient: jax.Array, primal: jax.Array) -> jax.Array:
+    """Restore `gradient` to `primal`'s Explicit cotangent placement (`to_ct_aval()`), including
+    any `unreduced` axes required for a gathered (`reduced`) primal."""
     import functools
 
     from dew.mesh import explicit_placement, summed_over, with_partitions
 
     from ..sharding import mapped_part, placed_like
 
-    if matrix.ndim == 2:
-        shaped = jnp.squeeze(gradient, 0)
-    else:
-        shaped = gradient if matrix.ndim == 3 else gradient.reshape(matrix.shape)
-    ct_aval = jax.typeof(matrix).to_ct_aval()
+    ct_aval = jax.typeof(primal).to_ct_aval()
     target = explicit_placement(ct_aval)
     if target is None:
-        return shaped
-    cur = explicit_placement(jax.typeof(shaped))
+        return gradient
+    cur = explicit_placement(jax.typeof(gradient))
     cur_unreduced = cur.spec.unreduced if cur is not None else frozenset()
     missing = target.spec.unreduced - cur_unreduced
     if not missing:
-        return placed_like(shaped, ct_aval)
+        return placed_like(gradient, ct_aval)
     aligned = jax.sharding.reshard(
-        shaped,
+        gradient,
         jax.sharding.NamedSharding(
             target.mesh,
             with_partitions(summed_over(target.spec, cur_unreduced), target.spec.partitions),
@@ -299,3 +296,12 @@ def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
         out_specs=mapped_part(target.spec, missing),
         axis_names=missing, check_vma=False,
     )(aligned)
+
+
+def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
+    """A kernel gradient of `as_groups(matrix)` in `matrix`'s own shape and Explicit cotangent placement."""
+    if matrix.ndim == 2:
+        shaped = jnp.squeeze(gradient, 0)
+    else:
+        shaped = gradient if matrix.ndim == 3 else gradient.reshape(matrix.shape)
+    return as_cotangent_placement(shaped, matrix)

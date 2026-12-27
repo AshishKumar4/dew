@@ -30,6 +30,7 @@ class XlaConfig:
     compute: jnp.dtype | None = None
     dense: bool = False
     direct_bf16: bool = False
+    unreduced: frozenset[str] = frozenset()
 
 
 _PLAIN_PRECISIONS = frozenset({'DEFAULT', 'HIGH', 'HIGHEST'})
@@ -139,7 +140,8 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
                 target = (direct_dtype(product, 1, matrix, int(transpose_rhs), dtypes[index], precision, wide)
                           if direct else wide)
                 accs.append(xla_products.xla_dot(product, matrix, transposed=transpose_rhs,
-                                                 precision=precision, preferred_element_type=target))
+                                                 precision=precision, preferred_element_type=target,
+                                                 unreduced=config.unreduced))
             else:
                 accs.append(xla_products.xla_ragged_dot(product, each.astype(lhs.dtype), group_sizes,
                                                         precision=precision, preferred_element_type=wide,
@@ -227,15 +229,9 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
         target = (direct_dtype(left, 0, right, 0, call.out_dtype, precision, wide)
                   if direct_bf16 and call.epilogue is None else wide)
         placed = xla_products.ragged_placement(((lhs, 1), (rhs, 1)))
-        if call.unreduced and placed is not None:
-            from dew.mesh import spec_axes
-
-            axes = call.unreduced & set(placed.mesh.explicit_axes) - spec_axes(placed.spec)
-            if axes:
-                placed = jax.sharding.NamedSharding(placed.mesh, placed.spec.update(unreduced=axes))
         out = xla_products.xla_contracted_dot(
             left, right, dimension_numbers=(((0,), (0,)), ((), ())), precision=precision,
-            preferred_element_type=target, placed=placed)[None]
+            preferred_element_type=target, placed=placed, unreduced=call.unreduced)[None]
         return stored_through(call.epilogue, out, call.out_dtype, stored)
     placed = xla_products.ragged_placement((None, (lhs, 1), (rhs, 1)), group_sizes)
     summed = xla_products.contracted_rows(lhs.astype(compute), rhs.astype(compute), group_sizes,

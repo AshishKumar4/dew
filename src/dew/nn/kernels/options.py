@@ -109,16 +109,23 @@ def _run_passes() -> dict[str, Option]:
     return {DISABLED_PASSES: existing} if isinstance(existing, str) and existing else {}
 
 
+def effective_compiler_options(
+    base: Mapping[str, Option] | None = None, *, gpu: bool = False,
+) -> dict[str, Option]:
+    """Complete effective XLA compiler options for the current scope: `base` merged with active
+    `compiled_with` options (`compiler_options()`), plus `RIME_FUSION_PASS` disabled on GPU targets
+    when any active kernel choice forces `'xla'`. Returns `{}` when none apply so default compile
+    and dispatch keys stay unchanged."""
+    values = merged(base, compiler_options())
+    if gpu and any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
+        values = without_pass(values, RIME_FUSION_PASS)
+    return values
+
+
 def rime_passes_disabled() -> str | None:
-    """The Rime XLA:GPU pass(es) the current compile context disables, or None: any Rime pass
-    excluded by `compiled_with` (`RIME_FUSION_PASS`, `RIME_COMPOSITE_PASS`, or both), plus
-    `RIME_FUSION_PASS` on any explicit `xla` kernel choice so explicit `rime.*` composites stay
-    active (`RIME_COMPOSITE_PASS`)."""
-    disabled = set(str(compiler_options().get(DISABLED_PASSES, "")).split(","))
-    passes = [name for name in (RIME_FUSION_PASS, RIME_COMPOSITE_PASS) if name in disabled]
-    if RIME_FUSION_PASS not in passes and any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
-        passes.insert(0, RIME_FUSION_PASS)
-    return ",".join(passes) if passes else None
+    """The effective disabled HLO pass list for the current GPU compile scope, or None."""
+    value = effective_compiler_options(gpu=True).get(DISABLED_PASSES)
+    return str(value) if value else None
 
 
 def compiler_options() -> dict[str, Option]:
@@ -1874,13 +1881,14 @@ class OuterProgram:
 
     def execution_context(self) -> tuple:
         """JAX keys its effort levels on a jit, but leaves them out of its trace context, and ambient
-        `compiled_with` Rime pass exclusions live in a Python ContextVar. Keep the default (no active
-        ambient pass exclusion) canonicalized to the 2-tuple so default keys stay unchanged."""
+        `compiled_with` options / forced-XLA pass exclusions live in Python ContextVars. Keep the
+        default (no active ambient overrides) canonicalized to the 2-tuple so default keys stay
+        unchanged."""
         policy = compiler_policy(self.options)
-        disabled = rime_passes_disabled()
-        if disabled is None:
+        ambient = effective_compiler_options(gpu=True)
+        if not ambient:
             return jax_config.trace_context(), policy
-        return jax_config.trace_context(), policy, disabled
+        return jax_config.trace_context(), policy, tuple(sorted((k, repr(v)) for k, v in ambient.items()))
 
 
 def _given_tuple(given) -> tuple:

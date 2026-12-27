@@ -195,13 +195,14 @@ def _forced_xla_product[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | N
 def xla_contracted_dot(
     lhs: jax.Array, rhs: jax.Array, *, dimension_numbers, precision: PrecisionLike = None,
     preferred_element_type: Dtype | None = None, placed: jax.sharding.NamedSharding | None = None,
+    unreduced: frozenset[str] = frozenset(),
 ) -> jax.Array:
     """A dense `dot_general` under `accumulated` and `_forced_xla_product`: aligns Explicit placements
     through `sharding.contracted_placement`, and when Explicit axes split a contracted dimension on both
     operands under forced `grouped_matmul="xla"`, runs the local dot inside `shard_map` with its
     non-manual output placement and emits `jax.lax.psum` outside `rime.xla_passthrough` so post51
     preserves composite identity on the local dot (row 20502)."""
-    from dew.mesh import contracted_placement, summed_over
+    from dew.mesh import contracted_placement, spec_axes, summed_over
 
     from ..sharding import explicit_placement, mapped_part
     from . import selection
@@ -212,8 +213,12 @@ def xla_contracted_dot(
     base_placed = (jax.sharding.NamedSharding(placed.mesh, summed_over(placed.spec, frozenset()))
                    if placed is not None and placed.spec.unreduced else placed)
     out_placed = contracted_placed if contracted_placed is not None else base_placed
-    keep_unreduced = (frozenset(placed.spec.unreduced) & set(summed)
-                      if placed is not None and summed else frozenset())
+    req_unreduced = frozenset(unreduced) | (
+        frozenset(placed.spec.unreduced) if placed is not None else frozenset())
+    keep_unreduced = (
+        (req_unreduced & set(summed)) - spec_axes(out_placed.spec)
+        if out_placed is not None and summed else frozenset()
+    )
     if keep_unreduced and out_placed is not None:
         out_placed = jax.sharding.NamedSharding(
             out_placed.mesh, out_placed.spec.update(unreduced=keep_unreduced))
@@ -251,7 +256,8 @@ def xla_contracted_dot(
 
 
 def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
-            precision: PrecisionLike = None, preferred_element_type: Dtype | None = None) -> jax.Array:
+            precision: PrecisionLike = None, preferred_element_type: Dtype | None = None,
+            unreduced: frozenset[str] = frozenset()) -> jax.Array:
     """A dense product, every row through one matrix (`[depth, width]`, or `[width, depth]` where
     `transposed`: a depth-contiguous weight's view, contracted where it lies, so a pass replaying the
     program's product reads that order), as `xla_ragged_dot` multiplies a group's rows (`as_multiplied`), as
@@ -261,7 +267,7 @@ def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
     tokens, matrix, precision = as_multiplied(tokens, matrix, precision)
     numbers = (((1,), (1 if transposed else 0,)), ((), ()))
     return xla_contracted_dot(tokens, matrix, dimension_numbers=numbers, precision=precision,
-                              preferred_element_type=preferred_element_type)
+                              preferred_element_type=preferred_element_type, unreduced=unreduced)
 
 
 def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, *,

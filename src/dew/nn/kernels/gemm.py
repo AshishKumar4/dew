@@ -428,10 +428,9 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
         if gather is not None:
             d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
         if d_lhs is not None:
-            from ..sharding import holds_sum, placed_like
+            from .grouped_rows import as_cotangent_placement
 
-            if not holds_sum(tokens):
-                d_lhs = placed_like(d_lhs, tokens)
+            d_lhs = as_cotangent_placement(d_lhs, tokens)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
     # it through the existing prologue when the derivative ran apart.
     formed = applied if call.keep_applied else emitted
@@ -1887,7 +1886,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,
           first: jax.Array | None = None, gather: jax.Array | None = None, scatter: jax.Array | None = None,
           summed_as: tuple = (), beside: tuple = (), selected: generation.Route | None = None,
-          stages: tuple[generation.Choice, ...] = (), derived: bool = False, bound=None):
+          stages: tuple[generation.Choice, ...] = (), derived: bool = False, bound=None,
+          unreduced: frozenset[str] = frozenset()):
     """`gemm`'s value, on grouped operands; `summed_as`, the outputs of the product whose accumulator it
     recomputes (a reverse pass's, at fp32), whose sums it repeats (`product.promoted`: an fp32 output's exact
     sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix its first group reads (`_grouped`); `gather`,
@@ -1960,7 +1960,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  beside, *, direct_bf16: bool = False):
-        config = XlaConfig(transpose_rhs, precision, dense=dense, direct_bf16=direct_bf16)
+        config = XlaConfig(transpose_rhs, precision, dense=dense, direct_bf16=direct_bf16, unreduced=unreduced)
         return xla_mainloop(config, lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
                             prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                             epilogue_axes, dtypes, several, paired=paired, first=first, beside=beside,
@@ -2155,12 +2155,16 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     (`_prologue_cotangents`), so its product stores it so. With `wide_rows`, `lhs`'s cotangent is left wide
     (fp32 or wider), through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums
     before it rounds once (row 12396)."""
+    from dew.mesh import explicit_placement
     from dew.nn.kernels.gemm_route import Consumer, _keeps_launch, prologue_pulled
 
     # The reverse pass's role on every probe and launch these options reach (`GroupedCase.derived`).
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
                'transpose_rhs': not plain['transpose_rhs'], 'dense': plain['dense'], 'first': plain['first'],
                'gather': plain['gather'], 'derived': True}
+    ct_placed = (explicit_placement(jax.typeof(lhs).to_ct_aval())
+                 if plain['dense'] and prologue is None and plain['gather'] is None else None)
+    unreduced = ct_placed.spec.unreduced if ct_placed is not None else frozenset()
     reached = [(d, matrix.astype(compute)) for d, matrix in zip(d_products, matrices, strict=True)
                if d is not None]
     entrywise = _entrywise(lhs, prologue, prologue_arrays, prologue_axes, plain)
@@ -2188,11 +2192,11 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                                    (operand_dtype,), options, consumer=Consumer.PRIOR_ADD):
             d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), _added, (d_operand,),
                                           (('rows', 'columns'),), (out,), several=False,
-                                          summed_as=(operand_dtype,), **options))
+                                          summed_as=(operand_dtype,), unreduced=unreduced, **options))
             continue
         product = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), None, (), (),
                                     (out if d_operand is None else wide,), several=False,
-                                    summed_as=(operand_dtype,), **options))
+                                    summed_as=(operand_dtype,), unreduced=unreduced, **options))
         d_operand = product if d_operand is None else (d_operand + product).astype(out)
     if d_operand is None:
         return jnp.zeros_like(lhs), tuple(_as_cotangent(jnp.zeros_like(a, dtype=wide), a)
