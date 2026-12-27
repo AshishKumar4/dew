@@ -3,8 +3,8 @@ with the upstream's, through each kernel its routes name.
 
 Its cells run generation.CHOICES' `gated_delta_rule` and `ssd`. Each takes the chunked op
 (`recurrence_chunk.chunk`) of a form, forward and backward in one program as a layer's training step takes
-them, with the kernel the cell names (`generation.chosen`): the portable math ('xla', the plain-JAX mainloop),
-or a port of the upstream's kernels ('fla', 'pallas').
+them, with the kernel the cell names (`generation.chosen`): Rime's chunked walks, the portable math
+('xla', the plain-JAX mainloop), or a port of the upstream's kernels ('fla', 'pallas').
 
 Its output, final memory and every operand's gradient are held to its family's independent oracle at the
 cell's dtype (check 1; docs/design/testing.md, kernel-templates.md 9), the recurrence a token at a time in
@@ -41,6 +41,7 @@ from reference_error import (
 )
 from ssd_support import MAMBA_SSM, mamba_side
 from test_recurrence_chunk import (
+    CHUNK_KERNELS as KERNELS,
     FORMED,
     LENGTH,
     PACKED_DOCUMENTS,
@@ -67,17 +68,10 @@ FORMS = {"gated delta net": FORMED[0], "kimi delta attention": FORMED[2], "write
 norm), Kimi Linear's decay a key dimension with its output norm, a step write gate without the delta rule,
 and Mamba-2's rated scan with its skip."""
 
-OPS = {op.choice: op for op in (recurrence_chunk.GATED_DELTA, recurrence_chunk.SCAN)}
-"""The chunked op's selectors by their choice's name, each declaring its kernels."""
-
-CHOICES = frozenset({*OPS, generation.Choice.RMS_NORM})
+CHOICES = frozenset({*KERNELS, generation.Choice.RMS_NORM})
 """The generation.CHOICES entries the family's cells run (row 184): the chunked op's selectors', and its
 output's gated norm's where its launch does not take the norm (`recurrence_chunk._normed`: Kimi delta
 attention's on a TPU core, after its launches)."""
-
-KERNELS = {choice: frozenset(kernel.name for kernel in op.kernels) for choice, op in OPS.items()}
-"""The kernels each choice's cells run under test (row 4513), its selector's every kernel, each taken by its
-route (the cell asserts it): a kernel added to an op is the matrix's without a second edit."""
 
 FLA_LAYERS = {"gated delta net": "gdn", "kimi delta attention": "kda"}
 """fla's own layer each delta rule form is (`delta_rule_support.FLA_LAYER_SIDE`): Qwen3.5's gated delta net
@@ -249,22 +243,6 @@ def supported(case: dict[str, str]) -> bool:
     return taken is not None and (choice, kernel) in taken
 
 
-CASES = (
-    ('sm90', 'rated scan', 'pallas', 'bfloat16', 'packed'),
-    ('sm80', 'gated delta net', 'fla', 'bfloat16', 'packed'),
-    ('sm80', 'rated scan', 'pallas', 'bfloat16', 'one'),
-    ('sm90', 'gated delta net', 'xla', 'float32', 'one'),
-    ('sm80', 'kimi delta attention', 'xla', 'float32', 'packed'),
-    ('sm90', 'kimi delta attention', 'fla', 'bfloat16', 'one'),
-    ('sm90', 'write gate', 'xla', 'bfloat16', 'one'),
-    ('sm80', 'write gate', 'xla', 'float32', 'packed'),
-    ('sm90', 'rated scan', 'xla', 'float32', 'one'),
-)
-"""The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
-(`kernel_matrix.covering("recurrence")`, regenerated where the axes or the route's support change), under
-the suite's lane environment: at its 'highest' an fp32 training call is served by the portable math alone,
-the reference."""
-
 SEEDS = {
     ('sm90', 'rated scan', 'pallas', 'bfloat16', 'packed'): 8,
     ('sm80', 'gated delta net', 'fla', 'bfloat16', 'packed'): 64,
@@ -275,11 +253,16 @@ SEEDS = {
     ('sm90', 'write gate', 'xla', 'bfloat16', 'one'): 64,
     ('sm80', 'write gate', 'xla', 'float32', 'packed'): 64,
     ('sm90', 'rated scan', 'xla', 'float32', 'one'): 512,
+    ('sm80', 'gated delta net', 'rime', 'bfloat16', 'packed'): 64,
+    ('sm90', 'kimi delta attention', 'rime', 'bfloat16', 'one'): 8,
+    ('sm90', 'write gate', 'rime', 'bfloat16', 'one'): 64,
+    ('sm80', 'rated scan', 'rime', 'bfloat16', 'one'): 512,
 }
-"""Each cell's declared seeds, sized by `seeds_for` on its own GPU, paired against its oracle (`_reference`,
-the upstream run live or the token recurrence; an H100 and an A100, and the fp32 cells over
-`PARAMETER_HEADS` on an A100 and a GH200); a cell the covering
-took for its red row at fdb49a44d0a its form, kernel and dtype's sized cell's until its own GPU sizes it."""
+"""Each GPU case's declared draws, paired with its independent oracle (`_reference`). Rime's bf16
+cases take the draws of their port or portable counterparts. The rated scan's rate gradient
+needs its own paired count. Under highest precision the fp32 training calls run on the portable math."""
+
+CASES = tuple(SEEDS)
 
 TPU_CASES = (
     ('v6e', 'rated scan', 'tpu', 'bfloat16', 'one'),
