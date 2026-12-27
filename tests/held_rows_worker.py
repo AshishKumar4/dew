@@ -19,15 +19,16 @@ def padded(args) -> dict:
 
     del args
     found = {"across": _across(), "fit": _handoff(), "loaded": _loaded(), "local": _local(),
-             "submesh": _submesh(), "reload": _reload(pooled=True)}
+             "submesh": _submesh(), "reload": reloaded(pooled=True)}
     if not jax.process_index():
         found["within"] = _within()
-        found["alone"] = _reload(pooled=False)
+        found["alone"] = reloaded(pooled=False)
     return found
 
 
-def _reload(*, pooled: bool) -> bool:
-    """The same local stack needs remote rows only on the pooled server."""
+def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
+    """A local named mesh precedes the distributed table. Both processes assemble its stack together,
+    while a local server reloads from its own shards alone."""
     import jax
     import numpy as np
     import pytest
@@ -38,7 +39,7 @@ def _reload(*, pooled: bool) -> bool:
     from dew.nn.backbones.layer_names import Stacked, StoredRow
 
     first, second = jax.local_devices()[:2]
-    mesh = Mesh(np.array(_target()).reshape(2, -1), ("rank", "device"))
+    mesh = Mesh(np.array(_target(ranks)).reshape(2, -1), ("rank", "device"))
     rows = np.arange(16, dtype=np.float32).reshape(4, 4)
 
     def distributed(axis):
@@ -53,7 +54,8 @@ def _reload(*, pooled: bool) -> bool:
     old = {**weights(1.0), "table": rows, "stack": np.stack((rows, rows)), "joined": np.stack((rows, rows))}
     served = jax.device_put(old, first)
     served["selected"] = jax.device_put(rows[0], first)
-    served["local"] = jax.device_put(np.zeros_like(rows), second)
+    local = NamedSharding(Mesh(np.array([second]), ("device",)), P())
+    served["local"] = jax.device_put(np.zeros_like(rows), local)
     if pooled:
         served["table"] = distributed("rank")
     server = ScoringServer(Named("before"), served)
@@ -64,6 +66,7 @@ def _reload(*, pooled: bool) -> bool:
     np.testing.assert_array_equal(server.variables["stack"], np.stack((rows, rows + 1)))
     np.testing.assert_array_equal(server.variables["joined"], np.stack((rows, rows)))
     np.testing.assert_array_equal(server.variables["local"], rows)
+    assert server.variables["local"].sharding == local
     np.testing.assert_array_equal(server.variables["selected"], rows[1])
     for shard in server.variables["table"].addressable_shards:
         np.testing.assert_array_equal(shard.data, rows[shard.index])
@@ -72,10 +75,10 @@ def _reload(*, pooled: bool) -> bool:
     return reply.result() == ("after", "after", "score", 2.0) and server.variables["w"].devices() == {first}
 
 
-def _target():
+def _target(ranks=(0, 1)):
     import jax
 
-    return [device for rank in range(jax.process_count())
+    return [device for rank in ranks
             for device in [d for d in jax.devices() if d.process_index == rank][:4]]
 
 

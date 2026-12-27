@@ -34,7 +34,7 @@ from typing import Protocol, runtime_checkable
 import jax
 
 from dew import _cache
-from dew._coordination import agreed
+from dew._coordination import agreed, spanned, within
 from dew.batch import Variables
 from dew.inference.engine import Timed, Waiting, admitted, checked, compiled_behind, reloaded, settled
 from dew.inference.tasks import held
@@ -182,8 +182,8 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         """The requests waiting for a pass, or for the rest of their rows."""
         self.arrived: Callable[[], None] = _nothing
         self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
-        self.pooled = self.mesh is not None and not jax.sharding.NamedSharding(
-            self.mesh, jax.sharding.PartitionSpec()).is_fully_addressable
+        self._processes = spanned(self.mesh)
+        self.pooled = len(self._processes) > 1
         """Whether its weights' mesh spans several processes (`Kind.pooled`), which an `Engine`, stepping a
         kind of one process, refuses."""
         self.programs: tuple[object, ...] = ()
@@ -491,18 +491,19 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
                                  f"model its passes read (ModelScoring); a {type(task).__name__} names none")
             return checked(stored_layers(task.model, variables, lazily=True), self.variables)
 
-        incoming = admitted(laid, pooled=self.pooled)
-
         def placed() -> Variables:
             return reloaded(incoming, self.variables, pooled=self.pooled)
 
-        self._served = (task, agreed("reloaded weights", placed) if self.pooled else placed())
+        with within(self._processes):
+            incoming = admitted(laid, pooled=self.pooled)
+            self._served = (task, agreed("reloaded weights", placed))
 
     @contextlib.contextmanager
     def _context(self) -> Iterator[None]:
         """The mesh the task's pass traces under, and its projections' weights each whole (`placing`,
         `dew.nn.sharding.FORWARD`), so a projection mapped per shard takes a launch on each device's rows."""
-        with (contextlib.nullcontext() if self.mesh is None else jax.set_mesh(self.mesh),
+        with (within(self._processes),
+              contextlib.nullcontext() if self.mesh is None else jax.set_mesh(self.mesh),
               placing(None if self.mesh is None else FORWARD)):
             yield
 

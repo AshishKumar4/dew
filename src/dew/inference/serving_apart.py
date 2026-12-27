@@ -18,6 +18,7 @@ import jax
 from flax import linen as nn
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding
 
+from dew._coordination import spanned
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.distributed.placement import placed_bytes
@@ -46,9 +47,8 @@ class PrefillMesh:
 
     def __init__(self, mesh: Mesh, decoding: Mesh | None, variables: Variables,
                  tables: HeldRows = NO_TABLES) -> None:
-        spans = {device.process_index for device in mesh.devices.flat}
-        if spans != ({jax.process_index()} if decoding is None else
-                     {device.process_index for device in decoding.devices.flat}):
+        spans = spanned(mesh)
+        if spans != spanned(decoding):
             # Each process's requests reach the prefill mesh through the server's own steps, which the
             # processes take together only where the server's mesh spans them all.
             raise ValueError("a server prefills on a mesh over the processes its own mesh spans; place its "
