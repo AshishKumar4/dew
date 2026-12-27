@@ -219,6 +219,10 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
                 return depth
         return _paired_depth(tree, root, owner, names, width, padded)
 
+    def mapping(node, fields, path):
+        return {key: visit(value, (fields or {}).get(str(key)), (*path, str(key)))
+                for key, value in node.items()}
+
     def visit(node, fields, path):
         if isinstance(fields, list):
             name, static = fields
@@ -229,8 +233,7 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
             name = next(cls.__name__ for cls, record in RECORDS.items() if isinstance(node, record.type))
             static = {key: getattr(node, key) for key in RECORDS[kinds[name]].static}
         elif isinstance(node, Mapping) and (legacy or fields):
-            return {key: visit(value, (fields or {}).get(str(key)), (*path, str(key)))
-                    for key, value in node.items()}
+            return mapping(node, fields, path)
         elif isinstance(node, list | tuple) and (legacy or fields):
             return type(node)(visit(value, (fields or {}).get(str(i)), (*path, str(i)))
                               for i, value in enumerate(node))
@@ -258,7 +261,7 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
             return record
         return restored(bank, record) if isinstance(record.form, jax.Array | np.ndarray) else bank
 
-    return visit(tree, fields, root)
+    return mapping(tree, fields, root)
 
 
 def _stored_template(tree, stored):

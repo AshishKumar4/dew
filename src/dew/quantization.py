@@ -752,7 +752,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
     from jax.sharding import NamedSharding, make_single_device_sharding
 
     from dew._coordination import agreed
-    from dew.nn.kernels.formats import WINDOW, Bf16Window, window_planes
+    from dew.nn.kernels.formats import WINDOW, Bf16Window, column_axes, window_planes
     from dew.nn.sharding import spec_partitions, sums_taken, with_partitions
 
     kernel = sums_taken(kernel)
@@ -768,7 +768,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
                          "whole for each column: window it split by its columns alone")
     # The planes placed by the columns alone: a depth name of one device, kept on them, would mark the
     # axis the window's decode permutes as split (an Explicit one's gather refuses it).
-    planes = NamedSharding(sharding.mesh, with_partitions(sharding.spec, (columns, None)),
+    planes = NamedSharding(sharding.mesh, with_partitions(sharding.spec, column_axes((rows, columns))),
                            memory_kind=sharding.memory_kind)
 
     def encoded() -> tuple[list[jax.Array], list[jax.Array]]:
@@ -798,18 +798,16 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     weights. Fresh sources, trainer state and checkpoint reads use the
     same names, including a recorded dense table from an earlier run.
     """
-    from dew.nn.kernels.formats import PACKED_BANKS
+    from dew.nn.kernels.formats import PACKED_FORMATS
 
     held = dict(table)
     for path, bank in flatten_dict(dict(variables)).items():
-        if not isinstance(bank, (*PACKED_BANKS, CodedRows)) or QUANTIZATION not in path:
+        if not isinstance(bank, (*PACKED_FORMATS, CodedRows)) or QUANTIZATION not in path:
             continue
         dense = dense_entry(table.get, path)
         if dense is None:
             continue
-        planes = ({"codes": dense, "scales": (*dense[:-1], None)}
-                  if isinstance(bank, CodedRows) else bank.leaf_axes(dense))
-        for name, axes in planes.items():
+        for name, axes in bank.leaf_axes(dense).items():
             held[(*path, name)] = axes
     return held
 

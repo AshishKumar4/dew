@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Self, cast
+from typing import TYPE_CHECKING, ClassVar, Self
 
 import jax
 from flax import linen as nn
@@ -198,7 +198,7 @@ class ReleasedRun(SavedRun):
         host_or_placed(on_host, mesh, layout)
         stored = (unflatten(read_specs(self.directory)) if self.shapes
                   else unflatten(read_weights(self.directory)))
-        variables = cast(Variables, typed_tree(stored, {"packed": self.packed}))
+        variables = typed_tree(stored, {"packed": self.packed})
         stored_dtype = read_dtypes(param_dtype, parameter_roots)
         if self.shapes:
             return jax.tree_util.tree_map_with_path(
@@ -227,13 +227,11 @@ class ReleasedRun(SavedRun):
         including when serving places the host tree after loading it.
         """
         from dew.interop.decoder_parts import decoder_axes
-        from dew.nn.backbones.causal_transformer import CausalTransformer
-        from dew.nn.diffusion_gemma import DiffusionGemma
-        from dew.nn.protocols import MediaWrapper
+        from dew.nn.protocols import ReplacesTokens, TokenModel
         from dew.quantization import bank_axes
 
         model = saved_model(self.record, None).build()
-        if isinstance(model, CausalTransformer | MediaWrapper | DiffusionGemma):
+        if isinstance(model, TokenModel | ReplacesTokens):
             return bank_axes(decoder_axes(model), variables)
         return {}
 
