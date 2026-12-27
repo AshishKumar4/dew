@@ -15,12 +15,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.typing import Dtype
 
 from dew.batch import Variables
-from dew.inputs.condition import ConditionEncoder
+from dew.inputs.condition import SOURCE_SHAPES, ConditionEncoder
 from dew.nn.blocks import table_rows
 from dew.nn.dit import TextContext
 from dew.nn.flops import ConditionWork
@@ -81,8 +82,10 @@ class CharTable(ConditionEncoder[str, TextContext]):
         compute = resolve_dtype(dtype)
         storage = resolve_dtype(param_dtype)
         if params is None:
-            table = np.random.RandomState(seed).normal(size=(vocab, features))
-            params = {"table": jnp.asarray(table, storage)}
+            shape = (vocab, features)
+            table = (jax.ShapeDtypeStruct(shape, storage) if SOURCE_SHAPES.get() else
+                     jnp.asarray(np.random.RandomState(seed).normal(size=shape), storage))
+            params = {"table": table}
         return cls(params=params, tokens=tokens, features=features, vocab=vocab, seed=seed,
                    dtype=compute, param_dtype=param_dtype)
 

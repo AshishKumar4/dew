@@ -327,13 +327,17 @@ class WeightLayout:
         value = value.reshape(self.shape)
         return value if self.dtype is None else value.astype(self.dtype)
 
+    def check_shape(self, tensor: np.ndarray) -> None:
+        """Check a stored tensor's geometry without reading its data."""
+        if tensor.shape != self.shape:
+            raise ValueError(f"{self.name} stores {self.shape}, not {tensor.shape}")
+
     def restored(self, tensor: np.ndarray, shapes: Sequence[tuple[int, ...]]) -> list[np.ndarray]:
         """The leaves of `shapes`, each of `paths` in order (an expert's slice of each, past its expert
         axis, where `expert_index` is set), whose export is `tensor`: `export`'s inverse, its padding
         dropped, its transpose undone and its concatenation split, each leaf's share of every chunk its
         own where it interleaves them (`chunks`)."""
-        if tensor.shape != self.shape:
-            raise ValueError(f"{self.name} stores {self.shape}, not {tensor.shape}")
+        self.check_shape(tensor)
         if len(shapes) != len(self.paths):
             raise ValueError(f"{self.name} is built of {len(self.paths)} leaves, not {len(shapes)}")
         axis = 0 if self.concatenate is None else self.concatenate % len(shapes[0])

@@ -18,7 +18,7 @@ import numpy as np
 from flax.typing import Dtype
 
 from dew.batch import FROZEN, Variables
-from dew.inputs.condition import ConditionEncoder
+from dew.inputs.condition import SOURCE_SHAPES, ConditionEncoder
 from dew.inputs.encoders import AudioRow
 from dew.interop.text_encoders import (
     bind_text_tower,
@@ -272,7 +272,7 @@ class HFAudio(ConditionEncoder[AudioRow, TextContext]):
                         dtype=None, param_dtype: str = "float32", revision: str | None = None,
                         params: Variables | None = None) -> HFAudio:
         from dew.data.text import pin_files
-        from dew.interop.pickles import host_view
+        from dew.interop.pickles import host_dtype, host_view
         from dew.interop.torchax_fallback import INSTALL
 
         try:
@@ -288,14 +288,16 @@ class HFAudio(ConditionEncoder[AudioRow, TextContext]):
         # and the weights from that commit.
         hub = revision is not None and not Path(checkpoint).is_dir()
         files, directory = pin_files(f"{checkpoint}@{revision}" if hub else checkpoint, _audio_files())
-        if params is None:
+        abstract = params is None and SOURCE_SHAPES.get()
+        if params is None and not abstract:
             model = AutoModel.from_pretrained(checkpoint, revision=files["revision"],
                                               dtype=getattr(torch, param_dtype))
         else:
             # Supplied weights replace every tensor, so the tower is built
             # without storage.
             with torch.device("meta"):
-                model = AutoModel.from_config(AutoConfig.from_pretrained(directory))
+                config = AutoConfig.from_pretrained(directory)
+                model = AutoModel.from_config(config, dtype=getattr(torch, param_dtype))
         if model.config.is_encoder_decoder:
             model = model.get_encoder()
         model.eval()
@@ -305,8 +307,13 @@ class HFAudio(ConditionEncoder[AudioRow, TextContext]):
                     parametrize.remove_parametrizations(layer, name)
         module = JittableModule(model)
         if params is None:
-            params = {"params": {name: host_view(leaf, name) for name, leaf in module.params.items()},
-                      "buffers": {name: host_view(leaf, name)
+            def held(tensor, name):
+                if abstract:
+                    return jax.ShapeDtypeStruct(tuple(tensor.shape), host_dtype(tensor, name))
+                return host_view(tensor, name)
+
+            params = {"params": {name: held(leaf, name) for name, leaf in module.params.items()},
+                      "buffers": {name: held(leaf, name)
                                   for name, leaf in extract_all_buffers(model)[1].items()}}
         # Torch's copies are no longer read: the forward runs on the arrays above.
         torch.nn.Module.to(model, "meta")

@@ -679,8 +679,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
     untraced: ClassVar[Mapping[str, str]] = {
         "samples": "its preview's budget and sampling (`preview`, `task_settings`), which its loss, draw and "
-                   "optimizer do not read",
-        "_prompt": "its preview's prompt (`preview`), which its loss, draw and optimizer do not read"}
+                   "optimizer do not read"}
 
     saved_task = TextGeneration
     settings = TextSettings
@@ -768,8 +767,6 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         self.balance = balance
         self.inputs = InputSpec(sample=Field.indexing(TEXT_KEY, (self.context + 1,), self.model,
                                                       variable_axes=(0,)))
-        if samples is not None and samples.max_new_tokens > 0:
-            self._prompt = prompt_batch(samples.prompt)
 
     @property
     def reads_pass_counts(self) -> bool:
@@ -1577,7 +1574,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             if settings is None or not self.draws_preview:
                 return None
             weights = self.evaluation_variables(params, step)
-            return self.policy(weights, settings.sampling), self._prompt, settings.max_new_tokens
+            prompt = prompt_batch(settings.prompt)
+            return self.policy(weights, settings.sampling), prompt, settings.max_new_tokens
 
         def generate(prepared: tuple[TextGeneration, ModelInputs, int]
                      ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:

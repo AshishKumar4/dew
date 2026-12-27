@@ -28,6 +28,7 @@ from dew.data.dataset import Loader, Ramp
 from dew.data.plan import DataResume
 from dew.data.ramp import ramped
 from dew.distributed.placement import Layout, MeshSpec
+from dew.inputs.condition import SOURCE_SHAPES
 from dew.interop.source_options import (
     SourceBuild as SourceBuild,
     SourceOptions as SourceOptions,
@@ -219,7 +220,6 @@ class ResumeRead:
 
 
 _READING = untraced(contextvars.ContextVar[ResumeRead | None]("reading_resume", default=None))
-SOURCE_SHAPES = untraced(contextvars.ContextVar("source_shapes", default=False))
 
 
 @dataclasses.dataclass(frozen=True)

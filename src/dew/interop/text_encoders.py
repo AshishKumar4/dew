@@ -14,6 +14,8 @@ from flax import linen as nn
 from flax.typing import Dtype
 
 from dew import _records
+from dew.batch import unboxed
+from dew.inputs.condition import SOURCE_SHAPES
 from dew.interop.components import bind_component, component_source
 from dew.interop.config_records import NativeFields
 from dew.interop.layouts import (
@@ -33,6 +35,7 @@ from dew.interop.layouts import (
 from dew.interop.unread import Stored
 from dew.interop.weights import equal
 from dew.nn.kernels.options import owned_program
+from dew.nn.sharding import abstract_draw
 from dew.nn.text_checkpoints import DEFAULT_MODEL
 from dew.nn.text_encoders import CLIP, CLIPTextTransformer, CLIPVisionTransformer, T5EncoderTransformer
 from dew.registry import resolve_dtype
@@ -145,9 +148,16 @@ def bind_text_tower[Tower: nn.Module](
     """A text tower at `dtype` and the variables it accepts: those supplied,
     bound unchanged with only the configuration read, or the checkpoint's at
     `param_dtype`, FP32 masters by default whatever the checkpoint stores."""
-    directory, stored_config = component_source(name_or_dir, revision, weights=variables is None)
+    abstract = variables is None and SOURCE_SHAPES.get()
+    directory, stored_config = component_source(name_or_dir, revision,
+                                                weights=variables is None and not abstract)
     config = translate(_records.record(stored_config, "config.json"))
     transformer = config.value.clone(dtype=resolve_dtype(dtype))
+    inputs = (jax.ShapeDtypeStruct((1, 2), jnp.int32),)
+    if abstract:
+        storage = resolve_dtype(param_dtype)
+        shapes = unboxed(abstract_draw(transformer.init, *inputs))
+        return transformer, jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, storage), shapes)
     params = None
     if variables is not None:
         params = variables["params"]
@@ -158,7 +168,7 @@ def bind_text_tower[Tower: nn.Module](
         lambda bound: (transformer, variables if variables is not None else {
             "params": jax.tree.map(jnp.asarray, bound)}),
         prefix=(), params=params, param_dtype=param_dtype, validate=validate,
-        inputs=(jax.ShapeDtypeStruct((1, 2), jnp.int32),))
+        inputs=inputs)
     return bound
 
 
