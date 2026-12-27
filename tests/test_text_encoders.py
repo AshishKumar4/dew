@@ -154,7 +154,7 @@ def test_tiny_checkpoint_text_projection_matches_the_reference():
 
     model = CLIPModel.from_pretrained(str(TINY))
     tower = CLIPText.from_pretrained(str(TINY))
-    with scoped(SOURCE_SHAPES, True), jax.transfer_guard_host_to_device("disallow_explicit"):
+    with scoped(SOURCE_SHAPES, value=True), jax.transfer_guard_host_to_device("disallow_explicit"):
         planned = CLIPText.from_pretrained(str(TINY))
     assert planned.params == jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
                                           tower.params)

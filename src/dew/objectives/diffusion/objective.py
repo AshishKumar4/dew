@@ -90,6 +90,7 @@ from dew.objectives.refinement import (
 )
 from dew.sampling.guidance import CFG, Guidance
 from dew.sampling.solvers import DDIM, Consistency, Solver
+from dew.sampling.solvers.common import Stateless
 from dew.sampling.walks import sampling_modules, walk_and_decode
 
 if TYPE_CHECKING:
@@ -173,25 +174,22 @@ def sampling_grid(process: Process, steps: int, grid: SourceGrid | None = None) 
 
 
 def check_solver(process, solver, steps: int, grid: SourceGrid | None = None) -> None:
-    """Trace a solver's start and step on the objective's actual sampling grid (`sampling_grid`), by their
-    shapes alone, the grid read on the host: an objective made runs no program on the default device, so
-    one made where that device runs none (a GPU tier's prepare, over compile-only GPUs) is made as anywhere
-    (a MeanFlow arm's eager zeros and slice of the grid would compile for a compile-only GPU, which JAX
-    cannot run)."""
+    """Trace a solver's start and step together. A stateless solver needs only the shape of the process's
+    grid. A pipeline supplies its own process, and a multistep solver can read actual noise levels to solve
+    its coefficients, so keep those grids on the host (`sampling_grid`)."""
     if isinstance(solver, str):
         raise TypeError(f"solver={solver!r} names a solver; pass the solver itself, as Euler()")
-    x = jax.ShapeDtypeStruct((1, 1), jnp.float32)
-    process, times = sampling_grid(process, steps, grid)
-    state = jax.eval_shape(lambda x: solver.init(x, times, process, key=jax.random.PRNGKey(0)), x)
-    if times.shape[0] < 2:
-        return
-    with on_host():
-        t, t_next = times[:1], times[1:2]
-    key = jax.ShapeDtypeStruct((2,), jnp.uint32)
-    jax.eval_shape(
-        lambda x, key, state: solver.step(x, t, t_next, x, x, state, key, process,
-                                           lambda x_t, t_: (x_t, x_t)),
-        x, key, state)
+
+    def check(x, key):
+        if grid is None and isinstance(solver, Stateless):
+            sampled, times = process, process.times(steps)
+        else:
+            sampled, times = sampling_grid(process, steps, grid)
+        state = solver.init(x, times, sampled, key=key)
+        if times.shape[0] >= 2:
+            solver.step(x, times[:1], times[1:2], x, x, state, key, sampled, lambda x_t, t_: (x_t, x_t))
+
+    jax.eval_shape(check, jax.ShapeDtypeStruct((1, 1), jnp.float32), jax.ShapeDtypeStruct((2,), jnp.uint32))
 
 
 def _check_end_to_end(end_to_end: EndToEnd | None, alignment: Alignment | None,
@@ -203,7 +201,8 @@ def _check_end_to_end(end_to_end: EndToEnd | None, alignment: Alignment | None,
             raise ValueError("end-to-end tuning trains a KL autoencoder through REPA's loss; it "
                              "needs `alignment`, a KL autoencoder and no masked-image input")
         # An autoencoder without the posterior the step trains through refuses it by name.
-        jax.eval_shape(autoencoder.moments, autoencoder.params, jnp.zeros((1, *inputs.sample.shape)))
+        sample = jax.ShapeDtypeStruct((1, *inputs.sample.shape), jnp.float32)
+        jax.eval_shape(autoencoder.moments, autoencoder.params, sample)
     if inputs.mask is not None and autoencoder is None:
         raise ValueError("Masked-image conditioning requires an autoencoder")
 

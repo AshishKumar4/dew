@@ -142,7 +142,7 @@ def test_a_fresh_adapter_prepares_only_the_shapes_its_real_start_uses(kind, tmp_
     run = KINDS[kind](tmp_path, drawn=False)
     run = dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, key=19, steps=1),
                               lora=LoRA(rank=2, modules=ADAPTED[kind]))
-    with scoped(SOURCE_SHAPES, True), jax.transfer_guard_host_to_device("disallow_explicit"):
+    with scoped(SOURCE_SHAPES, value=True), jax.transfer_guard_host_to_device("disallow_explicit"):
         planned = run.prepare().objective
         shapes = planned.drawn_shapes()
     live = run.prepare().objective
