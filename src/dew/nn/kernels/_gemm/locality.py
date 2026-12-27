@@ -77,6 +77,7 @@ class LogicalProgram(FieldHook):
 
     text: str
     read: tuple[bool, ...]
+    drop_axes: tuple[tuple[int, ...], ...]
     out_dtype: jnp.dtype
     row_unit: int
     col_unit: int
@@ -84,17 +85,11 @@ class LogicalProgram(FieldHook):
     def __call__(self, lane: jax.Array, *sides: jax.Array) -> jax.Array:
         from dew._rime import hooks as rime_hooks
 
-        placements = rime_hooks.info(self.text)["sides"]
-        live_sides: list[jax.Array] = []
-        live_iter = iter(placements)
-        for side, live in zip(sides, self.read, strict=True):
-            if not live:
-                continue
-            _, _, row_ax, col_ax = next(live_iter)
-            want_rank = int(row_ax[0] != "broadcast") + int(col_ax[0] != "broadcast")
-            if side.ndim != want_rank:
-                side = side.reshape(()) if want_rank == 0 else side.reshape(-1)
-            live_sides.append(side)
+        live_sides = [
+            jnp.squeeze(side, axis=drop) if drop else side
+            for side, live, drop in zip(sides, self.read, self.drop_axes, strict=True)
+            if live
+        ]
         rows = jnp.arange(lane.shape[0], dtype=jnp.int32)[:, None]
         cols = jnp.arange(lane.shape[1], dtype=jnp.int32)[None, :]
         (made,) = rime_hooks.apply(self.text, [lane], live_sides, rows=rows, cols=cols)
@@ -122,7 +117,7 @@ def _program_units(text: str, *, split_rows: bool, split_cols: bool) -> tuple[in
         return None
     for op, _, tag_name in meta["nodes"]:
         if op in ("coord", "at") and (
-            (split_rows and tag_name == "row") or (split_cols and tag_name == "col")
+            tag_name == "group" or (split_rows and tag_name == "row") or (split_cols and tag_name == "col")
         ):
             return None
     row_unit, col_unit = 1, 1
@@ -185,6 +180,7 @@ def local_hook(
         return None
     row_name, col_name = tile_axes
     tile_sides: list[tuple[jax.ShapeDtypeStruct, tuple[str | None, ...]]] = []
+    drop_axes: list[tuple[int, ...]] = []
     for side, axes in zip(sides, side_axes, strict=True):
         # Strip `'groups'` when translating a per-group tile hook (e.g. `gemm_t` epilogue).
         stripped = tuple(ax for ax in axes if ax != "groups")
@@ -194,18 +190,23 @@ def local_hook(
             for ax in stripped
         )
         tile_sides.append((jax.ShapeDtypeStruct(dims, side.dtype), stripped))
+        drop_axes.append(tuple(
+            i for i, ax in enumerate(stripped)
+            if ax not in (row_name, col_name) and blocks_of(ax) is None
+        ))
     try:
         prog = rime_hooks.program(
             hook, 1, tile_sides, tile_axes, jnp.dtype(in_dtype), (jnp.dtype(out_dtype),), tile=shape,
         )
     except rime_hooks.Untranslatable as error:
-        _log.debug("Hook is not shard-local on %s: %s", shape, error)
+        _log.debug("Hook is not shard-local on %s: %s", shape, str(error))
         return None
     units = _program_units(prog.text, split_rows=split_rows, split_cols=split_cols)
     if units is None:
         return None
     row_unit, col_unit = units
-    return LogicalProgram(prog.text, prog.read, jnp.dtype(out_dtype), row_unit, col_unit), row_unit, col_unit
+    logical = LogicalProgram(prog.text, prog.read, tuple(drop_axes), jnp.dtype(out_dtype), row_unit, col_unit)
+    return logical, row_unit, col_unit
 
 
 _SUMMED_ROWS = -1

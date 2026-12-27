@@ -2199,22 +2199,19 @@ def _assert_nonleading_rows_paired_and_vmapped_squeeze(rng):
                      "vmapped squeeze bias + non-leading rows", scaled=2e-2)
 
 
-def _assert_tgmm_ragged_and_inplace_add(rng):
-    """Verify `grouped_tgmm` ragged decomposition (`chlo.ragged_dot`) and f32 residual-add `accumulate=True`."""
-    from jax._src.lib.mlir import ir
-
-    from dew.nn.kernels import gemm, generation
-    from dew.nn.kernels.hooks import Hook, Side
-    from dew.nn.kernels.lowered import reached_operations, read_operations, rime_launch
+def _assert_tgmm_ragged_decomp(rng):
+    """Verify `grouped_tgmm` decomposes via `ragged_dot_general_p` (`CONTRACTED_ROWS`) accurately."""
+    from jax.extend import core as jax_core
 
     a_t = jnp.asarray(rng.standard_normal((12, 16)) / 4, jnp.bfloat16)
     b_t = jnp.asarray(rng.standard_normal((12, 24)) / 4, jnp.bfloat16)
     offs = jnp.asarray([2, 5, 5, 9], jnp.int32)
-    tgmm_decomp_low = jax.jit(
-        lambda a, b, o: composites.grouped_tgmm(a, b, o, output_dtype=jnp.float32)
-    ).lower(a_t, b_t, offs)
-    ragged_ops = read_operations(tgmm_decomp_low, lambda op: op.name if op.name == "chlo.ragged_dot" else None)
-    assert ragged_ops == ["chlo.ragged_dot"], ragged_ops
+    with composites.meaning():
+        decomp_jp = jax.make_jaxpr(
+            lambda a, b, o: composites.grouped_tgmm(a, b, o, output_dtype=jnp.float32)
+        )(a_t, b_t, offs)
+    prims = [eqn.primitive for eqn in decomp_jp.jaxpr.eqns]
+    assert jax_core.primitives.ragged_dot_general_p in prims, prims
     got_tgmm = np.asarray(jax.jit(
         lambda a, b, o: composites.grouped_tgmm(a, b, o, output_dtype=jnp.float32)
     )(a_t, b_t, offs), np.float64)
@@ -2222,54 +2219,6 @@ def _assert_tgmm_ragged_and_inplace_add(rng):
     want_tgmm = np.stack([a64[2:5].T @ b64[2:5], np.zeros((16, 24)), a64[5:9].T @ b64[5:9]])
     assert_rows_near(got_tgmm.reshape(-1, 24), want_tgmm.reshape(-1, 24),
                      "grouped_tgmm ragged decomp", scaled=1e-2)
-
-    x = jnp.asarray(rng.standard_normal((128, 128)) / 4, jnp.bfloat16)
-    w = jnp.asarray(rng.standard_normal((128, 128)) / 4, jnp.bfloat16)
-    w_grp = jnp.asarray(rng.standard_normal((2, 128, 128)) / 4, jnp.bfloat16)
-    sizes = jnp.asarray([64, 64], jnp.int32)
-    res = jnp.asarray(rng.standard_normal((128, 128)) / 4, jnp.float32)
-
-    def _add_lr(acc, r):
-        return acc + r
-
-    def _add_rl(acc, r):
-        return r + acc
-
-    def _acc_and_hook(lowered):
-        def read(op):
-            name = rime_launch(op)
-            if name not in ("rime.gemm", "rime.grouped_gmm"):
-                return None
-            stated = ir.DictAttr(op.attributes["composite_attributes"])
-            attrs = {stated[i].name: stated[i].attr for i in range(len(stated))}
-            acc = bool(ir.BoolAttr(attrs["accumulate"]).value) if "accumulate" in attrs else False
-            return name, acc, "hook" in attrs
-
-        return reached_operations(lowered, read)
-
-    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
-          generation.chosen(grouped_matmul="rime")):
-        dense_low = jax.jit(lambda a, b, r: gemm.gemm(
-            a, b, epilogue=Hook(_add_lr, (Side(r, ("rows", "columns")),)),
-            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT)).lower(x, w, res)
-        grp_low = jax.jit(lambda a, b, s, r: gemm.gemm(
-            a, b, s, epilogue=Hook(_add_rl, (Side(r, ("rows", "columns")),)),
-            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT)).lower(x, w_grp, sizes, res)
-    assert _acc_and_hook(dense_low) == [("rime.gemm", True, False)], _acc_and_hook(dense_low)
-    assert _acc_and_hook(grp_low) == [("rime.grouped_gmm", True, False)], _acc_and_hook(grp_low)
-    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
-        got_d = np.asarray(jax.jit(lambda a, b, r: gemm.gemm(
-            a, b, epilogue=Hook(_add_lr, (Side(r, ("rows", "columns")),)),
-            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(x, w, res), np.float64)
-        got_g = np.asarray(jax.jit(lambda a, b, s, r: gemm.gemm(
-            a, b, s, epilogue=Hook(_add_rl, (Side(r, ("rows", "columns")),)),
-            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(x, w_grp, sizes, res), np.float64)
-    want_d = np.asarray(x, np.float64) @ np.asarray(w, np.float64) + np.asarray(res, np.float64)
-    wg64 = np.asarray(w_grp, np.float64)
-    want_g = np.concatenate([np.asarray(x[:64], np.float64) @ wg64[0],
-                             np.asarray(x[64:], np.float64) @ wg64[1]]) + np.asarray(res, np.float64)
-    assert_rows_near(got_d, want_d, "dense inplace residual add", scaled=2e-2)
-    assert_rows_near(got_g, want_g, "grouped inplace residual add", scaled=2e-2)
 
 
 def _assert_sharded_gemm_t_logical_locality(rng):
@@ -2331,10 +2280,10 @@ def _assert_sharded_gemm_t_logical_locality(rng):
 
 
 @COMPILES_ON_CPU
-def test_tgmm_ragged_decomp_inplace_residual_and_sharded_logical_locality():
-    """Verify ragged `grouped_tgmm` decomposition, in-place f32 residual-add `accumulate=True`, and
-    Explicit column-sharded `gemm_t` locality via the live translated logical program."""
+def test_tgmm_ragged_decomp_and_sharded_logical_locality():
+    """Verify ragged `grouped_tgmm` decomposition and Explicit column-sharded `gemm_t` locality via the live
+    translated logical program."""
     rng = np.random.default_rng(20730)
-    _assert_tgmm_ragged_and_inplace_add(rng)
+    _assert_tgmm_ragged_decomp(rng)
     _assert_sharded_gemm_t_logical_locality(rng)
 

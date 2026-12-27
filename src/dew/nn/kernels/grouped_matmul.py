@@ -384,22 +384,6 @@ def _rime_gemv(case: GroupedCase, sm: str) -> RimeLaunch:
     return paired if paired.quote.beats(single.quote) else single
 
 
-def _is_inplace_f32_add(hook_text: str) -> bool:
-    """Whether `hook_text` is the pure `acc + side0` (or `side0 + acc`) float32 element program over one
-    non-grouped `[rows, cols]` side operand, eligible for Rime's in-place `accumulate=True` path."""
-    from dew._rime import hooks as rime_hooks
-
-    meta = rime_hooks.info(hook_text)
-    if (meta["lanes"] != 1 or meta["unsigned"]
-            or meta["sides"] != [("f32", False, ("block", 1, 0, 1), ("block", 1, 0, 1))]
-            or meta["outputs"] != [(2, "f32", None)]):
-        return False
-    nodes = meta["nodes"]
-    return (len(nodes) == 3
-            and {nodes[0], nodes[1]} == {("lane", (0,), None), ("side", (0,), None)}
-            and nodes[2][0] == "add" and set(nodes[2][1]) == {0, 1})
-
-
 def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, tuple]:
     """`plan`'s launch at `case`'s operands for the target `sm`, `(launch, operands)`: a function of the
     call's array operands (abstract ones where a planner traces it, `jax.eval_shape(launch, *operands)`),
@@ -423,14 +407,25 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
     ep_mode = "swiglu" if two_part else "plain"
     hook = epilogue.text if epilogue is not None else None
     prologue_a = prologue.text if prologue is not None else None
-    epilogue_sides = (epilogue.operands(_epilogue_operands(case), hooks.epilogue_axes)
-                      if epilogue and hooks.epilogue is not None else ())
-    sides = (*epilogue_sides, *(prologue.operands(args[3], hooks.prologue_axes) if prologue else ()))
+    sides = (*(epilogue.operands(_epilogue_operands(case), hooks.epilogue_axes)
+               if epilogue and hooks.epilogue is not None else ()),
+             *(prologue.operands(args[3], hooks.prologue_axes) if prologue else ()))
     several = bool(hooks.out_dtypes) or (two_part and hooks.epilogue is None)
 
     def as_stated(made):
         # A call stating its outputs' dtypes takes their tuple, one or more.
         return (made,) if several and not isinstance(made, tuple) else made
+
+    if plan is _rime_composites.gemm:
+        b_layout = 'nk' if options['trans_rhs'] else 'kn'
+
+        def dense(tokens, other, paired_b, sides):
+            return as_stated(plan(tokens, other[0], *sides,
+                                  b1=None if paired_b is None else paired_b[0],
+                                  epilogue=ep_mode, output_dtype=out_dtype, b_layout=b_layout,
+                                  hook=hook, prologue_a=prologue_a))
+
+        return dense, (tokens, other, paired, sides)
 
     if plan is _rime_composites.grouped_tgmm:
         tables = (args[4] if len(args) > 4 else None) or (None, None)
@@ -452,42 +447,17 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
             return as_stated(made.astype(out_dtype))
 
         return gradient, (tokens, other, args[2], tables, sides)
-
     first, gather, scatter = (*args[6:9], None, None, None)[:3]
-    out_rows = tokens.shape[0] if gather is None else gather_rows(gather).shape[0]
-    out_cols = other.shape[-2 if options['trans_rhs'] else -1]
-    inplace_add = (
-        plan in (_rime_composites.gemm, _rime_composites.grouped_gmm)
-        and not two_part
-        and not several
-        and scatter is None
-        and out_dtype == jnp.dtype(jnp.float32)
-        and hook is not None
-        and _is_inplace_f32_add(hook)
-        and len(epilogue_sides) == 1
-        and epilogue_sides[0].dtype == jnp.dtype(jnp.float32)
-        and epilogue_sides[0].shape == (out_rows, out_cols)
-    )
-    eff_hook = None if inplace_add else hook
     b_layout = 'nk' if options['trans_rhs'] else 'kn'
-
-    if plan is _rime_composites.gemm:
-        def dense(tokens, other, paired_b, sides):
-            return as_stated(plan(tokens, other[0], *sides,
-                                  b1=None if paired_b is None else paired_b[0],
-                                  epilogue=ep_mode, accumulate=inplace_add, output_dtype=out_dtype,
-                                  b_layout=b_layout, hook=eff_hook, prologue_a=prologue_a))
-
-        return dense, (tokens, other, paired, sides)
 
     def grouped(tokens, other, paired_w, sizes, gather, sides, first, scatter):
         # A permutation the launch stores each row at; rows summed into their tokens (`combined.Combined`) are
         # summed after `gemm`'s value (`combined.through`), its launch given none.
         gathered = () if gather is None else (jnp.asarray(gather_rows(gather), jnp.int32),)
         made = plan(tokens, other, group_offsets(sizes), *gathered, *sides, w1=paired_w, epilogue=ep_mode,
-                    accumulate=inplace_add, output_dtype=out_dtype, b_layout=b_layout,
+                    output_dtype=out_dtype, b_layout=b_layout,
                     gather_mode='gathered_rows' if gathered else 'none', first=first, scatter=scatter,
-                    hook=eff_hook, prologue_a=prologue_a)
+                    hook=hook, prologue_a=prologue_a)
         return as_stated(made)
 
     return grouped, (tokens, other, paired, args[2], gather, sides, first, scatter)
