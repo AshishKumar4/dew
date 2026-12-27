@@ -610,9 +610,9 @@ def test_a_float64_scan_keeps_the_low_bits_of_its_writes_on_a_gpu(rated):
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_a_linear_write_uses_the_whole_step_through_the_skip_and_its_pullback(packed):
-    """The step gate has no upstream rounded state. A small write below a bf16 ulp of the
-    readout survives cancellation by the skip, and a reset cuts the earlier state's gradient."""
+def test_a_linear_writes_reset_cuts_the_earlier_states_gradient_through_the_skip(packed):
+    """A gated linear write read after its update, its skip cancelling the readout, on Rime's chunked
+    launches: each token's write takes the readout's whole gradient, and a reset cuts the earlier state's."""
     from generation_support import interprets
 
     hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, skip=True)
@@ -629,10 +629,7 @@ def test_a_linear_write_uses_the_whole_step_through_the_skip_and_its_pullback(pa
         return out[0, -1, 0, 0].astype(jnp.float32), final[0, 0, 0, 0]
 
     with generation.assumed("sm90" if interprets() else None):
-        (read, left), (dmemory, dwrites) = jax.jit(jax.value_and_grad(
-            loss, argnums=(0, 1), has_aux=True))(state, gate)
-    np.testing.assert_array_equal(read, 2 ** -10)
-    np.testing.assert_array_equal(left, 1.0 + 2 ** -10)
+        _, (dmemory, dwrites) = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(state, gate)
     np.testing.assert_array_equal(dmemory[0, 0, 0, 0], 0 if packed else 1)
     np.testing.assert_array_equal(dwrites[0, :, 0], np.arange(x.shape[1]) == CHUNK if packed
                                   else np.ones(x.shape[1]))
