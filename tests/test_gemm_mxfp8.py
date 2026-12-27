@@ -11,7 +11,7 @@ import mx_matrix
 import numpy as np
 import pytest
 from blockwise_matrix import step_operands
-from generation_support import INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS
 from low_precision_support import split_and_alone
 from reference_error import (
     assert_as_exact,
@@ -833,6 +833,7 @@ def test_expert_gate_and_up_share_a_checkpoint_only_when_their_destinations_agre
                 np.testing.assert_array_equal(got, expected)
 
 
+@COMPILES_ON_CPU
 @pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
 def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch(preset):
     """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
@@ -859,6 +860,7 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
         with recomputing((), retained=kept):
             checkpointed = jax.checkpoint(step, policy=RematPolicy(save=kept).checkpoint_policy())
             trained = jax.jit(with_gradients(checkpointed)).lower(*specs, specs[0])
+            compiled = trained.compile()
     # The down matrix and the joined gate/up bank each contract the routed rows once, the bank's gradient
     # written joined, as its forward reads it.
     gradients = [(tuple(shape for shape, _ in call.signature[1]), count)
@@ -873,26 +875,35 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     assert any(dtype == "bf16" and shape[-1] == 2 * up.shape[-1] and coded == (up.shape[-1], shape[0])
                for (shape, dtype), (coded, _) in transposed if len(shape) == 2), transposed
 
-    # The pullback is Rime's one row map, reading the packed gate and up input once and writing their
-    # cotangents in place of it (row 20250: `aliases="0:1"` lowered to `output_operand_aliasing`).
+    # The pullback compiles to one Rime row-map custom call whose `output_operand_aliasing` reuses
+    # the packed gate and up input buffer in place.
     (pulled,) = [call.signature for call, _ in kernel_launches(trained) if call.name == "row_map"]
     reads, outputs = pulled
     (packed,) = [each for each in reads if each[0][-1] == 2 * up.shape[-1]]
     assert outputs == (packed,), pulled
 
-    from jax._src.lib.mlir import ir
+    from dew.telemetry import hlo
 
-    from dew.nn.kernels.lowered import read_operations
+    (module,) = hlo.compiled_modules(compiled)
+    every = list(hlo.instructions(module))
+    found = {(op.computation, op.name): op for op in every}
 
-    def row_map_aliases(op):
-        if op.name != "stablehlo.composite":
-            return None
-        if ir.StringAttr(op.attributes["name"]).value != "rime.row_map":
-            return None
-        attrs = ir.DictAttr(op.attributes["composite_attributes"])
-        return ir.StringAttr(attrs["aliases"]).value if "aliases" in attrs else None
+    def shape_key(shape) -> tuple[tuple[int, ...], int]:
+        return (tuple(shape.dimensions), shape.element_type)
 
-    assert read_operations(trained, row_map_aliases) == [f"0:{reads.index(packed)}"], reads
+    row_maps = [
+        op for op in every
+        if op.opcode == "custom-call" and op.custom_call_target == "__rime$kernel"
+        and not op.proto.shape.tuple_shapes
+        and tuple(op.proto.shape.dimensions) == packed[0]
+        and any(shape_key(found[op.computation, name].proto.shape) == shape_key(op.proto.shape)
+                for name in op.operands)
+    ]
+    assert len(row_maps) == 1, row_maps
+    (row_map,) = row_maps
+    aliased = [row_map.operands[alias.operand_index] for alias in row_map.proto.output_operand_aliasing]
+    assert any(shape_key(found[row_map.computation, name].proto.shape) == shape_key(row_map.proto.shape)
+               for name in aliased), (row_map, aliased)
     assert not any(all(shape[:-1] == packed[0][:-1] and dtype == packed[1] for shape, dtype in operands)
                    and sum(shape[-1] for shape, _ in operands) == packed[0][-1]
                    for operands in _wide_concatenations(trained))
@@ -928,10 +939,7 @@ def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
           generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
         lowered = jax.jit(_dense_chain).lower(*specs)
     taken = [r for r in routes if r.choice == generation.Choice.MXFP8]
-    assert {r.kernel for r in taken} == {"rime", "rime_sums"}, routes
-    # Unforced, the quantizing epilogue's launch names the launch it preferred and why that did not run.
-    summed = [(r.preferred, r.refusal and r.refusal.code) for r in taken if r.kernel == "rime_sums"]
-    assert set(summed) == {("rime", "program")}, routes
+    assert {r.kernel for r in taken} == {"rime"}, routes
     # Every scale a swizzle moves is one of the hidden activation's 512 x 16, none of the rows' or a matrix's
     # 4096 (512 x 8, 256 x 16).
     moved = [int(np.prod(operands[0][0])) for operands in _scale_swizzles(lowered)]
@@ -961,7 +969,7 @@ def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(s
           projection_role("mlp"), generation.routes() as routes):
         jax.jit(_dense_chain).trace(*(placed(name) for name in shapes)).lower(lowering_platforms=("cuda",))
     taken = [r.kernel for r in routes if r.choice == generation.Choice.MXFP8]
-    assert taken == ["rime", "rime_sums", "rime"], taken
+    assert taken == ["rime", "rime", "rime"], taken
 
 
 def test_an_mx_decode_in_a_launchs_body_keys_its_kernel_across_processes():

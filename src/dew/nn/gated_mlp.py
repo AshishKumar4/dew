@@ -14,7 +14,6 @@ The fused MLP runs where its selector (`GATED_MLP`) takes it: named (`generation
 (`priced`); its projections apart otherwise, as `GatedMLP` ran them.
 """
 
-import contextlib
 import dataclasses
 import functools
 import math
@@ -31,16 +30,15 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.nn import activations, precision_values
 from dew.nn.copies import read_narrow
 from dew.nn.dense import _rounds_once
-from dew.nn.derivative_kinds import FieldHook, KernelGlue
-from dew.nn.derivatives import Realization, Staged, Statement, bind
+from dew.nn.derivative_kinds import FieldHook
 from dew.nn.joined import Leaves, Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections, selection
-from dew.nn.kernels.generation import INHERENT, Choice, Route, chosen, gpu_target
+from dew.nn.kernels.generation import INHERENT, Choice, Route, gpu_target
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.product import declared
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget, pricing_key
-from dew.nn.kernels.templates.gemm import sides as hook_sides, wide
+from dew.nn.kernels.templates.gemm import sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.norms import RmsRead
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, offer, retains
@@ -127,137 +125,10 @@ class GatedCase:
             scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu,
             biases=self.biases)
 
-    def wide_refusal(self) -> Refusal | None:
-        """Why the GEMM template does not launch the wide split-epilogue product (`wide.gated_product`) and
-        plain down product (`projections.launches`) on this device, None where it does; asked only where
-        `wide` is chosen. The selector's own refusal under its row where it takes another kernel
-        (`_untaken`)."""
-        from dew.nn.kernels import generation, grouped_matmul
-
-        gate, down = self.kernels or (None, None)
-        if self.grouped or gate is None or down is None or self.hook is None or gate.shape[-1] % wide.GROUP:
-            return Refusal('wide_launched', "the call is outside the wide product (grouped, of no kernels, "
-                           "a packed down bank or no hook, or of an unaligned hidden width)")
-        if not self.whole:
-            return Refusal('wide_launched', "a mesh axis splits the rows or kernels, which the wide product "
-                           "reads whole")
-        wide_kernel = jax.ShapeDtypeStruct((1, gate.shape[0], 2 * gate.shape[-1]), self.dtype)
-        sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
-        hidden = jax.ShapeDtypeStruct((self.rows.shape[0], gate.shape[-1]), self.dtype)
-        bias = jax.eval_shape(_wide_bias, self.biases[:2])
-        epilogue = _wide_epilogue(self.hook, self.dtype, _wide_labels(self.names), bias.fn)
-        down_bias = self.biases[2]
-        with generation.probing():
-            try:
-                call, product = gemm._gemm_call(
-                    self.rows, wide_kernel, sizes, None, (), (), epilogue,
-                    *hook_sides.split(bias.sides, 'epilogue', sizes),
-                    (self.dtype,) * (1 + epilogue.saved), several=True, transpose_rhs=False, interpret=False,
-                    precision=self.precision, dense=True, paired=None, first=None, gather=None,
-                    scatter=None, summed_as=())
-                case = grouped_matmul.grouped_case(*call, product=product, whole=self.whole)
-                if (refused := _untaken(_route(case), "the wide gated product")) is not None:
-                    return refused
-                # A packed SwiGLU's pullback is XLA's (`_packed_pull`), and its down product XLA's but where
-                # the call names its products' kernel: then its down and the down's gradient that kernel's.
-                packed = _packed_pull(self.unclamped_swiglu)
-                if not packed or forced(Choice.GROUPED_MATMUL) is not None:
-                    if not (projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole)
-                            and (down_bias is None or gemm.epilogue_capable(
-                                hidden, down, out_dtype=self.dtype, precision=self.precision,
-                                epilogue=down_bias))):
-                        return Refusal('wide_launched', "no launch of Rime's GEMMs takes the down product, "
-                                       "with its bias where it takes one")
-                    widths = (None if packed else 2 * gate.shape[-1], down.shape[-1])
-                    if (refused := _gradients_refusal(self.rows, hidden, *widths, self.dtype, self.precision,
-                                                      whole=self.whole)):
-                        return refused
-            except KernelRefused as error:
-                return error.first
-        return None
-
-
-def _packed_pull(unclamped_swiglu: bool) -> bool:
-    return unclamped_swiglu and RECOMPUTED.value == () and gpu_target().architecture.family == "mma.sync"
-
-
 def _recomputes_gate_up() -> bool:
     """Whether an enclosing remat rung recomputes the gate or up projection (`RECOMPUTED`)."""
     recomputed = RECOMPUTED.value or ()
     return Residual.GATE_PROJ in recomputed or Residual.UP_PROJ in recomputed
-
-
-def _wide_labels(names: tuple[str, str, str] | None) -> tuple[str, ...]:
-    """Checkpoint labels under which `wide_products` names its gate+up residual."""
-    return names[:2] if names is not None else (Residual.GATE_PROJ, Residual.UP_PROJ)
-
-
-def _exposes_wide_residual(labels: tuple[str, ...]) -> bool:
-    """Whether an enclosing remat rung retains a gate/up label while recomputing `Residual.GATED_PRODUCT`."""
-    recomputed = RECOMPUTED.value or ()
-    return (not _recomputes_gate_up()
-            and Residual.GATED_PRODUCT in recomputed
-            and any(label in RETAINED.value for label in labels))
-
-
-def _wide_epilogue(hook: Callable, dtype: jnp.dtype, labels: tuple[str, ...],
-                   added: Callable | None = None) -> wide.Gated:
-    """The `wide.Gated` epilogue shared by `GatedCase.wide_launched` and `wide_products`, adding the gate's
-    and up's biases by `added` (`_wide_bias`'s function). A saved biased product is returned
-    (`_wide_minimal_rule`): its epilogue reads its accumulator past the bias, which no kept rounding stands
-    in for (`gemm._rounded_accumulators`), so a saved residual's reverse would form the product again;
-    returned, the down product's prologue differentiates the gated product at the kept gate and up."""
-    saved = not _recomputes_gate_up()
-    returned = _exposes_wide_residual(labels) or (saved and added is not None)
-    return wide.Gated(hook, dtype, saved=saved, returned=returned, added=added)
-
-
-@dataclasses.dataclass(frozen=True)
-class _InTurn(FieldHook):
-    """Biases added to an accumulator in turn, each by its function (`added`) and its side, in order: a wide
-    product's gate's and up's where their own calls add them differently (`_wide_bias`), each side -0.0 in
-    the other's columns, which leaves each value there as it is."""
-
-    added: tuple[Callable, ...]
-
-    def __call__(self, acc: jax.Array, *sides: jax.Array) -> jax.Array:
-        for add, side in zip(self.added, sides, strict=True):
-            acc = add(acc, side)
-        return acc
-
-
-def _wide_bias(biases: tuple[Hook | None, Hook | None]) -> Hook:
-    """The gate's and up's biases (`_bias_epilogues`' hooks, None where one takes none) as the wide product's
-    one epilogue adds them (`wide.Gated`'s `added`): one side for each function adding them, each the biases
-    it adds interleaved as their kernels' columns are (`wide.interleaved`), -0.0 in the other's columns,
-    which leaves each value there as it is (`x + -0.0` is `x`, a zero's sign too), one vector over the
-    columns (`('columns',)`), which reaches the epilogue at its own shape, so the launch binds the epilogue
-    as its maker declares it (`locality.bound`); two functions added in turn (`_InTurn`: a once-rounded
-    bias's and one added past the rounded product, `dense._rounds_once`), the one whose sum keeps the
-    accumulator's width first, as a sum the other rounds reads it then; `NO_HOOK` where neither takes one."""
-    present = [hook for hook in biases if hook is not None and hook.fn is not None]
-    if not present:
-        return NO_HOOK
-    ways: list[Callable] = []
-    for hook in present:
-        if (added := hook.fn) is not None and added not in ways:
-            ways.append(added)
-
-    def held(added: Callable) -> jax.Array:
-        return next(hook.sides[0].value for hook in present if hook.fn is added)
-
-    def rounds(added: Callable) -> bool:
-        acc = jax.ShapeDtypeStruct((1, 1), jnp.float32)
-        return jax.eval_shape(added, acc, held(added)).dtype != acc.dtype
-
-    ways.sort(key=rounds)
-
-    def side(added: Callable) -> Side:
-        laid = [hook.sides[0].value if hook is not None and hook.fn is added else -jnp.zeros_like(held(added))
-                for hook in biases]
-        return Side(wide.interleaved(*laid).reshape(-1), ('columns',))
-
-    return Hook(ways[0] if len(ways) == 1 else _InTurn(tuple(ways)), tuple(side(added) for added in ways))
 
 
 def _grouped_stack(matrix: jax.ShapeDtypeStruct, dtype: jnp.dtype,
@@ -534,29 +405,6 @@ projections apart even where the fused MLP is named."""
 FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS, rime=True)
 """The three products on Rime's GEMMs' hooks (`fused_products`), which run nowhere else (`_untaken`)."""
 
-WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
-    _ACTIVATION,
-    *projection_requirements(lambda case: case.projections, "the wide fused MLP"),
-    Requirement('dense', lambda case: not case.grouped,
-                "the wide split-epilogue product takes dense projections alone", row=INHERENT,
-                kind='handoff'),
-    Requirement('uniform', lambda case: case.uniform,
-                "the projections differ in dtype, precision or promotion", row=INHERENT, kind='handoff'),
-    _BIAS_ADDED,
-    Requirement('aligned_hidden', lambda case: (
-                    case.kernels is not None and case.kernels[0].shape[-1] % wide.GROUP == 0),
-                f"the hidden width is not a multiple of {wide.GROUP} columns, the wide product's interleave",
-                row=INHERENT, kind='handoff'),
-    Requirement('hook', lambda case: case.hook is not None,
-                "the gated activation has no elementwise hook to lower on the template", row=INHERENT,
-                kind='handoff'),
-    analysed('wide_launched', lambda case: case.wide_refusal(), INHERENT, kind='handoff'),
-)
-"""What the wide split-epilogue MLP needs to stand in for the projections' own calls."""
-
-WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS, rime=True)
-"""One wide interleaved gate+up product with a narrowed split-epilogue and plain down (`wide_products`)."""
-
 def priced(case: GatedCase) -> str:
     """The fused MLP's preference (`GATED_MLP`): fused where the cost model prices the paired gate and up
     product, in the epilogue and outputs the call executes under its remat policy (`_paired_epilogue`: a dense
@@ -632,9 +480,9 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
 
 
 GATED_MLP: Op[GatedCase] = Op(
-    Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True, portable=True)), priced)
-"""The fused MLP's selector: fused where its price wins (`priced`) and its requirements hold, the wide form
-where the paired one hands the call on, else the projections apart; a call naming one runs it."""
+    Choice.GATED_MLP, (FUSED, Kernel('apart', (), generic=True, portable=True)), priced)
+"""The fused MLP's selector: fused where its price wins (`priced`) and its requirements hold, else the
+projections apart; a call naming one runs it."""
 
 
 def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
@@ -851,12 +699,8 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
         epilogues = _bias_epilogues(tuple(None if side is None else next(held) for side in sides),
                                     case.roundings, case.dtype)
         rows = inputs.reshape(-1, inputs.shape[-1])
-        if form == 'wide':
-            out = wide_products(rows, (gate, up, down), activation, limit=limit, precision=case.precision,
-                                names=names, biases=epilogues, squares=squares)
-        else:
-            out = fused_products(rows, (gate, up, down), activation, limit=limit, precision=case.precision,
-                                 names=names, biases=epilogues, squares=squares)
+        out = fused_products(rows, (gate, up, down), activation, limit=limit, precision=case.precision,
+                             names=names, biases=epilogues, squares=squares)
         return jax.tree.map(lambda a: a.reshape(*inputs.shape[:-1], a.shape[-1]), out)
 
     # Each device reads its own rows and gathers the kernels and biases, so gradients are reduce-scattered
@@ -868,103 +712,8 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
     return on_shards(products, split, (inputs, *kernels, *carried), gathered=gathered)
 
 
-@dataclasses.dataclass(frozen=True)
-class _WideSpec:
-    """Static wide-producer call shared by the retained and rematerialized rules."""
-
-    hook: Callable
-    epilogue: wide.Gated
-    labels: tuple[str, ...]
-    dtype: jnp.dtype
-    precision: PrecisionLike
-    interpret_on_cpu: bool
-    backend: str | None
-    squares: RmsRead | None = None
-
-    def projections(self, rows, kernel, bias: Hook):
-        """The wide product's rounded gate and up, the gate's and up's biases added by `bias`'s sides
-        (`epilogue`'s `added`, `_wide_bias`), and their gated product."""
-        with self.product_scope():
-            rounded, hidden = gemm.gemm(rows, kernel, epilogue=Hook(self.epilogue, bias.sides),
-                                        out_dtype=self.dtype, out_dtypes=(self.dtype,) * 2,
-                                        precision=self.precision, interpret_on_cpu=self.interpret_on_cpu)
-        for label in self.labels:
-            rounded = checkpoint_name(rounded, label)
-        return rounded, hidden
-
-    def product_scope(self):
-        # A checkpoint stages the custom JVP after the MLP's selection scope has exited.
-        return chosen(grouped_matmul=self.backend) if self.backend is not None else contextlib.nullcontext()
-
-
-def _wide_minimal_primal(spec: _WideSpec, rows: jax.Array, combined: jax.Array, down: jax.Array, bias: Hook,
-                         down_bias: Hook):
-    """Forward-only primal of minimal-remat `wide_products`: writes only the narrowed hidden output, each
-    product's biases in its epilogue (`bias`, the gate's and up's, `_wide_bias`; `down_bias`)."""
-    with spec.product_scope():
-        hidden = wide.gated_product(rows, combined, spec.hook, out_dtype=spec.dtype, saved=False, name=None,
-                                    precision=spec.precision, interpret_on_cpu=spec.interpret_on_cpu,
-                                    bias=bias)
-        return _down_product(hidden, down, down_bias, spec.precision, spec.interpret_on_cpu, spec.squares)
-
-
-def _wide_minimal_meaning(spec: _WideSpec, rows: jax.Array, combined: jax.Array, down: jax.Array, bias: Hook,
-                          down_bias: Hook):
-    """Minimal-remat `wide_products` as its derivatives read it: `(rounded, hidden)` written once, `rounded`
-    named under `spec.labels`, formed `hidden` fed into `down`, so `jax.checkpoint` keeps `rounded` only; each
-    bias's gradient its epilogue's (`gemm.gemm`'s)."""
-    rounded, hidden = spec.projections(rows, combined, bias)
-    gate, up = wide.deinterleaved(rounded)
-    with spec.product_scope():
-        return _down_product(gate, down, down_bias, spec.precision, spec.interpret_on_cpu, spec.squares,
-                             prologue=Hook(spec.hook, (Side(up, ('rows', 'depth')),)), applied=hidden)
-
-
-# The forward-only producer bound to its meaning (`derivatives.bind`): every order differentiates the
-# meaning, whose value a differentiated call takes too, so the producer runs once there
-# (`Realization.differentiated_meaning`).
-_wide_minimal_rule = bind(
-    Statement("test_a_wide_mlp_holds_every_order", meaning=_wide_minimal_meaning, nondiff_argnums=(0,)),
-    Realization(_wide_minimal_primal, kind=KernelGlue(), differentiated_meaning=True))
-
-
-def _wide_packed_primal(spec, rows, kernel, bias: Hook):
-    with spec.product_scope():
-        return wide.gated_product(rows, kernel, spec.hook, out_dtype=spec.dtype, precision=spec.precision,
-                                  interpret_on_cpu=spec.interpret_on_cpu, bias=bias)
-
-
-def _wide_packed_product(spec, rows, kernel, bias: Hook):
-    """The wide producer's inner product in the operand dtype. Its transpose then also multiplies in
-    that dtype, so training a 16-bit layer needs no fp32 products behind upcasts. Its biases are added as
-    the epilogue adds them (`bias`'s function, `_wide_bias`), to the product widened to at least fp32, so
-    each bias's gradient sums the rows there."""
-    from dew.nn.kernels.xla_products import xla_dot
-
-    product = xla_dot(rows, kernel.astype(rows.dtype), precision=spec.precision)
-    if bias.fn is None:
-        return product.astype(spec.dtype)
-    widened = product.astype(jnp.promote_types(product.dtype, jnp.float32))
-    return bias.fn(widened, *(side.value for side in bias.sides)).astype(spec.dtype)
-
-
-def _wide_packed_activated(spec, rounded):
-    """The wide producer's outer stage: SwiGLU of its rounded product read in its packed layout."""
-    packed = activations.packed_gated_product("swiglu")
-    shape = (*rounded.shape[:-1], rounded.shape[-1] // 2)
-    return packed(rounded.reshape(*rounded.shape[:-1], -1, 2, wide.GROUP)).reshape(shape)
-
-
-_wide_packed_rule = bind(
-    Statement("test_a_wide_mlp_holds_every_order", nondiff_argnums=(0,),
-              law=Staged(_WideSpec.projections, _wide_packed_product, _wide_packed_activated)),
-    Realization(_wide_packed_primal, kind=KernelGlue()))
-"""The wide producer bound under its staged law: its tangent the dense product's direction through the
-SwiGLU at the rounded product the kernel wrote, never formed again."""
-
-
 def _down_product(rows, matrix, bias, precision, interpret, squares, **options):
-    """The same rounded down projection, whether the gate was paired, packed or interleaved."""
+    """The same rounded down projection."""
     if squares:
         stored = projections.squared_product(rows, matrix, None, squares, precision=precision,
                                              interpret_on_cpu=interpret, epilogue=bias, **options)
@@ -972,50 +721,6 @@ def _down_product(rows, matrix, bias, precision, interpret, squares, **options):
             return stored
     return gemm.gemm(rows, matrix, epilogue=bias, out_dtype=rows.dtype, precision=precision,
                      interpret_on_cpu=interpret, **options)
-
-
-def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
-                  limit: float | None = None, precision=None, names: tuple[str, str, str] | None = None,
-                  interpret_on_cpu: bool = False, squares: RmsRead | None = None,
-                  biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)):
-    """`rows`' output through a gated MLP's kernels (gate, up, down; `[in, hidden]`, `[in, hidden]`,
-    `[hidden, out]`), using one wide interleaved gate+up product with a narrowed split-epilogue
-    (`wide.gated_product`, formulation (C), docs/design/kernel-templates.md §3) and a plain down product
-    (`gemm.gemm`). Recomputes the gate+up residual (`saved=False`) when an enclosing remat rung names
-    `Residual.GATE_PROJ` or `Residual.UP_PROJ` (`RECOMPUTED`). When gate/up are saved and
-    `Residual.GATED_PRODUCT` is recomputed (e.g. `minimal` remat), or the gate or up adds a bias
-    (`_wide_epilogue`), keeps the wide product under its checkpoint names and passes the formed hidden rows
-    via `applied` so backward reconstructs the hidden activation from the saved wide product without
-    recomputing the wide GEMM. `biases`, each projection's bias as its epilogue adds it (`_bias_epilogues`;
-    None, none): the gate's and up's in the wide product's, in turn where they add differently
-    (`_wide_bias`), the down's in its own."""
-    dtype = rows.dtype
-    hook = activations.gated_hook(activation, limit)
-    if hook is None:
-        raise ValueError(f"gated activation {activation!r} has no elementwise hook for wide_products")
-    labels = _wide_labels(names)
-    bias = _wide_bias(biases[:2])
-    down_bias = NO_HOOK if biases[2] is None else biases[2]
-    epilogue = _wide_epilogue(hook, dtype, labels, bias.fn)
-    packed_pull = _packed_pull(activation == "swiglu" and limit is None)
-    combined = wide.interleaved(kernels[0], kernels[1])
-    if packed_pull or epilogue.returned:
-        spec = _WideSpec(hook, dataclasses.replace(epilogue, returned=True), labels, dtype, precision,
-                         interpret_on_cpu, forced(Choice.GROUPED_MATMUL), squares)
-        if packed_pull:
-            hidden = _wide_packed_rule(spec, rows, combined, bias)
-            # Its down product XLA's beside the packed pullback, but where the call names the kernel.
-            with chosen(grouped_matmul=forced(Choice.GROUPED_MATMUL) or "xla"):
-                out = _down_product(named_gated_product(hidden), kernels[2], down_bias, precision,
-                                    interpret_on_cpu, squares)
-        else:
-            out = _wide_minimal_rule(spec, rows, combined, kernels[2], bias, down_bias)
-    else:
-        hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=epilogue.saved, name=labels,
-                                    precision=precision, interpret_on_cpu=interpret_on_cpu, bias=bias)
-        out = _down_product(named_gated_product(hidden), kernels[2], down_bias, precision,
-                            interpret_on_cpu, squares)
-    return out if names is None else jax.tree.map(lambda x: checkpoint_name(x, names[2]), out)
 
 
 def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,

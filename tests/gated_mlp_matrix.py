@@ -6,7 +6,7 @@ output and the gradients of its input and every parameter (`reference_error.with
 cotangent) held to the layer with the fused MLP named apart (`generation.chosen`, check 1) from the layer in
 float64.
 
-Each cell names its fused form (`fused` or `wide`); the selector's own pick is the price's
+Each cell names `fused`; the selector's own pick is the price's
 (`gated_mlp.priced`). The products take Rime's launches
 (`grouped_matmul="rime"`); the products-apart arm takes the gated product's XLA kernel.
 The matrix reads support from the layer's route at its actual case and named form.
@@ -29,8 +29,8 @@ LIMIT = 1.5
 """A clamped gated product's limit (`GatedMLP.swiglu_limit`), which drawn projections cross."""
 CHOICES = frozenset({"gated_mlp"})
 """The `generation.CHOICES` entries the cells run."""
-KERNELS = {"gated_mlp": frozenset({"fused", "wide"})}
-"""The paired and wide-accumulator forms, each exercised against the projections apart."""
+KERNELS = {"gated_mlp": frozenset({"fused"})}
+"""The paired form, exercised against the projections apart."""
 NAMED = {"grouped_matmul": "rime"}
 """The layer's other choices as every cell names them."""
 
@@ -70,7 +70,14 @@ def _drawing(dtype):
     return draw
 
 
-CASES: tuple[tuple[str, ...], ...] = ()
+CASES: tuple[tuple[str, ...], ...] = (
+    ("sm90", "swiglu", "none", "bfloat16", "fused"),
+    ("sm90", "geglu", "clamped", "float16", "fused"),
+    ("sm100", "swiglu", "clamped", "float16", "fused"),
+    ("sm100", "geglu", "none", "bfloat16", "fused"),
+    ("sm90", "swiglu", "none", "float16", "fused"),
+    ("sm100", "geglu", "clamped", "bfloat16", "fused"),
+)
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("gated_mlp")`, regenerated where the axes or the route's support change)."""
 

@@ -21,13 +21,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from blockwise_matrix import EPILOGUES, epilogued, grouped
+from generation_support import cublas_compiled
 from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from low_precision_support import spread
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import formats, gemm, generation, mx_quantize, product
 from dew.nn.kernels.hooks import Hook
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, twice_scaled
 
 DEPTH = 256
 """The product's depth: eight 32-deep scale blocks."""
@@ -90,12 +91,15 @@ def _product(format_: str, groups: int, out_dtype: str, kernel: str, epilogue: s
     choice, form, product, _ = FORMATS[format_]
     function = EPILOGUES[epilogue][0]
 
+    decoded = {"decoded": jnp.bfloat16} if format_ == "mxfp8" else {}
+
     def run(rows, matrices):
         with generation.chosen(**{choice: kernel}):
             operands = (form.quantized(rows), form.quantized(matrices), _blocks(groups))
             if function is None:
-                return product(*operands, out_dtype=out_dtype)
-            (out,) = gemm.scaled_plan(*operands, dtypes=(out_dtype,), epilogue=Hook(function))()
+                return product(*operands, out_dtype=out_dtype, **decoded)
+            (out,) = gemm.scaled_plan(*operands, dtypes=(out_dtype,), epilogue=Hook(function),
+                                      **decoded)()
             return out
     return run
 
@@ -108,15 +112,31 @@ def _truth(format_: str, groups: int, epilogue: str):
 
 
 def _reference(case: tuple[str, ...]):
-    """A case's reference arm: MXFP8's the decoded operands' whole product through its epilogue at its output
-    dtype; NVFP4's its own XLA route's."""
+    """A case's reference arm: cuBLASLt's bfloat16->fp32 tensor-core product (`__cublas$lt$matmul`) over the
+    decoded block-scaled operands (each 2^-6..2^6 MXFP8/NVFP4 value exact in bfloat16, matching Blackwell
+    hardware tensor-core truncation rather than XLA's SIMT fp32 fallback) through its epilogue at its output
+    dtype."""
     combination = dict(zip(AXES["mxfp8"], case, strict=True))
     format_, groups, out_dtype = combination["format"], int(combination["groups"]), combination["out_dtype"]
     epilogue = combination["epilogue"]
-    if format_ != "mxfp8":
-        return _product(format_, groups, out_dtype, "xla", epilogue)
-    decoded = values_product(mx_values, 128 * _blocks(groups))
-    return lambda rows, matrices: epilogued(decoded(rows, matrices), epilogue, out_dtype)
+    form = FORMATS[format_][1]
+    starts = np.cumsum([0, *(128 * _blocks(groups))])
+
+    def run(rows, matrices):
+        with generation.chosen(mx_quantize="xla", nvfp4_quantize="xla"):
+            lhs, rhs = form.quantized(rows), form.quantized(matrices)
+            x_val, w_val = lhs.decoded(jnp.bfloat16), rhs.decoded(jnp.bfloat16)
+        parts = [
+            jnp.dot(x_val[first:last], w_val[group].T, precision=jax.lax.Precision.DEFAULT,
+                    preferred_element_type=jnp.float32)
+            for group, (first, last) in enumerate(itertools.pairwise(starts)) if last > first
+        ]
+        summed = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+        if format_ == "nvfp4":
+            summed = twice_scaled(summed, lhs.scale, rhs.scale)
+        return epilogued(summed, epilogue, jnp.dtype(out_dtype))
+
+    return cublas_compiled(run, "__cublas$lt$matmul")
 
 
 def values_product(values, sizes, wide=jnp.float32):
@@ -141,7 +161,7 @@ def an_mxfp8_product_is_on_par(case: tuple[str, ...]) -> None:
     kernel = EPILOGUES[epilogue][1]
     with generation.routes() as routes:
         assert_as_exact(jax.jit(_product(format_, groups, out_dtype, kernel, epilogue)),
-                        jax.jit(_reference(case)), lambda seed: _operands(combination, seed), "-".join(case),
+                        _reference(case), lambda seed: _operands(combination, seed), "-".join(case),
                         seeds=SEEDS, truth_fn=_truth(format_, groups, epilogue))
     ran_alone(routes, (FORMATS[format_][0], kernel), CHOICES)
     if mx_quantize.takes_launch(combination["generation"]):
