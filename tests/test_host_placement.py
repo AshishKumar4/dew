@@ -1368,8 +1368,8 @@ def test_an_adam_moment_follows_the_axes_of_a_module_named_frozen():
     from dew.nn.sharding import boxed, boxed_axes
 
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
-    layout = Layout(min_shard=1, frozen_whole=True, axis_rules=(("columns", "fsdp"),))
-    matrix = nn.LogicallyPartitioned(jnp.ones((8, 4)), (None, "columns"))
+    layout = Layout(min_shard=1, frozen_whole=True, rules=(("columns", "fsdp"),))
+    matrix = nn.with_logical_partitioning(jnp.ones, (None, "columns"))((8, 4))
     variables = {"params": {"block": {"frozen": {"kernel": matrix}}}}
     adam = optax.adam(0.01).init(nn.unbox(variables["params"]))[0]
     with boxed(boxed_axes(variables)):
