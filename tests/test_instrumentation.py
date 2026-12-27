@@ -695,9 +695,15 @@ def test_an_expert_exchanges_rounds_count_at_the_most_its_routing_may_take():
     rounds its routing takes, a count only its data states (`expert_exchange.overflow_rounds`); its loop also
     states the most rounds it may take, so the step's FLOP count holds them at that bound
     (`StepFlops.bounded`), forward and back: four rounds of the projection one round's exchange (a capacity
-    of 16 slots an expert) counts once. The count read no trips off the routing's loop and gave none."""
+    of 16 slots an expert) counts once. The count read no trips off the routing's loop and gave none. A
+    layout choice ranks the step on the work it counts (`memory.device_price`): a streamed step whose link
+    runs past it stays dearer than a device plan recomputing its forward's rounds, where priced at the bound
+    the link hid under rounds the routing may never take and the run streamed (row 20752)."""
     from dew.nn.expert_exchange import exchange_share, rounds_taken
+    from dew.nn.kernels import generation
     from dew.nn.moe import _exchange_shard
+    from dew.training.memory import dense_rate, device_price, streamed_price
+    from dew.training.streaming import chosen
 
     count, top_k, width = 16, 8, 64
     mesh = jax.make_mesh((4,), ("expert",), axis_types=(jax.sharding.AxisType.Explicit,),
@@ -732,6 +738,18 @@ def test_an_expert_exchanges_rounds_count_at_the_most_its_routing_may_take():
     assert every.bounded == every.hardware == every.model == most * one.hardware
     trained = hlo_flops(compiled(None, trained=True))
     assert trained is not None and every.bounded < trained.bounded == trained.hardware
+
+    # The device plan at a rung that recomputes the exchange's forward once more, its link between the
+    # streamed step's rounds and that plan's, all of them at their bound.
+    target = generation.gpu_target("h100")
+    rate, link = dense_rate(target, jnp.bfloat16), target.host_link_rate
+    assert link is not None
+    recomputing = trained + every
+    parameters = int((trained.bounded + recomputing.bounded) / 2 / rate * link / 3)
+    device = device_price(recomputing, target, jnp.bfloat16)
+    stream = streamed_price(trained, target, jnp.bfloat16, parameters, 0.0)
+    assert not chosen(held=True, fits=True, device=device, stream=stream), (device, stream)
+    assert device.bounded == recomputing.bounded / rate and stream.compute < stream.link
 
 
 @RIME_LAUNCHES
