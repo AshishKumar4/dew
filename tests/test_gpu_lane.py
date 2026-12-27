@@ -62,10 +62,12 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
     monkeypatch.setenv("PYTEST_PLUGINS", "a_plugin_outside_the_lane")
     record = tmp_path / "weights.json"
     _, marked = ci.marked("3.12")
-    assert not marked[file]["sm90x2"]
-    record.write_text(json.dumps(dict.fromkeys(marked[file]["any"], 1)))
+    assert marked[file]["sm90x2"] == {"nodes": [f"{file}::test_decodes"], "setups": 1, "prepared": False}
+    native = marked[file]["any"]
+    assert native["prepared"]
+    record.write_text(json.dumps(dict.fromkeys(native["nodes"], 1)))
     monkeypatch.setenv("DEW_SPLIT_DURATIONS", str(record))
-    parts = [f"{file}#1/2", f"{file}#2/2"]
+    parts = [f"{file}#{i + 1}/{native['setups']}" for i in range(native["setups"])]
     assert ci.gpu_prepared("3.12", parts, out, processes=2, deadline=600.0) == 0
     assert {row["name"] for row in json.loads(out.read_text())["rows"]} == {
         f"3.12:{parts[0]}@users", f"3.12:{parts[1]}"}

@@ -92,7 +92,7 @@ marked to run on a GPU (`gpu-tier --evidence` reports it); `gpu-tier` names the
 files marked to run on a GPU, a day's and a batch's alike: the behavioural flows
 (tests/test_gpu_*.py; no unit test runs on a GPU, ledger 2452), and after them,
 on a line of JSON, the GPUs each file's marked tests need (pins.py's `gpus`),
-with the independent prepares there (empty for a file that needs none): a
+with their node IDs, independent setup count and need for preparation. A
 run under one's name (`TIER_GPU`) runs the tests that need it alone. A GPU
 node runs them with `gpu-lane`, each as a task of a CUDA lane, whose rows are
 recorded and reused on the GPU's class as a CPU task's are on the CPU's. With `--prepare`, a lane's files
