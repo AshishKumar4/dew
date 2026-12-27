@@ -1051,7 +1051,8 @@ def test_a_vocabulary_keeps_its_logical_optimizer_axes_and_declared_extent(tmp_p
     from dew.objectives.lm import LMObjective
 
     model = models.build("causal_transformer", vocab_size=vocab, emb_features=width, num_heads=heads,
-                         mlp_features=256, num_layers=1, max_seq_len=8, tie_embeddings=False)
+                         mlp_features=256, num_layers=1, max_seq_len=8, tie_embeddings=False,
+                         padding_idx=0)
     objective = LMObjective(model, 7, ema_decay=None)
     checkpoints = Checkpoints(str(tmp_path / "factored"))
     layout = (dataclasses.replace(DEVICE, host_parameters=("params/embed_tokens/embedding",))
@@ -1063,7 +1064,22 @@ def test_a_vocabulary_keeps_its_logical_optimizer_axes_and_declared_extent(tmp_p
     # would make a previously unfactored table cross the optimizer's threshold.
     slots = table_copies(state.opt_state, ("params", "embed_tokens", "embedding"))
     if vocab == 129:
+        from dew.mesh import DEFAULT_RULES
+
         assert sorted(x.shape for x in slots if x.size > 1) == [(129,), (130,)]
+
+        def read(weights, tokens):
+            variables = {"params": {"embed_tokens": {"embedding": weights}}}
+            rows = model.apply(variables, tokens, method=model.token_embeddings)
+            return jnp.sum(rows), rows
+
+        with jax.set_mesh(table.sharding.mesh), nn.logical_axis_rules(DEFAULT_RULES), objective.boxes():
+            ids = jnp.asarray([[-1, vocab - 1, -vocab, 0]])
+            (_, looked), gradient = jax.jit(jax.value_and_grad(read, has_aux=True))(table, ids)
+        np.testing.assert_array_equal(looked[0], np.asarray(table)[[vocab - 1, vocab - 1, 0, 0]])
+        expected = np.zeros(table.shape, table.dtype)
+        expected[vocab - 1] = 2
+        np.testing.assert_array_equal(gradient, expected)
     elif vocab == 127:
         assert [x.shape for x in slots if x.size > 1] == [(128, 130)]
     larger = jax.ShapeDtypeStruct((vocab + 4, width), table.dtype, sharding=table.sharding)
