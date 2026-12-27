@@ -1543,7 +1543,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
                       grammar: Grammar | None, progress: Progress, head: int = 0, *,
                       pooled: bool = False, bindings: Bindings | None = None,
-                      settling: Settling | None = None) -> tuple[Formats, Step | None, float]:
+                      settling: Settling | None = None) -> tuple[Formats, ResidentStep | None, float]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, the decode-only
     step that chose it where it takes the state in that layout, and the seconds making it took: here, or in
     the process that kept it for this one, which only reads it (`telemetry.compiles.making`).
@@ -1589,8 +1589,24 @@ type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Told]]]
 """A step program as a server calls it: `_stepped`'s arguments, the static ones among them."""
 
 
+@dataclasses.dataclass(frozen=True)
+class ResidentStep:
+    """The decode executable that chose the cache layout and consumes it without a conversion."""
+
+    program: OuterProgram
+    compiled: jax.stages.Compiled
+    settled: bool
+    bindings: Bindings | None
+
+    def __call__(self, model, params, pad_id, placement, steps, resident, carried, admission, transforms,
+                 stopping, grammar, progress, head=0):
+        arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
+                     stopping, grammar, progress, head)
+        return _invoke(self.program, self.compiled, self.bindings, arguments, self.settled)
+
+
 def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: bool, formats: Formats,
-              bindings: Bindings | None = None) -> Step | None:
+              bindings: Bindings | None = None) -> ResidentStep | None:
     """`compiled`, `program`'s layout-choosing decode step, as a `Step`, where it reads every leaf of the
     state in `formats` (an input left at the default layout reads a row-major leaf as one), so it takes the
     state its own outputs leave; else None. An executable takes its jit's dynamic arguments alone, so
@@ -1614,12 +1630,7 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
     if len(taken) != len(left) or not all(map(read_as_left, taken, left)):
         return None
 
-    def step(model, params, pad_id, placement, steps, resident, carried, admission, transforms, stopping,
-             grammar, progress, head=0):
-        arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
-                     stopping, grammar, progress, head)
-        return _invoke(program, compiled, bindings, arguments, settled)
-    return step
+    return ResidentStep(program, compiled, settled, bindings)
 
 
 @dataclasses.dataclass
