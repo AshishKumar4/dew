@@ -87,8 +87,8 @@ from dew.nn.kv_cache import (
     CacheSpec,
     KVSpec,
     KVStore,
+    PieceTiles,
     SlotLeaf,
-    WorkList,
     cache_leaf,
     cached_validity,
     compute_dtype,
@@ -2085,15 +2085,6 @@ class CausalSelfAttention(nn.Module):
                                              token_rows), live, prompt, index.value, layout))
             if chosen is not None:
                 return self._mixed_read(store, query, chosen, live, prompt, index.value, layout)
-        # A piece reading its groups whole sees its group's keys past its own slot (`visibility_mask`), which
-        # the work list's spans, each its query's slot, do not state: its keys by the mask below.
-        listed = jax.ShapeDtypeStruct((rows, max(layout.fed, layout.width), *query.shape[2:]), query.dtype)
-        work = WorkList(layout, store.tile(listed, self.ctx.attn_logit_softcap, self.sinks))
-        listed = jax.ShapeDtypeStruct((work.items, work.tile, *query.shape[2:]), query.dtype)
-        if not groups and self._one_work_list(store, listed, self.sinks, groups=layout.groups):
-            queries, slots = work.packed(layout.apart(query), 0), work.packed((live, prompt), -1)
-            out = self._spanned(store, queries, slots, work.readers, window, self.sinks)
-            return layout.joined(*work.apart(out))
         queries, prompted = layout.apart(query)
 
         def continued(queries: jax.Array, slots: jax.Array, owners: GroupedRows | None) -> jax.Array:
@@ -2116,8 +2107,18 @@ class CausalSelfAttention(nn.Module):
             decoded = self._decode_step(
                 store, queries[:, 0], store.read, held_reads(index.value, live[:, 0]),
                 jnp.maximum(live[:, 0] + 1, 1).astype(jnp.int32), starts, self.sinks)
+        elif not groups and self._one_work_list(store, queries, self.sinks):
+            decoded = self._spanned(store, queries, live, None, window, self.sinks)
         else:
             decoded = continued(queries, live, None)
+        # A piece reading its groups whole sees its group's keys past its own slot (`visibility_mask`), which
+        # the work list's spans, each its query's slot, do not state: its keys by the mask below.
+        tiles = PieceTiles(layout, store.tile(prompted, self.ctx.attn_logit_softcap, self.sinks))
+        tiled = jax.eval_shape(functools.partial(tiles.packed, fill=0), prompted)
+        if not groups and self._one_work_list(store, tiled, self.sinks, groups=layout.groups):
+            prefilled = self._spanned(store, tiles.packed(prompted, 0), tiles.packed(prompt, -1),
+                                      tiles.readers, window, self.sinks)
+            return layout.joined(decoded, tiles.joined(prefilled))
         # A piece over a quantized or rotated cache reads its keys as the cache keeps them, from its row,
         # as its own prefill reads them back (`KVStore.read`).
         if admitted.continuing or self.ctx.kv_cache.quantized is not None or rotation is not None:
@@ -2225,7 +2226,7 @@ class CausalSelfAttention(nn.Module):
                        band_width: int | None = None) -> bool:
         """Whether `query` can run as one work list via `store.attend_rows` from the `sinks` it launches with
         (a head's, or each query's own by their shape; None without any), its rows by `groups` where they are
-        a mixed call's (`WorkList`), a relative bias scoring its logits over `band_width` columns."""
+        a mixed call's pieces (`PieceTiles`), a relative bias scoring its logits over `band_width` columns."""
         if not store.attends_rows(query, self.ctx.attn_logit_softcap, sinks, groups=groups,
                                   band_width=band_width):
             return False
