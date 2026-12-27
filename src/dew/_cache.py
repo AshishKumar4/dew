@@ -28,7 +28,7 @@ import jax
 
 from dew import _environment
 from dew._builds import dew_cache_dir, rime_xla_digest
-from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
+from dew._devices import RIME_PLATFORMS, apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, answered, answering, recorded, recording, replay, still, traced_fact
 from dew._files import is_uri, publisher, write_atomically, written_once
 from dew._records import JSON
@@ -424,6 +424,12 @@ def uncached() -> Iterator[None]:
         finally:
             jax.config.update('jax_enable_compilation_cache', val=enabled)
             compilation_cache.reset_cache()
+
+
+def rime_build(device) -> str | None:
+    """The standalone PJRT compiler's version, including the build embedded in each executable.
+    XLA's CUDA plugin and its Rime extension can be installed beside a different standalone build."""
+    return device.client.platform_version if device.platform in RIME_PLATFORMS else None
 
 
 @functools.cache

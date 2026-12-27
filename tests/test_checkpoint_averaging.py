@@ -75,6 +75,37 @@ def weights(run: str, *, ema: bool | None = None):
 
 
 @attending("xla")
+def test_a_ternary_checkpoint_average_keeps_the_per_token_input_quantizer(tmp_path):
+    from dew.checkpoints import NotOneModel
+    from dew.interop.drawn import initialized
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels.formats import TernaryWeights
+
+    decoder = model(emb_features=256, num_layers=1, head_dim=32, attention_bias=False)
+    dense = initialized(decoder, jax.random.key(3))
+    layer = dense["params"]["layers_0"]["self_attn"]
+    weight = TernaryWeights.of(layer.pop("k_proj")["kernel"], scale=0.03125)
+    original = {**dense, QUANTIZATION: {"layers_0": {"self_attn": {"k_proj": {"kernel": weight}}}}}
+
+    def saved(name, tree):
+        objective = LMObjective(decoder, 7, variables=tree)
+        state = Trainer(objective, optax.sgd(0.1), key=3).initial_state()
+        path = tmp_path / name
+        with Checkpoints(str(path)) as store:
+            store.save(0, state, artifact=objective.inference_record())
+        return path
+
+    first = saved("first", original)
+    mean = averaged([first, first])
+    np.testing.assert_array_equal(mean.model.build().apply(mean.variables, TOKENS),
+                                  decoder.apply(original, TOKENS))
+    layer["k_proj"] = {"kernel": weight.decoded(jnp.float32)}
+    other = saved("dense", dense)
+    with pytest.raises(NotOneModel):
+        averaged([first, other])
+
+
+@attending("xla")
 @pytest.mark.parametrize(("other", "mesh"), [
     ("whole", None), ("frozen", None), pytest.param("whole", STAGED, marks=pytest.mark.mesh(devices=8))],
     ids=["whole", "frozen", "whole-stages"])

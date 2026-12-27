@@ -704,8 +704,7 @@ class Pretrained(decoders.ReleaseRecord):
         missing = (named - held) | (constants[0] - constants[1])
         if not missing:
             return replace(self, model=model, variables=variables, config=config).bound(model, variables)
-        shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
-        drawn_fresh = extension_drawn(model, lambda path: tuple(path) in missing, key, shaped=shaped)
+        drawn_fresh = extension_drawn(model, variables, lambda path: tuple(path) in missing, key)
         added = site_norms_started(drawn_fresh, variables)
         drawn = {parameter_name(path)
                  for path, _ in jax.tree_util.tree_leaves_with_path(added.get("params", {}))}
@@ -714,9 +713,10 @@ class Pretrained(decoders.ReleaseRecord):
                        fresh=tuple(sorted({*self.fresh, *drawn}))).bound(model, kept)
 
     def with_cross_attention(self, cross: CrossBlocks, *, key: int | jax.Array,
-                             frozen: bool = True) -> Self:
+                             frozen: bool = True, fold_in: int | None = None) -> Self:
         """Return this source with gated cross-attention before the layers `cross` names, each
-        block drawn from `key` (`dew.nn.cross_attention`).
+        block drawn from `key` (`dew.nn.cross_attention`). Supply `fold_in` to give the blocks a
+        distinct random stream when a run shares its seed with other initializers.
 
         The blocks' gates start at zero, so the model computes what the source
         does until they train. The variables hold the blocks under `params` and,
@@ -740,7 +740,8 @@ class Pretrained(decoders.ReleaseRecord):
         if self.model.cross_attention is not None:
             raise ValueError("this bundle already reads a context; attach cross-attention to the source")
         model = self.model.with_cross_attention(cross)
-        blocks = extension_drawn(model, lambda path: path[0] == "params" and crossing(path), key)
+        blocks = extension_drawn(model, self.variables, lambda path: path[0] == "params" and crossing(path),
+                                 key, fold_in=fold_in)
         variables = merge(self.variables, blocks)
         # Each block's module, its path under `params` to and with the block's own name.
         added = {"/".join(keys[1:keys.index(NAME) + 1]) for keys in (
@@ -768,10 +769,9 @@ class Pretrained(decoders.ReleaseRecord):
         if not isinstance(self.model, Differential):
             raise TypeError(f"a {type(self.model).__name__} takes no differential extension")
         model = self.model.with_dex(extension)
-        shaped = any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(self.variables))
         added = extension_drawn(
-            model, lambda path: (path[0] == "params" and path[-1] in DEX_PARAMETERS)
-            or (path[0] == DEX_COLLECTION and path[-1] in DEX_CONSTANTS), key, shaped=shaped)
+            model, self.variables, lambda path: (path[0] == "params" and path[-1] in DEX_PARAMETERS)
+            or (path[0] == DEX_COLLECTION and path[-1] in DEX_CONSTANTS), key)
         variables = merge(self.variables, added)
         if extension.trains == "attention":
             decoder, attention = model.dex_sites()
