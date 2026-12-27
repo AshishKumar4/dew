@@ -1398,7 +1398,15 @@ def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen)
                           advanced=TrainerAdvanced(layout=nested))
         placed_tree = trainer.place()[0].variables
         held_split(placed_tree["teacher"], table, 130, np.asarray(value(variables)))
-        assert objective.student_variables(placed_tree)["params"]["embed_tokens"]["embedding"].shape[0] == 129
+        student_table = objective.student_variables(placed_tree)["params"]["embed_tokens"]["embedding"]
+        assert student_table.shape[0] == 129
+
+        whole = dataclasses.replace(nested, frozen_whole=True)
+        trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
+                          advanced=TrainerAdvanced(layout=whole))
+        replicated = value(trainer.place()[0].variables["teacher"])
+        assert replicated.shape[0] == 130 and replicated.sharding.is_fully_replicated
+        np.testing.assert_array_equal(np.asarray(replicated)[:129], value(variables))
     bad = jax.tree.map(lambda x: np.array(x, copy=True), donor)
     value(bad)[-1] = 1
     with pytest.raises(ValueError):
