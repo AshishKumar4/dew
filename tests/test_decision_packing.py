@@ -592,20 +592,13 @@ def phased_read():
 @pytest.mark.parametrize(("read", "steps"), [(packed_read, 1), (phased_read, 3)],
                          ids=["one stream", "phases"])
 def test_a_packed_decision_run_main_saved_resumes_exactly(read, steps):
-    """A packed decision read main saved, one budget of windows in, or past the first of two phases on their
-    own streams, resumes exactly and reads the windows a read of the same chain reads after it: who lays a
-    window out is the decision's own window step's (`dew.data.pipeline.LaysOutWindows`), which changes no
-    recorded plan, and a finished phase stands in the position by its plan's digests alone, which state a
-    field its layout's class lost since (`dew._records.REMOVED_STATED`). A stored field on the pack set off
-    its default changed every packed decision run's plan, an exact resume refused and a relaxed one starting
-    its data again."""
+    """Read the exact next windows after one budget or past the first phase of a packed decision run."""
     import dataclasses
     from pathlib import Path
 
     data = read()
-    name, main = {packed_read: ("decision_packed", "main-3113005df"),
-                  phased_read: ("decision_phases", "main-9c7708790")}[read]
-    saved = (Path(__file__).with_name("fixtures") / "positions" / main / f"{name}.position").read_bytes()
+    name = "decision_packed" if read is packed_read else "decision_phases"
+    saved = (Path(__file__).with_name("fixtures") / "positions" / "v20" / f"{name}.position").read_bytes()
     with contextlib.closing(data.train(DataPartition())) as reader:
         expected = list(itertools.islice(reader, steps + 2))[steps:]
     with contextlib.closing(dataclasses.replace(data, resume="exact").train(DataPartition())) as resumed:
