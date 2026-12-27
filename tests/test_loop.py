@@ -1964,8 +1964,9 @@ a layout's declared draws."""
 @pytest.mark.parametrize(("axes", "seeds"), [({"fsdp": 8}, None), ({"expert": 2, "fsdp": 4}, EXCHANGE_SEEDS)],
                          ids=["fsdp", "expert exchange"])
 def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(axes, seeds):
-    """A gathered block's experts and dense matrices on eight devices (`gathered_matrices_move_once`)."""
-    gathered_matrices_move_once(axes, 8, seeds=seeds)
+    """Exercise the GPU's compute copies on the eight-device CPU mesh too."""
+    with generation.chosen(narrow_copies="on"):
+        gathered_matrices_move_once(axes, 8, seeds=seeds)
 
 
 @pytest.mark.mesh(devices=2)
