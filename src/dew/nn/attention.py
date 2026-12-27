@@ -445,7 +445,7 @@ def flash_attention(query, key, value, causal: bool, sliding_window=None, sinks=
                                        ("activation_batch", None)))
 
 
-def _triton_tile(query, resident, streamed, stages, *, backward, causal=False):
+def _triton_tile(query, resident, streamed, config, *, backward, measured, causal=False):
     """Fit tokamax's power-of-two tiles to one block's shared memory.
 
     Both VJP sweeps hold two operand panels on each axis (K/V and Q/dO), a transposed
@@ -455,9 +455,18 @@ def _triton_tile(query, resident, streamed, stages, *, backward, causal=False):
     """
     from jax.experimental import pallas as pl
 
-    budget = generation.shared_budget(generation.gpu_target())
+    from .kernels.targets import WARP_PRODUCT_ROWS
+
+    target = generation.gpu_target()
+    budget = generation.shared_budget(target)
+    sm = target.multiprocessor
+    threads = config.num_warps * sm.warp_threads
+    word = jnp.dtype(jnp.float32).itemsize
+    registers = word * min(sm.block_registers, threads * sm.thread_registers)
+    stages = config.num_stages
     size = query.dtype.itemsize
-    panel = pl.next_power_of_2(query.shape[-1]) * size
+    width = pl.next_power_of_2(query.shape[-1])
+    panel, accumulator = width * size, width * word
     if causal:
         # The masked half-tiles stop at a full tile boundary. An asymmetric tune
         # in the other direction would skip part of dQ or repeat part of dK/dV.
@@ -465,13 +474,30 @@ def _triton_tile(query, resident, streamed, stages, *, backward, causal=False):
     while resident > 1 or streamed > 1:
         if backward:
             panels = 2 * (resident + streamed * max(1, stages - 1))
-            stats = 3 * streamed * (stages - 1) * jnp.dtype(jnp.float32).itemsize
+            stats = 3 * streamed * (stages - 1) * word
+            # dK/dV holds K, V and both sums. Q, dO and its transpose feed the
+            # products that form P, dP, dS and their transposed tiles.
+            live = 2 * resident * (panel + accumulator) + 3 * streamed * panel
+            live += 4 * resident * streamed * word
         else:
             panels = resident + streamed * stages
             stats = resident * (stages - 1) * size
-        if panels * panel + resident * streamed * size + stats <= budget:
+            # Q and the running sum stay live across the loop. Budget each
+            # pipelined K/V load and the transpose feeding QK, beside S and P.
+            live = resident * (panel + accumulator) + 3 * streamed * panel * stages
+            live += 2 * resident * streamed * word
+        # A measured tile already paid for its register pressure. Only shrink an
+        # unmeasured one for it, down to one warp product on each axis.
+        fits = measured or live <= registers or max(resident, streamed) <= WARP_PRODUCT_ROWS
+        if fits and panels * panel + resident * streamed * size + stats <= budget:
             break
-        if resident > streamed:
+        if not fits and not backward:
+            # Keep the forward's tile aspect as the QK and PV products
+            # shrink together. A narrow K tile alone replicates its fragment
+            # over the query warps, spilling even at a half-full register file.
+            resident = max(resident // 2, WARP_PRODUCT_ROWS)
+            streamed = max(streamed // 2, WARP_PRODUCT_ROWS)
+        elif resident > streamed:
             resident //= 2
         else:
             streamed //= 2
@@ -480,21 +506,28 @@ def _triton_tile(query, resident, streamed, stages, *, backward, causal=False):
 
 def _triton_selected(op, operands, *, backward, **options):
     """Ask the original op about the actual AD arm and batch, then fit the selected config."""
+    import tokamax
     from tokamax._src.batching import capture_batched_args
 
     @capture_batched_args
     def selected(*values, batched_args):
-        config = op.bind(*batched_args.args, **options).default_config
+        bound = op.bind(*batched_args.args, **options)
+        if tokamax.config.autotuning_cache_miss_fallback.value == "heuristics":
+            timings = bound.cached_autotuning_data
+            measured = timings is not None and bool(timings.items())
+            config = timings.fastest_config if measured else bound.heuristics_config
+        else:
+            config, measured = bound.default_config, True
+        fit = functools.partial(_triton_tile, config=config, backward=backward, measured=measured)
         if backward:
             query = values[3]
             mask = options["mask"]
-            fit = functools.partial(_triton_tile, query, stages=config.num_stages, backward=True,
-                                    causal=mask is not None and mask.is_causal)
-            n1, m1 = fit(config.block_n1, config.block_m1)
-            m2, n2 = fit(config.block_m2, config.block_n2)
+            causal = mask is not None and mask.is_causal
+            n1, m1 = fit(query, config.block_n1, config.block_m1, causal=causal)
+            m2, n2 = fit(query, config.block_m2, config.block_n2, causal=causal)
             tile = dataclasses.replace(config, block_m1=m1, block_n1=n1, block_m2=m2, block_n2=n2)
         else:
-            q, k = _triton_tile(values[0], config.block_q, config.block_k, config.num_stages, backward=False)
+            q, k = fit(values[0], config.block_q, config.block_k)
             tile = dataclasses.replace(config, block_q=q, block_k=k)
         output = op.replace(config=tile)(*values, **options)
         if options.get("return_residuals"):
