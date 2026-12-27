@@ -103,38 +103,3 @@ def selective_xla(arrays, dtype=None, scan=selective_scan) -> dict[str, jax.Arra
     return dict(zip(("y", *names), found, strict=True))
 
 
-MAMBA_SELECTIVE_SIDE = '''
-import sys, time, numpy as np, torch
-from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
-begun = time.perf_counter()
-given = np.load(sys.argv[1])
-kinds = dict(zip(str(given["leaves"]).split(","), str(given["dtypes"]).split(",")))
-held = {name: torch.from_numpy(given[name]).to("cuda", getattr(torch, kinds[name])).requires_grad_()
-        for name in kinds}
-draws, rows, length, channels = held["x"].shape
-states = held["a"].shape[-1]
-# Each draw its own channels (`[B, N D, L]`) and its own group of B and C (`[B, N, states, L]`), its decays
-# and skip its channels' (`[N D, states]`, `[N D]`): one call of the draws, each a group of the upstream's.
-u, delta = (held[name].permute(1, 0, 3, 2).reshape(rows, draws * channels, length) for name in ("x", "dt"))
-b, c = (held[name].permute(1, 0, 3, 2) for name in ("b", "c"))
-a, skip = held["a"].reshape(draws * channels, states), held["skip"].reshape(draws * channels)
-bounds = [int(x) for x in given["bounds"]]
-pieces = [selective_scan_fn(u[..., lo:hi].contiguous(), delta[..., lo:hi].contiguous(), a,
-                            b[..., lo:hi].contiguous(), c[..., lo:hi].contiguous(), skip.float())
-          for lo, hi in zip(bounds[:-1], bounds[1:])]
-y = torch.cat(pieces, dim=-1).reshape(rows, draws, channels, length).permute(1, 0, 3, 2)
-torch.cuda.synchronize()
-ran = time.perf_counter()
-dy = torch.from_numpy(given["dy"]).to("cuda", torch.float32)
-torch.autograd.backward(y.float(), dy)
-found = {"y": y, **{f"d_{name}": held[name].grad for name in kinds}}
-np.savez(sys.argv[2], **{name: value.detach().float().cpu().numpy() for name, value in found.items()})
-print(f"K mamba_ssm selective {draws} draws: kernels {ran - begun:.2f} s, "
-      f"back {time.perf_counter() - ran:.2f} s", flush=True)
-'''
-"""mamba_ssm's own `selective_scan_fn` (its CUDA kernel, `exp2f` under `--use_fast_math`) in the interpreter
-`DEW_MAMBA_PYTHON` names, over a block of draws run as one call (each draw its own channels and its own group
-of B and C), a row's documents each a call of its own from a zero state (the kernel takes no documents) at
-the request's `bounds`, its parameters' gradients the fp32 sum of the documents' pulls."""
-
-

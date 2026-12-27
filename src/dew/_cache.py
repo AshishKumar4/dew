@@ -31,7 +31,7 @@ from dew._builds import dew_cache_dir, rime_xla_digest
 from dew._devices import RIME_PLATFORMS, apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, answered, answering, recorded, recording, replay, still, traced_fact
 from dew._files import is_uri, publisher, write_atomically, written_once
-from dew._records import JSON
+from dew._records import JSON, scoped
 
 _log = logging.getLogger(__name__)
 
@@ -1255,14 +1255,9 @@ def in_executable_only() -> bool:
     return _EXECUTABLE_ONLY.get() > 0
 
 
-@contextlib.contextmanager
-def enter_executable_only() -> Iterator[None]:
+def enter_executable_only() -> contextlib.AbstractContextManager[None]:
     """Increment `executable_only` nesting depth with scoped ContextVar token restoration."""
-    token = _EXECUTABLE_ONLY.set(_EXECUTABLE_ONLY.get() + 1)
-    try:
-        yield
-    finally:
-        _EXECUTABLE_ONLY.reset(token)
+    return scoped(_EXECUTABLE_ONLY, _EXECUTABLE_ONLY.get() + 1)
 
 
 class Same:

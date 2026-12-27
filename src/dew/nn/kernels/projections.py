@@ -11,7 +11,7 @@ import enum
 import functools
 import itertools
 import math
-from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Sequence
 from typing import Literal, NamedTuple
 
 import jax
@@ -22,6 +22,7 @@ from jax.typing import DTypeLike
 
 from dew import _cache
 from dew._facts import Held
+from dew._records import scoped
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, with_gradients_formed
@@ -164,18 +165,13 @@ _JOINED: contextvars.ContextVar[tuple[int, ...] | None] = _cache.outside_pricing
 None outside one."""
 
 
-@contextlib.contextmanager
-def joined_columns(widths: Sequence[int]) -> Iterator[None]:
+def joined_columns(widths: Sequence[int]) -> contextlib.AbstractContextManager[None]:
     """Within the block, the one recipe product traced (`recipe_projection`) holds the columns of projections
     `widths` wide each, side by side, as its matrix holds them (`dew.nn.joined`'s product of them): a recipe
     whose scales each tensor takes whole (NVFP4's) quantizes each one's columns and cotangent as its own
     (`nvfp4_projection`'s `spans`, row 16536); every other recipe's scales are its blocks', which no
     projection's columns straddle (`recipe_joins`)."""
-    token = _JOINED.set(tuple(widths))
-    try:
-        yield
-    finally:
-        _JOINED.reset(token)
+    return scoped(_JOINED, tuple(widths))
 
 
 def recipe_joined(rows: jax.Array | MxFp8, matrices: tuple[jax.Array, ...],
@@ -270,15 +266,10 @@ _SPLIT: contextvars.ContextVar[tuple[str, ...]] = _cache.outside_pricing(
     contextvars.ContextVar("rows_split", default=()))
 
 
-@contextlib.contextmanager
-def rows_split_over(axes: Collection[str]) -> Iterator[None]:
+def rows_split_over(axes: Collection[str]) -> contextlib.AbstractContextManager[None]:
     """The recipe products called within: a map's body splitting their rows over the manual `axes` (no stage
     axis), each share's current NVFP4 scales the whole tensors' (`split`), as one device quantizes them."""
-    token = _SPLIT.set(tuple(sorted(axes)))
-    try:
-        yield
-    finally:
-        _SPLIT.reset(token)
+    return scoped(_SPLIT, tuple(sorted(axes)))
 
 
 def _row_domain(spec: jax.sharding.PartitionSpec) -> tuple[str, ...]:

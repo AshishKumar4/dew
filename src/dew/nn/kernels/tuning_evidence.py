@@ -13,6 +13,7 @@ from jax.extend import core as jax_core
 
 from dew import _cache
 from dew._keys import equation_configs, opaque, parameter_key
+from dew._records import scoped
 from dew.nn import programs
 from dew.nn.kernels import targets
 
@@ -99,14 +100,9 @@ def _held_dtype(value) -> np.dtype:
 _MEASURING = _cache.untraced(contextvars.ContextVar("measuring_kernels", default=False))
 
 
-@contextlib.contextmanager
-def measuring(target: targets.GpuTarget | None):
+def measuring(target: targets.GpuTarget | None) -> contextlib.AbstractContextManager[None]:
     """A measurement needs a fresh trace of every launch, including those in cached stages."""
-    token = _MEASURING.set(target is not None)
-    try:
-        yield
-    finally:
-        _MEASURING.reset(token)
+    return scoped(_MEASURING, target is not None)
 
 
 def captures() -> bool:

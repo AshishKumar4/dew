@@ -62,7 +62,7 @@ import itertools
 import math
 import re
 import sys
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
@@ -76,6 +76,7 @@ from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
+from dew._records import scoped
 from dew.batch import merge, unboxed
 from dew.layout import Coordinates
 from dew.nn.dense import (
@@ -1022,18 +1023,13 @@ MOVING: contextvars.ContextVar[bool] = outside_pricing(
 it picks a product, no kernel."""
 
 
-@contextlib.contextmanager
-def moving_weights() -> Iterator[None]:
+def moving_weights() -> contextlib.AbstractContextManager[None]:
     """Trace a module's products at weights a layer moves from their stored values each call (an
     in-context memory's network at the state its steps move from W_0): serving quantization multiplies
     them as quantized training does, each rounded to its rule's dtype at each product and its gradient
     rounded as the rule's backward fields ask (`_serving_provider`), as no stored quantized copy of a
     moving weight exists. The products of every other weight are as the provider forms them."""
-    token = MOVING.set(True)
-    try:
-        yield
-    finally:
-        MOVING.reset(token)
+    return scoped(MOVING, value=True)
 
 
 def decoded_stored(variables: Variables) -> Variables:
