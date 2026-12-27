@@ -86,7 +86,8 @@ def stopped_at_deadline(command: list[str], environment: Mapping[str, str], dead
     so that is none, or 0, is 1."""
     began = time.monotonic()
     spy = Path(f".venv-{python}/bin/py-spy")
-    status, output, expired, record, _ = _run_group(command, environment, deadline, ci.session.GRACE, None, spy)
+    status, output, expired, record, _ = _run_group(
+        command, environment, deadline, ci.session.GRACE, None, spy)
     if not expired:
         return status
     root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)

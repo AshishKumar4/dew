@@ -227,6 +227,14 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
         return f"thread dump for {read[-1]}"
 
     monkeypatch.setattr(ci.stalls, "dumped", dumped)
+    # The fleet's launcher supplies pipes. Inherit neither this test's regular capture files nor
+    # their contents, which would let a missing pipe reader go unnoticed.
+    start = ci.child_groups.start
+
+    def piped(command, **options):
+        return start(command, **{"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, **options})
+
+    monkeypatch.setattr(ci.child_groups, "start", piped)
     # A watchdog can write a report longer than a row's summary with pytest capture disabled.
     report = "\n".join(f"stream {n} waits for event {n + 1} on device {n % 4}" for n in range(512))
     marker = tmp_path / "test.pid"
