@@ -434,8 +434,6 @@ def contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, *
                 clean_placed.mesh, clean_placed.spec.update(unreduced=keep_ur))
             gs_p = explicit_placement(jax.typeof(group_sizes))
             gs_spec = jax.sharding.PartitionSpec() if gs_p is None else mapped_part(gs_p.spec, l_rows)
-            local_placed = jax.sharding.NamedSharding(
-                jax.sharding.get_abstract_mesh(), summed_over(clean_placed.spec, frozenset()))
 
             def partitioned(a: jax.Array, b: jax.Array, gs: jax.Array) -> jax.Array:
                 shard_idx = jnp.int32(0)
@@ -451,6 +449,10 @@ def contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, *
                     jnp.zeros((), gs.dtype),
                     jnp.minimum(ends, end.astype(gs.dtype)) - jnp.maximum(starts, start.astype(gs.dtype)),
                 )
+                inner_mesh = jax.sharding.get_abstract_mesh()
+                local_placed = (jax.sharding.NamedSharding(
+                    inner_mesh, summed_over(mapped_part(clean_placed.spec, l_rows), frozenset()))
+                    if inner_mesh.explicit_axes else None)
                 local_prod = functools.partial(
                     jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS,
                     precision=multiplied, out_sharding=local_placed)

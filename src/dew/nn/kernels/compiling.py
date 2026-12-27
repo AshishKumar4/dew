@@ -350,8 +350,7 @@ def args_target_gpu(leaves: Sequence, shardings: tuple = ()) -> bool:
     """Whether dynamic call `leaves` and `shardings` (already unwrapped via `unlaid`) target a GPU,
     matching `restarts.place` (`uncommitted` arrays skipped, `Tracer` checked before `jax.Array`,
     `AbstractMesh` and trace contexts routed through `generation.backend()`)."""
-    from jax._src import core as jax_core
-    from jax._src import mesh as mesh_lib
+    from jax._src import core as jax_core, mesh as mesh_lib
     from jax.sharding import AbstractMesh, NamedSharding
 
     saw_abstract = False
