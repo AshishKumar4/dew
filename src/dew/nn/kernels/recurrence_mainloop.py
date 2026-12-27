@@ -369,11 +369,11 @@ def _walk(form: Transition, recomputed: bool, held: int = 0, documents: int = 0,
     carry (`forked_steps`): a document's first token enters its table slot's memory (`table_read`, with its
     entry write added) wherever it falls in its chunk, and its last leaves its memory in its stored slot
     (`table_stored`), which a later document takes up, of the same chunk or another. Backwards, each chunk's
-    token walk with its hooks is differentiated (`forked_adjoint`): a stored slot's cotangent gathers each
-    document that took it up and joins the walk's at the token that stored it; a given memory's is its own,
-    the walk's last memory's cotangent the row's. Its sizes are the tokens' and the table's, none the
+    token walk with its hooks is differentiated (`forked_adjoint`). A stored slot's cotangent gathers each
+    document that read it and joins the walk at the token that stored it. A given memory gets the cotangent
+    of its own readers. The walk's sizes are the tokens' and the table's, none the
     documents' bound's but the operands' own. One that `leaves` its documents' memories returns the stored
-    ones in the last's place, a server's call, which takes no gradient."""
+    ones in the last's place. Their cotangents enter the walk at the corresponding stores."""
     # Close over the transition alone. The derived functions also hold the mutable cache of carry
     # splits, which is private to the derivation and never part of a walk's identity.
     def entered(forms, operands, h, segments):
@@ -422,9 +422,6 @@ def _walk(form: Transition, recomputed: bool, held: int = 0, documents: int = 0,
 
             d_h, d_operands = jax.lax.scan(one, d_final, (operands, kept, d_outputs), reverse=True)
             return d_operands, d_h
-        if leaves:
-            raise NotImplementedError("a call that returns the memories its documents leave is a server's, "
-                                      "whose prompts take no gradient")
         entering, table = kept
         return forked_adjoint(forms, operands, memory, forked, entering, table, d_outputs, d_final)
 

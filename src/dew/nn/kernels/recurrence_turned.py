@@ -22,6 +22,7 @@ from dew.nn.documents import within_documents
 from dew.nn.kernels import generation
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, first_tokens
 from dew.nn.kernels.recurrence_algebra import prefix_difference, suffix_sums, sums_before
+from dew.nn.kernels.recurrence_forked import exit_cotangents
 from dew.nn.precision import at_least_fp32, compensated_add
 from dew.nn.scatter import gather_positions
 from dew.nn.sharding import placed_like, rows_like
@@ -470,9 +471,10 @@ def turn_gradient(query, key, value, d_out, g, beta, state, d_final, turn, start
     (`scale beta_u` times its decays and `do_s . v_u`, of later groups of `group` where a readout is apart
     from its group's writes), `query` and `key` the unrotated queries and keys `[B, T, H, K]`, `value` and
     `d_out` `[B, T, H, V]`, `g` the log decays and `beta` the write gates `[B, T, H]`, `d_final` the final
-    memory's cotangent in its last frame, `turn` `[B, T, H, A]`, `starts` `[B, T]` or None. Each chunk works
-    in its own local frame (its entering memory in its opening frame, its leaving cotangent in its closing
-    frame, and each level of `_halves` in its block midpoint's frame) so every contraction's two sides sum
+    memory's cotangent or each stored memory's in its last frame, `turn` `[B, T, H, A]`, `starts` `[B, T]` or
+    None. Each chunk works in its own local frame (its entering memory in its opening frame, its leaving
+    cotangent in its closing frame, and each level of `_halves` in its block midpoint's frame). This way
+    every contraction's two sides sum
     disjoint turns and cancel no shared prefix in first or second order (row 8656)."""
     turned = 2 * pairs
     # Chunks of whole groups, a power of two of them, so a group never straddles two chunks' memories.
@@ -681,8 +683,8 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     frame) walked through the call's table (a document's first chunk enters its `loads` slot's memory, its
     `adds` slot's where given, and its entry write, its last leaves its final in its `stores` slot; slot zero
     none, the next `S'` the given memories `given`, then the stored ones), and their cotangents (in each
-    chunk's closing frame) walked back (a stored slot's the sum of each document entering it via `loads` or
-    `adds`, the row's last document's the final memory's)."""
+    chunk's closing frame) walked back. A stored slot gathers the contributions from each document that
+    reads it via `loads` or `adds`, added to its own where the call returns that memory."""
     work = at_least_fp32(jnp.result_type(query, key, value, d_out))
     firsts, loads, stores, *extra = documents
     firsts, loads, stores = (jnp.asarray(t, jnp.int32) for t in (firsts, loads, stores))
@@ -742,15 +744,15 @@ def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, doc
     memories = _walk(functools.partial(_entering, has_adds=adds is not None),
                      (empty, unit, table, table_unit),
                      *(x[:, None] for x in entering_flags), passes, written, entries, *chunk_rot)
-    d_held = jnp.asarray(d_final, work)[:, :, :turned]
+    d_last, d_table = exit_cotangents(jnp.asarray(d_final, work)[..., :turned, :], empty,
+                                     table[:, 1 + given_slots:])
     into_stored = jnp.where(into > given_slots, into - given_slots, 0)
     leaving_flags = [first, last, final, into_stored]
     if added is not None:
         leaving_flags.append(jnp.where(added > given_slots, added - given_slots, 0))
     leaving_flags.append(aligned.stores)
-    d_table = rows_like(jnp.zeros((batch, held, *shape[1:]), work), query)
     dt_unit = rows_like(jnp.ones((batch, held, heads, 1, 1), work), query)
-    leaving = _walk(functools.partial(_leaving, held=held, has_adds=adds is not None, d_final=d_held),
+    leaving = _walk(functools.partial(_leaving, held=held, has_adds=adds is not None, d_final=d_last),
                     (empty, unit, d_table, dt_unit), *(x[:, None] for x in leaving_flags), passes, read,
                     *chunk_rot, reverse=True)
 
