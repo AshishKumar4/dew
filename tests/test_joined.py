@@ -155,17 +155,20 @@ def test_joined_projections_whose_biases_round_differently_are_each_its_own_call
     assert not uniform
 
 
-@pytest.mark.parametrize("biased", [True, False], ids=["join", "chain"])
-def test_an_eager_mlps_declined_products_leave_its_host_matrix_for_the_selected_read(monkeypatch, biased):
-    """A gated MLP tries a join. An ungated MLP probes its recipe chain before calling Dense."""
+@pytest.mark.parametrize("probe", ["join", "chain", "squares"])
+def test_an_eager_mlps_declined_products_leave_its_host_matrix_for_the_selected_read(monkeypatch, probe):
+    """Rejected input joins, recipe chains and output statistics must not move a weight."""
+    from test_gated_mlp import _read_for
+
     from dew.distributed.placement import Layout
     from dew.nn.mlp import GatedMLP
 
-    model = GatedMLP(256, 128, activation="swiglu" if biased else "gelu", dtype=jnp.bfloat16,
-                     use_bias=biased, dropout_rate=0.1 if biased else 0.)
-    rows = jax.random.normal(jax.random.key(650), (2, 16, 128), jnp.float32)
+    model = GatedMLP(256, 128, activation="gelu" if probe == "chain" else "swiglu",
+                     dtype=jnp.bfloat16, use_bias=probe == "join", dropout_rate=0.1)
+    dtype = jnp.bfloat16 if probe == "squares" else jnp.float32
+    rows = jax.random.normal(jax.random.key(650), (2, 16, 128), dtype)
     params = nn.unbox(model.init(jax.random.key(651), rows))
-    matrix = "gate_proj" if biased else "up_proj"
+    matrix = {"join": "gate_proj", "chain": "up_proj", "squares": "down_proj"}[probe]
     layout = Layout(host_parameters=(f"params/{matrix}/kernel",))
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
     hosted = jax.device_put(params, layout.offloaded(mesh, params))
@@ -177,9 +180,11 @@ def test_an_eager_mlps_declined_products_leave_its_host_matrix_for_the_selected_
             transfers.append(value)
         return put(value, *args, **kwargs)
 
-    expected = model.apply(params, rows)
-    monkeypatch.setattr(jax, "device_put", transferring)
-    actual = model.apply(hosted, rows)
+    squares = _read_for(rows) if probe == "squares" else None
+    with generation.chosen(rms_norm="xla"):
+        expected = model.apply(params, rows, _squares=squares)
+        monkeypatch.setattr(jax, "device_put", transferring)
+        actual = model.apply(hosted, rows, _squares=squares)
     np.testing.assert_array_equal(actual, expected)
     assert len(transfers) == 1
 
