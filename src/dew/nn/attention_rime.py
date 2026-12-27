@@ -387,8 +387,8 @@ def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_he
 def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int, value_dim: int,
                 dtype: str, page_size: int, *, softcap: bool, sinks: bool) -> int:
     """The queries of a row, at most its `queries`, that one tile of Rime's decode takes on `sm`: its plan's
-    rows over the query heads of a key head it packs (`gqa_group_tile`, not all of them where their count is
-    no power of two); all of them where it plans none, or on its vector kernels, which tile no queries."""
+    rows fit as many whole packs of query heads (`gqa_group_tile`) as possible, leaving unused rows
+    where another pack would not fit. Vector kernels and unplanned calls take all the queries."""
     plan = _rime.codegen_plan_attention_launch(
         sm, 1, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind="decode_direct",
         dtype=dtype, page_size=page_size, mask="full", softcap=softcap, has_sinks=sinks)

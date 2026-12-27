@@ -26,6 +26,7 @@ from reference_error import (
     FEWEST_SEEDS,
     assert_as_exact,
     assert_rounds_where_the_reference_does,
+    dew_path,
     equations,
     widened,
     with_gradients,
@@ -983,8 +984,9 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
                                                                         added=added)))
 
     # The gate widens the truth's inputs (`reference_error._truth_and_terms`).
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)), draw, site, seeds=seeds,
-                    truth_fn=wide)
+    reference = jax.jit(with_gradients(theirs))
+    assert_as_exact(jax.jit(with_gradients(ours)), dew_path(reference) if alone else reference, draw, site,
+                    seeds=seeds, truth_fn=wide)
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
@@ -1023,7 +1025,7 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks, 
 
     # The gate widens the truth's inputs (`reference_error._truth_and_terms`), its outputs theirs.
     truth = jax.jit(with_gradients(lambda operands: document_by_document(hooks, operands)))
-    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)),
+    assert_as_exact(jax.jit(with_gradients(ours)), dew_path(jax.jit(with_gradients(theirs))),
                     ShapedAlike(functools.partial(narrowed_draw, hooks, entries=entries, value_width=16)),
                     f"rime {hooks} a forked call's documents{' with entry writes' * entries}, against each "
                     "alone", seeds=8, truth_fn=truth)
@@ -1032,14 +1034,16 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks, 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('entries, by_firsts', [(False, False), (True, False), (False, True)],
                          ids=["slots alone", "entry writes", "by firsts alone"])
-@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8], TURNED],
+                         ids=["a head's decay", "a key dimension's decay", "turned memory"])
 def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks, entries, by_firsts):
     """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call
     whose documents each enter one slot, `PortCase.slots`, each with its entry write where `entries`) at an
     H100's facts, a 16-bit call: its output, the row's last memory and every gradient (the entry writes'
     terms' among them) on par from float64 with each document alone on Rime's route (`assert_forked_on_par`,
     check 1); its documents given by their starts or by their first slots alone (`by_firsts`: no
-    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`)."""
+    `Chunk.starts`), its chunks laid from the documents' firsts either way (`rime_delta.document_tables`).
+    A turned child loads a parent into its own basis and sends gradients back in the parent's."""
     from generation_support import interprets
 
     # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,
@@ -1185,7 +1189,10 @@ def test_a_packed_call_on_rimes_launches_lays_its_rows_on_their_own_chunks(hooks
         decay = operands.log_decay.at[1, begin:end, 0].add(-3.0)
         return dataclasses.replace(operands, log_decay=decay), gradients
 
-    assert_as_exact(restarted(on_rime), restarted(documents_alone(hooks, on_rime, RIME_DOCUMENTS)), drawn,
+    # Both layouts must run the same launches. The separate native accuracy site
+    # compares their bf16 rule with upstream FLA and the float64 token recurrence.
+    alone = restarted(documents_alone(hooks, on_rime, RIME_DOCUMENTS))
+    assert_as_exact(restarted(on_rime), dew_path(alone), drawn,
                     f'rime {hooks} over packed rows, against each document alone', seeds=8, truth_fn=truth)
 
 

@@ -260,7 +260,11 @@ def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
     plan = rime.codegen_plan_attention_launch(sm, 1, 256, 1024, heads, kv_heads, 128, value_dim=128,
                                               kind="decode_direct", dtype="bfloat16", mask="full")
     item = decode_tile(sm, 256, 1024, heads, kv_heads, 128, 128, "bfloat16", 0, softcap=False, sinks=False)
-    assert item * plan["gqa_group_tile"] == plan["block_q"], (item, plan)
+    # Every head of these groups fits. The work item uses every whole pack,
+    # even when its last one leaves a partial row of heads in the tile.
+    pack = heads // kv_heads
+    assert plan["gqa_group_tile"] == pack, plan
+    assert item * pack <= plan["block_q"] < (item + 1) * pack, (item, plan)
     assert decode_tile(sm, 2, 1024, heads, kv_heads, 128, 128, "float32", 0, softcap=False, sinks=False) == 2
 
 

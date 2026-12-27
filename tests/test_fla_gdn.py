@@ -8,6 +8,7 @@ speed against fla's kernels are the GPU tier's.
 
 import functools
 import logging
+from collections.abc import Callable
 
 import fla_gdn_support as support
 import jax
@@ -352,16 +353,21 @@ sides, its exponentials each kernel's own (Triton's `exp2`), which no expression
 
 
 def the_port_is_as_exact_as_fla(per_key: bool, dtypes: str):
-    """The rule on the port's kernels natively (`fla_rule`), a decay a head (fla_gdn) or a key dimension
-    (fla_kda), its queries, keys and values in `FLA_DTYPES[dtypes]` (beta in the values'): its output, final
+    """The native port and, for bf16, Rime, under per-head or per-key decay. With queries, keys and
+    values in `FLA_DTYPES[dtypes]` (beta in the values' dtype), each rule's output, final
     memory and every operand's gradient on par from float64 with fla 0.5.2's own on the same operands
     (`fla_side`, in its own interpreter, in their common dtype), check 1, the float64 token recurrence the
     truth, at `FLA_SHAPE`. A GPU cell (tests/test_gpu_recurrence.py), failed where its session names no fla
     (`DEW_FLA_PYTHON`, `fla_side`): a GPU flow reads a skip as no failure, so a missing reference would leave
     this proof unrun and the flow green."""
+    from dew.nn.kernels import rime_delta
+
     batch, length, key_heads, value_heads, width = FLA_SHAPE
     kinds = FLA_DTYPES[dtypes]
     common = jnp.result_type(*kinds)
+    rules: dict[str, Callable] = {"port": fla_rule}
+    if common == jnp.bfloat16:
+        rules["rime"] = functools.partial(rime_delta.local_rule, scale=width ** -0.5)
 
     def draw(seed):
         q, k, v, g, beta, h0, do, dht = support.delta_operands(
@@ -369,20 +375,22 @@ def the_port_is_as_exact_as_fla(per_key: bool, dtypes: str):
         return (q.astype(kinds[0]), k.astype(kinds[1]), v.astype(kinds[2]), g, beta.astype(kinds[2]), h0,
                 do.astype(common), dht)
 
-    def port(q, k, v, g, beta, h0, do, dht):
-        return through(fla_rule, do, dht)(q, k, v, g, beta, h0)
+    def step(q, k, v, g, beta, h0, do, dht):
+        return {name: through(run, do, dht)(q, k, v, g, beta, h0) for name, run in rules.items()}
 
     @as_given
     def fla(*inputs):
-        # fla's own run on the host, each result in the port's result dtype.
-        shapes = jax.eval_shape(port, *inputs)
-        return tuple(np.asarray(x, s.dtype)
-                     for x, s in zip(fla_side(inputs, None, common), shapes, strict=True))
+        # Run FLA once on the same draw for every implementation.
+        shapes = jax.eval_shape(step, *inputs)
+        values = fla_side(inputs, None, common)
+        return {name: tuple(np.asarray(x, s.dtype) for x, s in zip(values, output, strict=True))
+                for name, output in shapes.items()}
 
     def truth(q, k, v, g, beta, h0, do, dht):
-        return through(recurrence, do, dht)(q, k, v, g, beta, h0)
+        return dict.fromkeys(rules, through(recurrence, do, dht)(q, k, v, g, beta, h0))
 
-    assert_as_exact(port, fla, draw, f"the port ({'kda' if per_key else 'gdn'}, {dtypes}) against fla's own",
+    family = 'kda' if per_key else 'gdn'
+    assert_as_exact(step, fla, draw, f"native {family} ({dtypes}) against FLA",
                     seeds=FEWEST_SEEDS, truth_fn=truth)
 
 
