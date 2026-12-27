@@ -540,7 +540,7 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
 
     joined = joined.astype(jnp.bfloat16)
     halves = [each.astype(jnp.float32) for each in jnp.split(joined, 2, axis=-1)]
-    (formed,) = hooks.apply(mx_quantize.gated_program(activation, jnp.bfloat16), halves, (),
+    (formed,) = hooks.apply(mx_quantize.gated_program(activation, jnp.bfloat16, halves[0].shape), halves, (),
                             rows=jnp.arange(256, dtype=jnp.int32)[:, None],
                             cols=jnp.arange(128, dtype=jnp.int32)[None, :])
     hidden = formed.astype(jnp.bfloat16)

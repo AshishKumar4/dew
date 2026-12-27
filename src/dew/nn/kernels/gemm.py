@@ -219,6 +219,13 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
              'dense': group_sizes is None and layer is None}
     groups_read = not banks_shared(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
     rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
+    rows_n, depth_n = lhs.shape
+    width_n = rhs.shape[1] if transpose_rhs else rhs.shape[2]
+    before, prologue_arrays, prologue_axes = hook_sides.lift_captured(
+        before, prologue_arrays, prologue_axes, 'prologue', (rows_n, depth_n), 1, read)
+    after, epilogue_arrays, epilogue_axes = hook_sides.lift_captured(
+        after, epilogue_arrays, epilogue_axes, 'epilogue', (rows_n, width_n),
+        2 if paired is not None else 1, jnp.float32)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)

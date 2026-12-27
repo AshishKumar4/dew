@@ -93,6 +93,9 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
 
     with (jax.transfer_guard_device_to_host("disallow"), generation.assumed("sm100"),
           generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+        assert gemm.epilogue_capable(
+            lhs, rhs, out_dtype=jnp.bfloat16, precision=jax.lax.Precision.DEFAULT,
+            epilogue=Hook(closed_epilogue))
         eager_closed = run_closed(lhs, rhs)
         jax.jit(run_closed).trace(lhs, rhs)
     assert any(r.choice == generation.Choice.GROUPED_MATMUL and r.kernel == "rime" for r in routes), routes
@@ -105,6 +108,30 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
     np.testing.assert_array_equal(np.asarray(eager_closed, np.float32), expected_closed)
     np.testing.assert_array_equal(np.asarray(got_closed, np.float32), expected_closed)
     for g_got, g_ref in zip(grads_got, grads_ref, strict=True):
+        np.testing.assert_array_equal(np.asarray(g_got, np.float32), np.asarray(g_ref, np.float32))
+
+    # 3. Traced + concrete closure with custom_jvp (`silu`) lifts through the same path and differentiates
+    # cleanly w.r.t. `(lhs, rhs, traced_gain)`.
+    traced_gain = jnp.asarray(rng.normal(size=(width,)), jnp.float32)
+
+    def run_traced(a, b, g):
+        return gemm.gemm(
+            a, b, epilogue=Hook(lambda acc: jax.nn.silu(acc) * g + closed_bias),
+            out_dtype=jnp.bfloat16, precision=jax.lax.Precision.DEFAULT)
+
+    def ref_traced(a, b, g):
+        acc = jax.lax.dot_general(a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        return (jax.nn.silu(acc) * g + closed_bias).astype(jnp.bfloat16)
+
+    with (jax.transfer_guard_device_to_host("disallow"), generation.assumed("sm100"),
+          generation.chosen(grouped_matmul="rime")):
+        jax.jit(run_traced).trace(lhs, rhs, traced_gain)
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="rime"):
+        t_got = jax.jit(jax.grad(lambda a, b, g: run_traced(a, b, g).astype(jnp.float32).sum(),
+                                 (0, 1, 2)))(lhs, rhs, traced_gain)
+    t_ref = jax.jit(jax.grad(lambda a, b, g: ref_traced(a, b, g).astype(jnp.float32).sum(),
+                             (0, 1, 2)))(lhs, rhs, traced_gain)
+    for g_got, g_ref in zip(t_got, t_ref, strict=True):
         np.testing.assert_array_equal(np.asarray(g_got, np.float32), np.asarray(g_ref, np.float32))
 
 

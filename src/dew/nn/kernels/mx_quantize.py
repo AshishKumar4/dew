@@ -272,26 +272,37 @@ def _gated_program_impl(activation, dtype: np.dtype, shape: tuple[int, ...]) -> 
 
     try:
         return hooks.program(hidden, 2, (), ("rows", "columns"), jnp.float32, (dtype,),
-                             tile=shape, allow_captures=False).text
+                             tile=shape).text
     except hooks.Untranslatable as untranslatable:
         return untranslatable
 
 
 @functools.lru_cache(maxsize=256)
-def _gated_program_cached(activation, dtype: np.dtype, shape: tuple[int, ...]) -> str | ValueError:
+def _gated_program_cached(activation, dtype: np.dtype, shape: tuple[int, ...],
+                          const_key: tuple[tuple[str, object], ...]) -> str | ValueError:
+    del const_key
     return _gated_program_impl(activation, dtype, shape)
 
 
-def gated_program(activation, out_dtype, shape: tuple[int, ...] | None = None) -> str | ValueError:
+def gated_program(activation, out_dtype, shape: tuple[int, ...]) -> str | ValueError:
     """The gated activation's element program over the joined product's halves (`hooks.program`, bound on
     its real logical domain `shape` so shape-dependent activations reflect the real half-width); where none
     of Rime's states it, why (`hooks.Untranslatable`)."""
     from dew._rime import hooks
 
     dtype = jnp.dtype(out_dtype)
-    domain = hooks.TILE if shape is None else tuple(int(d) for d in shape)
+    domain = tuple(int(d) for d in shape)
+    probe = jax.ShapeDtypeStruct(domain, dtype)
+    lifted = hooks.lift_captures(activation, (probe, probe))
+    if lifted.operands:
+        return hooks.Untranslatable(
+            "gated activation captures a dynamic, device, or non-scalar array operand, "
+            "which a static element program does not hold")
+    const_key, refusal = hooks.static_const_key(lifted.static_consts)
+    if const_key is None:
+        return hooks.Untranslatable(refusal or "gated activation captures an unsupported constant")
     if type(activation).__hash__ is object.__hash__:
-        return _gated_program_cached(activation, dtype, domain)
+        return _gated_program_cached(activation, dtype, domain, const_key)
     return _gated_program_impl(activation, dtype, domain)
 
 

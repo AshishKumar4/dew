@@ -14,6 +14,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import jax
 import jax.extend.core as jax_core
@@ -21,6 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 import rime as _rime
 from jax.core import Tracer as _Tracer
+from jax.core import eval_jaxpr as _eval_jaxpr
 
 TILE = (2, 3)
 """The extent a hook's tile is traced at: any extent of two or more along each axis traces the same program.
@@ -167,36 +169,230 @@ def side_operands(sides: Sequence, axes_of: Sequence[Sequence[str | None]]) -> t
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Program:
-    """One translation of a hook. Each live side entry corresponds to one operand of the emitted program,
-    followed by any concrete captured arrays lifted to typed side operands."""
+    """One translation of a hook. Each live side entry corresponds to one operand of the emitted program."""
 
     text: str
     read: tuple[bool, ...]
-    captured: tuple[tuple[jax.Array, tuple[int, ...]], ...] = dataclasses.field(
-        default=(), compare=False, hash=False)
 
     def operands(self, sides: Sequence, axes_of: Sequence[Sequence[str | None]]) -> tuple:
         """The entries the launch passes in the same order as the builder declared them."""
         entries = side_operands(sides, axes_of)
-        lifted = tuple(
-            value if value.shape == shape else value.reshape(shape) for value, shape in self.captured)
-        return (*(side for side, live in zip(entries, self.read, strict=True) if live), *lifted)
+        return tuple(side for side, live in zip(entries, self.read, strict=True) if live)
+
+
+def is_dynamic_capture(const) -> bool:
+    """Whether a jaxpr constant must be carried as a dynamic operand rather than inspected on host or
+    folded into a static element program: tracers, JAX arrays, or non-scalar NumPy arrays."""
+    return (isinstance(const, _Tracer | jax.Array)
+            or (isinstance(const, np.ndarray) and const.ndim > 0))
+
+
+def has_dynamic_capture(obj) -> bool:
+    """Fast recursive check for any dynamic/device/non-scalar array captured by `obj` (closures,
+    defaults, partials, or callable attributes), avoiding tracing hooks that capture none."""
+    seen: set[int] = set()
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if cur is None or isinstance(cur, bool | int | float | str | bytes | type):
+            continue
+        if is_dynamic_capture(cur):
+            return True
+        oid = id(cur)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        if isinstance(cur, functools.partial):
+            stack.append(cur.func)
+            stack.extend(cur.args)
+            if cur.keywords:
+                stack.extend(cur.keywords.values())
+            continue
+        if isinstance(cur, tuple | list | set | frozenset):
+            stack.extend(cur)
+            continue
+        if isinstance(cur, dict):
+            stack.extend(cur.values())
+            continue
+        closure = getattr(cur, "__closure__", None)
+        if closure:
+            for cell in closure:
+                try:
+                    stack.append(cell.cell_contents)
+                except ValueError:
+                    pass
+        defaults = getattr(cur, "__defaults__", None)
+        if defaults:
+            stack.extend(defaults)
+        kwdefaults = getattr(cur, "__kwdefaults__", None)
+        if kwdefaults:
+            stack.extend(kwdefaults.values())
+        bound_self = getattr(cur, "__self__", None)
+        if bound_self is not None:
+            stack.append(bound_self)
+        obj_dict = getattr(cur, "__dict__", None)
+        if isinstance(obj_dict, dict):
+            stack.extend(obj_dict.values())
+    return False
+
+
+def static_const_key(consts: Sequence) -> tuple[tuple[tuple[str, object], ...] | None, str | None]:
+    """Hashable cache key for host-scalar jaxpr constants, refusing dynamic/non-numeric constants."""
+    key: list[tuple[str, object]] = []
+    for const in consts:
+        if is_dynamic_capture(const):
+            return None, "hook captures a dynamic, device, or non-scalar array operand"
+        if isinstance(const, np.ndarray | np.generic):
+            if not (jnp.issubdtype(const.dtype, jnp.number) or const.dtype == np.bool_):
+                return None, f"hook captures a non-numeric constant of {const.dtype}"
+            key.append((jnp.dtype(const.dtype).name, const.item()))
+        elif isinstance(const, bool | int | float):
+            key.append((type(const).__name__, const))
+        else:
+            return None, f"hook captures unsupported constant of {type(const).__name__}"
+    return tuple(key), None
+
+
+@dataclasses.dataclass(frozen=True)
+class _LiftedCall:
+    """Closure-free callable replaying a traced hook whose dynamic captures were lifted into trailing
+    explicit operands (`lift_captures`), so `_stated.py` never copies captured device arrays to host."""
+
+    jaxpr: jax_core.Jaxpr
+    static_consts: tuple
+    captured_slots: tuple[tuple[int, tuple[int, ...]], ...]
+    out_tree: jax.tree_util.PyTreeDef
+
+    def __call__(self, *args):
+        n_cap = len(self.captured_slots)
+        base = args[:-n_cap]
+        lifted = args[-n_cap:]
+        consts = list(self.static_consts)
+        for (slot, orig_shape), arr in zip(self.captured_slots, lifted, strict=True):
+            consts[slot] = arr if arr.shape == orig_shape else arr.reshape(orig_shape)
+        flat_out = _eval_jaxpr(self.jaxpr, consts, *jax.tree.leaves(base))
+        return jax.tree.unflatten(self.out_tree, flat_out)
+
+
+class Lifted(NamedTuple):
+    """Unified real-domain capture lifting result (`lift_captures`): closure-free callable, lifted dynamic
+    operands, optional GEMM side `(shape, axes)` layouts, and remaining host-scalar constants."""
+
+    fn: Callable
+    operands: tuple
+    layouts: tuple[tuple[tuple[int, ...], tuple[str | None, ...]] | None, ...]
+    static_consts: tuple
+
+
+def _captured_side_layout(
+    value, axes: tuple[int, ...], tile: tuple[int, ...], tile_axes: tuple[str, str],
+) -> tuple[tuple[int, ...], tuple[str | None, ...]] | None:
+    """Map a captured JAX array/tracer's active tile axes to its canonical side `(shape, axes)`."""
+    if not isinstance(value, _Tracer | jax.Array):
+        return None
+    active = tuple(i for i, size in enumerate(value.shape) if size != 1)
+    if len(axes) != len(active):
+        return None
+    if axes == ():
+        return (1,), (None,)
+    if len(tile) == 2 and axes == (0,) and value.shape[active[0]] == tile[0]:
+        return (tile[0],), (tile_axes[0],)
+    if len(tile) == 2 and axes == (1,) and value.shape[active[0]] == tile[1]:
+        return (tile[1],), (tile_axes[1],)
+    if (len(tile) == 2 and axes == (0, 1)
+            and (value.shape[active[0]], value.shape[active[1]]) == tile):
+        return tile, tile_axes
+    return None
+
+
+def lift_captures(
+    fn: Callable,
+    in_avals: Sequence,
+    *,
+    with_jvp: bool = False,
+    tile_axes: tuple[str, str] | None = None,
+) -> Lifted:
+    """Trace `fn` on its real domain `in_avals` and lift every dynamic capture (tracer, concrete device
+    array, or non-scalar NumPy array) into explicit trailing operands without inspecting device values.
+    When `with_jvp` is true, also inspects `jax.jvp` so JVP-rule-only captures preserve their derivative
+    boundary. When `tile_axes` is given, derives each lifted capture's GEMM `Side` `(shape, axes)`."""
+    closed, out_shape = jax.make_jaxpr(fn, return_shape=True)(*in_avals)
+    out_tree = jax.tree.structure(out_shape)
+    primal_slots = [(i, c) for i, c in enumerate(closed.consts) if is_dynamic_capture(c)]
+    jvp_closed = None
+    jvp_dyn: tuple = ()
+    if with_jvp:
+        n_in = len(in_avals)
+        jvp_closed = jax.make_jaxpr(
+            lambda *args: jax.jvp(fn, args[:n_in], args[n_in:])
+        )(*in_avals, *in_avals)
+        jvp_dyn = tuple(c for c in jvp_closed.consts if is_dynamic_capture(c))
+    if not primal_slots and not jvp_dyn:
+        static = tuple(closed.consts) + (() if jvp_closed is None else tuple(jvp_closed.consts))
+        return Lifted(fn, (), (), static)
+
+    layouts: tuple[tuple[tuple[int, ...], tuple[str | None, ...]] | None, ...] = (None,) * len(primal_slots)
+    if tile_axes is not None and in_avals:
+        tile = tuple(in_avals[0].shape)
+        try:
+            positions = _trace_positions(closed.jaxpr)
+        except Untranslatable:
+            positions = {}
+        layouts = tuple(
+            _captured_side_layout(c, positions[var], tile, tile_axes)
+            if (var := closed.jaxpr.constvars[i]) in positions else None
+            for i, c in primal_slots
+        )
+
+    primal_ids = {id(c) for _, c in primal_slots}
+    extra_jvp_dyn = bool(jvp_dyn) and any(id(c) not in primal_ids for c in jvp_dyn)
+    if not extra_jvp_dyn:
+        static_list = list(closed.consts)
+        captured_slots = tuple(
+            (i, tuple(c.shape) if hasattr(c, "shape") else ()) for i, c in primal_slots
+        )
+        for i, _ in primal_slots:
+            static_list[i] = None
+        lifted_fn = _LiftedCall(closed.jaxpr, tuple(static_list), captured_slots, out_tree)
+        return Lifted(lifted_fn, tuple(c for _, c in primal_slots), layouts, ())
+
+    assert jvp_closed is not None
+    from jax._src.interpreters import partial_eval as pe
+
+    from dew.nn.derivative_kinds import KernelGlue
+    from dew.nn.derivatives import contracted, declared_tangent
+
+    p_jaxpr = pe.convert_constvars_jaxpr(closed.jaxpr)
+    j_jaxpr = pe.convert_constvars_jaxpr(jvp_closed.jaxpr)
+    n_p = len(closed.consts)
+
+    def _lifted_primal(z, *consts):
+        return _eval_jaxpr(p_jaxpr, (), *consts[:n_p], z)[0]
+
+    def _lifted_tangent(primals, tangents):
+        z, *consts = primals
+        y_out, dy_out = _eval_jaxpr(j_jaxpr, (), *consts[n_p:], z, tangents[0])
+        if n_p:
+            _, dc_out = jax.jvp(lambda *cs: _lifted_primal(z, *cs),
+                                tuple(consts[:n_p]), tuple(tangents[1:1 + n_p]))
+            dy_out = dy_out + dc_out
+        return y_out, dy_out
+
+    lifted = contracted("test_a_declared_derivative_holds_every_order")(
+        declared_tangent(KernelGlue(), _lifted_primal, _lifted_tangent))
+    return Lifted(lifted, (*closed.consts, *jvp_closed.consts), (), ())
 
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
             unsigned: Sequence[int] = (), tile: tuple[int, ...] = TILE,
-            out_spans: Sequence[int | None] | None = None,
-            allow_captures: bool = True) -> Program:
-    """The program and live sides of `fn` over `lanes` tiles of `tile_dtype` (each `TILE`; those
-    `unsigned` names uint32, a packed operand's codes of each stream, `Packing`'s) and of each side's
-    tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of one and
-    blocks of the depth one value wide, and the launch axes the side lies on, which say where each element
-    reads it), its outputs stored as `out_dtypes` (or summed over `out_spans` runs of columns in FP32 where
-    given), the tile lying on `tile_axes` (an epilogue's `('rows', 'columns')`, a prologue's
-    `('rows', 'depth')`). Its lanes traced at `tile` (`TILE`'s where unstated): a hook reading no shape of
-    its own traces one program at any tile. When `allow_captures` is true, concrete captured device arrays
-    are lifted to typed side operands (`Program.captured`) without copying them to the host."""
+            out_spans: Sequence[int | None] | None = None) -> Program:
+    """The program and live sides of `fn` over `lanes` tiles of `tile_dtype` (each `tile`, defaulting to
+    `TILE` only for shape-independent internal read codecs; those `unsigned` names uint32, a packed
+    operand's codes of each stream, `Packing`'s) and of each side's tile (`sides`), its outputs stored as
+    `out_dtypes` (or summed over `out_spans` runs of columns in FP32 where given), the tile lying on
+    `tile_axes` (an epilogue's `('rows', 'columns')`, a prologue's `('rows', 'depth')`). Dynamic or device
+    captures are lifted upstream by `lift_captures` into explicit `sides` and are never copied to host."""
     entries = [entry for side, axes in sides for entry in _entries(side, axes, tile_axes)]
     traced = _traced(fn, lanes, sides, tile_dtype, unsigned, tile)
     outs = traced.jaxpr.outvars
@@ -206,7 +402,7 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
     if len(spans) != len(out_dtypes):
         raise Untranslatable(f"a hook stating {len(spans)} output spans for {len(out_dtypes)} outputs")
     try:
-        return _built(traced, lanes, unsigned, entries, out_dtypes, spans, tile, allow_captures)
+        return _built(traced, lanes, unsigned, entries, out_dtypes, spans)
     except _rime.HookRefused as refused:
         # Rime's builder refuses what no element program states (`hooks::HookError`: an operation of a kind
         # it does not take, a program past its nodes or sides, a side held whole of too many entries); any
@@ -214,30 +410,11 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
         raise Untranslatable(f"a hook Rime's element programs do not state: {refused}") from refused
 
 
-def _captured_side(value: jax.Array, axes: tuple[int, ...],
-                   tile: tuple[int, ...]) -> tuple[tuple[bool, str, str], tuple[int, ...]]:
-    """Map a captured concrete array's active tile axes to its Rime side placement and shape."""
-    active = tuple(i for i, size in enumerate(value.shape) if size != 1)
-    if len(axes) != len(active):
-        raise Untranslatable(f"a captured array of {value.shape} does not match its tile axes {axes}")
-    if axes == ():
-        return (False, "-", "-"), (1,)
-    if len(tile) == 2 and axes == (0,) and value.shape[active[0]] == tile[0]:
-        return (False, "*", "-"), (tile[0],)
-    if len(tile) == 2 and axes == (1,) and value.shape[active[0]] == tile[1]:
-        return (False, "-", "*"), (tile[1],)
-    if (len(tile) == 2 and axes == (0, 1)
-            and (value.shape[active[0]], value.shape[active[1]]) == tile):
-        return (False, "*", "*"), tile
-    raise Untranslatable(f"a captured array of {value.shape} on axes {axes} over tile {tile}")
-
-
 def _built(traced, lanes: int, unsigned: Sequence[int],
            entries: Sequence[tuple[jax.ShapeDtypeStruct, tuple[bool, str, str]] | _Declared],
-           out_dtypes: Sequence, out_spans: tuple[int | None, ...],
-           tile: tuple[int, ...], allow_captures: bool) -> Program:
-    """`program`'s canonical text, live-operand mask, and lifted captured arrays of `traced` (its lanes,
-    then each entry of its sides, `_entries`), built by Rime's builder."""
+           out_dtypes: Sequence, out_spans: tuple[int | None, ...]) -> Program:
+    """`program`'s canonical text and live-operand mask of `traced` (its lanes, then each entry of its
+    sides, `_entries`), built by Rime's builder."""
     builder = _rime.HookBuilder(lanes, list(unsigned))
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
@@ -262,20 +439,10 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
             read.append(used)
             if used:
                 env[var] = builder.side(tag(side_tile.dtype), *place)
-    captured: list[tuple[jax.Array, tuple[int, ...]]] = []
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         if var not in positions:
             continue
-        if isinstance(value, _Tracer):
-            raise Untranslatable("a hook captures a traced array, which no element program holds")
-        if isinstance(value, jax.Array):
-            if not allow_captures:
-                raise Untranslatable("a hook captures a device array where no lifted sides pass")
-            place, target_shape = _captured_side(value, positions[var], tile)
-            env[var] = builder.side(tag(value.dtype), *place)
-            captured.append((value, target_shape))
-        else:
-            env[var] = _constant(builder, value)
+        env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
     for var, dtype, span in zip(traced.jaxpr.outvars, out_dtypes, out_spans, strict=True):
         output_value = _read(builder, env, var)
@@ -285,7 +452,7 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
             builder.output_summed(output_value, int(span))
         else:
             builder.output(output_value, tag(dtype))
-    return Program(builder.finish(), tuple(read), tuple(captured))
+    return Program(builder.finish(), tuple(read))
 
 
 def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
@@ -302,17 +469,11 @@ def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
     return programs.pruned(flat)
 
 
-def _side_reads(
-    body,
-    lanes: int,
-    entries: Sequence[tuple[jax.ShapeDtypeStruct, tuple[bool, str, str]] | _Declared],
-) -> tuple[tuple[bool, ...], dict]:
-    """Follow each result's row and column back to its live inputs. An element program ignores
-    views, so each operand must be read at the same coordinate its launch supplies. Singleton
-    axes have no coordinate and may be freely inserted or removed."""
+def _trace_positions(body) -> dict:
+    """Propagate each result's active tile axes backwards to every live variable in `body`."""
     from dew.nn import programs
 
-    positions = {}
+    positions: dict = {}
 
     def require(var, axes):
         if isinstance(var, jax_core.Var) and positions.setdefault(var, axes) != axes:
@@ -344,8 +505,6 @@ def _side_reads(
             if math.prod(shape) == 1:
                 require(var, ())
                 continue
-            # A broadcast names the result dimensions each input axis follows. An entrywise
-            # operation broadcasting a singleton aligns its operands on their trailing axes.
             dims = eqn.params["broadcast_dimensions"] if eqn.primitive is jax.lax.broadcast_in_dim_p else (
                 range(len(out) - len(shape), len(out)))
             if len(shape) > len(out) or any(n not in (1, out[i]) for i, n in zip(dims, shape, strict=True)):
@@ -355,7 +514,18 @@ def _side_reads(
                 raise Untranslatable("a broadcast across a reshaped hook axis")
             source = tuple(axes[active.index(i)] for i, n in zip(dims, shape, strict=True) if n != 1)
             require(var, source)
+    return positions
 
+
+def _side_reads(
+    body,
+    lanes: int,
+    entries: Sequence[tuple[jax.ShapeDtypeStruct, tuple[bool, str, str]] | _Declared],
+) -> tuple[tuple[bool, ...], dict]:
+    """Follow each result's row and column back to its live inputs. An element program ignores
+    views, so each operand must be read at the same coordinate its launch supplies. Singleton
+    axes have no coordinate and may be freely inserted or removed."""
+    positions = _trace_positions(body)
     for var in body.invars[:lanes]:
         whole = tuple(i for i, n in enumerate(var.aval.shape) if n != 1)
         if var in positions and positions[var] != whole:
@@ -378,8 +548,9 @@ def _side_reads(
 def _constant(builder, value) -> int:
     """A host literal constant the program holds: one value, broadcast however its function laid it, a
     number of any width or a predicate; never reads a device array back to host."""
-    if isinstance(value, (_Tracer, jax.Array)):
-        raise Untranslatable("a hook captures a device or traced array, which no constant holds")
+    if is_dynamic_capture(value):
+        raise Untranslatable(
+            "a hook captures a dynamic, device, or non-scalar array operand, which no constant holds")
     values = np.unique(np.asarray(value))
     if values.size != 1:
         raise Untranslatable("a constant array of several values, which an element's program does not hold")
