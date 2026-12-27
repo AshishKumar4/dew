@@ -1491,15 +1491,16 @@ def _reading_blocks(size: int, *types: str):
 
 
 @attending("reference")
-@pytest.mark.parametrize("stack, spans", [
-    (functools.partial(_reading_hybrid, 2, shared=True), {None: {2}, 2: set()}),
-    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), {6: {2}}),
-    (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), {None: {3}}),
-    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), {6: {3}}),
-    (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), {2: {2}})],
+@pytest.mark.parametrize("stack, spans, seeds", [
+    (functools.partial(_reading_hybrid, 2, shared=True), {None: {2}, 2: set()}, 8),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 4), {6: {2}}, 8),
+    (functools.partial(_reading_blocks, 3, *("full_attention",) * 3, "sliding_attention"), {None: {3}}, 8),
+    (functools.partial(_reading_blocks, 2, *("full_attention",) * 6), {6: {3}}, 8),
+    # The adapter and query gradients of one-layer reads need more independent draws (seeds_for).
+    (functools.partial(_reading_blocks, 1, *("full_attention",) * 4), {2: {2}}, 512)],
     ids=["hybrid", "runs of two sub-blocks", "a run beside one unlike",
          "two-layer periods", "one-layer periods"])
-def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(stack, spans):
+def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart(stack, spans, seeds):
     """A residual-read pass's sub-blocks run as one scan of their period (`_reading_hybrid`, its attention
     reading its prelude's keys), as scans of as many as a run holds (`spans`), beside a last sub-block of
     other layers by itself, or, where a run holds two layers at most, each sub-block's like layers as runs of
@@ -1530,7 +1531,7 @@ def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_trac
         reference = dew_path(_logits_and_gradients(looped, train=False))
         assert_as_exact(_logits_and_gradients(looped), reference, draw,
                         f"a residual-read pass's sub-blocks scanned and traced apart, bank_layers={bound}",
-                        seeds=UNROLLED_SEEDS, truth_fn=truth)
+                        seeds=seeds, truth_fn=truth)
 
 
 @pytest.mark.parametrize("rung, shared", [("full", False), ("saving", False), ("offloading", False),
