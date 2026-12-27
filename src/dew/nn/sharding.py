@@ -2295,13 +2295,12 @@ def _declared_keys(path) -> tuple[int, list[Suffix]]:
     for key in keys:
         candidates.append(key)
         at = collection_index(key)
-        # A moment mirrors the params subtree, possibly starting at a
-        # module itself named "frozen". Keep the root of a teacher intact.
-        if not at:
-            candidates.append(("params", *key))
         if at is not None and key[at] in ("params", FROZEN):
             other = "params" if key[at] == FROZEN else FROZEN
             candidates.append((*key[:at], other, *key[at + 1:]))
+        # An optimizer mirrors params without its collection. A module
+        # anywhere in that path can itself be named "frozen".
+        candidates.append(("params", *key))
     return stacked, candidates
 
 
