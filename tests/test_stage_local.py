@@ -25,7 +25,7 @@ from reference_error import as_given, assert_as_exact, dew_path, dew_programs, w
 from token_support import token_rows
 
 from dew.batch import FROZEN, merge
-from dew.checkpoints import Checkpoints, _Laid
+from dew.checkpoints import Checkpoints
 from dew.data import Memory
 from dew.data.dataset import Loader
 from dew.data.pipeline import Pipeline
@@ -621,6 +621,40 @@ def test_a_staged_runs_state_handed_to_a_run_keeping_every_layer_whole_frees_its
     assert all(leaf.is_deleted() for leaf in jax.tree.leaves(trained.variables["params"]))
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_staged_runs_state_saved_outside_its_trainer_holds_its_layers_and_resumes(tmp_path):
+    """A two-stage run's state as its fit returns it, its runs stacked by stage, saved by `Checkpoints.save`
+    outside its trainer (row 20766: a direct save wrote the stacked `stages` form, which no reader by layer
+    name reads): its checkpoint holds the state's stored form, every layer `layers_N`, and a run over the same
+    stages resumes from it holding the state it saved."""
+    from flax.traverse_util import flatten_dict
+
+    # Optax's Adam given built, which a placement outside a fit builds without the run's length.
+    model, optimizer = decoder(), optax.adam(1e-2)
+    run = trainer(model, optimizer, STAGED, 8)
+    trained = run.fit(stream(), steps=1, log_every=1)
+    whole = jax.device_get(run.stored(trained))
+    checkpoints = Checkpoints(str(tmp_path / "direct"))
+    checkpoints.save(1, trained)
+    checkpoints.wait()
+    read, _ = checkpoints.restore(None, 1)
+    for name in ("variables", "ema"):
+        stored, held = flatten_dict(read[name]), flatten_dict(getattr(whole, name))
+        assert stored.keys() == held.keys()
+        for path, leaf in held.items():
+            np.testing.assert_array_equal(np.asarray(stored[path]), np.asarray(leaf))
+    moments = zip(jax.tree.leaves(read["opt_state"]), jax.tree.leaves(whole.opt_state), strict=True)
+    for mine, theirs in moments:
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+    resumed = trainer(model, optimizer, STAGED, 8, checkpoints=checkpoints)
+    placed, _, _ = resumed.place()
+    assert int(placed.step) == 1
+    again = jax.device_get(resumed.stored(placed))
+    for mine, theirs in zip(jax.tree.leaves((again.variables, again.opt_state, again.ema)),
+                            jax.tree.leaves((whole.variables, whole.opt_state, whole.ema)), strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_fresh_runs_start_traces_its_objectives_draw_once():
     """A fresh run's start (`Trainer.place`) traces its objective's draw once: its stage-local layout reads
@@ -643,7 +677,7 @@ def test_a_fresh_runs_start_traces_its_objectives_draw_once():
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_scanned_saves_rows_leave_the_devices_while_its_write_is_pending(tmp_path, monkeypatch):
     """A one-stage scanned run's state after a step, saved as its fit saves it (its runs cut into their
-    stored layers' rows on the devices, `StageLocal.saved`), its write held from landing: while it is held,
+    stored layers' rows on the devices, `HeldForm.saved`), its write held from landing: while it is held,
     none of the arrays the save made remains on the devices once the save has returned; the next step,
     taken while the write is pending and donating the saved state, updates as a run that saved nothing
     does; and, the write landed, the step reads back as the state was (row 12132: Orbax 0.12.7's write held
@@ -677,8 +711,8 @@ def test_a_scanned_saves_rows_leave_the_devices_while_its_write_is_pending(tmp_p
     monkeypatch.setattr(handlers, "_async_serialize_replica_slices", held)
     before = set(on_devices())
     try:
-        laid = _Laid(held_apart=run._staging.apart, staging=run._staging)
-        run.checkpoints.save(1, state, None, _laid=laid)
+        # Saved outside its fit, as its fit saves it: the state says its own form (`TrainState.form`).
+        run.checkpoints.save(1, state, None)
         assert reached.wait(timeout=120) and not landing.is_set()
         made = sum(array.nbytes for key, array in on_devices().items() if key not in before)
         state, *_ = step(state, batch)

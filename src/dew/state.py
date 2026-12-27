@@ -23,6 +23,7 @@ from dew.optim import parameter_name
 if TYPE_CHECKING:
     from dew.nn.numerics import Numerics
     from dew.objectives.base import Objective
+    from dew.training.stages import HeldForm
 
 __all__ = ["CHECKPOINTED", "MODEL_STATE", "Accumulation", "Open", "TrainState", "WindowStart", "last_commit",
            "started_fields", "update_open"]
@@ -433,6 +434,12 @@ class TrainState:
                                                    metadata={'checkpointed': False})
     """Canonical JSON of the admitted checkpoint's `training` record when `Objective.resumed` departed from
     the trainer's `stated_objective`; `None` for fresh or unchanged states."""
+    form: HeldForm | None = struct.field(pytree_node=False, default=None,
+                                         metadata={'checkpointed': False, 'laid': True})
+    """The form a trainer holds the state in past its stored one (`dew.training.stages.HeldForm`): its runs
+    stacked by stage, its host tables padded past their own rows; None for a state held as it is stored. What
+    writes or exports the state reads its form here, a trainer's checkpoint and a `Checkpoints.save` of it
+    outside one alike (row 20766), and a restore keeps its template's (`LAID`), which it reads onto."""
 
     @property
     def averaged(self) -> Variables:
@@ -496,6 +503,10 @@ CHECKPOINTED = tuple(field.name for field in dataclasses.fields(TrainState)
 """The train-state fields a checkpoint holds, by their names; a field its
 declaration marks `checkpointed=False` is rebuilt on resume."""
 
+LAID = tuple(field.name for field in dataclasses.fields(TrainState) if field.metadata.get('laid'))
+"""The train-state fields that say how a state is laid out rather than what it holds (its `form`): no
+checkpoint holds them, and a restore keeps its template's, which it reads the state onto."""
+
 OPTIONAL = tuple(field.name for field in dataclasses.fields(TrainState) if field.metadata.get('optional'))
 """The checkpointed train-state fields a run may hold none of, as a run on another clock holds no
 examples consumed: a checkpoint that holds none restores None (`dew.checkpoints`), whichever Dew wrote it."""
@@ -521,7 +532,7 @@ what `restore_best` returns of the best step and a weights-only snapshot keeps."
 def held_fields(*, weights_only: bool = False) -> tuple[str, ...]:
     """The fields a checkpoint holds, by their names: its model alone (`MODEL_STATE`) where `weights_only`,
     else every field a checkpoint holds (`CHECKPOINTED`). The one selection a save stages
-    (`dew.checkpoints._Laid.held`) and writes (`Checkpoints._item`)."""
+    (`dew.checkpoints._laid.stored_fields`) and writes (`Checkpoints._item`)."""
     return MODEL_STATE if weights_only else CHECKPOINTED
 
 

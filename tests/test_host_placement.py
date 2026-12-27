@@ -817,6 +817,35 @@ def test_a_host_table_its_devices_do_not_divide_is_held_split_and_restored_onto_
 
 
 @pytest.mark.mesh(devices=5)
+def test_a_placed_state_saved_outside_its_trainer_records_its_host_tables_own_rows(tmp_path):
+    """A state placed with a host table its five devices hold padded past its own 168 rows to 170 (row 19475),
+    saved by `Checkpoints.save` outside its trainer (row 20766: a direct save recorded no own rows, so the
+    step read as a table of 170): its checkpoint states the table's own rows, a read of its variables holds
+    them, and a resume of it on four devices holds them split there."""
+    from flax.traverse_util import flatten_dict
+
+    objective, layout, table = frozen_engram_run()
+    run = Trainer(objective, optax.sgd(0.1), key=3, advanced=TrainerAdvanced(layout=layout),
+                  mesh=MeshSpec(fsdp=5).build(jax.devices()[:5]))
+    placed = run.place()[0]
+    own = np.asarray(flatten_dict(run.stored(placed).variables)[table])
+    assert own.shape[0] == 168
+    held_split(placed.variables, table, 170, own)
+    checkpoints = Checkpoints(str(tmp_path / "direct"))
+    checkpoints.save(0, placed)
+    checkpoints.wait()
+    stored = Checkpoints(str(tmp_path / "direct")).stored()
+    assert np.shape(flatten_dict(stored["variables"])[table])[0] == 168
+    read = Checkpoints(str(tmp_path / "direct")).variables(mesh=MeshSpec(fsdp=4).build(jax.devices()[:4]),
+                                                           layout=DEVICE)
+    np.testing.assert_array_equal(np.asarray(flatten_dict(read)[table]), own)
+    restored = Trainer(objective, optax.sgd(0.1), key=3, advanced=TrainerAdvanced(layout=layout),
+                       mesh=MeshSpec(fsdp=4).build(jax.devices()[:4]),
+                       checkpoints=Checkpoints(str(tmp_path / "direct"))).place()[0]
+    held_split(restored.variables, table, 168, own)
+
+
+@pytest.mark.mesh(devices=5)
 @pytest.mark.parametrize("coded", [False, True], ids=["dense", "coded"])
 def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_elsewhere(tmp_path, coded):
     from dew.batch import at_path, placed_at
