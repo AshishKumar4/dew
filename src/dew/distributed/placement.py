@@ -9,7 +9,6 @@ from __future__ import annotations
 import collections
 import dataclasses
 import fnmatch
-import itertools
 import json
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
@@ -405,7 +404,10 @@ def _within_variables(path) -> tuple | None:
     state, the accumulation) or holds none (the counters, the key)."""
     if path and isinstance(path[0], jax.tree_util.GetAttrKey) and path[0].name in VARIABLE_FIELDS:
         path = path[1:]
-    return path if path and isinstance(path[0], jax.tree_util.DictKey) else None
+    # A variable is a path of named scopes, optionally ending in a
+    # packed field. A suffix past any optimizer container mirrors a
+    # parameter without belonging to the collection it was drawn in.
+    return path if path and len(parameter_path(path)) == len(path) else None
 
 
 def host_selected(patterns: tuple[str, ...], path: str) -> bool:
@@ -694,10 +696,7 @@ class Layout:
 
         if not self.frozen_whole or (within := _within_variables(path)) is None:
             return False
-        # Only the leading dictionary scopes can name a collection.
-        # A tuple or a named optimizer state starts a different tree.
-        scopes = itertools.takewhile(lambda key: isinstance(key, jax.tree_util.DictKey), within)
-        names = tuple(key.key for key in scopes)
+        names = parameter_path(within)
         at = collection_index(names)
         return at is not None and names[at] == FROZEN
 
