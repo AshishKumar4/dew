@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 
@@ -134,10 +135,14 @@ mkdir {tmp_path}/other && tar xzf {tmp_path}/b.tgz -C {tmp_path}/other && mv -T 
     # With no bytes to resume, propagate curl's HTTP failure and publish nothing.
     (bin_ / "curl").write_text("#!/bin/sh\nexit 22\n")
     missing = tmp_path / "missing"
-    failed = subprocess.run(["bash", str(script), "true"], env={**environ, "NVGPU_LEAN_CACHE": str(missing)})
+    began = time.monotonic()
+    failed = subprocess.run(["bash", str(script), "true", "--task-deadline=30"],
+                            env={**environ, "NVGPU_LEAN_CACHE": str(missing)})
+    reached = time.monotonic() - began
     assert failed.returncode == 22 and not list(missing.iterdir())
     # A bootstrap download that stalls past `--task-deadline` tears down its whole child process group
     # through `tools/armada/child_groups.py`, removes staging, and hands off `DEW_TASK_DEADLINE_AT=0` (19208).
+    # The deadline leaves this machine three times what it just took to reach a download.
     stall_cache = tmp_path / "stall-cache"
     child_pid_file = tmp_path / "stall-child.pid"
     (bin_ / "curl").write_text(f"""#!/bin/sh
@@ -149,8 +154,8 @@ wait
     stall_env = {**environ, "NVGPU_LEAN_CACHE": str(stall_cache)}
     stall_env.pop("DEW_TASK_DEADLINE_AT", None)
     stalled = subprocess.run(
-        ["bash", str(script), "sh", "-c", "echo $DEW_TASK_DEADLINE_AT", "--task-deadline=1"],
-        env=stall_env, capture_output=True, text=True, check=False, timeout=30,
+        ["bash", str(script), "sh", "-c", "echo $DEW_TASK_DEADLINE_AT", f"--task-deadline={1 + 3 * reached}"],
+        env=stall_env, capture_output=True, text=True, check=False, timeout=30 + 3 * reached,
     )
     assert stalled.returncode == 0, stalled.stderr
     assert stalled.stdout.strip() == "0"
