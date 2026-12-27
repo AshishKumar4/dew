@@ -184,15 +184,17 @@ class Lowered(SystemExit):
     def write(self, directory: Path) -> list[Path]:
         """Each of the step's programs as JAX hands it to its PJRT client, StableHLO bytecode with its CHLO
         operations as lowered (a client legalizes them and serializes VHLO for a plugin), written to
-        `<directory>/<name>.mlirbc`: what an offline compiler compiles for the target (`LowerFor.path`)."""
+        `<directory>/<name>.mlirbc`, a name a host step's bodies call again numbered past its first
+        (`<name>-1.mlirbc`): what an offline compiler compiles for the target (`LowerFor.path`)."""
         directory.mkdir(parents=True, exist_ok=True)
-        written = []
+        written, seen = [], Counter()
         for name, lowered in self.programs:
             module = lowered.compiler_ir("stablehlo")
             assert module is not None, "a lowered program holds its StableHLO module"
             held = io.BytesIO()
             module.operation.write_bytecode(held)
-            path = directory / f"{name}.mlirbc"
+            again, seen[name] = seen[name], seen[name] + 1
+            path = directory / (f"{name}-{again}.mlirbc" if again else f"{name}.mlirbc")
             path.write_bytes(held.getvalue())
             written.append(path)
         return written

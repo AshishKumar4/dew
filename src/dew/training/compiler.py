@@ -21,7 +21,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import _facts
 from dew._cache import Carried, untraced
 from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
-from dew._devices import deviceless
+from dew._devices import cuda_lowering, deviceless
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
 from dew.data.dataset import rows_of
@@ -2291,7 +2291,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                     at_path(variables, path)))
             run.placement = dataclasses.replace(run.placement, variables=variables)
             with stepping.traced_on(settings.state_mesh):
-                return run.lowered(held, cpu_batch, ("cuda",))
+                return run.lowered(held, cpu_batch, (cuda_lowering(),))
 
     def _host_run(self, stepping: Stepping, state: TrainState, batch: Batch, accelerator: Mesh | AbstractMesh,
                   moved: Callable) -> tuple[HostRun, TrainState, Batch]:
