@@ -214,12 +214,12 @@ def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
     # Earlier checkpoints only held the planes and the recorded model.
     import orbax.checkpoint as ocp
 
-    from dew.checkpoints._packed import _stored, typed_variables
+    from dew.checkpoints._packed import _stored, typed_tree
     from dew.objectives.lm import LMObjective
 
     tree = ocp.tree.serialize_tree(_stored(packed.variables))
     declaration = LMObjective(packed.model, seq_len=8, variables=packed.variables).inference_record()
-    recovered = typed_variables(tree, {"artifact": declaration})
+    recovered = typed_tree(tree, {"artifact": declaration})
     assert jax.tree.structure(recovered) == jax.tree.structure(packed.variables)
     for path, bank in banks.items():
         np.testing.assert_array_equal(np.asarray(packed_values(bank), np.float32).view(np.uint32),
@@ -375,8 +375,12 @@ def _packed_run(source: Path, directory: Path, steps: int):
         placed = resumed.run.variables(ema=False, mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
                                        layout=layout)
         jax.tree.map(np.testing.assert_array_equal, host, placed)
-        for values in (resumed.run.variables(ema=False, mesh=mesh, layout=layout),
-                       CheckpointBanks(str(directory)).place(model, mesh=mesh, layout=layout)):
+        packed_host = Layout(host_parameters=("quantization/layers_*",), min_shard=1, tolerance=1.0)
+        offloaded = CheckpointBanks(str(directory)).place(model, mesh=mesh, layout=packed_host)
+        assert {leaf.sharding.memory_kind for leaf in jax.tree.leaves(offloaded[QUANTIZATION])} == {
+            "pinned_host"}
+        assert all(leaf.sharding.memory_kind == "device" for leaf in jax.tree.leaves(offloaded["params"]))
+        for values in (resumed.run.variables(ema=False, mesh=mesh, layout=layout), offloaded):
             leaves = jax.tree.leaves(values[QUANTIZATION], is_leaf=lambda x: isinstance(x, NvFp4))
             assert any(isinstance(bank, NvFp4) for bank in leaves)
             for bank in leaves:
