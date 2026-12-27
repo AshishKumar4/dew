@@ -10,13 +10,14 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 import jax
+import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.nn.backbones.decoder_block import ReadsMixing
 from dew.nn.flops import counted_flops, parameter_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, PredictionPhase
 from dew.nn.kv_cache import CacheSpec, cache_of
-from dew.nn.mixer_base import MixerBase, MixerContext
+from dew.nn.mixer_base import MixerBase, MixerContext, joined_lane_states
 from dew.nn.precision import scaled
 from dew.nn.protocols import (
     ProjectionGroup,
@@ -171,6 +172,9 @@ class ParallelMixer(MixerBase):
     @property
     def works_by_slot(self) -> bool:
         return any(branch.mixer.works_by_slot for branch in self.branches)
+
+    def lane_states(self, ctx: MixerContext, dtype: jnp.dtype) -> frozenset[str] | None:
+        return joined_lane_states(((branch.mixer, ctx) for branch in self.branches), dtype)
 
     @property
     def draws_init_std(self) -> bool:

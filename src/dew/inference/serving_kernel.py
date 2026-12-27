@@ -76,6 +76,7 @@ from dew.nn.kv_cache import (
     staged,
     with_rounding_keys,
 )
+from dew.nn.lanes import Lanes
 from dew.nn.moe import inference_exchanges
 from dew.nn.paged_entries import GroupedRows, grouped
 from dew.nn.progress import END, Progress, progressed
@@ -499,7 +500,10 @@ def _seated(state: Slots, decoder: DecoderState, real: jax.Array, admission: Adm
                   - admission.steps[:, None]) % (2 * capacity)
         told, known = (jnp.take_along_axis(jnp.pad(held, ((0, 0), (0, capacity))), rolled, axis=1)
                        for held in (admission.history, admission.history_valid))
-        state = dataclasses.replace(state, tokens=place(state.tokens, told), valid=place(state.valid, known))
+        # A later piece can run in lanes and write only its own tokens. Keep the history
+        # of every admitted piece, including rows that are not ready to draw yet.
+        state = dataclasses.replace(state, tokens=_placed(state.tokens, told, admission.slots, groups),
+                                    valid=_placed(state.valid, known, admission.slots, groups))
 
     drawing = real & admission.final
     if decoder.pending is not None:
@@ -624,6 +628,8 @@ class AdmittedSize(NamedTuple):
     fields: tuple[str, ...] = ()
     counted: bool = False
     alone: bool = False
+    laned: bool = False
+    """Pieces laid end to end. Their inputs carry history offsets instead of whole histories."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1043,6 +1049,7 @@ def _mixed_forward(model: nn.Module, params: Variables, pad_id: int, placement: 
     admitted = Admitted(slots=admission.slots, cursors=admission.cursors,
                         tables=admission.tables if isinstance(placement, Paged) else None,
                         continuing=placement.continuing, fed=fed, groups=placement.groups,
+                        laned=admission.places is not None,
                         keys=rounding_keys(jax.random.wrap_key_data(admission.keys, impl=placement.prng)))
     layout = AdmittedRows(admitted, rows, prompts.shape[1])
     flat = layout.joined(jnp.where(live, tokens, pad_id), jnp.where(valid, prompts, pad_id))
@@ -1093,10 +1100,8 @@ class _Lanes(NamedTuple):
     @classmethod
     def of(cls, slots: jax.Array, group: int, groups: int) -> _Lanes:
         """Those of an admission of pieces at `slots`, over `groups` groups of `group` rows each."""
-        each, none = grouped(slots, 0, groups), jnp.zeros((groups, 1), bool)
-        follows = (each[:, 1:] == each[:, :-1]) & (each[:, 1:] < group)
-        last = jnp.where(jnp.concatenate([follows, none], axis=1), group, each)
-        return cls(jnp.concatenate([none, follows], axis=1).reshape(-1), last.reshape(-1), groups)
+        lanes = Lanes.of(slots, group, groups)
+        return cls(lanes.follows.reshape(-1), lanes.leaving(slots, group), groups)
 
     def chained(self, left: jax.Array, held: jax.Array) -> jax.Array:
         """What stands before each piece: what the one before it `left` where it follows that, else what its
@@ -1140,17 +1145,22 @@ def _mixed_verify(model: nn.Module, params: Variables, pad_id: int, placement: P
             states = ran.layout.apart(drafter_context(model, params, ran.updated))
         lanes = None if admission.places is None else _Lanes.of(
             admission.slots, tokens.shape[0] // placement.groups, placement.groups)
-        cache, seated = _drafting_admitted(model, params, pad_id, placement, admission, state, ran, states[1],
-                                           progress, lanes)
+        if ops.depths or ops.record is not None:
+            cache, seated = _drafting_admitted(model, params, pad_id, placement, admission, state, ran,
+                                               states[1], progress, lanes)
+            hidden, drafts = seated.hidden, seated.drafts
+        else:
+            # A drafter using the trunk's early passes has no cache or predecessors to seed.
+            cache, hidden, drafts = ran.updated["cache"], states[1][:, -1], ()
 
         def place(rows: jax.Array, prompted: jax.Array) -> jax.Array:
             return _placed(rows, prompted, admission.slots if lanes is None else lanes.last, placement.groups)
 
-        assert seated.hidden is not None, "a model that returns its states holds its last one"
+        assert hidden is not None, "a model that returns its states holds its last one"
         left = dataclasses.replace(
             state, cache=cache, logits=ran.logits[:, -1],
-            hidden=place(states[0][:, -1], seated.hidden),
-            drafts=tuple(map(place, state.drafts, seated.drafts)), staged=ran.updated.get(STAGED, {}),
+            hidden=place(states[0][:, -1], hidden),
+            drafts=tuple(map(place, state.drafts, drafts)), staged=ran.updated.get(STAGED, {}),
             rebuilt=ran.layout.seated(jnp.zeros(tokens.shape[0], bool), jnp.ones_like(admission.final)))
         return left, ran.logits, states[0]
 

@@ -31,6 +31,7 @@ from serving_support import (
     assert_same_generation,
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
+    clocked,
     drew,
     flow_task,
     hybrid_model,
@@ -88,6 +89,7 @@ def laned(*asked: tuple[int, int]) -> tuple:
 
 
 LANES = laned((100, 3), (70, 4), (3, 5), (66, 2), (120, 3))
+UNLIKE = laned((120, 5), (9, 3), (13, 2))
 """Prompts of a lane or two."""
 CROSSING = laned((110, 5), (78, 5), (14, 6), (66, 5))
 """Prompts of a lane or two, three of which draw past the page they end in."""
@@ -166,6 +168,9 @@ FLOWS = {
     # each of two groups (row 20219). Each draw reads its row's whole history, which its lanes write (row
     # 20221).
     "lanes, launched": Flow("wide", (LANES,), {"cache": DenseKV(), **IN_LANES}, target="sm90"),
+    "lanes, loop passes": Flow("wide loop", (UNLIKE,), {"cache": DenseKV(), **IN_LANES}, target="sm90"),
+    "shorter than a lane": Flow("wide", (UNLIKE,), {"cache": DenseKV(), "chunk": 16, **IN_LANES},
+                                target="sm90", prepared=True),
     "lanes over pages, launched": Flow("wide", (CROSSING,), {"cache": PagedKV(
         page_size=16, pages=10, prefix_cache=True), **IN_LANES}, hits=192, preempts=True, target="sm90"),
     "lanes in groups, launched": Flow("wide", (LANES,), {"cache": PagedKV(
@@ -176,9 +181,28 @@ FLOWS = {
         target="sm90"),
     "lanes drafted in groups, launched": Flow("wide depths", (LANES,), {"cache": PagedKV(
         page_size=16, pages=40, prefix_cache=True), **IN_LANES}, mesh="groups", target="sm90"),
-    # Rows whose recurrent state a prompt's later piece reads as its earlier one leaves it: none in lanes.
-    "recurrent, unlike, launched": Flow("hybrid bf16", (LANES,), {"cache": DenseKV(), **IN_LANES},
-                                        target="sm90"),
+    # Rows of a recurrent state, which each lane of a prompt hands the next, and the last its row; over pages,
+    # a later prompt going on in lanes from the state one before it left at a page's end, and its rows
+    # outgrowing them; and in each of two groups.
+    "lanes, recurrent, launched": Flow("hybrid bf16", (UNLIKE,), {"cache": DenseKV(), **IN_LANES},
+                                       target="sm90"),
+    "lanes, recurrent, drafted": Flow("hybrid bf16 depth", (UNLIKE,), {
+        "cache": unshared(32, page_size=16), **IN_LANES}, target="sm90"),
+    "lanes, recurrent, over pages, launched": Flow(
+        "hybrid bf16", (laned((110, 5)), laned((104, 5), (78, 5), (66, 5))), {"cache": PagedKV(
+            page_size=16, pages=10, prefix_cache=True, prefix_states=8), **IN_LANES}, hits=(0, 224),
+        preempts=True, target="sm90"),
+    # A convolution that reaches past its first lane's beginning into a real captured prefix.
+    "lanes, recurrent, long convolution, launched": Flow(
+        "long hybrid", (laned((70, 5)), laned((184, 5), (9, 3), (13, 2)), laned((150, 5))),
+        {"cache": PagedKV(page_size=16, pages=40, prefix_cache=True, prefix_states=8), "admission": None,
+         "capacity": 256}, slots=3, target="sm90"),
+    # The portable walk named for the recurrence.
+    "lanes, recurrent, portable, launched": Flow("hybrid bf16", (UNLIKE,), {
+        "cache": DenseKV(), **IN_LANES}, target="sm90", chosen={"gated_delta_rule": "xla"}),
+    "lanes, recurrent, in groups, launched": Flow("hybrid bf16", (
+        tuple(each for prompt in UNLIKE for each in (prompt, prompt)),),
+        {"cache": unshared(48, page_size=16), **IN_LANES}, slots=6, mesh="groups", target="sm90"),
     # Pieces of fewer tokens than the heads over a key head, on the vector kernels an fp32 step takes.
     "short pieces, launched": Flow("wide fp32", (LAUNCHED[1:4],), {"cache": DenseKV(), "chunk": 2}, slots=2,
                                    target="sm90"),
@@ -268,13 +292,19 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
     if "weights" not in name and flow.kind not in ("biased", "sunk depths") and not flow.apart:
         # Prompts prefill in the rows' own forward.
         assert server.mixed_refusal is None, server.mixed_refusal
-    assert (server.sizes.lane is not None) == name.startswith("lanes")
+    assert (server.sizes.lane is not None) == (name.startswith("lanes") or name == "shorter than a lane")
+    if name.startswith("lanes") and name != "lanes, recurrent, over pages, launched":
+        assert any(size.laned for _, size in server.programs.calls if size)
+    if name == "lanes, recurrent, long convolution, launched":
+        assert server.prefix_hits >= 64
     if server.sizes.lane is not None:
         # A lane brings its own tokens, not its prompt's or its row's history.
-        lanes = jax.tree.leaves(server.programs.blank(4, server.sizes.lane, ()))
+        lanes = jax.tree.leaves(server.programs.blank(server.sizes.laned(4, counted=False)))
         assert max(leaf.size // leaf.shape[0] for leaf in lanes) == server.sizes.lane < server.capacity
         # Its policy reads what its rows hold, so the tokens they share are written there.
-        assert ("remembered" in server.programs.movers) == isinstance(flow.options["cache"], PagedKV)
+        cache = flow.options["cache"]
+        remembers = isinstance(cache, PagedKV) and (cache.prefix_cache or server.rows.placement.plan)
+        assert ("remembered" in server.programs.movers) == bool(remembers)
     if name.startswith("offloaded"):
         pooled = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
                   if leaf_name(path) in POOLED]
@@ -283,24 +313,125 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
         assert server.rows.pages[0].states.host.slots > flow.options["cache"].host_pages
 
 
-def test_a_prompts_lanes_in_one_step_leave_its_drafter_what_a_piece_a_step_does():
-    """A prompt of two lanes, both in one step, leaves the pages of its layers and its prediction depths as a
-    piece of a lane a step leaves them, to a few units of the dtype they round in. A draw hardly hangs on the
-    one entry a depth makes of the state before a lane, so no flow sees that taken from anywhere else."""
-    flow, prompt = Flow("wide depths", (), target="sm90"), laned((120, 1))[0][0]
+def test_a_recurrence_hands_its_state_from_lane_to_lane_only_where_its_kernel_walks_them():
+    """A layer's prompts lie in lanes where the kernel that takes its pieces a row each returns what each
+    leaves in lanes too, whether the stack states the dtype it computes in or its weights do: not on a kernel
+    the caller names that does not, nor on the one an XLA run's accurate forms take."""
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import Numerics
+
+    served = flow_task("hybrid bf16")
+    stack, params = served.model, jax.tree.map(
+        lambda leaf: leaf.astype(jnp.bfloat16), served.variables["params"])
+    # The TPU scan hands a delta rule on to the portable walk even when named.
+    named = [generation.chosen(gated_delta_rule=kernel) for kernel in ("fla", "tpu", "rime", "xla")]
+    with generation.assumed("sm90"):
+        for stated in (stack, stack.clone(dtype=None)):
+            assert stated.lane_states(params) == {"conv_state", "recurrent_state"}
+        left = []
+        for scope in (*named, generation.run_precision(Numerics(forms="accurate"))):
+            with scope:
+                left.append(bool(stack.lane_states(params)))
+    assert left == [False, True, True, True, False]
+
+
+def test_a_server_whose_recurrence_names_a_kernel_that_walks_no_lanes_serves_on_it():
+    """A server that lays its prompts in lanes pads them, a row each, where its caller names fla's kernels for
+    the recurrence, which run a call's documents apart: it draws what they draw of each alone."""
+    from generation_support import rime_routes
+
+    from dew.nn.kernels import generation
+
+    flow = Flow("hybrid bf16", (LAUNCHED[1:4],), {"cache": DenseKV(), **IN_LANES}, slots=2)
+    with rime_routes("sm90"):
+        assert flow.opened().sizes.lane is not None
+        with generation.chosen(gated_delta_rule="fla"):
+            assert assert_flows(flow).sizes.lane is None
+
+
+def test_a_hybrid_prompt_that_switches_to_lanes_keeps_its_earlier_history():
+    """The opening chunk runs alone. The next call packs its last two lanes with two short prompts."""
+    from process_support import compiled_while
+
+    from dew.inference.serving_kernel import joined
+
+    task = flow_task("hybrid bf16")
+    first, second, third = requests = laned((248, 3), (9, 2), (13, 2))
+    with kernels_of("sm90"):
+        server = Server.from_task(dataclasses.replace(task, model=task.model.clone(max_seq_len=256)),
+                                  slots=3, capacity=256, cache=DenseKV(), chunk=128)
+        clocked(server, drawing=1, prompt={n: n * 2 ** -10 for n in range(64, 513, 64)})
+        server.prepare([len(prompt) for prompt, _ in requests])
+        server.submit(*first, key=0)
+        server.step()
+        assert not any(size.laned for _, size in server.programs.calls if size)
+        server.submit(*second, key=1)
+        server.submit(*third, key=2)
+        with compiled_while(Server, "step") as compiled:
+            server.step()
+        assert not compiled
+        assert any(size.laned for _, size in server.programs.calls if size)
+        held = joined(server._resident, server._carried)
+        for slot, (prompt, _) in enumerate(requests):
+            valid = np.asarray(held.valid[slot, :server.capacity])
+            np.testing.assert_array_equal(np.asarray(held.tokens[slot, :server.capacity])[valid], prompt)
+        server.run()
+
+
+def test_a_hybrid_step_with_less_room_than_a_lane_keeps_prefilling():
+    """The room left on a device can hold a narrower padded piece of the same prompt."""
+    from serving_support import admission_bytes
+
+    from dew.training.ahead import stand_in_gpus
+
+    task = flow_task("hybrid bf16")
+    with kernels_of("sm90"):
+        server = Server.from_task(task, slots=3, capacity=128, cache=DenseKV())
+        lane = sum(server.programs.terms(server.sizes.laned(1, counted=False))[0])
+        limit = min(lane, admission_bytes(server, 1, 64)) - 1
+        with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
+            tickets = submitted(server, UNLIKE)
+            server.run()
+        assert [int(ticket.result().lengths[0]) for ticket in tickets] == [budget for _, budget in UNLIKE]
+        assert all(size.piece.width < server.sizes.lane for _, size in server.programs.calls if size)
+
+
+@pytest.mark.parametrize("kind, state", [("wide depths", "mtp"), ("hybrid bf16", "recurrent_state"),
+                                         ("long hybrid", "conv_state")])
+def test_a_prompts_lanes_in_one_step_leave_what_a_piece_a_step_does(kind, state):
+    """A prompt of two lanes, both in one step, leaves the pages of its layers and its prediction depths, and
+    its row's recurrent memory and conv history, as a piece of a lane a step leaves them, to a few units of
+    the dtype they round in, in a slot another request left, whose state is none of its lanes'. A draw hardly
+    hangs on the one entry a depth makes of the state before a lane, nor on what a long convolution's lane
+    reads past the lane before it, so no flow sees those taken from anywhere else."""
+    flow, prompt = Flow(kind, (), target="sm90"), laned((120, 1))[0][0]
     left = []
     with kernels_of(flow.target):
-        for steps, options in ((1, IN_LANES), (2, {"admission": 1, "capacity": 128, "chunk": 64})):
-            server = dataclasses.replace(flow, slots=2, options={"cache": unshared(16, page_size=16),
+        for steps, options in ((1, IN_LANES), (2, {"admission": 3, "capacity": 128, "chunk": 64})):
+            server = dataclasses.replace(flow, slots=3, options={"cache": unshared(24, page_size=16),
                                                                  **options}).opened()
             assert (server.sizes.lane is None) == (steps == 2)
-            server.submit(prompt, 8, key=0)
+            # Both lanes in one step on any machine: a prompt's tokens cost little beside an iteration.
+            clocked(server, drawing=1, prompt={n: n * 2 ** -10 for n in range(64, 513, 64)})
+            server.submit(prompt[::-1], 2, key=1)
+            server.run()
+            if kind != "wide depths":
+                assert all(not size.laned for _, size in server.programs.calls if size is not None)
+            # Two short prompts beside the long one fill four lanes, versus four rows padded
+            # to two lanes apiece. Both layouts must seat the whole cohort. The previous
+            # occupant's one-row program alone would leave the short prompts waiting.
+            server.prepare([120, 9, 13])
+            tickets = [server.submit(prompt, 8, key=0), server.submit(prompt[:9], 1, key=2),
+                       server.submit(prompt[:13], 1, key=3)]
             for _ in range(steps):
                 server.step()
+            server._settle()
+            assert all(ticket.tokens for ticket in tickets)
+            assert any(size.laned for _, size in server.programs.calls if size is not None) == (steps == 1)
             left.append({jax.tree_util.keystr(path): np.asarray(leaf.astype(jnp.float32))
                          for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)})
     lanes, pieces = left
-    assert lanes.keys() == pieces.keys() and any("mtp" in name for name in lanes)
+    assert lanes.keys() == pieces.keys() and any(state in name for name in lanes)
     for name, held in pieces.items():
         width = held.shape[-1] if held.ndim > 1 else 1
         assert_rows_near(lanes[name].reshape(-1, width), held.reshape(-1, width), name, scaled=2 ** -5)
@@ -993,7 +1124,7 @@ def test_a_paged_server_on_a_mesh_types_its_rows_for_a_gpu_that_splits_their_key
     launch under the server's mesh, its axis automatic: Rime's paged decode takes the step, and the states
     are typed as on any device. A merge's launch traced under the server's mesh was refused
     (`sharding.per_shard`), so no such server started (row 19910)."""
-    from dew.inference.serving_kernel import admitted_types
+    from dew.inference.serving_kernel import AdmittedSize, Piece, admitted_types
     from dew.nn.kernels import generation
 
     model = CausalTransformer(vocab_size=VOCAB, emb_features=128, num_layers=1, num_heads=4, num_kv_heads=2,
@@ -1005,7 +1136,8 @@ def test_a_paged_server_on_a_mesh_types_its_rows_for_a_gpu_that_splits_their_key
     # Inside the server's context, which holds the devices its programs were made for.
     with programs.context(), generation.assumed("sm90"), generation.routes() as routes:
         types = admitted_types(server.model, server.variables, server.pad_id,
-                               programs.blank(programs.sizes.share, 1, ()), programs.rows.placement,
+                               programs.blank(AdmittedSize(programs.sizes.share, Piece(1))),
+                               programs.rows.placement,
                                server.progress)
     assert types == programs.types
     assert {route.kernel for route in routes

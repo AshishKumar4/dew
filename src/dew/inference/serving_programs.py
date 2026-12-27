@@ -45,6 +45,7 @@ from dew.inference.serving_kernel import (
     Dispatched,
     Formats,
     Held,
+    Piece,
     Placement,
     PoolPrograms,
     Settling,
@@ -194,8 +195,8 @@ class Programs:
         self.calls: dict[tuple[Placement, AdmittedSize | None], Call] = {}
         """Each kind of call the steps have made, its admission as shapes."""
         with self.context():
-            self.types = admitted_types(model, variables, pad_id, self.blank(sizes.share, 1, ()),
-                                        self.rows.placement, progress)
+            blank = self.blank(AdmittedSize(sizes.share, Piece(1)))
+            self.types = admitted_types(model, variables, pad_id, blank, self.rows.placement, progress)
             """The recurrent state leaves a row carries between prefill and decode."""
 
     @contextlib.contextmanager
@@ -264,17 +265,15 @@ class Programs:
         return jax.make_array_from_single_device_arrays(whole, self._admitted, [
             jax.device_put(made[self.local.index(group)], device) for device, group in groups.items()])
 
-    def carries(self, width: int, grouped: Sequence[str]) -> dict[str, RowField]:
-        """What each row of an admission of pieces of `width` tokens that carry the `grouped` fields holds, by
-        name (`row_fields`)."""
-        return self._fields(width, grouped, laned=self.sizes.lane is not None)
+    def carries(self, size: AdmittedSize) -> dict[str, RowField]:
+        """Fields of the rows given to an admitting step of this size (`row_fields`)."""
+        return self._fields(size.piece.width, size.fields, laned=size.laned)
 
-    def blank(self, rows: int, width: int, grouped: Sequence[str]) -> Admission:
-        """The shapes of an admission of `rows` rows a group whose pieces, padded to `width` tokens, carry
-        the `grouped` fields, placed as a step's: no array of it is made."""
+    def blank(self, size: AdmittedSize) -> Admission:
+        """Shapes of this admission, placed as a step's. No array is made."""
         def made() -> Admission:
-            return admission_of({name: jnp.zeros((rows * self.groups, *held.shape), held.dtype)
-                                    for name, held in self.carries(width, grouped).items()}, grouped)
+            return admission_of({name: jnp.zeros((size.rows * self.groups, *held.shape), held.dtype)
+                                 for name, held in self.carries(size).items()}, size.fields)
 
         def shaped(leaf: jax.ShapeDtypeStruct, placed: jax.sharding.Sharding | None) -> jax.ShapeDtypeStruct:
             return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed)
@@ -299,7 +298,7 @@ class Programs:
     def admitting_calls(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> list[Call]:
         """The admitting steps of `sizes`: of each the `StepSizes.whole` one, then those that read and run
         what `sizes` gives it."""
-        shapes = {size: self.blank(size.rows, size.piece.width, size.fields) for size in sizes}
+        shapes = {size: self.blank(size) for size in sizes}
         whole = self.sizes.whole
         return [Call(self.sizes.admitting(size, held), shapes[size], size)
                 for size, fewer in sizes.items() for held in (whole, *sorted({*fewer} - {whole}))]
@@ -307,8 +306,7 @@ class Programs:
     def _call(self, size: AdmittedSize | None, held: Held) -> Call:
         """The admitting step of `size`, or the decoding one where None, that reads and runs `held`."""
         return (self.decoding_call(held) if size is None else
-                Call(self.sizes.admitting(size, held), self.blank(size.rows, size.piece.width, size.fields),
-                     size))
+                Call(self.sizes.admitting(size, held), self.blank(size), size))
 
     def decoding_call(self, held: Held) -> Call:
         """The decoding step that reads and runs `held` (`StepSizes.read_to`), as a call."""
@@ -858,11 +856,11 @@ class Programs:
     def _known(self, candidates: Iterable[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
         """What room the devices have now for the admissions compiled, or refused as they compiled, of the
         fields of one of `candidates` (`_fits`)."""
-        alike, over = {(size.fields, size.counted) for size in candidates}, self.over
+        alike, over = {(size.fields, size.counted, size.laned) for size in candidates}, self.over
         # The thread that compiles behind the steps adds to both as they are read.
         compiled = (size for size, held in list(over.admits.items()) if self.sizes.whole in held)
         return self._fits({size for size in (*over.placed, *list(over.refused), *compiled)
-                           if (size.fields, size.counted) in alike})
+                           if (size.fields, size.counted, size.laned) in alike})
 
     def _fits(self, sizes: Collection[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
         """What room the devices have now for each admission of `sizes` that every process has compiled, on
