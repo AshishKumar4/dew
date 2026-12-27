@@ -70,14 +70,14 @@ def test_target_catalog_strict_legality_and_sku_selectors() -> None:
         assert named.dense_peaks == generation.gpu_target(sku).peaks
 
 
-def test_a_grace_gpu_keeps_its_link_when_priced_as_its_compute_part() -> None:
+@pytest.mark.parametrize("kind, sku", [("NVIDIA GB200", "b200"), ("NVIDIA GB300", "b300")])
+def test_a_grace_gpu_keeps_its_link_when_priced_as_its_compute_part(kind, sku) -> None:
     """A named part's compute rates survive selection, compilation overrides and a cache round trip."""
     import dew
     from dew.telemetry.instrumentation import StepFlops
     from dew.training.memory import streamed_price
 
-    kind = "NVIDIA GB200"
-    compute = generation.gpu_target("b200")
+    compute = generation.gpu_target(sku)
     public = dew.gpu_facts(kind)
     assert public.part == kind and public.dense_peaks == compute.peaks
     build = generation.built_target(public.generation, device_kind=kind)
@@ -87,6 +87,21 @@ def test_a_grace_gpu_keeps_its_link_when_priced_as_its_compute_part() -> None:
     step = streamed_price(StepFlops(1e12, 2e12), restored, jnp.bfloat16, 4096, 0.0)
     assert step.compute == 2e12 / compute.peaks["bf16"]
     assert step.link == 3 * 4096 / compute.host_links[kind]
+
+
+def test_gpu_names_select_a_whole_part_before_pricing():
+    """The first digits of a different product cannot stand in for the requested part."""
+    import dew
+    from dew.training.memory import dense_rate
+
+    for name, generation_name in (("NVIDIA A10-24GB", "sm86"), ("NVIDIA A100", "sm80"),
+                                  ("NVIDIA A100-PCIE-40GB", "sm80"), ("NVIDIA L4 24GB", "sm89")):
+        facts = dew.gpu_facts(name)
+        built = generation.built_target(generation_name, device_kind=name)
+        assert facts.generation == generation_name and facts.part == name
+        assert dense_rate(built, jnp.bfloat16) == dew.gpu_facts(generation_name).dense_peaks["bf16"]
+    with pytest.raises(ValueError):
+        dew.gpu_facts("NVIDIA L40S")
 
 
 def test_configs_priced_alike_are_all_kept() -> None:
