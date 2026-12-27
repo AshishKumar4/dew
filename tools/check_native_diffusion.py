@@ -249,25 +249,33 @@ def train_and_reload(task, source, reference, key, given, noise):
         batch[source.inputs.mask.key] = (reference["mask"][None, ..., None] >= 128).astype(np.float32)
     variables = objective.init(key)
     step = Step(jnp.asarray(0), key, None)
+
     def loss(params):
         value, _ = objective.loss({**variables, "params": params}, batch, step)
         return value.total / value.mass
-    value, grads = jax.jit(jax.value_and_grad(loss))(variables["params"])
-    updated = jax.tree.map(lambda p, g: p - 1e-3 * g, variables["params"], grads)
-    after = loss(updated)
+
+    @jax.jit
+    def update(params):
+        before, gradients = jax.value_and_grad(loss)(params)
+        trained = jax.tree.map(lambda p, g: p - 1e-3 * g, params, gradients)
+        return before, loss(trained), trained
+
+    value, after, updated = update(variables["params"])
     assert float(after) < float(value), (value, after)
     trained = {**variables, "params": updated}
     with tempfile.TemporaryDirectory(prefix="dew-native-reload-") as saved:
         source.save(saved, variables=trained)
         restored = bundle(saved)
-        before = source.model.apply(trained, noise, jnp.asarray([10]), **given)
-        loaded = restored.model.apply(restored.variables, noise, jnp.asarray([10]), **given)
+        time = jnp.asarray([10])
+        before = program(source.model.apply)(trained, noise, time, **given)
+        loaded = program(restored.model.apply)(restored.variables, noise, time, **given)
         np.testing.assert_array_equal(loaded, before)
         diffusers_reads(task, source.source, saved, restored.model, restored.variables, noise, given)
         if restored.autoencoder is None or source.autoencoder is None:
             raise ValueError(f"the {task} pipeline holds no autoencoder")
-        np.testing.assert_array_equal(restored.autoencoder.decode(restored.variables["autoencoder"], noise),
-                                      source.autoencoder.decode(trained["autoencoder"], noise))
+        np.testing.assert_array_equal(program(restored.autoencoder.decode)(restored.variables["autoencoder"],
+                                                                          noise),
+                                      program(source.autoencoder.decode)(trained["autoencoder"], noise))
         if source.finish is not None:
             if restored.finish is None:
                 raise ValueError(f"the {task} pipeline lost its safety checker on reload")
@@ -323,9 +331,9 @@ def walk_leaves(name, source, meta, key, start, wanted=None, bypassed=False, all
         computed.update(hidden=given["conditioning"].context, pooled=given["conditioning"].pooled)
     if "encoded" in wanted:
         pixels = unit_range(jnp.asarray(start["pixels"][None]))
-        computed["encoded"] = source.autoencoder.encode(autoencoder, pixels, key)
+        computed["encoded"] = program(source.autoencoder.encode)(autoencoder, pixels, key)
     if "decoded" in wanted:
-        computed["decoded"] = source.autoencoder.decode(autoencoder, jnp.asarray(start["noise"]))
+        computed["decoded"] = program(source.autoencoder.decode)(autoencoder, jnp.asarray(start["noise"]))
     if set(GROUPS["walk"]) & set(wanted):
         given, null, process, times = selection(source, meta, prompts(start))
         task = source.text_to_image()
