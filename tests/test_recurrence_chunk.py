@@ -522,9 +522,10 @@ def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
     assert kernels == {"rime"}, found
 
 
-def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_reference():
-    """GDN-2's and Comba's untied erase (`UNTIED`) named onto Rime's chunked launches at an H100's facts, its
-    tokens and erase vectors 16-bit and its values 16 wide: on par from float64 with its two tokens a token
+@pytest.mark.parametrize("widths", [(16, 16), (11, 9)], ids=["whole", "partial"])
+def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_reference(widths):
+    """GDN-2's and Comba's untied erase (`UNTIED`) on Rime with whole or partial key and value tiles.
+    Its tokens and erase vectors are 16-bit, on par from float64 with its two tokens a token
     (the erase, keys `a` read along `b` under its decay and gate, then the write, no decay or read, its
     query on the second) chunked as the upstream's kernels round them (`sixteen_bit_chunked`, an
     implementation of its own), the truth its recurrence a token at a time (check 1): its output, final
@@ -535,7 +536,7 @@ def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_refer
     sixteen = functools.partial(jnp.asarray, dtype=jnp.bfloat16)
 
     def drawn(seed):
-        (operands,) = draw(UNTIED, packed=False, seed=seed, value_width=16)
+        (operands,) = draw(UNTIED, packed=False, seed=seed, key_width=widths[0], value_width=widths[1])
         laid = transitioned(UNTIED, operands, seed)
         laid = dataclasses.replace(laid, **{name: sixteen(getattr(laid, name))
                                             for name in ('query', 'key', 'value', 'erase_key', 'erase_read')})
