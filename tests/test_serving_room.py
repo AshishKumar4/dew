@@ -130,6 +130,23 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, kind
         {"taken": True, "meanwhile": True, "refused": True}, {"heard": True}]
 
 
+def kept_programs(tmp_path):
+    return {"JAX_COMPILATION_CACHE_DIR": str(tmp_path / "kept"),
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_RAISE_PERSISTENT_CACHE_ERRORS": "true",
+            "JAX_AGREE_CACHE_READS_BETWEEN_HOSTS": "true"}
+
+
+@pytest.mark.distributed
+def test_a_restarted_submesh_reuses_programs_without_process_zero(tmp_path):
+    first, again = (run_pool("submesh", tmp_path / name, 3, script=WORKER, devices=1,
+                             environment=kept_programs(tmp_path))[1:] for name in ("first", "again"))
+    assert [r["traced"] for r in again] == [0, 0]
+    for cold, warm in zip(first, again, strict=True):
+        assert cold["traced"]
+        assert cold["tokens"] and warm["tokens"] == cold["tokens"]
+
+
 @pytest.mark.distributed
 def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     """A server over two processes started again over the cache its first run left: neither process traces one
@@ -139,12 +156,7 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     one that measures its launches, both trace each program they share, and draw the same. Where one's read
     fails, of kept shapes or of a program, and JAX is asked to raise it, both raise, neither waiting for the
     other's vote (row 19840), but where it starts a server of its own, which raises there (row 19880)."""
-    kept = {"JAX_COMPILATION_CACHE_DIR": str(tmp_path / "kept"),
-            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
-            # In every run, as a program is kept by JAX's configuration too.
-            "JAX_RAISE_PERSISTENT_CACHE_ERRORS": "true",
-            # As a task loaded in a pool has it (`dew._cache.agree_cache_reads`).
-            "JAX_AGREE_CACHE_READS_BETWEEN_HOSTS": "true"}
+    kept = kept_programs(tmp_path)
     first, again, measured = (
         run_pool(mode, tmp_path / f"run{turn}", 2, timeout=300, script=WORKER, devices=2, fsdp_size=4,
                  interleaved=True, environment=kept)

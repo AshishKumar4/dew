@@ -28,7 +28,7 @@ from jax.sharding import (
     make_single_device_sharding,
 )
 
-from dew._coordination import agreed, from_every_process
+from dew._coordination import agreed, from_every_process, participants
 from dew.collective import collective_host
 
 if TYPE_CHECKING:
@@ -42,6 +42,17 @@ def regions(sharding: Sharding, shape: tuple[int, ...]) -> dict[Device, Region]:
     """The part of an array of `shape` each device of `sharding` holds."""
     return {device: tuple(along.indices(extent)[:2] for along, extent in zip(index, shape, strict=True))
             for device, index in sharding.devices_indices_map(shape).items()}
+
+
+@functools.cache
+def sources(sharding: Sharding, shape: tuple[int, ...], ranks: tuple[int, ...]) -> dict[Device, Region]:
+    """The senders on the ranks taking part. Each distinct shard needs one of its replicas here."""
+    parts = regions(sharding, shape)
+    here = {device: part for device, part in parts.items() if device.process_index in ranks}
+    if set(here.values()) != set(parts.values()):
+        raise ValueError(f"the participating processes need remote shards of an array of {list(shape)}; "
+                         "supply a complete copy or include its holders")
+    return here
 
 
 def shared(one: Region, other: Region) -> Region:
@@ -188,15 +199,16 @@ def on_every_host(held: Sequence[jax.Array | np.ndarray], *, phase: str) -> Sequ
 
 
 def local_parts(leaf: jax.Array, target: Sharding, shape: tuple[int, ...], *,
-                local: bool, phase: str) -> dict[Region, jax.Array]:
+                local: bool, phase: str, leading: Region = ()) -> dict[Region, jax.Array]:
     """The source shards held here and only the pieces missing for this rank's destination.
     Truncation and padding change the destination boundaries, never the sender's indices."""
-    lies = regions(leaf.sharding, leaf.shape)
+    lies = sources(leaf.sharding, leaf.shape, participants())
     parts = {lies[shard.device]: shard.data for shard in leaf.addressable_shards}
-    if local or held_where_placed(leaf.sharding, leaf.shape, target, shape):
+    if local or (not leading and held_where_placed(leaf.sharding, leaf.shape, target, shape)):
         return parts
+    there = {device: leading + part for device, part in regions(target, shape).items()}
     with jax.set_mesh(None):
-        parts.update(_exchanged(leaf, _moves(lies, regions(target, shape)), target, phase=phase))
+        parts.update(_exchanged(leaf, _moves(lies, there), target, phase=phase))
     return parts
 
 
@@ -302,18 +314,21 @@ def _within_one_process(*placements: Sharding) -> bool:
     return len({device.process_index for placement in placements for device in placement.device_set}) == 1
 
 
-def _placed_here(leaf: jax.Array, target: Sharding, *, borrowed: bool, local: bool, phase: str) -> jax.Array:
+def _placed_here(leaf: jax.Array, target: Sharding, *, borrowed: bool, local: bool, phase: str,
+                 index: tuple[int, ...] = ()) -> jax.Array:
     """`leaf` placed by `target`, each of this process's shards copied from the device that holds that part
     of it, or joined from the parts its devices hold (`held_where_placed`) and those other processes'
     devices `sent` them (`_exchanged`), on the device it lands on (`joined_on`) or, landing in host memory,
     on the host (`joined`); one on the device that holds its part already is that buffer, where
     `borrowed`."""
-    there = regions(target, leaf.shape)
-    held = local_parts(leaf, target, leaf.shape, local=local, phase=phase)
+    shape = leaf.shape[len(index):]
+    there = regions(target, shape)
+    leading = tuple((i, i + 1) for i in index)
+    held = local_parts(leaf, target, shape, local=local, phase=phase, leading=leading)
     parts: dict[Region, jax.Array | np.ndarray] = {**held}
     placed = []
-    for device in target.addressable_devices_indices_map(leaf.shape):
-        region = there[device]
+    for device in target.addressable_devices_indices_map(shape):
+        region = leading + there[device]
         if region not in parts:
             # Made on its accelerator where it lands in the device's own memory, on the host where it lands
             # there (a host array's, a CPU device's).
@@ -321,6 +336,9 @@ def _placed_here(leaf: jax.Array, target: Sharding, *, borrowed: bool, local: bo
             on_device = device.platform != "cpu" and kind in (None, device.default_memory().kind)
             parts[region] = (joined_on(held, region, leaf.dtype, device) if on_device
                              else joined(held, region, leaf.dtype))
-        placed.append(jax.device_put(parts[region], make_single_device_sharding(
+        part = parts[region]
+        if index:
+            part = part.reshape(part.shape[len(index):])
+        placed.append(jax.device_put(part, make_single_device_sharding(
             device, memory_kind=target.memory_kind), may_alias=None if borrowed else False))
-    return jax.make_array_from_single_device_arrays(leaf.shape, target, placed, dtype=leaf.dtype)
+    return jax.make_array_from_single_device_arrays(shape, target, placed, dtype=leaf.dtype)
