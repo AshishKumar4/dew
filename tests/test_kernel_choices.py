@@ -544,13 +544,7 @@ def test_explicit_tp_xla_passthrough_and_gemm_t():
     assert free_dw_shape.sharding.spec == w_free_tp.sharding.spec
 
 
-def test_explicit_contraction_alignment_numerics(tmp_path):
-    """Non-uniform 4-device Explicit numerical verification of `contracted_placement` and `as_given`
-    against unsharded references: reversed compound axes, batched dots, 2D Explicit products, mixed
-    data+FSDP and replicated reduced weights, paired orders, and free-axis collision gradients."""
-    from process_support import fresh
-
-    script = """
+_EXPLICIT_ALIGNMENT_SCRIPT = """
 import json, jax, jax.numpy as jnp, numpy as np
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 from dew import kernels
@@ -656,7 +650,15 @@ print(json.dumps({
         free_g[0], free_g[1])],
 }))
 """
-    got = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
+
+
+def test_explicit_contraction_alignment_numerics(tmp_path):
+    """Non-uniform 4-device Explicit numerical verification of `contracted_placement` and `as_given`
+    against unsharded references: reversed compound axes, batched dots, 2D Explicit products, mixed
+    data+FSDP and replicated reduced weights, paired orders, and free-axis collision gradients."""
+    from process_support import fresh
+
+    got = fresh(_EXPLICIT_ALIGNMENT_SCRIPT, cache_dir=tmp_path / "cache", platforms="cpu",
                 variables={"CUDA_VISIBLE_DEVICES": ""},
                 flags="--xla_force_host_platform_device_count=4")
     assert all(v <= 0.0625 for v in got["errs"].values()), got

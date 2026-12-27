@@ -2007,17 +2007,22 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
         closed_blocks_lowered = jax.jit(
             lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
         ).lower(x, w)
-    traced_prod = {call.name.split("__")[0] for call in kernel_calls(traced_blocks_lowered) if call.kind == "rime"}
-    closed_prod = {call.name.split("__")[0] for call in kernel_calls(closed_blocks_lowered) if call.kind == "rime"}
+    traced_prod = {call.name.split("__")[0]
+                   for call in kernel_calls(traced_blocks_lowered) if call.kind == "rime"}
+    closed_prod = {call.name.split("__")[0]
+                   for call in kernel_calls(closed_blocks_lowered) if call.kind == "rime"}
     assert traced_prod & {"gemm", "grouped_gmm"}, traced_prod
     assert closed_prod & {"gemm", "grouped_gmm"}, closed_prod
     with generation.assumed("sm103"), generation.chosen(nvfp4_block="rime"):
-        y_arg = jax.jit(lambda a, b, bl: projections.nvfp4_projection(a, b, bl, out_dtype=jnp.bfloat16))(x, w, blocks)
-        y_closed = jax.jit(lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16))(x, w)
+        y_arg = jax.jit(
+            lambda a, b, bl: projections.nvfp4_projection(a, b, bl, out_dtype=jnp.bfloat16)
+        )(x, w, blocks)
+        y_closed = jax.jit(
+            lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
+        )(x, w)
     np.testing.assert_array_equal(np.asarray(y_closed), np.asarray(y_arg))
-    np.testing.assert_array_equal(np.asarray(y_arg[128:]), np.zeros((128, 256), np.float32))
-    assert_rows_near(np.asarray(y_arg[:128], np.float64),
-                     np.asarray(x[:128], np.float64) @ np.asarray(w, np.float64),
+    assert_rows_near(np.asarray(y_arg, np.float64),
+                     np.asarray(x, np.float64) @ np.asarray(w, np.float64),
                      "nvfp4 closed vs argument group blocks", scaled=1.5e-1)
     mx_rime = {call.name.split("__")[0] for call in kernel_calls(mx_lowered) if call.kind == "rime"}
     nv_calls = [call for call in kernel_calls(nv_lowered)

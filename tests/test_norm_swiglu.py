@@ -1542,7 +1542,7 @@ def _assert_dynamic_eps_sandwich_and_sharded(x, w, proj_w, eps):
         _check_norm_pairs("seq broadcast dynamic eps", (
             ("y", sy_seq.reshape(-1, 64), ry_seq.reshape(-1, 64)),
             ("dx", sdx_seq.reshape(-1, 64), rdx_seq.reshape(-1, 64)),
-            ("de", sde_seq, rde_seq)))
+            ("de", sde_seq.reshape(1, -1), rde_seq.reshape(1, -1))))
 
         def _sandwich_loss(a, pw, scale, e):
             mod = norms.RMSNorm(epsilon=e, with_scale=True)
