@@ -407,8 +407,9 @@ def gpu_mesh(mesh: Mesh | AbstractMesh, generation: str | GpuTarget) -> Abstract
     3915). It is the abstract mesh of the generation's compile-only devices with `mesh`'s axes (platform
     `gpu`, the generation's multiprocessors as cores, its device kind and capability), so a program traced
     on it and one traced on those devices key one abstract mesh; an attached GPU's is the same where its kind,
-    cores and capability are. A program traced on it lowers with `lowering_platforms=('cuda',)`: JAX resolves
-    a `gpu` platform it is not given through the backends this process has."""
+    cores and capability are. A program traced on it lowers for a CUDA platform (`lowering_platforms`, XLA's
+    `cuda` or Rime's `rime_cuda`, `dew._devices.cuda_lowering`): JAX resolves a `gpu` platform it is not given
+    through the backends this process has."""
     from jax.sharding import AbstractDevice, AbstractMesh
     # A generation's canonical GPU, or a target's own SKU (an attached GPU's facts, `gpu_target()`).
     target = generation if isinstance(generation, GpuTarget) else gpu_target(generation)

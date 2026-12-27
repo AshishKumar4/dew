@@ -127,6 +127,23 @@ def attention_forms(call) -> set[str]:
 
 @attending("reference")
 @pytest.mark.mesh(devices=8)
+def test_a_run_lowered_for_a_gpu_writes_its_step_as_its_pjrt_client_takes_it(tmp_path):
+    """A run lowered for an H100 on this host (`LowerFor`) with a path writes its step's program as JAX hands
+    it to its PJRT client, StableHLO bytecode (`Lowered.write`), which reads back as the very program its
+    lowering made: what an offline compiler compiles for the GPU (rime-pjrt's `steps`, row 20732)."""
+    from jax._src.interpreters import mlir
+    from jax._src.lib.mlir import ir
+
+    with pytest.raises(Lowered) as raised:
+        trained(lm(tmp_path, drawn=False), tmp_path, "lowered",
+                lowering=LowerFor("sm90", path=str(tmp_path / "programs")))
+    [(name, lowered)] = raised.value.programs
+    with mlir.make_ir_context():
+        read = ir.Module.parse((tmp_path / "programs" / f"{name}.mlirbc").read_bytes())
+        assert str(read) == str(lowered.compiler_ir("stablehlo"))
+
+
+@pytest.mark.mesh(devices=8)
 def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_load(tmp_path):
     """A run's numerics are reachable by name (ledger 2500, review row 2589): a recorded run whose
     `trainer.precision` is set to "accurate" (`RunConfig.override`) trains under `ACCURATE` through `dew
