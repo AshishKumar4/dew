@@ -82,14 +82,16 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
     variables, model, rest = placed(server.variables), server.model, step_rest(server)
     shapes = placed(serving_kernel.joined(server._resident, server._carried))
     with compiling_for(target, mesh):
-        formats, *_ = serving_kernel.resident_formats(
+        formats, chosen, _ = serving_kernel.resident_formats(
             model, variables, server.pad_id, server.rows.placement, 1, shapes,
             serving_kernel.state_shardings(
                 mesh, shapes, offloaded=any(map(on_host, jax.tree.leaves(shapes)))), None, *rest)
-        programs = serving_kernel.decode_programs(formats, None, options.compiler_options())
         size, held = serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)), server.sizes.whole
         (call,) = (server.programs.admitting_calls({size: [held]}) if admitting
                    else [server.programs.decoding_call(held)])
+        if chosen is not None and not admitting and call.placement == server.rows.placement:
+            return chosen.compiled
+        programs = serving_kernel.decode_programs(formats, None, options.compiler_options())
         compiled, _ = serving_kernel.settled_executable(programs[admitting].executable, (
             model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
             placed(call.admission), *rest))
