@@ -229,8 +229,10 @@ def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Va
         if np.shape(new) == own:
             continue
         # Each bank once, however many of its rows are read.
-        lying = {id(array): (array, its) for array, its, _ in _lying(new, own)}
-        if any(held_past(array, its) for array, its in lying.values()):
+        lying = {}
+        for array, its, index in _lying(new, own):
+            lying.setdefault((id(array), its), (array, set()))[1].add(index)
+        if any(held_past(array, its, rows=rows) for (_, its), (array, rows) in lying.items()):
             raise ValueError(f"a reloaded table of {list(np.shape(new))} holds values past its own rows "
                              f"{list(own)}, which a placement's padding holds zero")
     return variables
@@ -280,6 +282,14 @@ def _spread(arrays: Sequence[jax.Array]) -> bool:
     """Whether a program on the source devices alone cannot read all the operands."""
     return (len({read_by(leaf.sharding) for leaf in arrays if leaf.committed}) > 1
             or any(map(_outside, arrays)))
+
+
+def _selected(bank, index: tuple[int, ...], *, pooled: bool):
+    """Read together on the bank's mesh if it participates in full. A strict submesh
+    exchanges just the selected row, leaving other ranks out of both compile and execution."""
+    if pooled and not _outside(bank):
+        return leading_row(bank, index)
+    return _local_copy(bank, pooled, index)
 
 
 def _placed(new, old, borrowed: bool, *, reload: _Reload):
@@ -434,8 +444,7 @@ def _formed(leaf, held: list[jax.Array | np.ndarray], positions: dict[tuple[int,
         return makings[0]._replace(shape=(*makings[0].shape[:-1], offset), parts=tuple(sides))
     if isinstance(leaf, StoredRow):
         # Only the selected row crosses the pool, even when the source includes absent ranks.
-        leaf = (leading_row(leaf.bank, leaf.index) if reload.pooled and not _outside(leaf.bank) else
-                _local_copy(leaf.bank, reload.pooled, leaf.index))
+        leaf = _selected(leaf.bank, leaf.index, pooled=reload.pooled)
     if not isinstance(leaf, Stacked):
         held.append(leaf)
         return _Making(tuple(np.shape(held[-1])), parts=(_Part(len(held) - 1, 0, (0, 1), 0),))
@@ -454,7 +463,7 @@ def _formed(leaf, held: list[jax.Array | np.ndarray], positions: dict[tuple[int,
         if name in selected and len(selected[name]) < math.prod(bank.shape[:len(index)]):
             name = (*name, *index)
             if name not in positions:
-                bank = _local_copy(bank, reload.pooled, index)
+                bank = _selected(bank, index, pooled=reload.pooled)
             index = ()
         array = positions.setdefault(name, len(held))
         first = int(np.ravel_multi_index(index, np.shape(bank)[:len(index)])) if index else 0
