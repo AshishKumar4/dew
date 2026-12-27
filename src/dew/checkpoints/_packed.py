@@ -177,6 +177,7 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
     if not fields and not legacy:
         return tree
     kinds = {cls.__name__: cls for cls in RECORDS}
+    encoded = {record.type: kind for kind, record in RECORDS.items()}
     forms = {frozenset((*record.leaves, "form")): cls.__name__ for cls, record in RECORDS.items()}
     forms[frozenset(field.name for field in dataclasses.fields(CodedRows))] = CodedRows.__name__
 
@@ -195,14 +196,27 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
         return {(*prefix, *_names(path)): leaf.shape[-2]
                 for path, leaf in jax.tree_util.tree_leaves_with_path(params) if leaf.ndim >= 2}
 
-    def matrix(kind, fields, **static):
+    def descriptor(node):
+        if isinstance(node, Mapping):
+            return forms.get(frozenset(node)), {}
+        kind = encoded.get(type(node))
+        if kind is None:
+            return None, {}
+        return kind.__name__, {key: getattr(node, key) for key in RECORDS[kind].static}
+
+    def matrix(node, name, static):
+        if name is None or _packed(node):
+            return node
+        if name == CodedRows.__name__:
+            return CodedRows(**node) if isinstance(node, Mapping) else node
+        kind = kinds[name]
+        fields = node if isinstance(node, Mapping) else vars(node)
         return kind(**{key: fields[key] for key in RECORDS[kind].leaves}, **static)
 
     def width(node):
-        if isinstance(node, Mapping):
-            name = forms[frozenset(node)]
-            node = CodedRows(**node) if name == CodedRows.__name__ else matrix(kinds[name], node)
-        return node.shape[-1]
+        # Frozen peers may already be typed records from the collection read.
+        # Their output width is known even while input depth is unresolved.
+        return matrix(node, *descriptor(node)).shape[-1]
 
     def legacy_depth(path: tuple[str, ...], padded: int) -> int | None:
         from dew.state import VARIABLE_FIELDS
@@ -226,37 +240,30 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
     def visit(node, fields, path):
         if isinstance(fields, list):
             name, static = fields
-        elif legacy and QUANTIZATION in path and isinstance(node, Mapping) and frozenset(node) in forms:
-            name, static = forms[frozenset(node)], {}
-        elif _record(node):
-            # A frozen collection already read through its typed metadata.
-            name = next(cls.__name__ for cls, record in RECORDS.items() if isinstance(node, record.type))
-            static = {key: getattr(node, key) for key in RECORDS[kinds[name]].static}
-        elif isinstance(node, Mapping) and (legacy or fields):
-            return mapping(node, fields, path)
-        elif isinstance(node, list | tuple) and (legacy or fields):
-            return type(node)(visit(value, (fields or {}).get(str(i)), (*path, str(i)))
-                              for i, value in enumerate(node))
         else:
-            return node
-
-        if name == CodedRows.__name__:
-            return CodedRows(**node) if isinstance(node, Mapping) else node
-        if _packed(node):
-            return node
-        kind = kinds[name]
-        fields = node if isinstance(node, Mapping) else vars(node)
-        bank = matrix(kind, fields, **static)
+            inferred = _record(node) or (legacy and QUANTIZATION in path)
+            name, static = descriptor(node) if inferred else (None, {})
+            if name is None:
+                if isinstance(node, Mapping) and (legacy or fields):
+                    return mapping(node, fields, path)
+                if isinstance(node, list | tuple) and (legacy or fields):
+                    return type(node)(visit(value, (fields or {}).get(str(i)), (*path, str(i)))
+                                      for i, value in enumerate(node))
+                return node
+        bank = matrix(node, name, static)
+        if bank is node or isinstance(bank, CodedRows):
+            return bank
+        form = node["form"] if isinstance(node, Mapping) else node.form
         if legacy and isinstance(bank, NvFp4) and bank.depth is None:
             depth = legacy_depth(path, bank.shape[-2])
             if depth is None:
                 # A template-free read can keep all the planes without
                 # claiming the padded rows as logical inputs. A training
                 # restore binds these records against the real teacher.
-                return record_of(bank, fields["form"])
+                return record_of(bank, form)
             if depth != bank.shape[-2]:
                 bank = dataclasses.replace(bank, depth=depth)
-        record = record_of(bank, fields["form"])
+        record = record_of(bank, form)
         if records:
             return record
         return restored(bank, record) if isinstance(record.form, jax.Array | np.ndarray) else bank
