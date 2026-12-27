@@ -335,6 +335,19 @@ def test_a_published_ranking_keeps_its_step(tmp_path):
     weights = trained(tmp_path / "weights", Keep(latest=0, every=2, weights_only=True), train=ending(2),
                       checkpoint_every=2, best=NEAR)
     assert (weights.kept, weights.record(2).ranked_by) == ([(2, "state")], "near/loss")
+    # A result for an earlier step must leave the latest hold in place.
+    # Scoring an unranked step after reopening must release its hold.
+    with Checkpoints(str(tmp_path / "late"), keep=Keep(latest=0, every=1, weights_only=True)) as saves:
+        saves.save(1, dataclasses.replace(weights.state, step=jnp.int32(1)))
+        saves.save(2, weights.state, provisional=True)
+        saves.scored(1, {"loss": 0.5})
+        saves.scored(2, {"loss": 0.1}, [Ranking("loss", 0.1)])
+        saves.save(3, dataclasses.replace(weights.state, step=jnp.int32(3)), provisional=True)
+        saves.close()
+        saves.scored(3, {"loss": 0.4})
+        assert [(save.step, save.kind) for save in saves.kept()] == [
+            (1, "weights"), (2, "state"), (3, "weights")]
+        assert int(saves.restore(weights.state, 2)[0].step) == 2
 
 
 def test_a_reopened_run_keeps_every_winner_its_published_ranking_names(tmp_path):

@@ -16,7 +16,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import jax
+import orbax.checkpoint as ocp
 from etils import epath
+from orbax.checkpoint.checkpoint_managers import preservation_policy as preservation
 
 from dew._coordination import agreed
 from dew._files import write_atomically
@@ -91,22 +93,20 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
     held for the run's retention (`Checkpoints._ranked`), and the run's `control` as their evaluation left
     it (its stop rule's count), naming the committed save they score, written by
     process 0 once `step`'s save has landed, agreed by every process; then the run's retention decided
-    again with them (`_RankedSteps.roles`, over the steps Orbax last handed it) and the run cut to it, the
+    again with them (`_RankedSteps.plan`, over the steps Orbax retained) and the run cut to it, the
     step no longer held whole for them (`Checkpoints.save`'s `provisional`). With no
     `metrics`, the step's provisional hold alone ends, where it is held so."""
     from dew.checkpoints import _RankedSteps
 
-    if not metrics and checkpoints._provisional != step:
+    provisional = checkpoints._provisional == step
+    if not metrics and not provisional:
         return
-    checkpoints._open()
+    persistent = checkpoints._open()
     landed(checkpoints)
-    if step in checkpoints._lacking:
-        # A save last skipped for room holds no step to score, nor to hold whole for its scores.
-        checkpoints._provisional = None if checkpoints._provisional == step else checkpoints._provisional
-        return
-    if metrics:
+    skipped = step in checkpoints._lacking
+    if metrics and not skipped:
         if step not in checkpoints._committed:
-            checkpoints._cache_step(step, checkpoints._open())
+            checkpoints._cache_step(step, persistent)
         scores = dict(metrics)
         rules = checkpoints._ranked(rankings, scores)
         late = {"metrics": scores, "rankings": rules, "primary": next(iter(rules), None),
@@ -121,15 +121,19 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
 
         # Written before any process goes on, so each reads the step's record with them from here on.
         agreed("published scores", write)
-    checkpoints._provisional = None
-    # Its retention settled with its scores, whether or not the wait that made its save durable before they
-    # came cut the run to the plan its save left (row 16177: that plan, taken by the wait, held the step
-    # whole, and its optimizer and resume items stayed though no rule asked for them).
-    if checkpoints._planned is not None:
-        steps, context = checkpoints._planned
-        newest = max((checkpoint.step for checkpoint in steps), default=None)
-        roles = _RankedSteps(checkpoints).roles(steps, context)
-        checkpoints._plan = None if newest is None else (newest, roles)
+    if provisional:
+        checkpoints._provisional = None
+    if skipped:
+        return
+    # Orbax's callback included candidates it has since evicted. After a
+    # reopen, take the commit times from the same step metadata Orbax reads.
+    active = set(persistent.all_steps())
+    if checkpoints._planned is None:
+        stored = ocp.step.standard_name_format().find_all(checkpoints.directory)
+        checkpoints._planned = ([Retained(save.step, None, save.commit_timestamp) for save in stored
+                                 if save.step in active], preservation.PreservationContext())
+    candidates, context = checkpoints._planned
+    _RankedSteps(checkpoints).plan([save for save in candidates if save.step in active], context)
     checkpoints._metadata = None
     checkpoints.wait()
 
