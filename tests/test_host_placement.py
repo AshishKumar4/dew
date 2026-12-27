@@ -463,7 +463,7 @@ def test_a_pool_reads_its_own_shards_of_a_host_resident_bank(tmp_path):
         # The layer axis is whole in front of the spec the rules gave the
         # leaf, and the shard is smaller than the bank on at least one of the
         # parameter axes.
-        assert all(value["spec"].startswith("P(None") for value in banks.values())
+        assert all(value["axes"][:1] == [None] for value in banks.values())
         assert any(value["shard"] != value["shape"] for value in banks.values())
 
 

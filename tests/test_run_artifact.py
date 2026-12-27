@@ -88,6 +88,16 @@ WIDE = {'vocab_size': 16, 'emb_features': 16, 'num_layers': 2, 'num_heads': 2, '
 """A bf16 decoder, which a fit stores in fp32: a run saved wider than it decodes."""
 
 
+
+@pytest.fixture(scope="module")
+@attending("xla")
+def four_layers(tmp_path_factory) -> Path:
+    """A run of `WIDE` over four like layers fitted a step (`fitted`), saved once for every load of it here:
+    each reads it as saved, none writes it."""
+    directory = tmp_path_factory.mktemp("four-layers") / "run"
+    fitted(CausalTransformer(**{**WIDE, 'num_layers': 4}), directory)
+    return directory
+
 HELD_ALIKE_SEEDS = 8
 """The seeds of a load's copy against a task's over its host weights, logits from float64 (check 1)."""
 
@@ -158,7 +168,7 @@ def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tm
 
 @attending("xla")
 @pytest.mark.parametrize("saved", [None, "bfloat16"], ids=["saved wider", "saved as served"])
-def test_a_loads_weights_lie_as_the_layer_scan_its_run_or_its_caller_names_reads_them(saved, tmp_path):
+def test_a_loads_weights_lie_as_the_layer_scan_its_run_or_its_caller_names_reads_them(saved, four_layers):
     """A run of four like layers, held on the host in fp32 beside the bf16 its task serves, or in that alone.
     Its record pinning the layer scan or none, the load stacks its run, the one copy its calls read, unless
     the caller names separate calls: the pins were attached once the weights lay apart, and each step stacked
@@ -172,8 +182,7 @@ def test_a_loads_weights_lie_as_the_layer_scan_its_run_or_its_caller_names_reads
     from dew.inference.serving import Server
     from dew.inference.tasks import SavedRun
 
-    fitted(CausalTransformer(**{**WIDE, 'num_layers': 4}), tmp_path / 'run')
-    run = SavedRun.pinned(str(tmp_path / 'run'))
+    run = SavedRun.pinned(str(four_layers))
     pinning = dataclasses.replace(run, record={**run.record, "kernels": {"layer_scan": "scanned"}})
 
     def loaded(run: SavedRun) -> TextGeneration:
@@ -337,7 +346,7 @@ def test_a_load_stacks_no_more_layers_in_a_run_than_its_model_bounds(saved, tmp_
 
 @attending("xla")
 @pytest.mark.parametrize("saved", [None, "bfloat16"], ids=["saved wider", "saved as served"])
-def test_a_load_held_stacked_draws_through_another_model_as_its_layers_do_apart(saved, tmp_path):
+def test_a_load_held_stacked_draws_through_another_model_as_its_layers_do_apart(saved, four_layers):
     """A run of four like layers whose record pins the layer scan, so its load stacks them as one run, then
     held over a decoder of other runs: one that loops the middle two, and one whose layers attend a window
     and whole in turn. Each draws what it draws with its layers apart: the load's copy was cut to the runs
@@ -349,8 +358,7 @@ def test_a_load_held_stacked_draws_through_another_model_as_its_layers_do_apart(
     from dew.inference import TextGeneration
     from dew.inference.tasks import SavedRun
 
-    fitted(CausalTransformer(**{**WIDE, 'num_layers': 4}), tmp_path / 'run')
-    run = SavedRun.pinned(str(tmp_path / 'run'))
+    run = SavedRun.pinned(str(four_layers))
     run = dataclasses.replace(run, record={**run.record, "kernels": {"layer_scan": "scanned"}})
     task = run.formed(lambda: TextGeneration.from_saved(run, ema=False, param_dtype=saved))
     assert "stages" in task.placed["params"]

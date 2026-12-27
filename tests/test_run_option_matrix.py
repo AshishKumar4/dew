@@ -142,48 +142,37 @@ def test_a_kinds_run_handed_a_step_compiled_ahead_for_other_devices_refuses_it(k
 
 @attending("xla")
 @pytest.mark.parametrize("kind", ["jepa"])
-def test_a_kinds_run_moved_whole_resumes_where_it_lies(kind, tmp_path):
-    """A run's directory moved whole, under another name, resumes there from its record (`dew train
-    moved/run.json`), nothing written where its record names (row 15382: the run started afresh in the
-    directory its record named, its first one gone)."""
+def test_a_kinds_one_step_run_moved_forked_or_left_its_step_trains_where_its_record_says(kind, tmp_path):
+    """One kind's run of one step, trained once, and copies of it made before any of them trains on, each its
+    own record's:
+
+    - Moved whole, under another name, it resumes there from its record (`dew train moved/run.json`), nothing
+      written where its record names (row 15382: the run started afresh in the directory its record named).
+    - Found where it was moved (`RunConfig.found`) and forked under another name, it trains in that name's
+      directory under its root, the found run's left as it was (the review of row 15382: the found directory
+      followed the record into the renamed run, which resumed there).
+    - Where it lies, its launch handing it a step compiled ahead, it resumes from its saved record once that
+      file is gone, compiling its own step: the record of a run holding one (`RunConfig.save`) names none (row
+      15386: a checkpoint copied alone, or its scratch disk cleaned, kept `dew train run.json` from
+      continuing the run)."""
     from dew._cli.main import main
 
     run = trained(kind, tmp_path, "first", **{"trainer.steps": 1})
-    moved = tmp_path / "elsewhere" / "copied"
-    moved.parent.mkdir()
+    moved, found_at, kept = (tmp_path / "elsewhere" / name for name in ("copied", "found", "kept"))
+    for copy in (found_at, kept):
+        shutil.copytree(run, copy)
     shutil.move(run, moved)
     record = json.loads((moved / "run.json").read_text())
     record["fields"]["trainer"]["steps"] = 2
     (moved / "run.json").write_text(json.dumps(record))
     assert main(["train", str(moved / "run.json")]) == 0
     assert saved(moved)[-1] == 2 and not run.exists()
+    shutil.copytree(kept, run)
 
-
-@attending("xla")
-@pytest.mark.parametrize("kind", ["jepa"])
-def test_a_fork_of_a_run_found_where_it_was_moved_trains_under_its_own_name(kind, tmp_path):
-    """A run found where it was moved whole (`dew train moved/run.json`, `RunConfig.found`), forked under
-    another name, trains in that name's directory under its root, the found run's left as it was (the review
-    of row 15382: the found directory followed the record into the renamed run, which resumed there)."""
-    run = trained(kind, tmp_path, "first", **{"trainer.steps": 1})
-    moved = tmp_path / "elsewhere" / "copied"
-    moved.parent.mkdir()
-    shutil.move(run, moved)
-    found = RunConfig.load(str(moved / "run.json")).found(str(moved))
+    found = RunConfig.load(str(found_at / "run.json")).found(str(found_at))
     found.override({"trainer.name": "fork"}).run()
-    assert saved(tmp_path / "runs" / "fork") == [1] and saved(moved) == [1]
+    assert saved(tmp_path / "runs" / "fork") == [1] and saved(found_at) == [1]
 
-
-@attending("xla")
-@pytest.mark.parametrize("kind", ["jepa"])
-def test_a_kinds_run_resumes_from_its_record_with_its_step_compiled_ahead_gone(kind, tmp_path):
-    """A run whose launch handed it a step compiled ahead resumes from its saved record once that file is
-    gone, compiling its own step: the record of a run holding one (`RunConfig.save`) names none (row 15386:
-    a checkpoint copied alone, or its scratch disk cleaned, kept `dew train run.json` from continuing the
-    run)."""
-    from dew._cli.main import main
-
-    run = trained(kind, tmp_path, "kept", **{"trainer.steps": 1})
     resumed = RunConfig.load(str(run))
     gone = str(tmp_path / "gone.dew-aot")
     handed = dataclasses.replace(resumed, trainer=dataclasses.replace(resumed.trainer, ahead=gone, steps=2))

@@ -17,7 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from flax import linen as nn
-from process_support import serve_mode, worker_parser
+from process_support import placement_axes, serve_mode, worker_parser
 
 from dew.training import TrainerAdvanced
 
@@ -70,7 +70,7 @@ def report(tree) -> dict:
     leaves, _ = jax.tree_util.tree_flatten_with_path(tree)
     return {jax.tree_util.keystr(path): {
         "kind": str(leaf.sharding.memory_kind),
-        "spec": str(leaf.sharding.spec),
+        "axes": placement_axes(leaf.sharding),
         "shape": list(leaf.shape),
         "shard": list(leaf.sharding.shard_shape(leaf.shape)),
         "addressable": len(leaf.addressable_shards),
