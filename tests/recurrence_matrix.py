@@ -13,7 +13,7 @@ mamba_ssm's for the rated scan, `FORM_RELEASES`), live in
 the GPU tier's reference interpreters (`DEW_FLA_PYTHON`'s, `DEW_MAMBA_PYTHON`'s), else the recurrence a token
 at a time. Dew's own chunk math is no cell's reference: a cell's distance from it is reported beside the
 verdict, with the forms the call took. What a kernel serves is the route's own: the step traced under the
-cell's generation, its selectors deciding (`recurrence_chunk.port_kernel`, `scan_kernel`), a named kernel
+cell's generation, its selectors deciding (`recurrence_chunk.GATED_DELTA`, `scan_kernel`), a named kernel
 insisting on the call and refusing what it does not take (`KernelRefused`).
 """
 

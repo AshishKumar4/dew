@@ -94,12 +94,8 @@ def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
     `planning_target` are kept from the recordings around it (`_facts.answering`): a value held around an ask
     (a verdict, `verdict`) holds where its caller takes it, outside any planner."""
     planning = _Planning(target_sm)
-    with _facts.answering(planning_target):
-        token = _PLANNING.set(planning)
-        try:
-            yield planning.verdicts
-        finally:
-            _PLANNING.reset(token)
+    with _facts.answering(planning_target), scoped(_PLANNING, planning):
+        yield planning.verdicts
 
 
 def declined(target_sm: str, launch: Callable, *operands) -> str | None:

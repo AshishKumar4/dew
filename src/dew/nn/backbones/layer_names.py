@@ -292,6 +292,16 @@ def deferred(leaf) -> bool:
     return isinstance(leaf, (StoredRow, Deferred))
 
 
+def built_or_deferred(build: Callable[..., jax.Array], kernel, *leaves) -> jax.Array | Deferred:
+    """`build(kernel, *leaves)`, or, where any of them is read as an export writes it (`deferred`), the
+    `kernel`-shaped leaf `build` makes of their host reads as the export writes it (`Deferred`)."""
+    given = (kernel, *leaves)
+    if not any(map(deferred, given)):
+        return build(*given)
+    return Deferred(kernel.shape, kernel.dtype,
+                    lambda: build(*(jnp.asarray(np.asarray(leaf)) for leaf in given)))
+
+
 def materialized(tree):
     """`tree` with each row read as it is read (`StoredRow`) read where its bank lies, a host bank's on the
     host and a device bank's on its devices: what a store holds of the rows no run stacked again (a layer a

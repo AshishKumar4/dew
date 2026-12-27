@@ -48,6 +48,7 @@ from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew import _cache, _environment, _facts
 from dew._devices import on_cuda
+from dew._records import scoped
 from dew.mesh import explicit_placement, kept_axes, mesh_axes
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import (
@@ -1566,12 +1567,8 @@ def rounding_alone():
         return
     from jax.experimental.xla_metadata import set_xla_metadata
 
-    held = _MARKING.set(True)
-    try:
-        with set_xla_metadata(**{name: True}):
-            yield
-    finally:
-        _MARKING.reset(held)
+    with scoped(_MARKING, value=True), set_xla_metadata(**{name: True}):
+        yield
 
 
 @contextlib.contextmanager
@@ -1586,12 +1583,9 @@ def rounding_as_compiled():
         return
     from jax.experimental.xla_metadata import set_xla_metadata
 
-    held = _MARKING.set(False)
-    try:
-        with set_xla_metadata(**{name: None}):  # a None value lifts the mark for the block
-            yield
-    finally:
-        _MARKING.reset(held)
+    # A None value lifts the mark for the block.
+    with scoped(_MARKING, value=False), set_xla_metadata(**{name: None}):
+        yield
 
 
 @_protected

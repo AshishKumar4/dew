@@ -27,6 +27,7 @@ from dew._coordination import (
     publish_failure,
     spans_part_of_pool,
 )
+from dew._records import scoped
 
 GATHER_BYTES = 256 * 2 ** 20
 """The bytes of global leaves `collective_host` gathers in one computation.
@@ -213,18 +214,15 @@ def reading_home(phase: str, *, writes: bool = True) -> Iterator[None]:
 
     A process that fails inside the scope publishes its failure (`publish_failure`), which ends the
     pool within `FAILURE_GRACE_SECONDS`: the others may be waiting on it in a read it will not join."""
-    token, writing = _READS_HOME.set(phase), _WRITES_WEIGHTS.set(writes)
-    try:
-        yield
-    except BaseException as failure:
-        # One a round carried already ends every process that took it there: published again, it would
-        # end a pool whose processes all caught it (train 1399's review).
-        if jax.process_count() > 1 and not _heard(failure):
-            publish_failure(failure, f"phase {phase}")
-        raise
-    finally:
-        _READS_HOME.reset(token)
-        _WRITES_WEIGHTS.reset(writing)
+    with scoped(_READS_HOME, phase), scoped(_WRITES_WEIGHTS, writes):
+        try:
+            yield
+        except BaseException as failure:
+            # One a round carried already ends every process that took it there: published again, it would
+            # end a pool whose processes all caught it.
+            if jax.process_count() > 1 and not _heard(failure):
+                publish_failure(failure, f"phase {phase}")
+            raise
 
 
 def writes_weights() -> bool:

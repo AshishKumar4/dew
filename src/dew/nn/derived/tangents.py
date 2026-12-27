@@ -19,6 +19,7 @@ from jax._src import ad_util, core
 from jax.extend import core as jcore
 
 from dew import _cache
+from dew._records import scoped
 from dew.nn.derived import _generated
 
 
@@ -200,11 +201,8 @@ _OVERRIDES: contextvars.ContextVar[Overrides | None] = contextvars.ContextVar(
 def overridden(tables: Mapping[str, _generated.Forms]) -> Iterator[None]:
     """`tables` in place of the generated module's (`tangent`), beside any already standing in."""
     held = _OVERRIDES.get()
-    token = _OVERRIDES.set(Overrides({**(held.tables if held is not None else {}), **tables}))
-    try:
+    with scoped(_OVERRIDES, Overrides({**(held.tables if held is not None else {}), **tables})):
         yield
-    finally:
-        _OVERRIDES.reset(token)
 
 
 def stand_in(tables: Mapping[str, _generated.Forms]) -> None:
@@ -228,11 +226,8 @@ def stood_read() -> Iterator[set[str]]:
     not empty, and the same under any forms standing in where it is (generation's gates, `generate.in_range`,
     hold such a value for every candidate)."""
     read: set[str] = set()
-    token = _STOOD_READ.set(read)
-    try:
+    with scoped(_STOOD_READ, read):
         yield read
-    finally:
-        _STOOD_READ.reset(token)
 
 
 def _forms(name: str) -> _generated.Forms:

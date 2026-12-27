@@ -36,7 +36,7 @@ from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
 from dew import _keys, _sources
-from dew._records import JSON
+from dew._records import JSON, scoped
 from dew._rime import facts as _rime_facts
 
 _RIME_VALUE_TYPES, _NK = _rime_facts.VALUE_TYPES, _rime.NODE_KINDS
@@ -735,21 +735,15 @@ def config_key(
 ) -> str:
     """Domain-separated portable canonical config key (`rime-canon::ConfigKey`), refusing graphs
     with non-portable unordered cyclic ties."""
-    token = _INSTALLED.set(installed)
-    try:
+    with scoped(_INSTALLED, installed):
         return _walk(known, unordered=True).config_key(domain, value, at, _EMPTY_ENTRY)
-    finally:
-        _INSTALLED.reset(token)
 
 
 def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *,
                       installed: bool = False) -> tuple[str, dict[str, int]]:
     """`value`'s versioned digest and the statistics of its canonicalization (`rime.StatedWalk`)."""
-    token = _INSTALLED.set(installed)
-    try:
+    with scoped(_INSTALLED, installed):
         return _walk(known).digest(value, at, _EMPTY_ENTRY)
-    finally:
-        _INSTALLED.reset(token)
 
 
 def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
@@ -763,12 +757,8 @@ def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed
     program closing over a model's weights, which naming it would read whole); with `here`, a device of this
     process's is stated by its place among them, so each process of a run states alike what it does on its
     own devices."""
-    tokens = _OWN.set(own), _HERE.set(here)
-    try:
+    with scoped(_OWN, own), scoped(_HERE, here):
         digest, _ = stated_with_stats(value, at, known, installed=installed)
-    finally:
-        _OWN.reset(tokens[0])
-        _HERE.reset(tokens[1])
     return digest
 
 
