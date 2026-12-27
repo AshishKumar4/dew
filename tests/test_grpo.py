@@ -798,14 +798,18 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     assert float(grpo_loss(scheduled, params, None, expired, updates=4)) == float(alone)
     from jax.experimental import checkify
 
-    def after_decay(at):
-        return grpo_loss(scheduled, params, None, expired, updates=at)
+    def after_decay(variables, at):
+        return grpo_loss(scheduled, variables, None, expired, updates=at)
 
-    np.testing.assert_array_equal(jax.jit(after_decay)(jnp.asarray(4)),
-                                  jax.jit(lambda: grpo_loss(plain, params, None, distilled, updates=4))())
+    staged = jax.jit(jax.value_and_grad(after_decay))
+    invalid, gradients = staged(params, jnp.asarray(3))
+    assert not np.isfinite(invalid)
+    assert any(not np.isfinite(leaf).all() for leaf in jax.tree.leaves(gradients))
+    expected = jax.jit(jax.value_and_grad(lambda p: grpo_loss(plain, p, None, distilled, updates=4)))
+    jax.tree.map(np.testing.assert_array_equal, staged(params, jnp.asarray(4)), expected(params))
     checked = jax.jit(checkify.checkify(after_decay))
     for at in (3, 4):
-        error, _ = checked(jnp.asarray(at))
+        error, _ = checked(params, jnp.asarray(at))
         assert (error.get() is None) == (at == 4)
 
     # The source columns are valid. Only the compiled transform removes
