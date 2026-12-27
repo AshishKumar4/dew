@@ -70,10 +70,28 @@ def test_a_packed_layers_columns_read_apart_are_its_calls_columns(form, spans):
     np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
     counted = [hlo_flops(fn.lower(variables, rows).compile()).hardware for fn in (apart, whole)]
     assert counted[0] < counted[1], counted
+    if form == "nvfp4 a scale a column":
+        # Slicing the words and their column scales must run where the
+        # product runs, including a projection offloaded with its bias.
+        pinned = rows.sharding.with_memory_kind("pinned_host")
+        hosted = jax.tree.map(lambda leaf: jax.device_put(leaf, pinned), variables)
+        np.testing.assert_array_equal(apart(hosted, rows), want)
 
 
 ON_BLOCKS = ((0, 128), (256, 384))
 """Spans on every recipe's blocks along the width: 128-column weight blocks, 32 and 16 cotangent blocks."""
+
+
+def test_fetching_a_host_bias_keeps_the_resident_kernel_eligible_for_its_compute_copy():
+    from dew.training.narrow import program_reads
+
+    layer = Dense(16, dtype=jnp.bfloat16)
+    rows = jnp.ones((3, 32), jnp.bfloat16)
+    pinned = rows.sharding.with_memory_kind("pinned_host")
+    tree = {"params": {"kernel": jnp.ones((32, 16)), "bias": jax.device_put(np.ones(16, np.float32), pinned)}}
+    reads = program_reads(jax.make_jaxpr(layer.apply)(tree, rows), tree, ("params",))
+    assert ("kernel",) in reads.once
+    np.testing.assert_array_equal(jax.jit(layer.apply)(tree, rows), np.full((3, 16), 33, np.float32))
 
 
 def _recipe_call(recipe: str, scaling: str = "current"):

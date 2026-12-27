@@ -1327,11 +1327,11 @@ def test_a_packed_output_projection_keeps_its_columns_on_a_mesh_that_does_not_di
     from dew.interop.drawn import held_tables
     from dew.objectives.lm import LMObjective
 
-    loaded = Pretrained.load(_w4a16_qwen3(tmp_path / "source", untied=0.01),
+    loaded = Pretrained.load(_w4a16_qwen3(tmp_path / "source", untied=0.01, activations=True),
                              dtype="bfloat16", packed_weights=True)
     objective = LMObjective(loaded.model, 7, variables=loaded.variables, ema_decay=None)
     mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
-    layout = dataclasses.replace(DEVICE, host_parameters=("quantization/lm_head/kernel",), stage_local=False)
+    layout = dataclasses.replace(DEVICE, host_parameters=("quantization/lm_head",), stage_local=False)
     state, _, _ = Trainer(objective, optax.sgd(0.01), key=3, mesh=mesh,
                           advanced=TrainerAdvanced(layout=layout)).place()
     packed = state.variables["quantization"]["lm_head"]["kernel"]
@@ -1341,6 +1341,20 @@ def test_a_packed_output_projection_keeps_its_columns_on_a_mesh_that_does_not_di
     ids = jnp.arange(7, dtype=jnp.int32)[None]
     apply = jax.jit(loaded.model.apply)
     np.testing.assert_array_equal(apply(trimmed, ids), apply(loaded.variables, ids))
+
+    # The ordinary untied head reads its entire matrix just as the
+    # packed one does. Its output columns aren't indexed table rows.
+    from dew.interop.drawn import initialized
+
+    decoder = models.build("causal_transformer", vocab_size=129, emb_features=16, num_heads=2,
+                           num_layers=1, mlp_features=32, max_seq_len=8, tie_embeddings=False,
+                           dtype="float32")
+    variables = initialized(decoder, jax.random.key(0))
+    dense = dataclasses.replace(layout, host_parameters=("params/lm_head/kernel",))
+    hosted = jax.device_put(variables, dense.offloaded(mesh, variables))
+    assert hosted["params"]["lm_head"]["kernel"].sharding.memory_kind == "pinned_host"
+    scores = jax.jit(decoder.apply)
+    np.testing.assert_array_equal(scores(hosted, ids), scores(variables, ids))
 
 
 def test_a_distillations_shared_frozen_table_kept_on_the_host_is_one_copy_both_models_read():

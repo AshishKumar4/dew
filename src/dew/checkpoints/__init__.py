@@ -92,7 +92,7 @@ from dew.checkpoints._legacy import (
     migrated_fields,
     migration,
 )
-from dew.checkpoints._packed import _stored, _stored_template, _unstored, typed_tree
+from dew.checkpoints._packed import _stored, _stored_template, _unstored, check_packed, typed_tree
 from dew.checkpoints._payloads import (
     _NEEDS,
     MODEL,
@@ -577,7 +577,7 @@ def _filled(template, restored: dict, step: int):
     window disagrees with the directory it came from, since both are part of
     the resume contract.
     """
-    if template is None or isinstance(template, Mapping):
+    if isinstance(template, Mapping):
         return restored
     if int(restored["step"]) != step:
         raise ValueError("checkpoint directory and serialized attempted step disagree")
@@ -1671,6 +1671,7 @@ class Checkpoints:
                     _refuse_lacking(_paths(template) - _paths(kept), f"{path} ({name})")
                     stored, template = narrowed(stored, template), kept
                 if template is not None:
+                    check_packed(template, custom, root=(*owner, name))
                     with HeldRows.read().under((name,)).reading():
                         _refuse_reshaped(template, stored, f"{path} ({name})")
                     # Read into the template's containers: a sown collection's tuples (Flax's `sow`), which
@@ -2123,6 +2124,7 @@ class Checkpoints:
         held = metadata['rollout']
         typed = {key: value for key, value in template.items() if key in held}
         wanted = _stored_template({'rollout': typed}, metadata)
+        check_packed(wanted, snapshot.custom_metadata or {})
         _refuse_reshaped(wanted, metadata, self._local_source(step) if from_local else self.directory)
         restored = self._restored(step, wanted, jax.tree.map(lambda want: _read(want, want.dtype), wanted),
                                   local=from_local)
@@ -2206,11 +2208,10 @@ class Checkpoints:
             restored = migrated_fields(restored, legacy, _fields_of(placed, restored))
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
-        if typed is not None:
-            named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
-            restored = _unstored(restored, {name: named[name] for name in restored})
-        else:
-            restored = typed_tree(restored, snapshot.custom_metadata or {})
+        if typed is None:
+            return typed_tree(restored, snapshot.custom_metadata or {}), saved
+        named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
+        restored = _unstored(restored, {name: named[name] for name in restored})
         if scalar_clock:
             low = restored["consumed"].astype(jnp.uint32)
             restored["consumed"] = jnp.stack((low, jnp.zeros_like(low)))
@@ -2242,6 +2243,7 @@ class Checkpoints:
             self._check_placement(step, state_tree, snapshot, recovery)
         # The extra leading axis of a byte-plane stack belongs to the encoding.
         # Compare model rows before replacing the requests with their storage form.
+        check_packed(state_tree, snapshot.custom_metadata or {})
         _refuse_reshaped(state_tree, logical, where)
         state_tree, targets, p_plan = _plane_templates(
             state_tree, deltas, p_path, p_deltas, p_node)

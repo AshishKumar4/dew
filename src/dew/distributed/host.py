@@ -7,6 +7,7 @@ cross-host device_put between different device sets (dispatch.py:488-516).
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 from collections import defaultdict
@@ -24,8 +25,10 @@ from jax.tree_util import KeyPath
 from dew.batch import FROZEN, PathFilter, Variables, freeze
 from dew.distributed.pages import evict
 from dew.distributed.placement import Layout, Placement
+from dew.mesh import LogicalAxes
 from dew.nn.kernels.options import program
 from dew.nn.programs import on_host
+from dew.nn.sharding import Suffix, boxed, current_boxes
 
 
 def companion_mesh(accelerator: Mesh, devices=None) -> Mesh:
@@ -255,6 +258,8 @@ class HostPlacement:
     mesh: Mesh | None = None
     layout: Layout | None = None
     shardings: Variables | None = None
+    axes: Callable[[Variables], Mapping[Suffix, LogicalAxes]] | None = None
+    """Logical axes of the tree as placed, including a projection of its packed planes."""
 
     def projected(self, project: Callable[[Variables], Variables]) -> HostPlacement:
         """This placement of the tree `project` makes of the one it was resolved over (a run's model part,
@@ -306,8 +311,10 @@ class HostPlacement:
                     else leaf)
 
         shapes = jax.tree_util.tree_map_with_path(shaped, tree)
-        shardings = layout.shardings(mesh, shapes)
-        layout.check(shapes, shardings, mesh)
+        axes = self.axes(shapes) if self.axes is not None else None
+        with boxed({**current_boxes(), **axes}) if axes else contextlib.nullcontext():
+            shardings = layout.shardings(mesh, shapes)
+            layout.check(shapes, shardings, mesh)
         return shardings
 
 
