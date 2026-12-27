@@ -222,10 +222,9 @@ def has_dynamic_capture(target) -> bool:
         elif isinstance(cur, dict):
             stack.extend(cur.values())
         elif dataclasses.is_dataclass(cur):
-            for field in dataclasses.fields(cur):
-                stack.append(getattr(cur, field.name))
+            stack.extend(getattr(cur, field.name) for field in dataclasses.fields(cur))
         elif (callable(cur) and not isinstance(cur, types.BuiltinFunctionType)
-              and any("__dict__" in base.__dict__ for base in type(cur).__mro__)):
+              and any("__dict__" in base.__dict__ for base in inspect.getmro(type(cur)))):
             stack.extend(vars(cur).values())
     return False
 

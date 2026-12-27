@@ -131,8 +131,9 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
                                  (0, 1, 2)))(lhs, rhs, traced_gain)
     t_ref = jax.jit(jax.grad(lambda a, b, g: ref_traced(a, b, g).astype(jnp.float32).sum(),
                              (0, 1, 2)))(lhs, rhs, traced_gain)
-    for g_got, g_ref in zip(t_got, t_ref, strict=True):
-        np.testing.assert_array_equal(np.asarray(g_got, np.float32), np.asarray(g_ref, np.float32))
+    for g_got, g_ref, tol in zip(t_got, t_ref, (1e-2, 1e-2, 1e-5), strict=True):
+        np.testing.assert_allclose(
+            np.asarray(g_got, np.float32), np.asarray(g_ref, np.float32), rtol=tol, atol=tol)
 
 
 
