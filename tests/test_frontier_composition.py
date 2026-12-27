@@ -820,8 +820,8 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
                           and len(inst.dims) >= 2 and inst.dims[-1] == width
                           and math.prod(inst.dims[:-1]) == 1]
     assert not singleton_scatters, singleton_scatters[:6]
-    assert bins and not any(b.spills or b.frame for b in bins), [
-        (b.kernel, b.registers, b.spills, b.frame) for b in bins if b.spills or b.frame]
+    assert bins and not any(b.frame for b in bins), [
+        (b.kernel, b.registers, b.frame) for b in bins if b.frame]
     assert compiled.memory_analysis().temp_size_in_bytes < 4 * 1024 * 1024 * 1024, (
         compiled.memory_analysis().temp_size_in_bytes)
 

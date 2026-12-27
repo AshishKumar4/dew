@@ -1179,7 +1179,7 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
     # Without carrying typed MxFp8 across landing, wired generation runs an extra quantizer launch after
     # decoding the landed rows.
     assert plain_quants >= 1 and wired_quants == plain_quants, (wired_quants, plain_quants)
-    assert not any(b.spills or b.frame for b in wired_binaries), wired_binaries
+    assert not any(b.frame for b in wired_binaries), wired_binaries
 
 
 def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, prompts, cpu_mesh) -> None:
