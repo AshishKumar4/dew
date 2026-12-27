@@ -360,13 +360,7 @@ def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
     explicit = options or {}
     values = {**embedded, **explicit}
     ambient = kernel_options.effective_compiler_options(gpu=target_devices(lowered) is not None)
-    if not ambient:
-        return values
-    ambient_applied = {
-        key: value for key, value in ambient.items()
-        if key in (kernel_options.DISABLED_PASSES, kernel_options.BACKEND_OPTIONS) or key not in explicit
-    }
-    return kernel_options.merged(values, ambient_applied)
+    return kernel_options.merged(values, ambient, explicit) if ambient else values
 
 
 def option_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None) -> str:
