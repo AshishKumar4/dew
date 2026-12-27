@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -69,16 +68,8 @@ def cpus(level: Path) -> int | None:
 
 
 def allowed_cpus() -> int:
-    """The CPUs the operating system lets this process run on: its affinity where the OS keeps one
-    (`os.process_cpu_count` from Python 3.13, `sched_getaffinity` on Linux before it), else every CPU the
-    machine has (macOS and Windows on Python 3.12)."""
-    if sys.version_info >= (3, 13):
-        counted = os.process_cpu_count()
-    elif sys.platform.startswith("linux"):
-        counted = len(os.sched_getaffinity(0))
-    else:
-        counted = os.cpu_count()
-    return max(1, counted or 1)
+    """The CPUs the operating system lets this process run on, its affinity."""
+    return len(os.sched_getaffinity(0))
 
 
 def usable_cpus(group: Path | None = None, root: Path = ROOT, *, allowed: int | None = None) -> int:

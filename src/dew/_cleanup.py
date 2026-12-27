@@ -71,21 +71,13 @@ class Leader(Protocol):
     def wait(self, timeout: float | None = None) -> int: ...
 
 
-UNREAPED = sys.platform != "darwin" or sys.version_info >= (3, 13)
-"""Whether Python reads a child's exit without reaping it (`os.waitid`), which it does not on macOS
-before Python 3.13."""
-
-
 def exit_code(process: Leader) -> int | None:
     """The code `process` exited with, as Popen reports it (-N for death by signal N), or None while
     it runs, read without reaping it: a leader not yet reaped keeps its pid, and so its group's id,
-    from every other process until `end_group` reaps it. Where Python cannot (`UNREAPED`), or another
-    process is the leader's parent (a fork server's child, `adopt`), the read reaps it, after which its
-    group is no longer signalled."""
+    from every other process until `end_group` reaps it. Where another process is the leader's parent (a
+    fork server's child, `adopt`), the read reaps it, after which its group is no longer signalled."""
     if process.returncode is not None:
         return process.returncode
-    if not UNREAPED:
-        return process.poll()
     try:
         exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     except ChildProcessError:

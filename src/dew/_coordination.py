@@ -810,8 +810,7 @@ def stop_at_exit(thread: threading.Thread, stop: Callable[[], None], *,
 _WORKING: dict[Callable[[], None], threading.Thread] = {}
 """What waits for each thread whose work the program's end waits for (`begun_behind`), beside the thread, in
 the order begun."""
-if hasattr(os, "register_at_fork"):  # processes fork on POSIX alone; a child has none of its parent's threads
-    os.register_at_fork(after_in_child=_WORKING.clear)
+os.register_at_fork(after_in_child=_WORKING.clear)  # A child has none of its parent's threads.
 
 
 def _wait_for_work() -> None:
@@ -875,8 +874,7 @@ def _begin_anew() -> None:
     _BEGINNING = threading.Lock()
 
 
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_begin_anew)
+os.register_at_fork(after_in_child=_begin_anew)
 
 
 def work_finished() -> None:
