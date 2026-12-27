@@ -27,7 +27,6 @@ from dew.algebra.forms import Refused
 from dew.nn.kernels import setting
 from dew.telemetry import derivations
 
-
 CARRIED = "carried"
 """The carried split's rule set, Rust `rime-algebra`'s (`carry_rulesets`), its steps' (`split`)."""
 

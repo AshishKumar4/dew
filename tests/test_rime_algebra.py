@@ -25,7 +25,6 @@ from dew.algebra import extract, linear_scan
 from dew.nn import activations
 from dew.nn.kernels import setting
 
-
 TERMS = ["identities", "contracted", "linear", "joined", "summed"]
 """The term rule sets a region's job here runs: Rime's that no dev-time tool alone takes."""
 
