@@ -2066,12 +2066,11 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
 @NATIVE_RIME
 def test_explicit_row_sharded_summed_paired_and_mapped_sides():
     """Explicit 2-device row-sharded GEMMs preserve transposed `SUMMED` output specs and carry `paired`
-    matrices onto Rime, vmapped rank-1 bias and `depth_blocks(32)` sides preserve rank/group expansion, and
-    planner-derived decode pricing transitions cleanly between weight-only and `rime_read`."""
+    matrices onto Rime. Vmapped rank-1 bias and `depth_blocks(32)` sides preserve rank/group expansion."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
 
-    from dew.nn.kernels import axes, fused_gemm, gemm, gemm_route, generation
+    from dew.nn.kernels import axes, fused_gemm, gemm, generation
     from dew.nn.kernels._gemm.hooks import ColumnLocal, StatedEpilogue
     from dew.nn.kernels.hooks import Hook, Side
 
@@ -2120,10 +2119,6 @@ def test_explicit_row_sharded_summed_paired_and_mapped_sides():
         got_s = jax.vmap(lambda a, b, sc: gemm.gemm(
             a, b, prologue=Hook(pro_blk, (Side(sc, (None, axes.depth_blocks(32))),)),
             out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(bx, bw, b_scale)
-        assert gemm_route.weight_only_preferred(24, 128, 256, 4, scale_mode="nvfp4_w", weight_bits=4.5)
-        assert not gemm_route.weight_only_preferred(256, 128, 256, 4, scale_mode="nvfp4_w", weight_bits=4.5)
-        assert gemm_route.weight_only_preferred(24, 128, 256, 4, scale_mode="mxfp8_w", weight_bits=8.25)
-        assert not gemm_route.weight_only_preferred(256, 128, 256, 4, scale_mode="mxfp8_w", weight_bits=8.25)
     want_b = jnp.einsum("bmk,bkn->bmn", bx.astype(jnp.float32), bw.astype(jnp.float32)) + bias_1d[:, None, :]
     want_s = jnp.einsum("bmk,bkn->bmn",
                         bx.astype(jnp.float32) * jnp.repeat(b_scale, 32, axis=-1),

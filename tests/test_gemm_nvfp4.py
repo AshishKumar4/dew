@@ -541,10 +541,7 @@ def _routed_on_an_h100(rows: int, matrix: formats.NvFp4, sizes, mesh: AbstractMe
 
 @pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "xla")])
 def test_an_nvfp4_banks_route_reads_the_rows_each_of_its_experts_multiplies(each, kernel):
-    """An expert bank's product on an H100 is sized by the rows one of its matrices multiplies
-    (`gemm.PackedCase.cell`), as its receipts timed one matrix: at 64 rows a matrix, their largest decode, it
-    decodes each stage in place, and past them the bank. Sized by the call's rows, a served block of 4096
-    routed rows over 128 experts, 32 a matrix, wrote every layer's bank out in bfloat16 each step."""
+    """Hopper decode reads the bank in place. Prefill can instead amortize one BF16 decode."""
     experts = 4
     bank, _ = nvfp4_bank(3, experts, 512, 128)
     whole = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,))
@@ -567,7 +564,8 @@ def _looped_temporaries(layers: int) -> int:
 
     shapes = (jax.ShapeDtypeStruct((256 * experts, width), jnp.bfloat16),
               jax.ShapeDtypeStruct((experts,), jnp.int32), (bank,) * layers)
-    return lowered_for(looped, shapes, "sm90").compile().memory_analysis().temp_size_in_bytes
+    with generation.chosen(nvfp4="xla"):
+        return lowered_for(looped, shapes, "sm90").compile().memory_analysis().temp_size_in_bytes
 
 
 @COMPILES_ON_CPU
@@ -578,7 +576,7 @@ def test_a_looped_cores_decoded_banks_live_for_one_product_each():
     last: a served 12-layer core's 36 matrices, 648 MiB each."""
     decoded = 16 * 1024 * 1024 * jnp.dtype(jnp.bfloat16).itemsize
     one, four = _looped_temporaries(1), _looped_temporaries(4)
-    assert four - one < decoded, (one, four, decoded)
+    assert one >= decoded and four - one < decoded, (one, four, decoded)
 
 
 @COMPILES_ON_CPU
@@ -1161,8 +1159,8 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
                 return None
             stated = ir.DictAttr(op.attributes["composite_attributes"])
             attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
-            mode = ir.StringAttr(attrs["scale_mode"]).value if "scale_mode" in attrs else None
-            return mode, "prologue_b" in attrs
+            mode = ir.StringAttr(attrs["scale_mode"]).value
+            return mode, "prologue_b" in attrs, ir.StringAttr(attrs["gather_mode"]).value
 
         return reached_operations(lowered, read)
 
@@ -1182,8 +1180,19 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
             ).lower(rows, sizes, gather)
         nv_modes = composite_modes(nv_lowered)
         mx_modes = composite_modes(mx_lowered)
-        assert nv_modes == [("nvfp4_w", False)], (sm, nv_modes)
-        assert mx_modes == [("mxfp8_w", False)], (sm, mx_modes)
+        assert nv_modes == [("nvfp4_w", False, "gathered_rows")], (sm, nv_modes)
+        assert mx_modes == [("mxfp8_w", False, "gathered_rows")], (sm, mx_modes)
+    # Larger groups can amortize tensor-core tiles. Automatic selection must price the
+    # prologue read alongside native weight-only and decoding all four matrices.
+    large, large_values = nvfp4_bank(19, 4, 512, 128)
+    large_mx = formats.MxFp8Bank.of(jnp.asarray(large_values, jnp.bfloat16))
+    tokens = jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
+    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+        for matrix in (large, large_mx):
+            lowered = jax.jit(lambda x, b, sz: gemm.gemm(x, b, sz, out_dtype=jnp.bfloat16)).lower(
+                tokens, matrix, jax.ShapeDtypeStruct((4,), jnp.int32))
+            assert composite_modes(lowered) == [("none", True, "none")]
+
     with generation.assumed("sm103"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
         got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(
             x, bank, sz, g, out_dtype=jnp.float32, interpret_on_cpu=True))(rows, sizes, gather)
