@@ -186,6 +186,14 @@ class Numerics:
         if self.loss_scaling not in ("auto", "none", "dynamic"):
             raise ValueError(f"a run's loss scaling is auto, none or dynamic, not {self.loss_scaling!r}")
 
+    @property
+    def accurate(self) -> bool:
+        """Whether the run's forms are the accurate ones (`forms`): the arithmetic past the references' own (a
+        recurrence's compensated decays and exact sums, its replayed adjoint, exact range proofs) is theirs
+        alone; under the fast forms, the default, each sum is its reference's fp32 one, as fla's and
+        mamba_ssm's kernels sum (docs/design/kernel-templates.md, fast by default)."""
+        return self.forms == "accurate"
+
     def scales_loss(self, compute: str | None = None) -> bool:
         """Whether the run scales its loss dynamically (`loss_scaling`): stated, or "auto" where it computes
         in float16, `compute` where its model states its own compute dtype, else its dtypes'."""

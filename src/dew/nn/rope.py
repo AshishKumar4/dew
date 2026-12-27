@@ -28,7 +28,7 @@ from jax.typing import DTypeLike
 from dew.registry import from_record
 
 from .derivative_kinds import FieldHook
-from .precision import at_least_fp32, rounding_alone
+from .precision import rounding_alone, widened
 
 if TYPE_CHECKING:
     from dew._rime import composites
@@ -390,7 +390,7 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
     """
     if x.ndim == 4:
         cos, sin = cos[..., None, :], sin[..., None, :]
-    wide = x.astype(at_least_fp32(x.dtype))
+    wide = widened(x)
     count = cos.shape[-1]
     start = 0 if span == 'leading' else wide.shape[-1] - 2 * count
     lead, tail = wide[..., :start], wide[..., start + 2 * count:]

@@ -532,8 +532,9 @@ def _read_whole(held: weakref.ref[_Computation], native: hlo.NativeComputation, 
 
 class _Held[Value](MutableMapping[str, Value]):
     """A lean read's mapping of its computation's instructions' facts by name (`_counted`): those it kept,
-    and on a name it did not, the computation read whole (`fill`) before it answers. The count's own reads
-    (`_Computation.counted`) never fill it."""
+    and on a name it did not, or a reader of every name (`__iter__`, `__len__`: `items`, `values`, `len`),
+    the computation read whole (`fill`) before it answers. The count's own reads (`_Computation.counted`, by
+    the names it kept) never fill it."""
 
     def __init__(self, fill: Callable[[], None]):
         self.held: dict[str, Value] = {}
@@ -551,9 +552,11 @@ class _Held[Value](MutableMapping[str, Value]):
         del self.held[name]
 
     def __iter__(self) -> Iterator[str]:
+        self.fill()
         return iter(self.held)
 
     def __len__(self) -> int:
+        self.fill()
         return len(self.held)
 
 

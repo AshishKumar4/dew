@@ -37,7 +37,7 @@ from dew._code import closure, code_digest, whole_digest
 APART = ("dew._apart_package",)
 print(json.dumps({name: code_digest(*roots) for name, roots in (
     ("certification", ("dew.nn.kernels.report",)), ("communicators", ("dew.communicators",)),
-    ("derivation", ("dew.algebra.extract", "dew.algebra.rules")), ("reader", ("dew._reader",)),
+    ("derivation", ("dew.algebra.extract",)), ("reader", ("dew._reader",)),
     ("computed", ("dew._computed",)))}
     | {"whole": whole_digest(),
        "logged": logged, "sites": closure("dew._computed")[1],
@@ -169,7 +169,7 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     assert ({name for name in before if kept[name] != before[name]} - {"whole", "logged"}
             == {"computed", "through"}), kept
     for parts, read in {("_spare.py",): True, ("algebra", "scan.py"): True,
-                        ("nn", "kernels", "generation.py"): True, ("algebra", "rules.py"): False,
+                        ("nn", "kernels", "generation.py"): True, ("algebra", "extract.py"): False,
                         ("_rime", "facts.py"): False}.items():
         now = digests(package.joinpath(*parts))
         assert (now["derivation"] == kept["derivation"]) == read, parts

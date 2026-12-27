@@ -112,7 +112,7 @@ def _fla_levels(dtype) -> bool:
     check 1 against float64; fla's backward kernels' own rounding orders (its within's `dV` rounding a score
     to bf16 before its decay, chunk.py:1059-1063 at 413ad2c) are not its contract (row
     10525)."""
-    return (jnp.dtype(dtype) == jnp.bfloat16 and generation.numerics().forms != 'accurate'
+    return (jnp.dtype(dtype) == jnp.bfloat16 and not generation.numerics().accurate
             and selection.forced(generation.Choice.GATED_DELTA_RULE) is None)
 
 

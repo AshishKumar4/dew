@@ -30,7 +30,7 @@ traces each surrogate's written bodies, not its pilot's generated functions.
 | Mode | When | Input | Rule sets | Output |
 |---|---|---|---|---|
 | Dev time | `python -m tools.algebra.generate` | stable forms and flat component pilots | search and sample stable forms; check components as written (§1.5) | checked-in modules with a shared accuracy and regeneration suite |
-| Trace time | a recurrence's first trace at a chunk | a declaration (`scan.Scan`) | the derivation's own (§6.9) and the carried split's (`rules.CARRIED`) | the chunk's forms, held in process (§6.9) |
+| Trace time | a recurrence's first trace at a chunk | a declaration (`scan.Scan`) | the derivation's own (§6.9) and the carried split's (`carry.CARRIED`) | the chunk's forms, held in process (§6.9) |
 | Runtime | never | — | — | — |
 
 - **Dev time** searches and checks stable numeric forms. It emits flat template and surrogate component
@@ -318,7 +318,7 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
 
   The rule's left side is the reference arm, the left side at float64 the truth, and the right side the
   candidate; `assert_certified` is added where a bound applies. Each rule's check 1 site names the rule.
-  Each rule of the registered and carried sets must hold in each layout and direction. Check 1 applies
+  Each rule of every set Rime holds must hold in each layout and direction. Check 1 applies
   to its first admissible instantiation over shapes taken largest first. Its two sides, read from
   the rule's declaration, must be equal over the reals at every admissible instantiation in the shape
   universe. Each stated magnitude must cover the table's bound at the first 64 instantiations and
@@ -329,7 +329,6 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   shapes from extents 2 and 3 to 16 and 24 for check 1. `tests/test_algebra_bounds.py` runs the
   range transfers together by input dtype. It checks each 8-bit integer pair and each 16-bit unary
   input, wider integer corners, floating point edges and draws, sign transfers and interval floors.
-  Adversarial families and check 2 use the registered family's instance (`rules.instances`).
   The decoupling rules are checked through the forms they derive (`tests/algebra_laws.py`).
 - **Generated modules:** each ships its gate sites and its stability suite (testing.md's fast and accurate
   forms); `generate --check` holds the checked-in output to the generator's.
@@ -577,46 +576,22 @@ about the monoid).
 
 ### 6.4 Rules
 
-```python
-@dataclass(frozen=True)
-class RuleFamily:
-    name: str                                # one rewrite of a set
-    rules: tuple[Mapping[str, object], ...]  # its rules as the data Rime reads, each direction and layout of it
-    instance: Instance                       # the rewrite written as JAX, its accuracy test's (§3)
+Rime owns every rule set: its rules as data, their compilation into the engine's join plans, and their proofs
+(`smt_cert`). Dew names the sets a saturation runs, and holds no registry of its own.
 
-@dataclass(frozen=True)
-class Rules:
-    name: str                                # "identities", "contracted", "stable", "reuse", "linear", "joined"
-    rounding: Literal["exact", "reorders", "bounded"]   # the rounding class each of its rewrites gives
-    ruleset: str                             # its rules' name in the engine, compiled by Rime (`Rules.declared`)
-    receipt: str                             # the measurement it ships with: a ledger row and its receipts
-    families: tuple[RuleFamily, ...] = ()
-    dev: bool = False                        # dev time alone (stable: each candidate's error measured first;
-                                             # reuse: buys no speed), unless a scope enables it
-
-RULES: Mapping[str, Rules]                   # every registered set, by name
-def register(rules: Rules) -> None: ...
-def admitted(accurate: bool, *, dev: bool = False) -> tuple[Rules, ...]   # the sets numerics and a mode allow
-def admits(sets: Rules) -> bool: ...         # whether a derivation takes it: none an arm leaves out
-
-def leaving_out(*names: str) -> ContextManager: ...   # a timing arm's: derivations without the named sets
-def leavable() -> frozenset[str]: ...        # the sets it may name: those a derivation takes by default
-```
-
-- A set's rules are data that Rime compiles into join plans; the built-in sets are compiled with the engine.
-- Each rule's check 1 site names the rule (§3).
-- A rewrite's rounding class is its set's (`Rules.rounding`); no term or family carries one (§6.3).
-- At trace time a derivation admits every registered set but the dev-time ones under default numerics, and only
-  the `exact` ones of them under the accurate numerics (`precision="accurate"`), since it measures no error. It
-  reads the run's numerics where it traces (`setting.context`), so no form derived under one is taken under the
-  other.
-- At dev time every set is admitted, and the declared accuracy (§1.5) decides which forms extraction may take.
-- A set's measured receipt (§1.6) compares programs with the set and without it: a receipt's arm leaves sets
-  out (`rules.leaving_out`, `_cache.ALGEBRA`'s `without`), any a derivation takes by default (`leavable`): the
-  registered sets but the dev-time ones, the undifferentiated extrema's and the carry split's, which then
-  extracts its traced forms. A derivation's defining set (the attention derivation's `decoupled`, a scan's own
-  identities, `linear_scan`'s, which no `Rules` holds) makes its forms, which no arm has without it, so no arm
-  names it. Every derivation keys on the sets left out (`setting.context`), so arms share none.
+- At trace time a derivation of Dew's names one set: the carried split's (`dew.algebra.carry.CARRIED`), beside
+  the fact closure every region's saturation runs. A scan's derivation runs Rime's scan sets alone (§6.9),
+  which no caller names.
+- At dev time a candidate's saturation runs every term set Rime holds (`tools.algebra.error.term_sets`), and
+  the declared accuracy (§1.5) decides which forms extraction may take: each candidate is measured against
+  its float64 truth before it is taken.
+- A rewrite's rounding class is its set's; no term or family carries one (§6.3).
+- Each rule of every set Rime holds is checked at its admissible shapes (§3,
+  `tests/test_algebra_rules_sound.py`).
+- A receipt's arm may run the carried split without its set ("without carried", `carry.left_out`,
+  `_cache.ALGEBRA`'s `carried`), which then extracts its traced forms; every derivation keys on it
+  (`setting.context`), so arms share none. A derivation's defining set (a scan's own identities) makes its
+  forms, which no arm has without it, so no arm names it.
 
 ### 6.5 Cost and extraction
 
@@ -958,7 +933,7 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
   what it replaces in the same change: no switch keeps a hand form beside its derived one.
 - A coupled pair's fast forms (the default) hold a chunk's values as floats (`coupled_scan._prepared`):
   running products, matrix products and one triangular solve, as fla's `chunk_momentum_delta_rule` computes
-  them. Its accurate forms (`setting.accurate`) keep them scaled, past float32's range: there the coupled
+  them. Its accurate forms (`Numerics.accurate`) keep them scaled, past float32's range: there the coupled
   walk keeps its ordinary local dot when finite, and where that dot exceeds the format, its scaled readout
   carries the score's exponent through the chunk weight and corrected value before landing.
   A static reader scale multiplies the reader before its reads, a subnormal one as a reference's does.

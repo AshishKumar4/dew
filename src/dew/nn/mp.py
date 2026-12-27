@@ -32,7 +32,7 @@ from jax.typing import DTypeLike
 
 from dew.nn.activations import silu
 from dew.nn.conv import convolution
-from dew.nn.precision import at_least_fp32, compensated_sum, float32_matmul, fp32_sum
+from dew.nn.precision import at_least_fp32, compensated_sum, float32_matmul, fp32_sum, widened
 
 MP_KERNEL = "mp_kernel"
 """The parameter name of a magnitude-preserving weight. Forced weight
@@ -50,7 +50,7 @@ def normalize(x: jax.Array, axes: Sequence[int] | None = None, eps: float = 1e-4
     """
     axes = tuple(range(x.ndim - 1)) if axes is None else tuple(axes)
     count = math.prod(x.shape[axis] for axis in axes)
-    squares = jnp.square(x.astype(at_least_fp32(x.dtype)))
+    squares = jnp.square(widened(x))
     total = jnp.expand_dims((compensated_sum if compensated else fp32_sum)(squares, axes), axes)
     return x / (eps + jnp.sqrt(total) / math.sqrt(count)).astype(x.dtype)
 

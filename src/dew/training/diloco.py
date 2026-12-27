@@ -31,7 +31,7 @@ from dew.batch import Batch
 from dew.distributed.placement import Placement
 from dew.mesh import DILOCO_AXIS
 from dew.nn.kernels.options import owned_program
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened
 from dew.nn.sharding import spec_partitions, with_partitions
 from dew.state import REPLICA_FIELDS, Replicas, TrainState
 from dew.training.transaction import example_groups, window_dropped
@@ -278,7 +278,7 @@ def _wide(leaf: jax.Array) -> jax.Array:
     """An inexact leaf (floating or complex) in at least float32 (`at_least_fp32`), the outer model's
     precision: a float64 or complex leaf as it is, a narrower float in float32; another as it is."""
     if jnp.issubdtype(leaf.dtype, jnp.inexact):
-        return leaf.astype(at_least_fp32(leaf.dtype))
+        return widened(leaf)
     return leaf
 
 

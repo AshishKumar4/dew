@@ -26,7 +26,7 @@ from .expert_parameters import EXPERT_AXES, Layered, _parameter_specs, recipe_ta
 from .expert_routes import Gathered
 from .kernels import formats
 from .kernels.combined import Combined
-from .precision import at_least_fp32, rounded_to
+from .precision import rounded_to, widened
 from .sharding import automatic_axes, manual_map
 
 type Bank = jax.Array | formats.NvFp4 | formats.MxFp8Bank | Layered
@@ -167,8 +167,8 @@ def _widened(x: jax.Array | Gathered) -> jax.Array | Gathered:
     the devices before its one rounding; a product inside reads them at its compute dtype, which holds them
     exactly."""
     if isinstance(x, Gathered):
-        return x._replace(tokens=x.tokens.astype(at_least_fp32(x.tokens.dtype)))
-    return x.astype(at_least_fp32(x.dtype))
+        return x._replace(tokens=widened(x.tokens))
+    return widened(x)
 
 
 def summed_shares(partial: jax.Array, axes: tuple[str, ...], dtype: Dtype) -> jax.Array:

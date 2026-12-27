@@ -7,6 +7,13 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- `dew.algebra.rules` is gone. Rime owns every rule set (its rules, their compilation and their proofs), and
+  a derivation of Dew's names only the carried split's set, which now lives in `dew.algebra.carry` (`CARRIED`;
+  a timing arm leaves it out with `carry.left_out()`). `register`, `Rules.declared`, `admitted`,
+  `enabling_dev`, `leaving_out`, `leavable` and `engine.split_native_rulesets` went with the registry: no
+  derivation read the sets they selected. A timing arm is now "every" or "without carried"; any other name
+  (the old "without linear") is refused, since it timed the same program as "every".
+
 - A relative-position bias (`RelativeBias`) that Rime's attention reads as a band holds `extent` columns a
   query, in training, prefill and decode. It held 1,280 at an extent of 256, because every 768 queries shared
   one start aligned to 256 keys. That was five times the memory for the band and its gradient, gathered from

@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn.precision import at_least_fp32, correctly_rounded_divide
+from dew.nn.precision import correctly_rounded_divide, widened
 
 
 def expand(coefficient, x):
@@ -30,12 +30,6 @@ def ancestral_step(sigma, following):
     and neither is read off the other's rounding (row 13657)."""
     ratio = following / sigma
     return following * ratio, following * ((1 - ratio) * (1 + ratio)) ** 0.5
-
-
-def times(t) -> jax.Array:
-    """`t` as an array of at least float32: a float64 run's times stay float64."""
-    t = jnp.asarray(t)
-    return t.astype(at_least_fp32(t.dtype))
 
 class ByValue:
     """Equal, and hashed, by its settings: its type and each attribute it holds as a value (`settings_of`),
@@ -96,7 +90,7 @@ class NoiseScheduler(ByValue, ABC):
 
         By default this is `t` itself, and a schedule can override it.
         """
-        return times(t)
+        return widened(t)
 
     def prior_scale(self) -> jax.Array:
         """Return the standard deviation of the initial Gaussian draw.
@@ -112,11 +106,11 @@ class NoiseScheduler(ByValue, ABC):
         An ordinary grid advances to its next point, so the interval is
         `t - t_next`.
         """
-        return times(t) - times(t_next)
+        return widened(t) - widened(t_next)
 
     def half_interval(self, t, t_next) -> jax.Array:
         """Return half a grid interval, where a Runge-Kutta stage places its intermediate points."""
-        return (times(t) - times(t_next)) / 2
+        return (widened(t) - widened(t_next)) / 2
 
     def variances(self, t) -> tuple[jax.Array, jax.Array]:
         """Return `(alpha^2, sigma^2)` at `t`, shaped like `t`: the rates squared, unless the
@@ -179,13 +173,13 @@ class GeneralizedNoiseScheduler(ContinuousNoiseScheduler):
         """Return the time at which `sigmas` gives `sigma`, the inverse of `sigmas`."""
 
     def rates(self, t):
-        sigma = self.sigmas(times(t))
+        sigma = self.sigmas(widened(t))
         return jnp.ones_like(sigma), sigma
 
     def weight(self, t):
-        sigma = self.sigmas(times(t))
+        sigma = self.sigmas(widened(t))
         # Eq. 8's lambda, written as a sum that needs no epsilon guard.
         return 1 / self.sigma_data ** 2 + 1 / sigma ** 2
 
     def model_time(self, t):
-        return jnp.log(self.sigmas(times(t))) / 4
+        return jnp.log(self.sigmas(widened(t))) / 4

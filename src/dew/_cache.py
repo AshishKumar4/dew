@@ -666,12 +666,12 @@ its 450 bodies again before each compile-cache hit)."""
 class Passes:
     """Algebra settings for a trace. The target supplies device facts. Checked extraction
     compares Rime's greedy solution with the exact HiGHS oracle. Rime owns the feasibility
-    tolerances and slack. The run can select development rules or leave named rule sets out.
+    tolerances and slack. A timing arm may run the carried split without its rule set
+    (`carried`, `dew.algebra.carry.left_out`).
     """
     target: str | None = None
     checked: bool = False
-    without: frozenset[str] = frozenset()
-    dev: frozenset[str] = frozenset()
+    carried: bool = True
     oracle: tuple[tuple[str, float | bool], ...] = (
         ("mip_rel_gap", 0.0),
         ("mip_abs_gap", 0.0),

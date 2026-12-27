@@ -34,7 +34,7 @@ from dew.nn.activations import _SLOPES, activation
 from dew.nn.dense import Dense
 from dew.nn.mlp import GatedMLP
 from dew.nn.norms import NormBounds
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened
 from dew.quantization import InputQuantizer, LinearProducts, intercepted_nonlinear, rounding_growth
 
 if TYPE_CHECKING:
@@ -358,4 +358,4 @@ def _head_growth(model: LinearProducts, maps: dict[str | None, int], dtype) -> d
 
 def _squared_norm(value: jax.Array) -> jax.Array:
     """The sum of `value`'s squares, in at least fp32: a matrix's squared Frobenius norm."""
-    return jnp.sum(jnp.square(value.astype(at_least_fp32(value.dtype))))
+    return jnp.sum(jnp.square(widened(value)))

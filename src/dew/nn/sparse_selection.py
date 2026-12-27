@@ -31,7 +31,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
 from dew.nn.paged_entries import PagedEntries, shards_are_groups
-from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
+from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum, widened
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
     HEADS,
@@ -307,7 +307,7 @@ def _order_keys(scores, keep) -> jax.Array:
     """Each entry's order key: its score (at least fp32, `at_least_fp32`) as a signed integer of its width
     whose order is the scores' (IEEE totalOrder: a negative score's magnitude bits flipped, -0 taken as 0 and
     every NaN as one above every number), a forbidden entry's the least integer, below every score's."""
-    wide = scores.astype(at_least_fp32(scores.dtype))
+    wide = widened(scores)
     signed = jnp.dtype(f"int{8 * wide.dtype.itemsize}")
     held = jnp.where(wide == 0, jnp.zeros((), wide.dtype), jnp.where(jnp.isnan(wide), jnp.nan, wide))
     bits = jax.lax.bitcast_convert_type(held, signed)
@@ -332,7 +332,7 @@ def _top_k_rime(scores, keep, *, top_k: int) -> jax.Array:
     `_order_keys` states of the scores at least fp32 formed in its walk, those `keep` forbids below every
     score, and its mask of the k-th largest a row, the ties at it lowest in index while the row's count
     lasts."""
-    return composites.top_k_mask(scores.astype(at_least_fp32(scores.dtype)), keep, top_k=top_k,
+    return composites.top_k_mask(widened(scores), keep, top_k=top_k,
                                  mask_output=True)
 
 
@@ -652,7 +652,7 @@ def _rime_declined(case: SparseCase, sm: str) -> str | None:
     return attention_rime.decode_declined(
         sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
         jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
-        accurate=generation.numerics().forms == "accurate", spans=False, in_key=True,
+        accurate=generation.numerics().accurate, spans=False, in_key=True,
         precision=products_precision(case.dtypes[0], case.precision))
 
 

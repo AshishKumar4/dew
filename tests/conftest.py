@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 import gc
 import hashlib
@@ -344,7 +345,7 @@ def scanned_stacks():
 @pytest.fixture
 def accurate_forms():
     """The run's accurate forms (`numerics.Numerics.forms`) for the whole test: its sums exact
-    (`generation.exact_sums`), kept past float32's range as the token walk keeps them, where the fast forms
+    (`Numerics.accurate`), kept past float32's range as the token walk keeps them, where the fast forms
     take their references' fp32 sums and overflow there as fla's and mamba_ssm's do."""
     from dew.nn.kernels import generation
     from dew.nn.numerics import Numerics
@@ -460,14 +461,18 @@ def release() -> None:
     and those Dew's own programs keep past jit's caches (`dew.nn.kernels.options.release`, where a test
     loaded the kernels: importing them here would make every file's run execute the kernel toolkit's
     modules, each file's cache key then moving with every edit to them; trains 1107 and 1108 kept 0 of
-    4,324 rows so)."""
-    if (terms := sys.modules.get("float64_terms")) is not None:
-        terms.released()
-    if (options := sys.modules.get("dew.nn.kernels.options")) is not None:
-        options.release()
-    if (contracts := sys.modules.get("contract_support")) is not None:
-        contracts.released()
-    jax.clear_caches()
+    4,324 rows so). No work Dew runs behind its caller runs meanwhile (`dew._coordination.work_held`: a
+    server compiling its next step, `engine.compiled_behind`), whose trace would add to the caches
+    `jax.clear_caches` walks."""
+    coordination = sys.modules.get("dew._coordination")
+    with contextlib.nullcontext() if coordination is None else coordination.work_held():
+        if (terms := sys.modules.get("float64_terms")) is not None:
+            terms.released()
+        if (options := sys.modules.get("dew.nn.kernels.options")) is not None:
+            options.release()
+        if (contracts := sys.modules.get("contract_support")) is not None:
+            contracts.released()
+        jax.clear_caches()
     gc.collect()
 
 

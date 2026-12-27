@@ -183,7 +183,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
                       None if gate is None else (gate.activation, float(gate.scale)),
                       None if prologue is None else prologue._replace(norm=None, angles=None),
                       prologue is not None and prologue.norm is not None,
-                      None if key_angles is None else key_rope, generation.numerics().forms == "accurate",
+                      None if key_angles is None else key_rope, generation.numerics().accurate,
                       precision, spans.reads, spans.reached, rounded, composites.in_meaning())
     drops = None if dropout is None else (dropout.seed, dropout.rows, dropout.heads, dropout.queries,
                                           dropout.keys)
@@ -482,7 +482,7 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     and its planner's probe alike."""
     from dew.nn.attention import products_precision
 
-    return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans,
+    return _decoded(target_sm(), generation.numerics().accurate, query, cache, spans,
                     reach=reach, sinks=sinks, bias=bias, softcap=softcap, scale=scale,
                     precision=products_precision(query.dtype, precision))
 

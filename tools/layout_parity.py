@@ -578,10 +578,18 @@ def compiled_step(case, fields: Layout, batch, *, one_device: bool = False,
     # read whole on each process (`placed`), its rows marked as one reader's.
     data = placed(step_batch(trainer, batch, DataPartition()), trainer.device_mesh)
     step = trainer.compile(state, data)
-    compiled = {"flops_per_device": trainer.step_flops and trainer.step_flops.hardware,
-                "mesh": {axis: int(size) for axis, size in trainer.device_mesh.shape.items()},
-                "replicated": replicated_share(case, trainer.objective, sizes(fields).get("stage", 1))}
-    return state, data, step, compiled, trainer
+    return state, data, step, compiled_record(case, trainer, fields), trainer
+
+
+def compiled_record(case, trainer, fields: Layout) -> dict[str, Any]:
+    """What `count_flops` reads of a layout's compiled step: its FLOPs a device, the most of them its data
+    may make (`StepFlops.hardware`) and the share of those it states only at their most (`bounded`: a
+    dropless routing's every round), its mesh, and the share of its model's work every pipeline stage runs
+    (`replicated_share`)."""
+    flops = trainer.step_flops
+    return {"flops_per_device": flops and flops.hardware, "bounded_per_device": flops and flops.bounded,
+            "mesh": {axis: int(size) for axis, size in trainer.device_mesh.shape.items()},
+            "replicated": replicated_share(case, trainer.objective, sizes(fields).get("stage", 1))}
 
 
 def replicated_share(case, objective, stages: int) -> float:
@@ -792,10 +800,7 @@ class Arm:
         self.fresh = jax.jit(lambda state: jax.tree.map(jnp.copy, state))
         self.step = self.trainer.compile(self.initial, self.placed(0))
         mark("compiled its step")
-        self.compiled = {"flops_per_device": self.trainer.step_flops and self.trainer.step_flops.hardware,
-                         "mesh": {axis: int(size) for axis, size in self.trainer.device_mesh.shape.items()},
-                         "replicated": replicated_share(case, self.trainer.objective,
-                                                        sizes(fields).get("stage", 1))}
+        self.compiled = compiled_record(case, self.trainer, fields)
 
     def placed(self, seed: int):
         """Draw `seed`'s batch placed on the arm's mesh as `fit` hands it to its step (`step_batch`), so the
@@ -1405,13 +1410,20 @@ def flops_bound(fields: Mapping[str, int], replicated: float = 0.0) -> float:
 def count_flops(row: dict[str, Any], compiled: Mapping[str, Any], fields: Layout,
                 reference_flops: float | None) -> None:
     """`row` takes its layout's FLOPs against one device's: its devices' together over the
-    reference's `reference_flops`, held to `flops_bound`, REDUNDANT past it where the row works."""
+    reference's `reference_flops`, held to `flops_bound`, REDUNDANT where the row works and even the least
+    its devices compute is past it. Work its data decides, which the step states at its most
+    (`StepFlops.bounded`: a dropless routing's every round, as many as its shards where it takes one or
+    two), may be none of it: the least is the rest (`flops_least`), and the most (`flops_ratio`) proves no
+    layout REDUNDANT, as it ranks no layout's price (`dew.training.memory.device_price`, row 20752)."""
     if not (compiled["flops_per_device"] and reference_flops):
         return
     # Above one when devices compute what one device need not.
-    ratio = compiled["flops_per_device"] * math.prod(compiled["mesh"].values()) / reference_flops
-    row.update(flops_ratio=ratio, flops_bound=flops_bound(sizes(fields), compiled["replicated"]))
-    if row["status"] == "works" and ratio > row["flops_bound"]:
+    devices = math.prod(compiled["mesh"].values())
+    ratio = compiled["flops_per_device"] * devices / reference_flops
+    least = (compiled["flops_per_device"] - compiled["bounded_per_device"]) * devices / reference_flops
+    row.update(flops_ratio=ratio, flops_least=least,
+               flops_bound=flops_bound(sizes(fields), compiled["replicated"]))
+    if row["status"] == "works" and least > row["flops_bound"]:
         row["status"] = "REDUNDANT"
 
 
@@ -1538,8 +1550,9 @@ def run(models: Sequence[str], layouts: Sequence[str], *, dtype: str, seeds: int
             rows.append(row)
             keep(rows)
             judged_whole = row["status"] in ("works", "REDUNDANT")
+            least = row.get("flops_least", row.get("flops_ratio", float("nan")))
             said = (f"over {count} draws, flops x{row.get('flops_ratio', float('nan')):.2f} "
-                    f"of x{row.get('flops_bound', float('nan')):.2f}" if judged_whole
+                    f"(at least x{least:.2f}) of x{row.get('flops_bound', float('nan')):.2f}" if judged_whole
                     else str(row.get("reason", row.get("error", "")))[:300])
             speak(f"[{model}/{name}] {row['status']} {said}")
     return rows

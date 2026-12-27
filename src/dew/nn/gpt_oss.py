@@ -40,7 +40,7 @@ from dew.nn.moe import (
     weighs_one,
 )
 from dew.nn.numerics import projection_role
-from dew.nn.precision import at_least_fp32, exact_float32, float32_dot_general
+from dew.nn.precision import exact_float32, float32_dot_general, widened
 from dew.nn.residuals import Residual
 from dew.nn.sharding import declared
 
@@ -223,7 +223,7 @@ class GptOssMLP(nn.Module):
                                (self.pass_rows, self.hidden_size, self.num_local_experts), jnp.float32)
             scored["router_pass_delta"] = delta
             if (weights := pass_weights()) is not None:
-                wide = x.astype(at_least_fp32(x.dtype))
+                wide = widened(x)
                 change = pass_change(wide, delta, weights, precision=exact_float32(self.precision))
                 logits = (logits + change).astype(logits.dtype)
         k = self.num_experts_per_tok

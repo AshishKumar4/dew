@@ -49,7 +49,7 @@ from flax.core.scope import DenyList, PRNGSequenceFilter, intersect_filters, is_
 
 from dew import _cache
 from dew.batch import sows_appended
-from dew.nn.dense import captures_any_method, watched_or_owned
+from dew.nn.dense import captures_any_method, owned, watched_or_owned
 from dew.nn.inspection import INSPECTED
 
 from ..attention_residuals import (
@@ -509,7 +509,22 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
 
 def _grouped(module, train: bool, decode: bool) -> bool:
     """Only a resident training pass can group sub-blocks across layer boundaries."""
-    return train and not decode and isinstance(module, BankedStacks) and _scan_reads(module)
+    return (train and not decode and isinstance(module, BankedStacks) and groups_sub_blocks(module)
+            and _scan_reads(module))
+
+
+def groups_sub_blocks(module) -> bool:
+    """Whether a training pass over `module` may group its alike sub-blocks (`sub_block_runs`), and so
+    whether a stage-local store holds them stacked as one run (`decoder_stages._read_runs`): resident layers
+    no stochastic layer, adapter dropout or rule's owner (`owned`) runs. Read alike where the store is
+    laid out and in every pass that reads it: the model's own config, and what its own `apply` enters, which
+    a store's layout is read through (`dew.nn.scoped.read_over`). A watch's interceptor or a caller's
+    capture holds in the pass alone (`_scan_reads`): it leaves a store laid out grouped, which its pass reads
+    apart (`_held_apart`), and no store described otherwise than it is laid out."""
+    from .decoder_stages import scanned
+
+    return (scanned(module) and not module.drops_masks and not adapter_dropout() and not owned()
+            and not weights_on_host(module.variables))
 
 
 def sub_block_runs(module, reads: ResidualReads, span: tuple[int, int], *, grouped: bool,
@@ -617,15 +632,11 @@ def _batched_fixed_scores(tables, fixed: tuple, weights, *, eps: float, scaled: 
 
 
 def _scan_reads(module) -> bool:
-    """Only resident banks with no stochastic layer or intercepted read can scan the same body. A decoder
-    whose layers publish keys, values or selections (`provides`) scans its pass's sub-blocks too: a
-    provider runs alone, and a scanned run's layers read what the layers before it left
+    """Beside what groups a pass's sub-blocks (`groups_sub_blocks`), no draw and no watched or captured read:
+    a pass's alone. A decoder whose layers publish keys, values or selections (`provides`) scans its pass's
+    sub-blocks too: a provider runs alone, and a scanned run's layers read what the layers before it left
     (`decoder_stack._run_store`)."""
-    from .decoder_stages import scanned
-
-    return (scanned(module) and not module.is_initializing()
-            and not module.drops_masks and not adapter_dropout()
-            and not weights_on_host(module.variables)
+    return (not module.is_initializing()
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
 
 

@@ -132,7 +132,7 @@ def _case(x, dt, A, B, C, *operands, biased: bool, starts, slots: tuple[int, int
     return SelectiveCase(bool(axes), local.shape, jnp.dtype(x.dtype),
                          jnp.dtype(dt.dtype), _rows_dtype(B, C, tokens[2], axes),
                          A.shape[-1], biased, starts is not None and slots is None, slots,
-                         generation.numerics().forms == 'fast')
+                         not generation.numerics().accurate)
 
 
 def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, loads=None, stores=None,

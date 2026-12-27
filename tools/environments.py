@@ -3,6 +3,7 @@
 
     python tools/environments.py TREE [--lock cpu|cuda12|cuda13] [--cache DIR]
     python tools/environments.py --reference NAME [--python 3.12] [--cache DIR] -- INSTALL...
+    python tools/environments.py --evict BYTES [--cache DIR | --of LOCK FOLDER...]
 
 The first prints the Python of TREE's environment: TREE's `locks/<lock>.txt`
 installed by TREE's own tools/install_environment.sh at TREE's .python-version,
@@ -13,7 +14,10 @@ PYTHONPATH, ahead of the Dew the environment holds. The second prints the
 Python of a reference environment (torch's, an engine's): INSTALL, uv pip
 install's arguments, installed into CACHE/NAME-<digest of INSTALL, the lines
 of each file it reads (requirements, constraints, overrides, and the files they
-read) in place of its path> (`reference`).
+read) in place of its path> (`reference`). The third deletes CACHE's environments
+that nothing uses, or, of those kept elsewhere, the ones named by their lock files
+and folders, and one more while less than BYTES are free on their disk (`evict`):
+run with the rights of whoever may write there, as it follows what it finds.
 
 The standard library alone, so it runs on a machine that holds no environment
 yet: tools/perf_gate.py builds each tree's with it, and so do GPU sessions.
@@ -32,7 +36,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from reference_source import loaded
@@ -76,8 +80,7 @@ def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Pa
     with open(venv.parent / f"{venv.name}.lock", "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         if not (venv / "complete").is_file():
-            for lock in venv.parent.glob("*.lock"):
-                drop_unused(lock)
+            evict(kept(venv.parent))
             if venv.exists():
                 shutil.rmtree(venv)
             # Each uv call names its interpreter, so no UV_PYTHON or environment of the caller's is used.
@@ -95,7 +98,9 @@ def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Pa
 
 
 UNUSED_SECONDS = 2 * 24 * 3600
-"""How long an environment nothing asked for is kept once another is built."""
+"""How long an environment nothing asked for is kept."""
+ASKED_SECONDS = 3600
+"""How long one is kept after it was asked for however full the disk: its asker is about to run in it."""
 HOLDS = ("import fcntl, sys; sys.environment_used = open({used!r}); "
          "fcntl.flock(sys.environment_used, fcntl.LOCK_SH)\n")
 """What an environment's interpreter runs as it starts (a `.pth` line of its site-packages): its `.used` file
@@ -108,20 +113,51 @@ def sealed(folder: Path) -> bool:
     return not folder.stat().st_mode & 0o222
 
 
-def drop_unused(lock: Path) -> None:
-    """The environment beside `lock` deleted if nothing asked for it in `UNUSED_SECONDS`: each ask opens the
-    lock for writing, which dates it (`built`). One being built or run in is left, its lock or its `.used`
-    file held, as is one made read-only, which its owner removes itself."""
-    unused = lock.with_suffix("")
-    with (open(lock) as asked, open(lock.with_suffix(".used"), "a") as used,
-          contextlib.suppress(BlockingIOError)):
-        for each in asked, used:
-            fcntl.flock(each, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        stale = os.fstat(asked.fileno()).st_mtime < time.time() - UNUSED_SECONDS
-        if stale and unused.exists() and not sealed(unused):
-            # Its mark first: one half deleted as this is stopped is built again when asked for.
-            (unused / "complete").unlink(missing_ok=True)
-            shutil.rmtree(unused)
+def kept(cache: Path) -> list[tuple[Path, Path]]:
+    """Each environment of `cache` by its lock file and its folder."""
+    return [(lock, lock.with_suffix("")) for lock in cache.glob("*.lock")]
+
+
+def last_asked(lock: Path, folder: Path) -> float:
+    """When the environment `folder` was last asked for: each ask opens its `lock` for writing, which dates it
+    (`built`). One no lock was made for yet is as old as its folder."""
+    return (lock if lock.exists() else folder).stat().st_mtime
+
+
+def evict(environments: Iterable[tuple[Path, Path]], free: int = 0) -> None:
+    """Of `environments`, each its lock file and its folder, those nothing asked for in `UNUSED_SECONDS`
+    deleted, and, where less than `free` bytes are then free on their disk, the one least recently asked for,
+    but none asked for in `ASKED_SECONDS`. One a call, so that whoever keeps several caches on a disk takes
+    from each in turn."""
+    there = sorted((each for each in environments if each[1].exists()), key=lambda each: last_asked(*each))
+    left = [each for each in there if not dropped(*each, UNUSED_SECONDS)]
+    if left and shutil.disk_usage(left[0][1].parent).free < free:
+        any(dropped(*each, ASKED_SECONDS) for each in left)
+
+
+def dropped(lock: Path, folder: Path, seconds: float) -> bool:
+    """Whether the environment `folder` was deleted, as it is if nothing asked for it in `seconds`. One being
+    built or run in is left, its `lock` or its `.used` file held, as is one made read-only, which its owner
+    removes."""
+    with contextlib.ExitStack() as held:
+        for path in lock, folder.with_name(f"{folder.name}.used"):
+            if path.exists():
+                try:
+                    # Opened without waiting, as a pipe in its place would for its writer.
+                    opened = open(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+                    fcntl.flock(held.enter_context(opened), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+        if not folder.exists():  # Another evictor's, since this one listed it.
+            return False
+        unused = time.time() - last_asked(lock, folder)
+        if unused <= seconds or sealed(folder):
+            return False
+        # Its mark first: one half deleted as this is stopped is built again when asked for.
+        (folder / "complete").unlink(missing_ok=True)
+        shutil.rmtree(folder)
+        print(f"evicted {folder.name}, unused for {unused / 3600:.0f} h", file=sys.stderr)
+        return True
 
 
 def environment(tree: Path, lock: str, cache: Path = CACHE) -> Path:
@@ -197,14 +233,20 @@ def main() -> int:
     parser.add_argument("--reference", default=None,
                         help="a reference environment's name, its installation after --")
     parser.add_argument("--python", default="3.12", help="a reference environment's Python")
+    parser.add_argument("--evict", type=int, default=None, metavar="BYTES",
+                        help="delete what nothing uses, and one more while less than BYTES are free")
+    parser.add_argument("--of", type=Path, nargs="+", default=[], metavar="LOCK FOLDER",
+                        help="the environments --evict reads, in place of the cache's")
     parser.add_argument("--cache", type=Path, default=CACHE)
     args = parser.parse_args(argv[:cut])
     install = argv[cut + 1:] if args.reference is not None else []
     if args.reference is None:
         args = parser.parse_args(argv)
-    if (args.tree is None) == (args.reference is None):
-        parser.error("name a TREE, or a --reference and its installation after --")
-    if args.reference is not None:
+    if [args.tree, args.reference, args.evict].count(None) != 2:
+        parser.error("name a TREE, a --reference and its installation after --, or the bytes to --evict to")
+    if args.evict is not None:
+        evict(zip(args.of[::2], args.of[1::2], strict=True) if args.of else kept(args.cache), args.evict)
+    elif args.reference is not None:
         if not install:
             parser.error("a --reference needs its installation after --")
         print(reference(args.reference, install, args.python, args.cache))

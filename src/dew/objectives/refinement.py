@@ -33,7 +33,7 @@ from dew.batch import LOOP_PASSES, Variables
 from dew.layout import Coordinates
 from dew.nn.backbones.looping import refined_point, slot_values
 from dew.nn.pass_rules import MemoryBank, TimedStep, bank_point, later_times, residual_reads
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened
 from dew.nn.protocols import REFINEMENT
 from dew.objectives.base import Ratio, Step, stream, training_rngs
 
@@ -314,7 +314,7 @@ def owners(rows: int, documents: jax.Array | None, places: jax.Array) -> jax.Arr
 def owned_masses(weights: jax.Array, owned: jax.Array, count: int) -> jax.Array:
     """The mass each of `count` documents' task scores it with: `weights` summed over the places it owns
     (`owners`, -1 none's), at least float32."""
-    weights = weights.astype(at_least_fp32(weights.dtype))
+    weights = widened(weights)
     return jax.ops.segment_sum(jnp.where(owned >= 0, weights, 0).reshape(-1),
                                jnp.where(owned >= 0, owned, count).reshape(-1), num_segments=count + 1)[:-1]
 

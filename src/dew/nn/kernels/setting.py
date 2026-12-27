@@ -28,20 +28,11 @@ def context() -> tuple:
     declaration's trace may read of JAX's numerics, not the device a trace is assumed for (its capacity
     priced apart, `targets.pricing_key`).
     The extractor oracle may be on or off (`Passes.checked`), its solves and an exact extraction's under its
-    options (`Passes.oracle`, the solver's versions fixed in a process), and the algebra may leave out a
-    registered set of rules (`Passes.without`, a receipt's arm, which shares no derivation with another
-    arm).
+    options (`Passes.oracle`, the solver's versions fixed in a process), and a carried split may run without
+    its rule set (`Passes.carried`, a receipt's arm, which shares no derivation with another arm).
     The collections a trace records into (`dew._cache.RECORDING`'s, keyed on their identities) are not part
     of this key: they are new in each lowering, which would derive again and grow the cache without end."""
     return (jax.sharding.get_abstract_mesh(), targets.pricing_key(target()), generation.numerics(),
             jax.config.jax_default_matmul_precision, jax.config.jax_enable_x64,
             jax.config.jax_numpy_rank_promotion, jax.config.jax_numpy_dtype_promotion, ALGEBRA.value.checked,
-            ALGEBRA.value.oracle, ALGEBRA.value.without, ALGEBRA.value.dev)
-
-
-def accurate() -> bool:
-    """Whether the run's forms are the accurate ones (`numerics.Numerics.forms`, which `context` keys): the
-    arithmetic past the references' own (a recurrence's compensated decays and replayed adjoint, its token
-    scan kept where a fast form matches, exact range proofs) is theirs alone, the fast forms (the default)
-    the references' own."""
-    return generation.numerics().forms == "accurate"
+            ALGEBRA.value.oracle, ALGEBRA.value.carried)

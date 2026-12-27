@@ -1184,15 +1184,19 @@ def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, start
 
     b, s, _ = vals_np[0].shape
     fx_2 = rng.normal(size=(b, s, 2)).astype(np.float32) * 0.3
+    # A scalar time's read whose target prefers XLA's departure forms it in XLA under the same pullback
+    # (`xla_epilogue`).
     cases = (
-        ("scalar_anchored_partial_fx", at_forms["scalar"], True, True, True),
-        ("batch_anchored_partial_fx", at_forms["batch"], True, True, True),
-        ("token_anchored_partial_fx", at_forms["token"], True, True, True),
-        ("batch_mixture_state_none", at_forms["batch"], False, False, False),
+        ("scalar_anchored_partial_fx", at_forms["scalar"], True, True, True, False),
+        ("scalar_anchored_partial_fx_xla_departure", at_forms["scalar"], True, True, True, True),
+        ("batch_anchored_partial_fx", at_forms["batch"], True, True, True, False),
+        ("token_anchored_partial_fx", at_forms["token"], True, True, True, False),
+        ("batch_mixture_state_none", at_forms["batch"], False, False, False, False),
     )
-    for cname, at_np, anchored, shifted_partial, with_fx in cases:
-        def shift_loss(given, st, anc, at, starts, q, bi, ids, ks, a_m, b_m, fx, *,
-                       interpret, anchored=anchored, shifted_partial=shifted_partial, with_fx=with_fx):
+    for cname, at_np, anchored, shifted_partial, with_fx, epilogue in cases:
+        def shift_loss(given, st, anc, at, starts, q, bi, ids, ks, a_m, b_m, fx, *, interpret,
+                       anchored=anchored, shifted_partial=shifted_partial, with_fx=with_fx,
+                       epilogue=epilogue):
             values = (*given, mixed_sources.Partial(st, anc))
             tables = attention_residuals.ReadTables(
                 queries=q, bias=bi if anchored else None, adapter_a=a_m, adapter_b=b_m,
@@ -1200,7 +1204,8 @@ def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, start
             if interpret:
                 out = attention_residuals._adapted_shift(
                     values, at, None, starts, tables, valid_np, norm_eps=1e-6, scaled=True,
-                    shifted_partial=shifted_partial, fixed_scores=fx if with_fx else None, interpret=True)
+                    shifted_partial=shifted_partial, fixed_scores=fx if with_fx else None,
+                    xla_epilogue=epilogue, interpret=True)
             else:
                 formed = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v
                                for v in values)
@@ -1230,6 +1235,25 @@ def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, start
             assert_rows_near(ga.reshape(-1, ga.shape[-1] if ga.ndim else 1),
                              ta.reshape(-1, ta.shape[-1] if ta.ndim else 1),
                              f"unified _adapted_shift {cname}", scaled=5e-5)
+
+    # In a bf16 run the departure formed in XLA weighs the sources by their float32 starts, as the shifted
+    # path does: the two departures (no held state beside them) agree to their own rounding, where a start
+    # rounded to bf16 moves a departure by far more than its ulp.
+    def bf16_read(epilogue):
+        given = tuple(jnp.asarray(v, jnp.bfloat16) for v in vals_np[:-1])
+        values = (*given, mixed_sources.Partial(jnp.asarray(vals_np[-1], jnp.bfloat16),
+                                                jnp.asarray(anchor_np, jnp.bfloat16)))
+        tables = attention_residuals.ReadTables(
+            queries=jnp.asarray(queries_np), bias=jnp.asarray(bias_np), adapter_a=jnp.asarray(a_np),
+            adapter_b=jnp.asarray(b_np), identities=jnp.asarray(identities_np), keys=jnp.asarray(keys_np))
+        with jax.default_matmul_precision("highest"), rime_routes("sm100"):
+            return attention_residuals._adapted_shift(
+                values, jnp.asarray(at_forms["scalar"]), None, jnp.asarray(starts_np), tables, valid_np,
+                norm_eps=1e-6, scaled=True, shifted_partial=False, xla_epilogue=epilogue, interpret=True)
+
+    formed, shifted = (np.asarray(bf16_read(epilogue), np.float64) for epilogue in (True, False))
+    assert_rows_near(formed.reshape(-1, formed.shape[-1]), shifted.reshape(-1, shifted.shape[-1]),
+                     "bf16 scalar read formed in XLA", scaled=2.0 ** -12)
 
     def scalar_obj(st, anc, a_m, b_m, *, interpret):
         values = (*(jnp.asarray(v) for v in vals_np[:-1]), mixed_sources.Partial(st, anc))
