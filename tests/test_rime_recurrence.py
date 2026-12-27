@@ -457,17 +457,21 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
     from dew.nn.kernels import assembled
     from dew.nn.linear import STEP, decode_step
 
-    rows, heads, width = 2, 2, 128
+    width = 128
 
     def shaped(shape, dtype=jnp.float32):
         return jax.ShapeDtypeStruct(shape, dtype)
 
     f32, bf16 = jnp.float32, jnp.bfloat16
-    for held, keyed, valued in ((f32, f32, f32), (bf16, f32, f32), (bf16, bf16, f32), (bf16, f32, bf16)):
+    cases = ((2, 2, 2, f32, f32, f32), (2, 2, 2, bf16, f32, f32),
+             (2, 2, 2, bf16, bf16, f32), (2, 2, 2, bf16, f32, bf16),
+             (32, 8, 16, bf16, bf16, bf16))
+    for rows, groups, heads, held, keyed, valued in cases:
         def token(state, query, key, value, g, beta):
             return decode_step(STEP, state, query, key, value, g, beta, None)
 
-        vectors = [shaped((rows, heads, width), dtype) for dtype in (keyed, keyed, valued)]
+        keys = shaped((rows, groups, width), keyed)
+        vectors = [keys, keys, shaped((rows, heads, width), valued)]
         gates = [shaped((rows, heads)) for _ in range(2)]
         operands = (shaped((rows, heads, width, width), held), *vectors, *gates)
         lowered = lowered_for(token, operands, "sm103")
