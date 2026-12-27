@@ -219,8 +219,9 @@ def _readers(lowered, count):
 
 
 @RIME_LAUNCHES
-@pytest.mark.parametrize("factors", [jnp.bfloat16, jnp.float32])
-def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(factors):
+@pytest.mark.parametrize("factors,train", [(jnp.bfloat16, False), (jnp.float32, False),
+                                           (jnp.bfloat16, True)], ids=["narrow", "wide", "training"])
+def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(factors, train):
     """The grouped write accepts fp32 factors on bf16 streams, and the down projection
     and injection share one product beside Rime's separate gated read."""
     from kernel_compile import lowered_for
@@ -238,23 +239,32 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(fact
     def update(params, x, branch, weights):
         return site.apply(params, x, Injected(branch, weights))
 
+    def training(*args):
+        values, pull = jax.vjp(update, *args)
+        return values, pull(jax.tree.map(jnp.ones_like, values))
+
     with generation.chosen(rms_norm="rime", gated_read="rime"):
-        lowered = lowered_for(update, (variables, streams, output, injection), "sm103")
+        lowered = lowered_for(training if train else update, (variables, streams, output, injection), "sm103")
     calls = kernel_calls(lowered)
     norm, = (call for call in calls if call.name == "row_norm_fwd")
     assert ((rows, 2048), "bf16") in norm.signature[0], norm.signature
     products = [shape for call in calls if call.name == "gemm" for shape, _ in call.signature[1]]
     assert (rows, 260) in products and (rows, 4) not in products, products
     consumers = list(_readers(lowered, rows * 4))
-    down, = [stats for shapes, stats in consumers if (8192, 260) in shapes]
+    down, = [stats for shapes, stats in consumers if (8192, 260) in shapes and (rows, 8192) in shapes]
     assert all((8192, 4) not in shapes for shapes, _ in consumers)
     # Injection weights have the same shape. Require the exact same statistic in both consumers.
-    assert any(stats & down for shapes, stats in consumers if (8192, 260) not in shapes
-               and ((rows, 8192) in shapes or (256, 8192) in shapes)), consumers
+    shared = [shapes for shapes, stats in consumers if (8192, 260) not in shapes and stats & down]
+    assert any((rows, 8192) in shapes or (256, 8192) in shapes for shapes in shared), consumers
+    if train:
+        # Each backward reads the same stream rows, with a different cotangent:
+        # [rows, width] for the gate and [rows, rank + streams] for the matrix gradient.
+        for cols in (2048, 260):
+            assert any({(rows, 8192), (rows, cols)} <= shapes for shapes in shared), (cols, consumers)
 
 
 @RIME_LAUNCHES
-@pytest.mark.parametrize("kind", ["direct", "dense", "train", "master", "experts"])
+@pytest.mark.parametrize("kind", ["direct", "dense", "train", "weights", "master", "experts"])
 def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
     """The optimized projection reads the scale and row statistic along with the unscaled input."""
     from kernel_compile import lowered_for
@@ -273,24 +283,32 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
 
     def projected(x, scale, w, sizes):
         norm = RMSNorm(dtype=x.dtype, scale_after_cast=True).bind({"params": {"scale": scale}})
-        normalized = residual_normed(norm, x) if kind == "direct" else _read_prenormed(norm, x)
+        # Isolate the weight pullback from the checkpoint boundary in the other training case.
+        prenorm = residual_normed if kind in ("direct", "weights") else _read_prenormed
+        normalized = prenorm(norm, x)
         if kind == "experts":
             return gemm.gemm(normalized.reshape(rows, depth), w, sizes, out_dtype=x.dtype,
                              precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
         return Dense(width, use_bias=False, dtype=x.dtype).apply({"params": {"kernel": w}}, normalized)
 
     def trained(x, scale, w, sizes):
-        out, pull = jax.vjp(lambda x, scale: projected(x, scale, w, sizes), x, scale)
+        if kind == "weights":
+            out, pull = jax.vjp(lambda x, scale, w: projected(x, scale, w, sizes), x, scale, w)
+        else:
+            out, pull = jax.vjp(lambda x, scale: projected(x, scale, w, sizes), x, scale)
         return out, *pull(out)
 
     with generation.chosen(rms_norm="rime", grouped_matmul="rime"):
-        lowered = lowered_for(trained if kind == "train" else projected, args, "sm103")
+        lowered = lowered_for(trained if kind in ("train", "weights") else projected, args, "sm103")
     launches = list(_readers(lowered, rows))
     product, = [stats for shapes, stats in launches if {matrix, (depth,), (rows, depth)} <= shapes]
     assert product, launches
-    if kind == "train":
+    if kind in ("train", "weights"):
         assert any(product & stats for shapes, stats in launches
                    if matrix not in shapes and (rows, depth) in shapes), launches
+    if kind == "weights":
+        assert any(product & stats for shapes, stats in launches
+                   if {(rows, depth), (rows, width)} <= shapes), launches
 
 
 def _decoder_step(model, batch, length):
