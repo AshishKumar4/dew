@@ -356,6 +356,10 @@ def test_a_direct_main_reuses_the_prior_graded_lineage_hidden_by_a_lane(
               "    assert Path('tests/fixtures/main').read_text()\n")
     written(tmp_path, {"test_lineage.py": source})
     out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    # Two distinct Git writes with the same bytecode cache stamp (whole second and size).
+    module = tmp_path / name
+    second = int(module.stat().st_mtime)
+    os.utime(module, (second, second))
     base = commit(tmp_path, "prior main")
     monkeypatch.setenv("DEW_PUBLISH_RESULT_POINTERS", "1")
     # Each real fleet task starts a fresh interpreter on its own checkout.
@@ -370,11 +374,12 @@ def test_a_direct_main_reuses_the_prior_graded_lineage_hidden_by_a_lane(
     assert green["row"]["exitCode"] == 0 and "result_pointer" not in green["row"]
     pointer = {"key": request["green"]}
     ci.records.store("token").put(main_key, json.dumps(pointer).encode())
-    (tmp_path / name).write_text(source.replace("fixtures/main", "fixtures/lane"))
+    module.write_text(source.replace("fixtures/main", "fixtures/lane"))
+    os.utime(module, (second, second + 0.5))
     commit(tmp_path, "lane reads different inputs")
     ci.run_keys.head_commit.cache_clear()
     ci.task("3.12", [name], "", out, 120)
-    (tmp_path / name).write_text(source)
+    module.write_text(source)
     tip = commit(tmp_path, "ungraded main restores its original inputs")
     monkeypatch.setenv("DEW_MAINLINE", tip)
     common = ci.shared("3.12")

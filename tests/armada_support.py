@@ -77,6 +77,9 @@ def cached(monkeypatch, url: str) -> None:
     monkeypatch.setenv("DEW_XLA_CACHE_URL", url)
     monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "token")
     monkeypatch.delenv("DEW_RECORDS", raising=False)
+    # These tasks simulate different checkouts in one tree. A same-size edit in the same second
+    # would let the next branch execute the previous branch's cached module.
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
 
 
 def lifetime_task(ci, tmp_path, monkeypatch, cache_worker, files: dict[str, str],
