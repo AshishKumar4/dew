@@ -1671,7 +1671,7 @@ class Checkpoints:
                     _refuse_lacking(_paths(template) - _paths(kept), f"{path} ({name})")
                     stored, template = narrowed(stored, template), kept
                 if template is not None:
-                    check_packed(template, stored, custom, root=(*owner, name))
+                    check_packed(template, custom, root=(*owner, name))
                     with HeldRows.read().under((name,)).reading():
                         _refuse_reshaped(template, stored, f"{path} ({name})")
                     # Read into the template's containers: a sown collection's tuples (Flax's `sow`), which
@@ -2124,7 +2124,7 @@ class Checkpoints:
         held = metadata['rollout']
         typed = {key: value for key, value in template.items() if key in held}
         wanted = _stored_template({'rollout': typed}, metadata)
-        check_packed(wanted, metadata, snapshot.custom_metadata or {})
+        check_packed(wanted, snapshot.custom_metadata or {})
         _refuse_reshaped(wanted, metadata, self._local_source(step) if from_local else self.directory)
         restored = self._restored(step, wanted, jax.tree.map(lambda want: _read(want, want.dtype), wanted),
                                   local=from_local)
@@ -2244,7 +2244,7 @@ class Checkpoints:
             self._check_placement(step, state_tree, snapshot, recovery)
         # The extra leading axis of a byte-plane stack belongs to the encoding.
         # Compare model rows before replacing the requests with their storage form.
-        check_packed(state_tree, logical, snapshot.custom_metadata or {})
+        check_packed(state_tree, snapshot.custom_metadata or {})
         _refuse_reshaped(state_tree, logical, where)
         state_tree, targets, p_plan = _plane_templates(
             state_tree, deltas, p_path, p_deltas, p_node)

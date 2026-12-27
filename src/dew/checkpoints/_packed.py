@@ -79,18 +79,19 @@ def packed_fields(tree: Mapping) -> dict:
     return fields
 
 
-def check_packed(template, stored, custom: Mapping, *, root: tuple[str, ...] = ()) -> None:
+def check_packed(template, custom: Mapping, *, root: tuple[str, ...] = ()) -> None:
     """Compare the requested records at their storage paths, after expanding
     any layer banks. Equal physical planes can hold different logical shapes.
-    A supplied value absent from the checkpoint is kept by the caller.
+    An earlier bank with only a digest leaf has no descriptor. Its
+    encoder is checked when the requested template reads that leaf.
     """
     from dew.checkpoints._state_trees import _at
 
-    if "packed" not in custom:
+    if not (fields := custom.get("packed")):
         return
     for path, requested in _descriptors(template):
-        found = _at(custom["packed"], (*root, *path))
-        if found != requested and _at(stored, path) is not None:
+        found = _at(fields, (*root, *path))
+        if found is not None and found != requested:
             name = "/".join((*root, *path))
             raise ValueError(f"{name} was saved as {found}, but the restore requests {requested}")
 
