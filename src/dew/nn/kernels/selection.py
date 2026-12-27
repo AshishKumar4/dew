@@ -336,7 +336,7 @@ def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, .
     first = candidates[0]
     refusal = None
     for kernel in candidates:
-        failures = kernel.refusals(case, forced=insisted is not None or kernel is first)
+        failures = kernel.refusals(case, forced=kernel is first)
         if (failed := next(failures, None)) is None:
             return kernel, first.name, refusal, insisted
         if kernel is first:
