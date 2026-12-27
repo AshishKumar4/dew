@@ -35,7 +35,8 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
         f"        log.write(' '.join([name, os.environ['JAX_PLATFORMS'], os.environ['{tier_wire.PREPARE}'],\n"
         f"                            os.environ['{tier_wire.UNIT}']]) + chr(10))\n"
         "@pytest.mark.generations('sm90', beside=True)\ndef test_decodes():\n    said('test_decodes')\n"
-        "@pytest.mark.prepares\n@pytest.mark.users_process\ndef test_as_a_user():\n    said('test_as_a_user')\n")})
+        "@pytest.mark.prepares\n"
+        "@pytest.mark.users_process\ndef test_as_a_user():\n    said('test_as_a_user')\n")})
     interpreter(tmp_path, "3.12")
     monkeypatch.setattr(ci.session, "fetch_fixtures", lambda *_: None)
     # The caller's own pytest selection and installed plugins must not decide which
