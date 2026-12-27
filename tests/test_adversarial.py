@@ -161,22 +161,6 @@ def runs(tmp_path_factory):
     return student, batch
 
 
-@attending("xla")
-def test_validation_does_not_advance_the_spectral_statistics(runs):
-    config, batch = runs
-    task = config.build()
-    variables = task.init(jax.random.key(1))
-    step = Step(jnp.asarray(0), jax.random.key(2), None)
-    _, aux = task.validation_loss(variables, batch, step)
-    _, trained = task.loss(variables, batch, step)
-    # The heads' spectral norms enter the discriminator's hinge; the total hides them, the generator's
-    # hinge on the same scores cancelling the discriminator's fake term wherever both are linear.
-    assert aux.metrics["discriminator"] != trained.metrics["discriminator"]
-    assert aux.variables is None
-    assert any(not np.array_equal(before, after) for before, after in zip(
-        jax.tree.leaves(variables[SPECTRAL]), jax.tree.leaves(trained.variables[SPECTRAL]), strict=True))
-
-
 def sided(task, variables, batch, step, names):
     """The gradient of `task`'s whole loss (`names` None) or of its parts `names` alone, each at the weight
     the whole gives it (R1's `r1_weight`), over `variables`' parameters."""
@@ -193,25 +177,33 @@ CRITIC, STUDENT = ("discriminator", "r1"), ("generator", "distillation")
 
 
 @attending("xla")
-def test_each_side_trains_on_its_own_loss(runs):
+def test_each_side_trains_on_its_own_loss_and_validation_advances_no_spectral_statistics(runs):
     """The heads take no gradient from the student's losses and the student none from the heads', exactly,
     and the heads' a nonzero one from theirs; the teacher is not a parameter (a configured run's
-    objective)."""
+    objective). Its validation loss reads the heads' spectral statistics and advances none, where its
+    training loss advances them: one task built and drawn for both."""
     config, batch = runs
     task = config.build()
     assert isinstance(task, AdversarialDistillationObjective)
-    params = task.init(jax.random.PRNGKey(1))
-    assert TEACHER not in params["params"]
-    step = Step(step=jnp.asarray(0), key=jax.random.PRNGKey(2), ema=None)
+    variables = task.init(jax.random.key(1))
+    assert TEACHER not in variables["params"]
+    step = Step(jnp.asarray(0), jax.random.key(2), None)
+    _, aux = task.validation_loss(variables, batch, step)
+    _, trained = task.loss(variables, batch, step)
+    # The heads' spectral norms enter the discriminator's hinge; the total hides them, the generator's
+    # hinge on the same scores cancelling the discriminator's fake term wherever both are linear.
+    assert aux.metrics["discriminator"] != trained.metrics["discriminator"]
+    assert aux.variables is None
+    assert any(not np.array_equal(before, after) for before, after in zip(
+        jax.tree.leaves(variables[SPECTRAL]), jax.tree.leaves(trained.variables[SPECTRAL]), strict=True))
     # One program a part, not each of the model's operations dispatched alone (332 compiles, row 7664).
-    critic, student = (jax.jit(functools.partial(sided, task, names=names))(params, batch, step)
+    critic, student = (jax.jit(functools.partial(sided, task, names=names))(variables, batch, step)
                        for names in (CRITIC, STUDENT))
     assert all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(student[DISCRIMINATOR]))
     for name in critic:
         if name != DISCRIMINATOR:
             assert all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(critic[name]))
     assert float(sum(jnp.abs(leaf).sum() for leaf in jax.tree.leaves(critic[DISCRIMINATOR]))) > 0
-
 
 SIDED_SEEDS = 8
 """Check 1's declared seeds for the whole loss's gradient against each side's, sized paired by `seeds_for`
@@ -222,7 +214,7 @@ def test_each_sides_gradient_is_the_whole_losss_there():
     """The whole loss's gradient in the heads' parameters on par with the heads' losses' alone, and in the
     student's with the student's losses' alone (check 1, the whole loss in float64 the truth), on the LADD
     step's drawn inputs (`ladd_step`): two programs summing one gradient, the other side's terms exactly
-    zero (`test_each_side_trains_on_its_own_loss`)."""
+    zero (`test_each_side_trains_on_its_own_loss_and_validation_advances_no_spectral_statistics`)."""
     def split(gradient):
         return {"heads": gradient[DISCRIMINATOR],
                 "student": {name: leaf for name, leaf in gradient.items() if name != DISCRIMINATOR}}

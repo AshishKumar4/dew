@@ -159,33 +159,6 @@ def test_a_row_exit_over_cross_attention_stops_its_passes_over_every_row():
                     truth_fn=scored(model.clone(dtype=jnp.float64), captured=True))
 
 
-def test_an_exit_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_cache():
-    """A looped decoder exiting each token at its gate's threshold over one cache its passes share
-    (`Loop.shared_cache`), its loop over Qwen 3.5's last two layers (a gated delta net, then full attention),
-    its weights drawn off their initialization so its rows exit at other passes, generating over a pool of
-    pages (`KVCache(page_size=...)`) draws the tokens it draws over a dense cache: each row's exiting pass's
-    keys and values kept at its tokens' slots, through the pages its table names (`kv_retention.kept_rows`),
-    its recurrent state by its row (row 17480: a pool of pages kept no row's own, and the exit was refused
-    over one; its review: a loop over the linear layers alone kept no pool)."""
-    from test_confidence_exit import _perturbed
-
-    from dew.nn.kernels import generation
-    from dew.nn.kv_cache import KVCache
-    from dew.sampling import Sampling, generate
-
-    decoder = _decoder("qwen35-tiny")
-    looped = decoder.with_passes(3, _mixed_block(decoder), exit_gate=True, exit_threshold=0.5)
-    model = looped.clone(loop=dataclasses.replace(looped.loop, exit_at="block", shared_cache=True))
-    variables, ids = model_draw(model, (2, 4), model.vocab_size)(0)
-    variables = _perturbed(variables, jax.random.key(17480))
-    paged = model.with_kv_cache(KVCache(page_size=4))
-    # The paged decode reads its gathered rows through the layer's attention, the dense cache's arithmetic.
-    with generation.chosen(paged_decode="gathered"):
-        drawn = [np.asarray(generate(held, variables, ids, 6, key=jax.random.key(0),
-                                     sampling=Sampling(temperature=0.0)).tokens) for held in (model, paged)]
-    np.testing.assert_array_equal(drawn[1], drawn[0])
-
-
 def _mixed_block(decoder) -> tuple[int, int]:
     """The block of `decoder`'s first two adjacent layers that pair a gated delta net's recurrent state with a
     full attention's keys: the mixed loop a paged pool's retention is read over (row 17480)."""
@@ -195,24 +168,39 @@ def _mixed_block(decoder) -> tuple[int, int]:
     return first, first + 2
 
 
-def test_a_cached_token_exiting_early_keeps_its_exiting_passs_keys_at_its_slot_in_a_paged_pool():
-    """A cached token of a looped decoder over a pool of pages (`KVCache(page_size=...)`), its passes sharing
-    one cache (`Loop.shared_cache`) over a gated delta net and full attention, exits at its gate's threshold:
-    with the threshold between two rows' first-pass gates, one row exits at the first pass and the other runs
-    on (`EXIT_PASSES`' chosen), whose later passes write every row's slot; the early row's keys at its token's
-    slot are its first pass's, as a decode of one pass from the same cache writes them
-    (`kv_retention.kept_rows`, row 17480's review: a witness whose rows exited alike read no retention)."""
+def test_an_exit_over_a_paged_pool_generates_as_over_a_dense_cache_and_keeps_each_rows_exiting_pass():
+    """A looped decoder exiting each token at its gate's threshold over one cache its passes share
+    (`Loop.shared_cache`), its loop over Qwen 3.5's mixed block (a gated delta net, then full attention), its
+    weights drawn off their initialization so its rows exit at other passes:
+    - generating over a pool of pages (`KVCache(page_size=...)`) draws the tokens it draws over a dense cache:
+      each row's exiting pass's keys and values kept at its tokens' slots, through the pages its table names
+      (`kv_retention.kept_rows`), its recurrent state by its row (row 17480: a pool of pages kept no row's
+      own, and the exit was refused over one; its review: a loop over the linear layers alone kept no pool);
+    - a cached token over the pool exits at its gate's threshold: with the threshold between two rows'
+      first-pass gates, one row exits at the first pass and the other runs on (`EXIT_PASSES`' chosen), whose
+      later passes write every row's slot; the early row's keys at its token's slot are its first pass's, as
+      a decode of one pass from the same cache writes them (row 17480's review: a witness whose rows exited
+      alike read no retention)."""
     from test_confidence_exit import _perturbed
 
+    from dew.nn.kernels import generation
     from dew.nn.kv_cache import TABLE, KVCache
     from dew.nn.protocols import EXIT_PASSES, EXITS
+    from dew.sampling import Sampling, generate
 
     decoder = _decoder("qwen35-tiny")
     looped = decoder.with_passes(3, _mixed_block(decoder), exit_gate=True, exit_threshold=0.5)
     loop = dataclasses.replace(looped.loop, exit_at="block", shared_cache=True)
-    paged = looped.clone(loop=loop).with_kv_cache(KVCache(page_size=4))
-    variables, ids = model_draw(paged, (2, 5), paged.vocab_size)(0)
+    model = looped.clone(loop=loop)
+    paged = model.with_kv_cache(KVCache(page_size=4))
+    variables, ids = model_draw(model, (2, 5), model.vocab_size)(0)
     variables = _perturbed(variables, jax.random.key(17480))
+    # The paged decode reads its gathered rows through the layer's attention, the dense cache's arithmetic.
+    with generation.chosen(paged_decode="gathered"):
+        drawn = [np.asarray(generate(held, variables, ids[:, :4], 6, key=jax.random.key(0),
+                                     sampling=Sampling(temperature=0.0)).tokens) for held in (model, paged)]
+    np.testing.assert_array_equal(drawn[1], drawn[0])
+
     _, prefilled = paged.apply({**variables, "cache": allocated_cache(paged, variables, 2)}, ids[:, :4],
                                decode=True, mutable=["cache"])
     entering = {**variables, "cache": prefilled["cache"]}
