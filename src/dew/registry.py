@@ -79,7 +79,7 @@ from jax.typing import DTypeLike
 from typing_extensions import Format, get_annotations, is_protocol
 
 from dew import _records
-from dew._records import JSON, boolean, class_record, integer, json_value, real, strings_of, text
+from dew._records import JSON, boolean, class_record, integer, json_value, real, scoped, strings_of, text
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -1013,12 +1013,9 @@ def recording() -> Iterator[_Written]:
         yield held
         return
     opened = _Written()
-    token = _WRITTEN.set(opened)
-    try:
+    with scoped(_WRITTEN, opened):
         yield opened
         opened.number()
-    finally:
-        _WRITTEN.reset(token)
 
 
 def _referred(written: _Written, key: int) -> JSON:
@@ -1083,11 +1080,8 @@ def _reading(record: Configured | Mapping[str, object]) -> Iterator[None]:
                 scan(entry)
 
     scan(record)
-    token = _READING.set(_Shared(candidates))
-    try:
+    with scoped(_READING, _Shared(candidates)):
         yield
-    finally:
-        _READING.reset(token)
 
 
 def _sharing(value: Mapping[str, object] | Mapping[RecordKey, object]) -> int | None:

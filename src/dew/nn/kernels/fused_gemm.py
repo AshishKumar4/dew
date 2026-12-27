@@ -54,6 +54,7 @@ from jax.extend import core as jax_core
 from jax.extend.core import primitives
 
 from dew import _cache
+from dew._records import scoped
 from dew._rime import cost as algebra_cost, facts as cost, op_work, pricing
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
@@ -142,21 +143,14 @@ def _discover(region, inputs):
     """Discover declarations without emitting a discarded GEMM or reporting one to the caller. A
     direct region's routes are its analysis; a fusible declaration is just a dot in this trace."""
     made: list = []
-    token = _FUSIBLES.set(made)
-    try:
-        with gemm.unbuilt(), generation.probing() as routes:
-            jax.eval_shape(region, *inputs)
-    finally:
-        _FUSIBLES.reset(token)
+    with scoped(_FUSIBLES, made), gemm.unbuilt(), generation.probing() as routes:
+        jax.eval_shape(region, *inputs)
     return made, routes
 
 
 def _fuse(region, inputs):
-    fusing = _FUSING.set(True)
-    try:
+    with scoped(_FUSING, value=True):
         return fuser.fuse(region)(*inputs)
-    finally:
-        _FUSING.reset(fusing)
 
 
 _FUSIBLES: contextvars.ContextVar[list | None] = _cache.collecting(_cache.outside_pricing(
@@ -216,18 +210,16 @@ def analysis(region, *inputs) -> Analysis:
     """`fused(region, *inputs)` traced for its shapes alone, nothing run: what its selectors decide, and
     its two prices (`priced`), so a pass fuses where the fused one is the less and no stage refused."""
     priced_calls: list = []
-    token = _PRICED.set(priced_calls)
     try:
-        # Discovery already observed the actual unbuilt direct calls. Only a region with a declared
-        # fusible product needs the fuser's own stage, launch and price decisions.
-        made, found = _discover(region, inputs)
-        if made:
-            with generation.probing() as found, gemm.unbuilt():
-                jax.eval_shape(functools.partial(_fuse, region), inputs)
+        with scoped(_PRICED, priced_calls):
+            # Discovery already observed the actual unbuilt direct calls. Only a region with a declared
+            # fusible product needs the fuser's own stage, launch and price decisions.
+            made, found = _discover(region, inputs)
+            if made:
+                with generation.probing() as found, gemm.unbuilt():
+                    jax.eval_shape(functools.partial(_fuse, region), inputs)
     except KernelRefused as refusal:
         return Analysis.rejected(refusal)
-    finally:
-        _PRICED.reset(token)
 
     def last(choice):
         return next((route for route in reversed(found) if route.choice == choice), None)

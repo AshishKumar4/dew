@@ -52,6 +52,7 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
 from dew._facts import Held
+from dew._records import scoped
 from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import (
@@ -143,12 +144,8 @@ def unbuilt():
     its value is XLA's program of the same outputs, so a pass that reads only the routes and the shapes
     (`fused_gemm.analysis`) traces no launch's kernel, whose body is most of a call's trace (on a
     compile-only H100, a 4B projection's and most of a fused region's)."""
-    token = _UNBUILT.set(True)
-    try:
-        with _cache.trial():
-            yield
-    finally:
-        _UNBUILT.reset(token)
+    with scoped(_UNBUILT, value=True), _cache.trial():
+        yield
 
 
 def _widened(rows, *, dtype):

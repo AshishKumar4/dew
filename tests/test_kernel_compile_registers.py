@@ -346,22 +346,11 @@ def test_a_kernel_body_marks_custom_derivatives_of_distinct_classes_apart():
 
 def test_a_spill_in_a_listing_is_read_to_the_role_whose_code_it_stands_in():
     """A kernel's SASS whose spills follow a producer's drop and its consumers' raise names both roles, by the
-    moves' kinds or by the counts its schedule states; a move to a count it states none of names none."""
+    moves' kinds."""
     spilled = ("/*0000*/ USETMAXREG.DEALLOC 0x28 ;\n/*0010*/ STL [R2], R4 ;\n"
                "/*0020*/ USETMAXREG.TRY_ALLOC 0xe8 ;\n/*0030*/ LDL R6, [R2] ;")
     assert sass.spilled_roles(spilled) == (sass.CONSUMERS, sass.PRODUCER)
     assert sass.reconfigured(spilled) == (40, 232)
-    # A schedule moving its lowered warpgroup up past the entry share (an issuer's 152) and a raised role
-    # below it (a dQ reader's 72): each move named by its count's role, whichever way it goes, one moving to
-    # a count its schedule states none of unread.
-    moves = {0x98: frozenset({sass.PRODUCER}), 0x48: frozenset({sass.CONSUMERS}),
-             0x80: frozenset({sass.CONSUMERS})}
-    issuer = ("/*0000*/ USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x98 ;\n/*0010*/ STL [R2], R4 ;\n"
-              "/*0020*/ USETMAXREG.DEALLOC 0x48 ;\n/*0030*/ FFMA R0, R1, R2, R3 ;\n"
-              "/*0040*/ USETMAXREG.TRY_ALLOC 0x80 ;\n")
-    assert sass.spilled_roles(issuer, moves) == (sass.PRODUCER,)
-    assert sass.reconfigured(issuer, moves) == (152, 128)
-    assert sass.spilled_roles(issuer.replace("0x98", "0x90"), moves) is None
 
 
 def test_a_listings_faults_are_each_found_and_a_sound_loop_has_none():

@@ -283,12 +283,6 @@ def dispatch_asynchronously() -> None:
         os.environ.setdefault(ASYNC_DISPATCH, "1")
 
 
-def backend_option(name: str) -> str | None:
-    """The value XLA's backend option `name` takes in this process's XLA_FLAGS
-    (`_xla_flags.backend_option`)."""
-    return _xla_flags.backend_option(os.environ.get("XLA_FLAGS", ""), name)
-
-
 FRACTIONS = ("XLA_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_MEM_FRACTION")
 """The environment variables JAX reads a GPU pool's share from, its current name first; it refuses a run
 that sets both (jaxlib's `xla_client.generate_pjrt_gpu_plugin_options`)."""
@@ -715,9 +709,6 @@ def deterministic_ops_requested() -> bool:
     return (xla_flag('xla_gpu_deterministic_ops') or '').lower() in ('true', '1')
 
 
-
-
-
 def primary_context(ordinal: int) -> tuple[ctypes.CDLL, ctypes.c_void_p, ctypes.c_int]:
     """Retain the primary context of the visible CUDA device `ordinal`, the
     one JAX's runtime runs in: the driver library, the context and the
@@ -828,7 +819,6 @@ def connect_at_creation() -> None:
     all-to-all one GPU entered and the other never did needed (ledger 2901).
     NCCL reads the variable as it first starts, so `import dew` sets it."""
     os.environ.setdefault("NCCL_RUNTIME_CONNECT", "0")
-
 
 
 # `import dew` imports this module, and writes Dew's own flags (dew/__init__.py), before anything it imports

@@ -42,6 +42,8 @@ from typing import Protocol
 
 from etils import epath
 
+from dew._records import scoped
+
 if sys.platform != "win32":
     import fcntl
 
@@ -352,11 +354,8 @@ def swapped(directory: Path, foreign: Callable[[Entries, Entries, Path], set[Pat
             if staging.stat().st_gid != before.st_gid:
                 os.chown(staging, -1, before.st_gid)
             staging.chmod(0o700 | (stat.S_IMODE(before.st_mode) & stat.S_ISGID))
-        staged = _STAGED.set((Path(os.path.abspath(staging)), directory))
-        try:
+        with scoped(_STAGED, (Path(os.path.abspath(staging)), directory)):
             yield staging
-        finally:
-            _STAGED.reset(staged)
         with _publishing(lock):
             held_at = existing()
             written = _entries(staging)

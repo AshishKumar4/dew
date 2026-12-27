@@ -344,7 +344,7 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
     The prologue (the l2 norm, the queries' scale, the gates' activations) and the epilogue (the
     skip, the gated RMS norm) are the decode step's arithmetic (`recurrence.step_reference`) on every
     token, in at least fp32. The recurrence between them runs on the kernel the delta rule's selector gives
-    each product (`GATED_DELTA`, `port_kernel`: Rime's chunked launches, the port of fla's kernels,
+    each product (`GATED_DELTA`: Rime's chunked launches, the port of fla's kernels,
     `fla_rule`, or a TPU's Pallas scan); without the delta rule, a rated decay (Mamba2's SSD) runs on the
     kernel the scan's selector gives each product (`SCAN`: Rime's linear rule, the port of mamba_ssm's
     kernels, or a TPU's Pallas scan where its tiling covers the geometry); else on the portable math
@@ -962,13 +962,6 @@ launches where its planner takes the call on the target, else the port on any
 GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned
 calls on TPU, row 7940), else the plain-JAX mainloop (`xla_mainloop`), the forms derived from the token
 update."""
-
-
-def port_kernel(*args, report: bool = True, **kwargs) -> str:
-    """The kernel `GATED_DELTA` gives a call (`port_case`'s), reported unless `not report`. A named kernel
-    insists on it except where the rule's kernels hand off the form to the portable math."""
-    case = port_case(*args, **kwargs)
-    return select(GATED_DELTA, case).kernel if report else selected(GATED_DELTA, case).name
 
 
 def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
@@ -1700,7 +1693,7 @@ def rwkv6(hooks: recurrence.Hooks) -> bool:
 
 
 def chunk_rounding(delta: bool, dtype, *, released: bool = False) -> bool:
-    """Whether a call of `dtype` on the delta rule's route (`chunk`, `port_kernel`) takes the run's fast
+    """Whether a call of `dtype` on the delta rule's route (`chunk`, `GATED_DELTA`) takes the run's fast
     forms' numbers (`fast_rounding`): a form whose upstream release is its bar (docs/design/testing.md) at
     that release's rounding, the delta rule's, fla's (TF32 products in an fp32 call), and fla's simple GLA
     without it (`released`, `simple_gla`): its states and scores bf16 at each product, its sums fp32 (fla

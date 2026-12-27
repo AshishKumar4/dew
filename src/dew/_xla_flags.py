@@ -18,25 +18,6 @@ SPACE = " \t\r\n"
 character Python counts as whitespace."""
 
 
-def backend_option(flags: str, name: str) -> str | None:
-    """The value XLA's backend option `name` takes in `flags`, as XLA merges every
-    `--xla_backend_extra_options` into one map of comma-separated `key=value` entries (a later entry of a key
-    winning), or None where none names it; an entry without `=` holds the empty value."""
-    return backend_entries(*(value(key, span) for key, span in spans(flags)
-                             if key == "--xla_backend_extra_options")).get(name)
-
-
-def backend_entries(*options: str) -> dict[str, str]:
-    """Read process and per-compile backend settings with the same last-entry precedence."""
-    entries = {}
-    for option in options:
-        for entry in option.split(","):
-            key, _, held = entry.partition("=")
-            if key.strip():
-                entries[key.strip()] = held.strip()
-    return entries
-
-
 def spans(flags: str) -> list[tuple[str, str]]:
     """`flags` (an XLA_FLAGS value, a file of them read for its flags, `_stated`) as XLA splits it: each flag
     its name (`--xla_...`) and its span (`_lexed`)."""

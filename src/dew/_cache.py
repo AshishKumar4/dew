@@ -848,11 +848,8 @@ def _holding(context, value) -> Iterator[None]:
         with context(value):
             yield
         return
-    token = context.set(value)
-    try:
+    with scoped(context, value):
         yield
-    finally:
-        context.reset(token)
 
 
 @contextlib.contextmanager
@@ -1188,12 +1185,8 @@ def ambient_at[Value](variable: contextvars.ContextVar[Value], value: Value) -> 
     `ambient_types` kept from the recordings around it (`answering`): set within a model's own trace (a
     loop's later pass), a program held around the block holds where its caller takes it, never at the types
     the block sets alone."""
-    with answering(ambient_types):
-        token = variable.set(value)
-        try:
-            yield
-        finally:
-            variable.reset(token)
+    with answering(ambient_types), scoped(variable, value):
+        yield
 
 
 def ambient() -> tuple:

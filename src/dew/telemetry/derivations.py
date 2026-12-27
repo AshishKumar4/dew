@@ -168,13 +168,9 @@ def recording[Into: Recorded](recorded: Into) -> Iterator[Into]:
     """Within the block, every rewrite and stored lookup this context records, in `recorded` (a `Recorded`,
     the kernel report's with its misses beside them) as well as its records': a search's own, whatever the
     records hold besides. A proposal's rewrites are recorded once it is kept (`commit`)."""
-    token = _RECORDING.set((*_RECORDING.get(), recorded))
-    stored_token = _STORED_RECORDING.set((*_STORED_RECORDING.get(), recorded))
-    try:
+    with (scoped(_RECORDING, (*_RECORDING.get(), recorded)),
+          scoped(_STORED_RECORDING, (*_STORED_RECORDING.get(), recorded))):
         yield recorded
-    finally:
-        _STORED_RECORDING.reset(stored_token)
-        _RECORDING.reset(token)
 
 
 def scope() -> contextlib.AbstractContextManager[None]:
@@ -190,13 +186,9 @@ def proposing[Into: Recorded](proposal: Into) -> Iterator[Into]:
     stored lookups and verdicts, the store's work done either way, counted in the records' count and every
     `recording` open at once."""
     held_by = _current()
-    token = _SCOPE.set(Records(stored=held_by.stored, verdicts=held_by.verdicts, spans=held_by.spans))
-    held = _RECORDING.set((proposal,))
-    try:
+    with (scoped(_SCOPE, Records(stored=held_by.stored, verdicts=held_by.verdicts, spans=held_by.spans)),
+          scoped(_RECORDING, (proposal,))):
         yield proposal
-    finally:
-        _RECORDING.reset(held)
-        _SCOPE.reset(token)
 
 
 def commit(proposal: Recorded) -> None:

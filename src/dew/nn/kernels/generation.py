@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 from dew import _keys
 from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
+from dew._records import scoped
 from dew.nn.kernels.targets import (
     TARGETS,
     GpuTarget,
@@ -1460,11 +1461,8 @@ def lowered_by_each[**P, R](branch: Callable[P, R]) -> dict[str, Callable[P, R]]
     def lowered_by(platform: str) -> Callable[P, R]:
         @functools.wraps(branch)
         def traced(*args: P.args, **kwargs: P.kwargs) -> R:
-            token = LOWERED_FOR.set(platform)
-            try:
+            with scoped(LOWERED_FOR, platform):
                 return branch(*args, **kwargs)
-            finally:
-                LOWERED_FOR.reset(token)
 
         return traced
 

@@ -16,7 +16,6 @@ from dew.nn.kernels.kernel_names import kernel_of, launch_name, native
 from dew.nn.kernels.sass import (
     moves_of,
     reconfigured,
-    roles_moved,
     sass_findings_of,
     sass_listing,
     spilled_roles,
@@ -61,17 +60,17 @@ class Binary:
     """The launch that called it when multiple sites share an executable entry."""
     spilled_in: tuple[str, ...] | None = ()
     """The roles whose code its spill stands in (`spilled_roles`: `PRODUCER`, `CONSUMERS`), read `decoded` or
-    for its `spills` (`binaries`, certification's); empty where it spills none; None where not read, no
-    disassembler listed it (`disassembler`), or it moves to a count its schedule states no role of."""
+    for its `spills` (`binaries`, certification's); empty where it spills none; None where not read or no
+    disassembler listed it (`disassembler`)."""
     threads: int | None = None
     """Threads per block from the executable's launch dimensions. A standalone cubin has only
     its declared limit (`.nv.info`'s `EIATTR_MAX_THREADS`), if supplied."""
     decreased: int | None = None
     raised: int | None = None
-    """The registers its lowered warpgroup (its producer's) moves to and its raised roles raise to at most, as
-    its machine code reconfigures them (`reconfigured`), each move named by the role its schedule moves to its
-    count (`sass.roles_moved`), or, with none, by its way (USETMAXREG's deallocation and allocation, its PTX's
-    `setmaxnreg.dec` and `.inc`); None where it moves none of them, or no disassembler read it."""
+    """The registers its lowered warpgroup (its producer's) moves to and its raised roles raise to, as its
+    machine code reconfigures them (`reconfigured`), each move named by its way (USETMAXREG's deallocation and
+    allocation, its PTX's `setmaxnreg.dec` and `.inc`); None where it moves none of them, or no disassembler
+    read it."""
     moved: tuple[int, ...] | None = None
     """Every count its machine code moves a warp's registers to, either way (`moves_of`), in its order: a
     lowered warpgroup raised past the entry share among them; None where no disassembler read it."""
@@ -138,18 +137,16 @@ def carried_entries(thunks: list[tuple[str, bytes]], *,
     return found
 
 
-def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool, registers: int, traced: str,
+def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool, registers: int,
                  listing: str | None = None) -> dict:
-    """SASS-derived fields for a cubin (`decoded_entry`, `binary_of`) of the kernel `traced`
-    (`launch_name`'s) launching at `registers` a thread, reusing `listing` where given: its roles named by
-    the counts its schedule moves them to (`roles_moved`)."""
+    """SASS-derived fields for a cubin (`decoded_entry`, `binary_of`) launching at `registers` a thread,
+    reusing `listing` where given."""
     if listing is None:
         listing = sass_listing(elf) if decoded or (spills and spilling) else None
-    moves = roles_moved(traced)
-    decreased, raised = (None, None) if listing is None else reconfigured(listing, moves)
+    decreased, raised = (None, None) if listing is None else reconfigured(listing)
     return {
         "sass": (None if listing is None else sass_findings_of(listing, registers)) if decoded else (),
-        "spilled_in": (None if listing is None else spilled_roles(listing, moves)) if spilling else (),
+        "spilled_in": (None if listing is None else spilled_roles(listing)) if spilling else (),
         "decreased": decreased,
         "raised": raised,
         "moved": None if listing is None else moves_of(listing),
@@ -160,8 +157,7 @@ def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool, regi
 def decoded_entry(binary: Binary, elf: bytes, *, decoded: bool = True, spills: bool = False) -> Binary:
     """Add SASS data without parsing the cubin headers or thunk proto a second time."""
     return dataclasses.replace(binary, **_sass_fields(elf, spilling=binary.frame, decoded=decoded,
-                                                      spills=spills, registers=binary.registers,
-                                                      traced=launch_name(binary.kernel, binary.launch)))
+                                                      spills=spills, registers=binary.registers))
 
 
 def decoded_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool,
@@ -243,7 +239,6 @@ def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = F
         if max_threads is not None:
             threads = math.prod(max_threads)
     kernel, launch, index = kernel_of(function)
-    fields = _sass_fields(elf, spilling=frame, decoded=decoded, spills=spills,
-                          registers=registers, traced=launch_name(kernel, launch),
+    fields = _sass_fields(elf, spilling=frame, decoded=decoded, spills=spills, registers=registers,
                           listing=listing)
     return Binary(kernel, launch, registers, frame, kind=kind, threads=threads, index=index, **fields)

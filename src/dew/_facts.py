@@ -114,11 +114,8 @@ def recording(*, alone: bool = False) -> Iterator[Facts]:
 
     _cache.untraced(_RECORDINGS)
     reads: dict[Hashable, tuple[Callable[[], Hashable], Hashable]] = {}
-    token = _RECORDINGS.set((reads,) if alone else (*_RECORDINGS.get(), reads))
-    try:
+    with scoped(_RECORDINGS, (reads,) if alone else (*_RECORDINGS.get(), reads)):
         yield reads
-    finally:
-        _RECORDINGS.reset(token)
 
 
 def detached() -> contextlib.AbstractContextManager[None]:

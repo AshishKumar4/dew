@@ -18,6 +18,7 @@ from flax.linen.transforms import lift_direct_transform
 from jax.extend import core as jcore
 
 from dew._cache import outside_pricing
+from dew._records import scoped
 from dew.nn.programs import rebound
 
 _FANNED: contextvars.ContextVar[set[str] | None] = outside_pricing(
@@ -160,11 +161,8 @@ def fanned_streams(module: nn.Module, shape: int | tuple[int, ...], *, parameter
     streams = {name: split_rng(module, name, shape) for name in held}
     drawn: set[str] = set()
     parent = _FANNED.get()
-    token = _FANNED.set(drawn)
-    try:
+    with scoped(_FANNED, drawn):
         yield streams
-    finally:
-        _FANNED.reset(token)
     if parent is not None:
         parent.update(drawn)
     if module.scope is not None:
