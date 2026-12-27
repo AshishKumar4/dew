@@ -1011,7 +1011,10 @@ def _moved_narrow(move: Callable[[jax.Array], jax.Array], operand: jax.Array, dt
     if copy is None:
         # The narrowing a step's copy of the operand would stand in for, marked on the cast itself where it
         # does.
-        with jax.named_scope(NARROW_READ) if copied else contextlib.nullcontext():
+        # A gathered copy replaces this conversion in the forward.
+        # The move's derivative acts on the master, skipping the cast.
+        with jax.named_scope(GATHERED_WEIGHTS), (
+                jax.named_scope(NARROW_READ) if copied else contextlib.nullcontext()):
             copy = operand.astype(dtype)
     return move(copy).astype(operand.dtype)
 
