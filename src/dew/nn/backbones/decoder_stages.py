@@ -22,6 +22,7 @@ from ..attention_residuals import ReadBank, SpanReads
 from ..dense import QUANTIZATION, captures_any_method
 from ..hyper_connections import Carried
 from ..kv_cache import STAGED
+from ..pass_rules import residual_reads
 from ..precision import at_least_fp32
 from ..sharding import pipeline_stages, stage_sites
 from .decoder_stack import (
@@ -38,11 +39,14 @@ from .decoder_stack import (
     weights_on_host,
 )
 from .layer_names import banked_layers, group_layers, holds_banks, stacks_run, stage_count
+from .layer_plan import scan_plan
 
 if TYPE_CHECKING:
     from dew.batch import Variables
 
+    from ..pass_rules import ResidualReads
     from .causal_transformer import CausalTransformer
+    from .decoder_stack import Loop
 
 
 LOOPED: contextvars.ContextVar[bool] = _cache.read_as_fact(_cache.outside_pricing(
@@ -274,10 +278,13 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
                reading: bool = False, period: int | None = None) -> tuple[StackView, StageSplit] | None:
     """Select a resident, banked or periodic run, or leave the span unrolled. A residual-read pass's span of
     alike sub-blocks (`SpanReads`) is one run of their `period`, a sub-block an iteration: its pass made its
-    bank for one only where it stacks (`span_stackable`, `looping._runs`)."""
+    bank for one only where it stacks (`span_stackable`, `looping.sub_block_runs`), and reads it where a
+    stage-local store holds it so (`_held_runs`)."""
     whole = StageSplit(0, decoder.num_layers, 0)
     if period is not None:
-        return StackView(((first, end - first),), periods=(period,)), whole
+        view = StackView(((first, end - first),), periods=(period,))
+        held = staged and ((first, end - first), period) in _held_runs(decoder)
+        return (_staged_view(decoder, view, staged, decode) if held else view), whole
     if reading:
         view = StackView.planned(decoder.scan_keys, ((first, end),), periodic=True, limit=decoder.bank_layers)
         return (view, whole) if view.repeats and _explicit_stackable(decoder, view) else None
@@ -289,9 +296,7 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
                 raise LayoutRefused(f"a loop over layers {span} splits the runs {list(view.groups)} "
                                     f"held by {list(staged)}")
             view = part
-        packed = () if QUANTIZATION in staged or 'params' not in staged else _packed_rows(decoder, view)
-        view = dataclasses.replace(view, staged=(*staged, *packed))
-        return dataclasses.replace(view, banked=_formed(decoder, view, decode)), whole
+        return _staged_view(decoder, view, staged, decode), whole
     view = resident_view(decoder, span, banked=bool(banked))
     if span is not None and banked and not set(view.groups).issubset(decoder.groups):
         raise LayoutRefused(f"a loop over layers {span} cuts through a bank held by {list(banked)}")
@@ -308,13 +313,52 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
     return (dataclasses.replace(view, staged=frozen) if frozen else view), whole
 
 
-def _held_apart(decoder: CausalTransformer, span: tuple[int, int] | None):
-    """A plain call over stacked weights or cache reads the corresponding layers. Skip the
-    mapping when no collection needs it."""
-    if (decoder.is_initializing() or pipeline_stages() > 1
-            or (scanned(decoder) and not (captures_any_method(decoder) and not _fetched(decoder, span)))):
+def _staged_view(decoder: CausalTransformer, view: StackView, staged: tuple[str, ...],
+                 decode: bool) -> StackView:
+    """`view` reading the runs a stage-local store holds (`staged`) in place, its immutable packed rows
+    with the parameters (`_packed_rows`) and the collections already in its layout (`_formed`)."""
+    packed = () if QUANTIZATION in staged or 'params' not in staged else _packed_rows(decoder, view)
+    view = dataclasses.replace(view, staged=(*staged, *packed))
+    return dataclasses.replace(view, banked=_formed(decoder, view, decode))
+
+
+def _held_runs(decoder: CausalTransformer) -> set[tuple[tuple[int, int], int | None]]:
+    """Each run of more than one layer a one-stage stage-local store holds stacked (`_held_view`), with its
+    period (None for a run of one body)."""
+    view = _held_view(decoder, 1)
+    return {(group, period) for group, period in zip(view.groups, view.periods or (None,) * len(view.groups),
+                                                     strict=True) if group[1] > 1}
+
+
+def _unread(decoder: CausalTransformer, span: tuple[int, int] | None, *, decode: bool, reading: bool,
+            period: int | None) -> bool:
+    """Whether a call over `span` would leave a run its stage-local store holds (`_held_runs`) unread in
+    place: a residual-read pass reads one run of its `period` (`SpanReads`), a read bank's or a scanned
+    span's layers run as their call plans them (none of the store's), and any other call the runs of its
+    own view (a decode's, whose residual reads run a layer at a time; a span's that cuts a run)."""
+    first, end = (0, decoder.num_layers) if span is None else span
+    held = {run for run in _held_runs(decoder) if run[0][0] < end and first < sum(run[0])}
+    if not held:
+        return False
+    if period is not None:
+        return held != {((first, end - first), period)}
+    if reading:
+        return True
+    view = resident_view(decoder, span, decode=decode)
+    return not held <= set(zip(view.groups, view.periods or (None,) * len(view.groups), strict=True))
+
+
+def _held_apart(decoder: CausalTransformer, span: tuple[int, int] | None, *, decode: bool, reading: bool,
+                period: int | None):
+    """A plain call over stacked weights or cache reads the corresponding layers, as does a call that would
+    leave a run a stage-local store holds unread in place (`_unread`). Skip the mapping when no collection
+    needs it."""
+    if decoder.is_initializing() or pipeline_stages() > 1:
         return None
     staged = stored_by_stage(decoder.variables)
+    if ((scanned(decoder) and not (captures_any_method(decoder) and not _fetched(decoder, span)))
+            and not (staged and _unread(decoder, span, decode=decode, reading=reading, period=period))):
+        return None
     # Ordinary per-layer weights and caches need no scan view. A residual walk can call this
     # boundary for every layer, so avoid rebuilding the full decoder's grouping for them.
     if not staged and not any((group := group_layers(name)) and len(group) > 1
@@ -373,8 +417,10 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
     (`SCANNED_SPAN`). Decode and stage initialization draw layers apart."""
     spanned = isinstance(prior_bank, ScannedSpan)
     prior_bank = None if spanned else prior_bank
+    reading = isinstance(prior_bank, ReadBank | SpanReads) or spanned
+    period = prior_bank.period if isinstance(prior_bank, SpanReads) else None
     stored = (off_stages(decoder, type(decoder).stack, functools.partial(stage_view, decoder))
-              or _held_apart(decoder, span))
+              or _held_apart(decoder, span, decode=decode, reading=reading, period=period))
     if stored is not None:
         return stored(decoder, x, train=train, decode=decode, per_layer_input=per_layer_input,
                       attention_metadata=attention_metadata, span=span, prior_bank=prior_bank,
@@ -404,7 +450,6 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
                 return _mapped(decoder, view, x, train, decode, per_layer_input, attention_metadata,
                                prior_bank, store, initialize=True)
         return unrolled(x, first, end)
-    reading = isinstance(prior_bank, ReadBank | SpanReads) or spanned
     if stages == 1 and not reading and not scanned(decoder):
         return unrolled(x, first, end)
     staged = stored_by_stage(decoder.variables)
@@ -418,7 +463,6 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
         # Allocate the cache as the store holds its banks. Existing per-layer entries stay separate.
         banked = (*banked, 'cache')
     if stages == 1:
-        period = prior_bank.period if isinstance(prior_bank, SpanReads) else None
         if (chosen := _one_stage(decoder, staged, banked, first, end, span, decode, reading=reading,
                                  period=period)) is None:
             return unrolled(x, first, end)
@@ -516,25 +560,62 @@ def pipelined(decoder: CausalTransformer, x, stages: int, *, decode: bool, banke
 
 
 def resident_view(decoder: CausalTransformer, span: tuple[int, int] | None = None, *,
-                  banked: bool = False, decode: bool = False) -> StackView:
+                  banked: bool = False, decode: bool = False, staging: bool = False) -> StackView:
     """Read a whole scan plan or the runs belonging to this span. Only resident layers can
     share a periodic body. A layer provider ends its run to publish to the next layer. Over a store that
     holds its runs stacked by stage, each layer no bank holds is by itself, as the store was laid out: layers
     that read alike may lie apart (`layer_names.placements`), which neither a trace nor the store's shapes
     tell (row 20398). A training step's forward alone, over the state its trainer declares
     (`sharding.stage_sites`), scans the layers it froze whole, a row an iteration where they lie; a `decode`
-    within one does not."""
+    within one does not. A residual-read loop's block, in a store stacked by stage or one a one-stage state
+    stacks (`staging`, `stage_view`), holds each run of alike sub-blocks its training passes read stacked at
+    their period (`_read_runs`)."""
     periodic = (scanned(decoder) and not banked and not decoder.provides
                 and 'streaming' not in decoder.variables and not weights_on_host(decoder.variables))
-    parts = decoder.loop_spans()
-    if span is not None:
-        parts = tuple((max(start, span[0]), min(stop, span[1])) for start, stop in parts
-                      if start < span[1] and stop > span[0])
     keys, held = decoder.scan_keys, decoder.variables.get('params', {})
     if stacks_run(held) and stage_count(held) == 1 and (decode or not stage_sites()):
         banked_by_run = banked_layers(decoder.variables)
         keys = tuple(key if index in banked_by_run else (key, index) for index, key in enumerate(keys))
+    loop = decoder.loop
+    reads = None if loop is None or loop.messages is not None else residual_reads(loop)
+    if (loop is not None and reads is not None and periodic and not decode
+            and (staging or stored_by_stage(decoder.variables))):
+        return _read_runs(decoder, loop, keys, reads, span)
+    parts = decoder.loop_spans()
+    if span is not None:
+        parts = tuple((max(start, span[0]), min(stop, span[1])) for start, stop in parts
+                      if start < span[1] and stop > span[0])
     return StackView.planned(keys, parts, periodic=periodic, limit=decoder.bank_layers)
+
+
+def _read_runs(decoder: CausalTransformer, loop: Loop, keys: tuple, reads: ResidualReads,
+               span: tuple[int, int] | None) -> StackView:
+    """The runs a stage-local store holds a residual-read loop's layers in (`resident_view`): each run of
+    alike sub-blocks of its block one run of their period, as a training pass reads them
+    (`looping.sub_block_runs`, `SpanReads`), so the pass reads it in place rather than stacking its layers
+    each step; a sub-block alone its layers each by itself, as `loop_spans` leaves them; the layers around the
+    block planned as a scan plans them; a run `span` cuts, its layers in the span each by itself."""
+    from .looping import sub_block_runs
+
+    runs, previous = [], 0
+    for start, end in loop.schedule(decoder.num_layers):
+        runs += scan_plan(keys, previous, start, limit=decoder.bank_layers, periodic=True)
+        for first, stop in sub_block_runs(decoder, reads, (start, end), grouped=True, keys=keys):
+            runs += ([((first, stop - first), reads.block_size)] if stop - first > reads.block_size
+                     else [((layer, 1), 1) for layer in range(first, stop)])
+        previous = end
+    runs += scan_plan(keys, previous, decoder.num_layers, limit=decoder.bank_layers, periodic=True)
+    if span is not None:
+        low, high = span
+        clipped = []
+        for (first, count), period in runs:
+            if low <= first and first + count <= high:
+                clipped.append(((first, count), period))
+            else:
+                clipped += [((layer, 1), 1) for layer in range(max(first, low), min(first + count, high))]
+        runs = clipped
+    return StackView(tuple(group for group, _ in runs),
+                     periods=tuple(period if period > 1 else None for _, period in runs))
 
 
 def _held_view(decoder: CausalTransformer, stages: int) -> StackView:
@@ -553,7 +634,7 @@ def stage_view(decoder: CausalTransformer, stages: int) -> StackView:
     """Follow the stored split where available, including a checkpoint made with a different
     scan setting. Otherwise choose the runs from each stage's pattern."""
     if stages == 1:
-        return resident_view(decoder)
+        return resident_view(decoder, staging=True)
     return _pipeline_view(decoder, stages, split_stages(decoder.specs, stages))
 
 

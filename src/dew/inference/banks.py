@@ -797,25 +797,29 @@ def stacked_bank(rows: Sequence, bank):
     return placed_stack(rows, sharding)
 
 
-def placed_stack(rows: Sequence[jax.Array], sharding: NamedSharding) -> jax.Array:
+def placed_stack(rows: Sequence[jax.Array], sharding: NamedSharding,
+                 shape: tuple[int, ...] | None = None) -> jax.Array:
     """`rows`, a bank's layers a placed run left on its devices (a restore's placed read, a frozen model a
-    pool's fit placed, whose shards no one host holds), stacked where they lie: one program at the bank's
-    `sharding`, each device stacking the rows' shards it holds. Rows a run placed on another mesh than the
-    bank's (a teacher trained on another device than the fit it seeds, or its devices in another order) move
-    onto the bank's first, each as the bank holds its row in the rows' own memory (`row_sharding`), through
-    the one placement every array takes (`dew.distributed.host.place_leaf`), as one program takes its
-    operands on one mesh alone."""
+    pool's fit placed, whose shards no one host holds), stacked where they lie on leading axes of `shape`
+    (one of their count where None): one program at the bank's `sharding`, each device stacking the rows'
+    shards it holds. Rows a run placed on another mesh than the bank's (a teacher trained on another device
+    than the fit it seeds, or its devices in another order) move onto the bank's first, each as the bank holds
+    its row in the rows' own memory (`drop_leading`), through the one placement every array takes
+    (`dew.distributed.host.place_leaf`), as one program takes its operands on one mesh alone."""
+    from dew.nn.sharding import drop_leading
+
+    shape = (len(rows),) if shape is None else shape
     if any(not isinstance(row.sharding, NamedSharding) or row.sharding.mesh != sharding.mesh for row in rows):
         from dew.distributed.host import place_leaf
 
-        lying = row_sharding(sharding, memory_kind=rows[0].sharding.memory_kind)
+        lying = drop_leading(sharding, len(shape), memory_kind=rows[0].sharding.memory_kind)
         rows = [place_leaf(row, lying) for row in rows]
-    return owned_program(_stacked, out_shardings=sharding)(*rows)
+    return owned_program(functools.partial(_stacked, shape=shape), out_shardings=sharding)(*rows)
 
 
-def _stacked(*rows: jax.Array) -> jax.Array:
-    """`rows` as one array, the leading axis theirs."""
-    return jnp.stack(rows)
+def _stacked(*rows: jax.Array, shape: tuple[int, ...]) -> jax.Array:
+    """`rows` as one array, its leading axes `shape`."""
+    return jnp.stack(rows).reshape((*shape, *rows[0].shape))
 
 
 def narrowed(tree: Mapping, selection: Mapping) -> dict:

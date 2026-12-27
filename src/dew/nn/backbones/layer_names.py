@@ -17,8 +17,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import traverse_util
+from jax.core import Tracer
 
 from dew import _cache
+from dew._records import scoped
 from dew.batch import Variables, merge, thaw
 from dew.collective import read_home
 from dew.nn.host_memory import HeldRow
@@ -141,11 +143,50 @@ def array_rows(path, leaf, shape: tuple[int, ...]) -> list:
     taken where it lies (`sharding.leading_row`), so a host array stays on the host, a device array where it
     is (placed past its stage where an Explicit axis splits it), and a packed leaf an
     export decodes as it reads it (`quantization.PackedDecode`) decodes each row as it is read (a reshape it
-    has none of)."""
+    has none of). A traced leaf's rows, within `restacking`, are noted as its own."""
     del path
     # The leaf's own leading dimensions, so one whose rows are not the declared `shape` fails the cut's
     # count rather than lose a row.
-    return [leading_row(leaf, index) for index in np.ndindex(*leaf.shape[:len(shape)])]
+    indices = list(np.ndindex(*leaf.shape[:len(shape)]))
+    rows = [leading_row(leaf, index) for index in indices]
+    cuts = _CUTS.get()
+    if cuts is not None and isinstance(leaf, Tracer):
+        cuts.update((id(row), (row, leaf, index)) for row, index in zip(rows, indices, strict=True))
+    return rows
+
+
+_CUTS: contextvars.ContextVar[dict[int, tuple[jax.Array, jax.Array, tuple[int, ...]]] | None] = (
+    _cache.untraced(contextvars.ContextVar("dew_restacking", default=None)))
+"""Within `restacking`, each row `array_rows` cut from a traced leaf, by its id: the row itself, which the
+entry holds so no other object takes its id, the leaf and the row's index."""
+
+
+def restacking() -> contextlib.AbstractContextManager[None]:
+    """Within the block, a traced leaf's rows cut by `array_rows` and stacked again as they are, every one in
+    its order (`stacked_rows`), are the leaf itself: a program that cuts a run's stacked operand onto its
+    layers and stacks it back (a start whose draw passes a stage-local run's pre-stacked held rows through,
+    `Trainer._staged_start`) returns the operand, whose buffers its donation then takes, not a copy beside
+    them. Each cut stands for one stack: the same rows stacked again are a copy."""
+    return scoped(_CUTS, {})
+
+
+def _restacked(rows: Sequence, shape: tuple[int, ...]) -> jax.Array | None:
+    """The traced leaf `rows` were cut from (`restacking`), where they are all its rows of `shape`, in order;
+    its cut is spent. None for any others."""
+    cuts = _CUTS.get()
+    if not cuts:
+        return None
+    found = [entry for row in rows if (entry := cuts.get(id(row))) is not None and entry[0] is row]
+    if not found or len(found) != len(rows):
+        return None
+    leaf = found[0][1]
+    indices = list(np.ndindex(*shape))
+    if tuple(leaf.shape[:len(shape)]) != shape or len(rows) != len(indices) or any(
+            entry[1] is not leaf or entry[2] != index for entry, index in zip(found, indices, strict=True)):
+        return None
+    for row in rows:
+        del cuts[id(row)]
+    return leaf
 
 
 def holds_banks(tree) -> bool:
@@ -362,7 +403,10 @@ def stored_layers(model, variables: Variables, *, banks: bool = False, lazily: b
 
 def stacked_rows(rows: Sequence, shape: tuple[int, ...]):
     """A run's rows, in `StackView.stage_form`'s order, as one leaf whose leading `shape` they fill, where
-    they lie: host arrays on the host, a device array's rows on their devices."""
+    they lie: host arrays on the host, a device array's rows on their devices; within `restacking`, the
+    traced leaf they were cut from, unchanged."""
+    if (restacked := _restacked(rows, shape)) is not None:
+        return restacked
     if all(isinstance(row, (np.ndarray, np.generic)) for row in rows):
         return np.stack(rows).reshape((*shape, *np.shape(rows[0])))
     return jnp.stack(rows).reshape((*shape, *jnp.shape(rows[0])))

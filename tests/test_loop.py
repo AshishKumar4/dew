@@ -1468,9 +1468,9 @@ def _reading_hybrid(blocks: int, *, shared: bool):
 def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count():
     """A training loop reading its residuals a sub-block at a time (`_reading_hybrid`), its attention reading
     its own keys or its prelude's (row 19370: a publishing decoder traced every sub-block apart), runs each
-    pass's sub-blocks as one scan of the period (`looping._runs`): one more sub-block grows its program by
-    less than a tenth of what it grows traced apart, three quarters of the two sub-blocks' program (row
-    16551)."""
+    pass's sub-blocks as one scan of the period (`looping.sub_block_runs`): one more sub-block grows its
+    program by less than a tenth of what it grows traced apart, three quarters of the two sub-blocks' program
+    (row 16551)."""
     for shared in (False, True):
         two, three = (_step_size(_reading_hybrid(blocks, shared=shared)) for blocks in (2, 3))
         # A sub-block traced apart grows the step by three quarters of its two sub-blocks' program: a tenth of

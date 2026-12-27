@@ -63,7 +63,6 @@ from dew.distributed.batches import (
     source_place,
     split_fields,
 )
-from dew.distributed.held_rows import NO_TABLES
 from dew.distributed.host import admit_companion, companion_mesh, transfer
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
 from dew.held_updates import holds_back, waiting
@@ -537,13 +536,17 @@ class Trainer(Generic[Loss, Effects]):
                       ) -> TrainState:
         """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`), a
         frozen model's runs banked (`execution.held_banks`'s, a drawn one's stacked here): the state built
-        first, so the layout reads the shapes its draw recorded (`Objective.drawn_shapes`)."""
+        first, so the layout reads the shapes its draw recorded (`Objective.drawn_shapes`). A run the held
+        tree hands stacked as the state keeps it (`execution.staged_held`), which the draw reads on its
+        layers, is stacked back as the very operand (`restacking`), which the start's donation takes over."""
+        from dew.nn.backbones.layer_names import restacking
         from dew.training.execution import banked_frozen
 
-        state = self.initial_state(initializer, key)
-        state = dataclasses.replace(state, variables=banked_frozen(
-            self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
-        return self._staging.tables.padded(self._staging.state(state, self._staging.staged))
+        with restacking():
+            state = self.initial_state(initializer, key)
+            state = dataclasses.replace(state, variables=banked_frozen(
+                self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
+            return self._staging.tables.padded(self._staging.state(state, self._staging.staged))
 
     @property
     def key(self) -> jax.Array:
@@ -901,9 +904,8 @@ class Trainer(Generic[Loss, Effects]):
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
         from dew.training.execution import held_initializer
 
-        inputs = self.objective.initializer
-        tables = self._staging.tables if inputs.keywords.get("variables") is not None else NO_TABLES
-        (initializer, _), key = held_initializer(self.objective, inputs, tables=tables), self.key
+        initializer, _ = held_initializer(self.objective, self.objective.initializer, self._staging)
+        key = self.key
         self._handed_ahead()
         if self.host_master:
             key = transfer(key, NamedSharding(self.state_mesh, P()))
@@ -928,7 +930,7 @@ class Trainer(Generic[Loss, Effects]):
         abstract = _restoring.stamped(self, abstract)
         shardings, validation = self._validated(abstract)
         return Start(initializer, key, abstract, draw.through, draw.built, step, shardings, draw.replay,
-                     validation.device_bytes, kept=stated is not None, tables=tables)
+                     validation.device_bytes, self._staging, kept=stated is not None)
 
     def _placed(self, start: Start, *, positioned: bool
                 ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
@@ -965,8 +967,8 @@ class Trainer(Generic[Loss, Effects]):
             if self.host_master:
                 from dew.training.execution import held_initializer, placed_host
 
-                initializer, _ = held_initializer(self.objective, self.objective.initializer,
-                                                  shardings.variables, shared=True, tables=start.tables)
+                initializer, _ = held_initializer(self.objective, self.objective.initializer, start.staging,
+                                                  shardings.variables, shared=True)
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
