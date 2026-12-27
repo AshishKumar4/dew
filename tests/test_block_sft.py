@@ -17,13 +17,14 @@ import optax
 import pytest
 from diffusion_support import moved_weights, objective_gradient
 from flax import linen as nn
-from model_support import attending
+from model_support import assert_leaves_equal, attending
 from reference_error import assert_computes_the_oracle, widened
 
 from dew import Trainer
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import Loader
 from dew.interop import Pretrained
+from dew.mesh import MESH_AXES
 from dew.objectives.base import Step
 from dew.objectives.diffusion.block import BlockDiffusionObjective
 from dew.training import MeshSpec, TrainerAdvanced
@@ -129,9 +130,8 @@ def assert_the_objectives_gradient(twin, batch, run_key, variables, batches):
             for (path, taken), true in leaves:
                 assert_computes_the_oracle(taken, true, f"the update at {jax.tree_util.keystr(path)}",
                                            roundings=GRADIENT_ROUNDINGS)
-            assert_tree_equal(jax.tree.map(np.asarray, state.variables["params"]),
-                              jax.tree.map(lambda before, gradient: np.asarray(before) - gradient,
-                                           values["params"], trace))
+            assert_tree_equal(state.variables["params"], jax.tree.map(
+                lambda before, gradient: np.asarray(before) - gradient, values["params"], trace))
 
 
 GRADIENT_DRAWS = 4
@@ -145,9 +145,7 @@ its sums over tokens, features and layers."""
 
 def assert_tree_equal(actual, expected):
     assert jax.tree.structure(actual) == jax.tree.structure(expected)
-    for (path, left), right in zip(jax.tree_util.tree_leaves_with_path(actual), jax.tree.leaves(expected),
-                                   strict=True):
-        np.testing.assert_array_equal(left, np.asarray(right), err_msg=jax.tree_util.keystr(path))
+    assert_leaves_equal(actual, expected)
 
 
 def dataset(batch):
@@ -179,14 +177,21 @@ def test_a_text_sft_trainers_gradient_is_the_objectives(source):
 
 
 @attending("xla")
+@pytest.mark.mesh(devices=4)
 def test_real_trainer_update_and_checkpoint_resume(source, tmp_path):
     from scenario_contract import kept_until
 
     loaded = source[0]
     obj, _, data, run_key, _ = text_run(source)
     whole = tmp_path / "whole"
-    direct = Trainer(obj, optax.sgd(0.001), key=run_key, checkpoints=Checkpoints(str(whole))).fit(
-        data, steps=2, checkpoint_every=1, log_every=1)
+    # Queries and examples span different axes. The encoder writes whole
+    # cache rows and both denoising passes read them beside their own canvas.
+    def fit(directory):
+        return Trainer(obj, optax.sgd(0.001), key=run_key, mesh=MeshSpec(sequence=2, explicit=MESH_AXES),
+                       checkpoints=Checkpoints(str(directory))).fit(data, steps=2, checkpoint_every=1,
+                                                                    log_every=1)
+
+    direct = fit(whole)
     # Google's dense text-only model: transformers' DiffusionGemmaForBlockDiffusion
     # builds experts and a vision tower, so no published implementation reads
     # this layout, and the export is refused rather than written.
@@ -194,8 +199,6 @@ def test_real_trainer_update_and_checkpoint_resume(source, tmp_path):
         replace(loaded, model=obj.model).save(tmp_path / "published", variables=direct.variables)
     assert not (tmp_path / "published").exists()
 
-    resumed = Trainer(obj, optax.sgd(0.001), key=run_key,
-                      checkpoints=Checkpoints(str(kept_until(whole, "run")))).fit(
-                          data, steps=2, checkpoint_every=1, log_every=1)
+    resumed = fit(kept_until(whole, "run"))
     assert_tree_equal(resumed.variables, direct.variables)
     assert int(resumed.updates) == 2

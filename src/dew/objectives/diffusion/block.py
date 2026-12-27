@@ -44,7 +44,8 @@ from dew.nn.inspection import INSPECTED, QK
 from dew.nn.precision import at_least_fp32, weighted_total
 from dew.nn.progress import progressed
 from dew.nn.protocols import BankedStacks, BlockDenoiser, CacheCapacity, Lacks, LayerScalars
-from dew.nn.sharding import LOGITS, constrain
+from dew.nn.scatter import gather_positions, slice_sequence
+from dew.nn.sharding import LOGITS, concatenated, constrain, placed_alike, placed_like, whole_along
 from dew.nn.visibility import same_group
 from dew.objectives.base import (
     OMITTED,
@@ -110,13 +111,16 @@ def _cache_geometry(valid: jax.Array, selected: jax.Array, prompt_length: int, c
     batch, total = valid.shape
     response = total - prompt_length
     physical = jnp.arange(total)
+    # Each cache row has one compact order across the sequence shards.
+    # Only its slot metadata needs the whole row here.
+    valid = whole_along(valid, 1)
     ordered, _ = valid_order(valid)
-    packed_valid = jnp.take_along_axis(valid, ordered, axis=-1)
-    positions = real_places(valid) if positions is None else positions
-    packed_positions = jnp.take_along_axis(positions, ordered, axis=-1)
+    packed_valid = gather_positions(valid, ordered)
+    positions = real_places(valid) if positions is None else whole_along(positions, 1)
+    packed_positions = gather_positions(positions, ordered)
     encoder_mask = ordered[:, None, :] <= physical[None, :, None]
     if image_groups is not None:
-        key_groups = jnp.take_along_axis(image_groups, ordered, axis=-1)
+        key_groups = gather_positions(image_groups, ordered, like=ordered)
         encoder_mask |= same_group(image_groups[:, :, None], key_groups[:, None, :])
     encoder_mask &= packed_valid[:, None, :]
     write_slots = (prompt_length + selected[:, None] * canvas_size
@@ -124,21 +128,20 @@ def _cache_geometry(valid: jax.Array, selected: jax.Array, prompt_length: int, c
     overwritten = jnp.any(physical[None, :, None] == write_slots[:, None, :], axis=-1)
     allowed = valid & ((physical[None, :] < prompt_length)
                       | ((physical[None, :] - prompt_length) // canvas_size <= selected[:, None]))
-    old_keys = jnp.take_along_axis(allowed & ~overwritten, ordered, axis=-1) & packed_valid
-    new_keys = jnp.take_along_axis(allowed, write_slots, axis=-1)
-    decoder_valid = jnp.concatenate([old_keys, new_keys], axis=-1)
+    old_keys = gather_positions(allowed & ~overwritten, ordered) & packed_valid
+    new_keys = gather_positions(allowed, write_slots)
+    decoder_valid = concatenated([old_keys, new_keys], axis=-1)
     # The valid physical slots before each slot, so a physical slot's packed index.
     packed_before = jnp.pad(prefix_sum(valid, dtype=jnp.int32), ((0, 0), (1, 0)))
     start = selected * canvas_size
     runs = jnp.stack([
-        jnp.stack([packed_before[jnp.arange(batch), start],
-                   packed_before[jnp.arange(batch), prompt_length + start]], axis=-1),
-        jnp.stack([jnp.full((batch,), total), jnp.full((batch,), total + canvas_size)], axis=-1),
-        jnp.stack([total + response - start, jnp.full((batch,), total + response)], axis=-1),
+        gather_positions(packed_before, jnp.stack([start, prompt_length + start], axis=-1)),
+        jnp.stack([jnp.full_like(start, total), jnp.full_like(start, total + canvas_size)], axis=-1),
+        jnp.stack([total + response - start, jnp.full_like(start, total + response)], axis=-1),
     ], axis=1).astype(jnp.int32)
     decoder_runs = jnp.broadcast_to(runs[:, None], (batch, response, 3, 2))
     decoder_positions = positions[:, prompt_length:]
-    key_positions = jnp.concatenate([packed_positions, decoder_positions], axis=-1)
+    key_positions = concatenated([packed_positions, decoder_positions], axis=-1)
     return positions, encoder_mask, packed_positions, decoder_runs, decoder_valid, key_positions
 
 
@@ -372,33 +375,32 @@ class BlockDiffusionObjective(HeadedObjective[BlockSFTStatistics]):
             raise ValueError(f"block SFT expects integer [B, {self.sequence_length}] token rows")
         tokens = tokens.astype(jnp.int32)
         fields = prepared.token_fields
-        response = tokens[:, self.prompt_length:]
+        response = slice_sequence(tokens, self.prompt_length)
         validity, _ = token_layout(fields)
-        response_valid = (
-            response != self.pad_token_id if validity is None else validity[:, self.prompt_length :]
-        )
+        response_valid = (response != self.pad_token_id if validity is None
+                          else slice_sequence(validity, self.prompt_length))
         canvas_mask = jnp.asarray(batch.get("canvas_mask", response_valid), bool)
         if canvas_mask.shape != response.shape:
             raise ValueError("canvas_mask must align with all response tokens")
         # A context's own ids as its row marks them (`ResponseCanvases`' prompt_mask), so an id the
         # vocabulary also pads with is read; bare rows mark none, and read the pad id as padding.
-        unmarked = tokens[:, : self.prompt_length] != self.pad_token_id
+        unmarked = slice_sequence(tokens, None, self.prompt_length) != self.pad_token_id
         prompt_valid = jnp.asarray(batch.get("prompt_mask", unmarked), bool)
         if prompt_valid.shape != (tokens.shape[0], self.prompt_length):
             raise ValueError("prompt_mask must align with the prompt's tokens")
         full_valid = (
-            jnp.concatenate([prompt_valid, canvas_mask], axis=-1)
+            concatenated([prompt_valid, canvas_mask], axis=-1)
             if validity is None
             else jnp.asarray(validity, bool)
         )
         if full_valid.shape != tokens.shape:
             raise ValueError("attention_mask must align with the full sequence")
-        canvas_mask &= full_valid[:, self.prompt_length:]
+        canvas_mask &= slice_sequence(full_valid, self.prompt_length)
         image_indices = flat_field(fields, "image_indices")
-        text_slots = None if image_indices is None else image_indices < 0
+        text_slots = None if image_indices is None else jnp.asarray(image_indices) < 0
         if text_slots is not None:
             # Zero-weight targets still reach embeddings and integer-label CE.
-            response = jnp.where(text_slots[:, self.prompt_length:], response, 0)
+            response = jnp.where(slice_sequence(text_slots, self.prompt_length), response, 0)
         return prepared, tokens, response, validity, full_valid, canvas_mask, text_slots
 
     def _corrupted(self, response: jax.Array, canvas_mask: jax.Array, step: Step):
@@ -416,12 +418,12 @@ class BlockDiffusionObjective(HeadedObjective[BlockSFTStatistics]):
         vocab = self.model.vocab_size
         noise = step.sample("noise", lambda key: jax.random.randint(key, (length,), 0, vocab, jnp.int32),
                             rows=rows)
-        noisy = step.boundary("noised input", jnp.where(keep, response, noise))
+        noisy = step.boundary("noised input", jnp.where(*placed_alike((keep, response, noise))))
         eligible = canvas_mask.reshape(rows, self.num_canvases, self.canvas_size).any(axis=-1)
         valid_canvases = eligible.sum(axis=-1)
         rank = (step.sample("canvas uniform", jax.random.uniform, (), dtype=jnp.float32, rows=rows)
                 * jnp.maximum(valid_canvases, 1)).astype(jnp.int32)
-        selected = jnp.argmax(jnp.cumsum(eligible, axis=-1) > rank[:, None], axis=-1)
+        selected = jnp.argmax(prefix_sum(whole_along(eligible, 1)) > rank[:, None], axis=-1)
         use_sc = step.sample("self conditioning uniform", jax.random.uniform, (), dtype=jnp.float32,
                              rows=rows) < self.self_cond_prob
         return noisy, step.boundary("canvas", selected), step.boundary("self conditioning", use_sc)
@@ -434,19 +436,16 @@ class BlockDiffusionObjective(HeadedObjective[BlockSFTStatistics]):
         SequenceTargetShift; a supplied mask is taken as given, except that
         media placeholders never become labels. The weights are `dtype`'s.
         """
-        shifted = jnp.concatenate(
-            [tokens[:, 1:], jnp.full((tokens.shape[0], 1), self.pad_token_id, jnp.int32)], axis=-1
-        )
-        adjacent = jnp.pad(shifted_span(tokens.shape, 1, valid=full_valid), ((0, 0), (0, 1)))
+        tail = ((0, 0), (0, 1))
+        shifted = jnp.pad(slice_sequence(tokens, 1), tail, constant_values=self.pad_token_id)
+        adjacent = jnp.pad(shifted_span(tokens.shape, 1, valid=full_valid), tail)
         encoder_target_mask = jnp.asarray(batch.get("encoder_target_mask", adjacent), dtype)
         if encoder_target_mask.shape != tokens.shape:
             raise ValueError("encoder_target_mask must align with the full sequence")
         if validity is not None:
             encoder_target_mask *= adjacent
         if text_slots is not None:
-            encoder_target_mask *= jnp.concatenate(
-                [text_slots[:, 1:], jnp.zeros((tokens.shape[0], 1), bool)], axis=-1
-            )
+            encoder_target_mask *= jnp.pad(slice_sequence(text_slots, 1), tail)
         return jnp.where(encoder_target_mask != 0, shifted, 0), encoder_target_mask
 
     def _token_losses(self, params: Variables, batch: Batch, step: Step, *, train: bool
@@ -496,7 +495,7 @@ class BlockDiffusionObjective(HeadedObjective[BlockSFTStatistics]):
         def denoise(sc_logits, probes):
             read = model.apply(
                 {**probed(params, probes), "cache": cache}, noisy, self_conditioning_logits=sc_logits,
-                train=train, rngs=rngs, positions=positions[:, self.prompt_length:],
+                train=train, rngs=rngs, positions=slice_sequence(positions, self.prompt_length),
                 attention_key_runs=decoder_runs, attention_key_valid=decoder_valid,
                 attention_key_positions=decoder_keys,
                 states=True, mutable=observed or False, **at_progress)
@@ -511,7 +510,7 @@ class BlockDiffusionObjective(HeadedObjective[BlockSFTStatistics]):
         first_states, first_sown = denoise(zero_logits, None)
         first = jax.lax.stop_gradient(constrain(model_logits(
             model, params, jax.lax.stop_gradient(first_states)), LOGITS))
-        sc_logits = jnp.where(use_sc[:, None, None], first, zero_logits)
+        sc_logits = jnp.where(use_sc[:, None, None], first, placed_like(zero_logits, first))
         states, second_sown = denoise(sc_logits, "denoiser")
         qk = None
         if step.qk_stats:
@@ -526,7 +525,7 @@ class BlockDiffusionObjective(HeadedObjective[BlockSFTStatistics]):
         chosen = jnp.arange(response.shape[1])[None, :] // self.canvas_size == selected[:, None]
         target_mask = canvas_mask & chosen
         if text_slots is not None:
-            target_mask &= text_slots[:, self.prompt_length:]
+            target_mask &= slice_sequence(text_slots, self.prompt_length)
         canvas_losses, predicted, _ = self.head_terms(model, params, states, response, predict=not train)
         # The targets' weights at the precision the encoder's states compute at, at least fp32.
         shifted, encoder_target_mask = self._encoder_targets(batch, tokens, validity, full_valid, text_slots,

@@ -51,7 +51,7 @@ from dew import _cache
 from dew._records import ADDED
 from dew._rime import composites, rows_dispatch
 from dew.layout import Forks, prefix_sum
-from dew.mesh import LayoutRefused
+from dew.mesh import inferred_like
 from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
@@ -65,6 +65,7 @@ from dew.nn.paged_entries import (
     PagedEntries,
     ShardSpecs,
     gather_pages,
+    gather_slots,
     grouped,
     in_groups,
     paged_places,
@@ -75,8 +76,8 @@ from dew.nn.paged_entries import (
 )
 from dew.nn.precision import declares_fp32_products
 from dew.nn.protocols import computes_in
-from dew.nn.scatter import DROPPED
-from dew.nn.sharding import manual_map, sequence_shards
+from dew.nn.scatter import DROPPED, gather_positions
+from dew.nn.sharding import manual_map, placed_alike, rows_like, sequence_shards, whole_along
 
 if TYPE_CHECKING:
     from dew.nn.attention import BandBias
@@ -593,7 +594,7 @@ def scale_shape(shape: tuple[int, ...], layout: KVCache) -> tuple[int, ...]:
 def _at_rows(held: jax.Array, at: jax.Array, rows: GroupedRows | None) -> jax.Array:
     """`held` `[rows, entries, ...]` at each of `rows`' (every row in order where None) entries `at`
     `[R, K]`, `[R, K, ...]`: a gather of those entries alone, no row copied whole."""
-    return held[jnp.arange(at.shape[0])[:, None], at] if rows is None else rows.at(held, at)
+    return gather_positions(held, at, like=at, mode="clip") if rows is None else rows.at(held, at)
 
 
 def write_cache(buffer: jax.Array, values: jax.Array, positions: jax.Array,
@@ -602,13 +603,9 @@ def write_cache(buffer: jax.Array, values: jax.Array, positions: jax.Array,
     `layer`, `buffer` is a run's bank `[layers, rows, slots, ...]` and the values go to that layer's
     slots, written where the bank holds them (`Banked`).
 
-    The write is mapped over rows, so the row is a batch dimension of the
-    scatter. GSPMD splits such a scatter wherever the rows split, with no
-    collective; written as one scatter indexed by an iota over the rows, it
-    gathers the values and indices of every row onto every device first.
-    """
+    Mapping over rows makes each row local to the devices holding it. The
+    cache owns the slot layout even when the call splits its query tokens."""
     slots = jnp.where(positions >= 0, positions, DROPPED)
-    lead = () if layer is None else (layer,)
     current = buffer if layer is None else jax.lax.dynamic_index_in_dim(buffer, layer, 0, keepdims=False)
     if values.shape[1] >= current.shape[1]:
         # A write as wide as the buffer (a prefill into a cache at the
@@ -617,19 +614,23 @@ def write_cache(buffer: jax.Array, values: jax.Array, positions: jax.Array,
         # and a scatter of whole tokens into that layout ran at 28 GB/s, 8 ms
         # of a 40 ms admission step on an RTX 4080 (docs/performance.md).
         # Only the [rows, slots] map of which token lands where is scattered.
+        slots = whole_along(slots, 1)
         tokens = jnp.broadcast_to(jnp.arange(values.shape[1], dtype=jnp.int32), slots.shape)
+        tokens = rows_like(tokens, slots)
         source = jax.vmap(lambda at, index: jnp.full(current.shape[1], -1, jnp.int32).at[at].set(
             index, mode="drop"))(slots, tokens)
-        picked = jnp.take_along_axis(values, jnp.maximum(source, 0).reshape(
-            *source.shape, *(1,) * (values.ndim - 2)), axis=1)
+        picked = gather_positions(values, jnp.maximum(source, 0), like=slots)
         held = (source >= 0).reshape(*source.shape, *(1,) * (values.ndim - 2))
-        written = jnp.where(held, picked.astype(buffer.dtype), current)
+        written = jnp.where(held, *placed_alike((picked.astype(buffer.dtype), current)))
         return written if layer is None else jax.lax.dynamic_update_index_in_dim(buffer, written, layer, 0)
-    # Each row's slots of the layer, the bank's rows its second axis.
-    words = jax.vmap(lambda row, incoming, at: row.at[(*lead, at)].set(incoming, mode="drop"),
-                     in_axes=(len(lead), 0, 0), out_axes=len(lead))(
-        as_words(buffer), as_words(values.astype(buffer.dtype)), slots)
-    return from_words(words, buffer.dtype)
+    def put(buffer, values, slots, layer):
+        lead = () if layer is None else (layer,)
+        words = jax.vmap(lambda row, incoming, at: row.at[(*lead, at)].set(incoming, mode="drop"),
+                         in_axes=(len(lead), 0, 0), out_axes=len(lead))(
+            as_words(buffer), as_words(values.astype(buffer.dtype)), slots)
+        return from_words(words, buffer.dtype)
+
+    return inferred_like(put, buffer)(buffer, values, slots, layer)
 
 
 def write_tokens(buffer: jax.Array, values: jax.Array, rows: GroupedRows, positions: jax.Array,
@@ -1157,12 +1158,14 @@ class KVStore:
             return self._written(buffer, layer, values=values, positions=positions)
         slots = jnp.where(positions >= 0, positions, DROPPED)
 
-        def put(held):
+        def put(held, values, slots):
             return jax.vmap(
                 lambda row, incoming, at: row.at[:, at].set(jnp.swapaxes(incoming, 0, 1), mode="drop"))(
                 held, values.astype(held.dtype), slots)
 
-        return put(buffer) if layer is None else buffer.at[layer].set(put(buffer[layer]))
+        held = buffer if layer is None else buffer[layer]
+        written = inferred_like(put, held)(held, values, slots)
+        return written if layer is None else buffer.at[layer].set(written)
 
     def _written(self, buffer: jax.Array, layer: jax.Array | int | None, *, values: jax.Array,
                  positions: jax.Array) -> jax.Array:
@@ -1183,19 +1186,20 @@ class KVStore:
         With `layer`, `pool` is the run's bank `[layers, heads, pages, ...]`, written at the layer in
         place. A slot leaf's entry of `per` slots goes where its run's last slot `positions` names, at its
         run's offset in that page (`entry_at`, `paged_places`)."""
-        page, offset = paged_places(self._get(TABLE), rows, positions, size, per=per)
-        heads = positions.ndim
+        def put(pool, values, table, rows, positions, layer):
+            page, offset = paged_places(table, rows, positions, size, per=per)
 
-        def stored(pool: jax.Array, page: jax.Array, offset: jax.Array, incoming: jax.Array) -> jax.Array:
-            if layer is None:
-                # The tokens' heads lead, for the pool's head-major index.
-                return pool.at[:, page, offset].set(jnp.moveaxis(incoming, heads, 0), mode="drop")
-            # The layer's index, apart from the pages' and offsets' across the heads, places the tokens'
-            # axes first, as NumPy places indices a slice parts: the values as they come.
-            return pool.at[layer, :, page, offset].set(incoming, mode="drop")
+            def stored(pool, page, offset, incoming):
+                if layer is None:
+                    incoming = jnp.moveaxis(incoming, positions.ndim, 0)
+                    return pool.at[:, page, offset].set(incoming, mode="drop")
+                # The separated layer and page indices place token axes before heads.
+                return pool.at[layer, :, page, offset].set(incoming, mode="drop")
 
-        return in_groups(stored, (pool,), (page, offset, values.astype(pool.dtype)), groups,
-                         1 if layer is None else 2)
+            return in_groups(stored, (pool,), (page, offset, values.astype(pool.dtype)), groups,
+                             1 if layer is None else 2)
+
+        return inferred_like(put, pool)(pool, values, self._get(TABLE), rows, positions, layer)
 
     def plain(self, keys: jax.Array) -> jax.Array:
         """Return keys read back in the store's rotation `[..., head_dim]` in their own basis: for keys a
@@ -1237,7 +1241,7 @@ class KVStore:
         held = self._get(name)
         if self.layout.page_size is None:
             return _at_rows(held, at, rows)[..., 0]
-        return held[0, *self._paged_at(at, rows)]
+        return gather_slots(held, *self._paged_at(at, rows))[:, :, 0]
 
     def put_entries(self, name: str, values: jax.Array, entries: jax.Array, rows: GroupedRows | None = None
                     ) -> None:
@@ -1317,7 +1321,7 @@ class KVStore:
         slots' places in them."""
         size = self.layout.page_size
         assert size is not None, "only a paged store keeps a table"
-        return jnp.take_along_axis(self._tables(rows), slots // size, axis=1), slots % size
+        return gather_positions(self._tables(rows), slots // size, like=slots), slots % size
 
     def _gathered_slots(self, name: str, scale_name: str, slots: jax.Array, rows: GroupedRows | None
                         ) -> jax.Array:
@@ -1330,9 +1334,8 @@ class KVStore:
             scale = None if scale is None else _at_rows(jnp.swapaxes(scale, 1, 2), slots, rows)
         else:
             page, within = self._paged_at(slots, rows)
-            # The pool's heads lead (`[heads, pages, page_size, dim]`): each row's slots' heads.
-            stored = jnp.moveaxis(stored[:, page, within], 0, 2)
-            scale = None if scale is None else jnp.moveaxis(scale[:, page, within], 0, 2)
+            stored = gather_slots(stored, page, within)
+            scale = None if scale is None else gather_slots(scale, page, within)
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
     def write_tokens(self, key: jax.Array, value: jax.Array, rows: GroupedRows, positions: jax.Array,
@@ -1615,7 +1618,7 @@ class KVStore:
         if at is not None:
             assert size is not None, "a compact cache's own slots are read by their gathered copy"
             slots = at.reshape(at.shape[0], -1)
-            table = (jnp.take_along_axis(table, slots // size, axis=1) * size + slots % size
+            table = (gather_positions(table, slots // size, like=slots) * size + slots % size
                      ).reshape(query.shape[0], at.shape[-1])
             # `[heads, pages, page_size, ...]` as `[heads, slots, 1, ...]`, the scales alike.
             pools, scales = ([leaf.reshape(leaf.shape[0], -1, 1, *leaf.shape[3:]) for leaf in leaves]
@@ -1959,7 +1962,7 @@ class Append:
                         keepdims=True)
         # A row's slots fill in order and its documents ascend over them, so its last before the call is its
         # slot's before the call's first (none at slot 0): one read a row, no pass over its slots.
-        before = jnp.take_along_axis(held, jnp.clip(first - 1, 0, held.shape[-1] - 1), axis=-1)
+        before = gather_positions(held, jnp.clip(first - 1, 0, held.shape[-1] - 1))
         last = jnp.where(first > 0, before, 0)
         own = jnp.asarray(self.positions >= 0 if segments is None else segments, jnp.int32)
         numbered = jnp.where(own > 0, jnp.maximum(last, 1) + own - 1, 0)
@@ -2186,6 +2189,9 @@ def cache_positions(module: nn.Module, batch: int, length: int, valid) -> jax.Ar
     valid = jnp.ones((batch, length), bool) if valid is None else jnp.asarray(valid, bool)
     if valid.shape != (batch, length):
         raise ValueError(f"cache validity must be {(batch, length)}, got {valid.shape}")
+    # Every writer and its window index need compact slots for the same
+    # entire row. Gather the validity once, before it becomes integer slots.
+    valid = whole_along(valid, 1)
     index = cache_variables(module, cursor(batch))[CURSOR]
     positions = appended_slots(index.value, valid)
     kept(index, index.value + jnp.sum(valid, axis=1, dtype=jnp.int32), CURSOR)
@@ -2481,11 +2487,6 @@ def open_kv_cache(module: nn.Module, spec: KVSpec, key: jax.Array | jax.ShapeDty
     behind the slots, dense or paged, full or quantized (`dew.nn.kv_cache`); the slots and the cursor are
     the same for all.
     """
-    shards = sequence_shards()
-    if shards > 1:
-        raise LayoutRefused(
-            f"decoding is not supported under a sequence axis of {shards}: the KV "
-            "cache holds whole sequences. Generate on a mesh with sequence=1.")
     batch, length = key.shape[:2]
     if valid is None and spec.capacity is not None and length > spec.capacity:
         raise ValueError(f"{length} tokens do not fit a KV cache of {spec.capacity}.")
