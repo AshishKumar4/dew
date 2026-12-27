@@ -131,14 +131,14 @@ def typed_variables(variables, custom: Mapping):
         names = _names(path)
         static = fields.get("/".join(names))
         leaves = {key: getattr(node, key) for key in RECORDS[kind].leaves}
-        if static is None and kind is NvFp4:
+        bank = kind(**leaves, **(static or {}))
+        if static is None and isinstance(bank, NvFp4):
             # A bank of identical layers stores one leading layer axis.
             dense_path = tuple(f"layers_{run.start}" if (run := group_layers(name)) else name
                                for name in names if name != "stages")
             depth = declared_depths().get(dense_path)
-            if depth is not None and depth != kind(**leaves).shape[-2]:
-                static = {"depth": depth}
-        bank = kind(**leaves, **(static or {}))
+            if depth is not None and depth != bank.shape[-2]:
+                bank = dataclasses.replace(bank, depth=depth)
         return restored(bank, node) if isinstance(node.form, jax.Array | np.ndarray) else bank
 
     records = quantization_records(variables[QUANTIZATION])
