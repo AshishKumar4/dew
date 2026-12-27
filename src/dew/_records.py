@@ -427,15 +427,6 @@ kernel, the run's since row 11938), so a saved
 record of one means what today's, which has none, does. A saved run's records read without them
 (`earlier_fields`)."""
 
-REMOVED_STATED: Mapping[str, Mapping[str, JSON]] = {
-    "dew.decision.layout.SegmentLayout": {"streamed": False},
-}
-"""The removed fields (`REMOVED_FIELDS`) plans of this version hashed, by the class as a description names it,
-each at the one value they stated. A digest cannot be read without a field, as a description can, so the
-digests of a plan's parts, of a mix's members (`earlier_spelled`) and of a corpus (`described_as_hashed`) go
-on stating it: a position saved before the field went compares equal. An entry goes with the plan version
-(`dew.data.plan.PLAN_VERSION`)."""
-
 DECODED_REMOVED: Mapping[str, Mapping[str, frozenset[str] | None]] = {
     "dew.kernels:Kernels": RETIRED_KERNELS}
 """The fields a saved record's class lost since, or the values of them it no longer takes, that the decoder
@@ -473,11 +464,7 @@ MOVED_PATHS: Mapping[str, str] = {
 (`module:Class`, `dew.registry.import_path`) and the class a data plan describes a step's part by
 (`module.Class`, `dew.data.plan.structured`)."""
 
-_EARLIER_PATHS = {now: earlier for earlier, now in MOVED_PATHS.items()}
-# Whether a text names any moved class, or one whose removed field a digest states, before a record is walked
-# for where it names one.
-_NAMES_NOW = re.compile("|".join(map(re.escape, (*_EARLIER_PATHS, *REMOVED_STATED))))
-_NAMES_EITHER = re.compile("|".join(map(re.escape, (*MOVED_PATHS, *_EARLIER_PATHS))))
+_NAMES_EITHER = re.compile("|".join(map(re.escape, (*MOVED_PATHS, *MOVED_PATHS.values()))))
 
 
 EARLIER_LAYOUTS: Mapping[str, Mapping[str, JSON]] = {
@@ -556,36 +543,6 @@ def moved_record(record: Mapping[str, object]) -> Mapping[str, object]:
     written (`_registry_spelled`)."""
     return {name: _registry_spelled(json_value(value, name), MOVED_PATHS.get)
             for name, value in record.items()}
-
-
-def earlier_spelled(value: JSON, under: str | None = None,
-                    made: Mapping[int, int] = types.MappingProxyType({}), *, tokenizers: bool) -> JSON:
-    """`value`, a data plan's part, the one its record holds `under` its key (a manifest's steps, tokenizers
-    or sources) or, where None, a whole record of a plan (a mix member's), with each moved class its typed
-    parts name spelled as an earlier Dew wrote it (`earlier_described_fields`' walk, its stores' facts as
-    written but those the live plan's `made` names Dew's): what a data plan's digests of them hash
-    (`dew.data.plan.Member.digest`, `Plan.parts`), so a position saved before a class moved, which holds its
-    members' and its parts' digests alone, compares equal to the same plan's now; its tokenizers' classes
-    so too where `tokenizers`, as written where not, as Dew hashed them once they had moved and before it
-    spelled them (`dew.data.plan.tokenizers_as_earlier`, row 17465). Each description of a class that lost a
-    field since states it (`REMOVED_STATED`). `value` itself where it names no such class."""
-    if _NAMES_NOW.search(json.dumps(value)) is None:
-        return value
-    if under is None:
-        return earlier_described_fields(value, spelled=_EARLIER_PATHS.get, made=made, tokenizers=tokenizers,
-                                        hashed=True)
-    held = earlier_described_fields({under: value}, spelled=_EARLIER_PATHS.get, made=made,
-                                    tokenizers=tokenizers, hashed=True)
-    assert isinstance(held, dict), "a plan's record stays a mapping"
-    return held[under]
-
-
-def described_as_hashed(stages: list[JSON]) -> JSON:
-    """A chain's `stages`, each described (`dew.data.plan.structured`), as a digest of them states each: with
-    the fields its class lost since (`REMOVED_STATED`), its classes by the paths they have now."""
-    held = earlier_described_fields({"stages": stages}, hashed=True)
-    assert isinstance(held, dict), "a chain's record stays a mapping"
-    return held["stages"]
 
 
 def _spelled_path(held: str, spelled: Callable[[str], str | None]) -> str:
@@ -671,17 +628,9 @@ where the live plan's store is one a memory read made (`earlier_described_fields
 keys alone, which any store's facts may hold."""
 
 
-def _removed_stated(described: Mapping[str, JSON]) -> Mapping[str, JSON]:
-    """The fields a digest states of a description beside those it holds: the ones its class lost since the
-    plan version began (`REMOVED_STATED`)."""
-    named = described.get("class")
-    return REMOVED_STATED.get(named, {}) if isinstance(named, str) else {}
-
-
 def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[str], JSON]] | None = None,
                              spelled: Callable[[str], str | None] | None = None,
-                             made: Mapping[int, int] = types.MappingProxyType({}),
-                             tokenizers: bool = True, hashed: bool = False) -> JSON:
+                             made: Mapping[int, int] = types.MappingProxyType({})) -> JSON:
     """`value`, a data plan an earlier Dew saved, with each step description's fields its class lost since
     (`REMOVED_FIELDS`) left out: a description names its class by its dotted path beside its fields
     (`dew.data.plan.structured`), wherever it nests, a plan's step's configuration (`StepIdentity.config`,
@@ -693,13 +642,12 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
 
     With `spelled`, each class those typed parts name spelled as it spells it (`MOVED_PATHS`' readers, row
     17341): a description's class, enum, function and bound method (`structured`), a step identity's name
-    and a step of no fields' configuration, its dependencies' class records and, where `tokenizers`, a
+    and a step of no fields' configuration, its dependencies' class records and a
     plan's tokenizers' (`dew.registry.to_record`'s, `_registry_spelled`), and the steps the memory reads
     that made a store ran into it, where the live plan's own store is one Dew's memory reads made (`made`:
     its place among the facts of the stores `value` names at its root, a manifest's or a member's, and the
     memory reads around the store's own facts, `dew.data.compile._made`); a declared identity, every other
-    store's facts (`STORE_FACTS`), whatever keys they hold, and every other string as written. `hashed`,
-    as a digest of it states it, each description with the fields its class lost since (`_removed_stated`)."""
+    store's facts (`STORE_FACTS`), whatever keys they hold, and every other string as written."""
     removed = {path.replace(":", "."): fields for path, fields in REMOVED_FIELDS.items()}
     named = {field for fields in removed.values() for field in fields}
 
@@ -730,8 +678,7 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
             if set(held) == {"step", "configured"} and isinstance(binding := held["configured"], Mapping):
                 return {"step": described(held["step"]), "configured": {
                     k: identity(v) if k == "factory" else v for k, v in binding.items()}}
-            return {**classed({key: described(entry) for key, entry in kept(held).items()}),
-                    **(_removed_stated(held) if hashed else {})}
+            return classed({key: described(entry) for key, entry in kept(held).items()})
         return held
 
     def memory_made(facts: JSON, reads: int) -> JSON:
@@ -762,7 +709,7 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
             return {key: (stores(entry, places) if key in STORE_FACTS
                           else planned(entry, made) if key == "manifest" and held is value
                           else _registry_spelled(entry, spelled)
-                          if key == "tokenizer" and spelled is not None and tokenizers
+                          if key == "tokenizer" and spelled is not None
                           else [identity(step) for step in entry]
                           if key in ("steps", "ran") and isinstance(entry, list)
                           else described(entry) if key == "stages" and isinstance(entry, list)
@@ -789,8 +736,7 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
             held["config"] = path(config)
             return held
         mentioned = any(f'"{field}"' in config for field in named) or (
-            spelled is not None and _NAMES_EITHER.search(config) is not None) or (
-            hashed and any(named_class in config for named_class in REMOVED_STATED))
+            spelled is not None and _NAMES_EITHER.search(config) is not None)
         if config.startswith("{") and (mentioned or (scalar_class and scalar_class[0] in config)):
             held["config"] = json.dumps(described(json.loads(config)), sort_keys=True)
         return held
