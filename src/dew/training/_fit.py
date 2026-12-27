@@ -1832,7 +1832,7 @@ class Start:
         from dew.training.distributed import placed_start
         from dew.training.execution import held_initializer
 
-        initializer, owned = held_initializer(objective, objective.initializer, self.staging,
+        initializer, owned = held_initializer(objective, objective.initializer, lambda: self.staging,
                                               self.shardings.variables)
         return functools.partial(placed_start, self.placing, initializer, self.key, self.abstract,
                                  self.shardings, mesh, owned)
