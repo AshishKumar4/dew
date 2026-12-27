@@ -207,22 +207,11 @@ def test_a_kinds_record_saved_beside_a_numbered_entry_trains_where_it_names(kind
     assert saved(tmp_path / "runs" / "named") == [1]
 
 
-def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
-    """An LM run whose attention takes Dew's attention template (`diagnostics.kernels`' attention,
-    `AttentionLaunch`), a launch of configs to measure, that measures its step's launches on this GPU
-    (`tune_kernels`) adds what it picked to the picks of this GPU's kind beside the compilation cache
-    (`dew._cache.kernel_picks_path`), where a later run reads them: the tuner measures Dew's own launches
-    (`tuning.KernelOp`), not tokamax's ops, which keep their heuristic (row 2661). Every kind's trainer is
-    built through the one `RunConfig.built`, which hands it the option. The suite's GPUs run
-    deterministic ops, under which no process keeps picks (`dew._cache.keeps_picks`), and a job beside
-    others on its GPU reads its node's picks and measures none (`READ_ONLY`, `dew._cache.measures_picks`),
-    which keeps that cache's timings fair; the run here does neither. It runs as `dew train` in a process of
-    its own, whose compilation cache is its own (JAX_COMPILATION_CACHE_DIR), so what it measures beside
-    others reaches no other run's picks: no run before it measured into that cache, and no picks this
-    process holds reach it."""
+def _tuning_run(tmp_path, name, kernels, **model):
+    """A one-step `dew train` with its own writable timing store and no other process's GPU reservation."""
     import jax
     from lane_environment import DETERMINISTIC_OPS, without_flags
-    from process_support import READ_ONLY, REPO_ROOT, dew_train
+    from process_support import READ_ONLY, REPO_ROOT
 
     from dew._cache import kernel_picks_path
 
@@ -230,7 +219,7 @@ def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
     cached = jax.config.jax_compilation_cache_dir
     jax.config.update("jax_compilation_cache_dir", str(compiled))
     try:
-        picks = Path(kernel_picks_path(jax.devices()[0].device_kind))
+        picks = kernel_picks_path(jax.devices()[0].device_kind)
     finally:
         jax.config.update("jax_compilation_cache_dir", cached)
     # This process holds its share of the GPU; the run takes memory as it needs it, not the 95% a
@@ -240,33 +229,37 @@ def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
     environment = {**os.environ, "JAX_COMPILATION_CACHE_DIR": str(compiled),
                    "PYTHONPATH": str(REPO_ROOT / "src"), "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
                    "XLA_FLAGS": measuring}
-    record, settings = train_record("lm", tmp_path, "tuned", **{
-        "trainer.steps": 1, "diagnostics.tune_kernels": "True", "trainer.mesh": {},
-        "trainer.compilation_cache_dir": str(compiled), "diagnostics.kernels": {"attention": "rime"},
-        "model.head_dim": 16})
-    dew_train(tmp_path, environment, str(set_record(record, settings) / "run.json"))
-    assert json.loads(picks.read_text())["data"]
+    record, settings = train_record("lm", tmp_path, name, **{
+        "trainer.steps": 1, "diagnostics.tune_kernels": True, "trainer.mesh": {},
+        "trainer.compilation_cache_dir": str(compiled), "diagnostics.kernels": kernels,
+        **{f"model.{field}": value for field, value in model.items()}})
+    return str(set_record(record, settings) / "run.json"), environment, picks
+
+
+def an_lm_run_measures_its_kernel_launches_as_set(tmp_path):
+    """Read the measured timings of the LM's Mamba-2 launches back through the tuning store."""
+    from process_support import dew_train
+
+    from dew.nn.kernels import mamba_ssd, pick_store
+
+    mixer = {"class": "mamba2", "fields": {"num_heads": 4, "head_dim": 32, "n_groups": 2,
+                                         "state_size": 32, "chunk_size": 32}}
+    run, environment, path = _tuning_run(tmp_path, "tuned", {"ssd": "pallas"},
+                                          dtype="bfloat16", emb_features=64, mixer=mixer)
+    dew_train(tmp_path, environment, run)
+    picks, _ = pick_store._read(path)
+    assert any(isinstance(op, mamba_ssd.ChunkState) and pick.timings for (op, _), pick in picks.items())
 
 
 def an_lm_run_whose_launches_are_tokamaxs_refuses_to_tune(tmp_path):
-    """An LM run whose attention takes tokamax's Triton kernel (`diagnostics.kernels`' attention), no launch
-    of Dew's in its step, that asks to measure its launches (`tune_kernels`) is refused before it trains,
-    naming the kernels it cannot measure (`tuning_run.Untunable`): the tuner measures Dew's own launches alone
-    (row 2661), and a run that asked for measured configs gets none silently no longer."""
+    """A foreign Triton launch alone gives the tuner nothing it can measure."""
     import subprocess
     import sys
 
-    from lane_environment import without_deterministic_ops
-    from process_support import REPO_ROOT, raised
+    from process_support import raised
 
-    environment = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"),
-                   "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
-                   "XLA_FLAGS": without_deterministic_ops(os.environ.get("XLA_FLAGS", ""))}
-    record, settings = train_record("lm", tmp_path, "untuned", **{
-        "trainer.steps": 1, "diagnostics.tune_kernels": "True", "trainer.mesh": {},
-        "diagnostics.kernels": {"attention": "triton"}, "model.head_dim": 16})
-    arguments = [str(set_record(record, settings) / "run.json")]
-    done = subprocess.run([sys.executable, "-m", "dew._cli.main", "train", *arguments], cwd=tmp_path,
+    run, environment, _ = _tuning_run(tmp_path, "untuned", {"attention": "triton"}, head_dim=16)
+    done = subprocess.run([sys.executable, "-m", "dew._cli.main", "train", run], cwd=tmp_path,
                           env=environment, capture_output=True, text=True, timeout=900)
     assert done.returncode != 0
     assert any(error.endswith("Untunable") for error in raised(done)), done.stderr[-2000:]
