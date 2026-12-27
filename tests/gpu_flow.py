@@ -9,6 +9,7 @@ than this GPU's, or one this device cannot run (`generation_support.runnable`), 
 reason, never passed, and the cells after it still run. A cell function that keeps its test's grid in its
 own `pytest.mark.parametrize` marks gives a cell a parameter set (`cells_of`)."""
 
+import collections
 import contextvars
 import dataclasses
 import functools
@@ -267,19 +268,32 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
     return skipped
 
 
-def in_parts(parts: int | Iterable[str]):
+def in_parts(parts: int | Iterable[str],
+             marked: Callable[[int], Sequence | pytest.MarkDecorator] = lambda part: ()):
     """A flow's test split into parts by its cells (`part`, its parameter): one long flow is a GPU tier's
     floor, which cuts a file by test id, and each part still runs its cells in one process. `parts` a count
-    splits it by turn (`[part0]` and on, `parted`: every `count`-th cell from its own, so a check's grid
-    spreads over the parts); names split it into those groups, each its cells (a family's, by name)."""
+    splits it by turn (`[part0]` and on, `parted`: each generation's cells by turn, so a check's grid
+    spreads over the parts), each part marked `marked(part)` (none, or the generations of the cells it
+    holds, the matrices' `in_parts_on_its_gpus`); names split it into those groups, each its cells (a
+    family's, by name)."""
     if isinstance(parts, int):
-        return pytest.mark.parametrize("part", [pytest.param(at, id=f"part{at}") for at in range(parts)])
+        return pytest.mark.parametrize("part", [pytest.param(at, id=f"part{at}", marks=marked(at))
+                                                for at in range(parts)])
     return pytest.mark.parametrize("part", list(parts))
 
 
 def parted(cells: Iterable[Cell], part: int, count: int) -> list[Cell]:
-    """`part`'s cells of a flow split into `count` parts (`in_parts`)."""
-    return list(cells)[part::count]
+    """`part`'s cells of a flow split into `count` parts (`in_parts`): each generation's cells by turn
+    (`Cell.generation`: every `count`-th of its own, from `part`), in the flow's order. Each part holds its
+    share of every generation's cells, so a part a generation's GPU runs holds some wherever that generation
+    has `count` or more; the flow's cells taken by turn whole left a generation's part none of them."""
+    turns: collections.Counter = collections.Counter()
+    held = []
+    for cell in cells:
+        if turns[cell.generation] % count == part:
+            held.append(cell)
+        turns[cell.generation] += 1
+    return held
 
 
 def _skipped(marks, reason_of: str) -> Callable[[], None] | None:

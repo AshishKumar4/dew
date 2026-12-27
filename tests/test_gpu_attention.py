@@ -1,5 +1,6 @@
-"""GPU-only attention flows (`gpu_flow`): fused library routes, FlashAttention's A100 forward, the seeded
-decode matrix, and GPU-specific numerical regression checks."""
+"""GPU-only attention flows (`gpu_flow`): fused library routes, FlashAttention's A100 forward, the attention
+kernels', sparse attention's, decode's and mixed reads' matrices, and GPU-specific numerical regression
+checks."""
 
 import dataclasses
 import functools
@@ -135,17 +136,32 @@ def test_the_fused_kernels_hold_on_this_gpu(without_deterministic_ops, part):
     ]), part, FUSED_PARTS))
 
 
-@kernel_matrix.seeded_on("decode")
+@kernel_matrix.on_its_gpus("attention_kernels")
+def test_the_attention_kernels_matrix_holds_on_this_gpu():
+    """The attention kernels' check-1 matrix (`attention_kernels_matrix`): each kernel's training step on
+    par with XLA's attention from float64 truth, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("attention_kernels", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("sparse_attention")
+def test_the_sparse_attention_matrix_holds_on_this_gpu():
+    """Sparse attention's check-1 matrix (`sparse_attention_matrix`), every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("sparse_attention", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("decode")
 def test_the_decode_matrix_holds_on_this_gpu():
-    run_cells(kernel_matrix.seeded_cells("decode"))
+    """The decode step's check-1 matrix (`decode_matrix`), every cell on its own GPU; its TPU cells
+    the TPU tier's (`TPU_FLOWS`)."""
+    run_cells(kernel_matrix.cells_on("decode", "gpu"))
 
 
-@pytest.mark.generations("sm80", "sm90")
+@kernel_matrix.on_its_gpus("mixed_sources")
 def test_the_mixed_sources_matrix_holds_on_this_gpu():
     """The mixed read's check-1 matrix run natively (`mixed_sources_matrix`), each cell of this GPU's
     generation: an anchored read's departure and a mixture's, forward and backward, on Rime's launch on par
     with XLA's arithmetic from float64 truth. The mixed read's selector gives a GPU's reads the launch, which
     only this run checks natively (row 20339)."""
-    run_cells(cells_of(kernel_matrix.check("mixed_sources")))
+    run_cells(kernel_matrix.cells_on("mixed_sources", "gpu"))
 
 

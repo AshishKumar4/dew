@@ -16,13 +16,12 @@ cases the CPU does not interpret, run in one process (`gpu_flow`), each cell its
   a layer choosing the fused step decoding over two GPUs, its rows or its heads split, as on one device.
 - The check-1 matrices of the recurrence's choices (tests/kernel_matrix.py): the chunked op on each kernel
   against its form's port (recurrence_matrix), the short conv against XLA's (short_conv_matrix), the
-  selective scan against recorded mamba_ssm (selective_matrix), and the decode tokens on each decode kernel
-  against the portable step (delta_decode_matrix), each at the cases a red found on a GPU
-  (`kernel_matrix.seeded_cells`); their other pairs are the CPU's, interpreted.
+  selective scan against recorded mamba_ssm (selective_matrix), the channel walk (walk_matrix), and the
+  decode tokens on each decode kernel against the portable step (delta_decode_matrix), every cell on its own
+  GPU (`cells_on`), the one place they run.
 
 Each recurrence's chunked op, short conv and decode on its default kernels at a model's widths are the model
-flows' (tests/test_gpu_flows.py, row 5461's covering set); their shapes and hooks past these are the CPU's,
-interpreted and through the compile gate.
+flows' (tests/test_gpu_flows.py, row 5461's covering set).
 """
 
 import functools
@@ -37,7 +36,7 @@ import test_fla_gdn as fla_gdn
 import test_recurrence_stability as stability
 import test_selective_template as selective_template
 from delta_rule_support import fused_step
-from gpu_flow import Cell, covering, run_cells
+from gpu_flow import Cell, covering, parted, run_cells
 from jax.sharding import NamedSharding, PartitionSpec
 from model_support import decode_through
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
@@ -54,6 +53,13 @@ from dew.training import MeshSpec
 pytestmark = pytest.mark.gpu(reason="each recurrence route's native kernel at the cases no model flow "
                                     "reaches: Rime's launches and the ports")
 
+
+RECURRENCE_PARTS = 3
+"""The recurrence matrix's parts (`in_parts_on_its_gpus`), so each part's cells, their first lifts on an
+emulated GPU among them, end within a part's bound."""
+
+SHORT_CONV_PARTS = 2
+"""The short conv matrix's parts (`in_parts`), as the recurrence matrix's (`RECURRENCE_PARTS`)."""
 
 PORT_KERNELS = {
     "fla": ("fla_gdn: kkt_solve, recompute_w_u, chunk_fwd_h, chunk_fwd_o, chunk_bwd_dv_local, chunk_bwd_dhu, "
@@ -401,18 +407,37 @@ def test_a_layer_choosing_the_fused_step_decodes_on_two_gpus_as_on_one(axis):
     a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis)
 
 
-@kernel_matrix.seeded_on("recurrence")
-def test_the_recurrence_matrix_holds_on_this_gpu():
-    """The recurrence's check-1 matrix (tests/kernel_matrix.py): the chunked op's training step, its kernel
-    named, on par with its form's port's, or the portable math's where no port takes it, at each case a
-    GPU-only red seeded (`kernel_matrix.seeded_cells`), each cell on its own GPU; its other pairs are the
-    CPU's."""
-    run_cells(kernel_matrix.seeded_cells("recurrence"))
+@kernel_matrix.in_parts_on_its_gpus("recurrence", RECURRENCE_PARTS)
+def test_the_recurrence_matrix_holds_on_this_gpu(part):
+    """The recurrence's check-1 matrix (`recurrence_matrix`): the chunked op's training step, its kernel
+    named, on par with its form's port's, or the portable math's where no port takes it, every cell on
+    its own GPU, a part of them each (`RECURRENCE_PARTS`)."""
+    run_cells(parted(kernel_matrix.cells_on("recurrence", "gpu"), part, RECURRENCE_PARTS))
 
 
-@kernel_matrix.seeded_on("short_conv")
-def test_the_short_conv_matrix_holds_on_this_gpu():
-    """The short conv's check-1 matrix: a delta net's conv at its training shapes on the kernels, on par with
-    XLA's conv, at each case a GPU-only red seeded (`kernel_matrix.seeded_cells`); its other pairs are the
-    CPU's."""
-    run_cells(kernel_matrix.seeded_cells("short_conv"))
+@kernel_matrix.in_parts_on_its_gpus("short_conv", SHORT_CONV_PARTS)
+def test_the_short_conv_matrix_holds_on_this_gpu(part):
+    """The short conv's check-1 matrix (`short_conv_matrix`): a delta net's conv at its training shapes on the
+    kernels, on par with XLA's conv, every cell on its own GPU, a part of them each (`SHORT_CONV_PARTS`)."""
+    run_cells(parted(kernel_matrix.cells_on("short_conv", "gpu"), part, SHORT_CONV_PARTS))
+
+
+@kernel_matrix.on_its_gpus("selective_scan")
+def test_the_selective_scan_matrix_holds_on_this_gpu():
+    """The selective scan's check-1 matrix (`selective_matrix`): the scan as exact as recorded
+    mamba_ssm, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("selective_scan", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("channel_walk")
+def test_the_channel_walk_matrix_holds_on_this_gpu():
+    """The channel walk's check-1 matrix (`walk_matrix`): its training step on par, every cell on its
+    own GPU."""
+    run_cells(kernel_matrix.cells_on("channel_walk", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("delta_decode")
+def test_the_delta_decode_matrix_holds_on_this_gpu():
+    """The recurrent decode's check-1 matrix (`delta_decode_matrix`): a decode token on each decode
+    kernel on par with the portable step, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("delta_decode", "gpu"))
