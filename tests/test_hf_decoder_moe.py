@@ -333,6 +333,7 @@ def _packed_run(source: Path, directory: Path, steps: int):
     from dew.checkpoints import Checkpoints
     from dew.data import Loading, Memory
     from dew.data.compile import compile
+    from dew.distributed.placement import Layout, MeshSpec
     from dew.inference.tasks import ResumedStep, saved_model
     from dew.nn.kernels.formats import NvFp4
     from dew.objectives.lm import LMObjective
@@ -347,7 +348,10 @@ def _packed_run(source: Path, directory: Path, steps: int):
         model, variables = loaded.model, loaded.variables
     else:
         model, variables = saved_model(resumed.run.record, None).build(), resumed.shapes
-        banks = jax.tree.leaves(variables[QUANTIZATION], is_leaf=lambda x: isinstance(x, NvFp4))
+        placed = resumed.run.variables(ema=False, mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
+                                       layout=Layout(min_shard=1, tolerance=1.0))
+        assert jax.tree.structure(placed) == jax.tree.structure(variables)
+        banks = jax.tree.leaves(placed[QUANTIZATION], is_leaf=lambda x: isinstance(x, NvFp4))
         assert any(isinstance(bank, NvFp4) for bank in banks)
     objective = LMObjective(model, seq_len=8, ema_decay=None, variables=variables)
     rows = [{"text": (np.arange(9, dtype=np.int32) + index) % PACKED_CONFIG["vocab_size"]}

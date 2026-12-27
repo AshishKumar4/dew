@@ -85,7 +85,8 @@ def placement(checkpoints: Checkpoints, step: int | str | None, *, mesh=None, la
     step = checkpoints.pinned(step)
     device_mesh = resolve_mesh(DefaultMesh() if mesh is None else mesh)
     chosen = Layout() if layout is None else layout
-    template = {"variables": without(checkpoints.stored(step)["variables"], unread)}
+    variables = without(checkpoints.stored(step)["variables"], unread)
+    template = {"variables": checkpoints.typed_variables(step, variables)}
     return HostPlacement(device_mesh, chosen, checkpoints._read_placement(step, template, device_mesh, chosen,
                                                                           kept)["variables"])
 

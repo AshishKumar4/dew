@@ -584,7 +584,6 @@ class SavedRun:
 
         with Checkpoints(self.directory) as checkpoints:
             resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
-            resolved = resolved.projected(lambda tree: checkpoints.typed_variables(self.step, tree))
             placed = self._placed_rows(checkpoints, resolved.mesh, resolved.layout)
         # Each leaf at the path the model holds it by, as `variables` hands it (`_as_built`), one whose rows a
         # migration takes where the layout places the model's count of them.
@@ -608,7 +607,6 @@ class SavedRun:
             variables = checkpoints.variables(
                 step=self.step, ema=False if objective.ema_is_reference else ema, mesh=mesh, layout=layout,
                 param_dtype=param_dtype, parameter_roots=parameter_roots, unread=self.unread, on_host=on_host)
-            variables = checkpoints.typed_variables(self.step, variables)
             # Read in the step's geometry, each leaf whose rows a migration takes then placed where the layout
             # places the model's count of them (`_placed_rows`).
             placed = None if on_host else self._placed_rows(

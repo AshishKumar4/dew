@@ -1923,8 +1923,9 @@ class Checkpoints:
         host_or_placed(on_host, mesh, layout)
         if on_host:
             if step != self._local_latest():
-                return _host.host_variables(self, step, template, unread, param_dtype=param_dtype,
+                host = _host.host_variables(self, step, template, unread, param_dtype=param_dtype,
                                             parameter_roots=parameter_roots)
+                return self.typed_variables(step, host)
             if jax.process_count() > 1:
                 raise ValueError(f"step {step} is held locally, each process holding its own shards of it, "
                                  "so no process reads it whole onto its host. Read a persistent step, "
@@ -1934,6 +1935,9 @@ class Checkpoints:
         device_mesh = resolve_mesh(DefaultMesh().build(_host_devices()) if on_host
                                    else DefaultMesh() if mesh is None else mesh)
         chosen_layout = DefaultLayout() if layout is None else layout
+        # A packed matrix's digest is metadata, placed whole by
+        # _stored_template. Only its data planes follow the layout.
+        template["variables"] = self.typed_variables(step, template["variables"])
         placement = self._read_placement(step, template, device_mesh, chosen_layout)
         # Each frozen tree's banks (`dew.training.execution.banked_frozen`) read onto their first layer's.
         frozen = {name: tree for name, tree in template["variables"].items() if name != "params"}
