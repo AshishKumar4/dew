@@ -1961,17 +1961,25 @@ def test_a_build_states_the_compiler_that_made_it_and_one_an_earlier_dew_saved_w
     import copy
     import pickle
 
-    from dew.nn.kernels.generation import built_target
-    from dew.training.ahead import BuildTarget, compiler_of
+    from dew.training.ahead import BuildTarget
 
     class Device:
-        def __init__(self, platform: str):
-            self.platform = platform
+        device_kind, compute_capability, local_hardware_id = "NVIDIA B200", "10.0", None
 
-    xla = BuildTarget.built(built_target("sm100"), 1, compiler=compiler_of([Device("gpu")]))
-    rime = BuildTarget.built(built_target("sm100"), 1, compiler=compiler_of([Device("rime_cuda")]))
-    assert xla.differences(rime) == ["compiler 'xla', not 'rime'"] and rime.differences(xla)
-    assert xla.compatibility_digest() != rime.compatibility_digest()
+        def __init__(self, platform: str, version: str):
+            self.platform = platform
+            self.client = types.SimpleNamespace(runtime_type="compile_only_runtime", platform_version=version)
+
+    cuda = Device("gpu", "cuda 13")
+    first, second = (Device("rime_cuda", f"cuda 13 (build {digest})") for digest in ("a", "b"))
+    xla, rime, rebuilt = (BuildTarget.of([device]) for device in (cuda, first, second))
+    rime.held([first])
+    for other in (cuda, second):
+        with pytest.raises(ValueError):
+            rime.held([other])
+    with pytest.raises(ValueError):
+        xla.held([first])
+    assert len({build.compatibility_digest() for build in (xla, rime, rebuilt)}) == 3
     earlier = copy.copy(xla)
     vars(earlier).pop("compiler")
     earlier = pickle.loads(pickle.dumps(earlier))
@@ -1986,7 +1994,8 @@ def test_a_build_loads_onto_the_devices_of_the_backend_that_compiled_it(monkeypa
     from dew.training.ahead import BuildTarget
 
     target = built_target("sm100")
-    xla, rime = (BuildTarget.built(target, 1, compiler=compiler) for compiler in ("xla", "rime"))
+    xla = BuildTarget.built(target, 1)
+    rime = dataclasses.replace(xla, compiler="rime")
     found = {"cpu": ["a CPU"], "cuda": ["a CUDA device"], "rime_cuda": ["a device of Rime's plugin"]}
     monkeypatch.setattr(jax, "devices", lambda backend=None: found[backend or default])
     monkeypatch.setattr(jax, "default_backend", lambda: default)

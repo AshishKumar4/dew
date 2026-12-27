@@ -71,7 +71,7 @@ from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
-from dew._cache import cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
+from dew._cache import cuda_libraries, outside_pricing, plugin_builds, rime_build, topology_digest, uncached
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu, xla_flag
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON, boolean, record, scoped
@@ -796,8 +796,8 @@ class BuildTarget:
     TPU's, whose program is its devices' (a TPU's target is its kind's generation and its devices), and for
     a CPU host that states no processor, for which no program is kept (`cpu_stated`)."""
     plugin: str = ""
-    """The build of each CUDA PJRT plugin installed where they were compiled (`dew._cache.plugin_builds`),
-    empty for a target of no CUDA GPU, a CPU's or a TPU's, whose programs no CUDA plugin compiles."""
+    """The standalone Rime PJRT client's build (`rime_build`) or XLA's CUDA plugins (`plugin_builds`).
+    Empty for a CPU or TPU."""
     libraries: tuple[tuple[str, int | None], ...] = ()
     """The cuBLAS and cuDNN versions the compile loaded (`dew._cache.cuda_libraries`), None for one it
     could not load, which then wrote none of its state; empty for a target of no CUDA GPU."""
@@ -822,7 +822,7 @@ class BuildTarget:
     enforced at `BuildTarget.differences` across every executable load boundary (`loaded`, `taken`, `taking`,
     `runnable`, `pretrace_admits`; row 18876). None for non-TPU builds or unsealed legacy files."""
     compiler: str = "xla"
-    """What compiled the programs (`compiler_of`): 'xla', any of XLA's backends, or 'rime', Rime's PJRT
+    """What compiled the programs: 'xla', any of XLA's backends, or 'rime', Rime's PJRT
     plugin (`RIME_PLATFORMS`), which serializes executables of its own. A CUDA GPU's programs read the same
     generation under both, so this alone keeps one's executables from the other's loader. A file an earlier
     Dew saved, which states none, was XLA's: the class's default reads for it."""
@@ -831,14 +831,15 @@ class BuildTarget:
     def built(target: GpuTarget, devices: int, memory: int | None = None, *,
               topology: bytes | None = None, chips: str | None = None,
               device_kind: str | None = None, require_tpu_compiler: bool = True,
-              compiler: str = "xla") -> BuildTarget:
+              compiled_on=None) -> BuildTarget:
         """The build for `devices` devices of the GPU `target` (its generation and multiprocessors), each
         holding the `memory` its plan states, over the serialized `topology` of a host's own GPUs where it
         was given one, under this process's JAX, jaxlib, computing XLA flags and host, and for a CUDA GPU
-        (one of a compute capability) its CUDA plugin and libraries, compiled by `compiler` (`compiler_of` its
-        devices): the one place a build's environment is read. Publishing a new TPU build requires a
+        (one of a compute capability) its CUDA plugin and libraries. The device `compiled_on` names the
+        actual compiler where known, otherwise XLA. Publishing a new TPU build requires a
         verifiable `libtpu` compiler identity (row 18876)."""
         cuda = capability(target.generation) is not None
+        rime = None if compiled_on is None else rime_build(compiled_on)
         tpu_compiler = tpu_compiler_identity() if tpu(target) else None
         if require_tpu_compiler and tpu(target) and tpu_compiler is None:
             raise ValueError(f"cannot publish a {target.generation} TPU ahead-of-time build without "
@@ -846,9 +847,11 @@ class BuildTarget:
         return BuildTarget(target.generation, target.multiprocessors, devices,
                            importlib.metadata.version("jax"), importlib.metadata.version("jaxlib"),
                            computation_flags(), platform.machine(), memory,
-                           plugin=plugin_builds() if cuda else "", libraries=cuda_libraries() if cuda else (),
+                           plugin=rime if rime is not None else plugin_builds() if cuda else "",
+                           libraries=cuda_libraries() if cuda and rime is None else (),
                            topology=None if topology is None else topology_digest(topology), chips=chips,
-                           device_kind=device_kind, tpu_compiler=tpu_compiler, compiler=compiler)
+                           device_kind=device_kind, tpu_compiler=tpu_compiler,
+                           compiler="rime" if rime is not None else "xla")
 
     @staticmethod
     def of(devices: Sequence) -> BuildTarget:
@@ -868,7 +871,7 @@ class BuildTarget:
         # No topology: the attached GPUs' serialization differs call to call (`topology`).
         built = BuildTarget.built(own, len(devices), min(limits, default=None), chips=tpu_chips(devices),
                                   device_kind=held_kind(devices), require_tpu_compiler=False,
-                                  compiler=compiler_of(devices))
+                                  compiled_on=devices[0])
         # A CPU's program is its host's code (`cpu`).
         return dataclasses.replace(built, cpu=host_cpu()) if devices[0].platform == "cpu" else built
 
@@ -972,12 +975,6 @@ class BuildTarget:
         if differences := self.differences(BuildTarget.of(devices)):
             raise ValueError(f"these programs were compiled for another target than this process's: "
                              f"{'; '.join(differences)}")
-
-
-def compiler_of(devices: Sequence) -> str:
-    """What compiles programs for `devices` (`BuildTarget.compiler`): 'rime' on Rime's PJRT plugin
-    (`RIME_PLATFORMS`), else 'xla'."""
-    return "rime" if devices[0].platform in RIME_PLATFORMS else "xla"
 
 
 def tpu_chips(devices: Sequence) -> str | None:
@@ -1502,7 +1499,7 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     left = tuple(name for name, usage in zip(programs, uses, strict=True) if usage.at_run)
     # The runtime's probes beside them, which their load takes in place of compiling (none a memory's build).
     probes, calls = (None, None) if memory_only else probes_built(gpus[0], uses)
-    return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiler=compiler_of(gpus)),
+    return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiled_on=gpus[0]),
                          built, tuned=tuned, at_run=left, probes=probes, calls=calls)
 
 
@@ -2124,7 +2121,7 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     devices = list(trainer.device_mesh.devices.flat)
     generations = {gpu_target(device.device_kind).generation for device in devices}
     found = frozenset(device.platform for device in devices)
-    # GPUs of XLA's backend or of Rime's plugin (`is_gpu`), one compiler's for all (`compiler_of`).
+    # GPUs of XLA's backend or of Rime's plugin (`is_gpu`), one compiler for all.
     kinds = frozenset("gpu" if is_gpu(platform) else platform for platform in found)
     if kinds not in platforms or len(found) != 1 or len(generations) != 1:
         raise ValueError(f"{what} compiles for the compile-only devices of one generation a trainer's mesh "
@@ -2177,9 +2174,8 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
         known = Resumed(step)
     with trainer_scope(trainer):
         start = trainer._started(known=known) if trainer.host_master else None
-    # Compiled by the devices' own compiler (`compiler_of`): Rime's plugin lowers none of XLA's kernel
-    # languages.
-    rime = not on_tpus and compiler_of(devices) == "rime"
+    # Rime's plugin lowers none of XLA's kernel languages.
+    rime = not on_tpus and rime_build(devices[0]) is not None
     with trainer_scope(trainer), assumed(on, portable=portable, rime=rime), certifying:
         start = trainer._started(known=known) if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
@@ -2219,7 +2215,7 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
     except Unlowerable as refused:
         raise refused.refusing("step") from refused
     built = BuildTarget.built(target, len(devices), None, topology=topology, chips=tpu_chips(devices),
-                              device_kind=targeted.kind, compiler=compiler_of(devices))
+                              device_kind=targeted.kind, compiled_on=devices[0])
     return _packaged(trainer, targeted, planned, starts, built, target, began)
 
 

@@ -1078,25 +1078,52 @@ def test_a_grouped_host_table_meets_and_moves_its_vocabulary_beside_the_replica_
 def test_host_vocabulary_profiles_follow_their_weights_across_layouts(tmp_path, grouped):
     from flax.traverse_util import flatten_dict
 
+    from dew.averaging import coefficients, exponent
     from dew.objectives.lm import LMObjective
     from dew.optim import power_profiles
     from dew.training import DiLoCo
+    from dew.training.observe import Observe
 
     task, layout, table = trained_engram_run()
     task = LMObjective(task.model, 7, variables=task.held_variables(), ema_decay=0.75)
     checkpoints = Checkpoints(str(tmp_path / "averages"))
+    stds = tuple(float(np.float32(std)) for std in (0.05, 0.1))
     run = functools.partial(fit_three_steps, task, rows=40, checkpoints=checkpoints,
-                            optimizer=power_profiles(optax.adamw(0.01), (0.05, 0.1)),
+                            optimizer=power_profiles(optax.adamw(0.01), stds),
                             diloco=DiLoCo(1) if grouped else None, checkpoint_every=3)
     first = run(DEVICE, devices=5)
     resumed = run(layout, devices=5, resume="require")
     held_split(resumed.ema, table, 170, np.asarray(flatten_dict(first.ema)[table]))
     later = run(layout, devices=5, resume="require", steps=6)
     assert int(later.step) == 6
-    for average in checkpoints.restore_profiles(6):
-        assert np.shape(flatten_dict(average)[table[1:]]) == ((1, 168, 4) if grouped else (168, 4))
-    combined = np.asarray(flatten_dict(checkpoints.posthoc_ema(0.08))[table[1:]])
-    assert combined.shape == (168, 4) and np.isfinite(combined).all()
+    # The uninterrupted optimizer keeps no profiles. At a DiLoCo meeting the outer
+    # step replaces the inner weights, but the group's ordinary EMA still saw exactly
+    # the inner update: undo that one blend to recover the pre-meeting weights.
+    def observed(state):
+        current = state.inner.ema if grouped else state.variables
+        return flatten_dict(current)[table]
+
+    steps = Observe(1, observed)
+    run(DEVICE, devices=5, steps=6, optimizer=optax.adamw(0.01), checkpoints=None,
+        checkpoint_every=None, observe=steps)
+    values = np.stack([value for _, value in steps.values]).astype(np.float64)
+    if grouped:
+        initial = np.asarray(flatten_dict(task.held_variables())[table])[None, None]
+        values = 4 * values - 3 * np.concatenate((initial, values[:-1]))
+    assert values.shape == ((6, 1, 168, 4) if grouped else (6, 168, 4))
+    profiles = []
+    for at in (3, 6):
+        for std, snapshot in zip(stds, checkpoints.restore_profiles(at), strict=True):
+            # Integrated mass of the power function over each of the update intervals.
+            weights = np.diff((np.arange(at + 1) / at) ** (exponent(std) + 1))
+            profiles.append(np.tensordot(weights, values[:at], axes=1))
+            assert_rows_near(flatten_dict(snapshot)[table[1:]], profiles[-1], "restored vocabulary",
+                             scaled=8 * np.finfo(np.float32).eps)
+    blend = coefficients([(at, std) for at in (3, 6) for std in stds], 6, 0.08)
+    expected = np.tensordot(blend, np.stack(profiles), axes=1)
+    combined = flatten_dict(checkpoints.posthoc_ema(0.08))[table[1:]]
+    assert_rows_near(combined, expected.mean(axis=0) if grouped else expected, "post-hoc vocabulary",
+                     scaled=8 * np.finfo(np.float32).eps)
 
 
 @pytest.mark.mesh

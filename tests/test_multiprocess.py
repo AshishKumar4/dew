@@ -107,9 +107,11 @@ def assert_identical_parameters(left: dict, right: dict) -> None:
     """Two runs of one program over the same processes and mesh: a resume
     restores the state, the key and the data position, so it reduces in the
     order the run it continues did, and lands on its parameters bit for bit."""
-    assert set(left) == set(right), "the two runs do not even hold the same parameters"
+    from placement_parity import assert_same_leaf
+
+    assert set(left) == set(right) and left, "the two runs must hold the same nonempty parameters"
     for name in left:
-        np.testing.assert_array_equal(left[name], right[name], err_msg=name)
+        assert_same_leaf(left[name], right[name], err_msg=name)
 
 
 def token_corpus(directory: Path, records: int, seq_len: int, rows: int | None = None) -> Corpus:
@@ -280,20 +282,28 @@ def test_a_pools_rollout_drawing_further_on_the_examples_clock_ends_at_its_bound
     batch past each step's (`--further`), each draw a pooled read (`FitRun.further`), every fifth record's
     rows refused or none: the pool ends at one step on both processes with its bound consumed once, its
     clock the pool's, the look-ahead for its streams' end read after the rollout's last draw and what that
-    end leaves unconsumed credited to the pool's first row; paused at half its examples and resumed, it
+    end leaves unconsumed credited to the pool's first row; paused inside the run and resumed, it
     ends where the run that never paused does, to its parameters (row 3329)."""
     flags = {"deal": deal, "further": True, **({"refusing": True} if refusing else {})}
-    # Run side by side, as neither reads the other's (`run_pools`).
+    # Refused rows leave only two steps, the last crossing half the budget. Pause that
+    # run as soon as the first example has been consumed, the other at half its budget.
+    pause = 1 / CLOCKED if refusing else 0.5
     reports, paused = run_pools(clocked(tmp_path / "whole", 2, **flags),
-                                clocked(tmp_path / "paused", 2, pause=0.5, **flags))
+                                clocked(tmp_path / "paused", 2, pause=pause, **flags))
     assert len({report["step"] for report in reports}) == 1
     assert [report["consumed"] for report in reports] == [CLOCKED] * 2
     logged = reports[0]["logged"]
     assert logged == sorted(logged) and logged[-1] == CLOCKED
-    assert [report["step"] for report in paused] == [report["step"] for report in reports]
+    assert_clock_resume(tmp_path, paused, reports)
+
+
+def assert_clock_resume(tmp_path, paused, whole):
+    assert paused[0]["logged"] == whole[0]["logged"]
+    assert [report["consumed"] for report in paused] == [CLOCKED] * 2
+    assert [report["step"] for report in paused] == [report["step"] for report in whole]
     for index in range(2):
-        assert_same_parameters(dumped_params(tmp_path / "paused" / f"process{index}.json"),
-                               dumped_params(tmp_path / "whole" / f"process{index}.json"))
+        assert_identical_parameters(dumped_params(tmp_path / "paused" / f"process{index}.json"),
+                                    dumped_params(tmp_path / "whole" / f"process{index}.json"))
 
 
 @pytest.mark.distributed
@@ -328,11 +338,8 @@ def test_a_pool_paused_inside_its_uneven_tail_resumes_to_the_run_that_never_paus
                               clocked(tmp_path / "whole", 2, deal="records"))
     assert_trained_once(whole)
     assert_trained_once(paused)
-    assert [report["step"] for report in paused] == [report["step"] for report in whole]
     assert paused[0]["counts"] == whole[0]["counts"]
-    for index in range(2):
-        assert_identical_parameters(dumped_params(tmp_path / "paused" / f"process{index}.json"),
-                                    dumped_params(tmp_path / "whole" / f"process{index}.json"))
+    assert_clock_resume(tmp_path, paused, whole)
 
 
 @pytest.mark.distributed
@@ -893,6 +900,7 @@ def saved_pool(directory, flags, *, program="fit"):
     """Write the common three-step source for each destination topology."""
     run = directory / "run"
     reports = run_pool(program, directory / "out", 2, run_dir=run, steps=POOL_STEPS, **flags)
+    assert all(report["step"] == POOL_STEPS for report in reports)
     return run, reports
 
 
@@ -927,20 +935,21 @@ def test_a_pool_resumes_every_process_at_its_own_position(tmp_path):
     """Each process resumes at its own Grain position and reaches the uninterrupted parameters."""
     flags = {"name": "pool", "fsdp_size": 2, "records": RECORDS}
     saved, before = saved_pool(tmp_path, flags)
-    resumed = compare_resumed_pool(tmp_path, saved, 2, flags, check=assert_identical_parameters)
+    resumed = compare_resumed_pool(tmp_path, saved, 2, flags)
     for index, (prior, report) in enumerate(zip(before, resumed, strict=True)):
         assert prior["written_steps"] == [POOL_STEPS]
         assert report["restored_dataset_state"] == prior["dataset_state"]
         assert shard_of(prior["dataset_state"]) == index
 
 
-def compare_resumed_pool(tmp_path, saved, processes, flags, *, global_cursor=False,
-                         program="fit", check=assert_same_parameters):
+def compare_resumed_pool(tmp_path, saved, processes, flags, *, global_cursor=False, program="fit"):
     """Run an uninterrupted control on the destination mesh and compare every rank to its resume."""
     flags = {**flags, "steps": 2 * POOL_STEPS}
     resumed, whole = run_pools(
         (program, tmp_path / "resumed", processes, {"run_dir": saved, **flags}),
         (program, tmp_path / "whole", processes, {"run_dir": tmp_path / "whole-run", **flags}))
+    # saved_pool always commits on two processes. Only resharding can change reduction order.
+    check = assert_identical_parameters if processes == 2 else assert_same_parameters
     for index, report in enumerate(resumed):
         assert report["restored_step"] == POOL_STEPS and report["step"] == 2 * POOL_STEPS
         if global_cursor:
@@ -967,8 +976,11 @@ def test_a_pool_that_mounts_its_records_at_different_paths_resumes_where_it_stop
     shutil.copy2(written, mounts / "process1" / "records.jsonl")
 
     flags = {"name": "mounted", "mounts": str(mounts), "fsdp_size": 1, "records": RECORDS}
-    saved, _ = saved_pool(tmp_path, flags)
-    compare_resumed_pool(tmp_path, saved, 2, flags)
+    saved, before = saved_pool(tmp_path, flags)
+    resumed = compare_resumed_pool(tmp_path, saved, 2, flags)
+    for prior, report in zip(before, resumed, strict=True):
+        assert prior["written_steps"] == [POOL_STEPS]
+        assert report["restored_dataset_state"] == prior["dataset_state"]
 
 
 def served(request) -> None:
@@ -1065,7 +1077,7 @@ def test_a_pool_fetching_its_shares_online_resumes_where_it_stopped(tmp_path, on
     flags = {"name": "online", "online": online_server, "shared": True,
              "fsdp_size": 1, "records": RECORDS}
     saved, _ = saved_pool(tmp_path, flags)
-    compare_resumed_pool(tmp_path, saved, 2, flags, check=assert_identical_parameters)
+    compare_resumed_pool(tmp_path, saved, 2, flags)
 
 
 @pytest.fixture(scope="module")

@@ -422,7 +422,7 @@ class DecisionRunConfig(DecoderRunConfig):
             encoder = derived["context_encoder"]
             configured = encoder if isinstance(encoder, ConditionEncoder) else None
             start = start.with_cross_attention(self._context_blocks(self.context, configured),
-                                               key=jax.random.fold_in(jax.random.key(self.trainer.key), 1),
+                                               key=self.trainer.key, fold_in=1,
                                                frozen=self.context.frozen)
         start = start if self.lora is None else start.adapt(self.lora, key=self.trainer.key)
         assumed = start.assumed if isinstance(start, PretrainedDecision) else frozenset()

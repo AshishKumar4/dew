@@ -359,6 +359,7 @@ def test_a_runs_configured_context_encoder_computes_in_its_dtype_and_reads_text(
     from test_text_encoders import TINY
 
     from dew.batch import FROZEN
+    from dew.config.trainer import SOURCE_SHAPES
     from dew.inputs.spec import TextCondition
     from dew.registry import ModelConfig
 
@@ -369,6 +370,19 @@ def test_a_runs_configured_context_encoder_computes_in_its_dtype_and_reads_text(
                                   functools.partial(CausalTransformer, dtype="bfloat16")))
     objective = run.prepare().objective
     assert jnp.dtype(objective.model.context.encoder.dtype) == jnp.dtype("bfloat16")
+    # The same backbone and new context blocks an ahead build prepares, without
+    # materializing the run's random stream or any of its new weights.
+    own = dataclasses.replace(run, context=dataclasses.replace(context, text=None))
+    token = SOURCE_SHAPES.set(True)
+    try:
+        with jax.transfer_guard("disallow_explicit"):
+            prepared = own.prepare().objective
+    finally:
+        SOURCE_SHAPES.reset(token)
+    blocks = own.prepare().objective.variables["params"]["backbone"]
+    shapes = prepared.variables["params"]["backbone"]
+    assert jax.tree.leaves(blocks) and shapes == jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), blocks)
     state, _ = trained(run, tmp_path, "clip", trainer={"checkpoint_final": True})
     assert "context" in state.variables[FROZEN] and "context" not in state.variables["params"]
     # Loaded, the task's encoder computes as the run's did, or in the dtype the load asks for, as its

@@ -73,7 +73,8 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
     the host in fp32 (`_taken`), one run's shards beside it at a time, a subnormal kept as float64's
     mean rounds it where a device may flush it, and assembles its leaves as the first run's are
     placed: a pool averages runs no one process holds whole. An integer or boolean leaf must agree
-    across the runs."""
+    across the runs, including the codes of a ternary projection. Its scales average in place, keeping
+    the per-token int8 input quantization."""
     if len(runs) < 2:
         raise ValueError(f"an average is of two or more runs, got {len(runs)}")
     from dew._coordination import agreed, from_every_process
@@ -159,9 +160,9 @@ def _taken_in(means: list, leaves: list, count: int, directory: str, first: str)
 
 
 def _encoded(leaf) -> bool:
-    from dew.nn.kernels.formats import PACKED_FORMATS, CodedRows
+    from dew.quantization import LINEAR_FORMATS
 
-    return isinstance(leaf, (*PACKED_FORMATS, CodedRows))
+    return isinstance(leaf, LINEAR_FORMATS)
 
 
 def _decode(matrix):
@@ -232,9 +233,8 @@ def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
     from dew.batch import part, thaw
     from dew.inference.tasks import saved_model
     from dew.lora import Adapter, AdapterRecord, recorded_adapter
-    from dew.nn.kernels.formats import PACKED_FORMATS, CodedRows
     from dew.objectives.base import joined
-    from dew.quantization import _decoded_matrices, decoded_frozen_fp8, decoded_stored
+    from dew.quantization import LINEAR_FORMATS, _decoded_matrices, decoded_frozen_fp8, decoded_stored
 
     directory, pinned, objective = run.directory, run.step, run.objective
     config = saved_model(run.record, None)
@@ -243,7 +243,7 @@ def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
     # Match runs by the effective parameter, not its physical representation.
     # Keep banks intact until the mean consumes each one. An adapter, however,
     # adds its delta to the decoded kernel before that kernel enters the mean.
-    tree = _decoded_matrices(tree, (*PACKED_FORMATS, CodedRows), lambda _, bank: bank)
+    tree = _decoded_matrices(tree, LINEAR_FORMATS, lambda _, bank: bank)
     tree = decoded_stored(decoded_frozen_fp8(tree))
     if adapter is not None:
         name = objective._recorded_part
