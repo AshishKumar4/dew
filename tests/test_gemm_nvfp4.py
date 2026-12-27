@@ -162,7 +162,10 @@ def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision(dtype, 
         x, picks, cotangent = (jax.device_put(value, placement) for value in (rows, table, dy))
         for matrix in matrices:
             held = jax.device_put(matrix, NamedSharding(mesh, PartitionSpec()))
-            out, gradient = run(x, held, picks, cotangent)
+            # A sharded table can route a replicated source as well as disjoint token shards.
+            source = jax.reshard(x, PartitionSpec()) if split and isinstance(matrix, formats.MxFp8Bank) else x
+            out, gradient = run(source, held, picks, cotangent)
+            assert gradient.sharding.is_equivalent_to(source.sharding, source.ndim)
             reference = np.asarray(rows, np.float32)[np.asarray(table), :128] * 256
             np.testing.assert_array_equal(np.asarray(out), reference)
             np.testing.assert_array_equal(np.asarray(gradient, np.float32), expected)

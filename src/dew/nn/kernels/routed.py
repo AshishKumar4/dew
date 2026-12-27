@@ -10,8 +10,9 @@ import jax
 import jax.numpy as jnp
 
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
+from dew.mesh import explicit_placement
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import explicit_spec, launched_whole, rows_taken
+from dew.nn.sharding import launched_whole, rows_taken
 
 from . import generation
 from .generation import INHERENT
@@ -144,6 +145,6 @@ def tokens_summed(rows: jax.Array, tokens: jax.Array, gather: jax.Array,
     (`table`, `routes_summed`), else added in."""
     if table is None:
         summed = jnp.zeros_like(tokens, dtype=rows.dtype).at[gather].add(
-            rows, out_sharding=explicit_spec(tokens))
+            rows, out_sharding=explicit_placement(jax.typeof(tokens)))
         return summed.astype(tokens.dtype)
     return routes_summed(rows, table, tokens.dtype)
