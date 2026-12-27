@@ -919,7 +919,10 @@ GATED_DELTA: Op[PortCase] = Op(
     (RIME_DELTA, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True, portable=True)),
     declared={
         ('sm90', ('NVIDIA H100 80GB HBM3', tokens, heads, 128, per_key, jnp.dtype(jnp.bfloat16),
-                  bound, False, 'training')): (FLA_PORT, "FLA 0.5.2 on NVIDIA H100 80GB HBM3")
+                  bound, False, 'training')): (FLA_PORT, Refusal(
+                      "reference", "Dew's port follows upstream FLA 0.5.2, which measured faster than Rime "
+                      f"on H100 for {tokens} tokens and {heads} heads",
+                      "reference: upstream FLA 0.5.2 on NVIDIA H100 80GB HBM3", kind="measured"))
         for tokens, heads, per_key, bound in (
             ((2, 1024), (16, 16, 128), False, None),
             ((2, 1024), (16, 16, 128), False, 7),
@@ -927,7 +930,7 @@ GATED_DELTA: Op[PortCase] = Op(
             ((1, 4096), (32, 32, 128), True, None),
         )
     })
-"""The delta rule's selector: the measured winner on the calls above, otherwise Rime's chunked
+"""The delta rule's selector: the upstream reference's port on the calls above, otherwise Rime's chunked
 launches where its planner takes the call on the target, else the port on any
 GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned
 calls on TPU, row 7940), else the plain-JAX mainloop (`xla_mainloop`), the forms derived from the token

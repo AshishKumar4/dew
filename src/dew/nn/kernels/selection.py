@@ -156,9 +156,8 @@ class Op[C]:
     the order the selector tries them after the preferred one, `preferred(case)` the op's own rule for the
     kernel it prefers (where it names none, or the op states no rule, the first of its kernels that takes the
     case, `select`), `unlowered(kernel)` why this host cannot lower the target's kernel, None where it lowers
-    it (`Unlowerable`), and `declared`: each cell where another kernel measured faster than the
-    op's preference (`Celled.cell`: a template's instruction family or a device's generation, and the kind
-    of call) to that kernel (one of `kernels`, the object itself) and its receipt. A declared cell runs its
+    it (`Unlowerable`), and `declared`: each cell (`Celled.cell`) with a specific preference, its kernel
+    and either its own timing receipt or a reason for the preference. A declared cell runs its
     kernel where it takes the call; any other call, and a declared one its kernel cannot run, the op's
     order."""
 
@@ -168,7 +167,7 @@ class Op[C]:
     unlowered: Callable[[str], str | None] = lambda kernel: None
     # A cell's kind is its op's own object (`Celled.cell`); a mapping's keys are invariant, so each op's
     # table states its own kind and the field takes any.
-    declared: Mapping[tuple[str | None, Any], tuple[Kernel[C], str]] = dataclasses.field(
+    declared: Mapping[tuple[str | None, Any], tuple[Kernel[C], str | Refusal]] = dataclasses.field(
         default_factory=dict, compare=False, hash=False)
     named_from: Mapping[tuple[Choice, str], str] = dataclasses.field(
         default_factory=dict, compare=False, hash=False)
@@ -366,10 +365,14 @@ def _automatic[C](op: Op[C], case: C) -> tuple[Kernel[C], str, Refusal | None, N
         if (failed := winner.refused(case)) is None:
             target = None if op.preferred is None else op.preferred(case)
             preferred = target or next((k.name for k in op.kernels if not k.generic), op.kernels[0].name)
-            reason = None if preferred == winner.name else Refusal(
-                "measured", f"{winner.name} measured faster than {preferred} on this cell "
-                f"({', '.join(str(part) for part in cell if part)}): {receipt}",
-                "measured: the fastest measured route (kernel-templates.md §7)", kind="measured")
+            reason = None
+            if preferred != winner.name:
+                # A port can be selected on its upstream reference's
+                # performance. Only a direct receipt names a measured winner.
+                reason = receipt if isinstance(receipt, Refusal) else Refusal(
+                    "measured", f"{winner.name} measured faster than {preferred} on this cell "
+                    f"({', '.join(str(part) for part in cell if part)}): {receipt}",
+                    "measured: the fastest measured route (kernel-templates.md §7)", kind="measured")
             return winner, preferred, reason, None
         rejected[winner.name] = failed
 
