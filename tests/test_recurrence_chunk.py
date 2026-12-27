@@ -1187,21 +1187,20 @@ def documents_alone(hooks, run, documents):
     return laid_alone
 
 
-@pytest.mark.parametrize("layout", ["one sequence", "packed"])
-def test_rwkv6_on_rime_is_as_exact_as_fla(layout):
-    """RWKV6's output, final memory and pullback including the current-write weight. One compiled
-    call per layout on Rime's fast bf16 route, judged against fla-core's chunk_rwkv6 and the
-    independent float64 token recurrence at every recorded seed."""
-    from fla_sites import RECORDED, ruled, sites
+@pytest.mark.parametrize("name", ["rwkv6/bf16/one sequence", "rwkv6/bf16/packed", "lightning"])
+def test_the_linear_walk_on_rime_is_as_exact_as_fla(name):
+    """Lightning attention and RWKV6 on Rime's fast bf16 route. Compare the output, final memory
+    and every gradient with recorded fla-core and the independent float64 token recurrence."""
+    from fla_sites import RECORDED, SIMPLE_RECORDED, ruled, simple_gla, sites
     from generation_support import interprets
     from reference_error import as_given, declared_seeds, indexed_recording, recording
 
-    name = f"rwkv6/bf16/{layout}"
     site = sites()[name]
-    seeds = declared_seeds(RECORDED)[name]
+    source = SIMPLE_RECORDED if simple_gla(site.hooks) else RECORDED
+    seeds = declared_seeds(source)[name]
     exact = functools.partial(token_by_token, site.hooks)
     inputs, reference, truth = indexed_recording(
-        recording(RECORDED), name, seeds, inputs_of=site.arrays, leaves=site.leaves,
+        recording(source), name, seeds, inputs_of=site.arrays, leaves=site.leaves,
         truth_fn=jax.jit(lambda arrays: ruled(exact, arrays, site.leaves)))
     walk = functools.partial(chunk_on, "rime", site.hooks)
 
