@@ -694,8 +694,8 @@ def f2_fn(p, q):
     gp = sharding.gathered_over(p, P("fsdp", None), "fsdp")
     with kernels.use(grouped_matmul="xla", prologue_pullback="xla"):
         return jnp.sum(F(gemm.gemm(gp, q, prologue=Hook(jax.lax.neg), out_dtype=bf16)))
-def f3_bank(p, w, sizes):
-    gw = sharding.gathered_over(w, P(None, "fsdp", None), "fsdp")
+def f3_bank(p, w, sizes, spec=P(None, "fsdp", None)):
+    gw = sharding.gathered_over(w, spec, "fsdp")
     with kernels.use(grouped_matmul="xla"):
         return jnp.sum(F(gemm.gemm(p, gw, group_sizes=sizes, out_dtype=bf16)))
 def f3_lhs(p, w, sizes, spec=P("fsdp", None)):
@@ -720,13 +720,15 @@ with jax.set_mesh(m3):
 with jax.set_mesh(m2):
     g3c = J(G(lambda p, w, s: f3_lhs(p, w, s, P(("tp", "fsdp"), None)), (0, 1)))(
         put(a2, m2, ("tp", "fsdp"), None), put(bank, m2, None, None, ("tp", "fsdp")), put(gs, m2))
+    g3tp = J(G(lambda p, w, s: f3_bank(p, w, s, P(None, "fsdp", "tp")), (0, 1)))(
+        put(a2, m2, "fsdp", None), put(bank, m2, None, "fsdp", "tp"), put(gs_s, m2))
 with jax.set_mesh(m1):
     pa1, pb1 = put(a2, m1, "fsdp", None), put(bank, m1, None, "fsdp", None)
     g2 = J(G(f2_fn, (0, 1)))(pa1, put(b2, m1, None, "fsdp"))
     g3b = J(G(f3_bank, (0, 1)))(pa1, pb1, put(gs, m1))
-    g3bs = J(G(f3_bank, (0, 1)))(pa1, pb1, put(gs_s, m1))
-    f3b_ops = lowered.operations(J(G(f3_bank, (0, 1))).lower(pa1, pb1, put(gs_s, m1)))
-    g3l = J(G(f3_lhs, (0, 1)))(pa1, put(bank, m1, None, None, "fsdp"), put(gs, m1))
+    g3bs = J(G(f3_bank, (0, 1)))(pa1, pb1, put(gs_s, m1, "fsdp"))
+    f3b_ops = lowered.operations(J(G(f3_bank, (0, 1))).lower(pa1, pb1, put(gs_s, m1, "fsdp")))
+    g3l = J(G(f3_lhs, (0, 1)))(pa1, put(bank, m1, None, None, "fsdp"), put(gs_s, m1, "fsdp"))
     pbat, pq = put(a_bat, m1, None, "fsdp", None), put(b2, m1, None, "fsdp")
     g4 = J(G(f4_vmap, (0, 1)))(pbat, pq)
     vmap_ops = lowered.operations(J(G(f4_vmap, (0, 1))).lower(pbat, pq))
@@ -736,12 +738,14 @@ print(json.dumps({
         "f2_0": err(g2[0], r2[0]), "f2_1": err(g2[1], r2[1]),
         "f3b_0": err(g3b[0], r3[0]), "f3b_1": err(g3b[1], r3[1]),
         "f3bs_0": err(g3bs[0], r3s[0]), "f3bs_1": err(g3bs[1], r3s[1]),
-        "f3l_0": err(g3l[0], r3[0]), "f3l_1": err(g3l[1], r3[1]),
+        "f3l_0": err(g3l[0], r3s[0]), "f3l_1": err(g3l[1], r3s[1]),
         "f3c_0": err(g3c[0], r3[0]), "f3c_1": err(g3c[1], r3[1]),
+        "f3tp_0": err(g3tp[0], r3s[0]), "f3tp_1": err(g3tp[1], r3s[1]),
         "f4_0": err(g4[0], r4[0]), "f4_1": err(g4[1], r4[1]),
     },
     "ars": [f3b_ops.count("stablehlo.all_reduce"), vmap_ops.count("stablehlo.all_reduce")],
-    "specs": [list(x.sharding.spec) for x in (g1[0], g1s, g2[0], g3b[1], g3bs[1], g3l[0], g3c[0], g4[0])],
+    "specs": [list(x.sharding.spec) for x in (
+        g1[0], g1s, g2[0], g3b[1], g3bs[1], g3l[0], g3c[0], g3tp[1], g4[0])],
 }))
 """
     got = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
@@ -750,8 +754,8 @@ print(json.dumps({
     assert all(v < 0.25 for v in got["errs"].values()), got
     assert got["ars"] == [0, 0], got
     assert got["specs"] == [
-        ["fsdp", None], ["fsdp", None], ["fsdp", None], [None, "fsdp", None],
-        [None, "fsdp", None], ["fsdp", None], [["tp", "fsdp"], None], [None, "fsdp", None],
+        ["fsdp", None], ["fsdp", None], ["fsdp", None], [None, "fsdp", None], [None, "fsdp", None],
+        ["fsdp", None], [["tp", "fsdp"], None], [None, "fsdp", "tp"], [None, "fsdp", None],
     ], got
 
 
