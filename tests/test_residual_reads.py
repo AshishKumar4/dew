@@ -25,7 +25,6 @@ from model_support import (
 from reference_error import as_given, assert_as_exact, dew_path
 
 from dew._records import JSON
-from dew._rime import composites
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
 from dew.nn.attention_residuals import ReadTables, anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -297,13 +296,9 @@ def _streamed_memory_loop() -> CausalTransformer:
     return decoder(Loop(3, step_norm=False, rule=rule)).clone(hyper_connections=HyperConnections(hc_mult=4))
 
 
-RIME = composites.rime_composites_supported()
-"""Whether this jaxlib lowers Rime's composites, its Sinkhorn launch's (an aarch64 host's lowers none)."""
-
-FUSED_MIXES = {"sinkhorn": "rime" if RIME else "xla", "memory_blend": "rime" if RIME else "xla"}
+FUSED_MIXES = {"sinkhorn": "rime", "memory_blend": "rime"}
 """The fused Sinkhorn normalization's and memory blend's launches chosen (`norm_swiglu.softmax_sinkhorn`,
-`norm_swiglu.memory_blend`, Rime's where this jaxlib lowers them), named so a test's route is theirs whatever
-its selectors would take."""
+`norm_swiglu.memory_blend`), named so a test's route is theirs whatever its selectors would take."""
 
 
 def _stepped(model):
@@ -336,13 +331,13 @@ def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_laun
              jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
     placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
                                                                  PartitionSpec("data")), frozenset())
-    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES, rms_norm="rime" if RIME else "xla"):
+    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES, rms_norm="rime"):
         lowered = lowered_for(_stepped(looped), specs, "sm90", placed)
         calls = kernel_calls(lowered, unrun=True)
     names = [call.name for call in calls]
     # Rime's blend, norm and Sinkhorn launches, forward and reverse alike (their direction an attribute).
     launched = [call.name for call in calls if call.kind == "rime"]
-    wanted = ("mhc_stream_mix", "mhc_stream_mix", "row_norm_fwd", "sinkhorn", "sinkhorn") if RIME else ()
+    wanted = ("mhc_stream_mix", "mhc_stream_mix", "row_norm_fwd", "sinkhorn", "sinkhorn")
     assert all(launched.count(name) >= wanted.count(name) for name in wanted), names
 
 

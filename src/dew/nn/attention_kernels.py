@@ -16,7 +16,7 @@ import numpy as np
 
 from dew import _cache, _facts
 from dew._devices import deterministic_ops_requested
-from dew._rime.rows_dispatch import rime_ready, target_sm
+from dew._rime.rows_dispatch import target_sm
 
 from .kernels import generation
 from .kernels.generation import INHERENT, Choice, device_generation, gpu_placed
@@ -606,12 +606,9 @@ FLASH = Kernel[AttentionCase]('flash', (*FLASH_SUPPORTS, *FLASH_BACKWARD), rever
 CUDNN_NEEDS = (_FAST, *CUDNN_SUPPORTS)
 CUDNN = Kernel[AttentionCase]('cudnn', CUDNN_NEEDS, reverse_only=True)
 XLA = Kernel[AttentionCase]('xla', (_FAST_HANDOFF, *XLA_SUPPORTS), generic=True, portable=True)
-_RIME_RUNTIME = _Need('rime_runtime', lambda case: rime_ready(),
-                      "the active JAX build carries no `rime.*` composite across its transformations (vmap, "
-                      "checkify), as every Rime launch requires (`rows_dispatch.rime_ready`)", row=INHERENT)
-RIME = Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, _RIME_RUNTIME), rime=True)
+RIME = Kernel[AttentionCase]('rime', RIME_SUPPORTS, rime=True)
 BLOCKWISE = Kernel[AttentionCase]('blockwise', (
-    *_RIME_OPERANDS, _ARITHMETIC, _RIME_RUNTIME,
+    *_RIME_OPERANDS, _ARITHMETIC,
     _Need('scores', lambda case: not _dense_fits(case),
           lambda case: f"the call's scores fit a device whole (XLA's dense step within the "
                        f"{generation.device_memory()} bytes it holds), which XLA's dense attention or the "
@@ -695,7 +692,7 @@ DECODE_QUERIES = 16
 read as a prefill's."""
 
 DECODE = Op[AttentionCase](Choice.DECODE, (
-    Kernel[AttentionCase]('rime', (*RIME_DECODE_SUPPORTS, _RIME_RUNTIME), rime=True),
+    Kernel[AttentionCase]('rime', RIME_DECODE_SUPPORTS, rime=True),
     CUDNN,
     XLA,
     Kernel[AttentionCase]('reference', (), generic=True, portable=True),

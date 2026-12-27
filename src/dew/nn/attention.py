@@ -2168,7 +2168,7 @@ def score_precision(precision: jax.lax.PrecisionLike) -> jax.lax.PrecisionLike:
     the run's accurate numerics; the stated one otherwise (JAX's configured one where None). A computation
     that trains toward the attention's own weights reads its logits at it (MSA's teacher,
     `block_sparse.msa_query_kls`)."""
-    return EXACT_FLOAT32 if generation.numerics().forms == "accurate" else precision
+    return EXACT_FLOAT32 if generation.numerics().accurate else precision
 
 
 def reference_only(query, dtype, precision, force_fp32_for_softmax, wide_logits: bool = False) -> bool:

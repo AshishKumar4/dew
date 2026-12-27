@@ -12,13 +12,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_arithmetic import drawn_on_the_host
-from generation_support import RIME_LAUNCHES, rime_routes
+from generation_support import rime_routes
 from jax.sharding import Mesh
 from memory_blend_matrix import portable as blend_portable
 from reference_error import assert_as_exact, assert_fp32_reduction_bound, equations, with_gradients
 from sinkhorn_matrix import portable as sinkhorn_portable
 
-from dew._rime import composites
 from dew.mesh import mesh_axes
 from dew.nn import attention, norms
 from dew.nn.activations import gated_product, packed_gated_product
@@ -475,7 +474,6 @@ def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(w
             ("seam", "x", "branch", "inject", "scale"), SEEDS[f"injected {width}"])
 
 
-@RIME_LAUNCHES
 def test_a_wider_injected_write_rounds_both_factors_before_multiplying():
     """Feed the same write through a narrow stream and its explicitly stored operands."""
     operands, seed = injected_operands((2, 3, 4, 128), jnp.float32)
@@ -510,7 +508,6 @@ def test_a_hyper_connections_read_and_its_norm_hold_the_float64_gate(streams, wi
             ("read", "streams", "pre", "scale"), SEEDS[f"collapsed {streams} x {width}"])
 
 
-@RIME_LAUNCHES
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
 def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_rows(packed):
@@ -601,7 +598,6 @@ def test_a_swiglu_of_partial_sums_runs_on_their_sums_through_its_public_product(
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-@RIME_LAUNCHES
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("form", ["unreduced", "reduced"])
 def test_a_swiglus_kernel_takes_operands_holding_sums_and_differentiates_them(form):
@@ -834,7 +830,7 @@ def test_a_swiglu_split_by_its_type_beside_logical_features_runs_each_devices_ro
             split = NamedSharding(mesh, PartitionSpec("data"))
             gate = jax.ShapeDtypeStruct((32, 256), jnp.bfloat16, sharding=split)
             pair = jax.ShapeDtypeStruct((32, 2, 256), jnp.bfloat16, sharding=split)
-            if axis == "tensor" and composites.rime_composites_supported():
+            if axis == "tensor":
                 assert norm_swiglu.swiglu_kernel("rime", gate, gate) == "rime"
             axes = (batch, "activation_mlp")
             for fn, args, cols in ((fused_swiglu, (gate, gate), 128), (fused_packed, (pair,), 256)):
@@ -865,7 +861,6 @@ def test_a_norm_moves_the_feature_split_without_losing_the_sequence_shards():
     assert rime_rows(program, "row_norm_fwd") == {(3, 4096)}, program
 
 
-@RIME_LAUNCHES
 @pytest.mark.mesh(devices=8)
 def test_a_packed_swiglu_splits_the_rows_left_after_an_explicit_split():
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
@@ -914,7 +909,7 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
                 with generation.assumed("sm90"), generation.routes() as taken:
                     check(jax.eval_shape(read_norm, {"params": {"scale": scale}}, streams, shared), split)
                 chosen = {r.kernel for r in taken if r.choice is generation.Choice.RMS_NORM}
-                assert chosen == ({"rime"} if composites.rime_composites_supported() else {"xla"}), taken
+                assert chosen == {"rime"}, taken
     # An Explicit split of the features beside an Auto batch axis the read's logical axes name: the map
     # places the weights as the rows, no reshard naming the Auto axis.
     mixed = AbstractMesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit))
@@ -1065,8 +1060,8 @@ def plain_portable(x, scale):
 
 
 ROW_CASES = ("norm", "seam", "injected", "injected-streams", "gated",
-             pytest.param("gated-rime", marks=RIME_LAUNCHES), "collapsed", "collapsed-streams",
-             "collapsed-tokens", "collapsed-mixed", pytest.param("collapsed-rime", marks=RIME_LAUNCHES),
+             "gated-rime", "collapsed", "collapsed-streams",
+             "collapsed-tokens", "collapsed-mixed", "collapsed-rime",
              "sinkhorn", "blend")
 
 
@@ -1117,9 +1112,7 @@ def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(
 
             with generation.assumed("sm90"):
                 jax.eval_shape(selecting, *placed)
-            # Rime's alone where its launch is the family's, a jaxlib lowering none of it XLA's.
-            unlowered = kernel == "sinkhorn" and not composites.rime_composites_supported()
-            assert chosen[0] == ("xla" if unlowered else "rime"), (case, chosen)
+            assert chosen[0] == "rime", (case, chosen)
         together = jax.jit(step)(*placed)
     (value, gradients), (value_alone, gradients_alone) = together, alone
     for got, want in zip(jax.tree.leaves(value), jax.tree.leaves(value_alone), strict=True):
@@ -1229,7 +1222,6 @@ def _summed_across(kernel: str, at: int, operands, cotangent) -> tuple | None:
         total.shape[-1] + lanes.shape[0]
 
 
-@RIME_LAUNCHES
 @pytest.mark.parametrize("name", ["sm90", "sm100"])
 def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
     """The read and its norm at a hyper-connected 4-stream model's width, forward and reverse, lowered for
@@ -1254,7 +1246,6 @@ def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
     assert [(call.kind, call.name) for call in calls] == [("rime", "mhc_collapsed_norm")] * 2, calls
 
 
-@RIME_LAUNCHES
 def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
     """Grouped and injected residuals run one Rime launch each way. The reverse computes
     the injection gradient itself, leaving only the reduction over streams for the branch."""
@@ -1334,7 +1325,7 @@ def test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans(size,
     logits = jax.ShapeDtypeStruct((4096, size, size), jnp.float32)
     with generation.assumed("sm90"):
         chosen = norm_swiglu.sinkhorn_kernel("auto", logits, iters, 1e-6)
-    assert chosen == (kernel if composites.rime_composites_supported() else "xla"), chosen
+    assert chosen == kernel, chosen
 
 
 def test_a_matrix_rimes_plan_declines_keeps_its_claim_with_rimes_own_reason():

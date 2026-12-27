@@ -42,7 +42,7 @@ def scan(x, dt, a, b, c, d, h0):
     """Mamba-2's chunked SSD scan on its ported Pallas launches (`mamba_ssd.ssd_scan`), interpreted where no
     CUDA GPU is targeted, as the recurrence's dispatch calls it: its output and final state."""
     return mamba_ssd.ssd_scan(x, dt, a, b, c, d, h0, None, CHUNK, not generation.cuda_at_least(8, 0),
-                              generation.exact_sums())
+                              generation.numerics().accurate)
 
 
 def loss(x, dt, a, b, c, d, h0):

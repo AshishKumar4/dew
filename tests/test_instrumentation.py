@@ -19,7 +19,6 @@ import numpy as np
 import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
-from generation_support import RIME_LAUNCHES
 from jax.sharding import NamedSharding, PartitionSpec as P
 from recording import RecordingTracker
 
@@ -752,7 +751,6 @@ def test_an_expert_exchanges_rounds_count_at_the_most_its_routing_may_take():
     assert device.bounded == recomputing.bounded / rate and stream.compute < stream.link
 
 
-@RIME_LAUNCHES
 def test_a_step_counts_the_launches_xlas_rime_pass_declined():
     """A compiled module XLA's Rime pass wrote its declined launches into (`DECLINED`: each one's composite
     and why) counts them among its step's FLOPs (`StepFlops.declined`), logged as train/declined_launches

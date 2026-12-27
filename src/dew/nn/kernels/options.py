@@ -541,7 +541,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     """`program` lowered here over these arguments (arrays or shapes), its first compile begun in a daemon
     thread of its own (`compiling.attempted`: XLA's compile alone, which releases the GIL) so it compiles
     while this thread runs on. `attempting` takes it; the process's exit waits for it where it still runs,
-    saying so (`dew._coordination.finish_at_exit`), so a run refused or stopped before taking it exits once
+    saying so (`dew._coordination.begun_behind`), so a run refused or stopped before taking it exits once
     the compile ends, never through a compile XLA's exit tears down under it. A program a block hands
     compiled (`taking`: a file of programs compiled ahead) is that executable, its thread none."""
     from dew.nn.kernels import compiling
@@ -565,9 +565,9 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     # In this thread's context: the compile's target reads it (`compiling.for_devices`).
     context, enter = contextvars.copy_context(), _cache.carried()
 
-    # Its compile runs inside jaxlib: the process's exit waits for it (`finish_at_exit`), so neither JAX's
+    # Its compile runs inside jaxlib: the process's exit waits for it (`begun_behind`), so neither JAX's
     # exit cleanup nor the C runtime's exit tears XLA down under it.
-    from dew._coordination import finish_at_exit
+    from dew._coordination import begun_behind
 
     def said() -> None:
         _log.warning("the process waits to exit for a program's compile it began beside its work, still "
@@ -585,12 +585,8 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
         except BaseException as error:
             # Its reader raises it (`attempting`).
             attempt.set_exception(error)
-        finally:
-            withdraw()
 
-    thread = threading.Thread(target=attempted, name="dew-compile-ahead", daemon=True)
-    withdraw = finish_at_exit(thread, said)
-    thread.start()
+    begun_behind(attempted, name="dew-compile-ahead", waiting=said)
     return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
                      refused=refused, reads=reads)
 

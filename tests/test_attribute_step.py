@@ -7,7 +7,6 @@ its kernels. Exercise both sources with the HLO each capture needs.
 import json
 
 import pytest
-from generation_support import RIME_LAUNCHES
 from jax.profiler import ProfileData
 from tool_support import load
 
@@ -228,7 +227,6 @@ def test_the_peak_is_dews_dense_bf16_figure_for_a_named_device(tmp_path):
     assert time["mfu_mixed_of_device_time"] == time["mfu_bf16_of_device_time"] == round(work / 5e11, 4)
 
 
-@RIME_LAUNCHES
 def test_a_step_with_native_scaled_products_charges_each_issues_own_peak(tmp_path):
     """The products have identical BF16 outputs. Their plans select different tensor arithmetic."""
     import jax
@@ -265,7 +263,6 @@ def test_a_step_with_native_scaled_products_charges_each_issues_own_peak(tmp_pat
     assert report["mfu_mixed_of_device_time"] == round(sum(prices.values()) / 2e-5, 4)
 
 
-@RIME_LAUNCHES
 def test_the_row_capacity_of_a_grouped_product_is_not_its_measured_work(tmp_path):
     """Unrouted rows contribute no work. The plan can only state an upper bound."""
     import jax

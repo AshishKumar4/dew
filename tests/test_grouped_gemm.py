@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from certified import lane
-from generation_support import RIME_LAUNCHES, on_the_host, rime_routes
+from generation_support import on_the_host, rime_routes
 from jax.sharding import Mesh
 from native_certificates import native_dot_ends
 
@@ -223,7 +223,6 @@ def test_a_kernel_gradient_of_gathered_rows_is_rimes_launch_on_the_rows_gathered
     np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(formed, np.float32))
 
 
-@RIME_LAUNCHES
 def test_routed_expert_projections_accumulate_their_input_gradient_in_place():
     """The gate and up input gradients stay wide until the routes sum back into tokens.
     The second product can consume the first product's buffer at its last use."""

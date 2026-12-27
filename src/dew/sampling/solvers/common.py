@@ -18,7 +18,7 @@ from dew.diffusion.process import Process
 from dew.diffusion.schedules import GeneralizedNoiseScheduler
 from dew.nn.aligned import Powers, aligned_sum
 from dew.nn.derivatives import straight_through
-from dew.nn.kernels import setting
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import linear_map
 from dew.nn.precision import at_least_fp32, summed_once
 from dew.nn.programs import on_host
@@ -324,7 +324,7 @@ Term = jax.Array | Moved | Apart | None
 def _apart(a, b) -> Apart:
     """a - b as `_weighted` weighs it (`Apart`), its range recovered under the run's accurate forms alone."""
     whole = a - b
-    if not setting.accurate():
+    if not generation.numerics().accurate:
         return Apart(whole, a, b, jnp.zeros((), bool), jnp.ones((), bool))
     finite = jnp.isfinite(a) & jnp.isfinite(b)
     over = ~jnp.isfinite(whole) & finite
@@ -348,7 +348,7 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
     takes finite overflows or loses x for them.
     `timed`, where given, is the row's weights as the walk forms them from its times (`_timed_weights`):
     the step's derivatives in them are theirs, at every order."""
-    accurate = setting.accurate()
+    accurate = generation.numerics().accurate
     # Its derivatives the step's on its operands as the row weighs them, each shifted difference unshifted (a
     # difference's tangent formed before it is weighed passes the float's range where the step's does not:
     # x = m = 1, their tangents 2^127 and -2^127) and each history's difference as its two
@@ -467,7 +467,7 @@ def _moved(x, output, row: jax.Array, shift: int, partner: int, kept: int) -> Mo
     weight = row[shift]
     power = weight[2].astype(jnp.int32)
     terms, powers = [(x,), (-weight[0], output)], [None, power]
-    whole = _added(terms, powers, accurate=(accurate := setting.accurate()))
+    whole = _added(terms, powers, accurate=(accurate := generation.numerics().accurate))
     low = _added([*terms, (-whole,)], [*powers, None], accurate=accurate)
     if not accurate:
         # The fast forms recover no range.

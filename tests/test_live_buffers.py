@@ -23,7 +23,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import pytest
-from generation_support import COMPILES_ON_CPU, RIME_LAUNCHES
+from generation_support import COMPILES_ON_CPU
 from jax import ad_checkpoint
 from jax._src.ad_checkpoint import checkpoint_key
 from live_buffers_support import empty_assignment, module_bytes, scanned_hidden
@@ -512,17 +512,24 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     expected_groups = _rime.codegen_plan_row_launch(
         "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024, weight_period=1,
     )["persistent_ctas"]
-    assert expected_groups == 528 and found[(1024, 512)] is True and found[(528, 512)] is not True, found
+    assert isinstance(expected_groups, int) and expected_groups > 0
+    assert found[(1024, 512)] is True and found[(expected_groups, 512)] is not True, found
     # Same-SM targets with distinct SM counts (132 vs 114 SMs on H100) get distinct persistent CTA counts
     # in ambient lowering and same-SM `planned`, while unrelated `planned("sm_103a")` uses catalog facts.
     h100_114 = generation.gpu_target("sm90").replace(multiprocessors=114)
+    expected_114 = _rime.codegen_plan_row_launch(
+        "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024,
+        weight_period=1, sm_count=114,
+    )["persistent_ctas"]
+    assert isinstance(expected_114, int) and 0 < expected_114 < expected_groups, (
+        expected_114, expected_groups)
     with generation.assumed(h100_114):
         _, dw_114 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
-        assert dw_114.shape == (456, 512), dw_114.shape
+        assert dw_114.shape == (expected_114, 512), dw_114.shape
         with composites.planned("sm_90a") as same_verdicts:
             _, dw_planned_same = jax.eval_shape(
                 lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
-            assert dw_planned_same.shape == (456, 512), dw_planned_same.shape
+            assert dw_planned_same.shape == (expected_114, 512), dw_planned_same.shape
         assert same_verdicts == [("rime.row_norm_bwd", None)], same_verdicts
         with composites.planned("sm_103a") as b300_verdicts:
             _, dw_planned_b300 = jax.eval_shape(
@@ -531,7 +538,7 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
                 "sm_103a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024,
                 weight_period=1,
             )["persistent_ctas"]
-            assert isinstance(expected_b300, int) and expected_b300 != 456
+            assert isinstance(expected_b300, int) and expected_b300 != expected_114
             assert dw_planned_b300.shape == (expected_b300, 512), dw_planned_b300.shape
         assert b300_verdicts == [("rime.row_norm_bwd", None)], b300_verdicts
     # Admission (`composite_plan`) and sizing share target-fact selection: a 32 KiB SMEM H100 declines
@@ -590,7 +597,6 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
 
 
 @COMPILES_ON_CPU
-@RIME_LAUNCHES
 def test_a_product_fused_after_partitioning_states_its_work_and_its_output_axes():
     """An ordinary dot lowered without a composite gets both statements from Rime's HLO pass."""
     from kernel_compile import lowered_for

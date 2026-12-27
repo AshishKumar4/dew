@@ -807,9 +807,9 @@ def stop_at_exit(thread: threading.Thread, stop: Callable[[], None], *,
     return lambda: atexit.unregister(finish)
 
 
-_WORKING: dict[Callable[[], None], None] = {}
-"""What waits for each thread whose work the program's end waits for (`finish_at_exit`), in the order
-asked."""
+_WORKING: dict[Callable[[], None], threading.Thread] = {}
+"""What waits for each thread whose work the program's end waits for (`begun_behind`), beside the thread, in
+the order begun."""
 if hasattr(os, "register_at_fork"):  # processes fork on POSIX alone; a child has none of its parent's threads
     os.register_at_fork(after_in_child=_WORKING.clear)
 
@@ -836,11 +836,21 @@ vars(threading)["_register_atexit"](_wait_for_work)
 atexit.register(_wait_for_work)
 
 
-def finish_at_exit(thread: threading.Thread, waiting: Callable[[], None]) -> Callable[[], None]:
-    """Have the program's end wait for `thread`, whose work ends by itself and nothing stops, a compile
-    inside jaxlib (`stop_at_exit` says why none may be left there), calling `waiting` as it begins to; and
-    return what withdraws that. It waits before Python closes the process's thread pools, which that work
-    may use (`_wait_for_work`)."""
+def begun_behind(run: Callable[[], None], *, name: str, waiting: Callable[[], None]) -> threading.Thread:
+    """`run` begun on a thread of its own `name`d so, whose work ends by itself and nothing stops, a compile
+    inside jaxlib (`stop_at_exit` says why none may be left there): the program's end waits for it, calling
+    `waiting` as it begins to, before Python closes the process's thread pools, which that work may use
+    (`_wait_for_work`); a test file's release waits for it too (`work_held`). It withdraws itself as it
+    ends, and is registered and started at once, never while a release holds work (`_BEGINNING`), so every
+    thread a wait finds has started."""
+
+    def work() -> None:
+        try:
+            run()
+        finally:
+            _WORKING.pop(finish, None)
+
+    thread = threading.Thread(target=work, name=name, daemon=True)
 
     def finish() -> None:
         try:
@@ -848,8 +858,53 @@ def finish_at_exit(thread: threading.Thread, waiting: Callable[[], None]) -> Cal
         finally:
             thread.join()
 
-    _WORKING[finish] = None
-    return lambda: _WORKING.pop(finish, None)
+    with _BEGINNING:
+        _WORKING[finish] = thread
+        thread.start()
+    return thread
+
+
+_BEGINNING = threading.Lock()
+"""Held while work begins behind (`begun_behind`) and while a release holds it (`work_held`)."""
+
+
+def _begin_anew() -> None:
+    """A forked child's own `_BEGINNING`: one its parent's other thread held as it forked stays held in the
+    child, whose first `begun_behind` would wait for ever."""
+    global _BEGINNING
+    _BEGINNING = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_begin_anew)
+
+
+def work_finished() -> None:
+    """Wait for every thread the program's end would (`begun_behind`), the last begun first, those begun
+    meanwhile among them, without the notice each gives there."""
+    # As they are now, as `_wait_for_work` takes them: a thread that ends meanwhile withdraws its own.
+    while waits := list(_WORKING.items()):
+        finish, thread = waits[-1]
+        _WORKING.pop(finish, None)
+        thread.join()
+
+
+@contextlib.contextmanager
+def work_held() -> Iterator[None]:
+    """Within the block, no work runs behind: what had begun has ended (`work_finished`) and none begins until
+    the block ends (`begun_behind` waits for it). A test file's release of what JAX holds
+    (`jax.clear_caches`), which such work still tracing adds to as it walks it ("dictionary changed size
+    during iteration"). Never joined while held: work that begins more as it ends is waited for first."""
+    while True:
+        work_finished()
+        _BEGINNING.acquire()
+        if not _WORKING:
+            break
+        _BEGINNING.release()
+    try:
+        yield
+    finally:
+        _BEGINNING.release()
 
 
 def end_pool_on_failure(grace: float | None = None) -> None:
