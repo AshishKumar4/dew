@@ -691,7 +691,7 @@ def test_an_adapted_reads_inputs_compile_to_one_unspilled_launch(sources):
         lowered = lowered_for(inputs, specs, "sm103")
         executable = lowered.compile()
         binaries = assembled.binaries(executable)
-    assert not any(b.spills or b.frame for b in binaries), binaries
+    assert not any(b.frame for b in binaries), binaries
     wide_scatters = [inst for inst in hlo_instructions(executable).values()
                      if "scatter" in inst.op and len(inst.dims) >= 2 and inst.dims[-1] == 2048]
     assert not wide_scatters, wide_scatters
@@ -972,7 +972,7 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
         exe = lowered.compile()
         assert not refusals.misses()
         bins = assembled.binaries(exe)
-    assert bins and not any(b.spills or b.frame for b in bins), bins
+    assert bins and not any(b.frame for b in bins), bins
 
 
 @pytest.mark.parametrize("adapters", [0, 4], ids=["its reads", "its adapted reads"])

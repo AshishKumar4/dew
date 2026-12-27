@@ -809,7 +809,7 @@ def _check_forked_recurrence_sm103_hlo(mixer: str, rows: list[list[int]]) -> Non
     assert split_routes and split_routes == unsplit_routes, (split_routes, unsplit_routes)
     assert all(refusal is None and kernel != "xla" for kernel, refusal in split_routes), split_routes
     assert split_calls and split_calls == unsplit_calls, (split_calls, unsplit_calls)
-    assert binaries and not any(binary.spills or binary.frame for binary in binaries), binaries
+    assert binaries and not any(binary.frame for binary in binaries), binaries
     assert not unsplit_ag and not unsplit_rs, (unsplit_ag, unsplit_rs)
     # Isolated forked mixer gathers only its sequence-split recurrence/conv inputs at the fork boundary.
     assert 0 < len(split_ag) <= 10, split_ag

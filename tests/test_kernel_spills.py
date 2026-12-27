@@ -604,7 +604,7 @@ def test_an_executable_carries_each_triton_kernel_binary_once(constant):
 
     compiled = lowered_for(program, (shape, shape), "sm90").compile()
     found = assembled.binaries(compiled)
-    assert len(found) == 2 and all(binary.registers > 0 and not binary.spills for binary in found)
+    assert len(found) == 2 and all(binary.registers > 0 and not binary.frame for binary in found)
     launched = [(binary.kernel, binary.launch) for binary in found if binary.launch]
     assert set(launched) == {("dew_added", "0123456789"), ("dew_doubled", "0123456789")}
 

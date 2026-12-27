@@ -484,7 +484,7 @@ def _check_whole_row_compaction_sm103_hlo() -> None:
     assert narrow_ag <= full_ag, (full_ag, narrow_ag)
     assert narrow_launching == full_launching, (full_launching, narrow_launching)
     binaries = assembled.binaries(compacted_exe)
-    assert binaries and not any(b.spills or b.frame for b in binaries), binaries
+    assert binaries and not any(b.frame for b in binaries), binaries
 
 
 def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():

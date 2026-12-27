@@ -356,4 +356,4 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
     mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus(shard.target, 2)), ("data",))
     assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
     bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_staged" in b.kernel]
-    assert bins and all(b.spills == 0 for b in bins), assembled.binaries(compiled)
+    assert bins and all(b.frame == 0 for b in bins), assembled.binaries(compiled)

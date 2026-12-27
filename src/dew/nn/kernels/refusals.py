@@ -73,7 +73,7 @@ _LAUNCHES: dict[str, Launch] = {}
 
 Refused = tuple[str, tuple[str, ...] | None]
 """A kernel a compile refused, by its name, and the roles its spill stood in where the compile read them
-(`Binary.spilled_in`: `()` read and spilling none, its warpgroup MMAs serialized alone; None unread): one
+(`Binary.spilled_in`, empty for a block limit, None when unread): one
 record of both, a kernel once (`_record` joins its roles), so whatever keys, copies or hands on a refusal
 (`derivation_inputs`, `_proposing`, `refusal_snapshot`) carries what a launch's ladder steps by."""
 
@@ -171,31 +171,23 @@ class Exhausted(ValueError):
 
 @dataclasses.dataclass(frozen=True)
 class Miss:
-    """A kernel its compile refused (`Binary.refused`: spilling, or its warpgroup MMAs serialized), or a
-    program whose block XLA refused (`compiled`): its kernel's name, its launch's op and config (None where
-    no launch of this process traced it), its registers and per-thread spill bytes (`Binary.spills`) or what
-    its block asked past the GPU's (`blocked`), and whether its launch's config was refused and its program
-    lowered again (`stepped`)."""
+    """A block limit or stack use detected during compilation. Record the responsible launch
+    when known and whether its caller could switch configurations."""
     kernel: str
     op: str | None
     config: Hashable | None
-    registers: int | None
-    spilled: int | None
+    registers: int
+    spilled: int
     stepped: bool
     blocked: BlockNeed | None = None
     """What its block asked past the GPU's (`Binary.blocked`)."""
-    serialized: tuple[str, ...] = ()
-    """The codes of ptxas's notes of its warpgroup MMAs serialized (`SERIALIZED`), a reason it was refused
-    beside a spill (`spilled`)."""
 
     @property
     def reason(self) -> str:
         """Why its kernel was refused, as a log and a plan state it."""
         if self.blocked is not None:
             return f"its block asks {self.blocked}"
-        reasons = ([f"spills {self.spilled} bytes"] if self.spilled else []) + (
-            [f"serializes its warpgroup MMAs ({', '.join(self.serialized)})"] if self.serialized else [])
-        return " and ".join(reasons) or "is refused"
+        return f"uses {self.spilled} bytes of stack per thread"
 
 
 def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget | None, *,

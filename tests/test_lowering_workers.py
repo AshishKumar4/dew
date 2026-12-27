@@ -249,7 +249,7 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
                     lowered = jax.jit(requested).lower(*args)
                     names.update(call.name for call in kernel_calls(lowered) if call.kind == "triton")
         certified = {binary.traced for launch in report.certifications() if id(launch) not in before
-                     for _, binary in launch.kernels.values()}
+                     for binary in launch.kernels}
         assert len(names) == 2 and names == certified, (names, certified)
 
         bound = op.bind(*args, None, chunk=64, exact_sums=False, interpret=False)
