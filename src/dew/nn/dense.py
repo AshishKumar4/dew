@@ -38,13 +38,23 @@ from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
 from dew._cache import INTERCEPTED
+from dew.batch import FROZEN
 from dew.mesh import vocabulary_held
 
 from .copies import read_narrow
 from .derivative_kinds import KernelGlue
 from .derivatives import Realization, Statement, bind, with_tangents_formed
+from .host_memory import fetched
 from .kernels import projections
-from .kernels.formats import PACKED_FORMATS, WORD_PACKED_FORMATS, Bf16Window, MxFp8Bank, NvFp4, TernaryWeights
+from .kernels.formats import (
+    PACKED_FORMATS,
+    WORD_PACKED_FORMATS,
+    Bf16Window,
+    CodedRows,
+    MxFp8Bank,
+    NvFp4,
+    TernaryWeights,
+)
 from .numerics import LowPrecision, refuse_recipe
 from .precision import accumulated, biased, exact_products, float32_dot_general
 from .sharding import abstract, contracted_alike, declared
@@ -59,6 +69,18 @@ the site's own scope: every view of the variables (a scanned or staged
 stack, a packed group, a pipeline) carries it with the weights it scales."""
 
 
+def dense_entry[T](read: Callable[[tuple[str, ...]], T | None], path: tuple[str, ...]) -> T | None:
+    """Read a weight's original entry at the same variables root. A teacher
+    owns separate collections. A policy names a subtree within each one.
+    """
+    for at, part in enumerate(path):
+        if part in (QUANTIZATION, "params", FROZEN):
+            owner, weight = path[:at], path[at + 1:]
+            held = read((*owner, "params", *weight))
+            return read((*owner, FROZEN, *weight)) if held is None else held
+    return None
+
+
 def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):
     """`module`'s matrix `name`: the packed matrix its `QUANTIZATION` collection holds under the name (a
     checkpoint's weight served as its codes: `dew.nn.kernels.formats.NvFp4`'s 4-bit, an expert bank's
@@ -66,29 +88,30 @@ def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):
     `TernaryWeights`, row 1464; a frozen bfloat16 kernel's lossless `Bf16Window`, row 5387), else its
     parameter, `make()`.
     The one reader of a packed matrix every layer that multiplies one takes (row 11641)."""
-    if module.has_variable(QUANTIZATION, name):
-        return module.get_variable(QUANTIZATION, name)
-    return make()
+    matrix = module.get_variable(QUANTIZATION, name) if module.has_variable(QUANTIZATION, name) else make()
+    return fetched(matrix)
 
 
-def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int, ...], dtype):
+def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int, ...], dtype
+                 ) -> jax.Array | CodedRows:
     """`module`'s lookup table `name` of `shape`, read as `packed_matrix` reads a matrix: a parameter its
     placement holds padded past its own rows (`dew.distributed.held_rows`, row 19475), its rows past them
     addressed by no id, read as it is held, which Flax's check of a parameter's shape against its draw would
     refuse; else the parameter `init` draws. The rows it holds are its own rounded up to the devices the
     rules in context split its vocabulary over on the mesh in context (`dew.mesh.vocabulary_held`), the
     shape its placement holds it in."""
-    def drawn():
-        if module.has_variable("params", name):
-            held = meta.unbox(module.get_variable("params", name))
-            if np.shape(held) != tuple(shape):
-                box = abstract(lambda: init(jax.random.key(0), shape, dtype))
-                names = tuple(box.names) if isinstance(box, nn.Partitioned) else ()
-                if np.shape(held) == vocabulary_held(tuple(shape), names):
-                    return held
-        return module.param(name, init, shape, dtype)
-
-    return packed_matrix(module, name, drawn)
+    # A lookup consumes selected rows. Keep both coded planes on their
+    # original devices or host until that reader has the indices.
+    if module.has_variable(QUANTIZATION, name):
+        return module.get_variable(QUANTIZATION, name)
+    if module.has_variable("params", name):
+        held = meta.unbox(module.get_variable("params", name))
+        if np.shape(held) != tuple(shape):
+            box = abstract(lambda: init(jax.random.key(0), shape, dtype))
+            names = tuple(box.names) if isinstance(box, nn.Partitioned) else ()
+            if np.shape(held) == vocabulary_held(tuple(shape), names):
+                return held
+    return module.param(name, init, shape, dtype)
 
 
 def packed_ternary(module: nn.Module, name: str = "kernel") -> bool:
@@ -295,6 +318,8 @@ def _biased(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dim
     where a launch takes it, else added to XLA's fp32 sums (`_summed`)."""
     take = taken or (lambda product: product(inputs, kernel))
     if bias is not None and _rounds_once(layer, inputs, kernel, bias, stored):
+        stored = fetched(stored)
+
         def summed(inputs, kernel):
             return _summed(inputs, kernel, dimensions, layer.precision, tensor_scale, columns)
 
@@ -503,6 +528,9 @@ def _promoted(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, b
     """The layer's operands through its `promote_dtype`, as flax promotes them, its kernel read in its
     narrower `dtype` through the step's copy where it holds one (`copies.read_narrow`), under flax's own
     promotion alone: a promotion of the layer's own sees the kernel as stored."""
+    # DenseGeneral and joined projections pass their stored parameters
+    # directly. A cast or slice must run on the compute device too.
+    kernel, bias = fetched((kernel, bias))
     if layer.dtype is not None and layer.promote_dtype is promote_dtype:
         kernel = read_narrow(layer, 'kernel', kernel, layer.dtype)
     inputs, kernel, bias = layer.promote_dtype(inputs, kernel, bias, dtype=layer.dtype)
@@ -558,7 +586,7 @@ class Dense(_LinearEnvelope, nn.Dense):
         own, `STORED_COLUMNS`) multiplied as its whole call multiplies its kernel (`_biased`:
         the rule's product, or lax's accumulated one where none matches), its bias's columns added, side by
         side. None where a span cuts a scale's tile."""
-        kernel = nn.meta.unbox(self.get_variable("params", "kernel"))
+        kernel = fetched(nn.meta.unbox(self.get_variable("params", "kernel")))
         if isinstance(kernel, (jax.Array, np.ndarray)):
             parts = [kernel[..., start:end] for start, end in spans]
         else:
@@ -566,7 +594,7 @@ class Dense(_LinearEnvelope, nn.Dense):
             parts = STORED_COLUMNS[0](kernel, spans) if STORED_COLUMNS else None
         if parts is None:
             return None
-        bias = nn.meta.unbox(self.get_variable("params", "bias")) if self.use_bias else None
+        bias = fetched(nn.meta.unbox(self.get_variable("params", "bias"))) if self.use_bias else None
         outputs = []
         for part, (start, end) in zip(parts, spans, strict=True):
             stored = None if bias is None else bias[start:end]
@@ -596,7 +624,7 @@ class Dense(_LinearEnvelope, nn.Dense):
         if isinstance(kernel, MxFp8Bank):
             kernel = _tied_decoded(kernel, inputs, self.dtype or jnp.bfloat16)
         if isinstance(kernel, WORD_PACKED_FORMATS):
-            return self._packed(inputs, kernel, bias)
+            return self._packed(inputs, kernel, fetched(bias))
         stored = bias
         inputs, kernel, bias = _promoted(self, inputs, kernel, bias)
         dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
@@ -679,7 +707,7 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
     if (layer.promote_dtype is not promote_dtype or layer.dot_general not in (None, float32_dot_general)
             or layer.dot_general_cls is not None):
         return None
-    bias = nn.meta.unbox(layer.get_variable("params", "bias")) if layer.use_bias else None
+    bias = fetched(nn.meta.unbox(layer.get_variable("params", "bias"))) if layer.use_bias else None
     if layer.use_bias and not _held(bias, (layer.features,)):
         return None
 
@@ -693,6 +721,7 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
         if (not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, layer.features)
                 or layer.ruled()):
             return None
+        matrix = fetched(matrix)
         if isinstance(matrix, MxFp8Bank):
             kernel = _tied_decoded(matrix, inputs, layer.dtype or jnp.bfloat16)
         elif not isinstance(matrix, Bf16Window) or _windowed(layer, depth, bias):

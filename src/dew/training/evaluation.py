@@ -616,7 +616,8 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                     compiled.add(signature)
                     # Retain the first report's shapes just until we have an actual second batch.
                     prepare = functools.partial(_compile_scores, objective, variables, (device,), context,
-                                                mesh, loss, evaluating, score_key, prior=first, start=scored)
+                                                mesh, loss, evaluating, score_key, prior=first, start=scored,
+                                                metrics=metrics)
                     built = admitting(mesh, f"{split} evaluation's programs compiled at batch {scored}",
                                        prepare)
                     first = built if not scored else None
@@ -702,6 +703,14 @@ def _named_fields(metrics: Sequence[Metric]) -> list[tuple[str, str]]:
 
 
 @runtime_checkable
+class _MetricPrograms(Protocol):
+    @property
+    def reads(self) -> type: ...
+
+    def metric_programs(self, artifact, device) -> None: ...
+
+
+@runtime_checkable
 class _ReadsFields(Protocol):
     @property
     def fields(self) -> Sequence[str]: ...
@@ -771,7 +780,7 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
     def prepare(shapes):
         if scoring:
             _compile_scores(objective, variables, shapes, context, mesh, loss, evaluating,
-                            _folded(context.key, _SCORE))
+                            _folded(context.key, _SCORE), metrics=metrics)
         if preview and shapes:
             # Outside the mesh, as `_previewed` asks it: a preview decodes, which no split of the mesh does.
             # Its programs over the shapes alone (`Objective.preview_programs`), never the public `preview`,
@@ -910,13 +919,26 @@ def _answering(mesh: Mesh) -> None:
 
 
 def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate, key, *,
-                    prior=None, start=0):
+                    prior=None, start=0, metrics=()):
     """Extend the shape-only warm pass, including the sum only when a second batch exists."""
     totals, passes = (_LossSums(), {}) if prior is None else prior
+    local = [metric for metric in metrics if isinstance(metric, _MetricPrograms)]
+
+    def scoring_rules(produced):
+        if jax.process_index() == 0:
+            from dew._devices import deviceless
+
+            target = mesh.devices.flat[0]
+            device = target if deviceless(target) else jax.local_devices()[0]
+            for metric in local:
+                metric.metric_programs(_pick(_artifacts(produced), metric.reads), device)
+
     with jax.set_mesh(mesh):
         for index, batch in enumerate(batches, start=start):
-            _scored_batch(objective, variables, batch, context, index, loss=loss, evaluate=evaluate,
-                          score_key=key, loss_sums=totals, passes=passes)
+            produced = _scored_batch(objective, variables, batch, context, index, loss=loss,
+                                     evaluate=evaluate, score_key=key, loss_sums=totals, passes=passes)
+            if local:
+                agreed("preparing validation metrics", lambda produced=produced: scoring_rules(produced))
         if start < WARM_BATCHES:
             for sums in (totals, *(held for _, held in passes.values())):
                 sums.reduction(objective, mesh)

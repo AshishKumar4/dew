@@ -63,6 +63,7 @@ from dew.distributed.batches import (
     split_fields,
 )
 from dew.distributed.held_rows import NO_TABLES
+from dew.distributed.host import admit_companion, companion_mesh, transfer
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
@@ -474,7 +475,8 @@ class Trainer(Generic[Loss, Effects]):
         self._update_known()
         initializer = self.objective.initializer if initializer is None else initializer
         from dew.nn.inputs import request_key
-        self._ready()  # A key given here opens the backend as the run's does (`key`).
+        if jax_core.trace_state_clean():
+            self._ready()
         key = self.key if key is None else request_key(key)
         if not self.host_master and jax_core.trace_state_clean():
             # One program of this body (`drawn_once`), kept by the class only over the objective's own
@@ -616,10 +618,7 @@ class Trainer(Generic[Loss, Effects]):
 
     @functools.cached_property
     def state_mesh(self) -> Mesh:
-        if not self.host_master:
-            return self.device_mesh
-        from dew.distributed.host import companion_mesh
-        return companion_mesh(self.device_mesh)
+        return companion_mesh(self.device_mesh) if self.host_master else self.device_mesh
 
     def _step_key(self, objective: Objective[Loss, Effects], compiler: StepCompiler) -> Hashable | None:
         """A value of everything this trainer's step traces from beside its arguments, equal for two trainers
@@ -780,7 +779,8 @@ class Trainer(Generic[Loss, Effects]):
         or a layout that replicates too much of the model, and ValueError for rules that name an axis the
         mesh lacks."""
         self._horizon(None if steps is None else steps // self.accumulation)
-        state = jax.eval_shape(self._staged_start, self.objective.initializer)
+        key = self._given_key if self.seed is None else jax.eval_shape(lambda: jax.random.key(0))
+        state = jax.eval_shape(self._staged_start, self.objective.initializer, key)
         if batch is None:
             return self._validated(state)[1]
         return self._fitting(state, placed_abstract(
@@ -835,7 +835,8 @@ class Trainer(Generic[Loss, Effects]):
         _restoring.reset_objective(self)
         with selecting(self.checkpoints):
             start = self._started()
-            state, shardings, position = self._placed(start, positioned=True)
+            with self._taking():
+                state, shardings, position = self._placed(start, positioned=True)
             checkpoints, resume = self.checkpoints, start.resume
             training = None if checkpoints is None or resume is None else checkpoints.training(resume)
         # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
@@ -899,11 +900,11 @@ class Trainer(Generic[Loss, Effects]):
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
         from dew.training.execution import held_initializer
 
-        tables = self._staging.tables if self.layout.host_parameters and not self.host_master else NO_TABLES
-        (initializer, _), key = held_initializer(self.objective, tables=tables), self.key
+        inputs = self.objective.initializer
+        tables = self._staging.tables if inputs.keywords.get("variables") is not None else NO_TABLES
+        (initializer, _), key = held_initializer(self.objective, inputs, tables=tables), self.key
         self._handed_ahead()
         if self.host_master:
-            from dew.distributed.host import transfer
             key = transfer(key, NamedSharding(self.state_mesh, P()))
         # Its kernels certified on the GPU the run targets, outside the mesh its step traces under (row 6824);
         # a host step's start traced on the CPU companion it is built on (`placed_host`, row 10569).
@@ -934,8 +935,7 @@ class Trainer(Generic[Loss, Effects]):
         `positioned`, the data position a resume continues from; `fit` reads that alone, before it
         places the state (`Checkpoints.position`), and restores the state alone. A run handed a step
         compiled ahead builds it with the programs compiled with the step (`_taking`)."""
-        with self._taking():
-            state, shardings, position = self._placing(start, positioned=positioned)
+        state, shardings, position = self._placing(start, positioned=positioned)
         return self._configured(state), shardings, position
 
     def _configured(self, state: TrainState) -> TrainState:
@@ -956,13 +956,16 @@ class Trainer(Generic[Loss, Effects]):
 
     def _placing(self, start: Start, *, positioned: bool
                  ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
+        if self.host_master:
+            admit_companion(self.state_mesh)
         key, abstract, shardings, resume = start.key, start.abstract, start.shardings, start.resume
         checkpoints = self.checkpoints
         if checkpoints is None or resume is None:
             if self.host_master:
                 from dew.training.execution import held_initializer, placed_host
 
-                initializer, _ = held_initializer(self.objective, shardings.variables, shared=True)
+                initializer, _ = held_initializer(self.objective, self.objective.initializer,
+                                                  shardings.variables, shared=True, tables=start.tables)
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
@@ -1262,7 +1265,8 @@ class Trainer(Generic[Loss, Effects]):
     @in_trainer_scope
     @ruled
     def _fit(self, dataset: Dataset | Loader | Handed, *, state: TrainState | None = None,
-             resume: Resume = "auto", admitted: Resumed | None = None, **asked: Unpack[FitArguments]
+             resume: Resume = "auto", admitted: Resumed | None = None,
+             after: Callable[[TrainState], None] | None = None, **asked: Unpack[FitArguments]
              ) -> TrainState:
         """Continue at the step and cursor admitted by `RunConfig.train`, or admit them once here."""
         startup = Startup()
@@ -1297,7 +1301,6 @@ class Trainer(Generic[Loss, Effects]):
             # A display of this fit's own: one before it may have run other steps.
             self._display = TrainingDisplay()
             profile, profiler = self.profile, owned_capture(self.profile)
-            ahead = self._compiler.ahead
             # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
             # (`dew._cleanup.exited`).
             def closing(primary: BaseException | None) -> None:
@@ -1315,27 +1318,24 @@ class Trainer(Generic[Loss, Effects]):
                 if primary is None and error is not None:
                     raise error
 
-            with exited(closing):
-                # A run handed a step compiled ahead runs every program compiled with it as compiled
-                # (`_taking`).
-                with self._taking(), streaming.noting(self):
-                    trained = self._training_loop(plan, run, profiler, profile, scope, state)
-                # The state a checkpoint would hold: the step rebuilds its narrow copies.
-                trained = dataclasses.replace(trained, compute=None)
-                # Whether this fit trained or found the run complete, inside the lifecycle, so a selection
-                # that fails is the run's outcome.
-                if plan.restore_best and run.preempted is None:
-                    trained = self._best_model(trained, run)
-        if run.preempted is not None:
-            raise Preempted(run.preempted)
-        # One stage's scan holds its runs stacked for its step alone: the state a run returns holds them on
-        # their stored layers, as every reader by layer name reads them, at no device's cost but the copy.
-        with contextlib.nullcontext() if ahead is None else ahead.taking():
-            returned = trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
-        # The state the fit returns draws on as its run drew, whichever copy of it this is (row 17806).
-        if self.phase_passes.sampled is not None:
-            self._pass_draws.bind(returned, run.passes_words)
-        return returned
+            # One inventory from placement through return. Checkpoint saves and
+            # the final stored state can use the same unstack executables.
+            with self._taking():
+                with exited(closing):
+                    with streaming.noting(self):
+                        trained = self._training_loop(plan, run, profiler, profile, scope, state)
+                    trained = dataclasses.replace(trained, compute=None)
+                    if plan.restore_best and run.preempted is None:
+                        trained = self._best_model(trained, run)
+                if run.preempted is not None:
+                    raise Preempted(run.preempted)
+                returned = (trained if self._staging.stages > 1 else
+                            self._staging.stored(trained, consumed=True))
+                if self.phase_passes.sampled is not None:
+                    self._pass_draws.bind(returned, run.passes_words)
+                if after is not None:
+                    after(returned)
+                return returned
 
     def _fit_plan(
         self,
@@ -1635,6 +1635,8 @@ class Trainer(Generic[Loss, Effects]):
         self._declare_input(lambda: self._primed_first(run, dataset))
         resumed = run.resumed  # As the stream that read its first batch admitted it.
         if initial is not None:
+            if self.host_master:
+                admit_companion(self.state_mesh)
             # Its split read from its window as a resume's (`restoring.resume_shape`), before it steps.
             self._shape = _compiler.resumed_stepping(
                 self._stepping(), int(initial.window_size), held=initial.window is not None,

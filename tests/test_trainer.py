@@ -661,8 +661,9 @@ def a_cuda_lm_repeats_and_resumes_bit_exactly_with_deterministic_ops(tmp_path, d
     their gradient to bf16, and resumes bit-exactly too."""
     from dew.data import Loading
 
-    corpus = write_token_corpus(tmp_path / "tokens", np.tile(np.arange(8), 256), tokenizer="symbols",
-                                vocab_size=8)
+    # Repeated ids within a batch, different windows on either side of the saved cursor.
+    tokens = np.random.default_rng(0).integers(0, 8, size=2048, dtype=np.int32)
+    corpus = write_token_corpus(tmp_path / "tokens", tokens, tokenizer="symbols", vocab_size=8)
     data = compile(TokenFiles(corpus.train).pipe(presets.token_windows, seq_len=16, batch=8).read(
         "memory").loading(Loading(workers=0)))
     model = CausalTransformer(vocab_size=8, emb_features=16, num_layers=1,

@@ -1092,13 +1092,17 @@ class DecisionObjective(Objective[Ratio | Weighted]):
         if processor is not OMITTED:
             raise TypeError("a Decide task encodes with the objective's tokenizer and takes no processor")
         averaged = not (ema is False or (ema is None and state.ema is None))
+        return self._task(self._pipeline_weights(state, ema), Weights(int(state.step), averaged))
+
+    def _task(self, variables: Variables, weights: Weights | None = None) -> Decide:
+        """The task for these variables. A compile over their shapes needs no checkpoint identity."""
         return Decide(
             self.model,
-            self._pipeline_weights(state, ema),
+            variables,
             self.layout,
             self.tokenizer,
             self.specials,
-            weights=Weights(int(state.step), averaged),
+            weights=weights,
             processor=self.image_processor,
             budget=Budget(options=self.options),
         )

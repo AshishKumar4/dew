@@ -28,7 +28,7 @@ from jax.sharding import (
     make_single_device_sharding,
 )
 
-from dew._coordination import agreed
+from dew._coordination import agreed, from_every_process
 from dew.collective import collective_host
 
 if TYPE_CHECKING:
@@ -122,8 +122,21 @@ def read_by(sharding: Sharding) -> tuple[tuple[Device, ...], Mesh | AbstractMesh
     return tuple(in_order(sharding)), mesh if explicit else None
 
 
+def local_source(leaf: jax.Array, *, present: bool) -> bool:
+    """Whether every process has an independent whole value. A committed one-process
+    mesh can instead be one global submesh with no shards on other ranks. Agree before
+    comparing it with the target, which may happen to coincide on one rank alone.
+    A server has already established that a shard is present on every participant.
+    Its participants can be a strict subset of the pool, even a single process."""
+    if present:
+        return leaf.is_fully_addressable
+    if jax.process_count() == 1 or not leaf.committed:
+        return True
+    return _within_one_process(leaf.sharding) and all(from_every_process(leaf.is_fully_addressable))
+
+
 def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, phase: str,
-             borrowed: bool = True) -> T:
+             borrowed: bool = True, present: bool = False) -> T:
     """`tree` placed by `sharding`, one for every leaf or each leaf's; a leaf that lies so already, where one
     program reads it beside the others (`read_by`), as it is. Within one process's devices, or between two
     orders of the same ones, JAX moves it (`jax.device_put`). Between other meshes over several processes
@@ -134,25 +147,19 @@ def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, p
     placements hold."""
     leaves, structure = jax.tree.flatten(tree)
     targets = [sharding if isinstance(sharding, Sharding) else sharding(leaf) for leaf in leaves]
-    # A leaf placed as its target is stays as it is: none of it moves, nor is gathered to every host. Every
-    # process finds the same, its leaves' global placements its peers'.
+    local = [local_source(leaf, present=present) for leaf in leaves]
     moving = [index for index, (leaf, target) in enumerate(zip(leaves, targets, strict=True))
-              if not leaf.sharding.is_equivalent_to(target, leaf.ndim)
+              if not borrowed or not leaf.sharding.is_equivalent_to(target, leaf.ndim)
               or read_by(leaf.sharding) != read_by(target)]
     if not moving:
         return tree
-    placed, direct, held, crossing = list(leaves), [], [], []
+    placed, direct, parts = list(leaves), [], []
     for index in moving:
         leaf, target = leaves[index], targets[index]
         # Read off the whole placements, so every process that moves the leaf takes the same way.
         by_jax = (_within_one_process(leaf.sharding, target)
                   or leaf.sharding.device_set == target.device_set)
-        if not by_jax and not held_where_placed(leaf.sharding, leaf.shape, target, leaf.shape):
-            crossing.append(index)
-        elif by_jax:
-            direct.append(index)
-        else:
-            held.append(index)
+        (direct if by_jax else parts).append(index)
     arrived = jax.device_put([leaves[index] for index in direct], [targets[index] for index in direct],
                              may_alias=None if borrowed else False)
     for index, leaf in zip(direct, arrived, strict=True):
@@ -160,11 +167,9 @@ def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, p
     # Under none of the caller's meshes: the parts lie on one device each, and an exchange on a mesh of its
     # own, where JAX refuses an array on other devices than the mesh its context holds.
     with jax.set_mesh(None):
-        for index in held:
-            placed[index] = _placed_here(leaves[index], targets[index], borrowed=borrowed)
-        for index in crossing:
+        for index in parts:
             placed[index] = _placed_here(leaves[index], targets[index], borrowed=borrowed,
-                                         sent=_exchanged(leaves[index], targets[index], phase=phase))
+                                         local=local[index], phase=phase)
     return jax.tree.unflatten(structure, placed)
 
 
@@ -182,7 +187,20 @@ def on_every_host(held: Sequence[jax.Array | np.ndarray], *, phase: str) -> Sequ
         return [np.asarray(leaf) for leaf in collective_host(held, phase=phase)]
 
 
-def _exchanged(leaf: jax.Array, target: Sharding, *, phase: str) -> dict[Region, jax.Array]:
+def local_parts(leaf: jax.Array, target: Sharding, shape: tuple[int, ...], *,
+                local: bool, phase: str) -> dict[Region, jax.Array]:
+    """The source shards held here and only the pieces missing for this rank's destination.
+    Truncation and padding change the destination boundaries, never the sender's indices."""
+    lies = regions(leaf.sharding, leaf.shape)
+    parts = {lies[shard.device]: shard.data for shard in leaf.addressable_shards}
+    if local or held_where_placed(leaf.sharding, leaf.shape, target, shape):
+        return parts
+    with jax.set_mesh(None):
+        parts.update(_exchanged(leaf, _moves(lies, regions(target, shape)), target, phase=phase))
+    return parts
+
+
+def _exchanged(leaf: jax.Array, moves, target: Sharding, *, phase: str) -> dict[Region, jax.Array]:
     """The parts of `leaf` this process's devices of `target` need that no device of this process holds, each
     sent by a device of another process that holds it: in rounds over the devices of `target`'s platform, in
     each a device sending one part and taking one, each padded to the round's largest, by one `ppermute` of
@@ -194,7 +212,6 @@ def _exchanged(leaf: jax.Array, target: Sharding, *, phase: str) -> dict[Region,
     process enters its collective, so a process that failed making its own ends every one."""
     from dew.nn.kernels.options import program
 
-    moves = _moves(regions(leaf.sharding, leaf.shape), regions(target, leaf.shape))
     devices = sorted({*(move[0] for move in moves), *target.device_set}, key=lambda device: device.id)
     order = {device: at for at, device in enumerate(devices)}
     mesh = Mesh(np.asarray(devices), ("moved",))
@@ -217,15 +234,18 @@ def _exchanged(leaf: jax.Array, target: Sharding, *, phase: str) -> dict[Region,
             for device in mesh.local_devices:
                 if device in by_sender:
                     part, meet, holder = by_sender[device]
-                    piece = jax.device_put(lying[holder][_within(meet, part)], device)
+                    source = lying[holder]
+                    if leaf.sharding.memory_kind == "pinned_host":
+                        source = host_read(source)
+                    piece = jax.device_put(source[_within(meet, part)], device)
                     block = jnp.pad(piece, [(0, wide - length)
                                             for length, wide in zip(piece.shape, extent, strict=True)])
                 else:
                     block = jnp.zeros(extent, leaf.dtype, device=device)
                 blocks.append(block[None])
             laid = NamedSharding(mesh, PartitionSpec("moved"))
-            return jax.block_until_ready(
-                jax.make_array_from_single_device_arrays((len(devices), *extent), laid, blocks))
+            return jax.block_until_ready(jax.make_array_from_single_device_arrays(
+                (len(devices), *extent), laid, blocks, dtype=leaf.dtype))
 
         stacked = agreed(f"{phase}: the parts sent", made)
         pairs = tuple((order[sending], order[device]) for sending, device, *_ in round_)
@@ -282,15 +302,14 @@ def _within_one_process(*placements: Sharding) -> bool:
     return len({device.process_index for placement in placements for device in placement.device_set}) == 1
 
 
-def _placed_here(leaf: jax.Array, target: Sharding, *, borrowed: bool,
-                 sent: Mapping[Region, jax.Array] | None = None) -> jax.Array:
+def _placed_here(leaf: jax.Array, target: Sharding, *, borrowed: bool, local: bool, phase: str) -> jax.Array:
     """`leaf` placed by `target`, each of this process's shards copied from the device that holds that part
     of it, or joined from the parts its devices hold (`held_where_placed`) and those other processes'
     devices `sent` them (`_exchanged`), on the device it lands on (`joined_on`) or, landing in host memory,
     on the host (`joined`); one on the device that holds its part already is that buffer, where
     `borrowed`."""
-    lies, there = regions(leaf.sharding, leaf.shape), regions(target, leaf.shape)
-    held = {**{lies[shard.device]: shard.data for shard in leaf.addressable_shards}, **(sent or {})}
+    there = regions(target, leaf.shape)
+    held = local_parts(leaf, target, leaf.shape, local=local, phase=phase)
     parts: dict[Region, jax.Array | np.ndarray] = {**held}
     placed = []
     for device in target.addressable_devices_indices_map(leaf.shape):

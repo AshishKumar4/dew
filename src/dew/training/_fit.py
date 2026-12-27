@@ -225,6 +225,8 @@ class FitPlan:
     window: int = 1
     """The batches an update adds up (`Trainer.accumulation`): what the run's planned updates and its
     explicit step lists' committed updates count past (`AtSteps`)."""
+    after_programs: Callable[[TrainState], None] | None = None
+    """Programs a configured run applies to the returned state, collected over its shapes."""
 
     @property
     def validation(self) -> bool:
@@ -1828,7 +1830,8 @@ class Start:
         from dew.training.distributed import placed_start
         from dew.training.execution import held_initializer
 
-        initializer, owned = held_initializer(objective, self.shardings.variables, tables=self.tables)
+        initializer, owned = held_initializer(objective, objective.initializer, self.shardings.variables,
+                                              tables=self.tables)
         return functools.partial(placed_start, self.placing, initializer, self.key, self.abstract,
                                  self.shardings, mesh, owned)
 

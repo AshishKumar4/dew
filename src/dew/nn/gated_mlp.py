@@ -21,7 +21,6 @@ from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax import linen as nn
 from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import PrecisionLike
@@ -33,13 +32,13 @@ from dew.nn.dense import _rounds_once
 from dew.nn.derivative_kinds import FieldHook
 from dew.nn.joined import Leaves, Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections, selection
+from dew.nn.kernels._gemm import sides as hook_sides
+from dew.nn.kernels._gemm.hooks import ColumnLocal
 from dew.nn.kernels.generation import INHERENT, Choice, Route, gpu_target
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.product import declared
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget, pricing_key
-from dew.nn.kernels.templates.gemm import sides as hook_sides
-from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.norms import RmsRead
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, offer, retains
 from dew.nn.sharding import launched_whole, on_shards
@@ -515,7 +514,7 @@ def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
         # Their epilogues as a launch reads them, abstract: no value of them is traced into the program.
         biases = jax.eval_shape(
             lambda held_biases: _bias_epilogues(_bias_sides(held_biases, roundings, dtype), roundings, dtype),
-            stored)
+            tuple(map(_shape_struct, stored)))
     # Where the rows run per shard (`_placement`), the products are each shard's, of its rows and the
     # kernels and biases gathered whole in the map.
     placement = None if leaves is None else _placement(x, leaves)
@@ -538,7 +537,7 @@ def _roundings(leaves: Leaves, dtype) -> tuple[bool | None, bool | None, bool | 
     added to its fp32 sums), else adds it, promoted to `dtype` as flax promotes it, to the rounded product;
     None where it takes none. Read of the dtypes alone (`dtype`'s own scalar standing in for the product's
     operands and the promoted bias)."""
-    operand = np.zeros((), dtype)
+    operand = jax.ShapeDtypeStruct((), dtype)
 
     def once(index: int) -> bool | None:
         stored, layer = leaves.stored[index], leaves.layers[index]
@@ -687,10 +686,11 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
     # Both kernels admit only the standard uniform promotion. Cast the common input once, and each kernel
     # through the step's copy of it where it holds one (`copies.read_narrow`), as each projection apart does.
     inputs = jnp.asarray(x, dtype=case.dtype)
+    matrices, stored = leaves.operands()
     kernels = tuple(jnp.asarray(read_narrow(projection, 'kernel', kernel, case.dtype), dtype=case.dtype)
-                    for projection, kernel in zip(projections_, leaves.kernels, strict=True))
+                    for projection, kernel in zip(leaves.layers, matrices, strict=True))
     # Each bias's side widened before the map (`_bias_sides`), so its gradient leaves each shard unrounded.
-    sides = _bias_sides(leaves.stored, case.roundings, case.dtype)
+    sides = _bias_sides(stored, case.roundings, case.dtype)
     carried = tuple(side for side in sides if side is not None)
 
     def products(inputs, gate, up, down, *held_sides):

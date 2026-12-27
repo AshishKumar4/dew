@@ -166,6 +166,35 @@ def test_an_mxfp4_gpt_oss_loaded_packed_without_its_weights_holds_the_banks_its_
     held = banks(weights=True)
     assert held and banks(weights=False) == held
 
+    # All banks have nonzero groups farther apart than one E4M3
+    # tensor scale permits. No packed product constrains this load.
+    _spread_powers(Path(source))
+    dense = Pretrained.load(source, dtype="float32", packed_weights=True)
+    decoded = Pretrained.load(source, dtype="float32")
+    jax.tree.map(np.testing.assert_array_equal, dense.variables, decoded.variables)
+    shapes = Pretrained.load(source, dtype="float32", packed_weights=True, weights=False)
+    assert jax.tree.map(lambda x: (x.shape, x.dtype), shapes.variables) == jax.tree.map(
+        lambda x: (x.shape, x.dtype), dense.variables)
+
+
+def _spread_powers(source: Path, *, all_banks: bool = True) -> None:
+    """Give two nonzero groups of an expert incompatible exponents."""
+    from safetensors.numpy import load_file, save_file
+
+    path = source / "model.safetensors"
+    tensors = load_file(str(path))
+    for name in sorted(tensors):
+        if name.endswith("_blocks"):
+            blocks = tensors[name].copy()
+            scales = tensors[name.removesuffix("_blocks") + "_scales"].copy()
+            blocks[0, 0, :2] = 0x22
+            scales[0, 0, :2] = [118, 136]
+            tensors[name] = blocks
+            tensors[name.removesuffix("_blocks") + "_scales"] = scales
+            if not all_banks:
+                break
+    save_file(tensors, str(path))
+
 
 @attending("xla")
 def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
@@ -184,6 +213,28 @@ def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
         dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()}
     held = flat_tree(dense.variables["params"])
     assert sorted(banks) == sorted(path for path in held if path.endswith(("gate_up_proj", "down_proj")))
+
+    # Earlier checkpoints only held the planes and the recorded model.
+    import orbax.checkpoint as ocp
+
+    from dew.checkpoints._packed import _stored, typed_tree
+    from dew.objectives.lm import LMObjective
+
+    tree = ocp.tree.serialize_tree(_stored(packed.variables))
+    declaration = LMObjective(packed.model, seq_len=8, variables=packed.variables).inference_record()
+    recovered = typed_tree(tree, {"artifact": declaration})
+    assert jax.tree.structure(recovered) == jax.tree.structure(packed.variables)
+    # A distillation's inference artifact describes only the student.
+    # The teacher's projections at the same paths have different widths.
+    from dew.objectives import DistillationObjective
+
+    student_config = {key: value for key, value in PACKED_CONFIG.items() if key != "quantization_config"}
+    student = LMObjective(translate_config(student_config).value, seq_len=8)
+    teacher = LMObjective(packed.model, seq_len=8, variables=packed.variables)
+    run = DistillationObjective(student, teacher)
+    nested = typed_tree({"variables": {"teacher": tree}}, {"artifact": run.inference_record(),
+                                                            "training": run.training_record()})
+    assert jax.tree.structure(nested["variables"]["teacher"]) == jax.tree.structure(packed.variables)
     for path, bank in banks.items():
         np.testing.assert_array_equal(np.asarray(packed_values(bank), np.float32).view(np.uint32),
                                       np.asarray(held[path], np.float32).view(np.uint32), err_msg=path)
@@ -301,35 +352,79 @@ def test_an_mxfp4_gpt_oss_scanned_packed_is_its_unscanned_packed_load():
 
 def _packed_run(source: Path, directory: Path, steps: int):
     """A run of `steps` steps of the MXFP4 GPT-OSS at `source` served packed (`packed_weights`), its
-    parameters trained by SGD around its frozen banks, each step checkpointed, and the state it ends with."""
+    parameters trained by Adam around its frozen banks, each step checkpointed, and the state it ends with."""
     import optax
 
     from dew.checkpoints import Checkpoints
     from dew.data import Loading, Memory
     from dew.data.compile import compile
+    from dew.distributed.placement import Layout, MeshSpec
+    from dew.inference.tasks import ResumedStep, saved_model
+    from dew.nn.kernels.formats import NvFp4
     from dew.objectives.lm import LMObjective
+    from dew.quantization import QUANTIZATION
     from dew.training import Trainer
 
-    loaded = Pretrained.load(str(source), dtype="bfloat16", packed_weights=True)
-    objective = LMObjective(loaded.model, seq_len=8, ema_decay=None, variables=loaded.variables)
+    checkpoints = Checkpoints(str(directory), keep=3)
+    with checkpoints:
+        resumed = ResumedStep.of(checkpoints, str(directory))
+    if resumed is None:
+        loaded = Pretrained.load(str(source), dtype="bfloat16", packed_weights=True)
+        model, variables = loaded.model, loaded.variables
+    else:
+        model, variables = saved_model(resumed.run.record, None).build(), resumed.shapes
+        from dew.inference.banks import CheckpointBanks
+        from dew.quantization import decoded_packed
+
+        layout = Layout(min_shard=1, tolerance=1.0)
+        mesh = MeshSpec(expert=2).build(jax.devices()[:2])
+        host = resumed.run.variables(ema=False, on_host=True)
+        assert jax.tree.structure(host) == jax.tree.structure(variables)
+        with checkpoints:
+            raw, _ = checkpoints.restore()
+            jax.tree.map(np.testing.assert_array_equal, host, raw["variables"])
+            omitted = next(iter(host[QUANTIZATION]))
+            partial = checkpoints.variables(ema=False, on_host=True, unread=((QUANTIZATION, omitted),))
+            assert set(partial.get(QUANTIZATION, {})) == set(host[QUANTIZATION]) - {omitted}
+        placed = resumed.run.variables(ema=False, mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
+                                       layout=layout)
+        jax.tree.map(np.testing.assert_array_equal, host, placed)
+        packed_host = Layout(host_parameters=("quantization/layers_*",), min_shard=1, tolerance=1.0)
+        offloaded = CheckpointBanks(str(directory)).place(model, mesh=mesh, layout=packed_host)
+        assert {leaf.sharding.memory_kind for leaf in jax.tree.leaves(offloaded[QUANTIZATION])} == {
+            "pinned_host"}
+        assert all(leaf.sharding.memory_kind == "device" for leaf in jax.tree.leaves(offloaded["params"]))
+        for values in (resumed.run.variables(ema=False, mesh=mesh, layout=layout), offloaded):
+            leaves = jax.tree.leaves(values[QUANTIZATION], is_leaf=lambda x: isinstance(x, NvFp4))
+            assert any(isinstance(bank, NvFp4) for bank in leaves)
+            for bank in leaves:
+                if isinstance(bank, NvFp4):
+                    words = bank.words
+                    assert isinstance(words, jax.Array)
+                    assert words.addressable_shards[0].data.shape[-3] * 2 == words.shape[-3]
+        wide = Pretrained.from_saved(resumed.run, dtype="float32", ema=False)
+        jax.tree.map(np.testing.assert_array_equal, wide.variables, decoded_packed(host))
+    objective = LMObjective(model, seq_len=8, ema_decay=None, variables=variables)
     rows = [{"text": (np.arange(9, dtype=np.int32) + index) % PACKED_CONFIG["vocab_size"]}
             for index in range(16)]
     batches = compile(Memory(rows).shuffle(0).repeat().batch(8), read="memory",
                       loading=Loading(workers=0, threads=1, read_buffer=1))
-    checkpoints = Checkpoints(str(directory), keep=3)
-    state = Trainer(objective, optax.sgd(1e-2), key=0, checkpoints=checkpoints).fit(
+    state = Trainer(objective, optax.adam(1e-3), key=0, checkpoints=checkpoints).fit(
         batches, steps=steps, checkpoint_every=1, log_every=100)
     checkpoints.wait()
     return state
 
 
 @attending("xla")
+@pytest.mark.mesh(devices=2)
 def test_a_resumed_run_over_packed_experts_trains_on_bitwise_as_an_uninterrupted_run(tmp_path):
     """A run over an MXFP4 GPT-OSS served packed: two steps, a resume and a third land where three
     uninterrupted steps do, every leaf of the state bitwise, the banks among them restored as written."""
     source = _mxfp4_gpt_oss(tmp_path)
+    _spread_powers(source, all_banks=False)
     whole = _packed_run(source, tmp_path / "whole", 3)
     _packed_run(source, tmp_path / "resumed", 2)
+    source.rename(tmp_path / "removed")
     resumed = _packed_run(source, tmp_path / "resumed", 3)
     for left, right in zip(jax.tree.leaves((whole.variables, whole.opt_state)),
                            jax.tree.leaves((resumed.variables, resumed.opt_state)), strict=True):

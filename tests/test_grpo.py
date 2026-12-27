@@ -801,12 +801,23 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     def after_decay(at):
         return grpo_loss(scheduled, params, None, expired, updates=at)
 
-    np.testing.assert_array_equal(jax.jit(after_decay)(jnp.asarray(4)),
+    staged = jax.jit(after_decay)
+    assert not np.isfinite(staged(jnp.asarray(3)))
+    np.testing.assert_array_equal(staged(jnp.asarray(4)),
                                   jax.jit(lambda: grpo_loss(plain, params, None, distilled, updates=4))())
     checked = jax.jit(checkify.checkify(after_decay))
     for at in (3, 4):
         error, _ = checked(jnp.asarray(at))
         assert (error.get() is None) == (at == 4)
+
+    # A rejected sequence contributes no policy gradient. Even if they
+    # all fail the band, missing active-teacher columns are still invalid.
+    filtered = GRPOObjective(TinyHead(vocab_size=16), 11, oprd_lambda=0.5, oprd_decay_steps=4,
+                             oprd_top_k=4, geometric_mask=(0.99, 1.01))
+    rejected = {**expired, BEHAVIOR_LOG_PROBS_KEY: expired[OLD_LOG_PROBS_KEY] - 1}
+    gradient = jax.jit(jax.grad(lambda p, at: grpo_loss(filtered, p, None, rejected, updates=at)))
+    assert any(not np.isfinite(leaf).all() for leaf in jax.tree.leaves(gradient(params, jnp.asarray(3))))
+    assert all(np.all(leaf == 0) for leaf in jax.tree.leaves(gradient(params, jnp.asarray(4))))
 
     # The source columns are valid. Only the compiled transform removes
     # them, after host admission, on each part of a split step.
@@ -1363,14 +1374,14 @@ def test_a_window_resumed_part_full_closes_within_a_step_and_its_plan_holds_ever
     assert (int(committed.count), filled(state)) == (1, 1)
 
     planned, charged = trainer._compiled.planned, {}
-    fits, parts = planning.step_fits, planned.candidate.prepared_live
+    fits, parts = planning.step_fits_admitted, planned.candidate.prepared_live
 
     def charging(executable, mesh, held=0, built=0, *, placed=True):
         charged[id(executable)] = (held, built)
         return fits(executable, mesh, held, built, placed=placed)
 
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(planning, "step_fits", charging)
+        patched.setattr(planning, "step_fits_admitted", charging)
         planned.fits(trainer.device_mesh, 1000, 200)
     assert parts > 0
     assert (charged[id(planned.commit.executable)], charged[id(planned.prepare.executable)]) == (

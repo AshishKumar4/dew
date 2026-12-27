@@ -80,8 +80,11 @@ def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array, rows: int) -> tu
         spans = enumerate(map(side_axes_of.blocks_of, axes))
         blocked = [(at, span) for at, span in spans if span is not None]
         if blocked:
-            at, span = blocked[0]
-            read.append(jnp.repeat(array, span, axis=at))
+            for at, span in blocked:
+                array = jnp.repeat(array, span, axis=at)
+            if GROUPS in axes:
+                array = side_axes_of.at_rows(array, axes, group_sizes, rows)
+            read.append(array)
         elif RUNS in axes:
             at = axes.index(RUNS)
             read.extend(jax.lax.index_in_dim(array, run, at, keepdims=False)

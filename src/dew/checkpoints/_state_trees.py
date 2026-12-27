@@ -280,11 +280,19 @@ def _refuse_reshaped(template, stored, where: str) -> None:
     rows = HeldRows.read()
     written = rows.source or NO_TABLES
     held = ocp.tree.to_flat_dict(stored)
+    # A direct restore can pass the exact physical state it saved. Only a
+    # model-declared destination can assign a different logical size to it.
+    def fits(path, shape):
+        saved = tuple(held[path].shape)
+        names = tuple(map(str, path))
+        if not rows.entries and tuple(shape) in (saved, written.held_shape(names, saved)):
+            return True
+        return written.own_shape(names, saved) == rows.own_shape(names, shape)
+
     wrong = [f"{'/'.join(name)} {tuple(held[name].shape)} for {tuple(want.shape)}"
              for name, want in ocp.tree.to_flat_dict(template).items()
              if name in held and not jnp.issubdtype(want.dtype, jax.dtypes.prng_key)
-             and written.own_shape(tuple(map(str, name)), held[name].shape)
-             != rows.own_shape(tuple(map(str, name)), want.shape)]
+             and not fits(name, want.shape)]
     if wrong:
         raise ValueError(f"The checkpoint at {where} holds {', '.join(wrong[:6])}"
                          f"{f' and {len(wrong) - 6} more' if len(wrong) > 6 else ''}: restore it into "

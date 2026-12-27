@@ -546,6 +546,18 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
         assert composites.declined(
             "sm_103a", lambda a, b: composites.sinkhorn(a, b, dim=8, iters=20, backward=True),
             sink_spec, sink_spec) is None
+    # Unsupported row-planner target (`sm_110a`) returns a typed decline instead of raising ValueError
+    # before admission, so automatic RMSNorm selection cleanly falls back to XLA (row 20480).
+    from dew.nn.kernels import norm_swiglu
+
+    sm110_plan = _rime.codegen_plan_row_launch(
+        "sm_110a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024, weight_period=1)
+    assert sm110_plan["admitted"] is False and sm110_plan.get("reason"), sm110_plan
+    with generation.assumed("sm110"):
+        assert composites.declined(
+            "sm_110a", lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs) is not None
+        assert norm_swiglu.rms_kernel(
+            "auto", rows_spec, specs[3], jnp.bfloat16, fp32_statistics=True) == "xla"
     # The composite states them, and no operation of the decomposition beside it.
     from jax.extend.mlir import ir
     from kernel_compile import lowered_for

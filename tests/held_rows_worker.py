@@ -18,10 +18,58 @@ def padded(args) -> dict:
     import jax
 
     del args
-    found = {"across": _across(), "fit": _handoff()}
+    found = {"across": _across(), "fit": _handoff(), "loaded": _loaded(), "local": _local(),
+             "submesh": _submesh(), "reload": _reload(pooled=True)}
     if not jax.process_index():
         found["within"] = _within()
+        found["alone"] = _reload(pooled=False)
     return found
+
+
+def _reload(*, pooled: bool) -> bool:
+    """The same local stack needs remote rows only on the pooled server."""
+    import jax
+    import numpy as np
+    import pytest
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from test_serving_engine import Named, weights
+
+    from dew.inference.scoring import ScoringServer
+    from dew.nn.backbones.layer_names import Stacked, StoredRow
+
+    first, second = jax.local_devices()[:2]
+    mesh = Mesh(np.array(_target()).reshape(2, -1), ("rank", "device"))
+    rows = np.arange(16, dtype=np.float32).reshape(4, 4)
+
+    def distributed(axis):
+        return jax.make_array_from_callback(rows.shape, NamedSharding(mesh, P(axis)), lambda i: rows[i])
+
+    def update(weight, axis):
+        parts = Stacked([distributed(axis), rows + 1], (2,))
+        return {**jax.device_put(weights(weight), second), "table": distributed(axis), "stack": parts,
+                "local": distributed(axis), "joined": Stacked([distributed(axis), distributed(axis)], (2,)),
+                "selected": StoredRow(distributed(axis), (1,))}
+
+    old = {**weights(1.0), "table": rows, "stack": np.stack((rows, rows)), "joined": np.stack((rows, rows))}
+    served = jax.device_put(old, first)
+    served["selected"] = jax.device_put(rows[0], first)
+    served["local"] = jax.device_put(np.zeros_like(rows), second)
+    if pooled:
+        served["table"] = distributed("rank")
+    server = ScoringServer(Named("before"), served)
+    server.reload(Named("after"), update(2.0, "rank" if pooled else "device"))
+    if not pooled:
+        with pytest.raises(ValueError):
+            server.reload(Named("incomplete"), update(3.0, "rank"))
+    np.testing.assert_array_equal(server.variables["stack"], np.stack((rows, rows + 1)))
+    np.testing.assert_array_equal(server.variables["joined"], np.stack((rows, rows)))
+    np.testing.assert_array_equal(server.variables["local"], rows)
+    np.testing.assert_array_equal(server.variables["selected"], rows[1])
+    for shard in server.variables["table"].addressable_shards:
+        np.testing.assert_array_equal(shard.data, rows[shard.index])
+    reply = server.submit("score")
+    server.run()
+    return reply.result() == ("after", "after", "score", 2.0) and server.variables["w"].devices() == {first}
 
 
 def _target():
@@ -53,12 +101,94 @@ def _handoff() -> bool:
     return int(updated.step) == 1 and all(x.devices() == set(target) for x in jax.tree.leaves(updated))
 
 
+def _loaded() -> bool:
+    """Seed a fresh run with a policy placed on another global device set."""
+    import jax
+    import numpy as np
+    import optax
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.objectives.lm import LMObjective
+    from dew.registry import models
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    model = models.build("causal_transformer", vocab_size=160, emb_features=16, num_layers=1,
+                         num_heads=2, mlp_features=32, max_seq_len=8)
+
+    def place(devices, variables=None):
+        return Trainer(LMObjective(model, 7, variables=variables, ema_decay=None), optax.sgd(0.01), key=4,
+                       mesh=MeshSpec(fsdp=len(devices)).build(devices),
+                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0))).place()[0]
+
+    source = place(jax.devices())
+    target = place(_target(), source.variables)
+    whole = place(_target())
+    # The actor the caller owns must remain readable when the trainer names
+    # the physically identical placement with its own mesh axes.
+    held = whole.variables["params"]["embed_tokens"]["embedding"]
+    renamed = NamedSharding(Mesh(np.array(_target()), ("x",), axis_types=(AxisType.Auto,)), P("x", None))
+    supplied = jax.device_put(held, renamed, may_alias=False)
+    inputs = {**whole.variables, "params": {**whole.variables["params"],
+                                           "embed_tokens": {"embedding": supplied}}}
+    placed = place(_target(), inputs)
+    jax.block_until_ready(placed)
+    for shard, other in zip(supplied.addressable_shards, held.addressable_shards, strict=True):
+        np.testing.assert_array_equal(shard.data, other.data)
+    return all(np.array_equal(np.asarray(a.data), np.asarray(b.data))
+               for left, right in zip(jax.tree.leaves(target.variables), jax.tree.leaves(whole.variables),
+                                      strict=True)
+               for a, b in zip(left.addressable_shards, right.addressable_shards, strict=True))
+
+
+def _local() -> bool:
+    """Each rank holds the same whole input. No peer exchange is needed to slice it."""
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.telemetry.compiles import executable_only
+
+    rows = np.arange(129 * 4, dtype=np.float32).reshape(129, 4)
+    target = NamedSharding(Mesh(np.array(_target()), ("x",)), P("x"), memory_kind="pinned_host")
+    source = jnp.asarray(rows)
+    with executable_only():
+        return _padded(source, (136, 4), target, rows)
+
+
+def _submesh() -> bool:
+    """A submesh has no shards on its peer, as source or destination."""
+    import jax
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.distributed.host import place_leaf, put, snapshot, transfer
+    from dew.training.distributed import transferred_copy
+
+    rows = np.arange(130 * 4, dtype=np.float32).reshape(130, 4)
+    source = NamedSharding(Mesh(np.array(_target()[:2]), ("source",)), P("source"),
+                           memory_kind="pinned_host")
+    placed = jax.make_array_from_callback(rows.shape, source, lambda index: rows[index], dtype=rows.dtype)
+    target = NamedSharding(Mesh(np.array(_target()), ("x",)), P("x"), memory_kind="pinned_host")
+    expanded = _padded(snapshot(placed)(), (136, 4), target, rows)
+    local = jax.device_put(rows, jax.local_devices()[0])
+    padded = _padded(local, (132, 4), source, rows)
+    mine = Mesh(np.array(jax.local_devices()[:2]), ("source",))
+    named = jax.device_put(rows, NamedSharding(mine, P("source"), memory_kind="pinned_host"))
+    replica = NamedSharding(source.mesh, P(), memory_kind="pinned_host")
+    copied = (transfer(local, source), put(rows, source), place_leaf(rows, source),
+              transferred_copy(named, source), place_leaf(named, replica))
+    return expanded and padded and all(
+        np.array_equal(shard.data, rows[shard.index]) for copy in copied for shard in copy.addressable_shards)
+
+
 def _across() -> bool:
     """A table of 170 rows, split over one device of each process in host memory, cut to 168 rows split over
     every device: the shards on the second process's first device begin at a row the first process holds."""
     import jax
     import numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels.options import keeping
 
     rows = np.arange(170 * 4, dtype=np.float32).reshape(170, 4)
     firsts = [next(device for device in jax.devices() if device.process_index == process)
@@ -67,7 +197,10 @@ def _across() -> bool:
         rows.shape, NamedSharding(Mesh(np.array(firsts), ("x",)), P("x"), memory_kind="pinned_host"),
         lambda index: rows[index])
     every = NamedSharding(Mesh(np.array(_target()), ("x",)), P("x"), memory_kind="pinned_host")
-    return _padded(source, (168, 4), every, rows)
+    sizes = []
+    with keeping(lambda _, __, program: sizes.append(program.memory_analysis().output_size_in_bytes)):
+        correct = _padded(source, (168, 4), every, rows)
+    return correct and max(sizes, default=0) <= source.addressable_data(0).nbytes
 
 
 def _within() -> bool:

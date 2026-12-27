@@ -1,6 +1,7 @@
-"""Two of a run's systems on the GPU, cells of its flow (tests/test_gpu_systems.py), each run in fresh
+"""A run's systems on the GPU, cells of its flow (tests/test_gpu_systems.py), each run in fresh
 interpreters of its own:
 
+- A GPU assembles a serving shard from a distributed array without an implicit host read.
 - Rematerialization is invisible to everything but memory use: a compilation counts the memory kept alive
   outside its state, in a fresh 2 GiB allocator (`compilation_counts_memory_kept_alive_outside_its_state`).
 - The same program from two checkouts of Dew shares one compiled executable: a Pallas kernel's Triton
@@ -34,6 +35,37 @@ jax.jit(lambda x, scale: rms_normalized(x, scale, 1e-6, jnp.bfloat16, False, Fal
                                         implementation="rime")).lower(x, scale).compile()
 print(json.dumps(compilation_cache_counts()))
 """
+
+
+def a_gpu_assembles_its_serving_shard():
+    """Two CPU devices supply the pieces, so a single GPU exercises the wider destination.
+    Permit the explicit cross-backend puts. Dew's transfer guard rejects the host join's
+    implicit NumPy reads, even zero-copy views of CPU shards."""
+    from process_support import device_flags
+
+    paths = (str(ROOT / "src"), str(ROOT / "tests"), os.environ.get("PYTHONPATH"))
+    environment = {**os.environ, "XLA_FLAGS": device_flags(2),
+                   "PYTHONPATH": os.pathsep.join(filter(None, paths))}
+    subprocess.run([sys.executable, "-c", "from systems_cells import _join_shards; _join_shards()"],
+                   env=environment, check=True)
+
+
+def _join_shards():
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.distributed.regions import _placed_here
+
+    values = np.arange(24, dtype=np.float32).reshape(6, 4)
+    mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices("cpu"))
+    source = NamedSharding(mesh, PartitionSpec("fsdp"))
+    held = jax.device_put(values, source)
+    target = jax.sharding.make_single_device_sharding(jax.devices()[0])
+    with jax.transfer_guard_device_to_host("disallow"):
+        placed = _placed_here(held, target, borrowed=False, local=True, phase="serving")
+        placed.block_until_ready()
+    assert placed.sharding == target
+    np.testing.assert_array_equal(np.asarray(placed), values)
 
 
 def two_checkouts_share_one_compiled_kernel(tmp_path):

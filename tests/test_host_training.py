@@ -1135,9 +1135,12 @@ def test_a_streamed_step_on_gpus_is_priced_over_the_hosts_cpu_companion():
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.training import streaming
 
-    trainer = streaming_decoder(dtype=jnp.bfloat16)
+    trainer = Trainer(LMObjective(streaming_model(jnp.bfloat16), 8, head_chunks=1, ema_decay=None),
+                      optax.adam(0.001), key=6)
     trainer.device_mesh = trainer.mesh.build(list(compile_only_gpus("sm90", 1, 80 * 2 ** 30)))
     trainer._laid_out(Layout(host=streaming.STREAMED))
+    with jax.transfer_guard("disallow_explicit"):
+        trainer.validate()
     start = trainer._started("never")
     rows = placed_abstract(trainer.device_mesh, {"text": np.zeros((1, 8), np.int32)})
     fits, _, _ = streaming.streamed(trainer, start, rows, jnp.bfloat16, (), 0.0)

@@ -59,6 +59,7 @@ from dew.batch import FROZEN, Variables, merge, select, under_roots
 from dew.nn.kernels.options import OuterProgram, owned_program
 from dew.nn.programs import mixed_reads, narrowed_reads, pruned, readers
 from dew.nn.protocols import COPIES, COPIES_SCOPE, GATHERED_COPY, NARROW_READ
+from dew.nn.residuals import GATHERED_WEIGHTS
 from dew.nn.sharding import spec_partitions
 
 
@@ -88,8 +89,8 @@ def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] =
             if under_roots(path, (within,))
             and all(isinstance(key, jax.tree_util.DictKey) for key in path)]
     matrices = [var for _, _, var in held]
-    narrowed = dict(zip((path for path, _, _ in held), narrowed_reads(live, matrices, taken=read_through),
-                        strict=True))
+    reads = narrowed_reads(live, matrices, taken=read_through, at_master=_gathered)
+    narrowed = dict(zip((path for path, _, _ in held), reads, strict=True))
     casts = {path: read.dtype for path, read in narrowed.items() if read.dtype is not None}
     used = readers(live)
     met = mixed_reads(live, matrices, live.invars[len(leaves):]) if mixed else [False] * len(held)
@@ -104,6 +105,13 @@ def read_through(cast: core.JaxprEqn) -> bool:
     under `NARROW_READ`, one of the scopes its name stack holds): a cast anywhere else takes none, so no copy
     is held that no read takes."""
     return any(scope.name == NARROW_READ for scope in cast.source_info.name_stack.stack)
+
+
+def _gathered(cast: core.JaxprEqn) -> bool:
+    """A gathered master narrows once on the wire. Its transpose reduces
+    every reader's partials in the master dtype (`sharding.narrowly`).
+    """
+    return any(scope.name == GATHERED_WEIGHTS for scope in cast.source_info.name_stack.stack)
 
 
 def narrowed(variables: Variables, paths: dict[tuple[str, ...], jnp.dtype]) -> Variables:

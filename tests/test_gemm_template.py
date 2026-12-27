@@ -17,8 +17,8 @@ from reference_error import assert_as_exact, with_gradients
 
 from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, product
+from dew.nn.kernels._gemm import hooks
 from dew.nn.kernels.hooks import Hook, Side
-from dew.nn.kernels.templates.gemm import hooks
 
 pytestmark = pytest.mark.kernel
 
@@ -479,7 +479,7 @@ def test_a_products_placement_keeps_a_later_dimensions_other_axes():
 
     from dew.nn import sharding
     from dew.nn.kernels import xla_products
-    from dew.nn.kernels.templates.gemm import sides
+    from dew.nn.kernels._gemm import sides
 
     mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 2, 2), ("fsdp", "tensor", "data"),
                 axis_types=(AxisType.Explicit,) * 3)

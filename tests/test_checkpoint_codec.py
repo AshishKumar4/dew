@@ -2,6 +2,7 @@
 exponent-plane Zstd-1 with adaptive raw mantissa bypass (`PlaneCodec`), ZigZag EMA/profile deltas, RL
 frozen reference deduplication, and transparent reading of legacy Zstd/Blosc checkpoints."""
 
+import dataclasses
 import json
 import math
 import threading
@@ -285,6 +286,53 @@ def test_a_delta_between_any_two_bit_patterns_reads_back(dtype, encoding):
 
 TINY = CausalTransformer(vocab_size=16, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
                          mlp_features=32, max_seq_len=16, dtype="float32")
+
+
+def test_a_mapping_keeps_arrays_and_plane_dictionaries_distinct_from_coded_tables(tmp_path):
+    """Only an actual coded lookup has a type to restore, wherever it occurs in a user's tree."""
+    from dew.nn.kernels.formats import CodedRows, NvFp4
+
+    planes = {"codes": jnp.arange(6).reshape(3, 2).astype(jnp.float8_e4m3fn), "scales": normal(3, 1)}
+    bank = NvFp4.quantized(normal(160, 64))
+    states = ({"variables": normal(5), "n": jnp.int32(4)},
+              {"variables": {"quantization": {"stats": planes}}, "cache": [CodedRows(**planes)], "w": bank})
+    with Checkpoints(str(tmp_path)) as checkpoints:
+        for step, tree in enumerate(states, 1):
+            checkpoints.save(step, tree)
+            checkpoints.wait()
+            shapes = checkpoints.stored(step)
+            recovered, _ = checkpoints.restore(None, step)
+            assert jax.tree.structure(shapes) == jax.tree.structure(tree) == jax.tree.structure(recovered)
+            same(recovered, tree)
+
+        # Both requests occupy a whole 256-row stage. Only one decodes every row.
+        want = jax.eval_shape(lambda: bank)
+        read, _ = checkpoints.restore({"w": want}, step)
+        np.testing.assert_array_equal(read["w"].codes(), bank.codes())
+        with pytest.raises(ValueError):
+            checkpoints.restore({"w": dataclasses.replace(want, depth=128)}, step)
+
+
+def test_a_coded_teacher_restores_through_its_frozen_collection(tmp_path):
+    """Distillation holds the teacher's complete variables tree as a collection of its own."""
+    from dew.objectives import DistillationObjective
+    from dew.quantization import coded_tables
+
+    variables = LMObjective(TINY, 7).init(jax.random.key(3))
+    coded = coded_tables(variables, sites=("embed_tokens",))
+    task = DistillationObjective(LMObjective(TINY, 7, variables=variables),
+                                 LMObjective(TINY, 7, variables=coded))
+    state = Trainer(task, optax.sgd(0.01), key=0, mesh=one_device()).place()[0]
+    with Checkpoints(str(tmp_path)) as checkpoints:
+        checkpoints.save(1, state)
+        checkpoints.wait()
+        teacher = state.variables["teacher"]
+        shapes = checkpoints.stored(1)["variables"]["teacher"]
+        assert jax.tree.structure(shapes) == jax.tree.structure(teacher)
+        for tree in (checkpoints.restore(None, 1)[0]["variables"],
+                     checkpoints.variables(ema=False, on_host=True),
+                     checkpoints.variables(ema=False, mesh=one_device())):
+            jax.tree.map(np.testing.assert_array_equal, tree["teacher"], teacher)
 
 
 def test_a_frozen_references_weights_are_stored_once(tmp_path):

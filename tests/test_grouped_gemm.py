@@ -334,9 +334,9 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
     cotangent raised before either route was chosen, so it takes XLA's pullback, named or not, every gradient
     alike; a call naming Rime's row map, which reads no 8-bit rows, is refused, not handed to XLA (row
     17309)."""
+    from dew.nn.kernels._gemm.hooks import ColumnLocal
     from dew.nn.kernels.combined import Combined
     from dew.nn.kernels.selection import KernelRefused
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
     tokens, top_k, hidden, width = 8, 2, 64, 32
     sizes = jnp.asarray([5, 6, 5], jnp.int32)
@@ -411,7 +411,7 @@ def test_a_prologue_of_its_row_count_pulls_back_on_the_rows_launch_as_its_whole_
     B200 (interpreted): its element program is traced at the call's operands (`pulled.plan`), so each
     gradient divides by the call's 256 rows, bitwise the whole VJP's, where a pullback traced at a tile's
     rows divided by the tile's."""
-    from dew.nn.kernels.templates.gemm import pulled
+    from dew.nn.kernels._gemm import pulled
 
     draw = np.random.default_rng(16796)
     x, d = (jnp.asarray(draw.standard_normal((256, 128)), jnp.bfloat16) for _ in range(2))
@@ -469,7 +469,7 @@ def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_i
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.activations import gated_hook
-    from dew.nn.kernels.templates.gemm import pulled
+    from dew.nn.kernels._gemm import pulled
 
     draw = np.random.default_rng(16799)
     d, gate, up = (jnp.asarray(draw.standard_normal((16, 64)), jnp.bfloat16) for _ in range(3))
@@ -509,7 +509,7 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
     varying, where one traced on invariant operands read them not. That one is traced alone."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    from dew.nn.kernels.templates.gemm import pulled
+    from dew.nn.kernels._gemm import pulled
 
     draw = np.random.default_rng(16797)
     x, d = (jnp.asarray(draw.standard_normal((16, 64)), jnp.bfloat16) for _ in range(2))

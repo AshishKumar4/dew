@@ -464,7 +464,7 @@ class TokenEmbedding(nn.Embed):
         # The parameter itself where it lies on the device, which a narrowing read takes a copy of.
         if not isinstance(table, jax.Array):
             return jnp.asarray(table)
-        return fetched(table) if on_host(table) else table
+        return fetched(table)
 
     def held(self) -> jax.Array | CodedRows:
         """The table as a vocabulary head holds it (`decoder_head.head_table`): `contracted`'s, but one held

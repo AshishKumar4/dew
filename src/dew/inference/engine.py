@@ -37,7 +37,7 @@ from dew import _cache
 from dew._coordination import agreed, agreed_values, agreeing_apart, finish_at_exit, stop_at_exit
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
-from dew.distributed.regions import in_order, moved, on_every_host, read_by
+from dew.distributed.regions import held_where_placed, in_order, moved, on_every_host, read_by, regions
 from dew.mesh import whole_along
 from dew.nn.backbones.layer_names import Stacked, StoredRow
 from dew.nn.host_memory import empty_for
@@ -147,22 +147,30 @@ def admitted(lay: Callable[[], Variables], *, pooled: bool) -> Variables:
     one does, on the weights it served: the moves are programs and gathers every process enters, which one
     that stopped alone would leave its peers waiting in."""
     if not pooled:
-        return _reachable(lay())
-    incoming, places = agreed_values("the reloaded weights' parts", lambda: _reachable(lay()), _places)
+        return _reachable(lay(), pooled=False)
+    incoming, places = agreed_values("the reloaded weights' parts", lambda: _reachable(lay(), pooled=True),
+                                    _places)
     if any(each != places[0] for each in places):
         raise ValueError("the processes of a server reload one snapshot together, and these were handed "
                          "weights that differ in dtype or in the devices they lie on")
     return incoming
 
 
-def _reachable(variables: Variables) -> Variables:
-    """`variables`, once this process's devices are found to hold a part of each array of them, else refused
-    (a trainer's, left on another process's alone, which this one could take no part in moving)."""
+def _reachable(variables: Variables, *, pooled: bool) -> Variables:
+    """A participant needs a shard of each source. A server acting alone needs
+    its devices to cover each source, even if other ranks hold replicas."""
     for leaf in jax.tree.leaves(variables):
         for array, _ in _lying(leaf, np.shape(leaf)):
-            if isinstance(array, jax.Array) and not array.sharding.addressable_devices:
+            if not isinstance(array, jax.Array) or array.is_fully_addressable:
+                continue
+            if not array.sharding.addressable_devices:
                 raise ValueError("every process of a server takes part in its reload, and this one's devices "
                                  f"hold no part of a weight of {list(array.shape)} it is handed")
+            if not pooled:
+                local = jax.sharding.make_single_device_sharding(jax.local_devices()[0])
+                if not held_where_placed(array.sharding, array.shape, local, array.shape):
+                    raise ValueError(f"this server needs remote shards of a weight of {list(array.shape)}; "
+                                     "reload it with a complete local copy or serve over the source pool")
     return variables
 
 
@@ -199,7 +207,33 @@ def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Va
     return variables
 
 
-def _placed(new, old, borrowed: bool):
+def _local_copy(leaf, pooled: bool):
+    """One complete copy per participant when each server has its own local destination.
+    All ranks target the same mesh before choosing their own shard."""
+    if not isinstance(leaf, jax.Array) or leaf.is_fully_addressable:
+        return leaf
+    if leaf.is_fully_replicated:
+        return leaf.addressable_data(0)
+    if pooled:
+        devices = {}
+        for device in in_order(leaf.sharding):
+            devices.setdefault(device.process_index, device)
+        mesh = jax.sharding.Mesh(np.asarray(list(devices.values())), ("replica",))
+        target = NamedSharding(mesh, PartitionSpec(), memory_kind=leaf.sharding.memory_kind)
+        return moved(leaf, target, phase="replicating local server weights", present=True).addressable_data(0)
+    # A single server already has the complete grid of shards. Give its
+    # programs that grid alone so compilation cannot rendezvous with a peer.
+    lies = regions(leaf.sharding, leaf.shape)
+    owners = {lies[shard.device]: shard for shard in leaf.addressable_shards}
+    ordered = [owners[region] for region in sorted(owners)]
+    counts = tuple(len({region[axis] for region in owners}) for axis in range(leaf.ndim))
+    names = tuple(f"part_{axis}" for axis in range(leaf.ndim))
+    mesh = jax.sharding.Mesh(np.array([part.device for part in ordered]).reshape(counts), names)
+    local = NamedSharding(mesh, PartitionSpec(*names), memory_kind=leaf.sharding.memory_kind)
+    return jax.make_array_from_single_device_arrays(leaf.shape, local, [part.data for part in ordered])
+
+
+def _placed(new, old, borrowed: bool, *, pooled: bool):
     """Cast and take ownership in one write: a cast written straight into its placement (`_cast_into`) where
     the leaf lies on its devices (or on none it is committed to), else cast where it lies and moved across the
     device sets in the served dtype; a leaf of the served dtype copied there or, borrowed and placed so
@@ -208,9 +242,12 @@ def _placed(new, old, borrowed: bool):
     so that no one program reads them all (`read_by`), each comes to the served leaf's devices first
     (`_beside`), or to the host where that names none. A CPU placement may alias its host buffer."""
     target = old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None
+    independent = target is None or target.is_fully_addressable
     if isinstance(new, (Members, Stacked, StoredRow)):
         held: list[jax.Array | np.ndarray] = []
-        making, dtype = _formed(new, held), jnp.dtype(old.dtype)
+        making, dtype = _formed(new, held, pooled=pooled), jnp.dtype(old.dtype)
+        if independent:
+            held = [_local_copy(leaf, pooled) for leaf in held]
         arrays = [leaf for leaf in held if isinstance(leaf, jax.Array)]
         spread = len({read_by(leaf.sharding) for leaf in arrays if leaf.committed}) > 1
         if len(arrays) == len(held) and spread and target is not None:
@@ -220,18 +257,20 @@ def _placed(new, old, borrowed: bool):
             arrays = [_beside(leaf, leading[at], row, whole, dtype) for at, leaf in enumerate(arrays)]
         if len(arrays) < len(held) or (spread and target is None):
             made = _made_on_host(on_every_host(held, phase="reloaded weights"), making, dtype)
-            written = _placed(made, old, borrowed=True)
+            written = _placed(made, old, borrowed=True, pooled=pooled)
         elif making.shape != tuple(old.shape) or any(_apart(leaf, target) for leaf in arrays):
-            written = _placed(_cast_into(dtype, None, making)(*arrays), old, borrowed=True)
+            written = _placed(_cast_into(dtype, None, making)(*arrays), old, borrowed=True, pooled=pooled)
         else:
             written = _cast_into(dtype, target, making)(*arrays)
         # Waited for, so what one leaf was made of on its way is gone before the next one's is made.
         return jax.block_until_ready(written)
+    if independent:
+        new = _local_copy(new, pooled)
     if np.shape(new) != tuple(old.shape):
         # A host table at its own rows or another placement's, which the served one holds padded or cut
         # (`checked`), made on its placement in the served dtype, a shard at a time from wherever it lies,
         # the server's own (row 19475).
-        new, borrowed = padded_leaf(new, tuple(old.shape), target, old.dtype), True
+        new, borrowed = padded_leaf(new, tuple(old.shape), target, old.dtype, present=True), True
     if not isinstance(new, jax.Array):
         host = np.array(new, dtype=old.dtype, copy=None if borrowed else True)
         if target is None or target.is_fully_addressable:
@@ -243,7 +282,8 @@ def _placed(new, old, borrowed: bool):
         # Across device sets, or orders of one: the leaf moves in the served dtype, cast where it lies.
         assert isinstance(target, jax.sharding.Sharding), "a leaf lies apart from a placement it names"
         cast = new if new.dtype == old.dtype else new.astype(old.dtype)
-        return moved(cast, target, phase="reloaded weights", borrowed=borrowed or cast is not new)
+        return moved(cast, target, phase="reloaded weights", borrowed=borrowed or cast is not new,
+                     present=True)
     if new.dtype == old.dtype:
         return jax.device_put(new, target, may_alias=None if borrowed else False)
     return _cast_into(jnp.dtype(old.dtype), target)(new)
@@ -268,7 +308,7 @@ def _beside(leaf: jax.Array, leading: int, row: tuple[int, ...], target: jax.sha
             for axes, size, whole in zip(split, leaf.shape[leading:], row, strict=False))),
             memory_kind=target.memory_kind)
     cast = leaf if leaf.dtype == dtype else leaf.astype(dtype)
-    return moved(cast, target, phase="reloaded weights")
+    return moved(cast, target, phase="reloaded weights", present=True)
 
 
 class _Part(NamedTuple):
@@ -318,19 +358,24 @@ class _Making(NamedTuple):
 _ITSELF = _Making()
 
 
-def _formed(leaf, held: list[jax.Array | np.ndarray]) -> _Making:
+def _formed(leaf, held: list[jax.Array | np.ndarray], *, pooled: bool) -> _Making:
     """How a leaf not made yet is made, the arrays it is made of added to `held`: a packed leaf of its members
     side by side on the last axis (`Members`), a bank of its rows (`Stacked`), those that follow one another
     in another bank too (`StoredRow`) read as the run they are. A row of a bank alone is cut out here, so one
     program makes every layer's."""
     if isinstance(leaf, Members):
-        makings, offset, sides = [_formed(each, held) for each in leaf.leaves], 0, []
+        makings, offset, sides = [_formed(each, held, pooled=pooled) for each in leaf.leaves], 0, []
         for making in makings:
             sides += [part._replace(offset=offset) for part in making.parts]
             offset += making.shape[-1]
         return makings[0]._replace(shape=(*makings[0].shape[:-1], offset), parts=tuple(sides))
+    if isinstance(leaf, StoredRow):
+        # Only the row crosses the pool. A server on its own must index
+        # the local shard grid so compilation involves no other process.
+        bank = leaf.bank if pooled else _local_copy(leaf.bank, pooled)
+        leaf = leading_row(bank, leaf.index)
     if not isinstance(leaf, Stacked):
-        held.append(leading_row(leaf.bank, leaf.index) if isinstance(leaf, StoredRow) else leaf)
+        held.append(leaf)
         return _Making(tuple(np.shape(held[-1])), parts=(_Part(len(held) - 1, 0, (0, 1), 0),))
     parts: list[_Part] = []
     for at, row in enumerate(leaf.rows):
@@ -397,11 +442,13 @@ def _cast(*arrays: jax.Array, making: _Making, dtype: np.dtype) -> jax.Array:
     return _made(arrays, making, dtype)
 
 
-def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) -> Variables:
+def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
+             pooled: bool = False) -> Variables:
     """Place a packed tree after its original layers were checked (`checked`), each leaf cast as it is
-    written, once."""
+    written, once. `pooled` is the server's admission mode. Even a weight replicated on
+    each local device can require parts from every process."""
     leaves, structure = jax.tree.flatten(served)
-    return structure.unflatten([_placed(new, old, borrowed) for new, old in
+    return structure.unflatten([_placed(new, old, borrowed, pooled=pooled) for new, old in
                                 zip(jax.tree.leaves(incoming), leaves, strict=True)])
 
 

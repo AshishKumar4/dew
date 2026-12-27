@@ -322,10 +322,14 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         only held data. It reaches the trainer's state JIT as the
         initializer's argument, not as a captured constant.
         """
-        return self.actor.held_variables()
+        held = self.actor.held_variables()
+        return None if held is None else joined({"policy": held})
 
     def init(self, key: jax.Array, variables: Variables | None = None) -> Variables:
-        return joined({"policy": self.actor.init(key, variables), "critic": self._critic_drawn(key)})
+        # Bind the actor where the state stores it, so a held leaf and its result
+        # have the same path during both abstract and concrete placement.
+        held = None if variables is None else part(variables, "policy") or variables
+        return joined({"policy": self.actor.init(key, held), "critic": self._critic_drawn(key)})
 
     def fresh_variables(self, key: jax.Array, held: Variables | None) -> Variables:
         """The actor's fresh tree under `policy` beside the critic's under `critic`, as `init` joins them."""

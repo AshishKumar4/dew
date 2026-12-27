@@ -137,12 +137,14 @@ def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:
 def step_record(tree: Mapping[str, object], deltas: Mapping[str, list[str]], laid: _Laid,
                 control: dict | None, artifact: JSON, identity: str, *,
                 profile_deltas: Mapping[str, list[str]] | None = None,
-                delta_encoding: str | None = None) -> dict:
+                delta_encoding: str | None = None, full_tree: Mapping) -> dict:
     """Metadata shared by both tiers. The control snapshot belongs to this exact update. Record the
     writer's environment when the step carries a cursor, so data resume can explain a mismatch."""
+    from dew.checkpoints._packed import packed_fields
     from dew.data.plan import running_environment
 
     return {"deltas": dict(deltas), "control": copy.deepcopy(control or {}), "rung": laid.rung,
+            "packed": packed_fields(full_tree),
             "artifact": artifact, "training": laid.training, "boxed": boxed_record(laid.boxed),
             # Each host table's own rows, which its placement holds padded past (row 19475).
             **({"held": laid.staging.tables.record()}

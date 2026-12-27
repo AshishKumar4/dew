@@ -145,6 +145,14 @@ def test_every_named_site_computes_from_its_packed_kernel_inside_the_branch(meas
             expected = module.apply({"params": own}, x)
         np.testing.assert_array_equal(np.asarray(output), np.asarray(expected).reshape(output.shape))
     assert set(base) == set(seen)
+    if measured_on is None:
+        # Entire sites on the host, including the vocabulary projection,
+        # must reach the product before activation quantization.
+        tokens = ids()
+        pinned = tokens.sharding.with_memory_kind("pinned_host")
+        hosted = {**fp8.variables, QUANTIZATION: jax.device_put(fp8.variables[QUANTIZATION], pinned)}
+        scores = jax.jit(fp8.model.apply)
+        np.testing.assert_array_equal(scores(hosted, tokens), scores(fp8.variables, tokens))
 
 
 def fit(adapter, steps, directory=None, ema=None):

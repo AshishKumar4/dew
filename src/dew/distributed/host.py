@@ -7,6 +7,7 @@ cross-host device_put between different device sets (dispatch.py:488-516).
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 from collections import defaultdict
@@ -24,24 +25,13 @@ from jax.tree_util import KeyPath
 from dew.batch import FROZEN, PathFilter, Variables, freeze
 from dew.distributed.pages import evict
 from dew.distributed.placement import Layout, Placement
+from dew.mesh import LogicalAxes
 from dew.nn.kernels.options import program
 from dew.nn.programs import on_host
+from dew.nn.sharding import Suffix, boxed, current_boxes
 
 
 def companion_mesh(accelerator: Mesh, devices=None) -> Mesh:
-    """Replace each accelerator coordinate by its process-local CPU partner (`_companion`): admitted once a
-    process for an `accelerator` mesh over its own CPUs, its probe a collective every process runs, and the
-    same mesh after (row 10794: a streamed start probed it three to four times, pricing and placing)."""
-    return _admitted(accelerator) if devices is None else _companion(accelerator, devices)
-
-
-@functools.cache
-def _admitted(accelerator: Mesh) -> Mesh:
-    """The companion of `accelerator` over this process's CPUs, admitted once (`companion_mesh`)."""
-    return _companion(accelerator, None)
-
-
-def _companion(accelerator: Mesh, devices) -> Mesh:
     """Replace each accelerator coordinate by its process-local CPU partner.
 
     CPU cardinality is launch-time JAX configuration, never changed here.
@@ -77,16 +67,19 @@ def _companion(accelerator: Mesh, devices) -> Mesh:
         chosen = sorted(local, key=lambda d: d.id)[:len(held)]
         partners.update(zip(sorted(held, key=lambda d: d.id), chosen, strict=True))
     devices = np.asarray([partners[d] for d in accelerator.devices.flat], dtype=object)
-    mesh = Mesh(devices.reshape(accelerator.devices.shape), accelerator.axis_names,
+    return Mesh(devices.reshape(accelerator.devices.shape), accelerator.axis_names,
                 axis_types=accelerator.axis_types)
-    # Opening a CPU client alone does not prove its distributed collectives
-    # are available. Exercise one scalar per device before allocating state.
+
+
+@functools.cache
+def admit_companion(mesh: Mesh) -> None:
+    """Run one collective per distributed CPU mesh, when placing a real host-owned state."""
+    if not mesh.is_multi_process:
+        return
     placement = NamedSharding(mesh, P(tuple(mesh.axis_names)))
     probe = jax.make_array_from_callback(
-        (mesh.size,), placement, lambda _: np.ones((1,), np.int32))
+        (mesh.size,), placement, lambda _: np.ones((1,), np.int32), dtype=np.int32)
     try:
-        # Run now, whatever the caller traces (a trainer's state mesh first read inside its start's trace,
-        # row 9693: the probe's sum was a tracer, and `int` refused it).
         with on_host():
             total = program(jnp.sum)(probe)
         if int(total) != mesh.size:
@@ -95,7 +88,6 @@ def _companion(accelerator: Mesh, devices) -> Mesh:
         raise ValueError(
             "CPU transaction execution requires distributed CPU collectives; configure "
             "JAX_CPU_COLLECTIVES_IMPLEMENTATION=gloo (or MPI) before backend initialization") from error
-    return mesh
 
 
 type Leaf = jax.Array | np.ndarray | np.generic | HostSource
@@ -255,6 +247,8 @@ class HostPlacement:
     mesh: Mesh | None = None
     layout: Layout | None = None
     shardings: Variables | None = None
+    axes: Callable[[Variables], Mapping[Suffix, LogicalAxes]] | None = None
+    """Logical axes of the tree as placed, including a projection of its packed planes."""
 
     def projected(self, project: Callable[[Variables], Variables]) -> HostPlacement:
         """This placement of the tree `project` makes of the one it was resolved over (a run's model part,
@@ -306,8 +300,10 @@ class HostPlacement:
                     else leaf)
 
         shapes = jax.tree_util.tree_map_with_path(shaped, tree)
-        shardings = layout.shardings(mesh, shapes)
-        layout.check(shapes, shardings, mesh)
+        axes = self.axes(shapes) if self.axes is not None else None
+        with boxed({**current_boxes(), **axes}) if axes else contextlib.nullcontext():
+            shardings = layout.shardings(mesh, shapes)
+            layout.check(shapes, shardings, mesh)
         return shardings
 
 
@@ -366,11 +362,13 @@ class Held:
     read in `cast` where given (`astype`), the copy kept as it was."""
     shape: tuple[int, ...]
     shards: Mapping[tuple[slice, ...], np.ndarray]
+    stored: np.dtype
     cast: np.dtype | None = None
 
     @classmethod
     def of(cls, array: jax.Array) -> Held:
-        return cls(array.shape, {shard.index: np.asarray(shard.data) for shard in array.addressable_shards})
+        local = {shard.index: np.asarray(shard.data) for shard in array.addressable_shards}
+        return cls(array.shape, local, np.dtype(array.dtype))
 
     @property
     def ndim(self) -> int:
@@ -379,10 +377,6 @@ class Held:
     @property
     def dtype(self) -> np.dtype:
         return self.cast if self.cast is not None else self.stored
-
-    @property
-    def stored(self) -> np.dtype:
-        return next(iter(self.shards.values())).dtype
 
     def read(self, index: tuple[slice, ...] | None) -> np.ndarray:
         shard = self.shards[index or ()]
@@ -430,7 +424,8 @@ def put(value: np.ndarray | np.generic, target: Sharding) -> jax.Array:
     if target.is_fully_addressable:
         return jax.device_put(value, target)
     source = np.asarray(value)
-    return jax.make_array_from_callback(source.shape, target, lambda index: source[index])
+    return jax.make_array_from_callback(source.shape, target, lambda index: source[index],
+                                        dtype=jax.dtypes.canonicalize_dtype(source.dtype))
 
 
 def place_leaf(value, target: Sharding | Format) -> jax.Array:
@@ -452,12 +447,7 @@ def place_leaf(value, target: Sharding | Format) -> jax.Array:
         finally:
             if isinstance(value, HostSource):
                 value.release()
-    if isinstance(value, jax.Array) and isinstance(target, NamedSharding) and (
-            isinstance(value.sharding, NamedSharding) or jnp.issubdtype(value.dtype, jax.dtypes.prng_key)):
-        source = value.sharding
-        if isinstance(source, NamedSharding) and source.mesh == target.mesh and source.spec != target.spec:
-            # Same-mesh resharding changes indices; transfer preserves them between companion devices.
-            return jax.block_until_ready(jax.device_put(value, target))
+    if isinstance(value, jax.Array) and isinstance(target, NamedSharding):
         return transfer(value, target)
     if isinstance(value, HostSource):
         # make_array_from_callback would hold every addressable shard on
@@ -476,13 +466,34 @@ def place_leaf(value, target: Sharding | Format) -> jax.Array:
                     read, make_single_device_sharding(device, memory_kind=target.memory_kind)))
             del read
         value.release()
-        return jax.make_array_from_single_device_arrays(value.shape, target,
-                                                        [shards[device] for device in indices])
+        return jax.make_array_from_single_device_arrays(
+            value.shape, target, [shards[device] for device in indices],
+            dtype=jax.dtypes.canonicalize_dtype(value.dtype))
     source = np.asarray(value)
-    landed = jax.make_array_from_callback(source.shape, target, lambda index: source[index])
+    landed = put(source, target)
     jax.block_until_ready(landed)
     evict(source)
     return landed
+
+
+def transferred(value: jax.Array, target: NamedSharding, *, borrow: bool, phase: str) -> jax.Array:
+    """Move to the target, giving the caller independent buffers unless it permits sharing.
+    Carry typed keys by their data with a trailing axis for the words."""
+    if jax.process_count() == 1:
+        if borrow and value.sharding == target:
+            return value
+        return jax.device_put(value, target, may_alias=None if borrow else False)
+    from dew.distributed.regions import moved
+
+    if not jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
+        return moved(value, target, phase=phase, borrowed=borrow)
+    words = jax.random.key_data(value)
+    bits = P(*target.spec, *(None,) * (words.ndim - len(target.spec)))
+    placed = moved(words, NamedSharding(target.mesh, bits, memory_kind=target.memory_kind),
+                   phase=phase, borrowed=borrow)
+    if placed is words:
+        return value
+    return jax.random.wrap_key_data(placed, impl=jax.random.key_impl(value))
 
 
 def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding, *,
@@ -513,31 +524,6 @@ def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding, *,
             return put(np.asarray(value), target)
         if isinstance(value, Tracer):
             return jax.device_put(value, target, donate=donate)
-        if value.sharding == target:
-            return value
-        source = value.sharding
-        # A changed placement may otherwise borrow a subset of a replicated input's
-        # buffers. The owner of a consumed tree releases displaced arrays after transfer.
-        alias = False if donate else None
-        if not isinstance(source, NamedSharding):
-            if not value.is_fully_addressable:
-                raise ValueError(f"{jax.tree_util.keystr(path)} requires named global shard coordinates")
-            if not target.is_fully_addressable:
-                return jax.make_array_from_process_local_data(target, value, global_shape=value.shape)
-            return jax.device_put(value, target, may_alias=alias)
-        if value.is_fully_addressable and target.is_fully_addressable:
-            return jax.device_put(value, target, may_alias=alias)
-        # Onto other devices over several processes, by its parts: each process's shards made of the parts
-        # its devices hold, the rest sent device to device, whatever the two meshes (row 19766); a key array
-        # as its data, its bits a trailing axis.
-        from dew.distributed.regions import moved
-
-        phase = f"placing {jax.tree_util.keystr(path)}"
-        if not jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
-            return moved(value, target, phase=phase, borrowed=not donate)
-        words = jax.random.key_data(value)
-        bits = P(*target.spec, *(None,) * (words.ndim - len(target.spec)))
-        placed = moved(words, NamedSharding(target.mesh, bits, memory_kind=target.memory_kind),
-                       phase=phase, borrowed=not donate)
-        return jax.random.wrap_key_data(placed, impl=jax.random.key_impl(value))
+        return transferred(value, target, borrow=not donate or value.sharding == target,
+                           phase=f"placing {jax.tree_util.keystr(path)}")
     return jax.tree_util.tree_map_with_path(leaf, tree, placement)

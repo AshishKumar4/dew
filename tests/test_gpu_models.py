@@ -113,17 +113,17 @@ def test_the_models_run_their_gpu_kernels_as_a_users_process_does():
     ])
 
 
+def _gathered(axis: str) -> list[Cell]:
+    seeds = loop.EXCHANGE_SEEDS if axis == "expert" else None
+    run = functools.partial(loop.gathered_matrices_move_once, {axis: 2}, 2, seeds=seeds)
+    return [Cell(f"a gathered loop's experts over two GPUs on {axis}", on_two_gpus(run))]
+
+
 @pytest.mark.mesh(devices=2)
-def test_the_gpus_train_a_gathered_loops_experts_over_nccl():
-    """A gathered loop's experts over the GPUs' NCCL (`test_loop.gathered_matrices_move_once`): FSDP's narrow
-    gathers and their reduce-scatters, and an expert exchange's ragged all-to-all."""
-    run_cells([
-        Cell("a gathered loop's experts over FSDP on two GPUs",
-             on_two_gpus(functools.partial(loop.gathered_matrices_move_once, {"fsdp": 2}, 2))),
-        Cell("an expert exchange on two GPUs",
-             on_two_gpus(functools.partial(loop.gathered_matrices_move_once, {"expert": 2}, 2,
-                                           seeds=loop.EXCHANGE_SEEDS))),
-    ])
+@in_parts(("fsdp", "expert"), _gathered)
+def test_the_gpus_train_a_gathered_loops_experts_over_nccl(part):
+    """Run FSDP's gathers and reduce-scatters separately from the expert exchange's ragged all-to-all."""
+    run_cells(_gathered(part))
 
 
 @pytest.mark.mesh(devices=4)

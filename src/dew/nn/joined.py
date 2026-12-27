@@ -45,6 +45,7 @@ from dew.nn.dense import (
     intercepting,
     observed,
 )
+from dew.nn.host_memory import fetched
 from dew.nn.kernels.hooks import NO_HOOK
 from dew.nn.precision import biased, float32_dot_general
 from dew.nn.protocols import ProjectionGroup
@@ -96,6 +97,11 @@ class Leaves:
     kernels: tuple[jax.Array, ...]
     stored: tuple[jax.Array | None, ...]
     layers: tuple[Dense, ...]
+
+    def operands(self) -> tuple[tuple[jax.Array, ...], tuple[jax.Array | None, ...]]:
+        """Fetch selected parameters before any cast or join. Resident kernels keep
+        their identity so that a step's existing narrow copies still apply."""
+        return fetched((self.kernels, self.stored))
 
 
 def plain_denses(projections: Sequence[nn.Module]) -> TypeGuard[Sequence[Dense]]:
@@ -325,10 +331,11 @@ class Prepared:
 def prepared(x: jax.Array, projections: Sequence[Dense], leaves: Leaves) -> Prepared:
     """`projections`' operands over `x` (`Prepared`) from their held `leaves` (`_leaves`), each kernel and
     bias cast as its own call casts it (`dense._promoted`)."""
+    matrices, stored = leaves.operands()
     promoted = [_promoted(projection, x, kernel, bias)
-                for projection, kernel, bias in zip(projections, leaves.kernels, leaves.stored, strict=True)]
+                for projection, kernel, bias in zip(projections, matrices, stored, strict=True)]
     inputs, kernels, biases = (tuple(each) for each in zip(*promoted, strict=True))
-    return Prepared(inputs, kernels, biases, leaves.stored)
+    return Prepared(inputs, kernels, biases, stored)
 
 
 def _projection(projection: nn.Module, x: jax.Array):

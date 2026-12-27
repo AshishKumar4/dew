@@ -59,18 +59,18 @@ from dew.nn import derivatives, programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import bits, gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
-from dew.nn.kernels.generation import Choice
-from dew.nn.kernels.grouped_rows import gather_rows, rows_permuted
-from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
-from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
-from dew.nn.kernels.templates.gemm import locality, quantized
-from dew.nn.kernels.templates.gemm.hooks import (
+from dew.nn.kernels._gemm import locality, quantized
+from dew.nn.kernels._gemm.hooks import (
     ColumnLocal,
     StatedEpilogue,
     StatedPrologue,
     consumer_form,
     prologue_form,
 )
+from dew.nn.kernels.generation import Choice
+from dew.nn.kernels.grouped_rows import gather_rows, rows_permuted
+from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
+from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
 from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.residuals import offered_p

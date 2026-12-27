@@ -233,6 +233,37 @@ def test_a_climb_past_a_walk_whose_gathered_fold_missed_names_each_rung_it_asked
     assert seen == [([start], ["start"])], seen
 
 
+@pytest.mark.parametrize(("priced", "expected"), [("none", 4), ("remat", 4), ("all", 2)])
+def test_an_unpriced_finer_head_cannot_make_a_coarse_miss_refuse_the_batch(priced, expected):
+    """A tiled head has a product quote only at the split that was traced. Another
+    candidate fits with a row per microbatch despite the first schedule's forecast."""
+    from dew.training.memory import LiveProfile, LiveSet, MemoryMiss
+    from dew.training.planning import FitSearch
+
+    class Measured(FitSearch):
+        def fits_here(self, split):
+            key = self.rung()
+            if self.rung_now().tile and split >= expected:
+                self.fits_at[key] = (split, (key, None, None), None, None, None)
+                return True
+            self.misses[key, split] = MemoryMiss(split, 0, 100)
+            self.live[key, split] = LiveSet(0, 0, profile=LiveProfile(()))
+            return False
+
+        def quoted(self, start, places, profiles, candidates, begun):
+            # A tile frees 40 bytes at the whole batch, a remat 20 at any split.
+            return {}, {(at, i): (40 if place.tile else 20, 1, 100)
+                        for at, place in enumerate(places) if place.options == start.options
+                        for i in range(len(candidates))
+                        if not i or priced == "all" or (priced == "remat" and not place.tile)}
+
+    trainer = lm()
+    search = Measured(lambda *args: pytest.fail("compilation reads the measured amounts"), lambda _: None,
+                      trainer.objective, trainer.device_mesh, xla_defaults=False, narrow=False,
+                      ns_group=None, base=None, resumed=None)
+    assert search.searched([1, 2, 4], 0) == expected
+
+
 def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_missed():
     """A coarser miss must leave the chosen four-way split and its saved residual installed."""
     from dew.nn.residuals import Residual

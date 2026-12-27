@@ -70,7 +70,6 @@ from dew.nn.sharding import (
 )
 
 
-@whole_first
 def _blockwise_projection_call(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
                                interpret_on_cpu: bool = False, dense: bool = False) -> jax.Array:
     return _blockwise_projection(x, w, group_blocks, jnp.dtype(out_dtype), interpret_on_cpu, dense)
@@ -376,9 +375,8 @@ def _recipe_projection(rows: jax.Array | MxFp8, matrix: jax.Array, group_sizes: 
         # A dense projection's rows its one group's, laid in whole blocks as `recipe_chain` lays them, one
         # block at least (an empty call's): the product at its own rows, its padding dropped.
         laid = _padded_rows(rows)
-        dense_projection = taken.dense_projection or taken.projection
-        product = dense_projection(laid, matrix, jnp.asarray([_row_count(laid) // edge], jnp.int32),
-                                   out_dtype=summed_dtype, **scaled, **rounding)[:count]
+        product = taken.projection(laid, matrix, jnp.asarray([_row_count(laid) // edge], jnp.int32),
+                                   out_dtype=summed_dtype, dense=True, **scaled, **rounding)[:count]
         return (product if bias is None else product + bias[0].astype(jnp.float32)).astype(out_dtype)
     layout = _group_layout(count, group_sizes, groups)
     # The matrix as held, grouped inside the recipe's derivative (`as_groups`, row 14192).
@@ -670,7 +668,7 @@ def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_bloc
     Blackwell's block-scaled tensor cores where the recipe's own selector takes them there (`BLOCKWISE_MX`,
     its choice and route the recipe's; the operands restated `as_mx`), else the blockwise product's own
     route (`blockwise_fp8_product`: Rime's step-scaled GEMM, else XLA's)."""
-    from dew.nn.kernels.templates.gemm import quantized
+    from dew.nn.kernels._gemm import quantized
 
     dtypes = () if epilogue is None else (out_dtype, jnp.uint8, jnp.float32)
     forms = None if epilogue is None else (None, *quantized.rows_forms("blockwise_fp8"))
@@ -974,7 +972,7 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     # Form the activation's derivative at the rounded projections. A
     # shared FP32 gate slope would otherwise live across both down dots.
     # The grouped chain keeps the two outputs in its joined layout.
-    from dew.nn.kernels.templates.gemm import pulled
+    from dew.nn.kernels._gemm import pulled
 
     gradients = pulled.launched(activation, out_dtype, d_activated, products[0], products[1:], None,
                                 packed=together) if len(products) > 1 else None
@@ -1057,7 +1055,6 @@ def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live:
                          stated_row_axes())
 
 
-@whole_first
 def _mxfp8_projection_call(x: jax.Array | MxFp8, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
                            interpret_on_cpu: bool = False, rounded_to: DTypeLike | None = None,
                            dense: bool = False) -> jax.Array:
@@ -1364,8 +1361,8 @@ class _GradientPlan(NamedTuple):
 def _gradient_planned(x, w, group_blocks, cotangent, *, scales=(), order=_UNSLICED, spans=None,
                       banks=1) -> _GradientPlan:
     """`_matrix_gradient`'s plan of its call, decided once from its operands' shapes."""
-    from dew.nn.kernels.templates.gemm import quantized
-    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+    from dew.nn.kernels._gemm import quantized
+    from dew.nn.kernels._gemm.hooks import ColumnLocal
 
     op, code = (NVFP4_BLOCK_OP, jnp.float4_e2m1fn) if scales else (MXFP8, jnp.float8_e4m3fn)
     one = _one_group_tokens(x, group_blocks)
@@ -1502,7 +1499,7 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
     selected route. NVFP4 uses the delayed scales, MXFP8 the block scales alone. With `held` (MXFP8's),
     the codes its backward reads where its forward holds them (`_held_rows`), each matrix's beside the
     product coding it."""
-    from dew.nn.kernels.templates.gemm import quantized
+    from dew.nn.kernels._gemm import quantized
 
     dense = not grouped
     if grouped or kept:
@@ -1569,7 +1566,6 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
                        codes=_chain_codes(columns, [*(width for _, width in firsts), up_width, down_width]))
 
 
-@whole_first
 def _nvfp4_projection_call(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
                            tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None,
                            spans: tuple[int, ...] | None = None, interpret_on_cpu: bool = False,
@@ -1642,14 +1638,13 @@ def _finite_largest(values: jax.Array) -> jax.Array:
 
 class Recipe(NamedTuple):
     """A low-precision recipe's projection (`recipe_projection`): `projection(x, w, group_blocks, out_dtype=)`
-    over whole 128-row blocks, the width `block` its operands' scales cover along each product's
-    contraction (each of a projection's depth and width), the `choice` its products' routes report, and
-    `dense_projection` where the caller proves every row belongs to one group."""
+    over whole 128-row blocks (accepting `dense=True` where the caller proves every row belongs to one
+    group), the width `block` its operands' scales cover along each product's contraction (each of a
+    projection's depth and width), and the `choice` its products' routes report."""
 
     projection: Callable
     block: int
     choice: generation.Choice
-    dense_projection: Callable | None = None
 
     @property
     def tensor_scaled(self) -> bool:
@@ -1657,15 +1652,11 @@ class Recipe(NamedTuple):
 
 
 RECIPES = {
-    "blockwise_fp8": Recipe(blockwise_fp8_projection, SCALE_DEPTH, generation.Choice.BLOCKWISE_FP8,
-                            functools.partial(_blockwise_projection_call, dense=True)),
-    "mxfp8": Recipe(mxfp8_projection, MX_BLOCKS.depth, generation.Choice.MXFP8,
-                    functools.partial(_mxfp8_projection_call, dense=True)),
-    "nvfp4": Recipe(nvfp4_projection, NVFP4_BLOCKS.depth, generation.Choice.NVFP4_BLOCK,
-                    functools.partial(_nvfp4_projection_call, dense=True)),
-    "nvfp4_sliced": Recipe(functools.partial(nvfp4_projection, sliced=True),
-                           NVFP4_BLOCKS.depth, generation.Choice.NVFP4_BLOCK,
-                           functools.partial(_nvfp4_projection_call, sliced=True, dense=True)),
+    "blockwise_fp8": Recipe(_blockwise_projection_call, SCALE_DEPTH, generation.Choice.BLOCKWISE_FP8),
+    "mxfp8": Recipe(_mxfp8_projection_call, MX_BLOCKS.depth, generation.Choice.MXFP8),
+    "nvfp4": Recipe(_nvfp4_projection_call, NVFP4_BLOCKS.depth, generation.Choice.NVFP4_BLOCK),
+    "nvfp4_sliced": Recipe(functools.partial(_nvfp4_projection_call, sliced=True),
+                           NVFP4_BLOCKS.depth, generation.Choice.NVFP4_BLOCK),
 }
 """The low-precision recipes a run's projections train in (`dew.nn.numerics.LowPrecision.recipe`), by name:
 the one declaration of them, each product's sums fp32 and its gradients the recipe's own products of
@@ -1774,7 +1765,7 @@ _nvfp4_projection = bind(
 def _rows_hook(recipe: str, activation, out_dtype, gated: tuple) -> Hook:
     """A `recipe` chain's up epilogue (`_CHAINS`): its activation of the gate's rounded products (`gated`, its
     side tiles) and its own, quantized as the down projection's rows (`quantized.QuantizedRows`)."""
-    from dew.nn.kernels.templates.gemm import quantized
+    from dew.nn.kernels._gemm import quantized
 
     return Hook(quantized.QuantizedRows(activation, out_dtype, recipe),
                 tuple(Side(gate, ('rows', 'columns')) for gate in gated))
@@ -1967,8 +1958,8 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
     """The checkpointed rows and their sum of squares where that store wins.
     Else None leaves the caller its ordinary product and norm."""
     from dew.nn.kernels import fused_gemm, gemm_route
+    from dew.nn.kernels._gemm.hooks import StatedEpilogue
     from dew.nn.kernels.options import DECISIONS_HELD, choice_context
-    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue
     from dew.nn.norms import Squared
 
     dtype, finish = jnp.dtype(rows.dtype), epilogue.fn

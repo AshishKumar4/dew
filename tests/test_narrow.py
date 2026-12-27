@@ -600,6 +600,7 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
     the master; and none at all in a window of more than one microbatch, under a loss scale, or in a window
     committed apart."""
     from dew.nn.protocols import NARROW_READ
+    from dew.nn.sharding import narrowly
     from dew.training.narrow import at_copies, program_reads
 
     def read(weight):
@@ -626,12 +627,15 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
         mixed = x @ read(params["mixed"]) + x @ params["mixed"].astype(jnp.bfloat16)
         # Returned by a call its caller reads on.
         passed = x @ read(handed(params["passed"]))
+        # This single cast serves the forward alone. The transpose
+        # still moves the cotangent in the original dtype.
+        moved = narrowly(jnp.transpose, params["moved"], jnp.bfloat16, copied=True)
         return jnp.sum(x @ read(params["once"]) + tied + stacked + looped + repeated + branch + mixed
-                       + passed)
+                       + passed) + jnp.sum(moved)
 
     square = jax.ShapeDtypeStruct((8, 8), jnp.float32)
     stack = jax.ShapeDtypeStruct((2, 8, 8), jnp.float32)
-    variables = {"params": {"once": square, "tied": square, "stack": stack, "looped": square,
+    variables = {"params": {"once": square, "tied": square, "stack": stack, "looped": square, "moved": square,
                             "repeated": square, "branch": square, "mixed": square, "passed": square}}
     traced = jax.make_jaxpr(loss)(variables, jax.ShapeDtypeStruct((4, 8), jnp.bfloat16))
     reads = program_reads(traced, variables, ("params",))

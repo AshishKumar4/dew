@@ -1,7 +1,6 @@
 """Dew: what kind of call a grouped product is (`Kind`: what it makes, `Made`), which the grouped selector
-reads (`grouped_matmul.GroupedCase.kind`), the receipts behind the cells other products' selectors declare
-(the adapted shift's, `ADAPTED_SHIFT_XLA_RECEIPTS`), each as Dew's records name it, and the rows a matrix of
-a decode-sized NVFP4 call multiplies (`NVFP4_DECODE_ROWS`)."""
+reads (`grouped_matmul.GroupedCase.kind`), and the receipts behind the cells other products' selectors declare
+(the adapted shift's, `ADAPTED_SHIFT_XLA_RECEIPTS`), each as Dew's records name it."""
 
 import enum
 from typing import NamedTuple
@@ -46,8 +45,3 @@ def adapted_shift_prefers_xla(generation_name: str) -> bool:
     """Whether a measured receipt records XLA departure formation ahead of the fused adapted-shift epilogue
     on `generation_name`."""
     return any(gen == generation_name for gen, _ in ADAPTED_SHIFT_XLA_RECEIPTS)
-
-
-NVFP4_DECODE_ROWS = 64
-"""The most rows each matrix of a decode-sized NVFP4 call multiplies (`gemm.PackedCase.decode_sized`): its
-packed bytes, read once by Rime's GEMM, its time, where its matrix decoded whole is written and read again."""

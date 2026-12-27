@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
@@ -86,11 +87,16 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
             model = base
         else:
             _refuse_another(model, base, entry[0], read[0][0])
-        leaves, shape = jax.tree.flatten(tree)
+        leaves, shape = jax.tree.flatten(tree, is_leaf=_encoded)
         del tree
         if structure is None:
-            structure, firsts = shape, [getattr(leaf, "sharding", None) for leaf in leaves]
-            means = [_held(leaf, sharding) for leaf, sharding in zip(leaves, firsts, strict=True)]
+            structure = shape
+            for index, leaf in enumerate(leaves):
+                value = _value(leaf)
+                firsts.append(getattr(value, "sharding", None))
+                means.append(_held(value, firsts[-1]))
+                leaves[index] = None
+                del value
             del leaves
             read.append(entry)
             continue
@@ -103,10 +109,11 @@ def averaged_pinned(runs: Sequence[SavedRun], *, ema: bool | None = None, mesh=N
         # shards refuse the run reports it where every process agrees on the run, so none of them reads
         # the next one alone.
         for index, placement in enumerate(firsts):
-            leaf = leaves[index]
+            leaf = _value(leaves[index])
             if placement is not None and not (isinstance(leaf, jax.Array) and leaf.sharding == placement):
-                leaves[index] = jax.device_put(leaf, placement)
-        refused = agreed(f"averaging {entry[0]}", functools.partial(_taken_in, means, leaves, firsts, count,
+                leaf = jax.device_put(leaf, placement)
+            leaves[index] = _held(leaf, placement)
+        refused = agreed(f"averaging {entry[0]}", functools.partial(_taken_in, means, leaves, count,
                                                                     entry[0], read[0][0]))
         # A refusal one process's shards found, every process's: each raises it alike (`NotOneModel`), as a
         # refusal read off the records is raised, where `agreed` would give its peers another error.
@@ -139,16 +146,59 @@ def _refuse_another(model: ModelConfig, base: ModelConfig, directory: str, first
                           f"are not one model's to average: {'; '.join(differing)}")
 
 
-def _taken_in(means: list, leaves: list, firsts: list, count: int, directory: str, first: str) -> str | None:
+def _taken_in(means: list, leaves: list, count: int, directory: str, first: str) -> str | None:
     """`means` with the `count`th run's `leaves` taken in (`_mean_of`), each let go in turn, so the run's
     tree leaves as the mean takes it; the refusal its shards found (`NotOneModel`'s words), else None."""
     for index, leaf in enumerate(leaves):
         try:
-            means[index] = _mean_of(means[index], _held(leaf, firsts[index]), count, directory, first)
+            means[index] = _mean_of(means[index], leaf, count, directory, first)
         except NotOneModel as refusal:
             return str(refusal)
         leaves[index] = None
     return None
+
+
+def _encoded(leaf) -> bool:
+    from dew.nn.kernels.formats import PACKED_FORMATS, CodedRows
+
+    return isinstance(leaf, (*PACKED_FORMATS, CodedRows))
+
+
+def _decode(matrix):
+    from dew.nn.host_memory import fetched, on_host
+    from dew.nn.kernels.formats import CodedRows, NvFp4
+    from dew.quantization import packed_values
+
+    if on_host(matrix):
+        matrix = fetched(matrix)
+    if isinstance(matrix, CodedRows):
+        return matrix.decoded()
+    if isinstance(matrix, NvFp4):
+        return packed_values(matrix)
+    return matrix.admitted().decoded(jnp.float32)
+
+
+def _value(leaf):
+    """Decode one global bank where its planes lie. Only this process's resulting
+    shards go to the host. The next bank can reuse its device storage."""
+    if not _encoded(leaf):
+        return leaf
+    from dew.mesh import mesh_axes, spec_partitions, with_partitions
+    from dew.nn.kernels.formats import CodedRows
+    from dew.nn.kernels.options import program
+
+    # A lookup stores its own rows, a matrix its output columns first.
+    # Only a padded bank's original depth can lose a physical partition.
+    lookup = isinstance(leaf, CodedRows)
+    main = leaf.codes if lookup else leaf.placement_leaf
+    target = getattr(main, "sharding", None)
+    if not lookup and isinstance(target, jax.sharding.NamedSharding):
+        *leading, columns, depth = spec_partitions(target.spec, main.ndim)
+        if leaf.shape[-2] % math.prod(target.mesh.shape[name] for name in mesh_axes(depth)):
+            depth = None
+        spec = with_partitions(target.spec, (*leading, depth, columns))
+        target = jax.sharding.NamedSharding(target.mesh, spec, memory_kind=target.memory_kind)
+    return program(_decode, out_shardings=target)(leaf)
 
 
 def _held(leaf, sharding):
@@ -160,15 +210,17 @@ def _held(leaf, sharding):
     if sharding is None:
         return _on_host(leaf)
     held = Held.of(leaf)
-    return Held(held.shape, {index: _on_host(block) for index, block in held.shards.items()})
+    shards = {index: _on_host(block) for index, block in held.shards.items()}
+    return dataclasses.replace(held, shards=shards, stored=_mean_dtype(held.stored))
 
 
 def _mean_of(mean, taken, count: int, directory: str, first: str):
     """The running mean `mean` with the `count`th run's `taken` (`_held`'s), block by block (`_taken`)."""
     if isinstance(mean, np.ndarray):
         return _taken(mean, taken, count, directory, first)
-    return type(mean)(mean.shape, {index: _taken(block, taken.shards[index], count, directory, first)
-                                   for index, block in mean.shards.items()})
+    shards = {index: _taken(block, taken.shards[index], count, directory, first)
+              for index, block in mean.shards.items()}
+    return dataclasses.replace(mean, shards=shards)
 
 
 def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
@@ -180,15 +232,23 @@ def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
     from dew.batch import part, thaw
     from dew.inference.tasks import saved_model
     from dew.lora import Adapter, AdapterRecord, recorded_adapter
+    from dew.nn.kernels.formats import PACKED_FORMATS, CodedRows
     from dew.objectives.base import joined
+    from dew.quantization import _decoded_matrices, decoded_frozen_fp8, decoded_stored
 
     directory, pinned, objective = run.directory, run.step, run.objective
     config = saved_model(run.record, None)
     tree = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=jnp.float32)
     adapter = recorded_adapter(config.wrappers)
+    # Match runs by the effective parameter, not its physical representation.
+    # Keep banks intact until the mean consumes each one. An adapter, however,
+    # adds its delta to the decoded kernel before that kernel enters the mean.
+    tree = _decoded_matrices(tree, (*PACKED_FORMATS, CodedRows), lambda _, bank: bank)
+    tree = decoded_stored(decoded_frozen_fp8(tree))
     if adapter is not None:
         name = objective._recorded_part
         own = tree if name is None else part(tree, name)
+        own = jax.tree.map(_value, own, is_leaf=_encoded)
         merged = Adapter.recorded(config.build(), own, adapter).merge(own)
         if name is None:
             tree = merged
@@ -200,14 +260,16 @@ def _effective_weights(run: SavedRun, ema: bool | None, mesh, layout
     return thaw(tree), base, (directory, pinned, run.averaged(ema))
 
 
+def _mean_dtype(dtype: np.dtype) -> np.dtype:
+    """Accumulate real and imaginary components in fp32 even on a rank with no shards."""
+    if jnp.issubdtype(dtype, jnp.complexfloating):
+        return np.dtype(np.complex64)
+    return np.dtype(np.float32) if jnp.issubdtype(dtype, jnp.inexact) else dtype
+
+
 def _on_host(leaf) -> np.ndarray:
-    """`leaf` on the host, a floating one in fp32, bf16 and the float8 types among them, which
-    NumPy's own type hierarchy does not count as floating, and a complex one in complex64, both of its
-    components fp32."""
     value = np.asarray(leaf)
-    if jnp.issubdtype(value.dtype, jnp.complexfloating):
-        return value.astype(np.complex64)
-    return value.astype(np.float32) if jnp.issubdtype(value.dtype, jnp.inexact) else value
+    return value.astype(_mean_dtype(value.dtype), copy=False)
 
 
 def _taken(held: np.ndarray, leaf: np.ndarray, count: int, directory: str, first: str) -> np.ndarray:

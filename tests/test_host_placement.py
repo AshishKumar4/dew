@@ -799,11 +799,30 @@ def test_a_host_table_its_devices_do_not_divide_is_held_split_and_restored_onto_
     # A direct handoff has no checkpoint metadata. Execute the next update, so Flax reads
     # the supplied table against the four-device layout as well as the draw.
     snapshot = jax.device_get(hosted)
+    unruled_input = jax.tree.map(lambda leaf: leaf.copy() if isinstance(leaf, jax.Array) else leaf, snapshot)
     continued = fit_three_steps(objective, layout, devices=4, rows=40, state=hosted)
     assert int(continued.step) == 6
     held_split(continued.variables, table, 168, own)
     restored = fit_three_steps(objective, layout, devices=4, rows=40, state=snapshot)
     assert identical(restored.variables, continued.variables)
+    unruled = fit_three_steps(objective, dataclasses.replace(layout, rules=()), devices=4, rows=40,
+                               state=unruled_input)
+    held_split(unruled.variables, table, 168, own)
+    assert int(unruled.updates) == int(continued.updates)
+
+
+@pytest.mark.mesh(devices=5)
+def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_elsewhere(tmp_path):
+    from flax.traverse_util import flatten_dict
+
+    objective, layout, table = frozen_engram_run()
+    checkpoints = Checkpoints(str(tmp_path / "frozen"))
+    train = functools.partial(fit_three_steps, objective, layout, checkpoints, rows=40, checkpoint_every=3)
+    first = train(devices=4)
+    second = train(devices=5, steps=6, resume="require")
+    restored, _ = checkpoints.restore(second, 6)
+    held_split(restored.variables, table, 170, np.asarray(flatten_dict(first.variables)[table]))
+    assert identical(restored.variables, second.variables)
 
 
 def test_a_prefix_stores_name_of_a_host_table_is_that_of_its_own_rows_however_many_devices_pad_it():
@@ -941,7 +960,8 @@ def test_a_host_table_two_processes_hold_parts_of_is_padded_with_every_row_it_ho
 
     reports = run_pool("padded", tmp_path / "pool", 2, devices=5, timeout=300,
                        script=Path(__file__).with_name("held_rows_worker.py"))
-    assert reports == [{"across": True, "within": True, "fit": True}, {"across": True, "fit": True}], reports
+    both = dict.fromkeys(("across", "fit", "loaded", "local", "submesh", "reload"), True)
+    assert reports == [{**both, "within": True, "alone": True}, both], reports
 
 
 def trained_engram_run():
@@ -975,6 +995,9 @@ def test_a_grouped_host_table_meets_and_moves_its_vocabulary_beside_the_replica_
                             diloco=DiLoCo(every=1))
     checkpoints = Checkpoints(str(tmp_path / "groups"))
     first = run(devices=5, checkpoints=checkpoints, checkpoint_every=3)
+    same, _ = checkpoints.restore(first, 3)
+    assert identical(same.variables, first.variables)
+    assert identical(same.inner.variables, first.inner.variables)
     snapshots = run(devices=4, checkpoints=checkpoints, resume="require")
     continued = run(devices=4, state=first, checkpoints=checkpoints, checkpoint_every=3)
     assert int(continued.step) == 6
@@ -1052,10 +1075,11 @@ def test_a_vocabulary_keeps_its_logical_optimizer_axes_and_declared_extent(tmp_p
 
     model = models.build("causal_transformer", vocab_size=vocab, emb_features=width, num_heads=heads,
                          mlp_features=256, num_layers=1, max_seq_len=8, tie_embeddings=False,
-                         padding_idx=0)
+                         padding_idx=0, head_bias=vocab == 129)
     objective = LMObjective(model, 7, ema_decay=None)
     checkpoints = Checkpoints(str(tmp_path / "factored"))
-    layout = (dataclasses.replace(DEVICE, host_parameters=("params/embed_tokens/embedding",))
+    names = ("params/embed_tokens/embedding",) + (("params/head_bias",) if vocab == 129 else ())
+    layout = (dataclasses.replace(DEVICE, host_parameters=names)
               if vocab % 4 else DEVICE)
     state = fit_three_steps(objective, layout, checkpoints, devices=4, optimizer=optax.adafactor(1e-3))
     assert int(state.updates) == 3
@@ -1067,10 +1091,14 @@ def test_a_vocabulary_keeps_its_logical_optimizer_axes_and_declared_extent(tmp_p
         from dew.mesh import DEFAULT_RULES
 
         assert sorted(x.shape for x in slots if x.size > 1) == [(129,), (130,)]
+        bias = state.variables["params"]["head_bias"]
+        assert bias.shape == (vocab,) and bias.sharding.memory_kind == "pinned_host"
+
+        lookup = model.clone(head_bias=False)
 
         def read(weights, tokens):
             variables = {"params": {"embed_tokens": {"embedding": weights}}}
-            rows = model.apply(variables, tokens, method=model.token_embeddings)
+            rows = lookup.apply(variables, tokens, method=lookup.token_embeddings)
             return jnp.sum(rows), rows
 
         with jax.set_mesh(table.sharding.mesh), nn.logical_axis_rules(DEFAULT_RULES), objective.boxes():
@@ -1078,7 +1106,7 @@ def test_a_vocabulary_keeps_its_logical_optimizer_axes_and_declared_extent(tmp_p
             (_, looked), gradient = jax.jit(jax.value_and_grad(read, has_aux=True))(table, ids)
             # A byte indexes every data token. The vocabulary and its padded size
             # are both larger than the byte's range.
-            byte_model = model.clone(vocab_size=257)
+            byte_model = lookup.clone(vocab_size=257)
             values = np.arange(260 * width, dtype=np.float32).reshape(260, width)
             held = jax.device_put(values, table.sharding)
             tokens = jnp.asarray([[0, 1, 255]], jnp.uint8)
@@ -1241,6 +1269,7 @@ def test_a_host_tables_update_compiles_for_a_gpu_leaving_the_table_and_its_momen
     assert stats.argument_size_in_bytes + stats.output_size_in_bytes < held // 10, stats
 
 
+@pytest.mark.mesh
 @pytest.mark.parametrize("coded", [False, True], ids=["float", "coded"])
 def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_device(coded):
     """A LoRA run over a decoder whose n-gram table its frozen base holds, or holds as its rows' codes
@@ -1260,13 +1289,177 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
             else adapter.variables)
     objective = LMObjective(adapter.model, 7, variables=held, ema_decay=None)
     table = (QUANTIZATION if coded else FROZEN, *tables[0])
-    resident = fit_three_steps(objective, DEVICE)
-    hosted = fit_three_steps(objective, dataclasses.replace(DEVICE, host_parameters=("/".join(table),)))
+    resident = fit_three_steps(objective, DEVICE, devices=5)
+    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
+    hosted = fit_three_steps(objective, layout, devices=5)
     assert identical(hosted.variables["params"], resident.variables["params"])
     kinds = {tuple(jax.tree_util.keystr((key,), simple=True) for key in path): leaf.sharding.memory_kind
              for path, leaf in jax.tree_util.tree_leaves_with_path(hosted.variables)}
     pinned = {path for path, kind in kinds.items() if kind == "pinned_host"}
     assert pinned and {path[:len(table)] for path in pinned} == {table}, kinds
+    if coded:
+        from flax.traverse_util import flatten_dict
+
+        from dew.interop.drawn import held_tables
+
+        codes = flatten_dict(held)[table]
+        trimmed = flatten_dict(held_tables(model, hosted.variables).trimmed(hosted.variables))[table]
+        for plane in ("codes", "scales"):
+            held_split({plane: getattr(flatten_dict(hosted.variables)[table], plane)}, (plane,), 170,
+                       np.asarray(getattr(codes, plane)))
+            np.testing.assert_array_equal(getattr(trimmed, plane), getattr(codes, plane))
+
+
+@pytest.mark.mesh(devices=5)
+@pytest.mark.parametrize("frozen", [False, True])
+def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen):
+    from dew.batch import FROZEN, freeze
+    from dew.objectives.lm import LMObjective
+
+    model = models.build("causal_transformer", vocab_size=129, emb_features=16, num_heads=2,
+                         mlp_features=32, num_layers=1, max_seq_len=8)
+    variables = nn.unbox(model.init(jax.random.key(2), jnp.zeros((1, 2), jnp.int32)))
+    if frozen:
+        variables = freeze(variables, lambda path: "embed_tokens" not in path)
+    table = (FROZEN if frozen else "params", "embed_tokens", "embedding")
+    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),), stage_local=False)
+
+    def placed(tree, count):
+        mesh = MeshSpec(fsdp=count).build(jax.devices()[:count])
+        objective = LMObjective(model, 7, variables=tree, ema_decay=None)
+        return Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
+                       advanced=TrainerAdvanced(layout=layout)).place()[0].variables
+
+    def value(tree):
+        return tree[table[0]]["embed_tokens"]["embedding"]
+
+    donor = placed(variables, 4)
+    held_split(placed(donor, 5), table, 130, np.asarray(value(variables)))
+    bad = jax.tree.map(lambda x: np.array(x, copy=True), donor)
+    value(bad)[-1] = 1
+    with pytest.raises(ValueError):
+        placed(bad, 5)
+
+
+@pytest.mark.mesh(devices=5)
+@pytest.mark.parametrize("plane", ["codes", "scales", None])
+def test_coded_planes_move_together_from_a_padded_donor_into_a_fresh_run(plane):
+    from dew.inference.serving_moves import on_mesh
+    from dew.interop.drawn import held_tables
+    from dew.mesh import DEFAULT_RULES
+    from dew.objectives.lm import LMObjective
+    from dew.quantization import coded_tables
+
+    model = models.build("causal_transformer", vocab_size=129, emb_features=20, num_heads=2,
+                         mlp_features=40, num_layers=1, max_seq_len=8)
+    ids = jnp.asarray([[0, 5, 128]], jnp.int32)
+    weights = coded_tables(nn.unbox(model.init(jax.random.key(5), ids)), sites=("embed_tokens",))
+    name = "quantization/embed_tokens/embedding"
+    layout = dataclasses.replace(DEVICE, host_parameters=(name if plane is None else f"{name}/{plane}",),
+                                 stage_local=False)
+    meshes = [MeshSpec(fsdp=n).build(jax.devices()[:n]) for n in (4, 5)]
+
+    def placed(tree, mesh, destination=layout):
+        task = LMObjective(model, 7, variables=tree, ema_decay=None)
+        trainer = Trainer(task, optax.sgd(0.01), key=3, mesh=mesh,
+                          advanced=TrainerAdvanced(layout=destination))
+        return trainer.place()[0].variables
+
+    def table(tree):
+        return tree["quantization"]["embed_tokens"]["embedding"]
+
+    def read(tree, mesh, rows):
+        for part in ("codes", "scales"):
+            value = getattr(table(tree), part)
+            assert (value.sharding.memory_kind == "pinned_host") == (plane in (None, part))
+            assert value.shape[0] == rows
+            np.testing.assert_array_equal(np.asarray(value)[:129], getattr(table(weights), part))
+            assert not np.asarray(value)[129:].any()
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            looked = jax.jit(lambda x: model.apply(x, ids, method=model.token_embeddings))(tree)
+        np.testing.assert_array_equal(looked, np.asarray(table(weights).decoded())[np.asarray(ids)])
+
+    donor = placed(weights, meshes[0])
+    read(donor, meshes[0], 132)
+    read(placed(donor, meshes[1]), meshes[1], 130)
+    read(on_mesh(donor, meshes[1], held_tables(model, donor)), meshes[1], 130)
+    bad = jax.tree.map(lambda x: np.array(x, copy=True), donor)
+    table(bad).scales[-1] = 1
+    with pytest.raises(ValueError):
+        placed(bad, meshes[1])
+    if plane is None:
+        from dew.objectives import DistillationObjective
+
+        plain = table(placed(donor, meshes[1], DEVICE))
+        np.testing.assert_array_equal(plain.decoded(), table(weights).decoded())
+        with pytest.raises(ValueError):
+            placed(bad, meshes[1], DEVICE)
+        task = DistillationObjective(LMObjective(model, 7), LMObjective(model, 7, variables=donor))
+        nested = dataclasses.replace(layout, host_parameters=(f"teacher/{name}",))
+        trainer = Trainer(task, optax.sgd(0.01), key=3, mesh=meshes[1],
+                          advanced=TrainerAdvanced(layout=nested))
+        read(trainer.place()[0].variables["teacher"], meshes[1], 130)
+
+
+@pytest.mark.mesh
+def test_a_loaded_ppo_policy_places_the_actor_table_before_its_critic_is_drawn():
+    from flax.traverse_util import flatten_dict
+
+    from dew.objectives.rl import PPOObjective, ValueHead
+    from dew.training.distributed import held_shapes, trainer_scope
+
+    model, variables, _, tables = looked_up_model("engram")
+    policy = PPOObjective(model, 7, critic=ValueHead(model), variables=variables)
+    table = ("params", "policy", *tables[0])
+    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
+    mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+    trainer = Trainer(policy, optax.sgd(0.1), key=3, mesh=mesh, advanced=TrainerAdvanced(layout=layout))
+    with trainer_scope(trainer):
+        start = trainer._started()
+        inputs = held_shapes(start.initializer, start.abstract.variables, start.shardings.variables, mesh,
+                             start.placing.shared)
+    own = np.asarray(flatten_dict(variables["params"])[tables[0]])
+    tables = [leaf for leaf in jax.tree.leaves(inputs) if leaf.sharding.memory_kind == "pinned_host"]
+    assert [leaf.sharding.shard_shape(leaf.shape) for leaf in tables] == [(34, *own.shape[1:])]
+    held_split(trainer.place()[0].variables, table, 170, own)
+
+
+@pytest.mark.mesh
+def test_a_packed_output_projection_keeps_its_columns_on_a_mesh_that_does_not_divide_them(tmp_path):
+    from test_codec_checkpoints import _w4a16_qwen3
+
+    from dew.interop import Pretrained
+    from dew.interop.drawn import held_tables
+    from dew.objectives.lm import LMObjective
+
+    loaded = Pretrained.load(_w4a16_qwen3(tmp_path / "source", untied=0.01, activations=True),
+                             dtype="bfloat16", packed_weights=True)
+    objective = LMObjective(loaded.model, 7, variables=loaded.variables, ema_decay=None)
+    mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+    layout = dataclasses.replace(DEVICE, host_parameters=("quantization/lm_head",), stage_local=False)
+    state, _, _ = Trainer(objective, optax.sgd(0.01), key=3, mesh=mesh,
+                          advanced=TrainerAdvanced(layout=layout)).place()
+    packed = state.variables["quantization"]["lm_head"]["kernel"]
+    assert packed.words.sharding.memory_kind == "pinned_host"
+    assert packed.shape == loaded.variables["quantization"]["lm_head"]["kernel"].shape
+    trimmed = held_tables(loaded.model, state.variables).trimmed(state.variables)
+    ids = jnp.arange(7, dtype=jnp.int32)[None]
+    apply = jax.jit(loaded.model.apply)
+    np.testing.assert_array_equal(apply(trimmed, ids), apply(loaded.variables, ids))
+
+    # The ordinary untied head reads its entire matrix just as the
+    # packed one does. Its output columns aren't indexed table rows.
+    from dew.interop.drawn import initialized
+
+    decoder = models.build("causal_transformer", vocab_size=129, emb_features=16, num_heads=2,
+                           num_layers=1, mlp_features=32, max_seq_len=8, tie_embeddings=False,
+                           dtype="float32")
+    variables = initialized(decoder, jax.random.key(0))
+    dense = dataclasses.replace(layout, host_parameters=("params/lm_head/kernel",))
+    hosted = jax.device_put(variables, dense.offloaded(mesh, variables))
+    assert hosted["params"]["lm_head"]["kernel"].sharding.memory_kind == "pinned_host"
+    scores = jax.jit(decoder.apply)
+    np.testing.assert_array_equal(scores(hosted, ids), scores(variables, ids))
 
 
 def test_a_distillations_shared_frozen_table_kept_on_the_host_is_one_copy_both_models_read():

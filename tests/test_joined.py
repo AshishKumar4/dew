@@ -117,6 +117,14 @@ def test_joined_projections_keep_the_dtype_their_promotion_gives_a_wider_bias():
 
     apart, joined = Pair().apply(params, *draw(0))
     assert joined.dtype == apart.dtype == jnp.float32
+    # Stacking must read the stored biases in the same memory as the promoted ones.
+    from dew.distributed.placement import Layout
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+    layout = Layout(host_parameters=("params/gate/bias", "params/up/kernel"))
+    hosted = jax.device_put(nn.unbox(params), layout.offloaded(mesh, params))
+    together = jax.jit(Pair().apply)(hosted, *draw(0))
+    jax.tree.map(np.testing.assert_array_equal, together, jax.jit(Pair().apply)(params, *draw(0)))
     assert_as_exact(lambda x: Pair().apply(params, x)[1], lambda x: Pair().apply(params, x)[0], draw,
                     "joined", seeds=JOINED_SEEDS["promoted bias"],
                     truth_fn=lambda x: Pair(wide=True).apply(widened(params), x))

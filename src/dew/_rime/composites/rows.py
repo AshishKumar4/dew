@@ -36,6 +36,8 @@ def _planned_norm_bwd_groups(sm: str, sm_count: int, smem_limit: int, rows: int,
         rows=rows, weight_period=weight_period,
         sm_count=sm_count, smem_per_block_optin=smem_limit,
     )
+    if not plan.get("admitted", True):
+        return weight_period
     persistent_ctas = plan["persistent_ctas"]
     assert isinstance(persistent_ctas, int) and persistent_ctas > 0, plan
     return persistent_ctas
@@ -1081,7 +1083,8 @@ def _scan_identity_scalar(op: str, shape: tuple[int, ...]) -> jax.Array:
 
 def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, reverse: bool,
                                 emit_chunk_totals: bool, has_carry_in: bool,
-                                uses_pdl: bool, threads_per_block: int) -> CompositeOut:
+                                uses_pdl: bool, threads_per_block: int, input_scale: float = 1.0,
+                                has_addend: bool = False, has_zero_mask: bool = False) -> CompositeOut:
     del uses_pdl
     tile = (threads_per_block if threads_per_block > 0 else DEFAULT_SCAN_THREADS) * 4
     is_affine = op == "affine"
@@ -1095,21 +1098,28 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
         carry_a = None
         carry_b = operands[1].astype(jnp.float32) if has_carry_in else None
 
-    rows, seq = b.shape
+    mask = operands[-1][..., None] != 0 if has_zero_mask else None
+    if has_addend:
+        b = b + operands[-2 if has_zero_mask else -1]
+    b = b * input_scale
+    if mask is not None and not reverse:
+        b = jnp.where(mask, 0, b)
+
+    rows, seq, *channels = b.shape
     num_tiles = (seq + tile - 1) // tile
     tile_w = seq if num_tiles == 1 else tile
     pad = num_tiles * tile_w - seq
 
     def tile_in(x: jax.Array, fill: float) -> jax.Array:
         if reverse:
-            x = jnp.flip(x, axis=-1)
+            x = jnp.flip(x, axis=1)
         if pad:
-            x = jnp.pad(x, ((0, 0), (0, pad)), constant_values=jnp.float32(fill))
-        return x.reshape(rows, num_tiles, tile_w)
+            x = jnp.pad(x, [(0, 0), (0, pad), *[(0, 0)] * len(channels)], constant_values=jnp.float32(fill))
+        return x.reshape(rows, num_tiles, tile_w, *channels)
 
     def untile_out(x: jax.Array) -> jax.Array:
-        flat = x.reshape(rows, num_tiles * tile_w)[:, :seq]
-        return jnp.flip(flat, axis=-1) if reverse else flat
+        flat = x.reshape(rows, num_tiles * tile_w, *channels)[:, :seq]
+        return jnp.flip(flat, axis=1) if reverse else flat
 
     if is_affine:
         assert a is not None
@@ -1122,49 +1132,63 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
             ra, rb = rhs
             return la * ra, ra * lb + rb
 
-        inc_a, inc_b = lax.associative_scan(assoc_affine, (ap, bp), axis=-1)
+        inc_a, inc_b = lax.associative_scan(assoc_affine, (ap, bp), axis=2)
         tot_a = inc_a[:, :, -1]
         tot_b = inc_b[:, :, -1]
         if carry_a is not None and carry_b is not None:
             tot_a, tot_b = assoc_affine((carry_a, carry_b), (tot_a, tot_b))
         if exclusive:
-            out_a = jnp.concatenate([jnp.ones((rows, num_tiles, 1), jnp.float32), inc_a[:, :, :-1]], axis=-1)
-            out_b = jnp.concatenate([jnp.zeros((rows, num_tiles, 1), jnp.float32), inc_b[:, :, :-1]], axis=-1)
+            shape = (rows, num_tiles, 1, *channels)
+            out_a = jnp.concatenate([jnp.ones(shape, jnp.float32), inc_a[:, :, :-1]], axis=2)
+            out_b = jnp.concatenate([jnp.zeros(shape, jnp.float32), inc_b[:, :, :-1]], axis=2)
         else:
             out_a, out_b = inc_a, inc_b
         if carry_a is not None and carry_b is not None:
             out_a, out_b = assoc_affine((carry_a[:, :, None], carry_b[:, :, None]), (out_a, out_b))
         out_a = untile_out(out_a)
         out_b = untile_out(out_b)
+        if mask is not None and reverse:
+            out_b = jnp.where(mask, 0, out_b)
         return (out_a, out_b, tot_a, tot_b) if emit_chunk_totals else (out_a, out_b)
 
     pad_val = 0.0 if op == "add" else (1.0 if op == "mul" else -jnp.inf)
     bp = tile_in(b, pad_val)
-    inc = lax.associative_scan(functools.partial(_scan_combine_scalar, op), bp, axis=-1)
+    inc = lax.associative_scan(functools.partial(_scan_combine_scalar, op), bp, axis=2)
     totals = inc[:, :, -1]
     if carry_b is not None:
         totals = _scan_combine_scalar(op, carry_b, totals)
     if exclusive:
-        ident = _scan_identity_scalar(op, (rows, num_tiles, 1))
-        out = jnp.concatenate([ident, inc[:, :, :-1]], axis=-1)
+        ident = _scan_identity_scalar(op, (rows, num_tiles, 1, *channels))
+        out = jnp.concatenate([ident, inc[:, :, :-1]], axis=2)
     else:
         out = inc
     if carry_b is not None:
         out = _scan_combine_scalar(op, carry_b[:, :, None], out)
     out = untile_out(out)
+    if mask is not None and reverse:
+        out = jnp.where(mask, 0, out)
     return (out, totals) if emit_chunk_totals else out
 
 
 def chunked_prefix_scan(first: jax.Array, *rest: jax.Array, op: str = "add",
                         exclusive: bool = False, reverse: bool = False,
                         emit_chunk_totals: bool = False, has_carry_in: bool = False,
-                        uses_pdl: bool = False,
-                        threads_per_block: int = DEFAULT_SCAN_THREADS) -> CompositeOut:
-    """Emit `rime.chunked_prefix_scan` (`op='add'|'mul'|'logsumexp'|'affine'`)."""
+                        uses_pdl: bool = False, threads_per_block: int = DEFAULT_SCAN_THREADS,
+                        input_scale: float = 1.0, addend: jax.Array | None = None,
+                        zero_mask: jax.Array | None = None) -> CompositeOut:
+    """Scan axis 1 of [rows, tokens] or [rows, tokens, channels] in independent tiles.
+
+    A carry or total has the same axes, with one entry per tile in place of tokens. A channel
+    scan takes `(b + addend) * input_scale` as its term, the offset in an affine scan.
+    The shared [rows, tokens] mask zeroes that term on the way in, or in reverse the
+    returned value alone, preserving the carry to all earlier tokens.
+    """
+    extra = [x for x in (addend, zero_mask) if x is not None]
     return _emit(
-        "rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, first, *rest,
+        "rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, first, *rest, *extra,
         op=op, exclusive=exclusive, reverse=reverse, emit_chunk_totals=emit_chunk_totals,
         has_carry_in=has_carry_in, uses_pdl=uses_pdl, threads_per_block=threads_per_block,
+        input_scale=float(input_scale), has_addend=addend is not None, has_zero_mask=zero_mask is not None,
     )
 
 
