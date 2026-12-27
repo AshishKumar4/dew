@@ -259,7 +259,11 @@ def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does(blo
     """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts
     (`loop_window._dedup_window_passes`) computes what the window keeping its residuals does, at counts of 2,
     4 and 6 passes: its loss, logits, routers' scores and gradients, and its derivative forward."""
-    recomputed, kept = (_window(remat=remat, blocks=blocks, bank_layers=6) for remat in (True, False))
+    # Each six-layer bank spans two three-layer sub-blocks. A pair of
+    # eight-channel heads keeps their attention and the top-two expert
+    # routes distinct without widening every gradient of all 33 windows.
+    recomputed, kept = (_window(remat=remat, blocks=blocks, bank_layers=6, emb_features=16,
+                                num_heads=2, mlp_features=32) for remat in (True, False))
     assert_as_exact(_each(_step(recomputed, forward=True)), dew_path(_each(_step(kept))),
                     _windows(_draws(kept), lambda place: (2, 4, 6)[place % 3]),
                     "a window's one history of endpoints",
