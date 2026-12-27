@@ -1360,7 +1360,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     `block_groups` and `image_groups` `[B, K]` number the keys' blocks, -1
     outside any: under causality a block's query also sees its block whole,
     an image's its later keys within the window (`attention_masks.spans`).
-    `key_valid` `[B, K]` marks the real keys, `key_runs` `[B, Q, R, 2]` each query's key intervals, whose
+    `key_valid` `[B, K]` marks the real keys, or `[B, H, K]` each query head's own (`[B, 1, K]` is
+    every head's), `key_runs` `[B, Q, R, 2]` each query's key intervals, whose
     union it may see (or that union packed 32 keys a word, `KeyBits`), `places` `[B, S]` the places a
     window counts (`counted_places`), and `query_slots` `[B, S]` a cached call's queries'
     own keys (the slots its cache stores them at, -1 for padding), whose blocks they read
