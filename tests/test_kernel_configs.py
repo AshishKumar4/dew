@@ -78,6 +78,22 @@ def test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_bl
     assert not (errors := failures(found)), "\n".join(errors)
 
 
+@pytest.mark.parametrize("target", TRITON_TARGETS)
+def test_triton_attention_trains_wide_heads_within_each_gpus_block(target):
+    """Compile the public attention call with its pullback at both mma.sync scratch budgets."""
+    import attention_kernels_matrix as matrix
+
+    def wide(dtype, heads, mask):
+        case = dict(zip(matrix.AXES["attention_kernels"],
+                        (target, "triton", "256", heads, mask, dtype), strict=True))
+        return matrix._step(case, "triton"), matrix._spec(case)
+
+    cases = [support.KernelCase("causal fp32", lambda: wide("float32", "mha", "causal")),
+             support.KernelCase("grouped bf16", lambda: wide("bfloat16", "gqa-8-2", "full"))]
+    found = compile_kernels(cases, target)
+    assert not failures(found), found
+
+
 @pytest.mark.parametrize("case_index", [0, 1], ids=["kda", "kda-keys-256"])
 @pytest.mark.parametrize("target", TRITON_TARGETS)
 def test_kimi_delta_attentions_kernels_compile_on_tritons_compiler_within_each_gpus_block(target, case_index):
