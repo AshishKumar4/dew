@@ -344,14 +344,21 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, native
     from dew.state import TrainState
 
     if native:
-        model = CausalTransformer(emb_features=16, num_layers=1, num_heads=2, vocab_size=96,
+        from dew.nn.kernels.formats import Bf16Window, TernaryWeights
+
+        model = CausalTransformer(emb_features=256, num_layers=1, num_heads=2, vocab_size=96,
                                   max_seq_len=16, mlp_features=32, mlp="swiglu", attention_bias=False,
                                   dtype="bfloat16", parallel_residual=True, shared_parallel_norm=True,
                                   head_bias=True, position_embedding="learned")
         variables = initialized(model, jax.random.key(0))
-        kernel = variables["params"]["layers_0"]["mlp"].pop("down_proj")["kernel"]
-        down = {"kernel": NvFp4.quantized(kernel)}
-        variables[QUANTIZATION] = {"layers_0": {"mlp": {"down_proj": down}}}
+        layer = variables["params"]["layers_0"]
+        down = NvFp4.quantized(layer["mlp"].pop("down_proj")["kernel"])
+        q = layer["self_attn"].pop("q_proj")["kernel"]
+        k = layer["self_attn"].pop("k_proj")["kernel"]
+        attention = {"q_proj": {"kernel": Bf16Window.of(q.astype(jnp.bfloat16))},
+                     "k_proj": {"kernel": TernaryWeights.of(k, scale=jnp.full((k.shape[-1],), 0.04))}}
+        variables[QUANTIZATION] = {"layers_0": {"mlp": {"down_proj": {"kernel": down}},
+                                                "self_attn": attention}}
     else:
         decoder = Pretrained.load(CODECS.parent / "hf/qwen3-tiny", dtype="float32")
         model, variables = decoder.model, decoder.variables
@@ -379,8 +386,9 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, native
         host = saved.variables(ema=None, on_host=True)
         deferred = saved.placement(mesh=mesh, layout=layout).place(host)
         for tree in (placed.variables, deferred):
-            for plane in jax.tree.leaves(tree[QUANTIZATION]["embed_tokens"]["embedding"]):
-                assert plane.sharding.shard_shape(plane.shape) == (48, plane.shape[1])
+            planes = tree[QUANTIZATION]
+            for plane in jax.tree.leaves((planes["embed_tokens"], planes["layers_0"]["self_attn"])):
+                assert plane.sharding.shard_shape(plane.shape) == (plane.shape[0] // 2, *plane.shape[1:])
     else:
         table = coded[QUANTIZATION]["embed_tokens"]["embedding"]
         np.testing.assert_array_equal(read_weights(export)["model.embed_tokens.weight"], table.decoded())
