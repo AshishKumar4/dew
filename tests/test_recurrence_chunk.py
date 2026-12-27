@@ -100,12 +100,14 @@ def formed(forms: str, fn):
     return run
 
 
+CHUNK_KERNELS = {op.choice: frozenset(kernel.name for kernel in op.kernels)
+                 for op in (recurrence_chunk.GATED_DELTA, recurrence_chunk.SCAN)}
+"""The delta and SSD kernels each selector recognizes, including its portable implementation."""
+
+
 def chunk_on(kernel: str, hooks, *args, **kwargs):
-    """`chunk` on `kernel`, which `generation.chosen` names for the delta rule's selector where it runs it,
-    and for the rated scan's where that runs it: the plain-JAX mainloop ('xla') both, the port of mamba_ssm's
-    kernels ('pallas') the scan's alone."""
-    named = {**({} if kernel == 'pallas' else {'gated_delta_rule': kernel}),
-             **({'ssd': kernel} if kernel in ('xla', 'pallas') else {})}
+    """Name the kernel on each selector that runs it. Only the upstream ports serve just one route."""
+    named = {choice: kernel for choice, names in CHUNK_KERNELS.items() if kernel in names}
     with generation.chosen(**named):
         return chunk(hooks, *args, **kwargs)
 
@@ -564,6 +566,35 @@ def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_refer
     assert_as_exact(jax.jit(with_gradients(on_rime)), jax.jit(with_gradients(reference)), drawn,
                     "an untied erase on Rime's launches", seeds=8,
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, UNTIED))))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_a_linear_write_uses_the_whole_step_through_the_skip_and_its_pullback(packed):
+    """The step gate has no upstream rounded state. A small write below a bf16 ulp of the
+    readout survives cancellation by the skip, and a reset cuts the earlier state's gradient."""
+    from generation_support import interprets
+
+    hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, skip=True)
+    x = jnp.ones((1, CHUNK + 1, 1, 16), jnp.bfloat16)
+    basis = jnp.zeros_like(x).at[..., 0].set(1)
+    gate = jnp.zeros(x.shape[:-1], jnp.float32).at[:, -1].set(1.0 + 2 ** -10)
+    state = jnp.zeros((1, 1, 16, 16), jnp.float32)
+    starts = (jnp.arange(x.shape[1])[None] == CHUNK) if packed else None
+
+    def loss(memory, writes):
+        call = Chunk(basis, basis, x, log_decay=jnp.zeros_like(writes), beta=writes,
+                     state=memory, skip=-jnp.ones((1,), jnp.float32), starts=starts)
+        out, final = chunk_on("rime", hooks, call)
+        return out[0, -1, 0, 0].astype(jnp.float32), final[0, 0, 0, 0]
+
+    with generation.assumed("sm90" if interprets() else None):
+        (read, left), (dmemory, dwrites) = jax.jit(jax.value_and_grad(
+            loss, argnums=(0, 1), has_aux=True))(state, gate)
+    np.testing.assert_array_equal(read, 2 ** -10)
+    np.testing.assert_array_equal(left, 1.0 + 2 ** -10)
+    np.testing.assert_array_equal(dmemory[0, 0, 0, 0], 0 if packed else 1)
+    np.testing.assert_array_equal(dwrites[0, :, 0], np.arange(x.shape[1]) == CHUNK if packed
+                                  else np.ones(x.shape[1]))
 
 
 def test_a_turned_call_on_rimes_launches_reads_its_documents_frames():
