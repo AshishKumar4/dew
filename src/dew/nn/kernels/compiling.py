@@ -332,25 +332,6 @@ def at_run_time(lowered: jax.stages.Lowered) -> bool:
     return _requirements(lowered).convolution
 
 
-def left_at_run(compiled: jax.stages.Compiled) -> bool:
-    """Whether `compiled` holds a cuDNN convolution whose algorithm its compile left to run time (its backend
-    config's `algo_id` -1), as every compile without the GPU leaves it (`DEVICELESS_CONVOLUTION_PICKS`):
-    an executable compiled ahead that its load must not take (`dew.training.ahead.AheadOfTime.at_run`),
-    each module's instructions read through XLA's own schema (`dew.telemetry.hlo.instructions`) and a call's
-    kind by the one table of custom call targets (`instrumentation.custom_call_kind`)."""
-    from dew.telemetry.instrumentation import custom_call_kind
-
-    for module in hlo.compiled_modules(compiled):
-        for read in hlo.instructions(module):
-            proto = read.proto
-            if read.opcode != "custom-call" or custom_call_kind(proto.custom_call_target) != "convolution":
-                continue
-            config = json.loads(proto.backend_config or "{}")
-            if config.get("cudnn_conv_backend_config", {}).get("algorithm", {}).get("algo_id") == "-1":
-                return True
-    return False
-
-
 def devices_of(lowered: jax.stages.Lowered) -> Sequence | None:
     """The ordered devices of the lowering, on any backend."""
     from jax._src.interpreters import pxla
@@ -782,7 +763,9 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     from dew.nn.kernels import options as kernel_options
 
     if (disabled := kernel_options.rime_passes_disabled()) is not None:
-        options = kernel_options.without_pass(options, disabled)
+        embedded = overrides(lowered, None).get(kernel_options.DISABLED_PASSES)
+        base = {kernel_options.DISABLED_PASSES: embedded} if isinstance(embedded, str) and embedded else None
+        options = kernel_options.without_pass(kernel_options.merged(base, options), disabled)
     if xla_flag(CUDNN_DEVICELESS) is None:
         options = {**(options or {}), CUDNN_DEVICELESS: CUDNN_DEVICELESS_WHERE_NONE}
     device = next(iter(devices))

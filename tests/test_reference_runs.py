@@ -227,7 +227,16 @@ def test_reference_reads_work_without_importing_dew_or_jax(tmp_path):
     """Isolated reference helpers load `common` without importing `dew`, `jax`, `flax`, or `rime`;
     `torch_qwen35_step.py --requirements cuda` pins Dew's `rime` wheel and package index, while
     `--requirements cpu` stays `rime`-free."""
+    from packaging.requirements import Requirement
+
     from dew.telemetry.workload import WorkloadWork
+
+    constraints = (REPO_ROOT / "constraints.txt").read_text(encoding="utf-8").splitlines()
+    rime_reqs = [req for raw in constraints
+                 if (line := raw.split("#", 1)[0].strip()) and not line.startswith("-")
+                 for req in (Requirement(line),) if req.name == "rime"]
+    assert len(rime_reqs) == 1 and rime_reqs[0].marker is None, rime_reqs
+    expected_rime = f"rime=={next(spec.version for spec in rime_reqs[0].specifier if spec.operator == '==')}"
 
     work = WorkloadWork(1234.0, 8, "analytic, real tokens, causal half", "native-config", (2, 5))
     path = tmp_path / "work.json"
@@ -252,7 +261,7 @@ def test_reference_reads_work_without_importing_dew_or_jax(tmp_path):
         "step_script = Path(sys.argv[1]) / 'torch_qwen35_step.py'\n"
         "def _reqs(mode):\n"
         "    out = subprocess.run(\n"
-        "        [sys.executable, str(step_script), '--requirements', mode],\n"
+        "        [sys.executable, '-I', '-S', str(step_script), '--requirements', mode],\n"
         "        capture_output=True, text=True, check=True,\n"
         "    )\n"
         "    return out.stdout.splitlines()\n"
@@ -260,8 +269,9 @@ def test_reference_reads_work_without_importing_dew_or_jax(tmp_path):
         "cuda_reqs = _reqs('cuda')\n"
         "assert not any(line.startswith('rime==') for line in cpu_reqs)\n"
         "assert any(line.startswith('--extra-index-url https://pypi.dewml.dev/') for line in cuda_reqs)\n"
-        "assert any(line.startswith('rime==') for line in cuda_reqs)\n"
+        "rime_lines = [line for line in cuda_reqs if line.startswith('rime==')]\n"
+        "assert rime_lines == [sys.argv[3]], (rime_lines, sys.argv[3])\n"
     )
     result = subprocess.run([sys.executable, "-c", script, str(REPO_ROOT / "tools" / "reference_runs"),
-                             str(path)], capture_output=True, text=True)
+                             str(path), expected_rime], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr

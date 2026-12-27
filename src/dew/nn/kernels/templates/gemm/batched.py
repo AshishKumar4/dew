@@ -186,8 +186,12 @@ def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callab
             plain_out = dispatch_fn(*args)
             return plain_out, jax.tree.map(lambda _: False, plain_out)
         lhs_b, rhs_b, sizes_b, pro_b, epi_b, paired_b, *_ = in_batched
+        from dew.nn.kernels import generation, selection
+
+        forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == 'xla'
+        batched_w = bool(rhs_b) or (paired is not None and bool(paired_b))
         if (dense and not sizes_b and not named and first is None and gather is None
-                and scatter is None and not beside):
+                and scatter is None and not beside and not (batched_w and forced_xla)):
             if (native_batched is not None and rhs_b and paired is None
                     and prologue is None and epilogue is None):
                 lhs_3d = lhs if lhs_b else jnp.broadcast_to(lhs[None], (axis_size, *lhs.shape))
@@ -195,7 +199,6 @@ def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callab
                 if native is not None:
                     return native, True
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
-            batched_w = bool(rhs_b) or (paired is not None and bool(paired_b))
             fold = functools.partial(_folded_hook, axis_size=axis_size, rows_each=rows_each,
                                      grouped=batched_w)
             before = fold(prologue, prologue_arrays, prologue_axes, tuple(pro_b))
@@ -267,7 +270,10 @@ def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Cal
         if not any(jax.tree.leaves(in_batched)):
             return dispatch_fn(*args), False
         lhs_b, rhs_b, sizes_b, pro_b, _, epilogue_b = in_batched
-        if dense and not sizes_b and all(table is None for table in tables):
+        from dew.nn.kernels import generation, selection
+
+        forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == 'xla'
+        if dense and not sizes_b and all(table is None for table in tables) and not forced_xla:
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
             before = _folded_hook(hook, prologue_arrays, hook_axes, tuple(pro_b), axis_size, rows_each,
                                   grouped=True)

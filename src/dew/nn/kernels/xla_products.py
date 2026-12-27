@@ -181,6 +181,17 @@ def as_multiplied(tokens: jax.Array, kernel: jax.Array, precision: PrecisionLike
     return tokens, kernel, precision
 
 
+def _forced_xla_product[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None) -> T:
+    """Wrap a forced-XLA grouped/dense product in `rime.xla_passthrough` on XLA CUDA targets."""
+    from . import selection
+
+    if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
+        from dew._rime.composites.common import xla_passthrough
+
+        return xla_passthrough(fn, *args)
+    return fn(*args)
+
+
 def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
             precision: PrecisionLike = None, preferred_element_type: Dtype | None = None) -> jax.Array:
     """A dense product, every row through one matrix (`[depth, width]`, or `[width, depth]` where
@@ -197,9 +208,13 @@ def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
     # dense product's input gradient, its cotangent's and its matrix's columns on one axis; row 12225).
     tokens, matrix, placed = contracted_alike(tokens, matrix, numbers)
     located = {} if placed is None else {"out_sharding": placed}
-    return accumulated(functools.partial(jax.lax.dot_general, dimension_numbers=numbers, precision=precision,
-                                         **located),
-                       tokens, matrix, preferred_element_type=preferred_element_type)
+
+    def run(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
+        return accumulated(functools.partial(jax.lax.dot_general, dimension_numbers=numbers,
+                                             precision=precision, **located),
+                           lhs, rhs, preferred_element_type=preferred_element_type)
+
+    return _forced_xla_product(run, tokens, matrix)
 
 
 def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, *,
@@ -228,16 +243,20 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
     index_dtype = jnp.int32 if tokens.shape[0] <= np.iinfo(np.int32).max else jnp.int64
     if group_sizes.dtype == jnp.int64:
         group_sizes = group_sizes.astype(index_dtype)
-    grouped = jnp.arange(tokens.shape[0], dtype=index_dtype)[:, None] < jnp.sum(
-        group_sizes, dtype=index_dtype
-    )
-    product = ragged_product(tokens, kernel, group_sizes, precision=precision, transposed=transposed)
-    # A transposed read's product as every platform but a CPU summing wide runs it, its transposes its own
-    # (`_transposed_ragged_dot`); a CPU's wide sum differentiates the product's float64 sum as before.
-    narrow = functools.partial(_transposed_read, precision=precision) if transposed else None
-    out = ragged(product, jnp.where(grouped, tokens, 0), kernel, group_sizes,
-                 preferred_element_type=preferred_element_type, summed_wide=True, narrow=narrow)
-    return jnp.where(grouped, out, 0)
+
+    def run(t: jax.Array, k: jax.Array, gs: jax.Array) -> jax.Array:
+        grouped = jnp.arange(t.shape[0], dtype=index_dtype)[:, None] < jnp.sum(
+            gs, dtype=index_dtype
+        )
+        product = ragged_product(t, k, gs, precision=precision, transposed=transposed)
+        # A transposed read's product as every platform but a CPU summing wide runs it, its transposes its own
+        # (`_transposed_ragged_dot`); a CPU's wide sum differentiates the product's float64 sum as before.
+        narrow = functools.partial(_transposed_read, precision=precision) if transposed else None
+        out = ragged(product, jnp.where(grouped, t, 0), k, gs,
+                     preferred_element_type=preferred_element_type, summed_wide=True, narrow=narrow)
+        return jnp.where(grouped, out, 0)
+
+    return _forced_xla_product(run, tokens, kernel, group_sizes)
 
 
 def _transposed_read(tokens: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
@@ -301,8 +320,10 @@ def contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, *
     left, right, multiplied = as_multiplied(left, right, precision)
     product = functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS,
                                 precision=multiplied, out_sharding=placed)
-    return ragged(product, left, right, group_sizes, preferred_element_type=preferred_element_type,
-                  summed_wide=summed_wide)
+    return _forced_xla_product(
+        lambda a, b, gs: ragged(product, a, b, gs, preferred_element_type=preferred_element_type,
+                                summed_wide=summed_wide),
+        left, right, group_sizes)
 
 
 CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
@@ -502,7 +523,9 @@ def decoded_dot(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | Non
     fp32, dense (XLA's dot at the configured precision, its transpose too) or grouped by `group_sizes`
     (`_decoded_ragged_dot`); no nested `gemm`, whose native transpose of an fp32 cotangent may round it."""
     if group_sizes is None:
-        return jax.lax.dot(rows, matrix, preferred_element_type=jnp.float32)
+        return _forced_xla_product(
+            lambda lhs, rhs: jax.lax.dot(lhs, rhs, preferred_element_type=jnp.float32),
+            rows, matrix)
     return _decoded_ragged_dot(rows, matrix, group_sizes)
 
 
