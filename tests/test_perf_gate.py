@@ -33,9 +33,9 @@ version = "0"
 
 def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(gate, tmp_path):
     """Check each installed wheel and its source tree, including a shared environment. A new environment takes
-    the place of those nothing asked for in two days, and of no other."""
+    the place of those nothing asked for in two days before it installs, but of none a process runs in."""
     trees = {}
-    for name, version in (("main", "1.0"), ("head", "2.0"), ("next", "3.0")):
+    for name, version in (("main", "1.0"), ("head", "2.0"), ("next", "3.0"), ("last", "4.0")):
         tree = trees[name] = tmp_path / name
         (tree / "locks").mkdir(parents=True)
         built = wheels.wheel(tmp_path, "probe-wheel", version)
@@ -61,7 +61,7 @@ def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(ga
         return version, Path(source)
 
     cache = tmp_path / "environments"
-    following = trees.pop("next")
+    following, last = trees.pop("next"), trees.pop("last")
     pythons = {name: gate.environment(tree, "cpu", cache) for name, tree in trees.items()}
     assert pythons["main"] != pythons["head"]
     for (name, tree), version in zip(trees.items(), ("1.0", "2.0"), strict=True):
@@ -74,10 +74,18 @@ def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(ga
     assert imported(trees["head"], shared) == ("1.0", trees["head"] / "src" / "dew" / "__init__.py")
 
     unused = pythons["head"].parent.parent
-    os.utime(cache / f"{unused.name}.lock", (time.time() - 3 * 24 * 3600,) * 2)
-    built = gate.environment(following, "cpu", cache)
-    assert {path.parent for path in cache.glob("*/complete")} == {shared.parent.parent, built.parent.parent}
-    assert not unused.exists()
+    old = (time.time() - 3 * 24 * 3600,) * 2
+    with subprocess.Popen([pythons["head"], "-c", "print(1, flush=True); input()"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as running:
+        assert running.stdout.readline() == "1\n"
+        os.utime(cache / f"{unused.name}.lock", old)
+        built = gate.environment(following, "cpu", cache)
+        assert (unused / "complete").is_file()
+        running.stdin.write("\n")
+    install = last / "tools" / "install_environment.sh"
+    install.write_text(f"test ! -e '{unused}' || exit 9\n" + install.read_text())
+    kept = {shared, built, gate.environment(last, "cpu", cache)}
+    assert {path.parent / "bin/python" for path in cache.glob("*/complete")} == kept
 
 
 def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path):
