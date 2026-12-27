@@ -142,7 +142,9 @@ def dropped(lock: Path, folder: Path, seconds: float) -> bool:
         for path in lock, folder.with_name(f"{folder.name}.used"):
             if path.exists():
                 try:
-                    fcntl.flock(held.enter_context(open(path)), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # Opened without waiting, as a pipe in its place would for its writer.
+                    opened = open(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+                    fcntl.flock(held.enter_context(opened), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     return False
         unused = time.time() - last_asked(lock, folder)
