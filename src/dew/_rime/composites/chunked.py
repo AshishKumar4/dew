@@ -302,6 +302,21 @@ def _slot(memories, slot):
     return jnp.where((slot > 0)[:, None, None, None], taken, 0.0)
 
 
+def enter_slot(state, stored, given, entries, some, load, document, frame):
+    """Load a fork's selected memory at a document boundary in its frame, then add its entry."""
+    memory = _turned(_slot(jnp.concatenate([given, stored], axis=1), load), frame)
+    if entries is not None:
+        memory = memory + _entry(_wide(entries), document)
+    return jnp.where((some & (load >= 0))[:, None, None, None], memory, state)
+
+
+def leave_slot(stored, after, some, store):
+    """Publish the final memory of each nonempty document that leaves a slot."""
+    rows = jnp.arange(stored.shape[0])
+    destination = jnp.where(some & (store > 0), store - 1, stored.shape[1])
+    return stored.at[rows, destination].set(after, mode="drop")
+
+
 def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bool = False,
               has_state_in: bool = False, has_state_out: bool = False, has_chunks: bool = False,
               slots_given: int = 0, slots_held: int = 0, slots_entries: int = 0, slots_turns: int = 0,
@@ -347,18 +362,13 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
         if given is None:
             state = jnp.where(starts[:, None, None, None], 0.0, state)
         else:
-            memory = _turned(_slot(jnp.concatenate([given, stored], axis=1), load), frame)
-            if entries is not None:
-                memory = memory + _entry(_wide(entries), document)
-            state = jnp.where((some & (load >= 0))[:, None, None, None], memory, state)
+            state = enter_slot(state, stored, given, entries, some, load, document, frame)
         corrected = uc_
         if w is not None:
             corrected = _wide((uc_ - jnp.einsum("bihd,bhdv->bihv", wc_, state)).astype(u.dtype))
         carried = _decayed(state, fall_, per_key) * whole_[:, None, None, None]
         after = carried + jnp.einsum("bihd,bihv->bhdv", kept_, corrected)
-        left = some & (store > 0)
-        rows = jnp.arange(batch)
-        stored = stored.at[rows, jnp.where(left, store - 1, slots_held)].set(after, mode="drop")
+        stored = leave_slot(stored, after, some, store)
         some = some[:, None, None, None]
         return (jnp.where(some, after, state), stored), (jnp.where(some, state, 0.0), corrected)
 

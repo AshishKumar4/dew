@@ -17,7 +17,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew._rime import composites as _rime_composites
 from dew._rime.composites import chunked
 from dew.nn import derivative_kinds, derivatives
-from dew.nn.kernels import recurrence_algebra
+from dew.nn.kernels import recurrence, recurrence_algebra
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, zero_padded
 from dew.nn.residuals import Residual, recomputed_memory
 from dew.nn.sharding import varying_like
@@ -291,6 +291,61 @@ document entering its slot of them or of the held. The output in the values' dty
 (unrounded, its caller rounding it once), the final state fp32 (a forked call's row's last document's)."""
 
 
+def _linear_steps(query, key, value, g, beta, state, starts, chunks, forks, entries, turns, *,
+                  scale, held, leaves):
+    """A linear update in fp32 through the readout. Rime's staged step keeps a head's state
+    across the tokens of a chunk. The transpose remakes one such chunk at a time from its entry.
+    An empty tail adds zero and has unit decay. A document start has zero decay."""
+    batch, length, heads, dv = value.shape
+    dk = key.shape[-1]
+    shape = (batch, heads, dk, dv)
+    if g is None:
+        g = jnp.zeros(value.shape[:-1], jnp.float32)
+    if starts is not None:
+        reset = starts.reshape(*starts.shape, *(1,) * (g.ndim - 2))
+        g = jnp.where(reset, -jnp.inf, g)
+    hooks = recurrence.Hooks(decay="vector" if g.ndim == 4 else "scalar", delta=False,
+                             write_gate=True, scale=scale)
+
+    form = recurrence.staged_update(hooks, "f32", "f32", dk, active=False, last=True, outputs=True)
+
+    def advance(memory, streams):
+        q, k, v, log, write = streams
+        call = recurrence.Step(memory, query=q, key=k, value=v, log_decay=log, beta=write)
+        output, _, final = recurrence._rime_staged_local(hooks, form, call, dtype=jnp.float32, outputs=True)
+        return final, output
+
+    streams = (query, key, value, g, beta)
+    initial = (state if state is not None and forks is None else jnp.zeros(shape, jnp.float32))
+    initial = varying_like(initial, *streams)
+    if forks is None:
+        count = -(-length // chunked.CHUNK)
+
+        def blocks(x):
+            padded = zero_padded(x.astype(jnp.float32), 1, count * chunked.CHUNK)
+            return padded.reshape(batch, count, chunked.CHUNK, *x.shape[2:]).swapaxes(0, 1)
+
+        final, output = jax.lax.scan(jax.checkpoint(advance), initial, jax.tree.map(blocks, streams))
+        return output.swapaxes(0, 1).reshape(batch, -1, heads, dv)[:, :length], final
+
+    at, valid, _ = chunked._laid(chunks, length)
+    tokens = jax.tree.map(lambda x: chunked._chunked(x, at, valid), streams)
+    loaded, saved, docs = chunked._forks(forks, batch, chunks.shape[1])
+    rows = jax.tree.map(lambda x: x.swapaxes(0, 1), (tokens, valid[..., 0], loaded, saved, docs, turns))
+    stored = varying_like(jnp.zeros((batch, held, *shape[1:]), jnp.float32), initial)
+
+    def step(carry, row):
+        memory, stored = carry
+        streams, some, load, store, document, frame = row
+        memory = chunked.enter_slot(memory, stored, state, entries, some, load, document, frame)
+        after, output = advance(memory, streams)
+        return (after, chunked.leave_slot(stored, after, some, store)), output
+
+    (final, stored), output = jax.lax.scan(jax.checkpoint(step), (initial, stored), rows)
+    tokens = chunked._tokened(output.swapaxes(0, 1), at, valid, length, jnp.float32)
+    return tokens, stored if leaves else final
+
+
 def _whole_fragment(x, axis: int = -1):
     """Complete the 16 coordinates of a chunk product's MMA tile on this axis."""
     return zero_padded(x, x.ndim + axis, -(-x.shape[axis] // 16) * 16)
@@ -299,7 +354,7 @@ def _whole_fragment(x, axis: int = -1):
 def local_rule(query, key, value, g, beta, state, starts=None, reads=None, firsts=None, loads=None,
                stores=None, entries=None, own=None, turns=None, *, scale: float, held: int = 0,
                delta: bool = True, readout: tuple[str, int] = ("after", 1), wide: bool = False,
-               leaves: bool = False, lane: int = 0, independent: bool = False):
+               leaves: bool = False, lane: int = 0, independent: bool = False, staged: bool = False):
     """`rule` on one shard's operands as the delta rule's routes take them (`recurrence_chunk.rime_rule`): the
     queries, keys and values in their common dtype, the decay None where the rule has none, packed documents'
     first tokens `starts` `[B, T]`, each a sequence on its row's chunks (`chunked.dense_table`), the
@@ -317,7 +372,7 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
     tokens' writes). The output in fp32 where its caller reads it `wide`."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
     if loads is None:
-        chunks = None if starts is None else chunked.dense_table(starts.shape[0], starts.shape[1], starts)
+        chunks = None if starts is None or staged else chunked.dense_table(*starts.shape, starts)
         forks = None
     else:
         assert firsts is not None and stores is not None, "a forked call gives its documents' slots"
@@ -326,6 +381,10 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
     g, beta, state = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
     reads = None if reads is None else reads.astype(key.dtype)
     entries = None if entries is None else entries.astype(jnp.float32)
+    if staged:
+        output, final = _linear_steps(query, key, value, g, beta, state, starts, chunks, forks, entries,
+                                      turns, scale=scale, held=held, leaves=leaves)
+        return output if wide else output.astype(value.dtype), final
     own = None if own is None else varying_like(own.astype(jnp.float32), value)
     dk, dv = key.shape[-1], value.shape[-1]
     # Complete partial MMA tiles here, where planning and execution share the same local operands.
