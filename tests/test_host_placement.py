@@ -1370,15 +1370,16 @@ def test_an_adam_moment_follows_the_axes_of_a_module_named_frozen():
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
     layout = Layout(min_shard=1, frozen_whole=True, rules=(("columns", "fsdp"),))
     matrix = nn.with_logical_partitioning(jnp.ones, (None, "columns"))((8, 4))
-    variables = {"params": {"block": {"frozen": {"kernel": matrix}}}}
+    other = nn.with_logical_partitioning(jnp.ones, ("columns", None))((8, 4))
+    variables = {"params": {"kernel": other, "frozen": {"kernel": matrix},
+                            "block": {"frozen": {"kernel": matrix}}}}
     adam = optax.adam(0.01).init(nn.unbox(variables["params"]))[0]
     with boxed(boxed_axes(variables)):
         placed = layout.shardings(mesh, adam)
-        weight = layout.shardings(mesh, nn.unbox(variables))["params"]["block"]["frozen"]["kernel"]
-    assert weight.shard_shape(matrix.value.shape) == (8, 2)
-    moments = [shard for path, shard in jax.tree_util.tree_leaves_with_path(placed)
-               if path[-1] == jax.tree_util.DictKey("kernel")]
-    assert moments == [weight, weight]
+        weights = layout.shardings(mesh, nn.unbox(variables))["params"]
+    assert weights["frozen"]["kernel"].shard_shape(matrix.value.shape) == (8, 2)
+    assert weights["kernel"].shard_shape(other.value.shape) == (4, 4)
+    assert placed.mu == placed.nu == weights
 
 
 @pytest.mark.mesh(devices=5)
