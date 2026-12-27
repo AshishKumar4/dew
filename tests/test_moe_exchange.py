@@ -1455,8 +1455,7 @@ def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs()
     they are, no fp32 copy of them (`moe._routes`), and reorders rows twice, the slots sorted by expert and
     then back in their own order: a round's rows land on their shard grouped by expert
     (`expert_exchange._landed`), projected as they lie. Its gradient: every exchange, each round's and its
-    reverse's, cuts its runs into more updates than the shards (`exchange_updates`, two blocks on every
-    multiprocessor) and moves back over the runs each device holds, with no all-to-all of their offsets
+    reverse's, moves each expert's run as a single update, with no all-to-all of their offsets
     (`expert_exchange._exchanged`); its one sort orders the slots by expert under an unsigned key
     (`moe.expert_order`); and every reordering of the rows reverses by its inverse's gather (`moe._permute`),
     as does the tokens' gather into their routes, each token's routes summed in fp32 at their slots
@@ -1489,8 +1488,8 @@ def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs()
     regathered = [rows for kind, *rows in forward if kind == "rows gathered"]
     assert regathered == [[(32, 16)]] * 2, forward
     found = read_operations(lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm90", placed), read)
-    updates = [count for kind, count, *_ in found if kind == "exchange"]
-    assert updates and all(count > 4 for count in updates), found
+    # Each peer holds one expert. A split here creates an NCCL transfer per fragment of its run.
+    assert {count for kind, count, *_ in found if kind == "exchange"} == {4}, found
     # One sort, of an unsigned key; no scatter of float rows; no all-to-all.
     assert [key for kind, *key in found if kind == "sort"] == [["ui16"]], found
     assert not [entry for entry in found if entry[0] == "float scatter"], found
@@ -1507,7 +1506,9 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
     routing takes more rounds of the same arrays."""
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
+    from moe_support import exchange_read
 
+    from dew.nn.kernels.lowered import read_operations
     from dew.nn.moe import _exchange_combined
     from dew.telemetry.instrumentation import hlo_instructions
 
@@ -1529,7 +1530,11 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
               jax.ShapeDtypeStruct((2 * shards,), jnp.float32),
               jax.ShapeDtypeStruct((shards * count, top_k), jnp.float32))
     placed = Expected((("expert", shards),), (P("expert"),) * 4, frozenset())
-    compiled = lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm90", placed).compile()
+    lowered = lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm90", placed)
+    # One update per peer for token rows, one per expert for slot positions and weights.
+    exchanges = read_operations(lowered, exchange_read)
+    assert {op[1] for op in exchanges if op[0] == "exchange"} == {shards, 2 * shards}
+    compiled = lowered.compile()
     # Each float array of rows' rows, a slot's per row counted.
     rows = {name: int(np.prod(each.dims[:-1])) for name, each in hlo_instructions(compiled).items()
             if each.element in ("bf16", "f32") and len(each.dims) > 1 and each.dims[-1] == width}
