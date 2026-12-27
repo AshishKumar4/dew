@@ -157,9 +157,24 @@ def plain_key(value, *, sized: bool | None = None) -> Hashable | None:
     if sized is not None and sized != keys_are_sized():
         with _records.scoped(_SIZED, sized) if sized else unsized():
             return plain_key(value)
+    if isinstance(value, jcore.Jaxpr):
+        try:
+            with _records.scoped(_PLAIN_PROGRAM, value=True):
+                key = parameter_key(value)
+        except _OpaqueProgram:
+            return None
+    else:
+        key = parameter_key(value)
     opaques: list[Hashable] = []
-    key = _collect_opaque(parameter_key(value), opaques)
+    _collect_opaque(key, opaques)
     return None if opaques else key
+
+
+class _OpaqueProgram(Exception):
+    """A program dependency requires local identity. A partial digest must never enter a cache."""
+
+
+_PLAIN_PROGRAM = contextvars.ContextVar("plain_program", default=False)
 
 
 _SIZED: contextvars.ContextVar[bool] = contextvars.ContextVar("sized", default=True)
@@ -742,6 +757,7 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
     The digest is of one stream (`_Stream`): each part spelled (`_spelled`) with a NUL after it, a literal's
     bytes after its part, and each variable read by its binder's. An equation's part is spelled of its items'
     spellings (`_tupled`), each of its primitive, context and plain abstract values spelled once a body."""
+    plain = not in_process and _PLAIN_PROGRAM.get()
     stream = _Stream()
     feed = stream.feed
     opaques: list[Hashable] = []
@@ -812,6 +828,10 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
         params = (_spelled(_digest_parameters(equation, opaques, in_process, reject_device))
                   if equation.params else b"()")
         effects = effects_key(equation.effects) if equation.effects else b"()"
+        # Stop inside the first nested body that needs a process-local object. Finishing
+        # the enclosing scans and custom derivatives cannot make that object portable.
+        if plain and opaques:
+            raise _OpaqueProgram
         primitive = equation.primitive
         if (called := primitives.get(id(primitive))) is None:
             # Like interned equation contexts, the primitive object is held by every equation.

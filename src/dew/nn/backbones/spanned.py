@@ -60,7 +60,7 @@ from ..scoped import applied_in_scope
 from ..sharding import scanned_run, with_stacked_axes, with_unstacked_axes
 from .decoder_block import RematPolicy, Rematted, scanned_remat, span_forward
 from .layer_names import run_name
-from .loop_stopping import eval_avals
+from .loop_stopping import converted_with_avals
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
@@ -597,17 +597,12 @@ def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], firs
     for part, w_c, o_c, r_c in zip(slices, w_chunks, o_chunks, r_chunks, strict=True):
         sample = jax.eval_shape(lambda *stacked: jax.tree.map(lambda leaf: leaf[0], stacked),
                                 o_c, rngs, w_c, r_c)
-        prog, hoist = jax.closure_convert(
+        prog, hoist, (_, sown_shape) = converted_with_avals(
             make_chunk(part.start, part.groups), jax.ShapeDtypeStruct((), jnp.int32), sample[0], sample[1],
             arrays, sample[2], sample[3], stream, opened_arg_sample, initial, fixed, weighing,
             [arrays[place] for place in moving])
-        wrapped = _row_of(prog)
-        programs.append(wrapped)
+        programs.append(_row_of(prog))
         hoisted_chunks.append(list(hoist))
-        _, sown_shape = eval_avals(
-            wrapped, jax.ShapeDtypeStruct((), jnp.int32), sample[0], sample[1], arrays, sample[2],
-            sample[3], stream, opened_arg_sample, initial, fixed, weighing,
-            [arrays[place] for place in moving], list(hoist))
         sown_templates.append(sown_shape)
     replayed = tuple(programs)
     has_reads = reading is not None

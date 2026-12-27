@@ -45,6 +45,27 @@ def test_closed_programs_are_one_program_by_their_captured_constants_bits_and_li
     assert not _keys.same_closed_program(nested(live), nested(other))
 
 
+def test_a_plain_key_probe_does_not_cache_a_partial_digest_of_a_callback():
+    """A nested callback needs its local identity. The full digest must still see the work after it."""
+    seen = []
+
+    @jax.jit
+    def observed(value):
+        jax.debug.callback(seen.append, value)
+        return value
+
+    def traced(factor):
+        return jax.make_jaxpr(lambda value: observed(value) * factor)(1.0)
+
+    first, second = traced(2), traced(3)
+    assert _keys.plain_key(first) is None
+    digest, identities = _keys.jaxpr_digest(first)
+    assert identities and digest != _keys.jaxpr_digest(second)[0]
+    assert _keys.plain_key(first) is None
+    pure = jax.make_jaxpr(lambda value: value * 2)(1.0)
+    assert _keys.plain_key(pure) == _keys.parameter_key(pure)
+
+
 def test_a_partition_spec_with_unreduced_axes_keys_apart_from_one_without():
     """A partition spec with unreduced axes keys apart from the same partitions without, and alike with
     another stating the same unreduced axes."""
