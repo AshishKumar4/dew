@@ -874,8 +874,7 @@ def _begin_anew() -> None:
     _BEGINNING = threading.Lock()
 
 
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_begin_anew)
+os.register_at_fork(after_in_child=_begin_anew)
 
 
 def work_finished() -> None:
