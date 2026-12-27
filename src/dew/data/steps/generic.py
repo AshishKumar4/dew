@@ -19,11 +19,12 @@ def aligned(element: Batch, fields: tuple[str, ...], beside: tuple[str, ...] = (
     differ in length is refused: packed or cut into windows, each field would be cut at other places,
     one field's tokens standing beside another's from elsewhere, which no reader tells."""
     tokens = {name: np.asarray(element[name]) for name in fields}
-    lengths = {name: len(value) for name, value in tokens.items()}
-    if len(set(lengths.values())) > 1:
+    if len(set(map(len, tokens.values()))) > 1:
+        lengths = {name: len(value) for name, value in tokens.items()}
         raise ValueError(f"a record's token fields {list(fields)} hold one entry a token, so one length; "
                          f"this record's hold {lengths}")
-    return {**tokens, **{name: element[name] for name in beside}}
+    tokens.update((name, element[name]) for name in beside)
+    return tokens
 
 
 @dataclasses.dataclass(frozen=True)

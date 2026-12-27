@@ -259,43 +259,118 @@ def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct | np.ndarray) -> jax.Sh
     return jax.ShapeDtypeStruct(grouped_shape(shape) if len(shape) >= 2 else shape, array.dtype)
 
 
+def cotangent_aval(primal_or_aval):
+    """Explicit cotangent aval for `primal_or_aval` (an array, tracer, `ShapeDtypeStruct`, or aval)."""
+    from jax import core as jax_core
+
+    if isinstance(primal_or_aval, jax.ShapeDtypeStruct):
+        return jax_core.ShapedArray(
+            primal_or_aval.shape, primal_or_aval.dtype, sharding=primal_or_aval.sharding).to_ct_aval()
+    if isinstance(primal_or_aval, jax_core.ShapedArray):
+        return primal_or_aval
+    return jax.typeof(primal_or_aval).to_ct_aval()
+
+
+def as_cotangent_placement(gradient: jax.Array, primal_or_aval) -> jax.Array:
+    """Restore `gradient` to `primal_or_aval`'s Explicit cotangent placement (`to_ct_aval()`), delegating
+    replicated/sharded-to-unreduced lowering directly to `jax.sharding.reshard` (`placed_like`)."""
+    from ..sharding import placed_like
+
+    return placed_like(gradient, cotangent_aval(primal_or_aval))
+
+
+def align_cotangent_pair(first: jax.Array, second: jax.Array, target) -> tuple[jax.Array, jax.Array]:
+    """Align two Explicit cotangent contributions to `target`'s cotangent placement when their full
+    Explicit sharding specs (partitions or `unreduced`) disagree."""
+    from dew.mesh import explicit_placement
+
+    p0 = explicit_placement(jax.typeof(first))
+    p1 = explicit_placement(jax.typeof(second))
+    if p0 == p1:
+        return first, second
+    return as_cotangent_placement(first, target), as_cotangent_placement(second, target)
+
+
+def compatible_added(prior: jax.Array, d: jax.Array, matrix: jax.Array, *,
+                     transpose_rhs: bool, unreduced: frozenset[str]) -> bool:
+    """Whether `prior` can fuse into `d @ matrix`'s `_added` epilogue without losing a requested
+    partial contraction or clashing on Explicit free-axis partitions."""
+    from dew.mesh import explicit_placement, mesh_axes, spec_partitions
+
+    pp = explicit_placement(jax.typeof(prior))
+    dp = explicit_placement(jax.typeof(d))
+    mp = explicit_placement(jax.typeof(matrix))
+    if pp is None and dp is None and mp is None:
+        return True
+    if pp is not None and pp.spec.unreduced:
+        return False
+    if dp is None or mp is None:
+        return pp is None
+    d_parts = spec_partitions(dp.spec, d.ndim)
+    m_parts = spec_partitions(mp.spec, matrix.ndim)
+    m_contract = -1 if transpose_rhs else -2
+    m_free = -2 if transpose_rhs else -1
+    if unreduced and (unreduced & set(mesh_axes(d_parts[-1])) & set(mesh_axes(m_parts[m_contract]))):
+        return False
+    if set(mesh_axes(d_parts[-2])) & set(mesh_axes(m_parts[m_free])):
+        return False
+    if pp is None:
+        return True
+    p_parts = spec_partitions(pp.spec, prior.ndim)
+    return p_parts[-2] == d_parts[-2] and p_parts[-1] == m_parts[m_free]
+
+
+def select_placed(mask: jax.Array, on_true: jax.Array, on_false: jax.Array | None = None) -> jax.Array:
+    """`jnp.where(mask, on_true, on_false)` preserving Explicit `reduced`/`unreduced` metadata
+    (bypassing `jnp.where`'s `broadcast_shardings`, which rejects `reduced`/`unreduced` specs)."""
+    from dew.mesh import explicit_placement
+
+    from ..sharding import placed_like
+
+    placed = explicit_placement(jax.typeof(on_true))
+    if placed is None or (not placed.spec.unreduced and not placed.spec.reduced):
+        return jnp.where(mask, on_true, jnp.zeros((), on_true.dtype) if on_false is None else on_false)
+    cond = jax.sharding.reshard(
+        jnp.broadcast_to(mask, on_true.shape),
+        jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*placed.spec.partitions)),
+    )
+    if on_false is None:
+        other = placed_like(jnp.zeros_like(on_true), jax.typeof(on_true))
+    elif on_false.shape != on_true.shape:
+        other = jax.lax.broadcast_in_dim(
+            on_false, on_true.shape, tuple(range(on_true.ndim)), out_sharding=jax.typeof(on_true).sharding)
+    else:
+        other = on_false
+    return jax.lax.select(cond, on_true, other)
+
+
 def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
     """A kernel gradient of `as_groups(matrix)` in `matrix`'s own shape and Explicit cotangent placement."""
-    import functools
-
-    from dew.mesh import explicit_placement, summed_over, with_partitions
-
-    from ..sharding import mapped_part, placed_like
-
     if matrix.ndim == 2:
         shaped = jnp.squeeze(gradient, 0)
     else:
         shaped = gradient if matrix.ndim == 3 else gradient.reshape(matrix.shape)
-    ct_aval = jax.typeof(matrix).to_ct_aval()
-    target = explicit_placement(ct_aval)
-    if target is None:
-        return shaped
-    cur = explicit_placement(jax.typeof(shaped))
-    cur_unreduced = cur.spec.unreduced if cur is not None else frozenset()
-    missing = target.spec.unreduced - cur_unreduced
-    if not missing:
-        return placed_like(shaped, ct_aval)
-    aligned = jax.sharding.reshard(
-        shaped,
-        jax.sharding.NamedSharding(
-            target.mesh,
-            with_partitions(summed_over(target.spec, cur_unreduced), target.spec.partitions),
-        ),
-    )
+    return as_cotangent_placement(shaped, matrix)
 
-    def _to_unreduced(local: jax.Array) -> jax.Array:
-        keep = functools.reduce(
-            jnp.logical_and, (jax.lax.axis_index(axis) == 0 for axis in sorted(missing)))
-        return jnp.where(keep, local, jnp.zeros_like(local))
 
-    return jax.shard_map(
-        _to_unreduced, mesh=target.mesh,
-        in_specs=jax.sharding.PartitionSpec(),
-        out_specs=mapped_part(target.spec, missing),
-        axis_names=missing, check_vma=False,
-    )(aligned)
+def grouped_call(lhs, rhs, paired, group_sizes, layer=None, *, groups_read: bool = True) -> tuple:
+    """A call's matrix and its pair's as its launches read them, its group sizes (a dense product's one
+    group of every row) and the first group's matrix index where stacked (`layer_matrices`)."""
+    rhs, paired, layer = layer_matrices(rhs, paired, group_sizes, layer)
+    sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
+    if group_sizes is not None:
+        sizes = product_sizes(sizes, grouped_shape(rhs.shape)[0], stacked=layer is not None, read=groups_read)
+    stored = 1 if group_sizes is None else rhs.shape[1]
+    return rhs, paired, sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
+
+
+def held_sizes(group_sizes):
+    """Return host NumPy group sizes where already static, else the traced sizes."""
+    if isinstance(group_sizes, np.ndarray):
+        return lambda traced: group_sizes
+    return lambda traced: traced
+
+
+def matrices_grouped(rhs, paired, beside: tuple) -> tuple:
+    """A `gemm` call's matrices as its launches read them (`as_groups`): its own, its pair's, beside."""
+    return as_groups(rhs), None if paired is None else as_groups(paired), tuple(map(as_groups, beside))

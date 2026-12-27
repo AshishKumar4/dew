@@ -173,7 +173,8 @@ def for_products(model, variables: Variables, param_dtype=None) -> Variables:
     device holding each plane or on the host for a host-only read.
     """
     from dew.nn.dense import QUANTIZATION
-    from dew.nn.kernels.formats import PACKED_BANKS, NvFp4, placement_leaf
+    from dew.nn.host_memory import fetched
+    from dew.nn.kernels.formats import PACKED_BANKS, placement_leaf
     from dew.quantization import PackedDecode, _decoded_matrices, packed_values
 
     if QUANTIZATION not in variables or Storage.decoded(model).decoding in (None, np.dtype(jnp.bfloat16)):
@@ -187,8 +188,7 @@ def for_products(model, variables: Variables, param_dtype=None) -> Variables:
             return jax.ShapeDtypeStruct(bank.shape, dtype)
         if isinstance(first, np.ndarray):
             return np.asarray(PackedDecode(bank, []), dtype=dtype)
-        value = packed_values(bank) if isinstance(bank, NvFp4) else bank.admitted().decoded(jnp.float32)
-        return value.astype(dtype)
+        return packed_values(fetched(bank)).astype(dtype)
 
     return _decoded_matrices(variables, PACKED_BANKS, decoded)
 

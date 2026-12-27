@@ -16,7 +16,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 
 from dew.batch import Settled, Variables
-from dew.distributed.held_rows import NO_TABLES, HeldRows, padded_leaf
+from dew.distributed.held_rows import NO_TABLES, HeldRows, padded_leaf, table_groups
 from dew.distributed.regions import moved
 from dew.inference.pages import Transfers
 from dew.inference.prefix_store import Entry, Kind, PrefixStore
@@ -114,30 +114,33 @@ def on_mesh(variables: Variables, mesh: Mesh, tables: HeldRows = NO_TABLES) -> V
         spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
         return NamedSharding(mesh, spec, memory_kind=leaf.sharding.memory_kind if on_host(leaf) else None)
 
-    flat, structure = jax.tree_util.tree_flatten_with_path(variables)
-    shapes = [_held_on(tables, tuple(parameter_path(path)), leaf.shape, there(leaf)) for path, leaf in flat]
-    kept = [index for index, ((_, leaf), shape) in enumerate(zip(flat, shapes, strict=True))
+    placed, shapes = [], []
+    for group in table_groups(variables):
+        placed.extend(leaf for _, leaf in group)
+        shapes.extend(_held_on(tables, group, there))
+    kept = [index for index, (leaf, shape) in enumerate(zip(placed, shapes, strict=True))
             if shape == leaf.shape]
-    placed = [leaf for _, leaf in flat]
     for index, leaf in zip(kept, moved([placed[index] for index in kept], there,
-                                       phase="weights to the prefill mesh"), strict=True):
+                                       phase="weights to the prefill mesh", present=True), strict=True):
         placed[index] = leaf
     # In the tree's order, every process alike: a leaf other processes hold parts of is gathered
     # (`padded_leaf`).
-    for index in sorted(set(range(len(flat))) - set(kept)):
-        placed[index] = padded_leaf(placed[index], shapes[index], there(placed[index]))
-    return structure.unflatten(placed)
+    for index in sorted(set(range(len(placed))) - set(kept)):
+        placed[index] = padded_leaf(placed[index], shapes[index], there(placed[index]), present=True)
+    return jax.tree.unflatten(jax.tree.structure(variables), placed)
 
 
-def _held_on(tables: HeldRows, names: tuple[str, ...], shape: tuple[int, ...], target: NamedSharding
-             ) -> tuple[int, ...]:
-    """`shape`, of the leaf at `names`, each table axis `tables` names holding its own rows rounded up to the
-    devices `target` splits it over."""
-    held, parts = list(shape), spec_partitions(target.spec, len(shape))
-    for axis, rows, _ in tables.axes(names, len(shape)):
-        devices = math.prod(target.mesh.shape[name] for name in mesh_axes(parts[axis]))
-        held[axis] = -(-rows // devices) * devices
-    return tuple(held)
+def _held_on(tables: HeldRows, group, there):
+    """All the planes of one lookup use a row count divisible by each plane's shard count."""
+    path, leaf = group[0]
+    shapes = [list(value.shape) for _, value in group]
+    for axis, rows, _ in tables.axes(tuple(parameter_path(path)), leaf.ndim):
+        targets = (there(value) for _, value in group)
+        devices = math.lcm(*(math.prod(target.mesh.shape[name] for name in mesh_axes(
+            spec_partitions(target.spec, leaf.ndim)[axis])) for target in targets))
+        for shape in shapes:
+            shape[axis] = -(-rows // devices) * devices
+    return map(tuple, shapes)
 
 
 def without(pairs: list[tuple[int, int]], entry: int) -> list[tuple[int, int]]:

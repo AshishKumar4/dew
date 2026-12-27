@@ -64,17 +64,17 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
 
 @pytest.mark.parametrize("key_heads,per_key", [(16, False), (32, True)])
 def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(key_heads, per_key):
-    """Trace the same training call on Ampere and Hopper. Only the A10 shape takes the port by
-    measurement. An explicit choice takes precedence on the same operands."""
+    """The measured A10 and Hopper calls take the native forward and
+    backward. A named port still owns both products on the same inputs."""
     args = _delta_operands(key_heads, 32, per_key)
 
-    def choices(device):
-        return set(_measured_routes(Choice.GATED_DELTA_RULE, device, _delta_gradients, *args))
+    def choices(device, run):
+        return set(_measured_routes(Choice.GATED_DELTA_RULE, device, run, *args))
 
-    assert choices("sm86") == {("fla", True)}
-    assert choices("sm90") == {("rime", False)}
-    with generation.chosen(gated_delta_rule="rime"):
-        assert choices("sm86") == {("rime", False)}
+    for call in (_gated_delta, _delta_gradients):
+        assert choices("sm86", call) == choices("sm90", call) == {("rime", False)}
+        with generation.chosen(gated_delta_rule="fla"):
+            assert choices("sm86", call) == {("fla", False)}
 
 
 def test_gdn_on_an_h100_takes_the_measured_port_unless_pinned():

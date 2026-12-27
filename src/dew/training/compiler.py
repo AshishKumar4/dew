@@ -60,6 +60,7 @@ from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training import kept_steps
 from dew.training._candidates import (
+    PlanTraces,
     RunShape,
     Stepping,
     StepSettings,
@@ -73,6 +74,7 @@ from dew.training._candidates import (
     forget_program,
     head_templated,
     lowered_for,
+    objective_rung,
 )
 from dew.training._lowering import KernelReport, Lowered, routed
 from dew.training._windows import allocated_window, window_shapes
@@ -100,7 +102,6 @@ from dew.training.memory import (
     remat_stated as remat_stated_by,
     remat_topmost,
     resident_on,
-    rung_record,
     step_options,
     tiled_start,
 )
@@ -939,6 +940,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         # The loss's shape-only traces (`loss_shaped`), until the next plan is made: the run's fit check's
         # (`Trainer._whole_validated`) and its plan's candidates' read one trace.
         self._loss_shapes: dict[Hashable, tuple[tuple, bool]] = {}
+        self._plan_traces: PlanTraces = {}
         # Pre-trace cache metadata, recorded where a build packages its step or a run keeps its own
         # (`recording_pretrace`, row 18880), and any pre-trace AOT plan admitted during `Trainer._opened`
         # before state placement.
@@ -1561,8 +1563,9 @@ class StepCompiler[L, E](Ladder[L, E]):
                 split, candidate = planned.split, planned.candidate
                 memory = memory_record(planned.executable, local_devices(mesh), candidate.held, fits=True)
         finally:
-            # The plan made, its loss's traces are read no more (`loss_shaped`).
+            # Neither loss shapes nor option-only replays outlive a search.
             self._loss_shapes.clear()
+            self._plan_traces.clear()
         # An executable XLA:CPU loaded from JAX's cache serializes without its kernels
         # (`dew._cache.uncached`), so a CPU's step is kept by the process that built it.
         whole = planned.whole or next(iter(mesh.devices.flat)).platform != "cpu"
@@ -1743,8 +1746,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         traced = self._loss_shapes
 
         def loss_shape(view, rows, window: int, split: int, *, held=stepping.loss_shape) -> tuple:
-            rung = rung_record(self.objective, xla_defaults=False, narrow=True)
-            key = (window, split, json.dumps(rung, sort_keys=True), DeviceStep.identity_of(stepping.device),
+            key = (window, split, objective_rung(self.objective), DeviceStep.identity_of(stepping.device),
                    trace_context(), _shaped(view), _shaped(rows))
             if key not in traced:
                 before, schedule.pipelined = schedule.pipelined, False
@@ -1814,7 +1816,8 @@ class StepCompiler[L, E](Ladder[L, E]):
             # as the rung asked (`StepSettings.ns_group`, `.gathered`, `.loop_gathered`).
             grouped = dataclasses.replace(stepping, settings=dataclasses.replace(
                 stepping.settings, ns_group=ns_group, gathered=gathered, loop_gathered=loop_gathered))
-            return candidate_for(grouped, state, batch, schedule, placement, replicated, split, narrow)
+            return candidate_for(grouped, state, batch, schedule, placement, replicated, split, narrow,
+                                 plan=self._plan_traces)
 
         record_path, key, recorded, source, policy = self._search_start(
             state, batch, candidates, mesh, settings, examples=stepping.shape.examples)

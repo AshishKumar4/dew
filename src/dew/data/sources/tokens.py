@@ -74,16 +74,20 @@ class TokenRecords:
         return tuple(_TokenShard(index.values, self.documents.start(shard))
                      for shard, index in enumerate(self.indexes))
 
-    def _document(self, index: int) -> np.ndarray:
+    def document(self, shard: _TokenShard, row: int) -> np.ndarray:
+        """One producer record, shared by indexed documents and contiguous spans."""
         from .codec import decode
 
-        payload = self.records[index]
+        payload = self.records[shard.row_start + row]
         if not isinstance(payload, bytes):
             raise TypeError("ArrayRecord token document is not bytes")
         value = decode(payload)
         if not isinstance(value, Mapping) or self.field not in value:
             raise ValueError(f"token document lacks field {self.field!r}")
-        return np.asarray(value[self.field], dtype=self.dtype)
+        tokens = np.asarray(value[self.field], dtype=self.dtype)
+        if len(tokens) != int(shard.columns[row, LENGTH]):
+            raise ValueError("token document differs from the producer's length index")
+        return tokens
 
     @cached_property
     def spans(self) -> Ranges:
@@ -109,9 +113,7 @@ class TokenRecords:
                 row_start = beginning + (int(ends[row - 1]) if row else 0)
                 if row_start >= stop:
                     break
-                tokens = self._document(shard.row_start + row)
-                if len(tokens) != int(shard.columns[row, LENGTH]):
-                    raise ValueError("token document differs from the producer's length index")
+                tokens = self.document(shard, row)
                 pieces.append(tokens[max(start - row_start, 0) : stop - row_start])
         return np.concatenate(pieces) if pieces else np.empty(0, dtype=self.dtype)
 
@@ -254,27 +256,32 @@ class TokenFiles(Dataset):
 
     def records(self, read: Read) -> Records:
         """Each document by index (`document_ends`), in every read."""
-        documents = _TokenDocuments(self.tokens, self.document_ends())
+        documents = self._documents
         if read != "memory":
             return documents
         try:
             return tuple(documents[index] for index in range(len(documents)))
         finally:
             documents.close()
+
     def document_ends(self) -> np.ndarray:
         """Where each document ends among the export's tokens: each record its producer wrote, by its
         length index (`TokenRecords.shards`), a shard's after the shard before it, an EOS its tokens spell
         within it or not, as the documents it exported were (`dew.data.text.export_tokens`). An empty
         record holds no document, so none is read of it."""
-        return self._ends
+        return self._documents.ends
 
     @cached_property
-    def _ends(self) -> np.ndarray:
+    def _documents(self) -> _TokenDocuments:
         tokens = self.tokens
         each = (shard.ends.astype(np.int64) + tokens.spans.start(index)
                 for index, shard in enumerate(tokens.shards))
         ends = np.concatenate([np.zeros(0, np.int64), *each])
-        return ends[np.diff(ends, prepend=0) > 0]
+        present = np.diff(ends, prepend=0) > 0
+        if present.all():
+            return _TokenDocuments(tokens, ends, range(len(ends)))
+        rows = np.flatnonzero(present)
+        return _TokenDocuments(tokens, ends[rows], rows)
 
     def manifest(self) -> ShardManifest:
         return _indexed_manifest(self, self.url, 1024)
@@ -285,17 +292,19 @@ class TokenFiles(Dataset):
 
 @dataclass(frozen=True)
 class _TokenDocuments:
-    """A token store's documents by index, each the span its index names."""
+    """A document's producer row, also when empty records interrupt the order."""
 
     tokens: TokenRecords
     ends: np.ndarray
+    rows: range | np.ndarray
 
     def __len__(self) -> int:
         return len(self.ends)
 
     def __getitem__(self, index: int) -> Batch:
-        start = int(self.ends[index - 1]) if index else 0
-        return {"text": self.tokens[start : int(self.ends[index])].astype(np.int32)}
+        shard, row = self.tokens.documents.locate(int(self.rows[index]))
+        tokens = self.tokens.document(self.tokens.shards[shard], row)
+        return {"text": tokens.astype(np.int32, copy=False)}
 
     def close(self) -> None:
         self.tokens.close()

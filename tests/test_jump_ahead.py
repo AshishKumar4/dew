@@ -122,6 +122,7 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release
     0.72 GiB short to the start's 0.70; row 20352: a release the schedule prices at nothing is deferred,
     never ruled out). An fp32 decoder's step holds no copies: its copy-free form is its own program, which no
     jump nor climb asks again (row 14129)."""
+    from dew.telemetry.compiles import Compiles
     from dew.training.planning import PlanRefused
 
     def stated(limit: int, dtype: str) -> Trainer:
@@ -134,8 +135,12 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"needs-{dtype}"))
         whole = need_ahead(stated(ROOMY, dtype), HEAVY_TEXT)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"plan-{dtype}"))
-        with pytest.raises(PlanRefused) as refused:
+        with Compiles("step") as built, pytest.raises(PlanRefused) as refused:
             planned(stated(whole * 3 // 4, dtype), HEAVY_TEXT)
+        # The split, head and rematerialization are fixed. Only changing the
+        # copies changes the trace, even for a user objective with no cache key.
+        traces = sum(program.kind == "traced" for program in built.programs)
+        assert traces == len({probe.rung["narrow"] for probe in refused.value.probes})
         return [(probe.fits, probe.rung["narrow"], probe.rung["xla_defaults"])
                 for probe in refused.value.probes]
 

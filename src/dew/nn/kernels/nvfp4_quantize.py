@@ -9,12 +9,10 @@ first. Its selector (`QUANTIZE`) takes the
 launch where the products it feeds run block-scaled (`mx_quantize.takes_launch`), else XLA's arithmetic."""
 
 
-import functools
-
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels import bits, formats, generation
+from dew.nn.kernels import bits, generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.mx_quantize import QuantizeCase, e4m3, launched, rime_quantized, supports, takes_launch
 from dew.nn.kernels.product import NVFP4
@@ -38,7 +36,7 @@ def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, 
     scale carries a derivative. The launch takes the rounded operands as constants."""
     from dew.nn.kernels.formats import live_rows
 
-    if not launched(QUANTIZE, x, transpose=transpose):
+    if not launched(QUANTIZE, x, transpose=transpose, slices=slices):
         return None
     tensor = (bits.nvfp4_own_scale(live_rows(x, live).astype(jnp.float32)) if tensor_scale is None
               else bits.nvfp4_given_scale(tensor_scale))
@@ -49,33 +47,32 @@ def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, 
 
 def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, live: jax.Array | None = None,
            tiled: bool = False, slices: tuple[int, ...] = ()) -> tuple[jax.Array, jax.Array]:
-    """Rime's launch over `x` (`[..., rows, depth]`, `rime.block_quantize`) at the fp32 scalar `tensor`:
-    codes two a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]` and
-    `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
+    """Rime's single-pass launch over `x` (`[..., rows, depth]`, `rime.block_quantize`) at the fp32 scalar
+    `tensor`: codes two a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]`
+    and `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
     `[..., depth, rows / 16]`, by `coded`'s rule. `live`, an int32 scalar: each matrix's rows (the last axis
     but one) from it on read as zeros, every row read where None. `tiled`, the scales stored in their
-    block-scale tiles (`formats.scales_tiled`'s shape) as the products read them. With `slices`, each
-    block's residual terms (`bits.nvfp4_slices`), a launch a term coding what the terms before it left, the
-    codes and scales of each requested term beside one another in each block (`_interleaved`, as
-    `formats.NvFp4Block.quantized` lays them; one launch reading the source once for every term is Rime's to
-    come); their scales land at the same indices as the codes."""
+    block-scale tiles (`formats.scales_tiled`'s shape) as the products read them. With `slices`, one launch
+    reads each tile once and interleaves all requested residual terms (`bits.nvfp4_slices`) per 16-value
+    block in `(codes, scales)`."""
+    codes, scales = rime_quantized(
+        x, format="nvfp4", transpose=transpose, tiled_scales=tiled, live=live,
+        tensor_scale_buf=tensor, slices=slices, accurate=generation.numerics().forms == "accurate")
+    return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
 
-    accurate = generation.numerics().forms == "accurate"
 
-    def encode(values, scale, *, tiled: bool = False):
-        codes, scales = rime_quantized(values, format="nvfp4", transpose=transpose, tiled_scales=tiled,
-                                       live=live, tensor_scale_buf=scale, accurate=accurate)
+def sliced_coded(values: jax.Array, tensor: jax.Array, slices: tuple[int, ...], *,
+                 fast: bool) -> tuple[jax.Array, jax.Array]:
+    """fp32 `values`' interleaved NVFP4 codes and scale bytes for residual `slices` (`bits.nvfp4_slices`),
+    blocked along the last axis: `rime.block_quantize`'s sliced meaning."""
+    def encode(blocks, scale):
+        codes, scales = coded(blocks, scale, fast=fast)
         return codes, scales, scale
 
-    if not slices:
-        codes, scales, _ = encode(x, tensor, tiled=tiled)
-        return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
-    terms, _ = bits.nvfp4_slices(x.astype(jnp.float32), tensor, slices, encode=encode,
-                                 restore=functools.partial(_restored, transpose=transpose))
+    terms, _ = bits.nvfp4_slices(values, tensor, slices, encode=encode, restore=_restored)
     codes, scales = (_interleaved(each, per)
                      for each, per in zip(zip(*terms, strict=True), (NVFP4.depth // 2, 1), strict=True))
-    scales = jax.lax.bitcast_convert_type(scales, NVFP4.scale)
-    return codes, formats.scales_tiled(scales) if tiled else scales
+    return codes, scales
 
 
 def _interleaved(terms: tuple[jax.Array, ...], per: int) -> jax.Array:
@@ -84,14 +81,13 @@ def _interleaved(terms: tuple[jax.Array, ...], per: int) -> jax.Array:
     return jnp.stack([each.reshape(*lead, along // per, per) for each in terms], axis=-2).reshape(*lead, -1)
 
 
-def _restored(codes: jax.Array, scales: jax.Array, *, transpose: bool) -> jax.Array:
-    """The values a term's `codes` and scale bytes stand for (each code times its block's E4M3 scale), in
-    the source's layout: what the next term codes the rest of (`bits.nvfp4_slices`' `restore`)."""
+def _restored(codes: jax.Array, scales: jax.Array) -> jax.Array:
+    """The values a term's `codes` and scale bytes stand for (each code times its block's E4M3 scale),
+    blocked along the last axis: what the next term codes the rest of (`bits.nvfp4_slices`' `restore`)."""
     shifts = jax.lax.broadcasted_iota(jnp.uint32, (*codes.shape, 2), codes.ndim) * jnp.uint32(4)
     nibbles = (codes.astype(jnp.uint32)[..., None] >> shifts) & jnp.uint32(15)
     blocks = bits.decoded(nibbles.reshape(*codes.shape[:-1], -1, NVFP4.depth), bits.E2M1)
-    values = (blocks * bits.scales_decoded(scales)[..., None]).reshape(*codes.shape[:-1], -1)
-    return jnp.swapaxes(values, -2, -1) if transpose else values
+    return (blocks * bits.scales_decoded(scales)[..., None]).reshape(*codes.shape[:-1], -1)
 
 
 def coded(values: jax.Array, tensor: jax.Array, *, fast: bool) -> tuple[jax.Array, jax.Array]:

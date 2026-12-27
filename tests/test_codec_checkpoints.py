@@ -95,13 +95,13 @@ PACKED_ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
 
 
 def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None = None,
-                 activations: bool = False, *, experts: int = 0) -> Path:
+                 activations: bool = False, *, experts: int = 0, width: int = 256, heads: int = 4) -> Path:
     """Qwen3 with packed MLP weights, optionally packed attention and head.
     When activations are quantized, store a separate scale for every linear input."""
     import ml_dtypes
     from safetensors.numpy import save_file
 
-    width, inner, heads, kv, head = 256, 256, 4, 2, 64
+    inner, kv, head = 256, 2, 64
     rng = np.random.default_rng(0x11674 if experts else 0x8550)
     bf16 = ml_dtypes.bfloat16
 
@@ -217,8 +217,11 @@ def test_a_modelopt_sources_w4a4_linears_served_packed_quantize_their_inputs_as_
                     else leaf) for path, leaf in held.items()}
     rescaled = {**packed.variables, QUANTIZATION: unflatten_dict(moved)}
     tokens, = draw(0)
-    assert not np.array_equal(np.asarray(served(rescaled, tokens)),
-                              np.asarray(served(packed.variables, tokens)))
+    changed = np.asarray(served(rescaled, tokens))
+    assert not np.array_equal(changed, np.asarray(served(packed.variables, tokens)))
+    packed.save(tmp_path / "calibrated", variables=rescaled)
+    reread = Pretrained.load(tmp_path / "calibrated", dtype="bfloat16", packed_weights=True)
+    np.testing.assert_array_equal(served(reread.variables, tokens), changed)
     with pytest.raises(ValueError):
         Pretrained.load(source, dtype="float32", packed_weights=True)
 
@@ -272,6 +275,226 @@ def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_dec
         parts = (stem, stem + "_scale", stem + "_scale_2")
         assert_same_stored_tensors({part: np.asarray(exported[part]) for part in parts},
                                    {part: stored[part] for part in parts})
+
+
+def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions(tmp_path, monkeypatch):
+    """The teacher's embedding, query width and MLP width differ.
+    Its checkpoint predates packed descriptors and exposes only the student at inference.
+    """
+    import orbax.checkpoint as ocp
+
+    from dew.checkpoints._packed import _stored, typed_tree
+    from dew.nn.kernels.formats import NvFp4
+    from dew.quantization import QUANTIZATION, decoded_packed
+
+    _legacy_frozen_teacher(tmp_path, monkeypatch)
+    source = _w4a16_qwen3(tmp_path / "teacher", attention=True, untied=0.01, width=160, heads=6)
+    teacher = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
+    nested = {"teacher": teacher.variables}
+    tree = ocp.tree.serialize_tree(_stored(nested))
+    expected = decoded_packed(teacher.variables)["params"]
+    for root, supplied in (((), tree), (("variables", "teacher"), tree["teacher"])):
+        read = typed_tree(supplied, {}, root=root)
+        decoded = decoded_packed(read if root else read["teacher"])
+        jax.tree.map(np.testing.assert_array_equal, decoded["params"], expected)
+
+    # A six-head read with the output gate packed beside Q, and a
+    # three-to-one grouped read with 64-wide keys and 32-wide values.
+    for query, value, depth in ((768, 128, 384), (384, 64, 192)):
+        shapes = {"q_proj": (160, query), "k_proj": (160, 128), "v_proj": (160, value),
+                  "o_proj": (depth, 160)}
+        attention = {name: {"kernel": NvFp4.quantized(jnp.ones(shape))} for name, shape in shapes.items()}
+        raw = ocp.tree.serialize_tree(_stored({QUANTIZATION: {"self_attn": attention}}))
+        found = typed_tree(raw, {}, root=("variables", "teacher"))
+        actual = decoded_packed(found)["params"]["self_attn"]
+        for name, shape in shapes.items():
+            assert actual[name]["kernel"].shape == shape
+
+    # A doubled four-head projection fits the very same stage as an
+    # ordinary eight-head one. A zero tail even makes their bytes equal.
+    from dew.checkpoints._packed import _unstored
+
+    shapes = {"q_proj": (64, 256), "k_proj": (64, 64), "v_proj": (64, 64)}
+    kernels = {name: {"kernel": NvFp4.quantized(jnp.ones(shape))} for name, shape in shapes.items()}
+    for depth in (128, 256):
+        output = jnp.arange(depth)[:, None] < 128
+        kernels["o_proj"] = {"kernel": NvFp4.quantized(jnp.broadcast_to(output, (depth, 64)))}
+        template = {QUANTIZATION: {"self_attn": kernels}}
+        raw = ocp.tree.serialize_tree(_stored(template))
+        restored = typed_tree(raw, {}, root=("variables", "teacher"))
+        headers = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), restored)
+        planes = _unstored(restored, headers)
+        bound = _unstored(planes, template)
+        assert jax.tree.structure(bound) == jax.tree.structure(template)
+        raw["params"] = {"self_attn": {"o_proj": {"lora_A": jnp.ones((depth, 4))}}}
+        adapted = typed_tree(raw, {}, root=("variables", "teacher"))
+        assert adapted[QUANTIZATION]["self_attn"]["o_proj"]["kernel"].shape == (depth, 64)
+
+
+def _legacy_frozen_teacher(tmp_path, monkeypatch):
+    """The 256-wide teacher needs no padding. Both reads see the same weights."""
+    import optax
+
+    from dew import checkpoints as store
+    from dew.objectives import DistillationObjective
+    from dew.objectives.lm import LMObjective
+    from dew.training import Trainer
+
+    describe = store.step_record
+
+    def earlier(*args, **kwargs):
+        record = describe(*args, **kwargs)
+        del record["packed"]
+        return record
+
+    teacher = Pretrained.load(_w4a16_qwen3(tmp_path / "exact"), dtype="bfloat16", packed_weights=True)
+    task = DistillationObjective(LMObjective(teacher.model, 7),
+                                 LMObjective(teacher.model, 7, variables=teacher.variables))
+    state = Trainer(task, optax.sgd(0.01), key=0).initial_state()
+    with store.Checkpoints(str(tmp_path / "run")) as checkpoints:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "step_record", earlier)
+            checkpoints.save(0, state, artifact=task.inference_record())
+            checkpoints.wait()
+        host, _ = checkpoints.restore(None, 0)
+        placed, _ = checkpoints.restore(state, 0)
+    expected = state.variables["teacher"]
+    for tree in (host["variables"]["teacher"], placed.variables["teacher"]):
+        jax.tree.map(np.testing.assert_array_equal, tree, expected)
+
+
+@attending("reference")
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("layout", ["native", "hf", "ternary", "w4a4"])
+def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, layout):
+    """A native release keeps the codes and projection depths. A Hugging Face
+    release writes the embedding its decoder reads, including a tied head.
+    """
+    from dew._cli.main import main
+    from dew.checkpoints import Checkpoints
+    from dew.interop.drawn import initialized
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.formats import NvFp4
+    from dew.objectives.lm import LMObjective
+    from dew.quantization import QUANTIZATION, coded_tables
+    from dew.state import TrainState
+
+    if layout == "w4a4":
+        source = _w4a16_qwen3(tmp_path / "modelopt", activations=True)
+        decoder = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
+        # A direct source write has the original input codec. The run's
+        # inferred Qwen3 format has no equivalent to it.
+        exported = decoder.export()
+        original = read_weights(source)
+        for name in PACKED_MLP:
+            scale = f"model.layers.0.mlp.{name}.input_scale"
+            np.testing.assert_array_equal(exported[scale], original[scale])
+        model, variables = decoder.model, decoder.variables
+    elif layout != "hf":
+        from dew.nn.kernels.formats import Bf16Window, TernaryWeights
+
+        if layout == "native":
+            model = CausalTransformer(emb_features=256, num_layers=1, num_heads=2, vocab_size=96,
+                                      max_seq_len=16, mlp_features=32, mlp="swiglu", attention_bias=False,
+                                      dtype="bfloat16", parallel_residual=True, shared_parallel_norm=True,
+                                      head_bias=True, position_embedding="learned")
+        else:
+            # This decoder's fields alone fit Qwen3. A ternary projection
+            # changes how it reads tokens, not just its kernel values.
+            decoder = Pretrained.load(CODECS.parent / "hf/qwen3-tiny", dtype="bfloat16")
+            model = decoder.model.clone(emb_features=256, head_dim=64)
+        variables = initialized(model, jax.random.key(0))
+        layer = variables["params"]["layers_0"]
+        down = NvFp4.quantized(layer["mlp"].pop("down_proj")["kernel"])
+        q = layer["self_attn"].pop("q_proj")["kernel"]
+        k = layer["self_attn"].pop("k_proj")["kernel"]
+        attention = {"q_proj": {"kernel": Bf16Window.of(q.astype(jnp.bfloat16))},
+                     "k_proj": {"kernel": TernaryWeights.of(k, scale=jnp.full((k.shape[-1],), 0.04))}}
+        variables[QUANTIZATION] = {"layers_0": {"mlp": {"down_proj": {"kernel": down}},
+                                                "self_attn": attention}}
+    else:
+        decoder = Pretrained.load(CODECS.parent / "hf/qwen3-tiny", dtype="float32")
+        model, variables = decoder.model, decoder.variables
+    coded = coded_tables(variables, sites=("embed_tokens",))
+    objective = LMObjective(model, seq_len=8, variables=coded)
+    one = jnp.asarray(1, jnp.int32)
+    state = TrainState(step=one, microstep=one, updates=one, variables=coded, opt_state=(),
+                       ema=None, key=jax.random.key(0), scale=None, window_size=one)
+    source, export = tmp_path / "run", tmp_path / "release"
+    with Checkpoints(str(source)) as checkpoints:
+        checkpoints.save(1, state, artifact=objective.inference_record())
+    assert main(["export", str(source), str(export)]) == 0
+
+    released = Pretrained.load(export, dtype=model.dtype)
+    if layout != "hf":
+        shapes = Pretrained.load(export, dtype=model.dtype, weights=False)
+        assert jax.tree.structure(shapes.variables) == jax.tree.structure(coded)
+        jax.tree.map(np.testing.assert_array_equal, released.variables, coded)
+        from dew.distributed.placement import Layout, MeshSpec
+        from dew.inference.models import ReleasedRun
+
+        mesh, placement = MeshSpec(tensor=2), Layout(min_shard=1)
+        placed = Pretrained.load(export, dtype=model.dtype, mesh=mesh, layout=placement)
+        saved = ReleasedRun.of(export)
+        host = saved.variables(ema=None, on_host=True)
+        deferred = saved.placement(mesh=mesh, layout=placement).place(host)
+        for tree in (placed.variables, deferred):
+            planes = tree[QUANTIZATION]
+            checked = [planes["embed_tokens"]]
+            if layout != "w4a4":
+                checked.append(planes["layers_0"]["self_attn"])
+            for plane in jax.tree.leaves(checked):
+                assert plane.sharding.shard_shape(plane.shape) == (plane.shape[0] // 2, *plane.shape[1:])
+    else:
+        table = coded[QUANTIZATION]["embed_tokens"]["embedding"]
+        np.testing.assert_array_equal(read_weights(export)["model.embed_tokens.weight"], table.decoded())
+    ids = jnp.asarray([[2, 7, 4, 3, 2]], jnp.int32)
+    np.testing.assert_array_equal(released.model.apply(released.variables, ids), model.apply(coded, ids))
+    if layout == "ternary":
+        from dew.interop.decoder_parts import ExportRefused
+        from dew.interop.pretrained import PretrainedDecoder
+
+        bundle = PretrainedDecoder.from_model(model, variables)
+        with pytest.raises(ExportRefused):
+            bundle.export()
+
+
+def test_an_untied_mxfp8_head_exposes_the_vocabulary_rows_its_planes_encode():
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.fake_quant import mxfp8_on_host
+    from dew.nn.kernels.formats import MxFp8Bank
+    from dew.quantization import QUANTIZATION
+
+    model = CausalTransformer(emb_features=64, num_heads=2, num_layers=1, vocab_size=96,
+                              max_seq_len=8, tie_embeddings=False, dtype="bfloat16")
+    weights = jax.random.normal(jax.random.key(0), (64, 96))
+    matrix = MxFp8Bank.of(weights)
+    rows = mxfp8_on_host(np.asarray(matrix.codes), np.asarray(matrix.scales))
+    pinned = weights.sharding.with_memory_kind("pinned_host")
+    read = jax.jit(lambda bank: model.apply({QUANTIZATION: {"lm_head": {"kernel": bank}}},
+                                           method=model.vocabulary_rows))
+    for bank in (matrix, jax.device_put(matrix, pinned)):
+        np.testing.assert_array_equal(read(bank), rows)
+
+    from dew.interop.drawn import initialized
+    from dew.lora import LoRA
+
+    variables = initialized(model, jax.random.key(1))
+    del variables["params"]["lm_head"]
+    variables[QUANTIZATION] = {"lm_head": {"kernel": matrix}}
+    adapted = LoRA(rank=2, modules=("lm_head",)).apply(model, variables, key=2)
+    factors = adapted.variables["params"]["lm_head"]
+    factors["lora_B"] = jnp.full_like(factors["lora_B"], 0.1)
+
+    @jax.jit
+    def projected(tree):
+        table = adapted.model.apply(tree, method=adapted.model.vocabulary_rows)
+        return table, adapted.model.apply(tree, jnp.asarray([[1, 2]], jnp.int32))
+
+    resident = projected(adapted.variables)
+    assert not np.array_equal(resident[0], rows)
+    factors["lora_A"] = jax.device_put(factors["lora_A"], pinned)
+    jax.tree.map(np.testing.assert_array_equal, projected(adapted.variables), resident)
 
 
 def _decoded_truth(model, dense):
@@ -467,6 +690,7 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
                 dict(export.requantize(changed, tuple(shards), {part: stored[part] for part in stored}))
 
 
+@pytest.mark.mesh(devices=2)
 def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     """Mixtral stores gate, down and up as w1, w2 and w3. Serve the gate
     packed, keep a partially packed up projection dense, and write the
@@ -524,6 +748,7 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     finally:
         SOURCE_SHAPES.reset(token)
     assert jax.tree.structure(ahead.variables) == jax.tree.structure(wide.variables)
+    _direct_shapes(tmp_path, wide)
     np.testing.assert_array_equal(
         wide.variables["params"]["layers_0"]["mlp"]["experts"]["gate_proj"]["kernel"][0, :32, 0],
         tensors[gates[0]][0, :32].astype(np.float32) * 3)
@@ -560,6 +785,51 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     expected = logits(coded, tokens)
     for tree in (plain["variables"], placed["variables"]):
         np.testing.assert_array_equal(logits(tree, tokens), expected)
+    _average_mixtral(tmp_path, live, coded, tokens)
+
+
+def _average_mixtral(tmp_path, live, coded, tokens):
+    """The up projection is packed in one run, dense and zero in the other."""
+    import optax
+
+    from dew.checkpoints import Checkpoints, averaged
+    from dew.objectives.lm import LMObjective
+    from dew.quantization import QUANTIZATION, decoded_packed
+    from dew.training import Layout, MeshSpec, Trainer
+
+    dense = decoded_packed(live.variables)
+    up = dense["params"]["layers_0"]["mlp"]["experts"]["up_proj"]
+    kernel = up["kernel"]
+    up["kernel"] = np.zeros_like(kernel)
+    paths = [tmp_path / "packed", tmp_path / "dense"]
+    for path, tree in zip(paths, (coded, dense), strict=True):
+        objective = LMObjective(live.model, 7, variables=tree, ema_decay=None)
+        state = Trainer(objective, optax.sgd(0.01), key=1).initial_state()
+        with Checkpoints(str(path)) as checkpoints:
+            checkpoints.save(0, state, artifact=objective.inference_record())
+            checkpoints.wait()
+    mean = averaged(paths, ema=False, mesh=MeshSpec(fsdp=2), layout=Layout(min_shard=1))
+    actual = mean.variables["params"]["layers_0"]["mlp"]["experts"]["up_proj"]["kernel"]
+    assert not actual.is_fully_replicated
+    np.testing.assert_array_equal(actual, kernel / 2)
+    embedding = coded[QUANTIZATION]["embed_tokens"]["embedding"].decoded()
+    midpoint = (np.asarray(embedding) + np.asarray(dense["params"]["embed_tokens"]["embedding"])) / 2
+    up["kernel"] = kernel / 2
+    dense["params"]["embed_tokens"]["embedding"] = midpoint
+    jax.tree.map(np.testing.assert_array_equal, mean.variables, dense)
+    # Products must take the same FSDP reductions on both sides.
+    placed = jax.tree.map(lambda leaf, value: jax.device_put(value, leaf.sharding), mean.variables, dense)
+    applied = jax.jit(mean.model.build().apply)(mean.variables, tokens)
+    np.testing.assert_array_equal(applied, jax.jit(live.model.apply)(placed, tokens))
+
+
+def _direct_shapes(source, wide):
+    """An expert projection with even one non-power scale stays dense at either product dtype."""
+    for dtype in ("bfloat16", "float32"):
+        shapes = Pretrained.load(source, dtype=dtype, packed_weights=True, weights=False)
+        live = wide if dtype == "float32" else Pretrained.load(source, dtype=dtype, packed_weights=True)
+        assert jax.tree.map(lambda x: (x.shape, x.dtype), shapes.variables) == jax.tree.map(
+            lambda x: (x.shape, x.dtype), live.variables)
 
 
 def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stores():

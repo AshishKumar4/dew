@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import jax
 
 from dew import _facts
+from dew._coordination import spanned
 from dew._facts import Facts
 from dew._records import JSON
 from dew.nn.kernels import generation, refusals, restarts
@@ -66,7 +67,7 @@ def found(asked: str, mesh: Mesh) -> AheadOfTime | None:
         return None
     facts, _, step = held.partition(b"\n")
     try:
-        if (moved := restarts.moved_fact(restarts.spanned(mesh))(json.loads(facts))) is not None:
+        if (moved := restarts.moved_fact(spanned(mesh))(json.loads(facts))) is not None:
             _log.info("the step kept for this run is compiled again: %s answers another way in this process",
                       moved)
             return None
@@ -124,7 +125,7 @@ def keep(name: str, step: Callable[[], AheadOfTime | None], mesh: Mesh, reads: F
     def packaged_and_kept() -> None:
         try:
             made = step()
-            facts = json.dumps(restarts.facts_told(asked_again, restarts.spanned(mesh))).encode()
+            facts = json.dumps(restarts.facts_told(asked_again, spanned(mesh))).encode()
         except (TypeError, ValueError) as refused:
             _log.info("the run's step is traced again by its next process: %s", str(refused))
             return

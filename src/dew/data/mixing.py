@@ -123,16 +123,15 @@ class CorpusCounts:
         (`MEMBERS`), and a counter that weighs rows its valid target `tokens`."""
         self.delivered_rows += 1
         self.tokens += tokens or 0
+        is_record = isinstance(element, Mapping)
         if examples is not None:
             self.accepted += examples
-        elif not isinstance(element, Mapping):
-            self.accepted += int(self.rows)
-        elif self.examples:
+        elif is_record and self.examples:
             consumed, refused = accounts(element)
             self.accepted += consumed - refused
         else:
             self.accepted += int(self.rows)
-        if not isinstance(element, Mapping):
+        if not is_record:
             return
         self.truncated += int(bool(element.get("_dew_truncated", False)))
         for kind, (rows, removed) in element.get("_dew_cut", {}).items():
@@ -141,7 +140,8 @@ class CorpusCounts:
             self.cut_removed[kind] += int(removed)
         for reason, count in element.get("_dew_rejected", {}).items():
             self.left_out[reason] += int(count)
-        self.left_out_cut.update(element.get("_dew_left_out_cut", {}))
+        if cuts := element.get("_dew_left_out_cut"):
+            self.left_out_cut.update(cuts)
         for reason, count in element.get("_dew_declined", {}).items():
             self.declined[reason] += int(count)
 
@@ -192,24 +192,23 @@ class CorpusCounts:
 
     def state(self) -> Mapping[str, object]:
         """Its counters (`counters`) as a saved position keeps them."""
-        return {field.name: dict(value) if isinstance(value := getattr(self, field.name), Counter) else value
-                for field in COUNTERS}
+        return {**{name: getattr(self, name) for name in NUMBERS},
+                **{name: dict.copy(getattr(self, name)) for name in BY_KIND}}
 
     def restore(self, state: Mapping[str, object]) -> None:
         """Its counters read back from a saved position (`state`), each by its codec."""
-        for field in COUNTERS:
-            held = state[field.name]
-            setattr(self, field.name, integer(held, field.name) if field.metadata == COUNT else Counter(
-                {kind: integer(value, kind) for kind, value in record(held, field.name).items()}))
+        for name in NUMBERS:
+            setattr(self, name, integer(state[name], name))
+        for name in BY_KIND:
+            values = record(state[name], name)
+            setattr(self, name, Counter({kind: integer(value, kind) for kind, value in values.items()}))
 
     def add(self, counts: CorpusCounts) -> None:
         """Add `counts`, another iterator's of the records it read, to its counters."""
-        for field in COUNTERS:
-            held = getattr(self, field.name)
-            if isinstance(held, Counter):
-                held.update(getattr(counts, field.name))
-            else:
-                setattr(self, field.name, held + getattr(counts, field.name))
+        for name in NUMBERS:
+            setattr(self, name, getattr(self, name) + getattr(counts, name))
+        for name in BY_KIND:
+            getattr(self, name).update(getattr(counts, name))
 
     def followed(self, reader: CorpusCounts) -> CorpusCounts:
         """These counts of the prefix a memory read ran, followed by `reader`'s of the stages it
@@ -394,7 +393,8 @@ class _KeepAccepted:
 
 COUNTER = "dew.corpus_counts"
 """A corpus counter's key in its Grain position."""
-COUNTERS = tuple(field for field in dataclasses.fields(CorpusCounts) if field.metadata in (COUNT, KINDS))
+NUMBERS = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == COUNT)
+BY_KIND = tuple(field.name for field in dataclasses.fields(CorpusCounts) if field.metadata == KINDS)
 
 
 class _CountedIterator[Element](pygrain.DatasetIterator[Element]):

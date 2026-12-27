@@ -16,6 +16,7 @@ import itertools
 import logging
 import statistics
 import time
+from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 
@@ -27,7 +28,7 @@ from jax.experimental import checkify
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cache
-from dew._coordination import agreed_reads
+from dew._coordination import agreed_values, spanned, within
 from dew._devices import device_memory
 from dew._pool import host_resources, share_among, sharing_key
 from dew._records import JSON
@@ -96,7 +97,7 @@ from dew.inference.serving_room import (
 from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields, shared_fields
 from dew.inference.serving_sizes import Padding, Step, StepSizes
 from dew.mesh import batch_axes
-from dew.nn.kernels import generation, restarts
+from dew.nn.kernels import generation
 from dew.nn.kernels.options import Fetched, OuterProgram, compiled_together, compiler_options, shapes_of
 from dew.nn.kv_cache import pooled_in
 from dew.nn.numerics import Numerics
@@ -113,7 +114,7 @@ from dew.telemetry.room import stated
 _log = logging.getLogger(__name__)
 
 
-_POOLED_SERVERS = itertools.count()
+_POOLED_SERVERS: defaultdict[tuple[int, ...], Iterator[int]] = defaultdict(itertools.count)
 """The servers made over several processes, each made on every one, so its number is the same on each: what
 names its stream of agreements (`agreeing_apart`)."""
 
@@ -143,10 +144,10 @@ class Programs:
         self.local = local_groups(self._admitted, slots, self.groups)
         """The groups of slots on this process's devices, which it seats and reads: every group on one
         process; on a mesh over several, each process its own."""
-        self.pooled = self._admitted is not None and not self._admitted.is_fully_addressable
+        self.processes = spanned(mesh)
+        """The processes whose work the server is (`within`)."""
+        self.pooled = len(self.processes) > 1
         """Whether the server's mesh spans several processes, which step it together."""
-        self._processes = restarts.spanned(mesh)
-        """The processes whose work the server is (`restarts.within`)."""
         self.apart = apart
         """Where the prompts prefill, where that is a mesh of their own (`Server.from_task`)."""
         # Nothing of the server's own: dropping a server frees its cache and weights at once.
@@ -181,7 +182,7 @@ class Programs:
         agreed: rows move down for one that is there (`Server._compacted`)."""
         self.padding = Padding()
         """Which smaller steps have paid for their compile (`call_ahead`)."""
-        self._stream = f"serving-call-ahead/{next(_POOLED_SERVERS)}" if self.pooled else None
+        self._stream = f"serving-call-ahead/{next(_POOLED_SERVERS[self.processes])}" if self.pooled else None
         """The stream its compiles behind the steps agree in, over several processes (`call_ahead`)."""
         self.calls: dict[tuple[Placement, AdmittedSize | None], Call] = {}
         """Each kind of call the steps have made, its admission as shapes."""
@@ -202,9 +203,9 @@ class Programs:
         model runs its stack and sequences whole (`whole`): on a mesh with a stage or sequence axis the
         training forward pipelines the stack or splits a sequence's positions, which one token a step leaves
         nothing to do. What it compiles, over the mesh or on this process's devices alone, is the work of the
-        processes the mesh spans (`restarts.within`)."""
+        processes the mesh spans (`within`)."""
         with (self._made_under(), contextlib.nullcontext() if self.mesh is None else jax.set_mesh(self.mesh),
-              restarts.within(self._processes), whole(),
+              within(self.processes), whole(),
               placing(None if self.mesh is None else FORWARD),
               contextlib.nullcontext() if self.precision is None
               else generation.run_precision(self.precision),
@@ -220,12 +221,11 @@ class Programs:
         process at the agreement, as `dew._coordination.agreed` does. A step is one program every process
         enters, so a server over several processes is stepped on each of them together, through `run` or
         `step`, not by an `Engine` of each's own."""
-        if not self.pooled:
-            held = operation()
-            return held, [said(held)]
-        held, words = agreed_reads(phase, (operation() for _ in range(1)), said)
-        assert held is not None, "a step's local phase returns its outcome"
-        return held, words
+        with within(self.processes):
+            if not self.pooled:
+                held = operation()
+                return held, [said(held)]
+            return agreed_values(phase, operation, said)
 
     def placed(self, local: Sequence[np.ndarray]) -> list[jax.Array]:
         """This process's rows of an admission's arrays placed as the admission is (`_admitted`): every row

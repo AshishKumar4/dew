@@ -470,6 +470,15 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
     the matrices' masters taken in that dtype, each rounded as MXFP8's quantizations read it (a mesh-split
     chain's on each device), no copy made, their gradients the masters' dtype; every other recipe's
     quantization reads them rounded first."""
+    plan = planned_chain(rows, up, down, gate=gate, names=names, group_sizes=group_sizes,
+                         tensor_scales=tensor_scales)
+    if plan is None:
+        return None
+    return plan(rows, up, down, activation, out_dtype=out_dtype, gate=gate, rounded_to=rounded_to)
+
+
+def planned_chain(rows, up, down, *, gate=None, names=None, group_sizes=None, tensor_scales=None):
+    """Select a recipe from the operand geometry before reading any projection's weights."""
     from dew.nn.numerics import recipe_role
 
     held = recipe_role()
@@ -493,6 +502,16 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
         return None
     if (grouped or _hidden_named(names)) and _CHAINS[chained].joined is None:
         return None
+    return functools.partial(_selected_chain, chained, tensor_scales=tensor_scales,
+                             names=names, group_sizes=group_sizes)
+
+
+def _selected_chain(chained, rows, up, down, activation, *, out_dtype, gate=None,
+                    tensor_scales=None, names=None, group_sizes=None, rounded_to=None):
+    """Run the selected projections on their actual, promoted operands."""
+    grouped = group_sizes is not None
+    tokens = rows.codes if isinstance(rows, MxFp8) else rows
+    count = math.prod(tokens.shape[:-1])
     rows, up, down, gate, tensor_scales = reductions_dropped(
         sums_taken((rows, up, down, gate, tensor_scales)))
     spec = _recipe_map(rows.codes if isinstance(rows, MxFp8) else rows)
@@ -525,11 +544,9 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
 
         def each(rows, up, down, gate, *scales):
             with rows_split_over(domain):
-                out = recipe_chain(rows, up, down, activation, out_dtype=out_dtype, gate=gate,
-                                   tensor_scales=None if tensor_scales is None else scales, names=names,
-                                   rounded_to=rounded)
-            assert out is not None, "the recipe takes the chain on every device as on the whole"
-            return out
+                return _selected_chain(chained, rows, up, down, activation, out_dtype=out_dtype,
+                                       gate=gate, tensor_scales=None if tensor_scales is None else scales,
+                                       names=names, rounded_to=rounded)
 
         return on_shards(each, spec, (plain_rows, up, down, gate, *(tensor_scales or ())),
                          whole=(1, 2, 3, 4, 5))
@@ -1957,6 +1974,14 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
                     prologue=NO_HOOK, epilogue=NO_HOOK, applied=None, applied_name=None):
     """The checkpointed rows and their sum of squares where that store wins.
     Else None leaves the caller its ordinary product and norm."""
+    store = planned_squares(rows, matrix, name, norm, precision=precision, interpret_on_cpu=interpret_on_cpu,
+                            prologue=prologue, epilogue=epilogue, applied=applied, applied_name=applied_name)
+    return None if store is None else store(rows, matrix, epilogue.sides)
+
+
+def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=False,
+                    prologue=NO_HOOK, epilogue=NO_HOOK, applied=None, applied_name=None):
+    """Price the local shapes first. The winning store takes the rows, matrix and actual epilogue sides."""
     from dew.nn.kernels import fused_gemm, gemm_route
     from dew.nn.kernels._gemm.hooks import StatedEpilogue
     from dew.nn.kernels.options import DECISIONS_HELD, choice_context
@@ -1996,14 +2021,17 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
 
     if not _cache.holding(_SQUARES, key, priced, DECISIONS_HELD):
         return None
-    out, partials = gemm(rows, matrix, epilogue=Hook(after, epilogue.sides), out_dtype=dtype,
-                         stages=(generation.Choice.GEMM_EPILOGUE,),
-                         out_dtypes=outputs, summed_as=(dtype,), precision=precision, prologue=prologue,
-                         interpret_on_cpu=interpret_on_cpu, applied=applied, applied_name=applied_name)
-    # The norm reads both leaves. Saving or offloading the rows without
-    # their total would replay the entire projection for that one scalar.
-    value = Squared(out, jax.lax.stop_gradient(partials).sum(axis=0)[:, None])
-    return value if name is None else jax.tree.map(lambda leaf: checkpoint_name(leaf, name), value)
+
+    def store(rows, matrix, sides):
+        out, partials = gemm(rows, matrix, epilogue=Hook(after, sides), out_dtype=dtype,
+                             stages=(generation.Choice.GEMM_EPILOGUE,),
+                             out_dtypes=outputs, summed_as=(dtype,), precision=precision, prologue=prologue,
+                             interpret_on_cpu=interpret_on_cpu, applied=applied, applied_name=applied_name)
+        # The norm reads both leaves. Saving just one would replay the whole product.
+        value = Squared(out, jax.lax.stop_gradient(partials).sum(axis=0)[:, None])
+        return value if name is None else jax.tree.map(lambda leaf: checkpoint_name(leaf, name), value)
+
+    return store
 
 
 def _launched(lhs, rhs, **options) -> jax.Array:

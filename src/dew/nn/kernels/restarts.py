@@ -9,7 +9,6 @@ which programs are kept is said where each is made (`options.program`'s `restart
 fast a call of it is traced: a call that took one form here and the other there would miss its executable."""
 
 import contextlib
-import contextvars
 import dataclasses
 import functools
 import hashlib
@@ -33,9 +32,9 @@ from flax import linen as nn
 from jax._src import checkify, compilation_cache, compiler, distributed, mesh as mesh_lib
 from jax.extend import core as jax_core
 from jax.extend.backend import get_backend, get_default_device
-from jax.sharding import Mesh
 
 from dew import _builds, _cache, _code, _facts, _records, _stated
+from dew._coordination import PARTICIPANTS
 from dew._facts import Facts
 from dew._files import is_uri
 from dew._pool import XLA_GPU_PLATFORMS
@@ -124,29 +123,6 @@ def _told_unkept(cache: str) -> None:
 _UNRAISED: dict[tuple[int, ...], Exception] = {}
 """By the processes of a pool, the last failure of this one's cache in work they do together, which they are
 still to raise together (`_failed`)."""
-
-_WITHIN: contextvars.ContextVar[tuple[int, ...]] = _cache.untraced(
-    contextvars.ContextVar("restarts_within", default=()))
-"""The processes whose work a block is (`within`), none where no block says."""
-
-
-def spanned(mesh: Mesh | None) -> tuple[int, ...]:
-    """The processes whose devices `mesh` holds, or this one alone where there is no mesh."""
-    return (jax.process_index(),) if mesh is None else tuple(sorted(
-        {device.process_index for device in mesh.devices.flat}))
-
-
-@contextlib.contextmanager
-def within(processes: tuple[int, ...]) -> Iterator[None]:
-    """A block that is the work of `processes` (`spanned`), as a server's over its mesh: they do together what
-    it runs on one process's devices too, and a server on this process's own devices is this one's alone
-    (`Restart.together`)."""
-    token = _WITHIN.set(processes)
-    try:
-        yield
-    finally:
-        _WITHIN.reset(token)
-
 
 def _agreeing(processes: tuple[int, ...]) -> bool:
     """Whether `processes`, those a call runs over, agree their cache reads, as they do JAX's own
@@ -570,7 +546,7 @@ class Restart:
         the run, as a model loaded over its mesh reads them."""
         if len(self.processes) > 1:
             return self.processes
-        return _WITHIN.get() or (
+        return PARTICIPANTS.get() or (
             tuple(range(jax.process_count())) if self.kind == "shapes" else self.processes)
 
     def _held(self) -> _Held | None:
@@ -731,4 +707,6 @@ class Restart:
             _, dynamic, named = split(args, kwargs)
             return _checks_read(tree.unflatten(exported.call(*jax.tree.leaves((dynamic, named)))))
 
-        return self.program.jitted(called).lower(*self.args, **self.kwargs)
+        return self.program.jitted(
+            called, gpu=self.platform in ("cuda", "gpu", "rime_cuda")
+        ).lower(*self.args, **self.kwargs)

@@ -109,16 +109,23 @@ def _run_passes() -> dict[str, Option]:
     return {DISABLED_PASSES: existing} if isinstance(existing, str) and existing else {}
 
 
+def effective_compiler_options(
+    base: Mapping[str, Option] | None = None, *, gpu: bool = False,
+) -> dict[str, Option]:
+    """Complete effective XLA compiler options for the current scope: `base` merged with active
+    `compiled_with` options (`compiler_options()`), plus `RIME_FUSION_PASS` disabled on GPU targets
+    when any active kernel choice forces `'xla'`. Returns `{}` when none apply so default compile
+    and dispatch keys stay unchanged."""
+    values = merged(base, compiler_options())
+    if gpu and any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
+        values = without_pass(values, RIME_FUSION_PASS)
+    return values
+
+
 def rime_passes_disabled() -> str | None:
-    """The Rime XLA:GPU pass(es) the current compile context disables, or None: any Rime pass
-    excluded by `compiled_with` (`RIME_FUSION_PASS`, `RIME_COMPOSITE_PASS`, or both), plus
-    `RIME_FUSION_PASS` on any explicit `xla` kernel choice so explicit `rime.*` composites stay
-    active (`RIME_COMPOSITE_PASS`)."""
-    disabled = set(str(compiler_options().get(DISABLED_PASSES, "")).split(","))
-    passes = [name for name in (RIME_FUSION_PASS, RIME_COMPOSITE_PASS) if name in disabled]
-    if RIME_FUSION_PASS not in passes and any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
-        passes.insert(0, RIME_FUSION_PASS)
-    return ",".join(passes) if passes else None
+    """The effective disabled HLO pass list for the current GPU compile scope, or None."""
+    value = effective_compiler_options(gpu=True).get(DISABLED_PASSES)
+    return str(value) if value else None
 
 
 def compiler_options() -> dict[str, Option]:
@@ -550,7 +557,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     offline = compiling.offline(compiling.devices_of(lowered) or ())
     policy = compiler_policy(compiling.overrides(lowered, None))
     options_key = compiling.option_key(lowered, None)
-    if (ahead := taken(lowered, program.options if isinstance(program, OuterProgram) else None)) is not None:
+    if (ahead := taken(lowered, None)) is not None:
         attempt.set_running_or_notify_cancel()
         attempt.set_result(compiling.Attempt(ahead()))
         return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
@@ -1109,24 +1116,37 @@ class OuterProgram:
             self._compiles.clear()
             self._kept.clear()
 
-    def _jitted(self) -> jax.stages.Wrapped:
-        """Its jit, of a callable of its own, past JAX's trace cache (a relowering's, `compiled`)."""
-        return jax.jit(_fresh(self.function), **self.arguments)
+    def _targets_gpu(self, args: tuple, kwargs: dict) -> bool:
+        from dew.nn.kernels import compiling
 
-    def jitted(self, function: Callable, *, exported: bool = False) -> jax.stages.Wrapped:
-        """The jit of `function`, which stands for this program's own as a process keeps it for the next
-        (`restarts.Restart`), by its name and under its arguments; of its export, those that say which
-        arguments are static and where it takes the others, the rest the jit's that calls it."""
-        arguments = self.arguments if not exported else {
-            name: unlaid(value) if name == "in_shardings" else value
-            for name, value in self.arguments.items() if name.startswith(("static_", "in_"))}
-        return jax.jit(functools.wraps(self.function)(function), **arguments)
+        _, dynamic, named = self._arguments(args, kwargs)
+        shardings = tuple(unlaid(self.arguments.get(k)) for k in ("in_shardings", "out_shardings"))
+        return compiling.args_target_gpu(jax.tree.leaves((dynamic, named)), shardings)
+
+    def _effective_arguments(self, *, exported: bool = False, gpu: bool | Callable[[], bool] = False) -> dict:
+        if exported:
+            return {name: unlaid(value) if name == "in_shardings" else value
+                    for name, value in self.arguments.items() if name.startswith(("static_", "in_"))}
+        want_gpu = rime_passes_disabled() and (gpu() if callable(gpu) else gpu)
+        ambient = effective_compiler_options(gpu=True) if want_gpu else compiler_options()
+        if not ambient:
+            return self.arguments
+        return {**self.arguments, "compiler_options": merged(self.arguments.get("compiler_options"), ambient)}
+
+    def _jitted(self, *, gpu: bool | Callable[[], bool] = False) -> jax.stages.Wrapped:
+        return jax.jit(_fresh(self.function), **self._effective_arguments(gpu=gpu))
+
+    def jitted(self, function: Callable, *, exported: bool = False,
+               gpu: bool | Callable[[], bool] = False) -> jax.stages.Wrapped:
+        return jax.jit(functools.wraps(self.function)(function),
+                       **self._effective_arguments(exported=exported, gpu=gpu))
 
     @contextlib.contextmanager
-    def _captured_options(self):
-        """Expose this jit's options to its planners, including nested traces.
-        The outer program owns those answers even when lowered in a different scope."""
-        options = self.arguments.get("compiler_options")
+    def _captured_options(self, ambient: Mapping[str, Option] | None = None):
+        """Expose this jit's effective options (construction options merged with active
+        `compiled_with`) to its planners, including nested traces."""
+        current = compiler_options() if ambient is None else ambient
+        options = merged(self.arguments.get("compiler_options"), current)
         captured = (options,) if options else ()
         with _facts.answering(compiler_setting), _records.scoped(_COMPILED_WITH, captured):
             yield
@@ -1182,7 +1202,7 @@ class OuterProgram:
         def traced_by(*, fresh: bool = False):
             nonlocal made
             if fresh:
-                made = self._jitted(), refusals._snapshot()
+                made = (self._jitted(gpu=lambda: self._targets_gpu(args, kwargs)), refusals._snapshot())
             with refusals.reading(made[1], frozen=frozen and not fresh) as read:
                 reads.append(read)
                 return made[0].trace(*args, **kwargs)
@@ -1210,10 +1230,13 @@ class OuterProgram:
                 raise
             return refused
 
-    def _eager(self) -> jax.stages.Wrapped:
+    def _eager(self, ambient: Mapping[str, Option] | None = None) -> jax.stages.Wrapped:
         """A jit of it called under an eager transformation, which traces it where no trace of it can be read
         first, one program as its compiles'."""
-        return jax.jit(_fresh(self.function), **self.arguments)
+        if not ambient:
+            return jax.jit(_fresh(self.function), **self.arguments)
+        arguments = {**self.arguments, "compiler_options": merged(self.options, ambient)}
+        return jax.jit(_fresh(self.function), **arguments)
 
     def _nested(self) -> jax.stages.Wrapped:
         """A jit of it within another trace, compiling under the enclosing program's options (JAX takes
@@ -1260,8 +1283,12 @@ class OuterProgram:
         if staged():
             return self._held_call(("nested",), self._nested, args, kwargs)
         if not jax_core.trace_state_clean():
-            with self._captured_options():
-                return self._held_call(("eager",), self._eager, args, kwargs)
+            ambient = effective_compiler_options(gpu=True)
+            mode: Hashable = ("eager",) if not ambient else (
+                "eager", tuple(sorted((k, repr(v)) for k, v in ambient.items())),
+            )
+            with self._captured_options(ambient):
+                return self._held_call(mode, functools.partial(self._eager, ambient), args, kwargs)
         if (lowering := _LOWERING.get()) is not None:
             platforms, lowerings = lowering
             traced = self.trace(*args, **kwargs)
@@ -1546,7 +1573,7 @@ class OuterProgram:
                     traced, refused, reads = self._snapshot_trace(args, kwargs)
                     lowered = _lowered_for(restart, traced)
                 outputs = _visible_outputs(lowered)
-                ahead = taken(lowered, self.options)
+                ahead = taken(lowered, None)
         except BaseException as failure:
             self._released(key, pending, failure)
             raise
@@ -1700,7 +1727,7 @@ class OuterProgram:
         else:
             lowered, refused, reads, restart = self._lowered_once(args, kwargs, relowered)
         # A program compiled ahead or kept for this target runs as it was compiled (`taking`).
-        if (ahead := taken(lowered, self.options)) is not None:
+        if (ahead := taken(lowered, None)) is not None:
             return ahead(), None, _accepted([], lowered, relowered, refused, reads)
         # Its first compile from that thread, where it lowers the program begun there.
         first = None
@@ -1730,7 +1757,7 @@ class OuterProgram:
         # a call over arrays alike still runs it (`_Shapes`).
         digest = None
         if (collected := _COLLECTED.get()) is not None:
-            digest = stated_digest(lowered, self.options)
+            digest = stated_digest(lowered, None)
             collected.add(digest, executable)
         _heard(self, lowered, executable)
         return executable, digest, settled
@@ -1814,9 +1841,9 @@ class OuterProgram:
             key = None if unheld else self._held_key(args, kwargs)
             held = None if key is None else self._held_jit(key)
             marks = route_marks()
+            jit = held if held is not None else self._jitted(gpu=lambda: self._targets_gpu(args, kwargs))
             outcome, reads = _read_by(functools.partial(
-                self._traced, (self._jitted() if held is None else held, snapshot), args, kwargs,
-                frozen=held is not None))
+                self._traced, (jit, snapshot), args, kwargs, frozen=held is not None))
             if isinstance(outcome, refusals.ReadingRefused):
                 # A held jit's trace recorded a refusal (its cached program dropped): it took nothing, and
                 # the next trace, under the refusals with it, takes a jit of its own.
@@ -1874,13 +1901,14 @@ class OuterProgram:
 
     def execution_context(self) -> tuple:
         """JAX keys its effort levels on a jit, but leaves them out of its trace context, and ambient
-        `compiled_with` Rime pass exclusions live in a Python ContextVar. Keep the default (no active
-        ambient pass exclusion) canonicalized to the 2-tuple so default keys stay unchanged."""
+        `compiled_with` options / forced-XLA pass exclusions live in Python ContextVars. Keep the
+        default (no active ambient overrides) canonicalized to the 2-tuple so default keys stay
+        unchanged."""
         policy = compiler_policy(self.options)
-        disabled = rime_passes_disabled()
-        if disabled is None:
+        ambient = effective_compiler_options(gpu=True)
+        if not ambient:
             return jax_config.trace_context(), policy
-        return jax_config.trace_context(), policy, disabled
+        return jax_config.trace_context(), policy, tuple(sorted((k, repr(v)) for k, v in ambient.items()))
 
 
 def _given_tuple(given) -> tuple:

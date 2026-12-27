@@ -163,24 +163,12 @@ class StageLocal:
     count of devices', and an export holds their own rows alone (`Trainer.stored`)."""
 
     @classmethod
-    def of(cls, objective, mesh: Mesh, *, local: bool = True,
-           optimizer: optax.GradientTransformation | None = None, progressed: bool = False,
-           layout: Layout | None = None) -> StageLocal:
-        """`_of`'s stage-local runs, and the host tables `layout` holds padded (`HeldRows.of`)."""
-        staged = cls._of(objective, mesh, layout=layout, local=local, optimizer=optimizer,
-                         progressed=progressed)
-        if layout is None:
-            return staged
-        with boxed(objective.parameter_axes):
-            return dataclasses.replace(staged, tables=HeldRows.of(layout, mesh, objective.drawn_shapes()))
-
-    @classmethod
-    def _of(cls, objective, mesh: Mesh, *, layout: Layout | None, local: bool = True,
-            optimizer: optax.GradientTransformation | None = None, progressed: bool = False) -> StageLocal:
+    def of(cls, objective, mesh: Mesh, *, layout: Layout, local: bool = True,
+           optimizer: optax.GradientTransformation | None = None, progressed: bool = False) -> StageLocal:
         """How a trainer over `mesh` keeps `objective`'s pipelined runs, or on one stage the runs its
-        decoder's scan reads (`Objective.stage_sites` at one stage), from its tree's shapes, traced only
-        where a run may keep them stage-local: no run where the objective declares none (which a log names
-        where the mesh has stages), the run keeps every layer whole on every stage (not `local`:
+        decoder's scan reads (`Objective.stage_sites` at one stage), and the tables `layout` holds padded.
+        Runs keep their layers separate where the objective declares none, where every stage holds
+        all the layers (not `local`:
         `Layout.stage_local`, a CPU-owned state, a DiLoCo run), or `optimizer`,
         a transformation Dew does not build, holds a transform that may read a parameter whole
         (`whole_reading`): no per-layer view of a transform whose reductions only its own code knows is
@@ -189,18 +177,21 @@ class StageLocal:
         named in its plan (`read_whole`). Dew's own optimizers read a stacked leaf as its layers."""
         from dew.nn.kernels.generation import Choice, kernel_named
 
-        stages = mesh.shape.get(STAGE_AXIS, 1)
-        if not local:
-            return cls((), mesh)
-        # The draw's shapes, its tree plain as a run holds it (`Objective.drawn_shapes`).
         shapes = objective.drawn_shapes()
+        axes, extents = objective.parameter_declarations
+        with boxed(axes):
+            tables = HeldRows.of(layout, mesh, shapes, declared=extents)
+        plain = cls((), mesh, tables=tables)
+        if not local:
+            return plain
+        stages = plain.stages
         declared = objective.stage_sites(shapes, stages)
         if not declared:
             if stages > 1:
                 _log.info("%s declares no run a pipeline over %d stages stacks (Objective.stage_sites), so "
                           "its state keeps every layer whole on every stage", type(objective).__name__,
                           stages)
-            return cls((), mesh)
+            return plain
         # A run a collection holds in part (a stack frozen by layer index) stays on its stored layers in
         # every collection, which the pipeline restacks as it would any stored layers; so does a looped
         # block whose passes read it gathered by layer (`DecoderBank.gathered`).
@@ -222,22 +213,28 @@ class StageLocal:
                     continue
                 site = dataclasses.replace(site, view=view)
             sites.append(site)
-        staged = cls(tuple(sites), mesh)
+        staged = dataclasses.replace(plain, sites=tuple(sites))
         whole = whole_reading(optimizer, shapes, staged, progressed=progressed)
         if whole and stages == 1:
             # One stage's state keeps its runs on their layers, which its step runs apart (`scanned`).
             _log.info("the optimizer given built may read a stacked leaf otherwise than layer by layer (%s), "
                       "so the state keeps its runs on their layers, each run's layers run apart",
                       "; ".join(whole))
-            return cls((), mesh)
+            return plain
         if whole:
             _log.warning("the optimizer given built may read a stacked leaf otherwise than layer by layer "
                          "(%s), so each pipelined run keeps every layer whole on every stage, without "
                          "stage-local storage's 1/%d of the run a device; a named optimizer "
                          "(OptimConfig(optimizer=...)) reads each stored layer and keeps them stage-local",
                          "; ".join(whole), stages)
-            return cls((), mesh, tuple(whole))
+            return dataclasses.replace(plain, read_whole=tuple(whole))
         return staged
+
+    def init_optimizer(self, optimizer: optax.GradientTransformation, params) -> optax.OptState:
+        """Initialize over logical rows, including when only the donor's placement pads them.
+        Trim inside the traced initializer so a schedule probe never copies a donor's table."""
+        with self.held():
+            return optimizer.init(self.tables.under(("params",)).trimmed(params))
 
     @property
     def stages(self) -> int:
@@ -758,7 +755,7 @@ def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local:
     if optimizer is None or not local.sites:
         return []
     with local.held():
-        layer_params = shapes["params"]
+        layer_params = local.tables.under(("params",)).trimmed(shapes["params"])
         layer_state = jax.eval_shape(optimizer.init, layer_params)
         if solves_equations(layer_state):
             # Its update is a solve of the step's system over every parameter at once (`dew.gauss_newton`),
@@ -766,7 +763,7 @@ def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local:
             return ["a Gauss-Newton solve, over every parameter at once"]
         if clips_qk(layer_state):
             return ["a QK-Clip, which reads the attention maxima its forward reports for each layer"]
-        params = local.staged_shapes(shapes)["params"]
+        params = local.staged_shapes({"params": layer_params})["params"]
         try:
             built = jax.eval_shape(optimizer.init, params)
             # A mask can split the optimizer's mirrors even where its parameters stack.

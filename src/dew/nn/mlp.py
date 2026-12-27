@@ -11,7 +11,6 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.special
 from flax import linen as nn
-from flax.core import meta
 from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
@@ -39,7 +38,7 @@ from .flops import projection_flops
 from .gated_mlp import gated_mlp, named_gated_product, separate_activation
 from .joined import plain_denses, projections_of, side_by_side, squared_dense
 from .kernels.generation import Choice, kernel_named
-from .kernels.projections import recipe_chain
+from .kernels.projections import planned_chain
 from .ngpt import NGPT, normed_hidden
 from .norms import RmsRead
 from .precision import at_least_fp32, float32_dot_general, fp32_sum, scaled, sqrt_or_zero
@@ -357,28 +356,33 @@ class GatedMLP(nn.Module):
             return None
         found = projections_of(projections_)
         mesh = jax.sharding.get_abstract_mesh().shape
-        if (self.use_bias or (self.dropout_rate and train) or not found.held
+        if (self.use_bias or (self.dropout_rate and train)
                 or found.intercepted or found.observed or not found.dot_general
                 or mesh.get(TENSOR_AXIS, 1) > 1):
             return None
+        leaves = found.leaves
+        if leaves is None:
+            return None
+        *before, down_matrix = leaves.kernels
+        names = chain_names() if len(before) == 2 else (Residual.GATE_PROJ, Residual.UP_PROJ)
+        plan = planned_chain(x, before[-1], down_matrix, gate=before[0] if len(before) == 2 else None,
+                             names=names)
+        if plan is None:
+            return None
+        # The down projection promotes the hidden rows, not the original input.
         *first, down_proj = projections_
-        # Each kernel read and cast as its projection's call casts it (`dense._promoted`).
-        promoted = [_promoted(projection, x, meta.unbox(projection.get_variable('params', 'kernel')), None)
-                    for projection in first]
+        *inputs, _ = leaves.promotions(x)
+        dtype = inputs[-1][0].dtype
+        if (not jnp.issubdtype(dtype, jnp.floating) or dtype.itemsize > 4
+                or any(rows.dtype != dtype for rows, _, _ in inputs)
+                or jnp.dtype(down_proj.dtype or jnp.result_type(dtype, down_matrix.dtype)) != dtype):
+            return None
+        promoted = [_promoted(layer, x, kernel, None)
+                    for layer, kernel in zip(first, before, strict=True)]
         rows = promoted[-1][0]
-        hidden, down = _promoted(down_proj, rows, meta.unbox(down_proj.get_variable('params', 'kernel')),
-                                 None)[:2]
-        if (len({array.dtype for inputs, kernel, _ in promoted for array in (inputs, kernel)}
-                | {hidden.dtype, down.dtype}) != 1
-                or not jnp.issubdtype(rows.dtype, jnp.floating) or rows.dtype.itemsize > 4):
-            return None
-        gate = promoted[0][1] if len(promoted) == 2 else None
-        # A gated chain keeps its hidden activation where the rung retains it; an ungated one has none.
-        names = chain_names() if gate is not None else (Residual.GATE_PROJ, Residual.UP_PROJ)
-        out = recipe_chain(rows, promoted[-1][1], down, activation, out_dtype=rows.dtype, gate=gate,
-                           names=names)
-        if out is None:
-            return None
+        down = _promoted(down_proj, rows, down_matrix, None)[1]
+        gate = promoted[0][1] if len(before) == 2 else None
+        out = plan(rows, promoted[-1][1], down, activation, out_dtype=dtype, gate=gate)
         return checkpoint_name(out, Residual.DOWN_PROJ)
 
     def _down(self, hidden, train: bool, *, gated: bool = True, squares: RmsRead | None = None):

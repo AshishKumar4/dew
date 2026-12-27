@@ -2248,19 +2248,15 @@ def factor_axes(kernel: LogicalAxes, factor: str, ndim: int, *, batch: int = 0) 
     return (*kernel[:batch], ADAPTER_RANK, *kernel[len(kernel) - sides:])
 
 
-def dense_entry[T](read: Callable[[Suffix], T | None], path: Suffix) -> T | None:
-    """A packed weight's original entry, including an adapter's frozen base."""
-    held = read(("params", *path))
-    return read((FROZEN, *path)) if held is None else held
-
-
 def looked_up(path, ndim: int) -> bool:
     """Lookups name vocabulary rows before their feature dimension. Read the original declaration:
     a packed linear can transpose its output columns onto the first axis of its physical planes."""
     keys = tuple(jax.tree_util.DictKey(entry) if isinstance(entry, str) else entry for entry in path)
     stored = stored_path(keys)
     if keys and isinstance(keys[-1], jax.tree_util.GetAttrKey) and len(stored) > 1:
-        axes = dense_entry(boxed_at, parameter_path(stored)[1:-1]) or ()
+        from dew.nn.dense import dense_entry
+
+        axes = dense_entry(boxed_at, parameter_path(stored)[:-1]) or ()
     else:
         axes = declared_axes(stored, ndim) or ()
     return next((axis for axis in axes[:-1] if axis is not None), None) == "vocab"

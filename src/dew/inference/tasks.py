@@ -46,7 +46,7 @@ from jax.typing import ArrayLike, DTypeLike
 
 from dew import _records
 from dew._cache import persist_compilations
-from dew._coordination import agreed
+from dew._coordination import agreed, spanned, within
 from dew._files import is_uri, staged
 from dew._records import (
     ADDED,
@@ -226,19 +226,6 @@ def prepared_inputs(processor: Processor | None, request: Request, *, images: Me
         return ModelInputs.from_value(rows)
     # A resident array stays where it is; a global one cannot be fetched.
     return ModelInputs.from_value(request)
-
-
-def _task_inputs(processor: Processor | None, request: Request, *, images: Media | None,
-                 collective: bool, max_new_tokens: int | None, default_tokens: int | None,
-                 max_length: int | None, key: int | jax.Array) -> tuple[ModelInputs, int, jax.Array]:
-    def prepared() -> tuple[ModelInputs, int, jax.Array]:
-        """Tokenize the request, size its budget and draw its key."""
-        random_key = request_key(key)
-        inputs = prepared_inputs(processor, request, images=images)
-        return inputs, generation_budget(max_new_tokens, default_tokens, max_length,
-                                         inputs.tokens.shape[1]), random_key
-
-    return agreed("inference task input preparation", prepared) if collective else prepared()
 
 
 def generation_budget(requested: int | None, default: int | None, max_length: int | None,
@@ -1968,6 +1955,8 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
     model: nn.Module
     variables: Variables
     processor: Processor | None
+    max_new_tokens: int | None
+    max_length: int | None
 
     def __post_init__(self) -> None:
         # A model or weights handed anew (a construction, `bind`, `quantized`) are held anew, the weights
@@ -2076,6 +2065,19 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         read = stacking(self.model)
         return replace(self, variables=host, _held=_Held(
             self.model, host, placed={read: restored.placed(self.model, host, read)}, restored=restored))
+
+    def _task_inputs(self, request: Request, max_new_tokens: int | None, images: Media | None,
+                     key: int | jax.Array) -> tuple[ModelInputs, int, jax.Array]:
+        """Tokenize the request, size its budget and draw its key on the ranks serving it."""
+        def prepared() -> tuple[ModelInputs, int, jax.Array]:
+            random_key = request_key(key)
+            inputs = prepared_inputs(self.processor, request, images=images)
+            budget = generation_budget(max_new_tokens, self.max_new_tokens, self.max_length,
+                                       inputs.tokens.shape[1])
+            return inputs, budget, random_key
+
+        with within(spanned(self.mesh)):
+            return agreed("inference task input preparation", prepared)
 
     def _decoded[GenerationT: (Generation, CanvasGeneration)](self, generated: GenerationT) -> GenerationT:
         """`generated` carrying the processor's row decoder, or none without a processor."""
@@ -2277,10 +2279,7 @@ class TextGeneration(_NativeTextTask):
                  loop_passes: int | None = None) -> Generation:
         """`request`'s generation, at a looped model's `loop_passes` where given (`generate`'s)."""
         with region("inference.text"):
-            inputs, budget, random_key = _task_inputs(self.processor, request, images=images,
-                                          collective=self.mesh is not None,
-                                          max_new_tokens=max_new_tokens, default_tokens=self.max_new_tokens,
-                                          max_length=self.max_length, key=key)
+            inputs, budget, random_key = self._task_inputs(request, max_new_tokens, images, key)
             opened = self.model.max_seq_len if isinstance(self.model, Bounded) else None
             shaped, trips, capacity = _bucketed(inputs, budget, cache_ceiling(self.model), opened)
             generated = generate(cache_sized(self.model, capacity), self.placed, shaped, budget,
@@ -2359,9 +2358,7 @@ class BlockGeneration(_NativeTextTask):
                  key: int | jax.Array, n: int | None = None,
                  process: BlockProcess | None = None, images: Media | None = None) -> CanvasGeneration:
         with region("inference.block"):
-            inputs, budget, random_key = _task_inputs(self.processor, request, images=images, collective=True,
-                                          max_new_tokens=max_new_tokens, default_tokens=self.max_new_tokens,
-                                          max_length=self.max_length, key=key)
+            inputs, budget, random_key = self._task_inputs(request, max_new_tokens, images, key)
             generated = (self.process if process is None else process).generate(
                 self.model, self.placed, inputs, budget, key=random_key,
                 n=self.n if n is None else n,
@@ -2449,9 +2446,7 @@ class MaskedGeneration(_NativeTextTask):
                  key: int | jax.Array, n: int | None = None,
                  steps: int | None = None, images: Media | None = None) -> CanvasGeneration:
         with region("inference.masked"):
-            inputs, budget, random_key = _task_inputs(self.processor, request, images=images, collective=True,
-                max_new_tokens=max_new_tokens, default_tokens=self.max_new_tokens,
-                max_length=self.max_length, key=key)
+            inputs, budget, random_key = self._task_inputs(request, max_new_tokens, images, key)
             generated = self.process.generate(self.model, self.placed, inputs, budget, key=random_key,
                 solver=self.solver, steps=self.steps if steps is None else steps,
                 n=self.n if n is None else n,

@@ -1226,6 +1226,13 @@ def ternary_word_codes(words: jax.Array, dtype=jnp.float32, *, axis: int) -> jax
     return ternary_code_value((jnp.expand_dims(words, axis) >> shifts) & jnp.uint32(3), dtype)
 
 
+def column_axes[Axis](axes: Sequence[Axis]) -> tuple[Axis | None, ...]:
+    """A depth permutation is local to a column. Keep its packed
+    row whole and retain every leading bank and stack axis.
+    """
+    return (*axes[:-2], axes[-1], None)
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class TernaryWeights(_Packed):
@@ -1273,6 +1280,15 @@ class TernaryWeights(_Packed):
     def shape(self) -> tuple[int, ...]:
         *groups, width, words = self.words.shape
         return (*groups, 16 * words, width)
+
+    def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
+        """The scale broadcasts over the decoded matrix. Only its non-singleton
+        dimensions follow the corresponding axes of that matrix.
+        """
+        shape = self.scale.shape
+        scale = tuple(name if extent != 1 else None
+                      for name, extent in zip(axes[len(axes) - len(shape):], shape, strict=True))
+        return {"words": column_axes(axes), "scale": scale}
 
     def checked(self) -> "TernaryWeights":
         """Itself, its form this Dew's encoder's (`_Packed.checked`) and its scale's shape its words'."""
@@ -1457,6 +1473,10 @@ class CodedRows:
         """The table's shape, its codes'."""
         return tuple(self.codes.shape)
 
+    def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
+        """Every code of a row uses its one scale."""
+        return {"codes": tuple(axes), "scales": (*axes[:-1], None)}
+
     def decoded(self) -> jax.Array:
         """The table in float32: each code times its row's scale."""
         return jnp.asarray(self.codes, jnp.float32) * jnp.asarray(self.scales, jnp.float32)
@@ -1496,6 +1516,11 @@ class Bf16Window(_Packed):
     def shape(self) -> tuple[int, ...]:
         *lead, width, words = jnp.shape(self.words)
         return (*lead, words // WINDOW.words * WINDOW.group, width)
+
+    def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
+        """Words and exponent metadata both travel with their column."""
+        planes = column_axes(axes)
+        return {"words": planes, "meta": planes}
 
     @property
     def meta_halves(self) -> jax.Array:

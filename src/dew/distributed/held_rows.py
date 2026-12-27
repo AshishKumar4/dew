@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
@@ -27,6 +28,7 @@ from jax.core import Tracer
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew import _cache
+from dew._coordination import agreed
 from dew.batch import FROZEN, Variables, unboxed
 from dew.distributed.regions import Region, host_read, joined, local_parts, local_source
 from dew.nn.kernels.options import program
@@ -36,7 +38,6 @@ from dew.nn.sharding import (
     boxed_axes,
     current_boxes,
     declared_axes,
-    dense_entry,
     looked_up,
     parameter_path,
     spec_partitions,
@@ -45,12 +46,55 @@ from dew.nn.sharding import (
 Names = tuple[str, ...]
 
 
+def table_groups(tree):
+    """Yield leaves in tree order, keeping a coded table's planes together."""
+    from dew.nn.kernels.formats import CodedRows
+
+    for path, node in jax.tree_util.tree_leaves_with_path(tree, is_leaf=lambda x: isinstance(x, CodedRows)):
+        if isinstance(node, CodedRows):
+            yield tuple((path + key, value) for key, value in jax.tree_util.tree_leaves_with_path(node))
+        else:
+            yield ((path, node),)
+
+
+def declared_shapes(drawn, held) -> dict[Names, tuple[int, ...]]:
+    """Logical shapes from a dense draw, projected onto a donor's lookup planes.
+    A lookup may carry extra vocabulary rows, never fewer or wider rows."""
+    from dew.nn.dense import dense_entry
+
+    own = {tuple(parameter_path(path)): tuple(np.shape(leaf))
+           for path, leaf in jax.tree_util.tree_leaves_with_path(unboxed(drawn))}
+    tables = {}
+    for group in table_groups(unboxed(held)):
+        path, leaf = group[0]
+        name = tuple(parameter_path(path))
+        shape = tuple(np.shape(leaf))
+        expected = own.get(name)
+        if looked_up(path, len(shape)):
+            dense = dense_entry(own.get, name[:-1] if len(group) > 1 else name)
+            if dense is not None:
+                expected = dense
+                axes = declared_axes(path, len(shape)) or ()
+                if len(shape) == len(dense) and all(
+                        size >= want if axis == "vocab" else size == want
+                        for size, want, axis in zip(shape, dense, axes, strict=True)):
+                    for key, plane in group:
+                        if tuple(plane.shape[:-1]) != shape[:-1]:
+                            raise ValueError(f"the planes of {name} have different row counts")
+                        tables[tuple(parameter_path(key))] = (*dense[:-1], plane.shape[-1])
+                    continue
+        if expected is not None and shape != expected:
+            raise ValueError(f"the held {jax.tree_util.keystr(path)} is {shape}, where the objective's "
+                             f"modules make it {expected}")
+    return tables
+
+
 @dataclasses.dataclass(frozen=True)
 class HeldRows:
     """Each vocabulary's full path, including its collection, its axis, logical rows and placed rows.
     A placement can need no padding itself and still receive an array or reuse a frozen store that does."""
 
-    entries: tuple[tuple[Names, int, int, int], ...] = ()
+    entries: tuple[tuple[Names, int, int, int | None], ...] = ()
     prefix: Names = ()
     """The path to a collection being read or written separately from its state."""
     ranks: tuple[int, ...] = ()
@@ -59,32 +103,38 @@ class HeldRows:
     """The sender's declarations during a checkpoint read. They do not describe the destination."""
 
     @classmethod
-    def of(cls, layout, mesh, shapes) -> HeldRows:
+    def of(cls, layout, mesh, shapes, *, declared: Mapping[Names, tuple[int, ...]]) -> HeldRows:
         """The draw's vocabulary extents, including a device-resident receiver's unpadded ones."""
         entries, ranks = [], []
         # The model declares its logical rows even where no layout rule splits them.
         with boxed({**current_boxes(), **boxed_axes(shapes)}):
-            for path, leaf in jax.tree_util.tree_flatten_with_path(shapes)[0]:
+            for group in table_groups(shapes):
+                path, leaf = group[0]
                 axes = declared_axes(path, len(np.shape(leaf))) or ()
                 if "vocab" not in axes or not looked_up(path, leaf.ndim):
                     continue
-                held = layout.held_shape(mesh, path, np.shape(leaf))
+                # A donor's physical planes may already contain padding. Their
+                # dense declaration fixes the row count, not the donor's mesh.
+                shape = declared.get(tuple(parameter_path(path)), leaf.shape)
+                extents = [layout.held_shape(mesh, key, shape) for key, _ in group]
                 for axis, name in enumerate(axes):
                     if name == "vocab":
-                        entries.append((tuple(parameter_path(path)), axis, leaf.shape[axis], held[axis]))
-                        ranks.append(len(leaf.shape))
+                        held = max(extent[axis] for extent in extents)
+                        for key, _ in group:
+                            entries.append((tuple(parameter_path(key)), axis, shape[axis], held))
+                            ranks.append(len(shape))
         return cls(tuple(entries), ranks=tuple(ranks))
 
     @classmethod
     def placed(cls, held: Variables, draw: Callable[[], Variables]) -> HeldRows:
         """A served tree's host tables by their complete paths. Device-only trees need no draw."""
-        from dew.nn.dense import QUANTIZATION
+        from dew.nn.dense import QUANTIZATION, dense_entry
         from dew.nn.host_memory import on_host
         from dew.quantization import bank_axes
 
-        hosted = [(path, leaf.shape)
-                  for path, leaf in jax.tree_util.tree_flatten_with_path(held)[0]
-                  if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and on_host(leaf)]
+        hosted = [(path, leaf.shape) for group in table_groups(held)
+                  if any(isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and on_host(leaf)
+                         for _, leaf in group) for path, leaf in group]
         if not hosted:
             return cls()
         drawn = draw()
@@ -101,7 +151,7 @@ class HeldRows:
                     source = (FROZEN if names[0] == "params" else "params", *names[1:])
                 # A coded table's fields have the dense parameter's row dimensions.
                 # Its last dimension is a feature or scale, never a vocabulary.
-                original = (dense_entry(own.get, source[1:-1]) if source[:1] == (QUANTIZATION,)
+                original = (dense_entry(own.get, source[:-1]) if QUANTIZATION in source
                             else own.get(source))
                 keys = path if source == names else tuple(jax.tree_util.DictKey(name) for name in source)
                 if original is not None and len(original) == len(shape) and looked_up(keys, len(shape)):
@@ -112,15 +162,16 @@ class HeldRows:
 
     @classmethod
     def recorded(cls, record: Sequence[Mapping] | None) -> HeldRows:
-        """The tables a checkpoint's step records (`record`), by their own rows alone."""
+        """Logical and physical extents at this step, independent of a shared frozen store."""
         # Earlier steps omitted the collection. Their path starts just below the root
         # parameters or frozen collection, never at an arbitrary suffix of another model.
         entries, ranks = [], []
         for entry in record or ():
             roots = (entry["collection"],) if "collection" in entry else ("params", FROZEN)
             rows = int(entry["rows"])
+            held = int(entry["held"]) if "held" in entry else None
             for root in roots:
-                entries.append(((root, *entry["path"]), int(entry["axis"]), rows, rows))
+                entries.append(((root, *entry["path"]), int(entry["axis"]), rows, held))
                 ranks.append(int(entry.get("rank", 0)))
         return cls(tuple(entries), ranks=tuple(ranks))
 
@@ -128,8 +179,8 @@ class HeldRows:
         """Each table's path, axis and own rows, as a checkpoint's step records them: what a read onto any
         count of devices compares the table by and holds of it."""
         return [{"collection": names[0], "path": list(names[1:]), "axis": axis, "rows": rows,
-                 "rank": self.ranks[i] if self.ranks else 0}
-                for i, (names, axis, rows, _) in enumerate(self.entries)]
+                 "rank": self.ranks[i] if self.ranks else 0, **({} if held is None else {"held": held})}
+                for i, (names, axis, rows, held) in enumerate(self.entries)]
 
     @contextlib.contextmanager
     def reading(self, source: HeldRows | None = None) -> Iterator[None]:
@@ -158,7 +209,7 @@ class HeldRows:
         return dataclasses.replace(self, prefix=self.prefix + path,
                                    source=None if self.source is None else self.source.under(path))
 
-    def axes(self, names: Names, rank: int) -> Iterator[tuple[int, int, int]]:
+    def axes(self, names: Names, rank: int) -> Iterator[tuple[int, int, int | None]]:
         """The axis, own rows and held rows of each entry the leaf at `names` (of `rank` dimensions) holds."""
         names = self.prefix + names
         grouped = names[:1] == ("inner",)
@@ -196,12 +247,25 @@ class HeldRows:
         """Whether the optimizer needs a logical view of any trained leaf."""
         return any(names[0] == "params" and rows != held for names, _, rows, held in self.entries)
 
-    def held_shape(self, names: Names, shape: Sequence[int]) -> tuple[int, ...]:
+    def held_shape(self, names: Names, shape: Sequence[int], *, template=None) -> tuple[int, ...]:
         """`shape`, of the leaf at `names`, with each table axis holding its own rows or more (another
-        placement's padding) at its held rows."""
+        placement's padding) at its held rows. An earlier step recorded only its logical extent. A shared
+        frozen store can predate its placement, so recover the padding from the template's table shards."""
+        from dew.mesh import vocabulary_held
+        from dew.nn.host_memory import on_host
+
         held = list(shape)
         for axis, rows, kept in self.axes(names, len(shape)):
-            held[axis] = kept if held[axis] >= rows else held[axis]
+            if kept is None:
+                sharding = getattr(template, "sharding", None)
+                if isinstance(sharding, NamedSharding) and on_host(template):
+                    split = spec_partitions(sharding.spec, len(shape))[axis]
+                    kept, = vocabulary_held((rows,), ("vocab",), rules=(("vocab", split),),
+                                            mesh=sharding.mesh)
+                else:
+                    kept = rows
+            if held[axis] >= rows:
+                held[axis] = kept
         return tuple(held)
 
     def own_size(self, tree) -> int:
@@ -226,6 +290,9 @@ class HeldRows:
         Give the trace the padded shape and the execution exactly those shards. The caller
         owns any new buffers, so the start can donate them instead of making a second copy."""
         from dew.distributed.host import target
+
+        if placement is not None:
+            agreed("initializer vocabulary rows", functools.partial(self.check_padding, variables))
 
         def prepare(path, leaf):
             shape = self.held_shape(self.names(path), np.shape(leaf))
@@ -325,7 +392,7 @@ def held_past(leaf, own: tuple[int, ...]) -> bool:
     return False
 
 
-def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None):
+def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None, *, present: bool = False):
     """`leaf` padded with zeros at the end of each axis, or cut there (another placement's zero rows), to
     `shape`, in `dtype` (its own where None), placed by `sharding` where given: a traced array, or one in
     device memory on `sharding`'s devices, in one program; any other a shard at a time on the host, each
@@ -339,7 +406,7 @@ def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None):
         return _padded(leaf, shape, dtype)
     if sharding is None:
         return program(_padded, static_argnums=(1, 2))(leaf, shape, dtype)
-    local = isinstance(leaf, jax.Array) and local_source(leaf)
+    local = isinstance(leaf, jax.Array) and local_source(leaf, present=present)
     if (isinstance(leaf, jax.Array) and sharding.memory_kind != "pinned_host"
             and leaf.sharding.memory_kind in (None, "device")
             and (leaf.sharding.device_set == sharding.device_set or (

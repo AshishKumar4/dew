@@ -3283,9 +3283,9 @@ rich==15.0.0 \
     #   dewml (pyproject.toml)
     #   flax
     #   typer
-rime==0.2.23rc5 \
-    --hash=sha256:08a6ee7db4784c19b69e4a073dffe7d33e5bae0dd7eca24ca7327f31b06ae2b0 \
-    --hash=sha256:548367c5d2dfc7b4e0869936e52707474cb28f3928f3cbdec7b3333c679301fd
+rime==0.2.23rc6 \
+    --hash=sha256:5602ab54c6fc0068bf9cf0d475e9bc4da2b7c92bed6672e49bc77654465b252a \
+    --hash=sha256:969390f6e4229a553a7453eed4936f48b7cb0807b2289d081b1ea6700abbf906
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt

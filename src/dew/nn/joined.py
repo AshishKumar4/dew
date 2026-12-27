@@ -45,6 +45,7 @@ from dew.nn.dense import (
     intercepting,
     observed,
 )
+from dew.nn.host_memory import fetched
 from dew.nn.kernels.hooks import NO_HOOK
 from dew.nn.precision import biased, float32_dot_general
 from dew.nn.protocols import ProjectionGroup
@@ -53,14 +54,15 @@ from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
 from .kernels.projections import (
     bias_epilogue,
+    device_rows,
     held_whole,
     joined_columns,
     kernel_path,
     mapped_shards,
+    planned_squares,
     recipe_joins,
     recipe_takes,
     shard_placement,
-    squared_product,
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .sharding import launched_whole, on_shards
@@ -96,6 +98,19 @@ class Leaves:
     kernels: tuple[jax.Array, ...]
     stored: tuple[jax.Array | None, ...]
     layers: tuple[Dense, ...]
+
+    def promotions(self, x):
+        """Shapes and dtypes a projection's own promotion gives its operands, without reading them."""
+        def promote(rows, matrices, biases):
+            return tuple(layer.promote_dtype(rows, matrix, bias, dtype=layer.dtype)
+                         for layer, matrix, bias in zip(self.layers, matrices, biases, strict=True))
+
+        return jax.eval_shape(promote, x, self.kernels, self.stored)
+
+    def operands(self) -> tuple[tuple[jax.Array, ...], tuple[jax.Array | None, ...]]:
+        """Fetch selected parameters before any cast or join. Resident kernels keep
+        their identity so that a step's existing narrow copies still apply."""
+        return fetched((self.kernels, self.stored))
 
 
 def plain_denses(projections: Sequence[nn.Module]) -> TypeGuard[Sequence[Dense]]:
@@ -222,14 +237,7 @@ def join_case(projections: Sequence[nn.Module], x: jax.Array | jax.ShapeDtypeStr
     wide, kept = False, True
     # Projections not all plain Denses no join takes (the `dense` requirement): their product's width is moot.
     if found.leaves is not None:
-        first = found.leaves.layers[0]
-
-        # The dtype the first's call computes its product in, its input, kernel and stored bias promoted as
-        # its call promotes them (`prepared`, `Dense._linear`), read abstractly: no cast is traced.
-        def operands(rows, kernel, bias):
-            return _promoted(first, rows, kernel, bias)[:2]
-
-        rows, promoted = jax.eval_shape(operands, x, found.leaves.kernels[0], found.leaves.stored[0])
+        rows, promoted, _ = found.leaves.promotions(x)[0]
         wide = jnp.result_type(rows.dtype, promoted.dtype).itemsize >= 4
         # A cast of the input (fp32 rows into fp16 projections) widens each call's input cotangent back
         # before they sum, where one product sums them in fp16: two partials of 40,960 its infinity.
@@ -322,13 +330,14 @@ class Prepared:
     stored: tuple[jax.Array | None, ...]
 
 
-def prepared(x: jax.Array, projections: Sequence[Dense], leaves: Leaves) -> Prepared:
-    """`projections`' operands over `x` (`Prepared`) from their held `leaves` (`_leaves`), each kernel and
+def prepared(x: jax.Array, leaves: Leaves) -> Prepared:
+    """The projection operands over `x` (`Prepared`) from their held `leaves` (`_leaves`), each kernel and
     bias cast as its own call casts it (`dense._promoted`)."""
+    matrices, stored = leaves.operands()
     promoted = [_promoted(projection, x, kernel, bias)
-                for projection, kernel, bias in zip(projections, leaves.kernels, leaves.stored, strict=True)]
+                for projection, kernel, bias in zip(leaves.layers, matrices, stored, strict=True)]
     inputs, kernels, biases = (tuple(each) for each in zip(*promoted, strict=True))
-    return Prepared(inputs, kernels, biases, leaves.stored)
+    return Prepared(inputs, kernels, biases, stored)
 
 
 def _projection(projection: nn.Module, x: jax.Array):
@@ -337,37 +346,48 @@ def _projection(projection: nn.Module, x: jax.Array):
     if not x.size or (plan := _concatenation((projection,), x)) is None:
         return None
     leaves, recipe = plan
-    operands = prepared(x, leaves.layers, leaves)
-    inputs, matrix = operands.inputs[0], operands.kernels[0]
     layer, = leaves.layers
-    bias, stored = operands.biases[0], operands.stored[0]
+    (inputs, matrix, bias), = leaves.promotions(x)
+    stored, = leaves.stored
     once = bias is not None and _rounds_once(layer, inputs, matrix, bias, stored)
-    side = stored if once else bias
     path = kernel_path(layer)
-    if side is None:
-        shards = mapped_shards(inputs, (matrix,), (path,), inputs.dtype, layer.precision)
+    if bias is None or stored is None:
+        shards = mapped_shards(x, (matrix,), (path,), inputs.dtype, layer.precision)
     else:
         bias_path = (*path[:-1], jax.tree_util.DictKey("bias"))
-        placement = shard_placement(inputs, (matrix, side), (path, bias_path))
+        placement = shard_placement(x, (*leaves.kernels, stored), (path, bias_path))
         shards = None if placement is None else placement[:2]
-    return inputs, matrix, shards, recipe, layer.precision, side, once
+    return leaves, shards, recipe, layer.precision, matrix, bias, once
 
 
 def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
     """Project rows with their squared block sums when that regional price wins."""
     if (plan := _projection(projection, x)) is None:
         return None
-    inputs, matrix, shards, recipe, precision, side, once = plan
-    if recipe or (shards is None and not launched_whole(inputs, matrix, side)):
-        return None
+    from .programs import on_each_device
 
-    def local(tokens, weight, bias=None):
-        rows = tokens.reshape(-1, tokens.shape[-1])
-        after = (NO_HOOK if bias is None else
-                 bias_epilogue(bias, weight.shape[-1], rows.dtype, rounded_once=once))
+    leaves, shards, recipe, precision, weight, bias_shape, once = plan
+    if recipe or (shards is None and not launched_whole(x, leaves.kernels, leaves.stored)):
+        return None
+    rows = (device_rows(x, shards[0]) if shards is not None else
+            jax.ShapeDtypeStruct((math.prod(x.shape[:-1]), x.shape[-1]), x.dtype))
+    after = NO_HOOK
+    if bias_shape is not None:
+        after = jax.eval_shape(lambda b: bias_epilogue(b, weight.shape[-1], rows.dtype, rounded_once=once),
+                               leaves.stored[0] if once else bias_shape)
         if after is None:
             return None
-        out = squared_product(rows, weight, name, norm, precision=precision, epilogue=after)
+    with on_each_device() if shards is not None else contextlib.nullcontext():
+        store = planned_squares(rows, weight, name, norm, precision=precision, epilogue=after)
+    if store is None:
+        return None
+    operands = prepared(x, leaves)
+    inputs, matrix = operands.inputs[0], operands.kernels[0]
+    side = operands.stored[0] if once else operands.biases[0]
+
+    def local(tokens, matrix, bias=None):
+        sides = () if bias is None else jax.tree.map(lambda v: bias.reshape(v.shape), after.sides)
+        out = store(tokens.reshape(-1, tokens.shape[-1]), matrix, sides)
         return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
 
     # Widen before entering the map so each shard's bias sum leaves it in fp32.
@@ -384,9 +404,11 @@ def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], j
     `concatenates`): the caller's own call then."""
     if (plan := _projection(projection, x)) is None:
         return None
-    inputs, kernel, shards, _, _, bias, _ = plan
+    leaves, shards, _, _, _, bias, _ = plan
     if shards is None or bias is not None:
         return None
+    operands = prepared(x, leaves)
+    inputs, kernel = operands.inputs[0], operands.kernels[0]
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
 
     dtype = inputs.dtype
@@ -447,7 +469,7 @@ def concatenated_dense(x: jax.Array, projections: Sequence[Dense]) -> tuple[jax.
     beside = BesideCase(projections, x, None)
     # Side by side where a launch takes them.
     if not beside.found.recipe and all(requirement.holds(beside) for requirement in BESIDE_SUPPORTS):
-        return beside_dense(dataclasses.replace(beside.plan, forward=beside.route))
+        return beside.plan()
     y = _one_product(x, projections, lambda parts: jnp.concatenate(parts, axis=-1))
     if y is None:
         return tuple(projection(x) for projection in projections)
@@ -471,7 +493,16 @@ def _one_product(x: jax.Array, projections: Sequence[Dense],
     if leaves is None:
         raise ValueError("the joined projections hold no kernel or bias of the shapes their calls declare: "
                          "`joins` takes none such")
-    first, operands = projections[0], prepared(x, projections, leaves)
+    first = projections[0]
+    widened = False
+    if first.use_bias:
+        rules = {_rounds_once(layer, rows, kernel, bias, stored)
+                 for layer, (rows, kernel, bias), stored in zip(
+                     projections, leaves.promotions(x), leaves.stored, strict=True)}
+        if len(rules) != 1:
+            return None
+        widened, = rules
+    operands = prepared(x, leaves)
     inputs, kernels = operands.inputs[0], operands.kernels
 
     def flat(biases: tuple) -> jax.Array | None:
@@ -482,12 +513,6 @@ def _one_product(x: jax.Array, projections: Sequence[Dense],
     # their own product (`_mapped`), joined there; the bias is added past it, its gradient summed as a
     # Dense's. A product its layer rounds once with an fp32 bias (`_rounds_once`) is XLA's widened one, as
     # a Dense's is, and stays with the partitioner.
-    each = zip(projections, kernels, operands.biases, operands.stored, strict=True)
-    rules = {first.use_bias and _rounds_once(projection, inputs, kernel, bias, stored)
-             for projection, kernel, bias, stored in each}
-    if len(rules) != 1:
-        return None
-    (widened,) = rules
     paths = tuple(map(kernel_path, projections))
     shards = None if widened else mapped_shards(inputs, kernels, paths, inputs.dtype, first.precision)
     if shards is None:
@@ -547,7 +572,8 @@ class BesidePlan:
     its split, the kernels' placements and a device's rows; None elsewhere), and their product's precision;
     called, each projection's output (`beside_dense`)."""
 
-    operands: Prepared
+    x: jax.Array
+    leaves: Leaves
     placement: tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None
     precision: PrecisionLike
     named: bool = False
@@ -597,35 +623,44 @@ class BesideCase:
         return _agree(self.projections, widths=False) and self.projections[0].promote_dtype is promote_dtype
 
     @functools.cached_property
+    def leaves(self) -> Leaves:
+        held = self.found.leaves
+        assert held is not None
+        return held
+
+    @functools.cached_property
+    def promotions(self):
+        return self.leaves.promotions(self.x)
+
+    @property
+    def named(self) -> bool:
+        return self.choice is not None and forced(self.choice) == 'joined'
+
+    @functools.cached_property
+    def placement(self):
+        # Promotion changes the element type but not the layout. Preserve the
+        # original shardings, including variation over a surrounding manual map.
+        return shard_placement(self.x, self.leaves.kernels, tuple(map(kernel_path, self.projections)))
+
+    @property
     def plan(self) -> BesidePlan:
-        # The leaves `found` read and checked, once (`Projections.leaves`): read only past its handoffs.
-        leaves = self.found.leaves
-        assert leaves is not None, "a plan of projections that hold no leaves their calls declare"
-        operands = prepared(self.x, self.projections, leaves)
-        paths = tuple(map(kernel_path, self.projections))
-        placement = shard_placement(operands.inputs[0], operands.kernels, paths)
-        named = self.choice is not None and forced(self.choice) == 'joined'
-        return BesidePlan(operands, placement, self.projections[0].precision, named)
+        return BesidePlan(self.x, self.leaves, self.placement, self.projections[0].precision,
+                          self.named, self.route)
 
     @functools.cached_property
     def uniform(self) -> bool:
-        operands = self.plan.operands
-        return len({each.dtype for each in (*operands.inputs, *operands.kernels)}) == 1
+        return len({v.dtype for x, kernel, _ in self.promotions for v in (x, kernel)}) == 1
 
     @functools.cached_property
     def kept(self) -> bool:
-        # The input as its calls take it, uncast: a cast of `x` (fp32 activations into fp16 projections) has
-        # each call's input cotangent widened back before they sum, where one product's sums them in its
-        # dtype (base review b68fc2382 F1: 40,000 and 30,000 summed to fp16's infinity, 70,000 apart).
-        return self.plan.operands.inputs[0].dtype == jnp.asarray(self.x).dtype
+        # A cast widens each input cotangent before the separate projections sum.
+        return self.promotions[0][0].dtype == self.x.dtype
 
     @functools.cached_property
     def widened(self) -> bool:
-        operands = self.plan.operands
-        return any(bias is not None and _rounds_once(projection, inputs, kernel, bias, stored)
-                   for projection, inputs, kernel, bias, stored in zip(
-                       self.projections, operands.inputs, operands.kernels, operands.biases, operands.stored,
-                       strict=True))
+        return any(bias is not None and _rounds_once(layer, x, kernel, bias, stored)
+                   for layer, (x, kernel, bias), stored in zip(
+                       self.projections, self.promotions, self.leaves.stored, strict=True))
 
     @functools.cached_property
     def candidate(self):
@@ -637,19 +672,18 @@ class BesideCase:
         # The grouped launches' routes read here alone, an ordinary projection's import loading none of them.
         from .kernels import gemm_route
 
-        inputs, kernels = self.plan.operands.inputs[0], self.plan.operands.kernels
-        placement = self.plan.placement
-        rows = (placement[2] if placement is not None
+        inputs = self.promotions[0][0]
+        rows = (self.placement[2] if self.placement is not None
                 else jax.ShapeDtypeStruct((math.prod(inputs.shape[:-1]), inputs.shape[-1]), inputs.dtype))
-        matrices = tuple(jax.ShapeDtypeStruct(kernel.shape, kernel.dtype) for kernel in kernels)
-        whole = placement is not None or launched_whole(inputs, kernels)
-        return gemm_route.beside(rows, matrices, rows.dtype, self.plan.precision, whole=whole)
+        matrices = tuple(jax.ShapeDtypeStruct(k.shape, k.dtype) for _, k, _ in self.promotions)
+        whole = self.placement is not None or launched_whole(self.x, self.leaves.kernels)
+        return gemm_route.beside(rows, matrices, rows.dtype, self.projections[0].precision, whole=whole)
 
     @functools.cached_property
     def route(self) -> generation.Route | None:
         from .kernels import gemm_route
 
-        with _launching(self.plan.named):
+        with _launching(self.named):
             try:
                 return gemm_route.side_by_side(self.candidate)
             except KernelRefused as refused:
@@ -676,7 +710,7 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
                 "a 16-bit product rounds once with its fp32 bias, XLA's widened product", row=INHERENT,
                 kind='handoff'),
     Requirement('grouped',
-                lambda case: (case.found.recipe or not case.plan.named
+                lambda case: (case.found.recipe or not case.named
                               or forced(Choice.GROUPED_MATMUL) in (None, 'rime')),
                 lambda case: (f"grouped_matmul {forced(Choice.GROUPED_MATMUL)!r} is named beside "
                               f"{case.choice and case.choice.value} 'joined', whose product runs Rime's "
@@ -724,7 +758,7 @@ def side_by_side(projections: Sequence[nn.Module], x: jax.Array, choice: Choice 
         return None
     if case.found.recipe:
         return functools.partial(concatenated_dense, x, projections)
-    return dataclasses.replace(case.plan, forward=case.route)
+    return case.plan
 
 
 def beside_dense(plan: BesidePlan) -> tuple[jax.Array, ...]:
@@ -734,7 +768,7 @@ def beside_dense(plan: BesidePlan) -> tuple[jax.Array, ...]:
     Dense adds it (`precision.biased`). Where a mesh splits the rows alone, each device's rows are their own
     call (`_mapped`, `plan.placement`), as the selector asked of them. A named side-by-side product runs
     Rime's launches, its pullback too (`_launching`, `GROUPED.bound`)."""
-    operands = plan.operands
+    operands = prepared(plan.x, plan.leaves)
 
     def side_by_side(inputs, *kernels):
         rows = inputs.reshape(-1, inputs.shape[-1])

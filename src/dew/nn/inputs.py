@@ -18,7 +18,7 @@ from flax import struct
 from jax.core import Tracer
 
 from dew import _cache
-from dew._coordination import agreed
+from dew._coordination import agreed, agreed_same, from_every_process, spanned, within
 from dew.batch import (
     COORDINATES_FIELD,
     POSITIONS_FIELD,
@@ -947,7 +947,7 @@ class LayerInputs:
         return dataclasses.replace(spanned, experts=own)
 
 
-def generation_signature(inputs: InputTree, controls: tuple) -> np.ndarray:
+def generation_signature(inputs: InputTree, controls: tuple) -> str:
     """Digest execution shapes and stable host controls without reading payloads.
 
     Algorithms agree this fixed-width signature after local validation and
@@ -958,7 +958,7 @@ def generation_signature(inputs: InputTree, controls: tuple) -> np.ndarray:
     """
     schema = (str(jax.tree.structure(inputs)),
               [(leaf.shape, str(leaf.dtype)) for leaf in jax.tree.leaves(inputs)], controls)
-    return np.frombuffer(hashlib.sha256(repr(schema).encode()).digest(), np.uint8)
+    return hashlib.sha256(repr(schema).encode()).hexdigest()
 
 
 def _last_real(value: jax.Array, valid: jax.Array) -> jax.Array:
@@ -1069,7 +1069,7 @@ def validity_sites(tree: InputTree) -> list[ModelInputs]:
     return [leaf for leaf in leaves if isinstance(leaf, ModelInputs)]
 
 
-def assembly_signature(tree: InputTree, controls: tuple = ()) -> np.ndarray:
+def assembly_signature(tree: InputTree, controls: tuple = ()) -> str:
     """`generation_signature` of the tree with validity left out.
 
     Whether a process's own rows needed padding is rank-local, so this digest,
@@ -1114,26 +1114,18 @@ def agreed_validity[TreeT: InputTree](tree: TreeT, processes: int, *, controls: 
     """One validity schema for the whole pool, agreed before arrays are built.
 
     A host that padded nothing carries no validity, which keeps attention on its
-    fused kernel, so processes may differ; where any process carries validity
-    for a site, every process materializes it. The collectives are fixed-shape
-    and fixed in number (the validity-agnostic signature first, then the
-    presence vector its schema sizes) and run on the calling thread, so call
-    this in the same order as the caller's other collectives on every process.
+    fused kernel, so processes may differ. The same round carries the validity-agnostic
+    signature and which sites have validity. Every participant fills each site any one has.
     """
     if processes <= 1:
         return tree
-    from jax.experimental import multihost_utils
-
-    multihost_utils.assert_equal(
-        assembly_signature(tree, controls),
-        f"{phase} schemas, shapes and controls must agree across processes")
-    count = len(validity_sites(tree))
-    if not count:
-        return tree
-    present = np.asarray([token_validity(site.token_fields) is not None
-                          for site in validity_sites(tree)], np.int32)
-    gathered = np.asarray(multihost_utils.process_allgather(present)).reshape(-1, count)
-    return filled_validity(tree, [bool(present) for present in gathered.max(axis=0)])
+    schema = assembly_signature(tree, controls)
+    present = [token_validity(site.token_fields) is not None for site in validity_sites(tree)]
+    every = from_every_process((schema, present))
+    if any(other != schema for other, _ in every):
+        raise ValueError(f"{phase} schemas, shapes and controls must agree across processes")
+    sites = zip(*(held for _, held in every), strict=True)
+    return filled_validity(tree, [any(site) for site in sites])
 
 
 def local_ids(inputs: ModelInputs) -> ModelInputs:
@@ -1470,7 +1462,10 @@ def default_placement() -> jax.sharding.Sharding:
 
 
 def mesh_of(tree) -> jax.sharding.Mesh | None:
-    """The mesh the tree's leaves sit on, or None for single-device arrays."""
+    """The mesh the tree's processes share, or its local mesh if every leaf is local.
+    A process may hold some weights on a named mesh of its own beside a distributed table.
+    Those weights do not make the task local, whichever comes first in the tree."""
+    local = None
     for leaf in jax.tree.leaves(tree):
         # A tracer has no sharding to read; an abstract leaf may carry one.
         if isinstance(leaf, Tracer):
@@ -1478,8 +1473,11 @@ def mesh_of(tree) -> jax.sharding.Mesh | None:
         sharding = leaf.sharding if isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct)) else None
         if (isinstance(sharding, jax.sharding.NamedSharding) and isinstance(sharding.mesh, jax.sharding.Mesh)
                 and not sharding.mesh.empty):
-            return sharding.mesh
-    return None
+            if sharding.mesh.is_multi_process:
+                return sharding.mesh
+            if local is None:
+                local = sharding.mesh
+    return local
 
 
 def request_axes(mesh: jax.sharding.Mesh) -> tuple[str, ...]:
@@ -1513,7 +1511,8 @@ class RowPlan:
     def over(cls, mesh: jax.sharding.Mesh | None, rows: int) -> RowPlan:
         if mesh is None:
             return cls(None, rows, rows, 0, 1)
-        processes, process = jax.process_count(), jax.process_index()
+        ranks = spanned(mesh)
+        processes, process = len(ranks), ranks.index(jax.process_index())
         batch_devices = math.prod(mesh.shape[axis] for axis in request_axes(mesh))
         if batch_devices % processes:
             raise ValueError("the batch axes of the mesh do not split evenly over the processes")
@@ -1705,20 +1704,17 @@ class Request:
         resolved. What it raises, a pool raises together, before any rank
         enters a collective.
         """
-        pooled = mesh is not None and jax.process_count() > 1
+        ranks = spanned(mesh)
 
         def setup() -> tuple[jax.Array, tuple[ModelInputs, tuple, CheckedT]]:
-            return request_key(key), check(ModelInputs.from_value(inputs), pooled)
+            return request_key(key), check(ModelInputs.from_value(inputs), len(ranks) > 1)
 
-        random_key, (prepared, controls, checked) = (agreed(f"{phase} setup", setup) if pooled
-                                                     else setup())
-        if pooled:
-            from jax.experimental import multihost_utils
-
-            prepared = agreed_validity(prepared, jax.process_count(), controls=controls,
-                                       phase=f"{phase} input")
-            multihost_utils.assert_equal(generation_signature(prepared, controls),
-                                         f"{phase} input shapes and controls must agree across processes")
+        with within(ranks):
+            random_key, (prepared, controls, checked) = agreed(f"{phase} setup", setup)
+            if len(ranks) > 1:
+                prepared = agreed_validity(prepared, len(ranks), controls=controls, phase=f"{phase} input")
+                agreed_same(f"{phase} input shapes and controls",
+                            lambda: generation_signature(prepared, controls))
         return cls(prepared, RowPlan.over(mesh, prepared.tokens.shape[0]), random_key), checked
 
     def padded(self) -> ModelInputs:

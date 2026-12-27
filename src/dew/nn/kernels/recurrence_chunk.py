@@ -842,7 +842,7 @@ RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     _rime_forms(),
     Requirement('form', lambda case: not case.forked or case.slots is not None,
                 "a forked call whose documents enter more than one slot of its table of memories (an added "
-                "slot, a turn): Rime's chunked launches walk documents each entering one slot, adding its "
+                "slot): Rime's chunked launches walk documents each entering one slot, adding its "
                 "entry write where it gives one", row=INHERENT, kind='handoff'),
 )
 """What Rime's chunked delta rule needs of a call (`rime_delta.rule`): products at the run's declared
@@ -850,14 +850,15 @@ precision under its fast forms and the form its launches compute; Rime's own pla
 the call's operands (`_rime_delta_declined`), its output fp32 where its caller reads it wide."""
 
 
-def _delta_launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores, entries, own, *,
+def _delta_launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores, entries, own,
+                    turns, *,
                     key_width: int, held: int, delta: bool, state_read: tuple[str, int], training: bool,
                     wide: bool = False):
     """The chunked rule's launches as its dispatch makes them on a shard (`rime_delta.local_rule`): the
     forward's, and the backward's where it trains."""
     def ruled(query, key, value, g, beta, state, reads, entries, own):
         return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, firsts, loads, stores,
-                                     entries, own, scale=key_width ** -0.5, held=held, delta=delta,
+                                     entries, own, turns, scale=key_width ** -0.5, held=held, delta=delta,
                                      readout=state_read, wide=wide)
 
     operands = (query, key, value, g, beta, state, reads, entries, own)
@@ -868,7 +869,7 @@ def _delta_launches(query, key, value, g, beta, state, starts, reads, firsts, lo
 
 def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tuple[int, int],
                   segments: int | None, *, per_key: bool | None, reads: bool, training: bool,
-                  slots: tuple[int, int, int, bool] | None, delta: bool,
+                  slots: tuple[int, int, int, bool] | None, delta: bool, turns: int = 0,
                   state_read: tuple[str, int] = ('after', 1), own: bool = False,
                   wide: bool = False) -> _rime_composites.Launch:
     """The chunked rule's launches of a shard's call as Rime's planner is asked of them (`_delta_launches`):
@@ -891,9 +892,11 @@ def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tu
     # writes' own operand (`rime_delta.local_rule`'s `entries`).
     entries = jax.ShapeDtypeStruct((batch, documents, *memory), jnp.float32) if entered else None
     weights = jax.ShapeDtypeStruct((value_heads, key_width), jnp.float32) if own else None
+    frames = (jax.ShapeDtypeStruct((batch, documents, value_heads, turns, 2), jnp.float32)
+              if slots and turns else None)
     return _rime_composites.launch(
         _delta_launches, keys, keys, values, g, scalars, state, starts, keys if reads else None, forks, forks,
-        forks, entries, weights, key_width=key_width, held=held, delta=delta, state_read=state_read,
+        forks, entries, weights, frames, key_width=key_width, held=held, delta=delta, state_read=state_read,
         training=training, wide=wide)
 
 
@@ -901,12 +904,11 @@ def _rime_delta_declined(case: PortCase, sm: str) -> str | None:
     """Why Rime's own planner declines a launch of the call's product at its shard's operands on `sm`
     (`_delta_launch`, as XLA's pass plans them): the forward's, and the backward's where it trains; a turned
     call's queries and keys a value head's each (`_turned_or_plain`)."""
-    _, value_heads, width = case.heads
-    heads = (value_heads, value_heads, width) if case.turns else case.heads
-    return _delta_launch(case.dtype, case.key_width, heads, case.tokens, case.segments,
+    return _delta_launch(case.dtype, case.key_width, case.heads, case.tokens, case.segments,
                          per_key=case.per_key if case.decayed else None,
                          reads=case.delta and case.erase in ('read', 'untied'),
                          training=case.product == 'training', slots=case.slots, delta=case.delta,
+                         turns=case.turns,
                          state_read=case.state_read, own=case.own, wide=case.wide).declined(sm)
 
 
@@ -916,16 +918,9 @@ GATED_DELTA: Op[PortCase] = Op(
     Choice.GATED_DELTA_RULE,
     (RIME_DELTA, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True, portable=True)),
     declared={
-        (sm, (device, tokens, heads, 128, per_key, jnp.dtype(jnp.bfloat16), bound, False, product)):
-            (FLA_PORT, f"FLA 0.5.2, {shape} on {device}")
-        for sm, device, tokens, heads, per_key, bounds, products, shape in (
-            ('sm86', 'NVIDIA A10', (1, 4096), (16, 32, 128), False, (None,), ('forward', 'training'),
-             'benchmark_recurrence qwen3-next-gdn'),
-            ('sm86', 'NVIDIA A10', (1, 4096), (32, 32, 128), True, (None,), ('forward', 'training'),
-             'benchmark_recurrence kimi-linear-kda'),
-            ('sm90', 'NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), False, (None, 7),
-             ('training',), 'GDN'))
-        for bound in bounds for product in products
+        ('sm90', ('NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), 128, False, jnp.dtype(jnp.bfloat16),
+                  bound, False, 'training')): (FLA_PORT, "FLA 0.5.2, GDN on NVIDIA H100 80GB HBM3")
+        for bound in (None, 7)
     })
 """The delta rule's selector: the measured winner on the calls above, otherwise Rime's chunked
 launches where its planner takes the call on the target, else the port on any
@@ -952,6 +947,10 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
     operands its arrays or their shapes (`_shaped`), whose `varying` (the manual axes its values vary over)
     is then given."""
     dtype = jnp.dtype(jnp.result_type(query, key, value))
+    # Each value head turns its own keys before the shard map. Select the
+    # split on those heads, just as the mapped launch sees them.
+    if turns:
+        key = jax.ShapeDtypeStruct((*value.shape[:3], key.shape[-1]), key.dtype)
     four = _shard_specs(value.shape, key.shape[2], g.ndim)[0]
     shard_key, shard_value = shard_shapes((key, value), (four, four))
     tpu_widths = (scan_widths(value.shape[-1]), scan_widths(key.shape[-1]))
@@ -984,8 +983,8 @@ def _slots_entered(forked: Forked | None, state) -> tuple[int, int, int, bool] |
     """A forked call's table of memories where each document enters one slot of it (`PortCase.slots`): its
     given memories, the held its documents leave, its documents and whether each adds its entry write
     (`Forked.entry`), which Rime's planner plans as the walks take it; None unforked, or where a document
-    enters more (an added slot, a turn)."""
-    if forked is None or state is None or forked.adds is not None or forked.turning is not None:
+    enters more (an added slot)."""
+    if forked is None or state is None or forked.adds is not None:
         return None
     return state.shape[1], forked.held, forked.loads.shape[1], forked.entry is not None
 
@@ -1263,16 +1262,18 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: flo
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], 3 if g is None else g.ndim)
     firsts, loads, stores = (None,) * 3 if forked is None else (forked.firsts, forked.loads, forked.stores)
     entries = None if forked is None or forked.entry is None else _entry_writes(forked.entry, value.shape[2])
+    turns = (None if forked is None or forked.turning is None
+             else jnp.stack(forked.turning, axis=-1).astype(jnp.float32))
     starts = None if starts is None or forked is not None else jnp.asarray(starts, bool)
     operands = (query, key, value, g, beta, state, starts, None if reads is None else reads.astype(dtype),
-                firsts, loads, stores, entries, own)
+                firsts, loads, stores, entries, own, turns)
     # A forked call's table of memories has its slots beside its rows, as its documents' entry writes; its
     # documents' slots are a row's.
     table = memory if forked is None else jax.sharding.PartitionSpec(memory[0], None, *memory[1:])
     documents = jax.sharding.PartitionSpec(memory[0], None)
     weights = jax.sharding.PartitionSpec(memory[1], None)
     specs = (four, four, four, decays, three, table, resets, four, documents, documents, documents, table,
-             weights)
+             weights, table)
     absent = tuple(at for at, x in enumerate(operands) if x is None)
     local = functools.partial(_without, functools.partial(
         rime_delta.local_rule, scale=scale, held=0 if forked is None else forked.held, delta=delta,

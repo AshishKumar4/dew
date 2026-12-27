@@ -83,6 +83,7 @@ from dew.nn.dense import (
     STORED_COLUMNS,
     _contractions,
     _linear_site,
+    dense_entry,
     packed_matrix,
     packed_ternary,
 )
@@ -96,20 +97,21 @@ from dew.nn.fake_quant import (
     fp8_codes,
     mxfp8_on_host,
 )
+from dew.nn.host_memory import fetched
 from dew.nn.kernels.formats import CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
-from dew.nn.sharding import abstract, dense_entry, leading_row
+from dew.nn.sharding import abstract, leading_row
 
 if TYPE_CHECKING:
     from qwix import QArray, QtProvider, QuantizationProvider
 
     from dew.batch import Variables
     from dew.diffusion.process import Conditioning
-    from dew.nn.kernels.formats import NvFp4, PackedBank
+    from dew.nn.kernels.formats import PackedBank
 
 QuantizedDtype = Literal["int8", "fp8"]
 """The gemm dtypes a run trains with: int8 on any backend, fp8 where the
@@ -394,7 +396,7 @@ class LinearProducts(nn.Module):
         interceptor that changes that answers for itself: `dew.lora`'s adds its factors' update, and a
         frozen FP8 site's is its codes decoded. `get_variable` hands back the box the kernel was drawn in
         (`nn.with_logical_partitioning`)."""
-        from dew.nn.kernels.formats import Bf16Window, NvFp4, TernaryWeights
+        from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window, TernaryWeights
 
         module = getattr(self, name)
         kernel = packed_matrix(module, "kernel", lambda: module.get_variable("params", "kernel"))
@@ -405,7 +407,7 @@ class LinearProducts(nn.Module):
         if isinstance(kernel, TernaryWeights):
             # A BitNet b1.58 matrix's codes times its scale (row 1464), once the format admits it.
             return kernel.admitted().decoded(jnp.float32)
-        return packed_values(kernel) if isinstance(kernel, NvFp4) else meta.unbox(kernel)
+        return packed_values(kernel) if isinstance(kernel, PACKED_BANKS) else meta.unbox(kernel)
 
     def nonlinear_input(self, name: str, qwix: bool = True, input_scales: bool = True) -> bool:
         """Whether this call computes the submodule `name`, or a module under it, other than as a linear
@@ -599,8 +601,8 @@ def frozen_fp8_kernel(leaves: Mapping[str, jax.typing.ArrayLike]) -> jax.Array:
     each forward code widened times its row's scale (`frozen_fp8_leaves`), the
     rows the forward product multiplies by, for a merge, an export or a head's
     vocabulary rows (`CausalTransformer.applied_kernel`), traced or not."""
-    forward = jnp.asarray(leaves[FROZEN_FP8[0]])
-    return (forward.astype(jnp.float32) * jnp.asarray(leaves[FROZEN_FP8[1]], jnp.float32)).T
+    forward, scale = fetched((leaves[FROZEN_FP8[0]], leaves[FROZEN_FP8[1]]))
+    return (jnp.asarray(forward, jnp.float32) * jnp.asarray(scale, jnp.float32)).T
 
 
 def decoded_frozen_fp8(variables: Variables) -> Variables:
@@ -751,7 +753,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
     from jax.sharding import NamedSharding, make_single_device_sharding
 
     from dew._coordination import agreed
-    from dew.nn.kernels.formats import WINDOW, Bf16Window, window_planes
+    from dew.nn.kernels.formats import WINDOW, Bf16Window, column_axes, window_planes
     from dew.nn.sharding import spec_partitions, sums_taken, with_partitions
 
     kernel = sums_taken(kernel)
@@ -767,7 +769,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
                          "whole for each column: window it split by its columns alone")
     # The planes placed by the columns alone: a depth name of one device, kept on them, would mark the
     # axis the window's decode permutes as split (an Explicit one's gather refuses it).
-    planes = NamedSharding(sharding.mesh, with_partitions(sharding.spec, (columns, None)),
+    planes = NamedSharding(sharding.mesh, with_partitions(sharding.spec, column_axes((rows, columns))),
                            memory_kind=sharding.memory_kind)
 
     def encoded() -> tuple[list[jax.Array], list[jax.Array]]:
@@ -797,21 +799,17 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     weights. Fresh sources, trainer state and checkpoint reads use the
     same names, including a recorded dense table from an earlier run.
     """
-    from dew.nn.kernels.formats import PACKED_BANKS
+    from dew.nn.kernels.formats import PACKED_FORMATS
 
     held = dict(table)
-    for path, bank in flatten_dict(dict(variables.get(QUANTIZATION, {}))).items():
+    for path, bank in flatten_dict(dict(variables)).items():
+        if not isinstance(bank, (*PACKED_FORMATS, CodedRows)) or QUANTIZATION not in path:
+            continue
         dense = dense_entry(table.get, path)
         if dense is None:
             continue
-        if isinstance(bank, PACKED_BANKS):
-            planes = bank.leaf_axes(dense)
-        elif isinstance(bank, CodedRows):
-            planes = {"codes": dense, "scales": (*dense[:-1], None)}
-        else:
-            continue
-        for name, axes in planes.items():
-            held[(QUANTIZATION, *path, name)] = axes
+        for name, axes in bank.leaf_axes(dense).items():
+            held[(*path, name)] = axes
     return held
 
 
@@ -855,15 +853,18 @@ def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
     return {**variables, "params": unflatten_dict(rest), QUANTIZATION: unflatten_dict(held)}
 
 
-def packed_values(matrix: NvFp4) -> jax.Array:
-    """A packed matrix's values, float32 (`[..., depth, width]`): each code times its block's scale times the
-    matrix's (`NvFp4.decoded`, whose values owe `bits.NVFP4_OWED`, times its stored tensor scale), the exact
+def packed_values(matrix: PackedBank) -> jax.Array:
+    """A packed matrix's values, float32 (`[..., depth, width]`): each code times its block's scale and,
+    for NVFP4, its matrix scale (`NvFp4.decoded` owes `bits.NVFP4_OWED`), the exact
     product rounded once, a subnormal among them and an overflow an infinity (`float_bits.owed_product`). The
     one decode of a packed matrix's values, a Linear's applied kernel's (`LinearProducts.applied_kernel`, row
     11740) and an export's (`decoded_packed`)."""
     from dew.nn.float_bits import owed_product
     from dew.nn.kernels.bits import NVFP4_OWED
+    from dew.nn.kernels.formats import MxFp8Bank
 
+    if isinstance(matrix, MxFp8Bank):
+        return matrix.admitted().decoded(jnp.float32)
     # Its words read once the format admits them (`NvFp4.admitted`), an export's and a Linear's alike.
     # A tensor scale one a matrix, or one a column (`NvFp4.columned`), against its values' [..., depth,
     # width].
@@ -883,17 +884,18 @@ def deferred_packed(variables: Variables) -> Variables:
     the leaf gone from the collection (and the collection where it held nothing else), each decoded as it
     is read (`PackedDecode`): the float tree an export or a save takes, holding one tensor's decode at a
     time under its shards' bound, as `decoded_frozen_fp8` decodes a frozen FP8 site. The one traversal of
-    every packed format: a packed bank
+    every packed format: a coded lookup table (`coded_tables`) decoded in float32
+    at its original embedding path, a packed bank
     (`dew.nn.dense.packed_matrix`) decoded float32, an expert bank's `[..., experts, in, out]` (a scanned
     run's banks stacked on its layer axis before their experts) or a Linear's kernel `[..., in, out]`, each
     value its code times its block's scale, an NVFP4 one's times its matrix's, exactly (`packed_values`, on
     this host, `programs.on_host`; an MXFP8 one's `fake_quant.mxfp8_on_host`); a lossless bfloat16 window
     (`bf16_windows`) its kernel bitwise the one it stored, once its format admits it (`Bf16Window.admitted`,
     as every reader of it asks)."""
-    from dew.nn.kernels.formats import Bf16Window, MxFp8Bank, NvFp4
+    from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window
 
     memo: list = []
-    return _decoded_matrices(variables, (NvFp4, Bf16Window, MxFp8Bank),
+    return _decoded_matrices(variables, (*PACKED_BANKS, Bf16Window, CodedRows),
                              lambda _path, leaf: PackedDecode(leaf, memo))
 
 
@@ -930,12 +932,11 @@ class PackedDecode:
     export holds one row's decode at a time, and none once its tree is released."""
 
     def __init__(self, leaf, memo: list, index: tuple = ()):
-        from dew.nn.kernels.formats import PACKED_BANKS
+        from dew.nn.kernels.formats import Bf16Window
 
         self.leaf, self.memo, self.index = leaf, memo, index
         whole = tuple(leaf.shape)
-        dtype = np.float32 if isinstance(leaf, PACKED_BANKS) else jnp.bfloat16
-        self.dtype = np.dtype(dtype)
+        self.dtype = np.dtype(jnp.bfloat16 if isinstance(leaf, Bf16Window) else np.float32)
         # Each index applied in turn, as a read applies them, to a shape held without its values.
         shaped = np.broadcast_to(np.zeros((), self.dtype), whole)
         for at in index:
@@ -997,8 +998,11 @@ class PackedDecode:
             decoded = mxfp8_on_host(np.asarray(bank.codes), np.asarray(bank.scales)).swapaxes(-1, -2)
         else:
             with on_host():
-                decoded = np.asarray(packed_values(home) if isinstance(home, NvFp4)
-                                     else home.admitted().decoded())
+                if isinstance(home, CodedRows):
+                    decoded = np.asarray(home.decoded())
+                else:
+                    decoded = np.asarray(packed_values(home) if isinstance(home, NvFp4)
+                                         else home.admitted().decoded())
         self.memo[:] = [(self.leaf, rows, decoded)]
         return decoded
 
@@ -1128,10 +1132,10 @@ def frozen_fp8_dense(module: nn.Module, inputs: jax.Array) -> jax.Array:
     kernel unread: the product (`frozen_fp8_product`) over the input's
     trailing axis, its bias added in float32, in the dtype the Dense
     computes in."""
-    leaves = [module.get_variable(QUANTIZATION, leaf) for leaf in FROZEN_FP8]
+    leaves = fetched([module.get_variable(QUANTIZATION, leaf) for leaf in FROZEN_FP8])
     product = frozen_fp8_product(inputs.reshape(-1, inputs.shape[-1]), *leaves)
     if module.use_bias:
-        product = product + meta.unbox(module.get_variable("params", "bias")).astype(jnp.float32)
+        product = product + fetched(meta.unbox(module.get_variable("params", "bias"))).astype(jnp.float32)
     dtype = module.dtype or jnp.result_type(inputs.dtype, module.param_dtype)
     return product.astype(dtype).reshape(*inputs.shape[:-1], product.shape[-1])
 
@@ -1341,7 +1345,7 @@ class InputQuantization:
         if len(held) > 1:
             raise ValueError(f"{'/'.join(module.path)} holds {held} input scales; a Linear reads one")
         scale = module.get_variable(QUANTIZATION, INPUT_SCALES[held[0]])
-        return InputQuantizer(scale, held[0], self.e4m3_scale, self.format)
+        return InputQuantizer(fetched(scale), held[0], self.e4m3_scale, self.format)
 
     def joined(self, model: nn.Module) -> nn.Module:
         """`model` computing under this record's frozen FP8 sites, and under

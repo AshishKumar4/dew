@@ -63,13 +63,20 @@ def gpu_tier(python: str) -> dict[str, list[str]]:
     return {name: sorted(evidence[name]) for name in every if evidence.get(name)} | unrecorded
 
 
-def marked(python: str) -> tuple[dict[str, int], dict[str, dict[str, bool]]]:
+def marked(python: str) -> tuple[dict[str, int], dict[str, dict[str, list[str]]]]:
     """Each test file of this checkout with tests marked one of `invocation.MARKS`, and how many, as pytest
     collects it on the CPU: what a batch's GPU run holds, whatever the records say; and the GPUs each file's
-    marked tests need (pins.py's `gpus`), with whether a run there reads what its prepare made
-    (`prepares`)."""
+    marked tests need (pins.py's `gpus`). For a run that reads a prepare, give the tier one
+    representative per independent setup. A cut naming it holds its whole setup (`session.kept`).
+    Cold preparation takes much longer than a warm run or a failed compile could predict."""
     found = ci.collection.selected(python, " or ".join(ci.invocation.MARKS), ci.test_files())
-    return found.counts(), found.gpu
+
+    def prepares(nodes: list[str]) -> list[str]:
+        ordered = sorted(nodes)
+        return [ordered[group[0]] for group in ci.session.units(ordered)]
+
+    return found.counts(), {name: {on: prepares(nodes) for on, nodes in needs.items()}
+                            for name, needs in found.gpu.items()}
 
 
 def test_files() -> list[str]:

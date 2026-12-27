@@ -17,7 +17,6 @@ import jax
 import numpy as np
 import pytest
 from resumed_support import resumed_pass
-from token_support import write_token_corpus
 
 from dew.data import ByteTokenizer, Loading, Memory, presets
 from dew.data.compile import compile, held
@@ -61,13 +60,6 @@ def _validated(store, seq_len, batch, *, pack=None, bins=8, read="memory", loadi
     `seq_len` apart, or its documents packed."""
     chain = _laid(_store(store), seq_len, batch, pack=pack, bins=bins).read(read).loading(loading)
     return held(chain)(DataPartition())
-
-
-def _documents_corpus(directory, documents, eos_id=0):
-    """A corpus whose training and validation stores both hold `documents`, each closed by
-    `eos_id`, and its token stream."""
-    stream = np.concatenate([np.asarray([*document, eos_id], np.int64) for document in documents])
-    return write_token_corpus(directory, stream, stream, eos_id=eos_id), stream
 
 
 # ---------------------------------------------------------------------------------
@@ -129,15 +121,25 @@ def test_an_input_inside_the_export_directory_is_read_and_left_alone(tmp_path):
 # ---------------------------------------------------------------------------------
 
 def test_packed_rows_fill_windows_with_whole_documents(tmp_path):
+    from dew.data.sinks import export
+
     seq_len = 8  # windows of 9 ids
     # 4, 6 and 5 ids once each eos is counted: first fit puts 4 + 5 in one
     # window and 6 in the next.
-    corpus, _ = _documents_corpus(tmp_path, [[10, 11, 12], [20, 21, 22, 23, 24], [30, 31, 32, 33]])
-    data = _trained(corpus.train, seq_len, 2, pack="first-fit", bins=2)
+    # Empty producer records can span a whole shard. They consume no
+    # segment number and cannot shift later documents to an adjacent row.
+    documents = ([], [10, 11, 12, 0], [], [], [20, 21, 22, 23, 24, 0], [30, 31, 32, 33, 0], [])
+    url = str(tmp_path / "tokens")
+    records = [{"text": np.asarray(ids, np.int32)} for ids in documents]
+    export(Memory(records), url, format="array_record", length_field="text", rows_per_shard=2,
+           metadata={"token_store": True, "dtype": "int32"})
+    data = _trained(url, seq_len, 2, pack="first-fit", bins=2)
 
     # Two windows hold the three documents, and records is that pass exactly.
     assert data.records == 2 and data.batch == 2 and data.steps_per_epoch == 1
-    batch = next(_validated(corpus.val, seq_len, 2, pack="first-fit", bins=2))
+    batch = next(_validated(url, seq_len, 2, pack="first-fit", bins=2))
+    indexed = next(_validated(url, seq_len, 2, pack="first-fit", bins=2, read="indexed"))
+    jax.tree.map(np.testing.assert_array_equal, batch, indexed)
 
     laid = batch["text_coordinates"]
     assert set(batch) == {"text", "text_coordinates"}

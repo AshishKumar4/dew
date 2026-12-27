@@ -783,20 +783,24 @@ def row_map(*sides: jax.Array, program: str, outputs: str | None = None, aliases
 
 
 def _quantize_blocks_f32(src: jax.Array, *, format: str, tensor_scale: jax.Array | float | None,
-                         tiled_scales: bool, accurate: bool, scale_group_blocks: int = 1
-                         ) -> tuple[jax.Array, jax.Array]:
+                         tiled_scales: bool, accurate: bool, scale_group_blocks: int = 1,
+                         slices: tuple[int, ...] = ()) -> tuple[jax.Array, jax.Array]:
     """fp32 `src`'s codes and scale bytes (uint8) blocked along its last axis by Dew's one rule of each
     format: MXFP8's (`mx_quantize.coded`, four blocks a power-of-two scale where `scale_group_blocks` is
-    4, `mx_quantize.grouped_coded`), NVFP4's at `tensor_scale` (`nvfp4_quantize.coded`, Transformer
-    Engine's arithmetic unless `accurate`); the scales in their block-scale tiles where `tiled_scales`."""
+    4, `mx_quantize.grouped_coded`), NVFP4's at `tensor_scale` (`nvfp4_quantize.coded`, or
+    `nvfp4_quantize.sliced_coded` for multi-term residual `slices`, Transformer Engine's arithmetic unless
+    `accurate`); the scales in their block-scale tiles where `tiled_scales`."""
     from dew.nn.kernels import formats, mx_quantize, nvfp4_quantize
 
     if format == "mxfp8":
         grouped = scale_group_blocks == 4
         codes, scales = mx_quantize.grouped_coded(src) if grouped else mx_quantize.coded(src)
     else:
-        codes, scales = nvfp4_quantize.coded(src, jnp.asarray(tensor_scale, jnp.float32).reshape(()),
-                                             fast=not accurate)
+        ts = jnp.asarray(tensor_scale, jnp.float32).reshape(())
+        if slices and tuple(slices) != (0,):
+            codes, scales = nvfp4_quantize.sliced_coded(src, ts, tuple(slices), fast=not accurate)
+        else:
+            codes, scales = nvfp4_quantize.coded(src, ts, fast=not accurate)
     if tiled_scales:
         scales = formats.scales_tiled(scales)
         if src.ndim == 3:
@@ -813,7 +817,8 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
                            rounded_to: str | None = None, dynamic_tensor_scale: bool = False,
                            prologue: str | None = None, input_parts: int = 1,
                            decoded_dtype: str | None = None, kept_dtype: str | None = None,
-                           scale_group_blocks: int = 1) -> tuple[jax.Array, ...]:
+                           scale_group_blocks: int = 1,
+                           slices: tuple[int, ...] = ()) -> tuple[jax.Array, ...]:
     """`rime.block_quantize`: the source `x` (its rows past `live` zeros, each value first rounded to
     `rounded_to`) through its `prologue` where given (an element program of its `input_parts` column parts
     side by side, its sides the operands after the tensor scale; its output kept in `kept_dtype`), or a
@@ -837,7 +842,7 @@ def _block_quantize_decomp(*operands: jax.Array, format: str, tensor_scale: floa
     if rounded_to is not None:
         xf = xf.astype(_dtype_from_tag(rounded_to)).astype(jnp.float32)
     quantize = functools.partial(_quantize_blocks_f32, format=format, tensor_scale=ts_eff, accurate=accurate,
-                                 scale_group_blocks=scale_group_blocks)
+                                 scale_group_blocks=scale_group_blocks, slices=slices)
     if dual_orientation:
         return (*quantize(xf, tiled_scales=tiled_scales),
                 *quantize(jnp.swapaxes(xf, -2, -1), tiled_scales=tiled_scales_col))
@@ -877,9 +882,11 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
                    fused_gated_swiglu: bool = False, keep_activation: bool = False,
                    prologue: str | None = None, input_parts: int = 1, decoded_dtype: DTypeLike | None = None,
                    kept_dtype: DTypeLike | None = None, scale_group_blocks: int = 1,
+                   slices: tuple[int, ...] = (),
                    accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.block_quantize` (`format='mxfp8'|'nvfp4'`, 2D/3D, single or dual orientation, a prologue
-    program's output of its `sides` where given, decoded where `decoded_dtype`)."""
+    program's output of its `sides` where given, decoded where `decoded_dtype`, single-pass residual NVFP4
+    terms where `slices` is non-default)."""
     ops: list[jax.Array] = [x]
     if live is not None:
         ops.append(jnp.asarray(live, dtype=jnp.int32).reshape(1))
@@ -887,6 +894,7 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
         ops.append(jnp.asarray(tensor_scale_buf, dtype=jnp.float32).reshape(1))
     rt_tag = (rounded_to if isinstance(rounded_to, str)
               else (_dtype_tag(rounded_to) if rounded_to is not None else None))
+    norm_slices = tuple(int(i) for i in slices)
     return _emit(
         "rime.block_quantize", _block_quantize_decomp, *ops, *sides, format=format,
         tensor_scale=float(tensor_scale) if (tensor_scale is not None and tensor_scale_buf is None) else None,
@@ -901,6 +909,7 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
         decoded_dtype=None if decoded_dtype is None else _dtype_tag(jnp.dtype(decoded_dtype)),
         kept_dtype=None if kept_dtype is None else _dtype_tag(jnp.dtype(kept_dtype)),
         scale_group_blocks=scale_group_blocks if scale_group_blocks > 1 else None,
+        slices=norm_slices if (norm_slices and norm_slices != (0,)) else None,
         accurate=accurate, uses_pdl=uses_pdl)
 
 
@@ -1083,7 +1092,8 @@ def _scan_identity_scalar(op: str, shape: tuple[int, ...]) -> jax.Array:
 
 def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, reverse: bool,
                                 emit_chunk_totals: bool, has_carry_in: bool,
-                                uses_pdl: bool, threads_per_block: int) -> CompositeOut:
+                                uses_pdl: bool, threads_per_block: int, input_scale: float = 1.0,
+                                has_addend: bool = False, has_zero_mask: bool = False) -> CompositeOut:
     del uses_pdl
     tile = (threads_per_block if threads_per_block > 0 else DEFAULT_SCAN_THREADS) * 4
     is_affine = op == "affine"
@@ -1097,21 +1107,28 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
         carry_a = None
         carry_b = operands[1].astype(jnp.float32) if has_carry_in else None
 
-    rows, seq = b.shape
+    mask = operands[-1][..., None] != 0 if has_zero_mask else None
+    if has_addend:
+        b = b + operands[-2 if has_zero_mask else -1]
+    b = b * input_scale
+    if mask is not None and not reverse:
+        b = jnp.where(mask, 0, b)
+
+    rows, seq, *channels = b.shape
     num_tiles = (seq + tile - 1) // tile
     tile_w = seq if num_tiles == 1 else tile
     pad = num_tiles * tile_w - seq
 
     def tile_in(x: jax.Array, fill: float) -> jax.Array:
         if reverse:
-            x = jnp.flip(x, axis=-1)
+            x = jnp.flip(x, axis=1)
         if pad:
-            x = jnp.pad(x, ((0, 0), (0, pad)), constant_values=jnp.float32(fill))
-        return x.reshape(rows, num_tiles, tile_w)
+            x = jnp.pad(x, [(0, 0), (0, pad), *[(0, 0)] * len(channels)], constant_values=jnp.float32(fill))
+        return x.reshape(rows, num_tiles, tile_w, *channels)
 
     def untile_out(x: jax.Array) -> jax.Array:
-        flat = x.reshape(rows, num_tiles * tile_w)[:, :seq]
-        return jnp.flip(flat, axis=-1) if reverse else flat
+        flat = x.reshape(rows, num_tiles * tile_w, *channels)[:, :seq]
+        return jnp.flip(flat, axis=1) if reverse else flat
 
     if is_affine:
         assert a is not None
@@ -1124,49 +1141,63 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
             ra, rb = rhs
             return la * ra, ra * lb + rb
 
-        inc_a, inc_b = lax.associative_scan(assoc_affine, (ap, bp), axis=-1)
+        inc_a, inc_b = lax.associative_scan(assoc_affine, (ap, bp), axis=2)
         tot_a = inc_a[:, :, -1]
         tot_b = inc_b[:, :, -1]
         if carry_a is not None and carry_b is not None:
             tot_a, tot_b = assoc_affine((carry_a, carry_b), (tot_a, tot_b))
         if exclusive:
-            out_a = jnp.concatenate([jnp.ones((rows, num_tiles, 1), jnp.float32), inc_a[:, :, :-1]], axis=-1)
-            out_b = jnp.concatenate([jnp.zeros((rows, num_tiles, 1), jnp.float32), inc_b[:, :, :-1]], axis=-1)
+            shape = (rows, num_tiles, 1, *channels)
+            out_a = jnp.concatenate([jnp.ones(shape, jnp.float32), inc_a[:, :, :-1]], axis=2)
+            out_b = jnp.concatenate([jnp.zeros(shape, jnp.float32), inc_b[:, :, :-1]], axis=2)
         else:
             out_a, out_b = inc_a, inc_b
         if carry_a is not None and carry_b is not None:
             out_a, out_b = assoc_affine((carry_a[:, :, None], carry_b[:, :, None]), (out_a, out_b))
         out_a = untile_out(out_a)
         out_b = untile_out(out_b)
+        if mask is not None and reverse:
+            out_b = jnp.where(mask, 0, out_b)
         return (out_a, out_b, tot_a, tot_b) if emit_chunk_totals else (out_a, out_b)
 
     pad_val = 0.0 if op == "add" else (1.0 if op == "mul" else -jnp.inf)
     bp = tile_in(b, pad_val)
-    inc = lax.associative_scan(functools.partial(_scan_combine_scalar, op), bp, axis=-1)
+    inc = lax.associative_scan(functools.partial(_scan_combine_scalar, op), bp, axis=2)
     totals = inc[:, :, -1]
     if carry_b is not None:
         totals = _scan_combine_scalar(op, carry_b, totals)
     if exclusive:
-        ident = _scan_identity_scalar(op, (rows, num_tiles, 1))
-        out = jnp.concatenate([ident, inc[:, :, :-1]], axis=-1)
+        ident = _scan_identity_scalar(op, (rows, num_tiles, 1, *channels))
+        out = jnp.concatenate([ident, inc[:, :, :-1]], axis=2)
     else:
         out = inc
     if carry_b is not None:
         out = _scan_combine_scalar(op, carry_b[:, :, None], out)
     out = untile_out(out)
+    if mask is not None and reverse:
+        out = jnp.where(mask, 0, out)
     return (out, totals) if emit_chunk_totals else out
 
 
 def chunked_prefix_scan(first: jax.Array, *rest: jax.Array, op: str = "add",
                         exclusive: bool = False, reverse: bool = False,
                         emit_chunk_totals: bool = False, has_carry_in: bool = False,
-                        uses_pdl: bool = False,
-                        threads_per_block: int = DEFAULT_SCAN_THREADS) -> CompositeOut:
-    """Emit `rime.chunked_prefix_scan` (`op='add'|'mul'|'logsumexp'|'affine'`)."""
+                        uses_pdl: bool = False, threads_per_block: int = DEFAULT_SCAN_THREADS,
+                        input_scale: float = 1.0, addend: jax.Array | None = None,
+                        zero_mask: jax.Array | None = None) -> CompositeOut:
+    """Scan axis 1 of [rows, tokens] or [rows, tokens, channels] in independent tiles.
+
+    A carry or total has the same axes, with one entry per tile in place of tokens. A channel
+    scan takes `(b + addend) * input_scale` as its term, the offset in an affine scan.
+    The shared [rows, tokens] mask zeroes that term on the way in, or in reverse the
+    returned value alone, preserving the carry to all earlier tokens.
+    """
+    extra = [x for x in (addend, zero_mask) if x is not None]
     return _emit(
-        "rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, first, *rest,
+        "rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, first, *rest, *extra,
         op=op, exclusive=exclusive, reverse=reverse, emit_chunk_totals=emit_chunk_totals,
         has_carry_in=has_carry_in, uses_pdl=uses_pdl, threads_per_block=threads_per_block,
+        input_scale=float(input_scale), has_addend=addend is not None, has_zero_mask=zero_mask is not None,
     )
 
 

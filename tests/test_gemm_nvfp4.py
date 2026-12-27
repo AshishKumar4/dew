@@ -943,17 +943,49 @@ def an_nvfp4_launch_writes_its_quantizers_bytes() -> None:
             for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
                 np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
 
-    source = jnp.asarray(np.random.default_rng(17606).normal(size=(128, 256)), jnp.float32)
-    for forms, transpose in itertools.product((ACCURATE, Numerics()), (False, True)):
-        order = (0, 1, 0) if transpose else (0, 0, 1)
-        options = {"transpose": transpose, "live": jnp.int32(109), "tiled": True, "slices": order}
+    source_np = np.random.default_rng(17606).normal(size=(128, 256)).astype(np.float32)
+    source_np[0, :16] = 6.125  # 6.125/6 rounds to 1.0 in fast mode vs ceiling 1.125 in accurate mode
+    source = jnp.asarray(source_np)
+    batched = jnp.stack([source, -0.5 * source])
+    for arr in (source, batched):
+        for forms, transpose in itertools.product((ACCURATE, Numerics()), (False, True)):
+            order = (0, 1, 0) if transpose else (0, 0, 1)
+            options = {"transpose": transpose, "live": jnp.int32(109), "tiled": True, "slices": order}
+            with generation.run_precision(forms):
+                with generation.chosen(nvfp4_quantize="xla"):
+                    want = formats.NvFp4Block.quantized(arr, **options)
+                codes, scales = nvfp4_quantize.launch(arr, want.scale, **options)
+            got = formats.NvFp4Block.packed(codes, scales, want.scale, tiled=True)
+            for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
+                np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
+    # Explicit unit-scale boundary check (6.125 -> E4M3 0x39 accurate vs 0x38 fast) across multi-term slices.
+    edge = jnp.full((128, 256), 6.125, jnp.float32)
+    edge_results = {}
+    for label, forms in (("accurate", ACCURATE), ("fast", Numerics())):
         with generation.run_precision(forms):
             with generation.chosen(nvfp4_quantize="xla"):
-                want = formats.NvFp4Block.quantized(source, **options)
-            codes, scales = nvfp4_quantize.launch(source, want.scale, **options)
+                want = formats.NvFp4Block.quantized(edge, jnp.float32(1.0), tiled=True, slices=(0, 1))
+            codes, scales = nvfp4_quantize.launch(edge, jnp.float32(1.0), transpose=False, tiled=True,
+                                                  slices=(0, 1))
         got = formats.NvFp4Block.packed(codes, scales, want.scale, tiled=True)
         for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
             np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
+        edge_results[label] = np.asarray(got.scales).view(np.uint8)
+    assert not np.array_equal(edge_results["accurate"], edge_results["fast"])
+    # Rank-1 vector with residual slices launches as [1, depth] and restores 1D shapes (sm103 planner clean).
+    vec = source[0].astype(jnp.bfloat16)
+    with generation.chosen(nvfp4_quantize="xla"):
+        want_vec = formats.NvFp4Block.quantized(vec, slices=(0, 0, 1))
+    codes_v, scales_v = nvfp4_quantize.launch(vec, want_vec.scale, transpose=False, slices=(0, 0, 1))
+    got_vec = formats.NvFp4Block.packed(codes_v, scales_v, want_vec.scale)
+    for a, b in ((got_vec.codes, want_vec.codes), (got_vec.scales, want_vec.scales)):
+        np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
+    from dew._rime.composites import planned
+
+    with generation.assumed("sm103"), planned("sm_103a") as vec_verdicts:
+        jax.eval_shape(lambda v: formats.NvFp4Block.quantized(v, slices=(0, 0, 1)), vec)
+    vec_bq = [(name, reason) for name, reason in vec_verdicts if name == "rime.block_quantize"]
+    assert len(vec_bq) == 1 and vec_bq[0][1] is None, vec_bq
 
 
 @COMPILES_ON_CPU
@@ -981,6 +1013,20 @@ def test_nvfp4_scales_follow_the_product_that_reads_them(sliced):
         layouts = [kind.tiled for eq in programs.equations(graph.jaxpr)
                    if isinstance(kind := eq.params.get("kind"), derivative_kinds.Quantized)]
         assert (kernel, layouts) == ("rime", [True, True])
+        # Single-pass residual NVFP4 slices (row 20167): one `rime.block_quantize` launch per whole operand,
+        # carrying its `slices` tuple when `sliced=True` instead of one launch per residual term.
+        expected_bq = 1 if split else 2
+        bq_eqs = [eq for eq in programs.equations(graph.jaxpr)
+                  if eq.params.get("name") == "rime.block_quantize"]
+        assert len(bq_eqs) == expected_bq, [eq.params.get("attributes") for eq in bq_eqs]
+        if sliced:
+            from dew._rime.composites import planned
+
+            with jax.default_device(devices[0]), generation.assumed("sm103"), planned("sm_103a") as verdicts:
+                jax.eval_shape(step, *operands)
+            bq_verdicts = [(name, reason) for name, reason in verdicts if name == "rime.block_quantize"]
+            assert len(bq_verdicts) == expected_bq, bq_verdicts
+            assert all(reason is None for _, reason in bq_verdicts), bq_verdicts
 
 
 def _projected(x, w, scale, cotangent=None):

@@ -24,7 +24,7 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
     file = "tests/test_gpu_vae.py"
     written(tmp_path, {"conftest.py": (
         "import os, pytest\ndef pytest_configure(config):\n"
-        "    for mark in ('gpu', 'users_process', 'generations'):\n"
+        "    for mark in ('gpu', 'users_process', 'generations', 'prepares'):\n"
         "        config.addinivalue_line('markers', mark)\n"
         "def pytest_runtest_setup(item):\n"
         "    users = os.environ.get('DEW_TEST_USERS_ARITHMETIC') == '1'\n"
@@ -35,6 +35,7 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
         f"        log.write(' '.join([name, os.environ['JAX_PLATFORMS'], os.environ['{tier_wire.PREPARE}'],\n"
         f"                            os.environ['{tier_wire.UNIT}']]) + chr(10))\n"
         "@pytest.mark.generations('sm90', beside=True)\ndef test_decodes():\n    said('test_decodes')\n"
+        "@pytest.mark.prepares\n"
         "@pytest.mark.users_process\ndef test_as_a_user():\n    said('test_as_a_user')\n")})
     interpreter(tmp_path, "3.12")
     monkeypatch.setattr(ci.session, "fetch_fixtures", lambda *_: None)
@@ -60,7 +61,9 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
     monkeypatch.setenv(ci.TIER_GPU, "any")
     monkeypatch.setenv("PYTEST_PLUGINS", "a_plugin_outside_the_lane")
     record = tmp_path / "weights.json"
-    record.write_text(json.dumps({f"{file}::test_decodes": 8, f"{file}::test_as_a_user": 4}))
+    _, marked = ci.marked("3.12")
+    assert not marked[file]["sm90x2"]
+    record.write_text(json.dumps(dict.fromkeys(marked[file]["any"], 1)))
     monkeypatch.setenv("DEW_SPLIT_DURATIONS", str(record))
     parts = [f"{file}#1/2", f"{file}#2/2"]
     assert ci.gpu_prepared("3.12", parts, out, processes=2, deadline=600.0) == 0

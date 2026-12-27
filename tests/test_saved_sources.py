@@ -701,6 +701,63 @@ def test_a_run_from_a_saved_chat_format_decision_run_loads_its_head_or_draws_a_n
     assert probabilities.shape == (3,) and np.all(probabilities > 0)
 
 
+@attending("reference")
+@pytest.mark.parametrize("component", ["backbone", "head"])
+def test_a_joint_head_preserves_its_ternary_projections_and_calibration(tmp_path, component):
+    """The release keeps the activation rule in either component, even without the run."""
+    import jax.numpy as jnp
+    from decision_support import brief_joint_row, fitted
+
+    from dew.batch import unboxed
+    from dew.checkpoints import Checkpoints
+    from dew.data.text import HFTokenizer
+    from dew.decision import Choice, DecisionObjective, Example, JointSchemaHead, Specials
+    from dew.decision.calibration import Calibration, Temperatures
+    from dew.nn.kernels.formats import TernaryWeights
+    from dew.quantization import QUANTIZATION
+    from dew.state import TrainState
+
+    fixtures = Path(__file__).parent / "fixtures" / "hf"
+    tokenizer = HFTokenizer(str(fixtures / "qwen38-dense-tiny"), local_files_only=True)
+    decoder = Pretrained.load(fixtures / "qwen3-tiny", dtype="bfloat16")
+    question = {"team": Choice("Team?", {"A": "fees", "B": "sales"})}
+    layout = fitted(brief_joint_row(), tokenizer, Specials.of(tokenizer),
+                    [Example("refund", question, {"team": "A"})])
+    model = decoder.model.clone(emb_features=256, head_dim=64, vocab_size=tokenizer.vocab_size,
+                                max_seq_len=layout.max_len)
+    objective = DecisionObjective(
+        model, tokenizer=tokenizer, layout=layout,
+        head=JointSchemaHead(256, width=16, routing_layers=1, layers=1, heads=2, feedforward=32))
+    variables = unboxed(objective.init(jax.random.key(1)))
+    params = variables["params"][component]
+    if component == "backbone":
+        key = TernaryWeights.of(params["layers_0"]["self_attn"].pop("k_proj")["kernel"])
+        packed = {"layers_0": {"self_attn": {"k_proj": {"kernel": key}}}}
+    else:
+        memory = TernaryWeights.of(params.pop("memory_projection")["kernel"])
+        packed = {"memory_projection": {"kernel": memory}}
+    variables[QUANTIZATION] = {component: packed}
+    one = jnp.asarray(1, jnp.int32)
+    state = TrainState(step=one, microstep=one, updates=one, variables=variables, opt_state=(),
+                       ema=None, key=jax.random.key(0), scale=None, window_size=one)
+    root, release = tmp_path / "run", tmp_path / "release"
+    with Checkpoints(str(root)) as checkpoints:
+        checkpoints.save(1, state, artifact=objective.inference_record(), tokenizer=tokenizer)
+    saved = SavedRun.pinned(str(root))
+    # Compare both tasks on the same device. A run's default placement
+    # spans the mesh while a release without a mesh uses one device.
+    task = Decide.from_saved(saved, dtype="bfloat16", on_host=True)
+    if component == "backbone":
+        export_run(saved, release)
+    else:
+        task = dataclasses.replace(task, calibration=Calibration(Temperatures(default=1.75)))
+        task.save_pretrained(release)
+    expected = task("refund", question)["team"].probabilities
+    shutil.rmtree(root)
+    restored = Decide.from_pretrained(release, dtype="bfloat16")
+    np.testing.assert_array_equal(restored("refund", question)["team"].probabilities, expected)
+
+
 @pytest.mark.mesh(devices=8)
 def test_a_run_whose_mixture_no_family_writes_exports_and_loads_back_answering_as_its_run(tmp_path):
     """A language model run whose decoder routes one layer of two through a mixture of experts exports

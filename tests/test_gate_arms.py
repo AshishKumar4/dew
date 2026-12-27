@@ -374,13 +374,19 @@ def test_an_arm_computing_in_numpy_on_a_numpy_draw_is_refused(name, windowed):
 def test_a_jax_arm_on_a_numpy_draw_is_traced_and_not_run():
     """A JAX arm on a NumPy draw passes the refusal, which traces its call and runs none of it: its host
     callback, which any run of it takes, is taken none, and an arm passed as given is not called."""
-    from arm_forms import _refuse_numpy_arms
+    from arm_forms import _refuse_numpy_arms, dew_path, over_windows
 
-    ran = []
+    ran, traced = [], []
 
     def arm(x):
+        traced.append(x.shape)
         jax.debug.callback(lambda: ran.append("arm"))
         return jnp.exp(x).sum(axis=0)
 
-    _refuse_numpy_arms(lambda seed: (np.ones((3, 4)),), arm, as_given(lambda x: ran.append("given")))
+    # Only the plain arm needs the probe. An invariance comparison over
+    # an existing jit must not trace it again, even through a window.
+    compiled = jax.jit(arm)
+    _refuse_numpy_arms(lambda seed: (np.ones((3, 4)),), arm, as_given(lambda x: ran.append("given")),
+                       dew_path(compiled), over_windows(dew_path(compiled)))
+    assert traced == [(3, 4)]
     assert ran == []

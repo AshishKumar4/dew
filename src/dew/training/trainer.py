@@ -33,6 +33,7 @@ from typing_extensions import TypeVar as DefaultTypeVar
 from dew import _cache, _coordination, _faults, _position
 from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
+from dew._process import pooled, ready_process
 from dew._records import JSON
 from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
 from dew.checkpoints import Checkpoints, Resume
@@ -63,6 +64,7 @@ from dew.distributed.batches import (
     split_fields,
 )
 from dew.distributed.held_rows import NO_TABLES
+from dew.distributed.host import admit_companion, companion_mesh, transfer
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
@@ -185,7 +187,7 @@ from dew.training.restoring import (
     resuming,
 )
 from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metrics, passes_drawn
-from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
+from dew.training.runtime import Preempted, PreemptionNotice, signal_wake
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal, ema_fields
 from dew.training.startup import Startup, resumed_step, run_data
@@ -474,7 +476,8 @@ class Trainer(Generic[Loss, Effects]):
         self._update_known()
         initializer = self.objective.initializer if initializer is None else initializer
         from dew.nn.inputs import request_key
-        self._ready()  # A key given here opens the backend as the run's does (`key`).
+        if jax_core.trace_state_clean():
+            self._ready()
         key = self.key if key is None else request_key(key)
         if not self.host_master and jax_core.trace_state_clean():
             # One program of this body (`drawn_once`), kept by the class only over the objective's own
@@ -496,13 +499,7 @@ class Trainer(Generic[Loss, Effects]):
             raise ValueError(
                 f"the objective's tree has no params collection, only {sorted(params)}; "
                 "the optimizer moves params and treats every other collection as state")
-        # The optimizer reads the axes the tree boxes (`optim.declaring`), Muon's grouping among them, each
-        # rule a stage-local run's leaves as its layers (`StageLocal.held`).
-        with self._staging.held():
-            tables = self._staging.tables
-            weights = params["params"]
-            opt_state = self.optimizer.init(tables.under(("params",)).trimmed(weights)
-                                            if tables.pads_parameters else weights)
+        opt_state = self._staging.init_optimizer(self.optimizer, params["params"])
         if NVFP4_HISTORY in params and holds_back(opt_state):
             # What the calls an optimizer applies no update in record waits for the one that does (row 12994).
             params = {**params, NVFP4_PENDING: pending_amax(params[NVFP4_HISTORY])}
@@ -586,6 +583,8 @@ class Trainer(Generic[Loss, Effects]):
     @functools.cached_property
     def device_mesh(self) -> Mesh:
         """The device mesh (`device_mesh`), built on first use."""
+        if isinstance(self.mesh, MeshSpec):
+            pooled(joins=False)
         return device_mesh(self.mesh)
 
     @property
@@ -616,10 +615,7 @@ class Trainer(Generic[Loss, Effects]):
 
     @functools.cached_property
     def state_mesh(self) -> Mesh:
-        if not self.host_master:
-            return self.device_mesh
-        from dew.distributed.host import companion_mesh
-        return companion_mesh(self.device_mesh)
+        return companion_mesh(self.device_mesh) if self.host_master else self.device_mesh
 
     def _step_key(self, objective: Objective[Loss, Effects], compiler: StepCompiler) -> Hashable | None:
         """A value of everything this trainer's step traces from beside its arguments, equal for two trainers
@@ -779,8 +775,10 @@ class Trainer(Generic[Loss, Effects]):
         Raises what `fit` raises before placing the state: `LayoutRefused` for a state over a device's memory
         or a layout that replicates too much of the model, and ValueError for rules that name an axis the
         mesh lacks."""
-        self._horizon(None if steps is None else steps // self.accumulation)
-        state = jax.eval_shape(self._staged_start, self.objective.initializer)
+        with refusals.targeting(self.device_mesh):
+            self._horizon(None if steps is None else steps // self.accumulation)
+            key = self._given_key if self.seed is None else jax.eval_shape(lambda: jax.random.key(0))
+            state = jax.eval_shape(self._staged_start, self.objective.initializer, key)
         if batch is None:
             return self._validated(state)[1]
         return self._fitting(state, placed_abstract(
@@ -900,11 +898,11 @@ class Trainer(Generic[Loss, Effects]):
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
         from dew.training.execution import held_initializer
 
-        tables = self._staging.tables if self.layout.host_parameters and not self.host_master else NO_TABLES
-        (initializer, _), key = held_initializer(self.objective, tables=tables), self.key
+        inputs = self.objective.initializer
+        tables = self._staging.tables if inputs.keywords.get("variables") is not None else NO_TABLES
+        (initializer, _), key = held_initializer(self.objective, inputs, tables=tables), self.key
         self._handed_ahead()
         if self.host_master:
-            from dew.distributed.host import transfer
             key = transfer(key, NamedSharding(self.state_mesh, P()))
         # Its kernels certified on the GPU the run targets, outside the mesh its step traces under (row 6824);
         # a host step's start traced on the CPU companion it is built on (`placed_host`, row 10569).
@@ -956,13 +954,16 @@ class Trainer(Generic[Loss, Effects]):
 
     def _placing(self, start: Start, *, positioned: bool
                  ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
+        if self.host_master:
+            admit_companion(self.state_mesh)
         key, abstract, shardings, resume = start.key, start.abstract, start.shardings, start.resume
         checkpoints = self.checkpoints
         if checkpoints is None or resume is None:
             if self.host_master:
                 from dew.training.execution import held_initializer, placed_host
 
-                initializer, _ = held_initializer(self.objective, shardings.variables, shared=True)
+                initializer, _ = held_initializer(self.objective, self.objective.initializer,
+                                                  shardings.variables, shared=True, tables=start.tables)
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
@@ -1632,6 +1633,8 @@ class Trainer(Generic[Loss, Effects]):
         self._declare_input(lambda: self._primed_first(run, dataset))
         resumed = run.resumed  # As the stream that read its first batch admitted it.
         if initial is not None:
+            if self.host_master:
+                admit_companion(self.state_mesh)
             # Its split read from its window as a resume's (`restoring.resume_shape`), before it steps.
             self._shape = _compiler.resumed_stepping(
                 self._stepping(), int(initial.window_size), held=initial.window is not None,
@@ -1644,10 +1647,9 @@ class Trainer(Generic[Loss, Effects]):
             handed = initial
             initial = owned_dicts(self._staging.received(self.objective, dataclasses.replace(
                 initial, variables=dict(initial.variables))))
-            with self._declared():
-                initial = self._configured(afresh(initial, schedule_states(self.optimizer,
-                                                                       initial.variables["params"]),
-                                              self._shape.examples))
+            init = functools.partial(self._staging.init_optimizer, self.optimizer)
+            schedules = schedule_states(init, initial.variables["params"])
+            initial = self._configured(afresh(initial, schedules, self._shape.examples))
             # Placed once the first batch's whole state, its accumulation among it, is checked against the
             # devices (`_fitting`), as a fresh or resumed one is.
             return (int(initial.step), None,
