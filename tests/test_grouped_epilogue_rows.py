@@ -7,6 +7,7 @@ import numpy as np
 
 from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.hooks import Hook
+from tests.reference_error import assert_rows_near
 
 
 def test_a_scaled_grouped_products_whole_output_epilogue_runs_on_its_sums():
@@ -131,9 +132,9 @@ def test_hook_uint8_side_arithmetic_wraps_and_closed_device_bias_lifts_without_d
                                  (0, 1, 2)))(lhs, rhs, traced_gain)
     t_ref = jax.jit(jax.grad(lambda a, b, g: ref_traced(a, b, g).astype(jnp.float32).sum(),
                              (0, 1, 2)))(lhs, rhs, traced_gain)
-    for g_got, g_ref, tol in zip(t_got, t_ref, (1e-2, 1e-2, 1e-5), strict=True):
-        np.testing.assert_allclose(
-            np.asarray(g_got, np.float32), np.asarray(g_ref, np.float32), rtol=tol, atol=tol)
+    assert_rows_near(t_got[0], t_ref[0], "traced silu d_lhs", scaled=1e-2)
+    assert_rows_near(t_got[1], t_ref[1], "traced silu d_rhs", scaled=1e-2)
+    assert_rows_near(t_got[2][None], t_ref[2][None], "traced silu d_gain", scaled=1e-5)
 
 
 
