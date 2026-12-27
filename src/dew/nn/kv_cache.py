@@ -38,7 +38,7 @@ import dataclasses
 import functools
 import logging
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, get_args, runtime_checkable
 
 import jax
@@ -48,7 +48,7 @@ from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
 
 from dew import _cache
-from dew._records import ADDED
+from dew._records import ADDED, scoped
 from dew._rime import composites, rows_dispatch
 from dew.layout import Forks, prefix_sum
 from dew.mesh import inferred_like
@@ -278,8 +278,7 @@ _REACH: contextvars.ContextVar[int | None] = _cache.outside_launch(
 """The slots of each row a call's reads take at most (`reaching`), None for every slot the cache holds."""
 
 
-@contextlib.contextmanager
-def reaching(slots: int | None) -> Iterator[None]:
+def reaching(slots: int | None) -> contextlib.AbstractContextManager[None]:
     """Within the block, every read of a cache's stores (`KVStore`) takes each row's first `slots` slots
     alone: a paged pool's through each row's first pages of its table, a dense cache's slot leaves
     (`SlotLeaf`) their entries within them, and its keys and values where their reader's work runs over every
@@ -288,11 +287,7 @@ def reaching(slots: int | None) -> Iterator[None]:
     a QSA layer's indexer scores `slots / ratio` windows, and one whose rows hold no more than its budget
     reads every key as plain attention does. None reads every slot. The caller states it, a static choice of
     its program: no row writes or reads past it."""
-    token = _REACH.set(slots)
-    try:
-        yield
-    finally:
-        _REACH.reset(token)
+    return scoped(_REACH, slots)
 
 
 def within_reach(operand: jax.Array, slots: int) -> jax.Array:
@@ -317,8 +312,7 @@ DRAFT_SELECTION = "draft_selection"
 block (`dew.sampling.strategies.Speculative.share_selection`)."""
 
 
-@contextlib.contextmanager
-def staged(*, stages: bool = True) -> Iterator[None]:
+def staged(*, stages: bool = True) -> contextlib.AbstractContextManager[None]:
     """Within the block, where `stages`, a decode call keeps each cache leaf it overwrites rather than
     appends to (a recurrent mixer's state, a convolution's window, a selection) after every token it feeds as
     well as after the call, in the `STAGED` collection (`kept`), which the call holds mutable, so
@@ -328,15 +322,10 @@ def staged(*, stages: bool = True) -> Iterator[None]:
     key pool's `put_variable`), and a cursor (`ROW_CURSORS`), are written as ever: the commit sets the cursor
     back. A staged call's write of any other leaf after its last token alone is refused (`kept`), so no
     rejected token's state is kept."""
-    token = _STAGED.set(stages)
-    try:
-        yield
-    finally:
-        _STAGED.reset(token)
+    return scoped(_STAGED, stages)
 
 
-@contextlib.contextmanager
-def holding(rows: jax.Array | None) -> Iterator[None]:
+def holding(rows: jax.Array | None) -> contextlib.AbstractContextManager[None]:
     """Within the block, every write of a cache's stores (`KVStore`: its keys and values, their scales, its
     slot leaves, a mixed call's tokens) drops each token of a row `rows` holds (`[rows]` bool, the cache's
     rows; none held where None): a looped call's passes after a row's last, over one cache its passes share,
@@ -344,11 +333,7 @@ def holding(rows: jax.Array | None) -> Iterator[None]:
     its writer placed them (row 17667: a retention after the passes restored a compressed window at a slot
     its writer placed none at; row 17668: it moved an offloaded pool's every entry a token).
     `kv_retention.kept_rows` keeps the rows' leaves a store writes none of."""
-    token = _HELD.set(rows)
-    try:
-        yield
-    finally:
-        _HELD.reset(token)
+    return scoped(_HELD, rows)
 
 
 def pooled_as(entering: Mapping, current: Mapping | None) -> dict:

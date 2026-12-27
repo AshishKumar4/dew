@@ -17,10 +17,9 @@ from pathlib import Path
 import jax
 import pytest
 import tier_wire
-from flax.linen.dtypes import canonicalize_dtype
 
 from dew._rime import composites
-from dew.nn.kernels import gemm, generation, options, targets
+from dew.nn.kernels import generation, options, targets
 
 
 def interprets() -> bool:
@@ -163,15 +162,6 @@ process cannot: a GPU host's process has no TPU toolchain."""
 def generations(*names: str) -> list:
     """`names` as parameters, each marked `runs`, for a test parametrized over assumed generations."""
     return [pytest.param(name, marks=runs(name)) for name in names]
-
-
-def interpreted_projection(x, kernel, group_sizes, dtype, precision=None):
-    """`moe.expert_projection` on the GEMM template's kernels, which a CPU process interprets as the GPU
-    `generation.assumed` names (the template's explicit interpreter, `interpret_on_cpu`; product code
-    never asks for it): the projection's law, its launches each selected as on that GPU."""
-    compute = canonicalize_dtype(x, kernel, dtype=dtype)
-    return gemm.gemm(x, kernel, group_sizes, compute=compute, out_dtype=compute,
-                         precision=precision, interpret_on_cpu=True)
 
 
 CUBLAS = {"xla_gpu_enable_triton_gemm": False,

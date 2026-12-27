@@ -157,11 +157,6 @@ _HOLDS_NAME = {written.constructor: written.names is not None for written in WRI
 """Whether a term of each operation's constructor holds a name (its second argument)."""
 
 
-def _symbols(chosen: Callable[[Operation], bool]) -> frozenset[str]:
-    """The symbols of the language's operations `chosen` holds of."""
-    return frozenset(operation.symbol for operation in OPERATIONS.values() if chosen(operation))
-
-
 RESCALE = "rescale"
 """A binary no program holds: a derived walk's rescale of a carried state from its first operand's anchor to
 its second's where the declaration states its own (`derive.Reduction.rescale`), evaluated by that function

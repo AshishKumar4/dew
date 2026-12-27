@@ -114,14 +114,6 @@ def projection_groups(model: nn.Module, variables: Variables) -> tuple[Projectio
     return _projection_groups(model, unfreeze(dict(variables)))
 
 
-def declared_groups(model: nn.Module, variables: Variables) -> tuple[ProjectionGroup, ...]:
-    """The groups `model` reads packed (`Serving`) for a tree of `variables`' structure, its leaves
-    concrete or abstract (`jax.ShapeDtypeStruct`): what a tree of its shape may hold packed, whatever
-    it holds now (`projection_groups` asks which its arrays serve). A model that names none, or is
-    adapted, declares none."""
-    return _declared(model, unfreeze(dict(variables))) if _declares(model) else ()
-
-
 def _declares(model: nn.Module) -> TypeGuard[Serving]:
     """Whether `model` names groups for a tree of its own: it serves them (`Serving`) and no adapter
     wraps it. An adapter's LoRA branches bind the members' own paths, so an adapted model's tree
@@ -157,12 +149,6 @@ def _projection_groups(model: nn.Module, variables: dict, *, banks: bool = False
     return tuple(group for group, sites in _declared_sites(model, variables)
                  if (not banks or 'stages' in group.path) and _concatenates(variables, group)
                  and _selected_alike(spec, group, sites))
-
-
-def _declared(model: Serving, variables: Variables) -> tuple[ProjectionGroup, ...]:
-    """`model.inference_projection_groups` over `variables` (`_declared_sites`), each group where
-    `variables` hold it."""
-    return tuple(group for group, _ in _declared_sites(model, variables))
 
 
 def _declared_sites(model: Serving, variables: Variables

@@ -7,6 +7,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A relative-position bias (`RelativeBias`) that Rime's attention reads as a band holds `extent` columns a
+  query, in training, prefill and decode. It held 1,280 at an extent of 256, because every 768 queries shared
+  one start aligned to 256 keys. That was five times the memory for the band and its gradient, gathered from
+  the products the band now is. `BandBias` is its values and origins alone, of any width, and takes no
+  `extent`.
 - A server whose `PagedKV` names no `pages` opens its pool once, at every page its rows could come to or two
   thirds of the room its devices have beside the weights and the states a hybrid decoder's prefixes keep, and
   keeps that size. It opened at 2,048 slots a row whatever its devices held (77 GB at 256 rows of an 8B

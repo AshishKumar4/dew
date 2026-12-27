@@ -2131,4 +2131,86 @@ def test_explicit_row_sharded_summed_paired_and_mapped_sides():
                      np.asarray(want_b, np.float64).reshape(-1, 128), "vmapped rank-1 bias", scaled=2e-2)
     assert_rows_near(np.asarray(got_s, np.float64).reshape(-1, 128),
                      np.asarray(want_s, np.float64).reshape(-1, 128), "vmapped depth_blocks", scaled=2e-2)
+    _assert_nonleading_rows_paired_and_vmapped_squeeze(rng)
+
+
+def _assert_nonleading_rows_paired_and_vmapped_squeeze(rng):
+    """Non-leading `'rows'` sides split on Explicit 2-device meshes, single-launch `paired` (`b_parts=2`)
+    composites verify exact input/weight gradients, and vmapped hooks preserve singleton dims and
+    non-leading row axes."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels._gemm.hooks import ColumnLocal
+    from dew.nn.kernels.hooks import Hook, Side
+
+    gpus = generation.compile_only_gpus("sm103", 2)
+    mesh = Mesh(np.array(gpus), ("data",), axis_types=(AxisType.Explicit,))
+    x_s = jax.ShapeDtypeStruct((256, 64), jnp.bfloat16, sharding=NamedSharding(mesh, P("data", None)))
+    w_s = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16, sharding=NamedSharding(mesh, P(None, None)))
+    nl_s = jax.ShapeDtypeStruct((1, 256), jnp.float32, sharding=NamedSharding(mesh, P(None, "data")))
+    nl_ep = ColumnLocal(lambda acc, scale: acc * scale.reshape(-1, 1), rows_local=True)
+
+    def _assert_single_paired_gemm(lowered):
+        gemm_calls = [c for c in kernel_calls(lowered)
+                      if c.kind == "rime" and c.name.split("__")[0] == "gemm"]
+        assert len(gemm_calls) == 1, gemm_calls
+        assert len(gemm_calls[0].signature[0]) == 3, gemm_calls[0].signature
+        assert len(gemm_calls[0].signature[1]) == 2, gemm_calls[0].signature
+
+    with generation.assumed("sm103"), jax.set_mesh(mesh):
+        with generation.chosen(grouped_matmul="rime"):
+            nl_fn = jax.jit(lambda a, b, s: gemm.gemm(
+                a, b, epilogue=Hook(nl_ep, (Side(s, (None, "rows")),)), out_dtype=jnp.bfloat16,
+                precision=jax.lax.Precision.DEFAULT))
+            nl_low = nl_fn.lower(x_s, w_s, nl_s)
+            assert any(c.kind == "rime" and c.name.split("__")[0] == "gemm" for c in kernel_calls(nl_low))
+            pair_fn = jax.jit(lambda a, b1, b2: gemm.gemm(
+                a, b1, paired=b2, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16)))
+            _assert_single_paired_gemm(pair_fn.lower(x_s, w_s, w_s))
+        auto_low = jax.jit(lambda a, b1, b2: gemm.gemm(
+            a, b1, paired=b2, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16))).lower(
+                x_s, w_s, w_s)
+        _assert_single_paired_gemm(auto_low)
+
+    px = jnp.asarray(rng.standard_normal((32, 64)) / 8, jnp.bfloat16)
+    pw1 = jnp.asarray(rng.standard_normal((64, 128)) / 8, jnp.bfloat16)
+    pw2 = jnp.asarray(rng.standard_normal((64, 128)) / 8, jnp.bfloat16)
+    pg1 = jnp.asarray(rng.standard_normal((32, 128)) / 8, jnp.float32)
+    pg2 = jnp.asarray(rng.standard_normal((32, 128)) / 8, jnp.float32)
+
+    def _pair_loss(a, b1, b2):
+        y1, y2 = gemm.gemm(a, b1, paired=b2, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.bfloat16))
+        return jnp.sum(y1.astype(jnp.float32) * pg1 + y2.astype(jnp.float32) * pg2), (y1, y2)
+
+    def _pair_ref(a, b1, b2):
+        y1 = (a.astype(jnp.float32) @ b1.astype(jnp.float32)).astype(jnp.bfloat16)
+        y2 = (a.astype(jnp.float32) @ b2.astype(jnp.float32)).astype(jnp.bfloat16)
+        return jnp.sum(y1.astype(jnp.float32) * pg1 + y2.astype(jnp.float32) * pg2), (y1, y2)
+
+    with generation.assumed("sm103"):
+        (_, (py1, py2)), (pdx, pdw1, pdw2) = jax.jit(
+            jax.value_and_grad(_pair_loss, argnums=(0, 1, 2), has_aux=True))(px, pw1, pw2)
+    (_, (ry1, ry2)), (rdx, rdw1, rdw2) = jax.jit(
+        jax.value_and_grad(_pair_ref, argnums=(0, 1, 2), has_aux=True))(px, pw1, pw2)
+    for label, got, want in (("y1", py1, ry1), ("y2", py2, ry2), ("dx", pdx, rdx),
+                             ("dw1", pdw1, rdw1), ("dw2", pdw2, rdw2)):
+        assert_rows_near(np.asarray(got, np.float64), np.asarray(want, np.float64),
+                         f"paired {label}", scaled=2e-2)
+
+    bx = jnp.asarray(rng.standard_normal((4, 16, 64)) / 8, jnp.bfloat16)
+    bw = jnp.asarray(rng.standard_normal((4, 64, 128)) / 8, jnp.bfloat16)
+    bias_2d = jnp.asarray(rng.standard_normal((4, 1, 128)) / 4, jnp.float32)
+    row_scale = jnp.asarray(rng.uniform(0.5, 1.5, (4, 1, 16)), jnp.float32)
+    squeeze_ep = ColumnLocal(lambda acc, b, rs: acc * rs.T + b.squeeze(0), rows_local=True)
+    with generation.assumed("sm103"):
+        got_sq = jax.vmap(lambda a, b, bi, rs: gemm.gemm(
+            a, b, epilogue=Hook(squeeze_ep, (Side(bi, (None, "columns")), Side(rs, (None, "rows")))),
+            out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT))(bx, bw, bias_2d, row_scale)
+    base_b = jnp.einsum("bmk,bkn->bmn", bx.astype(jnp.float32), bw.astype(jnp.float32))
+    want_sq = base_b * jnp.swapaxes(row_scale, 1, 2) + bias_2d
+    assert_rows_near(np.asarray(got_sq, np.float64).reshape(-1, 128),
+                     np.asarray(want_sq, np.float64).reshape(-1, 128),
+                     "vmapped squeeze bias + non-leading rows", scaled=2e-2)
 

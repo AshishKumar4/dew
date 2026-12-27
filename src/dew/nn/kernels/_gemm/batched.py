@@ -36,7 +36,8 @@ def _wrap_row_local(hook: Callable, expanded: tuple[bool, ...], folded_axes: tup
                     lanes: int) -> Callable | None:
     """Wrap a `ColumnLocal(rows_local=True)` hook so mapped non-row sides folded onto `'groups'` keep
     their original per-row rank when evaluated over the folded matrix (both on XLA and inside Rime's
-    element-program tracer). Hooks declaring non-None `out_forms` (e.g. `SUMMED`) stay unfolded."""
+    element-program tracer), deriving every side's mapped/restored row axis from its declared axes.
+    Hooks declaring non-None `out_forms` (e.g. `SUMMED`) stay unfolded."""
     from .hooks import ColumnLocal, StatedEpilogue, StatedPrologue, stated_forms
 
     if any(form is not None for form in (stated_forms(hook) or ())):
@@ -48,7 +49,11 @@ def _wrap_row_local(hook: Callable, expanded: tuple[bool, ...], folded_axes: tup
         return None
     fn = col_local.hook
     side_axes = tuple(
-        0 if exp or 'rows' in ax or 'groups' in ax else None
+        0 if exp else (ax.index('rows') if 'rows' in ax else None)
+        for exp, ax in zip(expanded, folded_axes, strict=True)
+    )
+    restore_axes = tuple(
+        None if exp or 'rows' not in ax else ax.index('rows')
         for exp, ax in zip(expanded, folded_axes, strict=True)
     )
     in_axes = (0,) * lanes + side_axes
@@ -56,8 +61,8 @@ def _wrap_row_local(hook: Callable, expanded: tuple[bool, ...], folded_axes: tup
     def per_row(*row_args):
         row_lanes = tuple(a[None] for a in row_args[:lanes])
         row_sides = tuple(
-            s if (exp or ax is None) else s[None]
-            for s, exp, ax in zip(row_args[lanes:], expanded, side_axes, strict=True)
+            s if restore is None else jnp.expand_dims(s, axis=restore)
+            for s, restore in zip(row_args[lanes:], restore_axes, strict=True)
         )
         out = fn(*row_lanes, *row_sides)
         return jax.tree.map(lambda leaf: leaf[0], out)
@@ -72,8 +77,10 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
     """`hook`'s folded callable, sides and axes as a launch folding `axis_size` calls of `rows_each` rows
     each into one takes them, where the hook may be called at the folded rows: none, or one its maker
     declares row- and column-local (`ColumnLocal(rows_local=True)`). Unbatched column-only sides stay
-    shared; mapped non-row sides fold onto `'groups'` when `grouped` (`rhs` is batched), replacing a leading
-    singleton `None` in place or wrapping the hook row-by-row to preserve each side's original rank."""
+    shared; mapped non-row sides fold onto `'groups'` when `grouped` (`rhs` is batched), keeping all
+    original dimensions and wrapping the hook row-by-row to preserve each side's original rank."""
+    from dew.nn.kernels.axes import RUNS, is_whole, run_of
+
     from .hooks import ColumnLocal, StatedEpilogue, StatedPrologue
 
     if hook is None:
@@ -91,14 +98,9 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
             if mapped:
                 if not grouped:
                     return None
-                if axes and axes[0] is None and array.shape[1] == 1:
-                    folded.append(array[:, 0])
-                    folded_axes.append(('groups', *axes[1:]))
-                    expanded.append(False)
-                else:
-                    folded.append(array)
-                    folded_axes.append(('groups', *axes))
-                    expanded.append(True)
+                folded.append(array)
+                folded_axes.append(('groups', *axes))
+                expanded.append(True)
                 continue
             folded.append(array)
             folded_axes.append(tuple(axes))
@@ -114,6 +116,9 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
         expanded.append(False)
     folded_ax_tuple = tuple(folded_axes)
     if any(expanded):
+        if any(axis == RUNS or run_of(axis) is not None or is_whole(axis)
+               for ax in folded_ax_tuple for axis in ax):
+            return None
         wrapped = _wrap_row_local(hook, tuple(expanded), folded_ax_tuple, lanes)
         if wrapped is None:
             return None

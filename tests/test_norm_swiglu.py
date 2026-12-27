@@ -344,13 +344,6 @@ def full_step(dtype, draw: int = 0):
     return (x, scale), jnp.broadcast_to(seed, x.shape)
 
 
-def swiglu_operands(shape, dtype, draw: int = 0):
-    """SwiGLU's gate and up projections and a cotangent in `dtype`, at a draw."""
-    keys = jax.random.split(jax.random.fold_in(jax.random.key(31), draw), 3)
-    gate, up, seed = (jax.random.normal(key, shape).astype(dtype) for key in keys)
-    return (gate, up), seed
-
-
 def assert_gated_norm_holds(draw, activation, output, name, seeds, form: str = "gate after"):
     """The fused gated norm of `form` keeps XLA's output and gradient dtypes on `draw(0)`, and holds check 1
     for its output and its input, gate and weight gradients, in `output`, over `seeds` draws."""
@@ -890,12 +883,6 @@ def test_a_packed_swiglu_splits_the_rows_left_after_an_explicit_split():
     assert rime_rows(program, "swiglu") == {(1, 512)}, program
 
 
-def _spec(x) -> tuple:
-    """`x`'s placement's partitions, one a dimension."""
-    spec = tuple(jax.typeof(x).sharding.spec)
-    return (*spec, *(None,) * (x.ndim - len(spec)))
-
-
 def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_shard_on_whole_rows():
     """Place a collapsed read back on the original token and feature axes. Exercise the
     selector with replicated weights beside the kernel with sharded token and stream weights."""
@@ -1407,84 +1394,362 @@ def test_a_memory_blend_of_three_lanes_lowers_its_launches_for_an_h100():
     assert fp32 and all(p != (jax.lax.Precision.HIGHEST,) * 2 for p in fp32), fp32
 
 
-def test_traced_epsilon_and_traced_activation_closure_run_and_differentiate():
-    """Dynamic traced `epsilon` lowers through Rime on Blackwell without concretization errors (matching XLA
-    values and gradients), and a traced activation closure on `RMSNorm` stays out of static hook translation
-    across both CPU and Blackwell under `xla` and `auto`."""
+def _ref_weighted_norm(inp, scale, e, *, epilogue=None, g_in=None):
+    xf = inp.astype(jnp.float32)
+    inv = jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + e)
+    out = xf * inv * scale.astype(jnp.float32)
+    if g_in is not None:
+        out = out * jax.nn.silu(g_in.astype(jnp.float32))
+    if epilogue is not None:
+        out = epilogue(out)
+    y = out.astype(inp.dtype)
+    return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
+
+
+def _check_norm_pairs(tag, pairs):
     from reference_error import assert_rows_near
 
-    rng = np.random.default_rng(2422)
-    x = jnp.asarray(rng.standard_normal((2, 16, 64)) / 4, jnp.bfloat16)
-    w = jnp.asarray(rng.uniform(0.7, 1.3, (64,)), jnp.float32)
-    g = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.float32)
-    eps = jnp.float32(1e-5)
+    for name, got, want in pairs:
+        assert_rows_near(np.asarray(got, np.float64), np.asarray(want, np.float64),
+                         f"{tag} {name}", scaled=2e-2)
 
-    def unw_loss(inp, e, impl):
-        y = norms.unweighted_rmsnorm(inp, e, implementation=impl)
+
+def _assert_dynamic_eps_rime_norms(x, w, gate, eps):
+    """Verify forced Rime lowering and independent numerics for dynamic-epsilon RMSNorm variants."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def _ref_unweighted(inp, e):
+        xf = inp.astype(jnp.float32)
+        inv = jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + e)
+        y = inp * inv.astype(inp.dtype)
         return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
 
-    def weighted_loss(inp, scale, e, impl):
-        y = norms.rms_normalized(inp, scale, e, inp.dtype, scale_offset=False, scale_after_cast=False,
-                                 fp32_statistics=True, implementation=impl)
+    def _unw_step(a, e):
+        y = norms.unweighted_rmsnorm(a, e)
         return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
 
-    with generation.assumed("sm103"):
-        (_, y_xla), (dx_xla, de_xla) = jax.jit(
-            jax.value_and_grad(lambda a, e: unw_loss(a, e, "xla"), argnums=(0, 1), has_aux=True))(x, eps)
-        for impl in ("auto", "rime"):
-            (_, y_got), (dx_got, de_got) = jax.jit(
-                jax.value_and_grad(lambda a, e, im=impl: unw_loss(a, e, im),
-                                   argnums=(0, 1), has_aux=True))(x, eps)
-            assert_rows_near(np.asarray(y_got, np.float64).reshape(-1, 64),
-                             np.asarray(y_xla, np.float64).reshape(-1, 64),
-                             f"traced eps {impl} y", scaled=2e-2)
-            assert_rows_near(np.asarray(dx_got, np.float64).reshape(-1, 64),
-                             np.asarray(dx_xla, np.float64).reshape(-1, 64),
-                             f"traced eps {impl} dx", scaled=2e-2)
-            assert_rows_near(np.asarray(de_got, np.float64).reshape(1, 1),
-                             np.asarray(de_xla, np.float64).reshape(1, 1),
-                             f"traced eps {impl} de", scaled=2e-2)
+    def _ep_step(a, s, e):
+        y = norms.stream_rms_normalized(a, None, s, e, a.dtype, scale_offset=False, scale_after_cast=False,
+                                        fp32_statistics=True, activation=jax.nn.silu)[1]
+        return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
 
-        (_, wy_xla), (wdx_xla, wdw_xla, wde_xla) = jax.jit(
-            jax.value_and_grad(lambda a, s, e: weighted_loss(a, s, e, "xla"),
-                               argnums=(0, 1, 2), has_aux=True))(x, w, eps)
-        (_, wy_got), (wdx_got, wdw_got, wde_got) = jax.jit(
-            jax.value_and_grad(lambda a, s, e: weighted_loss(a, s, e, "auto"),
-                               argnums=(0, 1, 2), has_aux=True))(x, w, eps)
-        assert_rows_near(np.asarray(wy_got, np.float64).reshape(-1, 64),
-                         np.asarray(wy_xla, np.float64).reshape(-1, 64),
-                         "traced eps weighted y", scaled=2e-2)
-        assert_rows_near(np.asarray(wdx_got, np.float64).reshape(-1, 64),
-                         np.asarray(wdx_xla, np.float64).reshape(-1, 64),
-                         "traced eps weighted dx", scaled=2e-2)
-        assert_rows_near(np.asarray(wdw_got, np.float64)[None],
-                         np.asarray(wdw_xla, np.float64)[None],
-                         "traced eps weighted dw", scaled=2e-2)
-        assert_rows_near(np.asarray(wde_got, np.float64).reshape(1, 1),
-                         np.asarray(wde_xla, np.float64).reshape(1, 1),
-                         "traced eps weighted de", scaled=2e-2)
+    def _gate_step(a, gt, s, e):
+        y = norms.gated_rms_normalized(a, gt, s, e, a.dtype, "silu")
+        return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
 
-    def act_loss(inp, gain, impl):
-        mod = norms.RMSNorm(with_scale=False, implementation=impl, activation=lambda z: z * gain)
-        y = jnp.asarray(mod.apply({}, inp))
+    def _assert_rime_norm_calls(fn, specs):
+        calls = [(c.kind, c.name) for c in kernel_calls(lowered_for(fn, specs, "sm103"), unrun=True)]
+        assert ("rime", "row_norm_fwd") in calls and ("rime", "row_norm_bwd") in calls, calls
+
+    xs, ws, gs, es = (jax.ShapeDtypeStruct(a.shape, a.dtype) for a in (x, w, gate, eps))
+    with generation.assumed("sm103"), generation.chosen(rms_norm="rime"):
+        unw_vg = jax.value_and_grad(_unw_step, argnums=(0, 1), has_aux=True)
+        _assert_rime_norm_calls(unw_vg, (xs, es))
+        (_, y_got), (dx_got, de_got) = jax.jit(unw_vg)(x, eps)
+        (_, y_ref), (dx_ref, de_ref) = jax.jit(
+            jax.value_and_grad(_ref_unweighted, argnums=(0, 1), has_aux=True))(x, eps)
+        _check_norm_pairs("traced eps unweighted", (
+            ("y", y_got.reshape(-1, 64), y_ref.reshape(-1, 64)),
+            ("dx", dx_got.reshape(-1, 64), dx_ref.reshape(-1, 64)),
+            ("de", de_got.reshape(1, 1), de_ref.reshape(1, 1))))
+        with jax.transfer_guard_device_to_host("disallow"):
+            y_dev = norms.unweighted_rmsnorm(x, eps)
+        with jax.transfer_guard("disallow"):
+            y_jitted = jax.jit(norms.unweighted_rmsnorm)(x, eps)
+        _check_norm_pairs("device eps unweighted", (
+            ("y", y_dev.reshape(-1, 64), y_ref.reshape(-1, 64)),
+            ("jitted", y_jitted.reshape(-1, 64), y_ref.reshape(-1, 64))))
+
+        ep_vg = jax.value_and_grad(_ep_step, argnums=(0, 1, 2), has_aux=True)
+        _assert_rime_norm_calls(ep_vg, (xs, ws, es))
+        (_, ey_got), (edx_got, edw_got, ede_got) = jax.jit(ep_vg)(x, w, eps)
+        (_, ey_ref), (edx_ref, edw_ref, ede_ref) = jax.jit(
+            jax.value_and_grad(lambda a, s, e: _ref_weighted_norm(a, s, e, epilogue=jax.nn.silu),
+                               argnums=(0, 1, 2), has_aux=True))(x, w, eps)
+        _check_norm_pairs("traced eps epilogue", (
+            ("y", ey_got.reshape(-1, 64), ey_ref.reshape(-1, 64)),
+            ("dx", edx_got.reshape(-1, 64), edx_ref.reshape(-1, 64)),
+            ("dw", edw_got[None], edw_ref[None]),
+            ("de", ede_got.reshape(1, 1), ede_ref.reshape(1, 1))))
+
+        gate_vg = jax.value_and_grad(_gate_step, argnums=(0, 1, 2, 3), has_aux=True)
+        _assert_rime_norm_calls(gate_vg, (xs, gs, ws, es))
+        (_, gy_got), (gdx_got, gdg_got, gdw_got, gde_got) = jax.jit(gate_vg)(x, gate, w, eps)
+        (_, gy_ref), (gdx_ref, gdg_ref, gdw_ref, gde_ref) = jax.jit(
+            jax.value_and_grad(lambda a, gt, s, e: _ref_weighted_norm(a, s, e, g_in=gt),
+                               argnums=(0, 1, 2, 3), has_aux=True))(x, gate, w, eps)
+        _check_norm_pairs("traced eps gated", (
+            ("y", gy_got.reshape(-1, 64), gy_ref.reshape(-1, 64)),
+            ("dx", gdx_got.reshape(-1, 64), gdx_ref.reshape(-1, 64)),
+            ("dgate", gdg_got.reshape(-1, 64), gdg_ref.reshape(-1, 64)),
+            ("dw", gdw_got[None], gdw_ref[None]),
+            ("de", gde_got.reshape(1, 1), gde_ref.reshape(1, 1))))
+
+        # Per-row epsilon: scoring only row 0 must yield zero cotangent on row 1.
+        x2, g2 = x[0, :2], gate[0, :2]
+        e2 = jnp.asarray([[1e-5], [2e-5]], jnp.float32)
+        de2 = jax.jit(jax.grad(lambda e: jnp.sum(
+            norms.gated_rms_normalized(x2, g2, w, e, x2.dtype, "silu")[0].astype(jnp.float32),
+        )))(e2)
+        assert float(de2[0, 0]) != 0.0 and float(de2[1, 0]) == 0.0, de2
+
+
+def _assert_dynamic_eps_sandwich_and_sharded(x, w, proj_w, eps):
+    """Verify dynamic epsilon on sandwich norms, rank-3 activations, and sequence-broadcast sharding."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import projections
+
+    def _rank_act(z):
+        return z * 2.0 if z.ndim == 3 else z * 3.0
+
+    with generation.assumed("sm103"), generation.chosen(rms_norm="rime"):
+        x3 = x[:, :8, :]
+        (_, ry_got), (rdx_got, rde_got) = jax.jit(jax.value_and_grad(
+            lambda a, e: (
+                jnp.sum(jnp.asarray(norms.RMSNorm(
+                    epsilon=e, with_scale=False, activation=_rank_act).apply({}, a)).astype(jnp.float32)
+                    * jnp.float32(0.5)),
+                jnp.asarray(norms.RMSNorm(epsilon=e, with_scale=False, activation=_rank_act).apply({}, a))),
+            argnums=(0, 1), has_aux=True))(x3, eps)
+        (_, ry_ref), (rdx_ref, rde_ref) = jax.jit(jax.value_and_grad(
+            lambda a, e: _ref_weighted_norm(a, jnp.ones((64,), jnp.float32), e, epilogue=_rank_act),
+            argnums=(0, 1), has_aux=True))(x3, eps)
+        _check_norm_pairs("rank3 dynamic eps", (
+            ("y", ry_got.reshape(-1, 64), ry_ref.reshape(-1, 64)),
+            ("dx", rdx_got.reshape(-1, 64), rdx_ref.reshape(-1, 64)),
+            ("de", rde_got.reshape(1, 1), rde_ref.reshape(1, 1))))
+
+        mesh2 = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("data",),
+                     axis_types=(AxisType.Explicit,))
+        x3_s = jax.ShapeDtypeStruct(
+            (2, 8, 64), jnp.bfloat16, sharding=NamedSharding(mesh2, P("data", None, None)))
+        e_seq = jax.ShapeDtypeStruct((8, 1), jnp.float32, sharding=NamedSharding(mesh2, P(None, None)))
+        with jax.set_mesh(mesh2):
+            out_s, de_s = jax.eval_shape(
+                jax.jit(jax.value_and_grad(
+                    lambda e, a: jnp.sum(
+                        norms.unweighted_rmsnorm(a, e, axes=("data", None, None)).astype(jnp.float32)))),
+                e_seq, x3_s)
+        assert out_s.shape == () and de_s.shape == (8, 1), (out_s, de_s)
+
+        def _sandwich_loss(a, pw, scale, e):
+            mod = norms.RMSNorm(epsilon=e, with_scale=True)
+            params = {"params": {"scale": scale}}
+            read = mod.apply(params, a.reshape(-1, 64), method=norms.RMSNorm.square_read)
+            sq = projections.squared_product(a.reshape(-1, 64), pw, None, read,
+                                             precision=jax.lax.Precision.DEFAULT)
+            assert sq is not None
+            seam_out = mod.apply(params, sq, method=norms.RMSNorm.seam)
+            assert isinstance(seam_out, tuple)
+            normed = jnp.asarray(seam_out[1])
+            return jnp.sum(normed.astype(jnp.float32) * jnp.float32(0.5)), normed
+
+        def _ref_sandwich(a, pw, scale, e):
+            p = jnp.einsum("mk,kn->mn", a.reshape(-1, 64).astype(jnp.float32),
+                           pw.astype(jnp.float32)).astype(a.dtype)
+            return _ref_weighted_norm(p, scale, e)
+
+        (_, sy_got), (sdx_got, sdw_got, sds_got, sde_got) = jax.jit(
+            jax.value_and_grad(_sandwich_loss, argnums=(0, 1, 2, 3), has_aux=True))(x, proj_w, w, eps)
+        (_, sy_ref), (sdx_ref, sdw_ref, sds_ref, sde_ref) = jax.jit(
+            jax.value_and_grad(_ref_sandwich, argnums=(0, 1, 2, 3), has_aux=True))(x, proj_w, w, eps)
+        _check_norm_pairs("sandwich traced eps", (
+            ("y", sy_got, sy_ref),
+            ("dx", sdx_got.reshape(-1, 64), sdx_ref.reshape(-1, 64)),
+            ("dw", sdw_got, sdw_ref), ("ds", sds_got[None], sds_ref[None]),
+            ("de", sde_got.reshape(1, 1), sde_ref.reshape(1, 1))))
+
+
+def _assert_dynamic_activation_captures(x, g):
+    """Verify closure, default-bound arg, and callable-object activations against independent math."""
+    from reference_error import assert_rows_near
+
+    class _GainCallable:
+        def __init__(self, gain):
+            self.gain = gain
+
+        def __call__(self, z):
+            return z * self.gain
+
+    def _ref_act_loss(inp, gain):
+        xf = inp.astype(jnp.float32)
+        inv = jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(1e-5))
+        y = (xf * inv * gain).astype(inp.dtype)
         return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
 
     (_, ref_y), (ref_dx, ref_dg) = jax.jit(
-        jax.value_and_grad(lambda a, gain: act_loss(a, gain, "xla"), argnums=(0, 1), has_aux=True))(x, g)
+        jax.value_and_grad(_ref_act_loss, argnums=(0, 1), has_aux=True))(x, g)
+    factories = (
+        ("closure", lambda gain: (lambda z: z * gain)),
+        ("default", lambda gain: (lambda z, weight=gain: z * weight)),
+        ("callable", _GainCallable),
+    )
     for ctx in (contextlib.nullcontext(), generation.assumed("sm103")):
         with ctx:
             for impl in ("xla", "auto"):
-                (_, got_y), (got_dx, got_dg) = jax.jit(
-                    jax.value_and_grad(lambda a, gain, im=impl: act_loss(a, gain, im),
-                                       argnums=(0, 1), has_aux=True))(x, g)
-                assert_rows_near(np.asarray(got_y, np.float64).reshape(-1, 64),
-                                 np.asarray(ref_y, np.float64).reshape(-1, 64),
-                                 f"traced act {impl} y", scaled=1e-4)
-                assert_rows_near(np.asarray(got_dx, np.float64).reshape(-1, 64),
-                                 np.asarray(ref_dx, np.float64).reshape(-1, 64),
-                                 f"traced act {impl} dx", scaled=1e-4)
-                assert_rows_near(np.asarray(got_dg, np.float64)[None],
-                                 np.asarray(ref_dg, np.float64)[None],
-                                 f"traced act {impl} dg", scaled=1e-4)
+                for kind, make_act in factories:
+                    def _run(inp, gain, mk=make_act, im=impl):
+                        mod = norms.RMSNorm(with_scale=False, implementation=im, activation=mk(gain))
+                        y = jnp.asarray(mod.apply({}, inp))
+                        return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
+
+                    (_, got_y), (got_dx, got_dg) = jax.jit(
+                        jax.value_and_grad(_run, argnums=(0, 1), has_aux=True))(x, g)
+                    assert_rows_near(np.asarray(got_y, np.float64).reshape(-1, 64),
+                                     np.asarray(ref_y, np.float64).reshape(-1, 64),
+                                     f"traced act {kind} {impl} y", scaled=1e-4)
+                    assert_rows_near(np.asarray(got_dx, np.float64).reshape(-1, 64),
+                                     np.asarray(ref_dx, np.float64).reshape(-1, 64),
+                                     f"traced act {kind} {impl} dx", scaled=1e-4)
+                    assert_rows_near(np.asarray(got_dg, np.float64)[None],
+                                     np.asarray(ref_dg, np.float64)[None],
+                                     f"traced act {kind} {impl} dg", scaled=1e-4)
+
+    # Concrete homogeneous device constant (`jnp.ones(64)`) must trigger zero D2H and no `[2, 3]` crash,
+    # and a shape-dependent activation (`z.shape[-1] == 64`) must never silently compile the wrong branch.
+    ones_g = jnp.ones((64,), jnp.float32)
+    with generation.assumed("sm103"):
+        with jax.transfer_guard_device_to_host("disallow"):
+            y_const = jnp.asarray(norms.RMSNorm(
+                with_scale=False, activation=lambda z, weight=ones_g: z * weight).apply({}, x))
+        (_, ref_ones), _ = jax.jit(
+            jax.value_and_grad(_ref_act_loss, argnums=(0, 1), has_aux=True))(x, ones_g)
+        assert_rows_near(np.asarray(y_const, np.float64).reshape(-1, 64),
+                         np.asarray(ref_ones, np.float64).reshape(-1, 64), "device const act", scaled=1e-4)
+        y_branch = jnp.asarray(norms.RMSNorm(
+            with_scale=False,
+            activation=lambda z: z * 2.0 if z.shape[-1] == 64 else z * 3.0).apply({}, x))
+        (_, ref_two), _ = jax.jit(
+            jax.value_and_grad(_ref_act_loss, argnums=(0, 1), has_aux=True))(x, jnp.full((64,), 2.0))
+        assert_rows_near(np.asarray(y_branch, np.float64).reshape(-1, 64),
+                         np.asarray(ref_two, np.float64).reshape(-1, 64), "shape-branched act", scaled=1e-4)
+    _assert_real_domain_and_jvp_captures(x[0, :8], g)
+
+    # BF16 `fp32_statistics=False` with traced FP32 gain must trace pre-activation in BF16 (not FP32).
+    x_bf = x[0, :2]
+    (_, y_fp16s), (dx_fp16s, dg_fp16s) = jax.jit(jax.value_and_grad(
+        lambda a, gain: (
+            jnp.sum(jnp.asarray(norms.RMSNorm(
+                with_scale=False, fp32_statistics=False, implementation="xla",
+                activation=lambda z: z * gain).apply({}, a)).astype(jnp.float32) * jnp.float32(0.5)),
+            jnp.asarray(norms.RMSNorm(
+                with_scale=False, fp32_statistics=False, implementation="xla",
+                activation=lambda z: z * gain).apply({}, a))),
+        argnums=(0, 1), has_aux=True))(x_bf, g)
+    def _ref_bf16_stats(a, gain):
+        inv = jax.lax.rsqrt(jnp.mean((a * a).astype(a.dtype), axis=-1, keepdims=True).astype(a.dtype)
+                            + jnp.asarray(1e-5, a.dtype)).astype(a.dtype)
+        y = ((a * inv).astype(a.dtype) * gain).astype(a.dtype)
+        return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
+    (_, ref_ys), (ref_dxs, ref_dgs) = jax.jit(
+        jax.value_and_grad(_ref_bf16_stats, argnums=(0, 1), has_aux=True))(x_bf, g)
+    assert_rows_near(np.asarray(y_fp16s, np.float64), np.asarray(ref_ys, np.float64),
+                     "bf16-stats traced act y", scaled=2e-2)
+    assert_rows_near(np.asarray(dx_fp16s, np.float64), np.asarray(ref_dxs, np.float64),
+                     "bf16-stats traced act dx", scaled=2e-2)
+    assert_rows_near(np.asarray(dg_fp16s, np.float64)[None], np.asarray(ref_dgs, np.float64)[None],
+                     "bf16-stats traced act dg", scaled=2e-2)
+
+
+def _assert_real_domain_and_jvp_captures(x8, g):
+    """Domain-specific reshape (`-1, 64`) traces only on real `[8, 64]` (no fabricated `[5, 5]` probe),
+    `custom_jvp` activations capturing traced operands (`relu(z) * w` and mixed primal+JVP captures)
+    preserve every operand's gradient, and a `custom_jvp` slope capturing a concrete device scalar
+    performs zero D2H while tracing."""
+    from reference_error import assert_rows_near
+
+    with generation.assumed("sm103"):
+        y_resh = jnp.asarray(norms.RMSNorm(
+            with_scale=False,
+            activation=lambda z: jax.nn.silu(z.reshape(-1, 64)).reshape(z.shape)).apply({}, x8))
+        xf8 = x8.astype(jnp.float32)
+        ref_resh = jax.nn.silu(
+            xf8 * jax.lax.rsqrt(jnp.mean(xf8 * xf8, axis=-1, keepdims=True) + jnp.float32(1e-5))
+        ).astype(x8.dtype)
+        assert_rows_near(np.asarray(y_resh, np.float64), np.asarray(ref_resh, np.float64),
+                         "real-domain reshape act", scaled=1e-4)
+
+        # `jax.nn.relu` is a `custom_jvp`: lifting `w=g` must preserve `dg` (not drop lifted tangents).
+        def _ref_relu(inp, gain):
+            xf = inp.astype(jnp.float32)
+            inv = jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(1e-5))
+            y = (jax.nn.relu(xf * inv) * gain).astype(inp.dtype)
+            return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
+
+        def _got_relu(inp, gain):
+            y = jnp.asarray(norms.RMSNorm(
+                with_scale=False, activation=lambda z, w=gain: jax.nn.relu(z) * w).apply({}, inp))
+            return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
+
+        (_, ref_ry), (ref_rdx, ref_rdg) = jax.jit(
+            jax.value_and_grad(_ref_relu, argnums=(0, 1), has_aux=True))(x8, g)
+        (_, got_ry), (got_rdx, got_rdg) = jax.jit(
+            jax.value_and_grad(_got_relu, argnums=(0, 1), has_aux=True))(x8, g)
+        assert_rows_near(np.asarray(got_ry, np.float64), np.asarray(ref_ry, np.float64),
+                         "relu*gain y", scaled=1e-4)
+        assert_rows_near(np.asarray(got_rdx, np.float64), np.asarray(ref_rdx, np.float64),
+                         "relu*gain dx", scaled=1e-4)
+        assert_rows_near(np.asarray(got_rdg, np.float64)[None], np.asarray(ref_rdg, np.float64)[None],
+                         "relu*gain dg", scaled=1e-4)
+
+        dev_gain = jnp.asarray(2.0, jnp.float32)
+
+        @jax.custom_jvp
+        def _jvp_device_scalar(z):
+            return z
+
+        @_jvp_device_scalar.defjvp
+        def _(primals, tangents):
+            (z,), (dz,) = primals, tangents
+            return z, dz * dev_gain
+
+        def _cj_loss(inp, gain):
+            y = jnp.asarray(norms.RMSNorm(
+                with_scale=False, activation=lambda z: _jvp_device_scalar(z) * gain).apply({}, inp))
+            return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
+
+        def _ref_cj(inp, gain):
+            xf = inp.astype(jnp.float32)
+            y = (_jvp_device_scalar(
+                xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(1e-5))
+            ) * gain).astype(inp.dtype)
+            return jnp.sum(y.astype(jnp.float32) * jnp.float32(0.5)), y
+
+        from dew._rime import rows_dispatch
+
+        with jax.transfer_guard_device_to_host("disallow"):
+            assert rows_dispatch.epilogue_programs(_jvp_device_scalar, shape=x8.shape).programs is None
+            traced_cj = jax.jit(jax.value_and_grad(_cj_loss, argnums=(0, 1), has_aux=True)).trace(x8, g)
+        assert traced_cj is not None
+        (_, y_cj), (dx_cj, dg_cj) = jax.jit(
+            jax.value_and_grad(_cj_loss, argnums=(0, 1), has_aux=True))(x8, g)
+        (_, ref_ycj), (ref_dxcj, ref_dgcj) = jax.jit(
+            jax.value_and_grad(_ref_cj, argnums=(0, 1), has_aux=True))(x8, g)
+        assert_rows_near(np.asarray(y_cj, np.float64), np.asarray(ref_ycj, np.float64),
+                         "custom_jvp device scalar y", scaled=1e-4)
+        assert_rows_near(np.asarray(dx_cj, np.float64), np.asarray(ref_dxcj, np.float64),
+                         "custom_jvp device scalar dx", scaled=1e-4)
+        assert_rows_near(np.asarray(dg_cj, np.float64)[None], np.asarray(ref_dgcj, np.float64)[None],
+                         "custom_jvp device scalar dg", scaled=1e-4)
+
+
+def test_traced_epsilon_and_traced_activation_closure_run_and_differentiate():
+    """Dynamic `epsilon` (traced or concrete device array, zero host sync) lowers through Rime
+    `row_norm_fwd` across plain, weighted, epilogue-hooked, after-norm gated, and sandwich
+    `squared_product` norms matching independent arithmetic; dynamic activation captures (closure,
+    default arg, and callable object) preserve `derivatives.bind` and match independent arithmetic."""
+    rng = np.random.default_rng(2422)
+    x = jnp.asarray(rng.standard_normal((2, 16, 64)) / 4, jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(0.7, 1.3, (64,)), jnp.float32)
+    gate = jnp.asarray(rng.standard_normal((2, 16, 64)) / 4, jnp.bfloat16)
+    g = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.float32)
+    proj_w = jnp.asarray(rng.standard_normal((64, 64)) / 8, jnp.bfloat16)
+    eps = jnp.float32(1e-5)
+    _assert_dynamic_eps_rime_norms(x, w, gate, eps)
+    _assert_dynamic_eps_sandwich_and_sharded(x, w, proj_w, eps)
+    _assert_dynamic_activation_captures(x, g)
 
 

@@ -126,7 +126,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "recurrence": {
         "generation": ("sm90", "sm80"),
         "form": ("gated delta net", "kimi delta attention", "write gate", "rated scan"),
-        "kernel": ("xla", "fla", "pallas"),
+        "kernel": ("xla", "fla", "pallas", "rime"),
         "dtype": ("bfloat16", "float32"),
         "documents": ("one", "packed"),
     },

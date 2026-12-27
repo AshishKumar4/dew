@@ -1631,7 +1631,8 @@ def collect(python: str, tests: list[str], out: Path, deadline: float) -> int:
         for node, reason in found.skipped_imports.items():
             if (owner := ci.grading.owning(node)) in tests:
                 skipped.setdefault(owner, {})[node] = reason
-    if (not isinstance(found, ci.collection.Selection) or done.returncode not in (0, 1, 5)
+    if (not isinstance(found, ci.collection.Selection)
+            or not (done.returncode == 1 or ci.grading.clean_exit(done.returncode, selected=bool(found.nodes)))
             or (found.errors and not set(found.errors).issubset(tests))):
         why = f" ({found})" if isinstance(found, str) else ""
         fallback = f"pytest --collect-only exited {done.returncode}{why}\n{output[-4000:]}"

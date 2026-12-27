@@ -77,8 +77,8 @@ from dew.nn.backbones.layer_names import (
     LAYERS,
     Deferred,
     RunCut,
+    built_or_deferred,
     cut_runs,
-    deferred,
     group_layers,
     stacked_by_stage,
     stage_count,
@@ -891,13 +891,7 @@ def _merged(kernel, a, b, scale: float, experts: Groups | None = None) -> jax.Ar
         rows = np.asarray(experts.ids)
         return with_slices(jnp.asarray(kernel), rows, _updated(kernel[rows], a, b, scale))
 
-    if not any(deferred(leaf) for leaf in (kernel, a, b)):
-        return updated(kernel, a, b)
-
-    def built() -> jax.Array:
-        return updated(*(jnp.asarray(np.asarray(leaf)) for leaf in (kernel, a, b)))
-
-    return Deferred(kernel.shape, kernel.dtype, built)
+    return built_or_deferred(updated, kernel, a, b)
 
 
 def _updated(kernel: jax.Array, a: jax.Array, b: jax.Array, scale: float) -> jax.Array:

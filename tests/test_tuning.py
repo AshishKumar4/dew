@@ -711,10 +711,10 @@ assert ident is not None and code is not None
 if mode == "write":
     # One native timing for a scan launch. Its config stays readable when a different compiler
     # makes the timing unusable for calibration.
-    price = tuning_run._Priced(1.0e-4, 1.0e-4, 0.0)
+    price = tuning_run._Priced(tuning_run._Side(1.0e-4))
     run = [[types.SimpleNamespace(name="scan", milliseconds=0.12)]]
     cfg = launch.config
-    bm = tuning_run._benchmarks({cfg: (run, 1.0, 2.0)}, {cfg: price}, calibration_code=code)
+    bm = tuning_run._benchmarks({cfg: (run, 1.0, 2.0, {"scan"})}, {cfg: price}, calibration_code=code)
     Path(picks_path).write_text(pick_store.dumps_picks("TPU v5e", [(launch.keyed, tuning.Timings(bm))]))
     assert len(tuning_run._stored_rows("TPU v5e")) == 1
     # Retargeting TPU_LIBRARY_PATH and replacing the path atomically on disk never alters live identity.
@@ -873,19 +873,19 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():
     half_b300 = facts.silicon_profile(B300, sm_clock_mhz=1016.0)
     full_b300 = facts.silicon_profile(B300)
     assert half_b300 is not None and full_b300 is not None
-    priced_entry = tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 1)
+    priced_entry = tuning_run._Priced(tuning_run._Side(1.0e-4, comp_f))
     # Pre-sweep cached profile is 2032 MHz, while NVML measures 1016 MHz on this config: persisted
     # metadata and reload normalization must reflect the per-config 1016 MHz clock, not stale 2032 MHz.
     measured_bench = tuning_run._benchmarks(
-        {"cfg": ([(types.SimpleNamespace(name="k", milliseconds=0.200),)], 0.0, 0.0)},
+        {"cfg": ([(types.SimpleNamespace(name="k", milliseconds=0.200),)], 0.0, 0.0, {"k"})},
         {"cfg": priced_entry},
         {"cfg": 1016.0},
         calibration_code="seal",
         profile=full_b300,
         kind=B300,
     )["cfg"]
-    row = tuning_run._native_calibration_row(B300, "gemm", measured_bench, group_id="g0")
-    assert row is not None and round(row[3] / 1.0e-4, 1) == 1.0, row
+    row, = tuning_run._calibration_rows(B300, "gemm", measured_bench, group_id="g0")
+    assert round(row[3] / 1.0e-4, 1) == 1.0, row
     # Pure CUPTI duration (DeviceTime.behind excludes gaps): 1 us at half clock -> 0.5 us work + 0.768 us gap.
     norm_1us = facts.normalize_measured_to_catalog(1.0e-6, half_b300, features=comp_f, launch_count=1)
     assert round(norm_1us * 1e6, 3) == round(0.5 + half_b300.spec_launch_gap_seconds * 1e6, 3), norm_1us
@@ -928,7 +928,7 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():
     assert round(med_half / med_full, 1) == 2.0 and round(med_half / 2.0e-4, 1) == 1.0, (
         med_half, med_full,
     )
-    dearer = tuning_run._Priced(1.2e-4, 1.2e-4, 0.0, dram_f, 1)
+    dearer = tuning_run._Priced(tuning_run._Side(1.2e-4, dram_f))
     ranked, _ = tuning_run._ranked(
         ["tensor", "dram"], {"tensor": priced_entry, "dram": dearer}, "tensor",
         tuning_run._Calibration(local_rows), B300, "gemm", profile=half_b300,
@@ -936,6 +936,43 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():
     assert ranked[0] == "dram", ranked
 
 
+
+
+def test_a_sweep_learns_the_cost_of_xlas_kernels_apart_from_its_launches():
+    """A B300's launches ran as priced and the XLA fusions beside them five times slower. The next sweep ranks
+    a launch alone above one priced cheaper with fusions beside it, as does a prior whose launch family is
+    uncalibrated, and still prices a launch as it ran. XLA's work priced uncalibrated on a half-clock node
+    takes twice its seconds, beside its launches' gaps."""
+    import math
+    import types
+
+    from dew._rime import facts
+
+    mixed = tuning_run._Priced(tuning_run._Side(1.0e-4), tuning_run._Side(1.0e-4))
+    alone = tuning_run._Priced(tuning_run._Side(2.5e-4))
+    run = tuple(types.SimpleNamespace(name=name, milliseconds=time) for name, time in (
+        ("chunk_state__l0123456789", 0.1), ("loop_fusion_3", 0.3), ("input_reduce_fusion", 0.2)))
+    timed = tuning_run._benchmarks({at: ([run] * 3, 0.0, 0.0, frozenset()) for at in range(16)},
+                                   dict.fromkeys(range(16), mixed), calibration_code="seal", kind=B300)
+    calibration = tuning_run._Calibration([
+        row for at, timing in timed.items()
+        for row in tuning_run._calibration_rows(B300, "recurrence", timing, group_id=str(at))])
+    ranked, _ = tuning_run._ranked(["mixed", "alone"], {"mixed": mixed, "alone": alone}, "mixed", calibration,
+                                   B300, "recurrence")
+    assert ranked[0] == "alone", ranked
+    priors = [tuning_run._prior_estimate(entry, None, "b300", "recurrence", fusions=calibration.fused())
+              for entry in (mixed, alone)]
+    assert priors[0].mu_seconds > priors[1].mu_seconds, priors
+    launch = tuning_run._estimate_priced(
+        calibration.fitted(), tuning_run._Priced(tuning_run._Side(1.0e-4)), "b300", "recurrence")
+    assert round(math.exp(launch.log_mu) / 1.0e-4, 2) == 1.0, launch
+    half = facts.silicon_profile(B300, sm_clock_mhz=1016.0)
+    native, fitted = tuning_run._Side(1.0e-4), calibration.fitted()
+    beside, apart = (tuning_run._estimate_priced(fitted, price, "b300", "recurrence", profile=half)
+                     for price in (tuning_run._Priced(native, tuning_run._Side(2.0e-6, launches=2)),
+                                   tuning_run._Priced(native)))
+    xla = beside.mu_seconds - apart.mu_seconds
+    assert round(xla / (4.0e-6 + 2 * half.launch_gap_seconds), 3) == 1.0, (xla, half.launch_gap_seconds)
 
 
 def test_every_process_takes_rank_zeros_word_on_the_oracle(monkeypatch):

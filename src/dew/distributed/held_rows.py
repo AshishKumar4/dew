@@ -29,6 +29,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew import _cache
 from dew._coordination import agreed
+from dew._records import scoped
 from dew.batch import FROZEN, Variables, unboxed
 from dew.distributed.regions import bounds, host_read, joined, local_parts, local_source
 from dew.nn.kernels.options import program
@@ -184,16 +185,11 @@ class HeldRows:
                  "rank": self.ranks[i] if self.ranks else 0, **({} if held is None else {"held": held})}
                 for i, (names, axis, rows, held) in enumerate(self.entries)]
 
-    @contextlib.contextmanager
-    def reading(self, source: HeldRows | None = None) -> Iterator[None]:
+    def reading(self, source: HeldRows | None = None) -> contextlib.AbstractContextManager[None]:
         """The context in which a checkpoint's read compares these tables by their own rows (`read`): a
         restore into a placement that holds them padded, of a step that records them or of one an earlier
         Dew wrote at their own rows."""
-        token = _READ.set(self if source is None else dataclasses.replace(self, source=source))
-        try:
-            yield
-        finally:
-            _READ.reset(token)
+        return scoped(_READ, self if source is None else dataclasses.replace(self, source=source))
 
     @staticmethod
     def read() -> HeldRows:

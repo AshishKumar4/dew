@@ -1051,6 +1051,21 @@ def _rime_tag(operand: _Shaped | None) -> str | None:
     return None if operand is None else _rime_rows.io_dtype_tag(operand.dtype)
 
 
+def staged_update(hooks: Hooks, io: str, state: str, key_width: int, *,
+                  active: bool, last: bool, outputs: bool) -> "StagedStep":
+    """The state update shared by a chunk of training tokens and a staged decode."""
+    from dew._rime.rows_dispatch import StagedStep
+
+    scale = hooks.scale
+    if scale is None:
+        scale = key_width ** -0.5 if hooks.l2norm else 1.0
+    return StagedStep(io, state, _rime_decay(hooks), hooks.delta, hooks.skip, active,
+                      hooks.l2norm, float(scale), state == 'bf16',
+                      generation.numerics().forms == "accurate", readout=hooks.reads,
+                      has_own=hooks.own_weight, has_write_gate=hooks.gated_write and not hooks.delta,
+                      last_only=last, has_output=outputs)
+
+
 def _rime_staged_form(hooks: Hooks, call: Step, dtype, sm: str, *, last: bool,
                       outputs: bool) -> tuple["StagedStep | None", str | None]:
     """The admitted form and any reason for declining a `call` (its operands or shapes, each on a token axis
@@ -1064,7 +1079,7 @@ def _rime_staged_form(hooks: Hooks, call: Step, dtype, sm: str, *, last: bool,
     reads and writes in one. The gates' pre-activations are read in their own dtype, one for the gate and a
     sigmoid's write gate, and formed in the launch by the gate law (row 19765); its readout, own write's
     weight and write gate are the hooks' (`Hooks.reads`, `own_weight`, `gated_write`)."""
-    from dew._rime.rows_dispatch import StagedStep, recurrence_step_staged_declined
+    from dew._rime.rows_dispatch import recurrence_step_staged_declined
 
     conv, norm = hooks.conv, hooks.output if outputs else None
     streams = (call.token,) if conv is not None else (call.query, call.key, call.value)
@@ -1092,13 +1107,8 @@ def _rime_staged_form(hooks: Hooks, call: Step, dtype, sm: str, *, last: bool,
             or (raw and gate_tag is None)):
         return None, "the staged step cannot read the requested operand dtypes"
     value_heads, key_width, value_width = call.state.shape[1:]
-    scale = (key_width ** -0.5 if hooks.scale is None else hooks.scale) if hooks.l2norm else (
-        1.0 if hooks.scale is None else hooks.scale)
-    form = StagedStep(io_tag, state_tag, _rime_decay(hooks), hooks.delta, hooks.skip, call.active is not None,
-                      hooks.l2norm, float(scale), state_tag == 'bf16',
-                      generation.numerics().forms == "accurate", readout=hooks.reads,
-                      has_own=hooks.own_weight, has_write_gate=hooks.gated_write and not hooks.delta,
-                      last_only=last, has_output=outputs)
+    form = staged_update(hooks, io_tag, state_tag, key_width, active=call.active is not None,
+                         last=last, outputs=outputs)
     if gates is not None:
         lower, upper = (None, None) if gates.limit is None else gates.limit
         form = dataclasses.replace(
@@ -1218,9 +1228,8 @@ def _staged_meaning(hooks: Hooks, *operands: jax.Array, has_active: bool, last_o
         given['log_decay'] = given['log_decay'] * jnp.float32(math.log(2.0))
     if not has_output:
         hooks = dataclasses.replace(hooks, output=None)
-    out, held, state = _in_turn(functools.partial(step_reference, hooks), Step(**given), outputs=has_output)
-    if last_only:
-        state, held = state[-1], None if held is None else held[-1]
+    out, held, state = _in_turn(functools.partial(step_reference, hooks), Step(**given),
+                                last=last_only, outputs=has_output)
     kept = (state,) if held is None else (state, held)
     return kept if out is None else (out, *kept)
 

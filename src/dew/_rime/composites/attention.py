@@ -135,15 +135,21 @@ class Bias(NamedTuple):
             return terms[0]
         if self.form == "separable":
             return terms[0][..., :, None] + terms[1][..., None, :]
-        (band,), origins = terms, self.origins
-        assert origins is not None
-        column = key[None, None, :] - origins[:, :, None]  # [B, Sq, K]
-        inside = (column >= 0) & (column < band.shape[-1])
-        rows = max(band.shape[0], origins.shape[0])
-        laid = jnp.broadcast_to(band, (rows, band.shape[1], origins.shape[1], band.shape[-1]))
-        taken = jnp.broadcast_to(jnp.clip(column, 0, band.shape[-1] - 1)[:, None],
-                                 (rows, band.shape[1], origins.shape[1], key.shape[0]))
-        return jnp.where(inside[:, None], jnp.take_along_axis(laid, taken, axis=-1), jnp.float32(0.0))
+        assert self.origins is not None
+        return band_dense(terms[0], self.origins, key)
+
+
+def band_dense(values: jax.Array, origins: jax.Array, keys: jax.Array) -> jax.Array:
+    """A band's `values` `[B|1, H|1, Sq, W]` written out over the keys at positions `keys` (int32 `[K]`), `[B,
+    H, Sq, K]`, as a launch reads the band (`Bias`): key `k` takes its query's column `k - origin` (`origins`
+    int32 `[B|1, Sq]`) where that lies in `[0, W)`, and zero outside it."""
+    width = values.shape[-1]
+    rows = jnp.broadcast_shapes(values.shape[:1], origins.shape[:1])[0]
+    laid = (rows, values.shape[1], origins.shape[1])
+    column = keys[None, None, :] - origins[:, :, None]  # [B|1, Sq, K]
+    taken = jnp.take_along_axis(jnp.broadcast_to(values, (*laid, width)), jnp.broadcast_to(
+        jnp.clip(column, 0, width - 1)[:, None], (*laid, keys.shape[0])), axis=-1)
+    return jnp.where(((column >= 0) & (column < width))[:, None], taken, jnp.zeros((), values.dtype))
 
 
 DROP_DOMAIN = 0x6A09E667

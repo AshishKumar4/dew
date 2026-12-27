@@ -22,6 +22,7 @@ from jax import lax
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _facts
+from dew._records import scoped
 
 if TYPE_CHECKING:
     from rime._rime import XlaCompositePlanDict
@@ -101,12 +102,8 @@ def planning_target() -> str | None:
 def _plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
     """Collect plans for one target, keeping the target fact local to this probe."""
     planning = _Planning(target_sm)
-    with _facts.answering(planning_target):
-        token = _PLANNING.set(planning)
-        try:
-            yield planning.verdicts
-        finally:
-            _PLANNING.reset(token)
+    with _facts.answering(planning_target), scoped(_PLANNING, planning):
+        yield planning.verdicts
 
 
 @contextlib.contextmanager
@@ -297,16 +294,11 @@ key states it (`dew.nn.kernels.options.trace_context`), so a marked span traced 
 from one traced outside."""
 
 
-@contextlib.contextmanager
-def meaning() -> Iterator[None]:
+def meaning() -> contextlib.AbstractContextManager[None]:
     """Run every Rime composite traced within as its portable decomposition (`_emitted`), bypassing
     Rime's planner and `CompositeDeclined` for explicit callers whose route intentionally walks the
     decomposition (e.g. `attention_kernels.BLOCKWISE`)."""
-    token = _MEANING.set(True)
-    try:
-        yield
-    finally:
-        _MEANING.reset(token)
+    return scoped(_MEANING, value=True)
 
 
 def in_meaning() -> bool:

@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -30,9 +32,10 @@ version = "0"
 
 
 def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(gate, tmp_path):
-    """Check each installed wheel and its source tree, including a shared environment."""
+    """Check each installed wheel and its source tree, including a shared environment. A new environment takes
+    the place of those nothing asked for in two days, and of no other."""
     trees = {}
-    for name, version in (("main", "1.0"), ("head", "2.0")):
+    for name, version in (("main", "1.0"), ("head", "2.0"), ("next", "3.0")):
         tree = trees[name] = tmp_path / name
         (tree / "locks").mkdir(parents=True)
         built = wheels.wheel(tmp_path, "probe-wheel", version)
@@ -58,6 +61,7 @@ def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(ga
         return version, Path(source)
 
     cache = tmp_path / "environments"
+    following = trees.pop("next")
     pythons = {name: gate.environment(tree, "cpu", cache) for name, tree in trees.items()}
     assert pythons["main"] != pythons["head"]
     for (name, tree), version in zip(trees.items(), ("1.0", "2.0"), strict=True):
@@ -68,6 +72,12 @@ def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(ga
     shared = gate.environment(trees["head"], "cpu", cache)
     assert shared == pythons["main"] and (shared.parent.parent / "complete").stat().st_mtime_ns == finished
     assert imported(trees["head"], shared) == ("1.0", trees["head"] / "src" / "dew" / "__init__.py")
+
+    unused = pythons["head"].parent.parent
+    os.utime(cache / f"{unused.name}.lock", (time.time() - 3 * 24 * 3600,) * 2)
+    built = gate.environment(following, "cpu", cache)
+    assert {path.parent for path in cache.glob("*/complete")} == {shared.parent.parent, built.parent.parent}
+    assert not unused.exists()
 
 
 def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path):

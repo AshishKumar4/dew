@@ -30,7 +30,6 @@ from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_tangents_formed_at
-from dew.nn.kernels import band
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.programs import holes, own_preset
 from dew.nn.residuals import Residual, coalesced_context
@@ -206,28 +205,18 @@ class SeparableBias(NamedTuple):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class BandBias:
-    """An additive bias held within a band of keys about each query, `values` `[B or 1, H or 1, Q,
-    band.band_width(extent)]`: a query's column `c` the bias of key `origin + c`, by its `origins` `[B or 1,
-    Q]` int32 (`band.band_origins`), every key outside its band biased by nothing. Every key within
-    `extent - 1` before the one a query is at through that one lies in its band: an input-conditioned
-    relative bias (Inkling 2's, `attention_terms.relative_band`) at `Q band_width` entries a head, where its
+    """An additive bias held within a band of `W` keys about each query, `values` `[B or 1, H or 1, Q, W]`: a
+    query's column `c` the bias of key `origin + c`, by its `origins` `[B or 1, Q]` int32, every key outside
+    its band biased by nothing, as Rime's attention reads it (`composites.band_dense`): an input-conditioned
+    relative bias (Inkling 2's, `attention_terms.relative_band`) at `Q extent` entries a head, where its
     `[B, H, Q, K]` writing out holds 96 GiB at 32768 keys. Every route takes it written out (`dense`)."""
 
     values: jax.Array
     origins: jax.Array
-    extent: int = dataclasses.field(metadata={"static": True})
-
-    def __post_init__(self):
-        # A tree's rebuild (`jax.tree.map`'s, a transform's) passes leaves of any kind: an array's checked.
-        if not hasattr(self.values, "shape"):
-            return
-        if self.extent < 1 or self.values.shape[-1:] != (band.band_width(self.extent),):
-            raise ValueError(f"a band of extent {self.extent} holds {band.band_width(self.extent)} "
-                             f"columns a query, got values {jnp.shape(self.values)}")
 
     @property
     def shape(self) -> tuple[int, ...]:
-        """Its values' shape, `[B or 1, H or 1, Q, band_width(extent)]`."""
+        """Its values' shape, `[B or 1, H or 1, Q, W]`."""
         return self.values.shape
 
     @property
@@ -236,8 +225,8 @@ class BandBias:
         return self.values.dtype
 
     def dense(self, keys: int) -> jax.Array:
-        """The bias written out over `keys`, `[B or 1, H or 1, Q, K]` (`band.band_dense`)."""
-        return band.band_dense(self.values, self.origins, keys)
+        """The bias written out over `keys`, `[B or 1, H or 1, Q, K]` (`composites.band_dense`)."""
+        return composites.band_dense(self.values, self.origins, jnp.arange(keys, dtype=jnp.int32))
 
 
 @runtime_checkable

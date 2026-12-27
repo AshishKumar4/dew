@@ -35,6 +35,7 @@ import jax
 
 from dew import _cache
 from dew._coordination import agreed, spanned, within
+from dew._records import scoped
 from dew.batch import Variables
 from dew.inference.engine import Timed, Waiting, admitted, checked, compiled_behind, reloaded, settled
 from dew.inference.tasks import held
@@ -278,20 +279,18 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         requests = list(dict.fromkeys(request for request, _ in chosen))
         with self._context():
             waiting = self._behind[0] if self.pooled and self._behind is not None else None
-            token = _WARMING.set(waiting)
-            try:
-                ran = finalized(plan, rows)
-                for (request, index), output in zip(chosen, task.forward(variables, ran), strict=True):
-                    request.outputs[index] = output
-                done = [request for request in requests if request.taken == len(request.outputs)]
-                answers = [task.answer(request.scored.payload, request.outputs) for request in done]
-            except BaseException as failure:
-                # The pass's requests and every waiting one learn why, as for an output too few or too
-                # many; the step's caller does too.
-                self.fail(failure, requests)
-                raise
-            finally:
-                _WARMING.reset(token)
+            with scoped(_WARMING, waiting):
+                try:
+                    ran = finalized(plan, rows)
+                    for (request, index), output in zip(chosen, task.forward(variables, ran), strict=True):
+                        request.outputs[index] = output
+                    done = [request for request in requests if request.taken == len(request.outputs)]
+                    answers = [task.answer(request.scored.payload, request.outputs) for request in done]
+                except BaseException as failure:
+                    # The pass's requests and every waiting one learn why, as for an output too few or too
+                    # many; the step's caller does too.
+                    self.fail(failure, requests)
+                    raise
         now = time.perf_counter()
         for request, answer in zip(done, answers, strict=True):
             self._waiting.queue.remove(request)

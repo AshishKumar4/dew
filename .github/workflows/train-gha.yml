@@ -74,10 +74,7 @@ permissions:
 cache-mode: read
 
 env:
-  # A git transfer slower than 1,000 bytes a second for 30 s ends: actions/checkout sets no such floor, and
-  # in 35 hours 14 of 6,068 checkouts stood silent for 3 to 14 minutes, five of them lint's or the package
-  # check's, which a train waits for (2026-12-25). The action tries a fetch again itself; where the checkout
-  # after it ends so, the job fails and its gates or tests run on the fleet.
+  # Also cover Git's lazy fetches after a partial checkout.
   GIT_HTTP_LOW_SPEED_LIMIT: "1000"
   GIT_HTTP_LOW_SPEED_TIME: "30"
   # Always use uv-managed CPython builds so tools/armada/install.sh compiles writable stdlib
@@ -114,6 +111,9 @@ jobs:
             sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@v4
+        # Git can hang during fetch even with its low-speed floor. Bound the whole
+        # checkout so a stuck runner hands its work back to the fleet.
+        timeout-minutes: &checkout-minutes 2
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -274,6 +274,7 @@ jobs:
     steps:
       - *free-disk
       - uses: actions/checkout@v4
+        timeout-minutes: *checkout-minutes
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
@@ -413,6 +414,7 @@ jobs:
     steps:
       - *free-disk
       - uses: actions/checkout@v4
+        timeout-minutes: *checkout-minutes
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 1
@@ -518,6 +520,7 @@ jobs:
           PY
       - *free-disk
       - uses: actions/checkout@v4
+        timeout-minutes: *checkout-minutes
         if: *runnable
         with:
           ref: ${{ inputs.ref }}
@@ -544,6 +547,7 @@ jobs:
       # Checkout the Platform-owned shard runner from the trusted workflow ref
       # BEFORE any candidate code executes so candidate SHAs use the workflow's own runner.
       - uses: actions/checkout@v4
+        timeout-minutes: *checkout-minutes
         if: *runnable
         with:
           path: .gha-workflow-tools

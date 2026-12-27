@@ -78,20 +78,6 @@ def edge_values(dtype) -> np.ndarray:
     return np.concatenate([values, -values])
 
 
-class StageRef:
-    """Mutable host-backed Pallas ref stub for bitwise stage-decode tests (`packed.stage_decoded_words`)."""
-
-    def __init__(self, arr):
-        self.arr = np.asarray(arr)
-
-    def __getitem__(self, key):
-        return jnp.asarray(self.arr) if key is Ellipsis else jnp.asarray(self.arr[key])
-
-    def __setitem__(self, key, val):
-        rows, sl = key
-        self.arr[rows, sl.start:sl.start + sl.size] = np.asarray(val)
-
-
 def decoded_weight_dot(x, weights, *, dtype=jnp.float32):
     """Plain reference dot against a decoded packed weight bank (`TernaryWeights`)."""
     w_dec = (weights.decoded(jnp.float64) if dtype == jnp.float64

@@ -303,14 +303,14 @@ def device_rows(run: Callable, lhs, matrix, group_sizes, sides: tuple, side_axes
     (`projections.rows_split`): each device's call its own (`sharding.on_shards`) over its share of each
     group (`projections.local_sizes`: a group crossing a device's edge its rows on each side, an empty group
     none; a dense product's one group its rows), its matrix, the sizes, `extra` and each side spanning no
-    rows whole there, no exchange made of a matrix every device holds. None where no mesh splits the rows
-    alone, or a side spans them past its leading dimension, which a device's share does not lie along."""
+    rows whole there, and each side whose `'rows'` axis is non-leading split along that declared coordinate,
+    no exchange made of a matrix every device holds. None where no mesh splits the rows alone."""
     from dew.mesh import mesh_axes
     from dew.nn.kernels.projections import local_sizes, rows_split
     from dew.nn.sharding import on_shards
 
     split = rows_split(lhs)
-    if split is None or any('rows' in axes[1:] for axes in side_axes):
+    if split is None:
         return None
     # A dense product's one group a device's rows, known as it traces; a grouped one's its share of each.
     table = () if dense else (group_sizes,)
@@ -322,9 +322,12 @@ def device_rows(run: Callable, lhs, matrix, group_sizes, sides: tuple, side_axes
 
     start = 2 + len(table)
     rowless = tuple(at for at, axes in enumerate(side_axes, start=start) if 'rows' not in axes)
+    heads = {at: axes.index('rows') for at, axes in enumerate(side_axes, start=start)
+             if 'rows' in axes and axes.index('rows') > 0}
     extras = tuple(range(start + len(sides), start + len(sides) + len(extra)))
     return on_shards(local, split, (lhs, matrix, *table, *sides, *extra),
-                     whole=(1, *range(2, start), *rowless, *extras), out_specs=out_specs)
+                     whole=(1, *range(2, start), *rowless, *heads, *extras),
+                     heads=heads, split=split[0], out_specs=out_specs)
 
 
 def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tuple], summed_as: tuple,

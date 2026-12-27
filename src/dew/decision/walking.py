@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import _cache
+from dew._records import scoped
 from dew.data.packing import first_fit_windows
 from dew.decision.inputs import DecisionInputs
 from dew.decision.model import DecisionModel, ScoringCarry
@@ -53,11 +54,8 @@ class _Walk:
         default_factory=list)
 
     def measure(self, call):
-        token = _MEASURING.set(self)
-        try:
+        with scoped(_MEASURING, self):
             self.answers = call()[0]
-        finally:
-            _MEASURING.reset(token)
 
     def footprints(self, calls: Sequence[CompiledCall]):
         """Charge each call its largest live set over the continuations it can reach. During a

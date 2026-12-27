@@ -36,6 +36,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache, quantization
+from dew._records import scoped
 from dew._rime import composites
 from dew.batch import Variables
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, spec_axes
@@ -69,7 +70,6 @@ from .expert_exchange import (
     _ragged,
     _token_pairs,
     exchange_share,
-    exchange_updates,
     exchanged_rows,
     overflow_rounds,
     round_exchange,
@@ -230,11 +230,8 @@ def fixed_routers() -> Iterator[FixedRouters]:
     A router is trained where the trace differentiates its parameters, whatever path a stack, a pipeline
     or a bank stores them under; a frozen one, a distillation's teacher's among them, is not."""
     found = FixedRouters()
-    token = _FIXED.set(found)
-    try:
+    with scoped(_FIXED, found):
         yield found
-    finally:
-        _FIXED.reset(token)
 
 
 def weighs_one(top_k: int, normalized: bool, weight_sum_min: float | None = None, *,
@@ -1727,9 +1724,8 @@ def _exchange_shard[Parameters](
     back before the next, into rows no earlier round wrote. Each run moves as one
     piece an expert of its shard, landing where the shard's rows stand grouped by
     expert (`_landed`), so the projection reads them as they lie and no reordering
-    of them is made either way; each piece moves in as many updates as the GPU's
-    multiprocessors take (`exchange_updates`), and the reverse moves back over the
-    same pieces (`_exchanged`). Under a `wire` its rows move as their recipe's
+    of them is made either way. The reverse sends the same pieces back
+    (`_exchanged`). Under a `wire` its rows move as their recipe's
     quantization (`Wired`), quantized once before the rounds.
     """
     tokens = x.reshape(-1, x.shape[-1])
@@ -1738,7 +1734,6 @@ def _exchange_shard[Parameters](
     # The most slots one device sends one shard.
     most = slots if capacity is None else min(slots, math.prod(indices.shape[:-2]) * per_shard * capacity)
     share = min(most, exchange_share(slots, shards))
-    updates = exchange_updates(share, num_experts)
     ordered = expert_order(indices.ravel(), num_experts)
     order, experts = ordered
     inverse = _inverted(order)
@@ -1778,14 +1773,14 @@ def _exchange_shard[Parameters](
         return computed.astype(output_dtype), observed
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
-                                 slots=slots, landing_rows=shards * share, updates=updates, axes=axes,
+                                 slots=slots, landing_rows=shards * share, axes=axes,
                                  wire=wire, wire_dtype=wire_dtype, project=project)
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
 def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array], parameters,
-            rounds: jax.Array, *, share: int, most: int, slots: int, landing_rows: int, updates: int | None,
+            rounds: jax.Array, *, share: int, most: int, slots: int, landing_rows: int,
             axes: tuple[str, ...], wire: str | None, wire_dtype: Dtype | None,
             project: Callable) -> Projected:
     """An exchange's rounds (`_exchange_shard`, `_exchange_combined`), its `slots` rows sent from `routed()`
@@ -1813,14 +1808,14 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
         sent, received, held_runs = runs_of(0)
         if wire is not None:
             return wired_round(read_projected, send, leaves, wide, sent, received, held_runs,
-                               landing_rows=landing_rows, slots=slots, updates=updates, axes=axes,
+                               landing_rows=landing_rows, slots=slots, axes=axes,
                                wire=wire, wire_dtype=wire_dtype, wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
         return round_exchange(read_projected, send, leaves, wide, sent, received, held_runs,
-                              landing_rows=landing_rows, slots=slots, updates=updates, axes=axes)
+                              landing_rows=landing_rows, slots=slots, axes=axes)
 
     return overflow_rounds(runs_of, read_projected, routed, rounds, leaves, wide,
                            slots=slots, landing_rows=landing_rows, most_rounds=-(-most // share),
-                           share=share, updates=updates, axes=axes, wire=wire, wire_dtype=wire_dtype,
+                           share=share, axes=axes, wire=wire, wire_dtype=wire_dtype,
                            wire_mxfp8=use_mxfp8, takes_rows=takes_rows)
 
 
@@ -1873,7 +1868,6 @@ def _exchange_combined[Parameters](
     weights = _permute(input_weights.reshape(-1), slot_order, _inverted(slot_order))
     rounds = jax.lax.pmax(paired.taken, axes)
     landing, held = shards * share, shards * (share + reach - 1)
-    moves, updates = exchange_updates(share, shards), exchange_updates(share + reach - 1, num_experts)
     me = jax.lax.axis_index(axes)
 
     def runs_of(start: int | jax.Array
@@ -1905,9 +1899,9 @@ def _exchange_combined[Parameters](
         table, lands, before, cur_peer, cur_index = runs
         landed = _landed(table[:, 2 * shards:-1], 0, share + reach - 1, table[:, -1], axes=axes)
         place = _ragged(lands[cur_me, cur_peer] + cur_index - before[cur_peer], jnp.zeros((held,), jnp.int32),
-                        landed.sent, landed.received, updates=updates, axes=axes)
+                        landed.sent, landed.received, axes=axes)
         weight = _exchanged(cur_weights, jnp.zeros((held,), cur_weights.dtype), landed.sent, landed.received,
-                            updates=updates, axes=axes)
+                            axes=axes)
         grouped = landed.grouped.astype(experts.dtype)
         real = jnp.arange(held, dtype=jnp.int32) < jnp.sum(landed.groups)
         # Each landed row's slots, sorted by row, at most `reach` a row: a row past its slots reads the
@@ -1935,7 +1929,7 @@ def _exchange_combined[Parameters](
         return sums.astype(output_dtype), observed
 
     returned, observed = _rounds(runs_of, projected, routed, (parameters, weights), rounds, share=share,
-                                 most=most, slots=slots, landing_rows=landing, updates=moves, axes=axes,
+                                 most=most, slots=slots, landing_rows=landing, axes=axes,
                                  wire=wire, wire_dtype=wire_dtype, project=project)
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.
     combined = _combined_routes(returned, paired.lead.astype(jnp.float32), paired.order, paired.inverse,

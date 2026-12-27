@@ -16,18 +16,19 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax import linen as nn, struct
 from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew._rime import rows_dispatch as _rime_rows
 from dew.mesh import mesh_axes
 
 from .activations import GATE_ACTIVATIONS, logistic, silu
 from .dense import Dense
 from .derivative_kinds import FieldHook
 from .derivatives import Realization, Statement, bind
+from .kernels import norm_swiglu
 from .precision import (
     at_least_fp32,
     float32_dot_general,
@@ -92,22 +93,10 @@ def rms_gain(scale: jax.Array | None, offset: bool) -> jax.Array | None:
     return _offset_gain(scale) if offset and scale is not None else scale
 
 
-def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
-              fp32_statistics: bool, activation=None, weight_first: bool = False,
-              rounding: Callable = rounded_to, *, inverse=None):
-    """Normalize `x` by its root mean square, then apply `scale`.
-
-    The families differ on which side of the cast the weight goes, which
-    `scale_after_cast` picks, and on its association, which `weight_first`
-    picks (`precision.rms_weighted`). `scale` of None is the weightless norm.
-    `rounding` rounds where the reference stores a narrower tensor
-    (`precision.rounded_to`; a kernel's prologue rounds by the cast there,
-    `RowNorm`, holding no barrier).
-    `fp32_statistics` of False computes the square, the mean and the
-    normalization in the input's dtype. `activation` (None for none) runs
-    on the result before its last cast to `dtype`, as `GroupNorm`'s does.
-    """
-    activated = (lambda y: y) if activation is None else activation
+def _rms_pre_activation(x, scale, epsilon, dtype, scale_offset: bool, scale_after_cast: bool,
+                        fp32_statistics: bool, weight_first: bool = False,
+                        rounding: Callable = rounded_to, *, inverse=None):
+    """RMSNorm value immediately before `activation` and the final cast to `dtype`."""
     weight = rms_gain(scale, scale_offset)
     if fp32_statistics:
         x = x.astype(at_least_fp32(x.dtype))
@@ -129,23 +118,64 @@ def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_c
     # the weight's product and gradient in fp32.
     rounded = normalized if not after_cast else (
         lambda y: rounding(y if normalized is None else normalized(y), dtype))
-    y = activated(rms_weighted(x, inverse, weight=weight, rounded=rounded, weight_first=weight_first))
+    return rms_weighted(x, inverse, weight=weight, rounded=rounded, weight_first=weight_first)
+
+
+def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
+              fp32_statistics: bool, activation=None, weight_first: bool = False,
+              rounding: Callable = rounded_to, *, inverse=None):
+    """Normalize `x` by its root mean square, then apply `scale`."""
+    pre = _rms_pre_activation(x, scale, epsilon, dtype, scale_offset, scale_after_cast, fp32_statistics,
+                              weight_first=weight_first, rounding=rounding, inverse=inverse)
+    y = pre if activation is None else activation(pre)
+    after_cast = scale is not None and scale_after_cast
     return (rounding(y, dtype) if after_cast else y).astype(dtype)
+
+
+def _rms_body_lifted(x, scale, epsilon, act_consts, dtype, scale_offset: bool, scale_after_cast: bool,
+                     fp32_statistics: bool, activation, weight_first: bool = False):
+    return _rms_body(x, scale, epsilon, dtype, scale_offset, scale_after_cast, fp32_statistics,
+                     lambda z: activation(z, *act_consts), weight_first)
 
 
 _xla_rms_normalized_static = normalized_in_fp32(_rms_body, static_argnums=(2, 3, 4, 5, 6, 7, 8))
 _xla_rms_normalized_dynamic = normalized_in_fp32(_rms_body, static_argnums=(3, 4, 5, 6, 7, 8))
+_xla_rms_lifted_static = normalized_in_fp32(_rms_body_lifted, static_argnums=(2, 4, 5, 6, 7, 8, 9))
+_xla_rms_lifted_dynamic = normalized_in_fp32(_rms_body_lifted, static_argnums=(4, 5, 6, 7, 8, 9))
 
 
 def _xla_rms_normalized(x, scale, epsilon, dtype, scale_offset: bool, scale_after_cast: bool,
-                        fp32_statistics: bool, activation=None, weight_first: bool = False):
+                        fp32_statistics: bool, activation=None, weight_first: bool = False, *,
+                        act_consts: tuple = ()):
     """`_rms_body` as the module calls it: its residuals recomputed (`normalized_in_fp32`), keeping
     Python-scalar `epsilon` static so compiled HLO matches base and routing traced/array `epsilon`
-    dynamically."""
-    call = (_xla_rms_normalized_dynamic if isinstance(epsilon, jax.Array | np.ndarray)
-            else _xla_rms_normalized_static)
+    and lifted activation operands dynamically."""
+    dyn_eps = norm_swiglu.is_dynamic_epsilon(epsilon)
+    if act_consts:
+        call = _xla_rms_lifted_dynamic if dyn_eps else _xla_rms_lifted_static
+        return call(x, scale, epsilon, act_consts, dtype, scale_offset, scale_after_cast, fp32_statistics,
+                    activation, weight_first)
+    call = _xla_rms_normalized_dynamic if dyn_eps else _xla_rms_normalized_static
     return call(x, scale, epsilon, dtype, scale_offset, scale_after_cast, fp32_statistics,
                 activation, weight_first)
+
+
+def _lift_activation(activation, stream_aval: jax.ShapeDtypeStruct, scale, epsilon, dtype,
+                     scale_offset: bool, scale_after_cast: bool, fp32_statistics: bool,
+                     weight_first: bool):
+    """Lift traced, device, or non-scalar array operands captured by `activation` into explicit dynamic
+    operands traced at the exact pre-activation aval through `rows_dispatch.analyze_activation`."""
+    if activation is None:
+        return None, ()
+    scale_aval = None if scale is None else jax.ShapeDtypeStruct(scale.shape, scale.dtype)
+    eps_aval = (jax.ShapeDtypeStruct(epsilon.shape, epsilon.dtype)
+                if norm_swiglu.is_dynamic_epsilon(epsilon) else epsilon)
+    pre_aval = jax.eval_shape(
+        lambda a, s, e: _rms_pre_activation(a, s, e, dtype, scale_offset, scale_after_cast,
+                                            fp32_statistics, weight_first=weight_first),
+        stream_aval, scale_aval, eps_aval)
+    analyzed = _rime_rows.analyze_activation(activation, pre_aval.shape, pre_aval.dtype)
+    return analyzed.fn, analyzed.operands
 
 
 def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
@@ -185,22 +215,16 @@ def _xla_norm[T](implementation: str, call: Callable[..., T],
 
 
 def _xla_bound_norm(implementation: str, portable: Callable, inputs: tuple, epsilon, scale, *,
-                    activation=None):
+                    act_consts: tuple = ()):
     """Bind and dispatch an XLA norm keeping `scale` as the last operand (`derivatives.bind`'s
-    parameter barrier) and keeping scalar `epsilon` static so base HLO and cache keys stay
-    unchanged while passing traced/array `epsilon` before `scale` so `xla_passthrough` closes
-    over no tracer. Dynamic activation closures skip `derivatives.bind` so JAX differentiates
-    their captured operands directly."""
-    from dew._rime import rows_dispatch as _rime_rows
-
-    if isinstance(epsilon, jax.Array | np.ndarray):
-        body, operands = portable, (*inputs, epsilon, scale)
+    parameter barrier), keeping scalar `epsilon` static so base HLO and cache keys stay unchanged,
+    and carrying traced/array `epsilon` and lifted activation operands dynamically before `scale`."""
+    if norm_swiglu.is_dynamic_epsilon(epsilon):
+        body, operands = portable, (*inputs, *act_consts, epsilon, scale)
     else:
         def body(*args):
             return portable(*args[:-1], epsilon, args[-1])
-        operands = (*inputs, scale)
-    if _rime_rows.captures_tracer(activation):
-        return _xla_norm(implementation, body, *operands)
+        operands = (*inputs, *act_consts, scale)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=body),
                 Realization(body, launch=True))
     return _xla_norm(implementation, call, *operands)
@@ -229,8 +253,6 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     each stream, the write's output and its injections once, the write never
     formed whole.
     """
-    from .kernels import norm_swiglu
-
     if weight_first and scale_after_cast and scale is not None:
         raise ValueError("a weight folded into the inverse (weight_first) multiplies before any cast; "
                          "scale_after_cast multiplies after one")
@@ -250,42 +272,48 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                                     weight_offset=scale_offset, after_cast=scale_after_cast,
                                     weight_first=weight_first, epsilon=epsilon)
 
-    def portable(x, branch, *rest):
-        from .hyper_connections import gated_write  # the streams' module reads this one's norms
+    n_inj = 0 if injection is None else 1
 
-        *injected, eps, scale = rest
-        stream = (x if branch is None else x + branch if not injected
-                  else gated_write(x, injected[0], branch))
-        return stream, _xla_rms_normalized(stream, scale, eps, dtype, scale_offset, scale_after_cast,
-                                           fp32_statistics, activation, weight_first)
+    def _make_portable(act_fn):
+        def portable(x, branch, *rest):
+            from .hyper_connections import gated_write  # the streams' module reads this one's norms
 
-    from jax.core import Tracer
+            injected = rest[:n_inj]
+            lifted = rest[n_inj:-2]
+            eps, scale = rest[-2], rest[-1]
+            stream = (x if branch is None else x + branch if not injected
+                      else gated_write(x, injected[0], branch))
+            return stream, _xla_rms_normalized(stream, scale, eps, dtype, scale_offset, scale_after_cast,
+                                               fp32_statistics, act_fn, weight_first, act_consts=lifted)
+        return portable
 
     if chosen == 'rime':
-        if total is not None and branch is None:
-            # This is the projection's own sum of squares. The derivative is
-            # the whole norm's, including the dependence of that sum on x.
-            body = functools.partial(_rms_body, epsilon=epsilon, dtype=dtype, scale_offset=scale_offset,
-                                     scale_after_cast=scale_after_cast, fp32_statistics=True,
-                                     activation=activation, weight_first=weight_first)
+        dyn_eps = norm_swiglu.is_dynamic_epsilon(epsilon)
+        if branch is None and (total is not None or dyn_eps):
+            def _rime_body(rows, sc, e):
+                return _rms_body(rows, sc, e, dtype, scale_offset, scale_after_cast,
+                                 fp32_statistics=True, activation=activation, weight_first=weight_first)
+
+            body = _rime_body if dyn_eps else functools.partial(_rime_body, e=epsilon)
             return x, norm_swiglu.rms_norm(x, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                            body, axes=axes, total=total, epilogue=activation,
                                            weight_first=weight_first)
-        if branch is None and isinstance(epsilon, Tracer):
-            return x, norm_swiglu.rms_norm(
-                x, scale, epsilon, dtype, scale_offset, scale_after_cast,
-                lambda rows, sc, e: _xla_rms_normalized(rows, sc, e, dtype, scale_offset, scale_after_cast,
-                                                        fp32_statistics, activation, weight_first),
-                axes=axes, weight_first=weight_first, epilogue=activation)
+        portable = _make_portable(activation)
         return norm_swiglu.stream_rms_norm(
             x, output, scale, epsilon, dtype, scale_offset, scale_after_cast,
             lambda *args: portable(*args[:-1], epsilon, args[-1]), inject=injection, axes=axes,
             weight_first=weight_first, epilogue=activation)
+    stream_dt = (x.dtype if output is None or injection is not None
+                 else jnp.result_type(x.dtype, output.dtype))
+    act_fn, act_consts = _lift_activation(
+        activation, jax.ShapeDtypeStruct(x.shape, stream_dt), scale, epsilon, dtype,
+        scale_offset, scale_after_cast, fp32_statistics, weight_first)
     # The weight's gradient, a reduction over every row, through the rule (a launch of its meaning,
     # `derivatives.bind`): XLA otherwise put it off to the step's end, each layer's normalized rows held to it
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027).
     inputs = (x, output) if injection is None else (x, output, injection)
-    return _xla_bound_norm(implementation, portable, inputs, epsilon, scale, activation=activation)
+    return _xla_bound_norm(implementation, _make_portable(act_fn), inputs, epsilon, scale,
+                           act_consts=act_consts)
 
 
 @rows_weighed_first
@@ -301,7 +329,6 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
     splitting the streams or their features among them (`norm_swiglu.collapsed_rms_kernel`). `activation`
     and `weight_first` as `stream_rms_normalized`'s."""
     from .hyper_connections import collapse_by  # the streams' module reads this one's norms
-    from .kernels import norm_swiglu
 
     if weight_first and scale_after_cast and scale is not None:
         raise ValueError("a weight folded into the inverse (weight_first) multiplies before any cast; "
@@ -311,19 +338,28 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
                                               after_cast=scale_after_cast, weight_first=weight_first,
                                               epsilon=epsilon)
 
-    def portable(streams, pre, eps, scale):
-        read = collapse_by(pre, streams)
-        return read, _xla_rms_normalized(read, scale, eps, dtype, scale_offset, scale_after_cast,
-                                         fp32_statistics, activation, weight_first)
+    def _make_portable(act_fn):
+        def portable(streams, pre, *rest):
+            lifted, eps, scale = rest[:-2], rest[-2], rest[-1]
+            read = collapse_by(pre, streams)
+            return read, _xla_rms_normalized(read, scale, eps, dtype, scale_offset, scale_after_cast,
+                                             fp32_statistics, act_fn, weight_first, act_consts=lifted)
+        return portable
 
     if chosen == 'rime':
         each = norm_swiglu.collapsed_weights(streams, pre)
+        portable = _make_portable(activation)
         return norm_swiglu.collapsed_rms_norm(
             streams, each, scale, epsilon, dtype, scale_offset, scale_after_cast,
             lambda streams, pre, scale: portable(streams, pre, epsilon, scale), axes=axes,
             weight_first=weight_first, epilogue=activation)
+    read_shape = (*streams.shape[:-2], streams.shape[-1])
+    act_fn, act_consts = _lift_activation(
+        activation, jax.ShapeDtypeStruct(read_shape, streams.dtype), scale, epsilon, dtype,
+        scale_offset, scale_after_cast, fp32_statistics, weight_first)
     # The weight's gradient through the rule, as `stream_rms_normalized`'s.
-    return _xla_bound_norm(implementation, portable, (streams, pre), epsilon, scale, activation=activation)
+    return _xla_bound_norm(implementation, _make_portable(act_fn), (streams, pre), epsilon, scale,
+                           act_consts=act_consts)
 
 
 class Injected(NamedTuple):
@@ -348,8 +384,6 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     pass; XLA's arithmetic is the portable path and the oracle. `axes`, the
     inputs' logical axes, place the kernel's rows on a mesh.
     """
-    from .kernels import norm_swiglu
-
     def portable(x, gate, eps, scale):
         wide = at_least_fp32(x.dtype)
         x = x.astype(wide)
@@ -367,9 +401,11 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     chosen = norm_swiglu.gated_rms_kernel(implementation, x, gate, scale, dtype, activation, axes=axes,
                                           form=form, epsilon=epsilon)
     if chosen == 'rime':
+        body = ((lambda x, gate, scale, e: portable(x, gate, e, scale))
+                if norm_swiglu.is_dynamic_epsilon(epsilon)
+                else (lambda x, gate, scale: portable(x, gate, epsilon, scale)))
         return norm_swiglu.gated_rms_norm(
-            x, gate, scale, epsilon, dtype, activation,
-            lambda x, gate, scale: portable(x, gate, epsilon, scale), axes=axes, form=form)
+            x, gate, scale, epsilon, dtype, activation, body, axes=axes, form=form)
     return _xla_bound_norm(implementation, portable, (x, gate), epsilon, scale)
 
 
@@ -450,17 +486,18 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
     (`norm_swiglu.rms_norm`'s `inverse_rounded`). `axes`, `x`'s logical axes,
     place the kernel's rows on a mesh of automatic axes.
     """
-    from .kernels import norm_swiglu
-
     chosen = norm_swiglu.rms_kernel(implementation, x, None, x.dtype, fp32_statistics=True, axes=axes,
                                     inverse_rounded=True, epsilon=eps)
+    dyn_eps = norm_swiglu.is_dynamic_epsilon(eps)
     if chosen == 'rime':
         # Its arithmetic as XLA's alone (`_unweighted_rms`): a portable path asking the selector again took
         # the chosen kernel there too, and a derivative through it bound the launch inside itself (row 16791).
+        # Avoid closing over an array `eps` so `derivatives.bind` span keying never reads device values.
+        portable = ((lambda x, scale, e: _unweighted_rms(x, e)) if dyn_eps
+                    else (lambda x, scale: _unweighted_rms(x, eps)))
         return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False,
-                                    portable=lambda x, scale, e=eps: _unweighted_rms(x, e), axes=axes,
-                                    inverse_rounded=True)
-    if isinstance(eps, jax.Array | np.ndarray):
+                                    portable=portable, axes=axes, inverse_rounded=True)
+    if dyn_eps:
         return _xla_norm(implementation, _unweighted_rms, x, eps)
     return _xla_norm(implementation, lambda v: _unweighted_rms(v, eps), x)
 
@@ -562,6 +599,7 @@ class RmsRead:
 
     norm: RowNorm
     scale: jax.ShapeDtypeStruct | None
+    dynamic_epsilon: bool = False
 
 
 class Squared(NamedTuple):
@@ -622,8 +660,12 @@ class RMSNorm(nn.Module):
         # the weight and applies it at its stored dtype on every row shard.
         scale = None if weight is None else jax.ShapeDtypeStruct(weight.shape, weight.dtype)
         dtype = self._norm_result_dtype(weight)
-        return RmsRead(RowNorm(self._epsilon(jnp.float32), None if dtype is None else jnp.dtype(dtype).name,
-                               self.scale_offset, self.scale_after_cast, self.implementation), scale)
+        eps = self._epsilon(jnp.float32)
+        dynamic_eps = norm_swiglu.is_dynamic_epsilon(eps)
+        static_eps = float(jnp.finfo(jnp.float32).eps) if dynamic_eps else float(eps)
+        return RmsRead(RowNorm(static_eps, None if dtype is None else jnp.dtype(dtype).name,
+                               self.scale_offset, self.scale_after_cast, self.implementation),
+                       scale, dynamic_epsilon=dynamic_eps)
 
     @nn.nowrap
     def _norm_result_dtype(self, scale):
@@ -680,10 +722,11 @@ class RMSNorm(nn.Module):
         retyped = self.dtype is not None and jnp.dtype(self.dtype) != jnp.dtype(dtype)
         wide = weight is not None and jnp.dtype(weight.dtype).itemsize > 4
         if (not self.fp32_statistics or self.groups != 1 or self.activation is not None
-                or self.weight_dtype_reads or retyped or wide):
+                or self.weight_dtype_reads or retyped or wide
+                or norm_swiglu.is_dynamic_epsilon(self.epsilon)):
             return None
-        return RowNorm(self._epsilon(dtype), jnp.dtype(dtype).name, self.scale_offset, self.scale_after_cast,
-                       self.implementation, axes)
+        return RowNorm(float(self._epsilon(dtype)), jnp.dtype(dtype).name, self.scale_offset,
+                       self.scale_after_cast, self.implementation, axes)
 
     def seam(self, x, branch=None, *, axes=None):
         """A pre-norm block's residual seam: `(stream, normed)` for the stream

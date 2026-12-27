@@ -368,22 +368,6 @@
    "generator": "dew",
    "note": "Dew's serialized pre-dropout CPU forward and gradient graph at 6103703 (tools/generate_decoder_dropout_fixture.py); a Dew regression golden."
   },
-  "decoding/penalties.npz": {
-   "tool": "tools/vllm_penalty_reference.py",
-   "sources": [
-    {
-     "repo": "vllm-project/vllm",
-     "version": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
-     "runs": "fetched"
-    },
-    {
-     "repo": "pytorch/pytorch",
-     "version": "2.14.0",
-     "runs": "torch"
-    }
-   ],
-   "note": "Fetches and executes vLLM v0.30.0's apply_penalties with its torch repetition-penalty path."
-  },
   "diffusers/schedulers.npz": {
    "tool": "tools/diffusers_reference.py",
    "sources": [

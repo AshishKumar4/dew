@@ -256,11 +256,6 @@ def mamba2_layer_site_draw(seed):
     return arrays
 
 
-MAMBA2_130M = "3a5aea0c25d0fb43cc360e2c2aac82c26e3eed49"
-"""state-spaces/mamba2-130m's revision (mamba_ssm's config and names, pickles on main; SFconvertbot's
-refs/pr/1)."""
-
-
 HF_TINY = Path(__file__).resolve().parent / "fixtures" / "hf" / "mamba2-tiny"
 """A tiny transformers `Mamba2ForCausalLM` (two layers, a hidden width of 8, a vocabulary of 32): the model
 sites' architecture, its weights drawn afresh at each seed."""

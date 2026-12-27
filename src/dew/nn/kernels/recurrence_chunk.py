@@ -33,12 +33,13 @@ import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from dew._rime import composites as _rime_composites
+from dew._rime.composites import chunked
 from dew._rime.rows_dispatch import rime_kernel
 from dew.nn import norms
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
 from dew.nn.inputs import cu_seqlens
 from dew.nn.kernels import recurrence_coupled, setting
-from dew.nn.precision import accurate_exp, at_least_fp32, exact_products, l2norm, rounds_products
+from dew.nn.precision import accurate_exp, at_least_fp32, exact_products, l2norm
 from dew.nn.precision_values import asks_default_precision
 from dew.nn.programs import holes
 from dew.nn.residuals import recomputed_memory, recurrence_output
@@ -343,7 +344,7 @@ def chunk(hooks: recurrence.Hooks, operands: Chunk, *, chunk_size: int = recurre
     The prologue (the l2 norm, the queries' scale, the gates' activations) and the epilogue (the
     skip, the gated RMS norm) are the decode step's arithmetic (`recurrence.step_reference`) on every
     token, in at least fp32. The recurrence between them runs on the kernel the delta rule's selector gives
-    each product (`GATED_DELTA`, `port_kernel`: Rime's chunked launches, the port of fla's kernels,
+    each product (`GATED_DELTA`: Rime's chunked launches, the port of fla's kernels,
     `fla_rule`, or a TPU's Pallas scan); without the delta rule, a rated decay (Mamba2's SSD) runs on the
     kernel the scan's selector gives each product (`SCAN`: Rime's linear rule, the port of mamba_ssm's
     kernels, or a TPU's Pallas scan where its tiling covers the geometry); else on the portable math
@@ -413,6 +414,9 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     epilogue = (hooks.output is not None and not narrow) or (hooks.output is None and dtype != operand)
     # The output wide where an epilogue or the caller reads it so, or the delta rule's skip adds to it.
     wide_out = epilogue or (hooks.delta and hooks.skip)
+    # A linear write gate has no upstream that rounds its gated operands. The full update
+    # reads the same fp32 value as the skip, so both gradients meet before rounding once.
+    staged = not hooks.delta and hooks.gated_write and hooks.reads == 'after'
     transition, reads = _transition(hooks, correction)
     # The least log decay a token the layer proves, which a decay a key dimension's port prefix reads
     # (`fla_gdn.prefix_limbs`).
@@ -422,7 +426,8 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     walking = None if forked is None else forked.carrying(*_shaped(*forked.walked))
     case_of = functools.partial(
         _ported_case, hooks, _shaped(query, key, value, g, beta, state, starts, reads),
-        {'max_segments': max_segments, 'wide': wide_out, 'forked': walking, 'readout': readout,
+        {'max_segments': max_segments, 'wide': wide_out or staged, 'forked': walking, 'readout': readout,
+         'staged': staged,
          'apart': apart, 'transition': transition, 'chunk_size': chunk_size,
          'varying': bool(jax.typeof(value).mat.varying)})
 
@@ -443,9 +448,10 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
             g = jnp.broadcast_to(g, value.shape[:3])
         if kernel in ('fla', 'rime'):
             # Rime's output launch weighs each token's own write in its scores' diagonal; fla's port none.
-            weighed = own_weight if kernel == 'rime' else None
-            out, final = _on_port(hooks, kernel, (query, key, own, g, beta, state), turn, starts, firsts,
-                                  carried, scale=scale, max_segments=max_segments, wide=wide_out,
+            weighed = own_weight if kernel == 'rime' and not staged else None
+            tokens = (query, key, wide if staged else own, g, beta, state)
+            out, final = _on_port(hooks, kernel, tokens, turn, starts, firsts, carried, scale=scale,
+                                  max_segments=max_segments, wide=wide_out or staged, staged=staged,
                                   decay_bound=decay_bound, erase=(erase_left, correction), own=weighed)
             if own_weight is not None and weighed is None:
                 out = _own_written(out, query, key, beta, own_weight, wide, scale=scale, work=work)
@@ -481,14 +487,15 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
 
 
 def _on_port(hooks: recurrence.Hooks, kernel: str, tokens: tuple, turn, starts, firsts, carried, *, scale,
-             max_segments, wide: bool, decay_bound, erase: tuple, own=None):
+             max_segments, wide: bool, staged: bool, decay_bound, erase: tuple, own=None):
     """A call's `tokens` `(query, key, value, g, beta, state)` on the port's or Rime's launches (`kernel`'s
     `_ported_rule`), a turned call's documents each in its own frame (`_turned_or_plain`), the launches
     unturned, Rime's weighing each token's own write by `own` `[Hv, Dk]` where given: their output and final
     memory."""
     ported = functools.partial(_ported_rule, kernel, decayed=hooks.decay != 'none',
                                max_segments=max_segments, scale=scale, wide=wide, decay_bound=decay_bound,
-                               erase=erase, delta=hooks.delta, state_read=_read_state(hooks), own=own)
+                               erase=erase, delta=hooks.delta, state_read=_read_state(hooks), own=own,
+                               staged=staged)
 
     def ported_launch(q, k, v, decay, write, memory, starts, firsts, skip, table):
         del skip  # Added after, as the ports' launches take none.
@@ -653,6 +660,7 @@ class PortCase:
     independent: bool = False
     state_read: tuple[str, int] = ('after', 1)
     own: bool = False
+    staged: bool = False
     """A shard's rows and tokens (`tokens`), its packed rows' documents bound (`segments`; None, its rows'
     tokens in turn), whether its caller reads its output wider than the operands (`wide`), its erase
     (`erase`, `Hooks.erase`: a read's and an untied one's laid tokens correct their keys' writes along reads
@@ -702,7 +710,7 @@ def upstream_precision(dtype) -> bool:
     dtype = jnp.dtype(dtype)
     if dtype.itemsize == 2:
         return exact_products(None, dtype)
-    return asks_default_precision(None, configured=True)
+    return dtype == jnp.float32 and asks_default_precision(None, configured=True)
 
 
 def _port_precision(case) -> bool:
@@ -868,14 +876,14 @@ the call's operands (`_rime_delta_declined`), its output fp32 where its caller r
 def _delta_launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores, entries, own,
                     turns, *,
                     key_width: int, held: int, delta: bool, state_read: tuple[str, int], training: bool,
-                    leaves: bool, lane: int, independent: bool, wide: bool):
+                    leaves: bool, lane: int, independent: bool, wide: bool, staged: bool):
     """The chunked rule's launches as its dispatch makes them on a shard (`rime_delta.local_rule`): the
     forward's, and the backward's where it trains."""
     def ruled(query, key, value, g, beta, state, reads, entries, own):
         return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, firsts, loads, stores,
                                      entries, own, turns, scale=key_width ** -0.5, held=held, delta=delta,
                                      readout=state_read, leaves=leaves, lane=lane, wide=wide,
-                                     independent=independent)
+                                     independent=independent, staged=staged)
 
     operands = (query, key, value, g, beta, state, reads, entries, own)
     if not training:
@@ -888,7 +896,7 @@ def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tu
                   slots: tuple[int, int, int, bool] | None, delta: bool, turns: int = 0,
                   state_read: tuple[str, int] = ('after', 1), own: bool = False,
                   leaves: bool = False, lane: int = 0, independent: bool = False,
-                  wide: bool = False) -> _rime_composites.Launch:
+                  wide: bool = False, staged: bool = False) -> _rime_composites.Launch:
     """The chunked rule's launches of a shard's call as Rime's planner is asked of them (`_delta_launches`):
     its queries and keys of `heads`' key heads, its values of their value heads and widths, over `tokens`,
     a decay a head's or a key's each (`per_key`, None for none), a forked call's table of memories its
@@ -915,7 +923,7 @@ def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tu
     return _rime_composites.launch(
         _delta_launches, keys, keys, values, g, scalars, state, starts, keys if reads else None, forks, forks,
         forks, entries, weights, frames, key_width=key_width, held=held, delta=delta, state_read=state_read,
-        training=training, leaves=leaves, lane=lane, independent=independent, wide=wide)
+        training=training, leaves=leaves, lane=lane, independent=independent, wide=wide, staged=staged)
 
 
 def _rime_delta_declined(case: PortCase, sm: str) -> str | None:
@@ -927,7 +935,8 @@ def _rime_delta_declined(case: PortCase, sm: str) -> str | None:
                          reads=case.delta and case.erase in ('read', 'untied'),
                          training=case.product == 'training', slots=case.slots, delta=case.delta,
                          turns=case.turns, state_read=case.state_read, own=case.own, wide=case.wide,
-                         leaves=case.leaves, lane=case.lane, independent=case.independent).declined(sm)
+                         leaves=case.leaves, lane=case.lane, independent=case.independent,
+                         staged=case.staged).declined(sm)
 
 
 RIME_DELTA = rime_kernel(RIME_SUPPORTS, _rime_delta_declined, "chunked delta rule")
@@ -955,19 +964,13 @@ calls on TPU, row 7940), else the plain-JAX mainloop (`xla_mainloop`), the forms
 update."""
 
 
-def port_kernel(*args, report: bool = True, **kwargs) -> str:
-    """The kernel `GATED_DELTA` gives a call (`port_case`'s), reported unless `not report`. A named kernel
-    insists on it except where the rule's kernels hand off the form to the portable math."""
-    case = port_case(*args, **kwargs)
-    return select(GATED_DELTA, case).kernel if report else selected(GATED_DELTA, case).name
-
-
 def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segments: int | None = None,
               wide: bool = False, product: str = 'forward', delta: bool = True, decayed: bool = True,
               forked: Forked | None = None, readout: bool = True, apart: int = 0, turns: int = 0,
               transition: bool = False, reads=None, erase: str = 'tied',
               chunk_size: int = recurrence.CHUNK_SIZE, varying: bool | None = None,
-              state_read: tuple[str, int] = ('after', 1), own: bool = False) -> PortCase:
+              state_read: tuple[str, int] = ('after', 1), own: bool = False,
+              staged: bool = False) -> PortCase:
     """The case `GATED_DELTA` reads of a call for `product` ('forward', 'training'), of form `delta` and
     `decayed`, its heads' shape a launch's shard's (`_shard_specs`) on the target (`generation`'s). Its
     operands its arrays or their shapes (`_shaped`), whose `varying` (the manual axes its values vary over)
@@ -995,7 +998,7 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
                     tokens=tuple(shard_value.shape[:2]), segments=segments, wide=wide, erase=erase,
                     slots=_slots_entered(forked, state), state_read=state_read, own=own,
                     leaves=forked is not None and forked.leaves, lane=0 if forked is None else forked.lane,
-                    independent=forked is not None and forked.independent)
+                    independent=forked is not None and forked.independent, staged=staged)
 
 
 def _documents_bound(starts, forked: Forked | None, max_segments: int | None, length: int) -> int | None:
@@ -1281,7 +1284,8 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
 
 def _ported_rule(kernel: str, query, key, value, g, beta, state, starts, firsts, *, decayed: bool,
                  max_segments, scale, wide: bool, decay_bound, erase: tuple, forked: Forked | None = None,
-                 delta: bool = True, state_read: tuple[str, int] = ('after', 1), own=None):
+                 delta: bool = True, state_read: tuple[str, int] = ('after', 1), own=None,
+                 staged: bool = False):
     """The delta rule on `kernel`, fla's port (`fla_rule`) or Rime's chunked launches (`rime_rule`, its decay
     none where the call `decayed` nothing), for a call the port's rule takes, its output fp32 where its caller
     reads it `wide`. A read or an untied erase's laid reader `c`
@@ -1297,12 +1301,13 @@ def _ported_rule(kernel: str, query, key, value, g, beta, state, starts, firsts,
                         scale=scale, wide=wide, firsts=firsts, decay_bound=decay_bound)
     reads = None if correction is None or erase_left is not None else -correction
     return rime_rule(query, key, value, g if decayed else None, beta, state, starts=starts, scale=scale,
-                     reads=reads, forked=forked, delta=delta, state_read=state_read, own=own, wide=wide)
+                     reads=reads, forked=forked, delta=delta, state_read=state_read, own=own, wide=wide,
+                     staged=staged)
 
 
 def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: float | None = None, reads=None,
               forked: Forked | None = None, delta: bool = True, state_read: tuple[str, int] = ('after', 1),
-              own=None, wide: bool = False):
+              own=None, wide: bool = False, staged: bool = False):
     """Rime's chunked delta rule (`rime_delta.local_rule`) for a call the port's rule takes (`fla_rule`'s
     operands; `g` None where the rule decays nothing; `reads` `[B, T, Hk, Dk]` the reads its keys' writes
     correct along, an erase along a read's, None where they read the keys), on each shard (`manual_map`): rows
@@ -1336,7 +1341,7 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: flo
              weights, table)
     absent = tuple(at for at, x in enumerate(operands) if x is None)
     local = functools.partial(_without, functools.partial(
-        rime_delta.local_rule, scale=scale, delta=delta, readout=state_read, wide=wide,
+        rime_delta.local_rule, scale=scale, delta=delta, readout=state_read, wide=wide, staged=staged,
         **({} if forked is None else {'held': forked.held, 'leaves': forked.leaves,
                                      'lane': forked.lane, 'independent': forked.independent})),
         absent)
@@ -1528,9 +1533,11 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
     narrow = jnp.dtype(dtype) == operand and (hooks.output is None or jnp.dtype(hooks.output.read_in or work)
                                                == operand)
 
+    wide_read = not narrow or hooks.skip
+
     def product_kernel(product: str) -> str:
         return scan_kernel(query, key, value, g, beta, state, starts, chunk_size=chunk_size,
-                           max_segments=max_segments, product=product, wide=not narrow, forked=forked)
+                           max_segments=max_segments, product=product, wide=wide_read, forked=forked)
 
     def run(kernel, query, key, value, g, beta, rate, skip, state, starts, firsts, *walked):
         del firsts  # Each kernel reads a packed row's documents at their starts.
@@ -1539,10 +1546,12 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
         if kernel == 'rime':
             # The linear rule on Rime's launches, its write gate the step, the skip added after in `work` to
             # its output, fp32 where the caller reads it wide.
-            out, final = rime_rule(query, key, value, g, beta, state, starts=starts, scale=1.0,
-                                   forked=documents, delta=False, wide=not narrow)
-            return recurrence.skipped(hooks, out, value.astype(work), {'skip': skip}, work).astype(
-                output_dtype), final
+            staged = _step_scan(key.shape[-1], value.shape[-1])
+            values, tokens = _read_once(value, work)
+            out, final = rime_rule(query, key, values if staged else tokens, g, beta, state, starts=starts,
+                                   scale=1.0, forked=documents, delta=False, wide=wide_read,
+                                   staged=staged)
+            return recurrence.skipped(hooks, out, values, {'skip': skip}, work).astype(output_dtype), final
         if kernel in ('pallas', 'tpu'):
             x, B, C = (jnp.asarray(t, operand) for t in (value, key, query))
             head_dim, state_size = x.shape[-1], B.shape[-1]
@@ -1665,9 +1674,7 @@ def fast_rounding(dtype) -> bool:
     (JAX's default precision for an fp32 product, and fla's) where the run's declaration lets a route round
     them (`dew.nn.precision.rounds_products`: its fast forms at no more than the default precision; a run at
     'highest' keeps an fp32 product whole)."""
-    if jnp.dtype(dtype).itemsize == 2:
-        return generation.numerics().forms == 'fast'
-    return rounds_products()
+    return generation.numerics().forms == 'fast' and upstream_precision(dtype)
 
 
 def simple_gla(hooks: recurrence.Hooks) -> bool:
@@ -1686,7 +1693,7 @@ def rwkv6(hooks: recurrence.Hooks) -> bool:
 
 
 def chunk_rounding(delta: bool, dtype, *, released: bool = False) -> bool:
-    """Whether a call of `dtype` on the delta rule's route (`chunk`, `port_kernel`) takes the run's fast
+    """Whether a call of `dtype` on the delta rule's route (`chunk`, `GATED_DELTA`) takes the run's fast
     forms' numbers (`fast_rounding`): a form whose upstream release is its bar (docs/design/testing.md) at
     that release's rounding, the delta rule's, fla's (TF32 products in an fp32 call), and fla's simple GLA
     without it (`released`, `simple_gla`): its states and scores bf16 at each product, its sums fp32 (fla
@@ -1724,6 +1731,13 @@ SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
 """Dew's port of mamba_ssm's SSD kernels (`mamba_ssd.ssd_scan`)."""
 
 
+def _step_scan(keys: int, values: int) -> bool:
+    """When a head's state is smaller than a chunk's score tile, keep that state in the
+    staged step. It avoids forming the larger product and rounding the decay's pullback
+    at each boundary before summing it into the head's rate."""
+    return keys * values < chunked.CHUNK ** 2
+
+
 def _rime_scan_declined(case: ScanCase, sm: str) -> str | None:
     """Why Rime's own planner declines the linear rule's launches of the rated scan's shard on `sm`
     (`_delta_launch`, the delta rule's alike): its decay a head's, its write gate the step, the forward's and
@@ -1731,7 +1745,7 @@ def _rime_scan_declined(case: ScanCase, sm: str) -> str | None:
     rows, tokens, key_width, heads = case.shard
     return _delta_launch(case.dtype, key_width, heads, (rows, tokens), case.segments, per_key=False,
                          reads=False, training=case.product == 'training', slots=case.slots,
-                         delta=False, wide=case.wide).declined(sm)
+                         delta=False, wide=case.wide, staged=_step_scan(key_width, heads[-1])).declined(sm)
 
 
 RIME_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (

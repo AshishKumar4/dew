@@ -242,12 +242,8 @@ def gated(due: jax.Array, finite: jax.Array | None = None) -> Iterator[None]:
     layer of a step with no loss scale that is not finite does; a layer the walk reached before is moved.
     Once a layer is held, every layer after it in walk order is, across the step's runs: a run that held one
     hands the run below a cotangent that is not finite (`_passed_down`), whose layers its gate then holds."""
-    tokens = _GATE.set(due), _FINITE.set(finite)
-    try:
+    with scoped(_GATE, due), scoped(_FINITE, finite):
         yield
-    finally:
-        _GATE.reset(tokens[0])
-        _FINITE.reset(tokens[1])
 
 
 PERIOD_NORMS = "layers_0"

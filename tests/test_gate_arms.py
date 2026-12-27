@@ -13,6 +13,26 @@ from reference_error import as_given, assert_as_exact
 from truths_ahead import compiled_truths
 
 
+def test_layout_parity_checks_the_key_from_the_first_step_even_when_later_steps_agree():
+    """A cold placement can start with the wrong key and converge to the right one on replay."""
+    from placement_parity import layouts_agree
+
+    def compare(cold_key):
+        keys = {"split": cold_key, "whole": jax.random.key(0)}
+
+        def step(placement, x):
+            key = keys[placement]
+            keys[placement] = jax.random.key(0)
+            return x * x, key
+
+        layouts_agree(step, lambda seed: (jnp.asarray([seed + 1.0], jnp.float32),),
+                      "first placement", "split", "whole")
+
+    compare(jax.random.key(0))
+    with pytest.raises(AssertionError):
+        compare(jax.random.key(1))
+
+
 def noised(scale: float, noise: str, own: float = 0.0):
     """An arm of `noised_draw`'s: the value plus `scale` times the draw's noise named `noise` ("mine",
     "theirs", "other"), and `own` times a noise of the arm's own, another at each call."""

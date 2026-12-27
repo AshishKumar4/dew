@@ -6,8 +6,6 @@ or an installed distribution's, which its version states. One statement, which a
 from __future__ import annotations
 
 import abc
-import contextlib
-import contextvars
 import csv
 import dataclasses
 import enum
@@ -67,61 +65,21 @@ def file_of(name: str) -> Path:
 def own_source(name: str | None) -> bool:
     """Whether the module `name` is a user's own code: loaded from a file no distribution versions and
     Dew's digest does not hold, or the script the process runs.
-    Read once a loaded module (`_OWN`), in the process's install (`environment`, which a block may set
-    apart, read afresh): a module loaded again is read again."""
+    Read once a loaded module (`_OWN`): a module loaded again is read again."""
     if name == "__main__":
         return vars(sys.modules[name]).get("__file__") is not None
     if name is None or name not in sys.modules:
         return False
     module = sys.modules[name]
-    given = _ENVIRONMENT.get()
-    held = _OWN.get(name) if given is None else None
+    held = _OWN.get(name)
     if held is not None and held[0] is module:
         return held[1]
     path = recorded(name)
-    placed = path is not None and within(path, installs())
+    placed = path is not None and within(path, installed())
     own = path is not None and not (placed and owners(name.partition(".")[0])) and (
         placed or not within(path, standard()))
-    if given is None:
-        _OWN[name] = (module, own)
+    _OWN[name] = (module, own)
     return own
-
-
-@dataclasses.dataclass(frozen=True)
-class Environment:
-    """An install: the directories distributions are installed into and the distributions each top-level
-    package belongs to (`installed`, `owners`, the process's)."""
-
-    directories: tuple[Path, ...]
-    packages: Mapping[str, Sequence[str]]
-
-
-_ENVIRONMENT: contextvars.ContextVar[Environment | None] = contextvars.ContextVar("environment", default=None)
-"""The install a block reads in place of the process's (`environment`), None outside one."""
-
-
-@contextlib.contextmanager
-def environment(installed: Environment):
-    """Within the block, `installed` is the install code is classified by (`own_source`, `installs`,
-    `owners`): a test's double of a distribution installed beside the process's."""
-    token = _ENVIRONMENT.set(installed)
-    try:
-        yield
-    finally:
-        _ENVIRONMENT.reset(token)
-
-
-def installs() -> tuple[Path, ...]:
-    """The install directories in effect (`environment`'s, else `installed`)."""
-    given = _ENVIRONMENT.get()
-    return installed() if given is None else given.directories
-
-
-def owners(package: str) -> tuple[str, ...]:
-    """The distributions the top-level package `package` belongs to in effect (`environment`'s, else the
-    installed ones, `_installed_owners`), none where it is no distribution's."""
-    given = _ENVIRONMENT.get()
-    return _installed_owners(package) if given is None else tuple(given.packages.get(package, ()))
 
 
 _OWN: dict[str, tuple[object, bool]] = {}
@@ -176,11 +134,11 @@ def _declarations() -> tuple[_Installed, ...]:
 
 
 @functools.cache
-def _installed_owners(package: str) -> tuple[str, ...]:
-    """The installed distributions the top-level package `package` belongs to, as
-    `importlib.metadata.packages_distributions` maps it, read for it alone (`_Installed.holds`). Mapping
-    every package parsed every distribution's file list, which a process's first statement of a function
-    paid (3.6 of a 4B step's first region's 9.7 s, row 15542)."""
+def owners(package: str) -> tuple[str, ...]:
+    """The installed distributions the top-level package `package` belongs to, none where it is no
+    distribution's, as `importlib.metadata.packages_distributions` maps it, read for it alone
+    (`_Installed.holds`). Mapping every package parsed every distribution's file list, which a process's
+    first statement of a function paid (3.6 of a 4B step's first region's 9.7 s, row 15542)."""
     return tuple(installed.name for installed in _declarations() if installed.holds(package))
 
 

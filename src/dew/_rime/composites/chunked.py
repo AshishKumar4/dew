@@ -302,6 +302,47 @@ def _slot(memories, slot):
     return jnp.where((slot > 0)[:, None, None, None], taken, 0.0)
 
 
+def enter_slot(state, stored, given, entries, some, load, document, frame):
+    """Load a fork's selected memory at a document boundary in its frame, then add its entry."""
+    memory = _turned(_slot(jnp.concatenate([given, stored], axis=1), load), frame)
+    if entries is not None:
+        memory = memory + _entry(_wide(entries), document)
+    return jnp.where((some & (load >= 0))[:, None, None, None], memory, state)
+
+
+def leave_slot(stored, after, some, store):
+    """Publish the final memory of each nonempty document that leaves a slot."""
+    rows = jnp.arange(stored.shape[0])
+    destination = jnp.where(some & (store > 0), store - 1, stored.shape[1])
+    # Each row addresses at most one slot. Its transpose can read that slot directly
+    # without saving a table-shaped overwrite mask for each chunk.
+    return stored.at[rows, destination].set(after, mode="drop", unique_indices=True)
+
+
+def walk_slots(advance, streams, initial, table, forks, given, entries, turns, held, leaves):
+    """Advance a fork's whole tokens one chunk at a time, in the same frames and slots as
+    the matrix walk. A chunk is recomputed from its entering state during the reverse."""
+    batch, length = streams[0].shape[:2]
+    at, valid, _ = _laid(table, length)
+    tokens = jax.tree.map(lambda x: _chunked(x, at, valid), streams)
+    loaded, saved, docs = _forks(forks, batch, table.shape[1])
+    rows = jax.tree.map(lambda x: x.swapaxes(0, 1), (tokens, valid[..., 0], loaded, saved, docs, turns))
+    read = jax.tree.leaves((rows, given, entries))
+    initial = varying_like(initial, *read)
+    stored = varying_like(jnp.zeros((batch, held, *initial.shape[1:]), initial.dtype), initial)
+
+    def step(carry, row):
+        memory, stored = carry
+        streams, some, load, store, document, frame = row
+        memory = enter_slot(memory, stored, given, entries, some, load, document, frame)
+        after, output = advance(memory, streams)
+        return (after, leave_slot(stored, after, some, store)), output
+
+    (final, stored), output = lax.scan(step, (initial, stored), rows)
+    tokens = _tokened(output.swapaxes(0, 1), at, valid, length, initial.dtype)
+    return tokens, stored if leaves else final
+
+
 def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bool = False,
               has_state_in: bool = False, has_state_out: bool = False, has_chunks: bool = False,
               slots_given: int = 0, slots_held: int = 0, slots_entries: int = 0, slots_turns: int = 0,
@@ -347,18 +388,13 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
         if given is None:
             state = jnp.where(starts[:, None, None, None], 0.0, state)
         else:
-            memory = _turned(_slot(jnp.concatenate([given, stored], axis=1), load), frame)
-            if entries is not None:
-                memory = memory + _entry(_wide(entries), document)
-            state = jnp.where((some & (load >= 0))[:, None, None, None], memory, state)
+            state = enter_slot(state, stored, given, entries, some, load, document, frame)
         corrected = uc_
         if w is not None:
             corrected = _wide((uc_ - jnp.einsum("bihd,bhdv->bihv", wc_, state)).astype(u.dtype))
         carried = _decayed(state, fall_, per_key) * whole_[:, None, None, None]
         after = carried + jnp.einsum("bihd,bihv->bhdv", kept_, corrected)
-        left = some & (store > 0)
-        rows = jnp.arange(batch)
-        stored = stored.at[rows, jnp.where(left, store - 1, slots_held)].set(after, mode="drop")
+        stored = leave_slot(stored, after, some, store)
         some = some[:, None, None, None]
         return (jnp.where(some, after, state), stored), (jnp.where(some, state, 0.0), corrected)
 
@@ -546,9 +582,10 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
         else:
             entered = some & (load >= 0)
             slot = jnp.where(entered & (load > 0), load - 1, slots)
-            dslots = dslots.at[rows, slot].add(_turned(before, frame, transpose=True), mode="drop")
+            dslots = dslots.at[rows, slot].add(_turned(before, frame, transpose=True), mode="drop",
+                                                unique_indices=True)
             added = jnp.where(entered & (document >= 0), document, slots_entries)
-            dentries = dentries.at[rows, added].set(before, mode="drop")
+            dentries = dentries.at[rows, added].set(before, mode="drop", unique_indices=True)
             before = jnp.where(entered[:, None, None, None], 0.0, before)
         some = some[:, None, None, None]
         return (jnp.where(some, before, dh), dslots, dentries), (jnp.where(some, dh, 0.0), dcorrected)
