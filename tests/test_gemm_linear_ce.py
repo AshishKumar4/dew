@@ -127,18 +127,28 @@ def test_linear_cross_entropy_compiles_on_rimes_launches(gpu: str, with_bias: bo
 @pytest.mark.parametrize("axes", [(("data", 2),), (("data", 2), ("tensor", 2))],
                          ids=["rows", "rows and tensor"])
 def test_a_meshs_fused_loss_runs_each_devices_rows_and_refuses_a_head_split_otherwise(axes):
-    """A head's fused loss on a compile-only sm100 mesh (row 20042): where every automatic axis splits its
-    rows, Rime's launches run on each device's rows (`linear_ce._head_plan`), the head whole on each;
-    where an axis splits none (a tensor axis, splitting the head's vocabulary or contraction, its logits
-    partial on each device), its selector refuses Rime under `sharding` and the chunked XLA program runs
-    it, no Rime composite left to the partitioner."""
+    """A head's fused loss on a compile-only sm100 mesh (rows 20042, 20044): over `(data,)` Rime's launches
+    run on each device's rows beside the whole head; over `(data, tensor)` `chunked`'s shard map splits the
+    vocabulary across `tensor` (`_vocabulary_split`) and runs Rime's launches on each shard, while a direct
+    `fused_linear_ce` call outside a shard map still refuses Rime under `sharding` (`_head_plan` None), no
+    Rime composite left to the partitioner."""
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
     t = jax.ShapeDtypeStruct((256,), jnp.int32)
     rows = PartitionSpec("data")
     with generation.routes() as routes:
         lowered = lowered_for(_bf16_loss, (x, w, t), "sm100", Expected(axes, (rows, None, rows), frozenset()))
-    _assert_each_devices_rows_or_refused(routes, lowered, rows=128 if len(axes) == 1 else None)
+    _assert_each_devices_rows_or_refused(routes, lowered, rows=128,
+                                         head=(512, 256) if len(axes) == 1 else (256, 256))
+    if len(axes) > 1:
+        def direct(a, weight, targets):
+            return linear_ce.fused_linear_ce(a, weight, targets, precision=linear_ce.BF16_HEAD,
+                                             form=linear_ce.HeadForm())
+
+        with generation.routes() as direct_routes:
+            direct_lowered = lowered_for(direct, (x, w, t), "sm100",
+                                         Expected(axes, (rows, None, rows), frozenset()))
+        _assert_each_devices_rows_or_refused(direct_routes, direct_lowered, rows=None)
 
 
 def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
@@ -187,12 +197,11 @@ def test_an_explicit_meshs_loss_runs_rimes_launches_beside_the_whole_head(split)
 
 
 @pytest.mark.parametrize("tile", [(64, 512), None], ids=["tiled", "whole"])
-def test_a_vocabulary_split_heads_fused_loss_is_refused_and_refuses_its_pin(tile):
-    """A bf16 head whose vocabulary a two-device FSDP mesh splits, its loss and gradient taken on each
-    device's columns of the rows (`chunked._vocabulary_split`; rows 20110, 20126), tiled or whole (the LM
-    objective's default head, whose gradient's forward stores its logits, `chunked._whole_head_terms`): its
-    fused loss is refused under `sharding`, the shards' chunked XLA program running it with no Rime launch,
-    and a `linear_ce='rime'` pin refuses it (Rime's fused loss merging the shards' terms is row 20044)."""
+def test_a_vocabulary_split_heads_fused_loss_and_gradients_take_rimes_launches(tile):
+    """A bf16 head whose vocabulary a two-device FSDP mesh splits (`chunked._vocabulary_split`, row 20044),
+    tiled or whole: each device runs Rime's fused `linear_ce` + `linear_ce_merge` on its own vocabulary shard
+    (plus `head_tile_gradients` GEMMs on the tiled backward) and merges `(peak, mass, rest)` across devices;
+    both `linear_ce='rime'` pinning and executed forward/backward outputs match XLA and float64 reference."""
     from jax.sharding import NamedSharding
 
     from dew.training import MeshSpec
@@ -206,11 +215,45 @@ def test_a_vocabulary_split_heads_fused_loss_is_refused_and_refuses_its_pin(tile
     traced = jax.jit(jax.grad(summed, (0, 1))).trace
     with generation.assumed("sm100"), jax.set_mesh(mesh), generation.routes() as routes:
         lowered = traced(*given).lower(lowering_platforms=("cuda",))
-    _assert_each_devices_rows_or_refused(routes, lowered, rows=None)
-    with (generation.assumed("sm100"), jax.set_mesh(mesh), generation.chosen(linear_ce="rime"),
-          pytest.raises(selection.KernelRefused) as refused):
-        traced(*given)
-    assert refused.value.first.code == "sharding", refused.value
+    _assert_each_devices_rows_or_refused(routes, lowered, rows=128, head=(2048, 256))
+    with generation.assumed("sm100"), jax.set_mesh(mesh), generation.chosen(linear_ce="rime"):
+        pinned = traced(*given).lower(lowering_platforms=("cuda",))
+    expected_calls = LAUNCHES | ({"gemm"} if tile is not None else set())
+    assert {call.name.split("__")[0] for call in kernel_calls(pinned)} >= expected_calls, kernel_calls(pinned)
+
+    # Execute on a 2-device CPU FSDP mesh and check forward loss, log Z, predictions, and gradients
+    # (including column bias on the tiled path) against the chunked XLA path.
+    cpu_mesh = MeshSpec(fsdp=2).build(jax.devices("cpu")[:2])
+    cpu_split = NamedSharding(cpu_mesh, PartitionSpec("fsdp"))
+    rng = np.random.default_rng(20044)
+    x = jax.device_put(jnp.asarray(rng.integers(-4, 5, (2, 16, 64)) / 8, jnp.bfloat16), cpu_split)
+    w = jax.device_put(jnp.asarray(rng.integers(-4, 5, (256, 64)) / 8, jnp.bfloat16), cpu_split)
+    b = (jax.device_put(jnp.asarray(rng.standard_normal((256,)) / 4, jnp.float32), cpu_split)
+         if tile is not None else None)
+    t = jax.device_put(jnp.asarray(rng.integers(0, 256, (2, 16)), jnp.int32), cpu_split)
+
+    def run(mode: str):
+        def loss_fn(a, wt, bias):
+            losses, pred, log_z = chunked.chunked_cross_entropy(
+                a, OutputTable(wt, bias=bias, vocab_major=True, precision=chunked.BF16), t,
+                chunks=2, tile=(16, 64) if tile is not None else None, predict=True)
+            return jnp.sum(losses), (losses, pred, log_z)
+
+        with generation.assumed("sm100"), jax.set_mesh(cpu_mesh), generation.chosen(linear_ce=mode):
+            return jax.jit(jax.value_and_grad(loss_fn, (0, 1, 2) if b is not None else (0, 1),
+                                              has_aux=True))(x, w, b)
+
+    (_, (got_l, got_p, got_z)), got_g = run("rime")
+    (_, (want_l, want_p, want_z)), want_g = run("xla")
+    assert_rows_near(np.asarray(got_l, np.float64), np.asarray(want_l, np.float64),
+                     f"vocab-split {tile} loss", scaled=1e-4)
+    assert_rows_near(np.asarray(got_z, np.float64), np.asarray(want_z, np.float64),
+                     f"vocab-split {tile} log_z", scaled=1e-4)
+    assert np.array_equal(np.asarray(got_p), np.asarray(want_p)), (got_p, want_p)
+    for idx, (g_r, g_x) in enumerate(zip(got_g, want_g, strict=True)):
+        a_r, a_x = np.asarray(g_r, np.float64), np.asarray(g_x, np.float64)
+        assert_rows_near(a_r.reshape(-1, a_r.shape[-1]), a_x.reshape(-1, a_x.shape[-1]),
+                         f"vocab-split {tile} grad[{idx}]", scaled=1e-3)
 
 
 def _bf16_loss(a, weight, targets, *, tile=(256, 256)):
