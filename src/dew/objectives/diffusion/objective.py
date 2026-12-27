@@ -173,7 +173,7 @@ def sampling_grid(process: Process, steps: int, grid: SourceGrid | None = None) 
         return (process, process.times(steps)) if grid is None else grid(steps)
 
 
-def check_solver(process, solver, steps: int, grid: SourceGrid | None = None) -> None:
+def check_solver(process: Process, solver: Solver, steps: int, grid: SourceGrid | None = None) -> None:
     """Trace a solver's start and step together. A stateless solver needs only the shape of the process's
     grid. A pipeline supplies its own process, and a multistep solver can read actual noise levels to solve
     its coefficients, so keep those grids on the host (`sampling_grid`)."""
@@ -186,8 +186,9 @@ def check_solver(process, solver, steps: int, grid: SourceGrid | None = None) ->
         else:
             sampled, times = sampling_grid(process, steps, grid)
         state = solver.init(x, times, sampled, key=key)
-        if times.shape[0] >= 2:
-            solver.step(x, times[:1], times[1:2], x, x, state, key, sampled, lambda x_t, t_: (x_t, x_t))
+        if times.shape[0] < 2:
+            return state
+        return solver.step(x, times[:1], times[1:2], x, x, state, key, sampled, lambda x_t, t_: (x_t, x_t))
 
     jax.eval_shape(check, jax.ShapeDtypeStruct((1, 1), jnp.float32), jax.ShapeDtypeStruct((2,), jnp.uint32))
 
