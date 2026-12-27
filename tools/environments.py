@@ -125,10 +125,10 @@ def last_asked(lock: Path, folder: Path) -> float:
 
 
 def evict(environments: Iterable[tuple[Path, Path]], free: int = 0) -> None:
-    """Of `environments`, each its lock file and its folder, those nothing asked for in `UNUSED_SECONDS` deleted,
-    and, where less than `free` bytes are then free on their disk, the one least recently asked for, but none
-    asked for in `ASKED_SECONDS`. One a call, so that whoever keeps several caches on a disk takes from each in
-    turn."""
+    """Of `environments`, each its lock file and its folder, those nothing asked for in `UNUSED_SECONDS`
+    deleted, and, where less than `free` bytes are then free on their disk, the one least recently asked for,
+    but none asked for in `ASKED_SECONDS`. One a call, so that whoever keeps several caches on a disk takes
+    from each in turn."""
     there = sorted((each for each in environments if each[1].exists()), key=lambda each: last_asked(*each))
     left = [each for each in there if not dropped(*each, UNUSED_SECONDS)]
     if left and shutil.disk_usage(left[0][1].parent).free < free:
@@ -136,8 +136,9 @@ def evict(environments: Iterable[tuple[Path, Path]], free: int = 0) -> None:
 
 
 def dropped(lock: Path, folder: Path, seconds: float) -> bool:
-    """Whether the environment `folder` was deleted, as it is if nothing asked for it in `seconds`. One being built
-    or run in is left, its `lock` or its `.used` file held, as is one made read-only, which its owner removes."""
+    """Whether the environment `folder` was deleted, as it is if nothing asked for it in `seconds`. One being
+    built or run in is left, its `lock` or its `.used` file held, as is one made read-only, which its owner
+    removes."""
     with contextlib.ExitStack() as held:
         for path in lock, folder.with_name(f"{folder.name}.used"):
             if path.exists():
