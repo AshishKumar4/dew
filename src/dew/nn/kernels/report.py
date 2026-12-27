@@ -336,8 +336,8 @@ def _blocked(name: str, asked: Mapping[str, int]) -> Binary:
     a block what `asked` states of each resource (`compiling.resources_asked`, `certified`): refused for the
     first (`Binary.blocked`), its shared bytes its `shared` where stated."""
     kernel, launch, index = kernel_of(name)
-    return Binary(kernel, launch, registers=0, frame=0, kind="triton", shared=asked.get("SHARED_MEMORY_BYTES"),
-                  index=index, blocked=BlockNeed(*next(iter(asked.items()))))
+    return Binary(kernel, launch, registers=0, frame=0, kind="triton", index=index,
+                  shared=asked.get("SHARED_MEMORY_BYTES"), blocked=BlockNeed(*next(iter(asked.items()))))
 
 
 def _traced_for(device) -> bool:
