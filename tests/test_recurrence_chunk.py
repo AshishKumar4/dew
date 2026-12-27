@@ -568,6 +568,27 @@ def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_refer
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, UNTIED))))
 
 
+@pytest.mark.parametrize("hooks", [TURNED, FORMED[4]], ids=["turned", "rated"])
+def test_a_forked_linear_pullback_keeps_the_selected_state_instead_of_every_slot(hooks):
+    """All documents enter the same slots in both calls. Unused table capacity must not grow
+    the tape by a copy of those slots per chunk."""
+    from jax._src.ad_checkpoint import saved_residuals
+
+    operands, _ = narrowed_draw(hooks, 0, value_width=16)
+    fork = entering_documents(operands, by_firsts=True)
+
+    def held_bytes(slots):
+        def run(query, beta):
+            given = dataclasses.replace(fork, query=query, beta=beta, held=slots)
+            return chunk_on("rime", hooks, given)
+
+        with generation.assumed("sm90"):
+            saved = saved_residuals(run, fork.query, fork.beta)
+        return sum(aval.size * aval.dtype.itemsize for aval, _ in saved)
+
+    assert held_bytes(2 * HELD) == held_bytes(HELD)
+
+
 @pytest.mark.parametrize("rated", [False, True])
 def test_a_float64_scan_keeps_the_low_bits_of_its_writes_on_a_gpu(rated):
     """The step and its cotangent carry bits a float32 state cannot represent."""
