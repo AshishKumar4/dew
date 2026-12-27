@@ -911,8 +911,11 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     assert selection.errors == ["tests/test_broken.py"]
     assert list(selection.skipped_imports) == ["tests/test_missing.py"]
     assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
-    assert selection.gpu == {"tests/test_marked.py": {
-        "any": True, "sm80x2": False, "sm90x2": False, "sm100x2": False, "sm90x4": False}}
+    prepared = {"test_mixed[1]", "test_mixed[2]", "test_every", "test_native"}
+    assert {file: {gpu: set(nodes) for gpu, nodes in needs.items()}
+            for file, needs in selection.gpu.items()} == {"tests/test_marked.py": {
+                "any": {f"tests/test_marked.py::{test}" for test in prepared},
+                "sm80x2": set(), "sm90x2": set(), "sm100x2": set(), "sm90x4": set()}}
     for gpu, ran in (("any", 4), ("sm80x2", 2), ("sm100x2", 1), ("sm90x4", 1)):
         done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pins", f"--tier-gpu={gpu}",
                                "tests/test_marked.py"], capture_output=True, text=True, check=False,
