@@ -95,13 +95,13 @@ PACKED_ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
 
 
 def _w4a16_qwen3(directory: Path, attention: bool = False, untied: float | None = None,
-                 activations: bool = False, *, experts: int = 0) -> Path:
+                 activations: bool = False, *, experts: int = 0, width: int = 256, heads: int = 4) -> Path:
     """Qwen3 with packed MLP weights, optionally packed attention and head.
     When activations are quantized, store a separate scale for every linear input."""
     import ml_dtypes
     from safetensors.numpy import save_file
 
-    width, inner, heads, kv, head = 256, 256, 4, 2, 64
+    inner, kv, head = 256, 2, 64
     rng = np.random.default_rng(0x11674 if experts else 0x8550)
     bf16 = ml_dtypes.bfloat16
 
@@ -272,6 +272,25 @@ def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_dec
         parts = (stem, stem + "_scale", stem + "_scale_2")
         assert_same_stored_tensors({part: np.asarray(exported[part]) for part in parts},
                                    {part: stored[part] for part in parts})
+
+
+def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions(tmp_path):
+    """The teacher's embedding, query width and MLP width differ.
+    Its checkpoint predates packed descriptors and exposes only the student at inference.
+    """
+    import orbax.checkpoint as ocp
+
+    from dew.checkpoints._packed import _stored, typed_tree
+    from dew.quantization import decoded_packed
+
+    source = _w4a16_qwen3(tmp_path / "teacher", attention=True, untied=0.01, width=160, heads=6)
+    teacher = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
+    nested = {"teacher": teacher.variables}
+    tree = ocp.tree.serialize_tree(_stored(nested))
+    for root, supplied in (((), tree), (("variables", "teacher"), tree["teacher"])):
+        read = typed_tree(supplied, {}, root=root)
+        decoded = decoded_packed(read if root else read["teacher"])
+        jax.tree.map(np.testing.assert_array_equal, decoded["params"], decoded_packed(teacher.variables)["params"])
 
 
 def _decoded_truth(model, dense):

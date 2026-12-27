@@ -221,6 +221,17 @@ def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
     declaration = LMObjective(packed.model, seq_len=8, variables=packed.variables).inference_record()
     recovered = typed_tree(tree, {"artifact": declaration})
     assert jax.tree.structure(recovered) == jax.tree.structure(packed.variables)
+    # A distillation's inference artifact describes only the student.
+    # The teacher's projections at the same paths have different widths.
+    from dew.objectives import DistillationObjective
+
+    student_config = {key: value for key, value in PACKED_CONFIG.items() if key != "quantization_config"}
+    student = LMObjective(translate_config(student_config).value, seq_len=8)
+    teacher = LMObjective(packed.model, seq_len=8, variables=packed.variables)
+    run = DistillationObjective(student, teacher)
+    nested = typed_tree({"variables": {"teacher": tree}}, {"artifact": run.inference_record(),
+                                                            "training": run.training_record()})
+    assert jax.tree.structure(nested["variables"]["teacher"]) == jax.tree.structure(packed.variables)
     for path, bank in banks.items():
         np.testing.assert_array_equal(np.asarray(packed_values(bank), np.float32).view(np.uint32),
                                       np.asarray(held[path], np.float32).view(np.uint32), err_msg=path)
