@@ -249,16 +249,16 @@ def _routing(form: RouterForm, counted: bool, logits: jax.Array, *bias: jax.Arra
     return weights, indices, scores, counts
 
 
-def _launched(form: RouterForm, counted: bool, logits: jax.Array, *bias: jax.Array) -> tuple[jax.Array, ...]:
-    """`rime.router`'s launch by `form` over `[T, E]` logits and its bias where it has one."""
-    accurate = generation.numerics().forms == "accurate"
-    return _rime_composites.router(logits, *bias, meaning=functools.partial(_routing, form, counted),
-                                   emit_counts=counted, accurate=accurate, **form.attrs())
-
-
 @functools.cache
 def _differentiated(form: RouterForm, counted: bool = False):
-    """`rime.router` by `form` over `[T, E]` logits (and its bias) with the router's own tangent."""
+    """Share one decomposition per router form across admission, dispatch and work estimation."""
+    decomposition = functools.partial(_routing, form, counted)
+
+    def launched(logits, *bias):
+        accurate = generation.numerics().forms == "accurate"
+        return _rime_composites.router(logits, *bias, meaning=decomposition,
+                                       emit_counts=counted, accurate=accurate, **form.attrs())
+
     def meaning(logits, *bias, value):
         # The kernel's own choices read again: the scores and the chosen weights the router's own
         # arithmetic's at them (`RouterForm.weighed`), its derivatives every softmax's and logistic's of
@@ -269,4 +269,4 @@ def _differentiated(form: RouterForm, counted: bool = False):
         return (chosen.astype(weights.dtype), indices, scored.astype(scores.dtype), *counts)
 
     return bind(Statement("test_the_fused_router_holds_every_order", meaning=meaning, reads_value=True),
-                Realization(functools.partial(_launched, form, counted), kind=KernelGlue()))
+                Realization(launched, kind=KernelGlue()))
