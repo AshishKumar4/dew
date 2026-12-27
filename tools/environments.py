@@ -148,6 +148,8 @@ def dropped(lock: Path, folder: Path, seconds: float) -> bool:
                     fcntl.flock(held.enter_context(opened), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     return False
+        if not folder.exists():  # Another evictor's, since this one listed it.
+            return False
         unused = time.time() - last_asked(lock, folder)
         if unused <= seconds or sealed(folder):
             return False
