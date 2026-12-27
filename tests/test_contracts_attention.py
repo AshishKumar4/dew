@@ -454,6 +454,41 @@ def _composites(program, *, include_decode=False) -> list[dict]:
     return launches
 
 
+def test_one_visible_key_can_still_have_a_score_gradient():
+    """Only a single-key softmax differentiated through its output alone has a constant weight."""
+    from dew.nn import attention_rime
+
+    shape = (1, 2, 1, 64)
+    q = jnp.zeros(shape, jnp.bfloat16)
+    k = jnp.ones_like(q)
+    v = k.at[:, 1].set(3)
+    window = attention_masks.spans(2, 2, 1, causal=True, sliding_window=1)
+
+    def gradients(mode):
+        def loss(q, k, v):
+            out, lse = attention_rime.attend(
+                q, k, v, window, scale=1.0, rounded=True,
+                sinks=jnp.zeros((1,), jnp.float32) if mode == "sink" else None,
+                fill=0.0 if mode == "fill" else None)
+            if mode == "lse":
+                return lse.sum()
+            value = out[..., 0].sum()
+            return value + lse.sum() if mode == "both" else value
+
+        reverse = jax.grad(loss, argnums=(0, 1, 2))
+        launches = _composites(jax.make_jaxpr(reverse)(q, k, v))
+        backward, = (call for call in launches if call["direction"] == "backward")
+        assert backward.get("output_only", False) == (mode == "output"), (mode, backward)
+        dq, _, dv = jax.jit(reverse)(q, k, v)
+        return np.asarray(dq, np.float32), np.asarray(dv, np.float32)
+
+    for mode, score, value in (("output", [0, 0], 1), ("lse", [1, 1], 0), ("both", [1, 1], 1),
+                               ("sink", [0.25, 0.75], 0.5), ("fill", [-0.5, 0.5], 1)):
+        dq, dv = gradients(mode)
+        np.testing.assert_array_equal(dq, np.broadcast_to(np.asarray(score)[None, :, None, None], shape))
+        np.testing.assert_array_equal(dv[..., 0], value)
+
+
 def test_a_call_on_rimes_launch_in_a_run_of_accurate_forms_states_them_forward_and_back():
     """A static causal window stays in every phase of accurate attention."""
     from dew.nn.numerics import Numerics

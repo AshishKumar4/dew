@@ -765,7 +765,7 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
                     query_scales: bool = False, key_scales: bool = False, rounds: float | None = None,
                     gate: str | None = None, output_scale: float | None = None, keeps_ungated: bool = False,
                     keeps_prologued: bool = False, deterministic: bool = False, uses_pdl: bool = False,
-                    delta_form: str | None = None, precision: str = "default",
+                    delta_form: str | None = None, precision: str = "default", output_only: bool = False,
                     **prologue: AttrInput) -> tuple[jax.Array, ...]:
     """`rime.attention`'s own arithmetic over its operands as its attributes order them, in XLA: what a host
     lowering no Rime composite runs, and the meaning a Rime launch holds to. A forward returns its output, its
@@ -777,7 +777,8 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
     query prologue's operands follow every other input, as a backward's rotary angles do (the bias
     gradients' storage after them); a backward and a delta take the prologued queries and keys in their
     places. Its products at the launch's `precision` (`_at_its_precision`)."""
-    del accurate, uses_pdl, runs, precision
+    # The portable delta uses the same score products as the backward, including single-key rows.
+    del accurate, uses_pdl, runs, precision, output_only
     forward = direction in ("forward", "fwd")
     in_key = values == "key"
     q, k = operands[0], operands[1]
@@ -1123,6 +1124,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
                                bias: Bias | None = None, fill: float | None = None,
                                dropout: Dropping | None = None, value_dim: int | None = None,
                                heads: int = 1, dq_only: bool = False, accurate: bool = False,
+                               output_only: bool = False,
                                rotary: Rotary | None = None, deterministic: bool = False,
                                precision: str = "default", uses_pdl: bool = False, reads: int | None = None,
                                reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
@@ -1134,7 +1136,9 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
     prologued queries and keys, whose gradients `rotary` rotates back to before their rotations, and a gated
     call's `dout` the delta's `dO_eff`. A `deterministic` call, or one rotating its queries' gradient back,
     writes that gradient whole in a pass of its own (Rime's two passes); any other sums it into a zero
-    operand (`_dq_summed`). `reads` and `reached` as `attention_surface`'s."""
+    operand (`_dq_summed`). `output_only` certifies that only the output contributes a cotangent
+    and all softmax mass comes from these keys, without sinks, prior state or a mask fill. Then
+    a row with a single visible key has exactly zero score derivative."""
     terms = () if bias is None else bias.terms
     turned = rotary is not None and rotary.query_angles is not None
     summed = _dq_summed(deterministic, turned)
@@ -1144,7 +1148,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
            *(jnp.zeros(term.shape, jnp.float32) for term in terms)]
     return tuple(_emit_working(
         "rime.attention", _surface_decomp, _SurfaceWork(reads, reached), *ops, direction="backward",
-        grads="dq" if dq_only else None,
+        grads="dq" if dq_only else None, output_only=True if output_only else None,
         bias_grads=True if bias is not None else None, deterministic=True if deterministic else None,
         **({} if rotary is None else rotary.attributes()),
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,

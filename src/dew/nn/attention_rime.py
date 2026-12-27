@@ -273,7 +273,7 @@ def _route(statics: Statics) -> Callable:
 
     return bind(Statement("test_a_fused_attention_kernel_holds_every_order", meaning=value_of),
                 Realization(value_of, launch=True, forward=forward, pulled=pulled, primal=value_of,
-                            nested=False))
+                            nested=False, zero_cotangents=True))
 
 
 def _aligned(gradient, operand) -> list:
@@ -295,6 +295,11 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
     query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals
     dout, dlse = cotangents
+    # Only this full attention call knows whether the normalizer has another contributor.
+    # An unused LSE has a symbolic zero. A supplied cotangent can be nonzero even at one key.
+    output_only = dlse is None and sinks is None and statics.fill is None
+    if dout is None:
+        dout = zero_cotangent(ungated)
     # A caller that rounds the output already hands back a cotangent of that dtype.
     # The gated delta and backward consume the same effective cotangent. Keep the
     # gate pullback wide under accurate arithmetic and for unrounded callers.
@@ -311,11 +316,12 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     # is its keys' weights' (the products form), as a dropping call's is.
     delta, *through = composites.attention_surface_delta(
         prologued, keys, value, dout, ungated, lse2, tail,
-        dlse=dlse.astype(jnp.float32) / jnp.float32(LOG2E), gate=gated, products=sinks is not None, **given)
+        dlse=None if dlse is None else dlse.astype(jnp.float32) / jnp.float32(LOG2E),
+        gate=gated, products=sinks is not None, **given)
     effective, dgate = through if gated is not None else (dout, None)
     rotary = parts.rotary(statics)
     found = composites.attention_surface_backward(prologued, keys, value, effective, lse2, tail, delta,
-                                                  rotary=rotary, **given)
+                                                  rotary=rotary, output_only=output_only, **given)
     dq, dnorm = _query_pulled(statics, parts, query, norm, found[0], rotary)
     dk = found[1].astype(keys.dtype)
     dv = None if value is None else found[2].astype(value.dtype)
