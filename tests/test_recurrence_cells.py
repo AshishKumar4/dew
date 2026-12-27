@@ -254,12 +254,13 @@ def test_the_benchmark_runs_the_layer_port_from_host_operands(name, choice, kern
         if shape.kind == "kda":
             # Kimi's lower bound avoids a mask the size of all key decays,
             # in both the forward clamp and its transpose.
+            from jax.core import ShapedArray
+
             from dew.nn.programs import equations
 
-            decay = inputs[3]
             masks = [result.aval.shape for eqn in equations(program.jaxpr) for result in eqn.outvars
-                     if getattr(result.aval, "dtype", None) == jnp.bool_]
-            assert decay.shape not in masks
+                     if isinstance(result.aval, ShapedArray) and result.aval.dtype == jnp.bool_]
+            assert inputs[3].shape not in masks
     for found, supplied in ((outputs, cotangents), (grads, inputs)):
         assert [(x.shape, x.dtype) for x in found] == [(x.shape, x.dtype) for x in supplied]
 
