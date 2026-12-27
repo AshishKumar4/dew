@@ -40,13 +40,6 @@ def region_contract(
     return _rime_algebra.build_region_contract(region, roots=roots)
 
 
-def region_states(
-    region: Region, reductions: Sequence[_rime_algebra.Term]
-) -> list[tuple[list[int], str]]:
-    """Freezes `region`'s walked-reduction `TermState(slot, side)` contracts before derivation."""
-    return _rime_algebra.build_region_states(region, reductions)
-
-
 def schedule_name(schedule: object) -> str:
     """Native Rust `PriceSchedule` name for `schedule` (`"walk"` or `"fused"`)."""
     if isinstance(schedule, Walk):

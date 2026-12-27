@@ -23,7 +23,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, first_tokens
 from dew.nn.kernels.recurrence_algebra import prefix_difference, suffix_sums, sums_before
 from dew.nn.kernels.recurrence_forked import exit_cotangents
-from dew.nn.precision import at_least_fp32, compensated_add
+from dew.nn.precision import at_least_fp32, compensated_add, widened
 from dew.nn.scatter import gather_positions
 from dew.nn.sharding import placed_like, rows_like
 
@@ -44,12 +44,6 @@ def _wrapped(angle):
     return compensated_add(angle, (-turns * TWO_PI[0], -turns * TWO_PI[1]))
 
 
-def _wide(x) -> jax.Array:
-    """`x` in at least fp32, its own dtype where wider (a float64 truth's)."""
-    x = jnp.asarray(x)
-    return x.astype(at_least_fp32(x.dtype))
-
-
 def frames(turn, starts=None, *, plain: bool = False) -> tuple[jax.Array, ...]:
     """Each token's frame `[B, T, ..., A]`, its document's turns through it (`turn` `[B, T, ..., A]`; `starts`
     `[B, T]` each document's first token, where given), as a tuple of its parts. Where `plain`
@@ -58,8 +52,7 @@ def frames(turn, starts=None, *, plain: bool = False) -> tuple[jax.Array, ...]:
     (`scan.compensated` walked in chunks of `CHUNK`, its whole turns taken off at every sum, `_wrapped`)
     within pi of zero, which holds an angle to 2^-48 of pi, its whole turns' 2 pi each to 2^-48 of itself:
     past 2^20 tokens' turns, their drift below fp32's rounding of a turned key."""
-    turn = jnp.asarray(turn)
-    turn = turn.astype(at_least_fp32(turn.dtype))
+    turn = widened(turn)
     starts = jnp.zeros(turn.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
     if plain:
         return (_plain_frames(turn, starts),)
@@ -229,7 +222,7 @@ def _framed(query, key, state, entry, turn, starts, documents):
 def _turned_in(x, cos, sin, *, axis: int = -1):
     """`x` with its pairs along `axis` turned by `(cos, sin)` in at least fp32 and rounded back to its dtype:
     an operand in its frame as a launch reads it, or a cotangent in it turned back (`sin` negated)."""
-    return scan.rotated(_wide(x), cos, sin, axis=axis).astype(x.dtype)
+    return scan.rotated(widened(x), cos, sin, axis=axis).astype(x.dtype)
 
 
 def _in_frames(query, key, state, rotations):
@@ -449,7 +442,7 @@ def _frames_turn_gradient(framed, cotangents, entering, d_entering, starts, *, p
     cancelling to the launch's rounding of their gradients, as mamba_ssm's do; the crossing form sums no
     cancelling term (`turn_gradient`)."""
     def crossed(x, dx):
-        return _crossed(_wide(x)[..., :2 * pairs], _wide(dx)[..., :2 * pairs])
+        return _crossed(widened(x)[..., :2 * pairs], widened(dx)[..., :2 * pairs])
 
     queries, keys = (crossed(x, dx) for x, dx in zip(framed, cotangents, strict=True))
     each = queries + keys

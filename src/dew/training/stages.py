@@ -258,6 +258,13 @@ class StageLocal:
         return _walked(tree, self.sites, lambda site, where, node: site.view.stage_form(where, node, stack)
                        if self._stacks(site, where) else node)
 
+    def staged_held[Leaf](self, tree, stack: RowStack[Leaf]):
+        """`staged` for a held tree (`Objective.held_variables`), which a draw completes
+        (`Objective.complete_variables`): a collection holding some of a run's layers and not the others stays
+        on its layers, which the draw stacks with the rest."""
+        return _walked(tree, self.sites, lambda site, where, node: site.view.stage_form(where, node, stack)
+                       if self._stacks(site, where) and not site.view.splits(node) else node)
+
     def layered[Leaf](self, tree, cut: RowCut[Leaf] = _layer_rows):
         """`staged`'s inverse, `cut(path, leaf, shape)` giving a stacked leaf's rows
         (`StackView.layer_form`)."""

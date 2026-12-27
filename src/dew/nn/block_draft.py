@@ -49,7 +49,7 @@ from dew.nn.kv_cache import (
     unpaged,
 )
 from dew.nn.norms import RMSNorm
-from dew.nn.precision import at_least_fp32, capped_logits, float32_dot_general
+from dew.nn.precision import at_least_fp32, capped_logits, float32_dot_general, widened
 from dew.nn.rope import rotary_freqs, rotate
 
 CARRIED = 'taps'
@@ -161,7 +161,7 @@ def fused_taps(taps, weights, norm: nn.Module):
 def added_norm(norm: nn.Module, x, residual) -> tuple[jax.Array, jax.Array]:
     """The stream `residual + x`, summed in at least fp32 and rounded to the stream's dtype, and `norm` of
     the unrounded sum in `x`'s: FlashInfer's `fused_add_rmsnorm`, as vLLM's draft adds and norms."""
-    summed = residual.astype(at_least_fp32(residual.dtype)) + x.astype(at_least_fp32(x.dtype))
+    summed = widened(residual) + widened(x)
     return summed.astype(residual.dtype), norm(summed).astype(x.dtype)
 
 
@@ -511,7 +511,7 @@ class BlockDrafter(nn.Module):
         # The drafter's activations' dtype, which its cache keeps them in (`cache_spec`), the taps' weights
         # rounded to it after their softmax (vLLM's `refresh_derived_weights`).
         dtype = compute_dtype(self, self.dtype)
-        weights = jax.nn.softmax(self.fuse_weight.astype(at_least_fp32(self.fuse_weight.dtype)),
+        weights = jax.nn.softmax(widened(self.fuse_weight),
                                  axis=-1).astype(dtype)
         if not decode and taps is None:
             raise ValueError("uncached, a block drafter reads its whole context, given")

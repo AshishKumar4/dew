@@ -43,7 +43,7 @@ from dew.diffusion.schedules.source import SourceGrid
 from dew.diffusion.transforms import FlowMatchPredictionTransform
 from dew.inputs import InputSpec
 from dew.nn.autoencoders import AutoEncoder
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened
 from dew.nn.programs import on_host
 from dew.objectives.base import OMITTED, TEACHER, Aux, Omitted, Pooled, Ratio, Shown, Step
 from dew.objectives.diffusion.objective import DiffusionObjective, teacher_weights
@@ -64,7 +64,7 @@ def released_old_decay(updates: jax.typing.ArrayLike) -> jax.Array:
     1033-1038, decay_type 1, one gradient step an epoch): 0.001 at the first update, a half from the
     500th."""
     updates = jnp.asarray(updates)
-    return jnp.minimum(0.001 * (updates.astype(at_least_fp32(updates.dtype)) + 1), 0.5)
+    return jnp.minimum(0.001 * (widened(updates) + 1), 0.5)
 
 
 _WEIGHT_FLOOR = 1e-5

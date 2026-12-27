@@ -34,6 +34,7 @@ from dew.interop.decoder_parts import (
     in_layer,
     in_trunk,
     kinds_of,
+    kv_heads,
     own_routes,
     read_rope_theta,
     refuse,
@@ -351,9 +352,9 @@ def _gemma4_geometry(*, k_eq_v: bool) -> ConfigPart[CausalTransformer]:
     def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
         used.update(('attention_k_eq_v', 'per_layer_config', 'global_head_dim', 'num_global_key_value_heads'))
         sliding_dim = _records.integer(record['head_dim'], 'head_dim')
-        kv_heads = _records.integer(record['num_kv_heads'], 'num_key_value_heads')
+        key_heads = kv_heads(record)
         tied = k_eq_v or config_flag(hf_config, 'attention_k_eq_v', default=False)
-        full_dim, full_kv = sliding_dim, kv_heads
+        full_dim, full_kv = sliding_dim, key_heads
         if 'per_layer_config' in hf_config:
             entries = hf_config['per_layer_config'] or {}
             per_layer = (entries.values() if isinstance(entries, Mapping)
@@ -368,7 +369,7 @@ def _gemma4_geometry(*, k_eq_v: bool) -> ConfigPart[CausalTransformer]:
                 if entry.get('num_key_value_heads') is not None:
                     stated = _records.integer(entry['num_key_value_heads'],
                                               'per_layer_config num_key_value_heads')
-                    if full_kv != kv_heads and stated != full_kv:
+                    if full_kv != key_heads and stated != full_kv:
                         refuse("per_layer_config num_key_value_heads",
                                f"the full layers name both {full_kv} and {stated}")
                     full_kv = stated
@@ -382,7 +383,7 @@ def _gemma4_geometry(*, k_eq_v: bool) -> ConfigPart[CausalTransformer]:
             full = kinds.setdefault('full_attention', native_fields(LayerKind)())
             if full_dim != sliding_dim:
                 full['head_dim'] = full_dim
-            if full_kv != kv_heads:
+            if full_kv != key_heads:
                 full['num_kv_heads'] = full_kv
         record['kinds'] = kinds
         record['attention_k_eq_v'] = tied

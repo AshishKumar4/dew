@@ -57,7 +57,7 @@ from dew.nn.inspection import (
 from dew.nn.kernels.options import abstract_signature, owned_program, trace_context
 from dew.nn.moe import fixed_routers
 from dew.nn.numerics import Numerics
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened
 from dew.nn.programs import called, computed
 from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
 from dew.nn.sharding import (
@@ -1556,8 +1556,8 @@ class Transaction:
         # The runs that updated in their backward hold no gradient here (zeros where theirs would be): their
         # norm and finiteness come from the backward that read them (`Applied`).
         formed = native if applied is None else applied.apart(native)
-        norm = global_norm(jax.tree.map(lying(lambda leaf: leaf.astype(at_least_fp32(leaf.dtype))), formed))
-        norm = norm.astype(at_least_fp32(norm.dtype))
+        norm = global_norm(jax.tree.map(lying(widened), formed))
+        norm = widened(norm)
         native_finite = jnp.isfinite(norm)
         if applied is not None:
             norm = jnp.sqrt(jnp.square(norm) + applied.sumsq.astype(norm.dtype))

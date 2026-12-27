@@ -38,7 +38,7 @@ from dew.nn.derived import tangents
 from . import derivative_kinds
 from .derivative_kinds import Protected
 from .derivatives import Realization, Statement, bind, bound_kind, contracted, marked
-from .precision import at_least_fp32, capped_logits, logistic_value, rounded_to, softplus
+from .precision import at_least_fp32, capped_logits, logistic_value, rounded_to, softplus, widened
 
 
 def gelu_exact(x: jax.Array) -> jax.Array:
@@ -46,14 +46,14 @@ def gelu_exact(x: jax.Array) -> jax.Array:
     `x`'s dtype. Over 2^20 normal fp32 inputs at scale 3 it lies 5.6e-8 RMS from float64 where
     the `1 + erf` form and torch's gelu lie 1.0e-7, and 4.5e-10 against 1.3e-7 below x = -3.
     In bf16 both forms lie 1.76e-3 RMS from float64."""
-    return jax.nn.gelu(x.astype(at_least_fp32(x.dtype)), approximate=False).astype(x.dtype)
+    return jax.nn.gelu(widened(x), approximate=False).astype(x.dtype)
 
 
 def gelu_exact_torch(x: jax.Array) -> jax.Array:
     """Torch's `0.5 * x * (1 + erf(x / sqrt(2)))` in at least fp32, in `x`'s dtype, for converted
     decoders: in fp32 its `1 + erf` rounds to zero from x = -5.21 down (torch's from -5.54), where
     the erfc form keeps a tail that a trained layer amplifies (tests/test_hf_gpt_neox.py)."""
-    work = x.astype(at_least_fp32(x.dtype))
+    work = widened(x)
     return (.5 * work * (1 + jax.lax.erf(work * math.sqrt(.5)))).astype(x.dtype)
 
 
@@ -74,7 +74,7 @@ def gelu_tanh(x: jax.Array) -> jax.Array:
     reference's error after one SGD step."""
     from dew.nn.kernels.generation import numerics, run_precision
 
-    work = x.astype(at_least_fp32(x.dtype))
+    work = widened(x)
     inner = math.sqrt(8 / math.pi) * (work + 0.044715 * work ** 3)
     with run_precision(dataclasses.replace(numerics(), forms="accurate")):
         held = logistic(inner)
@@ -95,7 +95,7 @@ def logistic_meaning(x):
     """`1 / (1 + e^-x)` in at least float32, rounded once to `x`'s dtype: the one logistic's meaning, whose
     JAX derivative the engine derives `logistic`'s tangent from (`tools.algebra.tangent_cases`'
     `logistic`)."""
-    wide = x.astype(jnp.promote_types(x.dtype, jnp.float32))
+    wide = widened(x)
     return jax.nn.sigmoid(wide).astype(x.dtype)
 
 
@@ -131,7 +131,7 @@ def silu(x: jax.Array) -> jax.Array:
     its derivative through the logistic's declared tangent: a backend's logistic, a v5e's approximate even at
     HIGHEST, held Mamba-2's layer farther from float64 than its CPU float32 through its conv's and its gate's
     silus, where this holds it closer (row 7062). Every silu of Dew's, an MLP's and a mixer's alike."""
-    work = x.astype(at_least_fp32(x.dtype))
+    work = widened(x)
     return (work * logistic(work)).astype(x.dtype)
 
 
@@ -153,7 +153,7 @@ GATE_ACTIVATIONS: dict[str, Activation] = {
     'softplus2': lambda gate: softplus(gate * math.log(2)) / math.log(2),
     # torch's softplus in at least float32, Laguna's `F.softplus(g_proj(x).float())`, which the branch's
     # product casts back (modeling_laguna.py:410).
-    'softplus': lambda gate: softplus(gate.astype(at_least_fp32(gate.dtype))),
+    'softplus': lambda gate: softplus(widened(gate)),
 }
 """A gate's activations by name, as JAX differentiates them: an attention output gate's
 (`MixerContext.output_gate_activation`) and a gated norm's, 'silu' or 'sigmoid' (`norms.gated_rms_norm`, the

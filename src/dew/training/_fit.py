@@ -69,7 +69,6 @@ from dew.distributed.batches import (
     source_place,
     split_fields,
 )
-from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.distributed.placement import MeshSpec, Placement, placed_shapes
 from dew.held_updates import waiting
 from dew.objectives.base import Initializer, Metric, Objective, TrainingScalar
@@ -101,6 +100,7 @@ if TYPE_CHECKING:
     from dew.training.phase_passes import PhasePasses
     from dew.training.planning import Planned
     from dew.training.reading import Timing
+    from dew.training.stages import StageLocal
     from dew.training.startup import Startup
 
 _log = logging.getLogger(__name__)
@@ -1814,12 +1814,14 @@ class Start:
     held: Mapping[int, int]
     """Each device's bytes of the state, by its id, as the layout validates its placement
     (`Validation.device_bytes`): its own memory's alone, none of a field kept in the host's."""
+    staging: StageLocal
+    """How the state keeps its runs (`Trainer._staging`), which its held tree is laid out as
+    (`execution.held_initializer`): the runs stage-local stacked, the host tables padded."""
     kept: bool = False
     """Whether its build is the one its process keeps for the trainer's refits (`traced_draw`'s, under the
     trainer's step key): only such a build's program a refit reads again (`start_build`)."""
     restoring: Future[tuple[TrainState, bytes | None]] | None = None
     """An array read or fresh draw under way. The caller has already admitted the input cursor."""
-    tables: HeldRows = NO_TABLES
 
     def pending(self, mesh: Mesh) -> int | Callable[[], tuple[TrainState, bytes | None]]:
         """The state bytes still to place, or the placement to finish before measuring free memory."""
@@ -1830,8 +1832,8 @@ class Start:
         from dew.training.distributed import placed_start
         from dew.training.execution import held_initializer
 
-        initializer, owned = held_initializer(objective, objective.initializer, self.shardings.variables,
-                                              tables=self.tables)
+        initializer, owned = held_initializer(objective, objective.initializer, self.staging,
+                                              self.shardings.variables)
         return functools.partial(placed_start, self.placing, initializer, self.key, self.abstract,
                                  self.shardings, mesh, owned)
 

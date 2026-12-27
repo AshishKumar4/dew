@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn import categorical
-from dew.nn.precision import at_least_fp32, softplus
+from dew.nn.precision import at_least_fp32, softplus, widened
 
 
 def symlog(x: jax.Array) -> jax.Array:
@@ -44,7 +44,7 @@ def twohot_bins(count: int = 255, limit: float = 20.0) -> jax.Array:
 def twohot_mean(logits: jax.Array, bins: jax.Array) -> jax.Array:
     """The expectation of `bins` under softmax(`logits`), summed outward-in from both ends to the
     middle bin, so symmetric bins under uniform probabilities give exactly zero (outs.py:285-309)."""
-    probs = jax.nn.softmax(logits.astype(at_least_fp32(logits.dtype)), axis=-1)
+    probs = jax.nn.softmax(widened(logits), axis=-1)
     bins = bins.astype(probs.dtype)
     count = bins.shape[-1]
     middle = count // 2

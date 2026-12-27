@@ -57,6 +57,7 @@ from dew.interop.decoder_parts import (
     folder_name,
     grouped_qkv,
     kinds_of,
+    kv_heads,
     nested_ramp,
     partial_rope_entry,
     prediction_routes,
@@ -178,7 +179,7 @@ def _flash_routed(hf_config: Mapping[str, object], used: set[str], record: Decod
         'hybrid_layer_pattern': [0 if kind == 'full_attention' else 1 for kind in layers],
         'moe_layer_freq': [int(index in sparse) for index in range(len(layers))],
         'add_swa_attention_sink_bias': True, 'add_full_attention_sink_bias': False,
-        'swa_num_attention_heads': record['num_heads'], 'swa_num_key_value_heads': 2 * _kv_heads(record),
+        'swa_num_attention_heads': record['num_heads'], 'swa_num_key_value_heads': 2 * kv_heads(record),
         'swa_head_dim': record['head_dim'], 'swa_v_head_dim': record['value_head_dim'],
         'sliding_window_size': hf_config.get('sliding_window', 128),
         'layernorm_epsilon': hf_config.get('rms_norm_eps', 1e-5),
@@ -191,10 +192,6 @@ def _flash_routed(hf_config: Mapping[str, object], used: set[str], record: Decod
     # never reads; attention stays sliding, not chunked.
     used.update((*expected, 'attention_chunk_size', 'swa_rope_theta', 'mlp_layer_types'))
     return sparse
-
-
-def _kv_heads(record: DecoderFields) -> int:
-    return _records.integer(record['num_kv_heads'], 'num_kv_heads')
 
 
 def _flash_layers(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
@@ -240,7 +237,7 @@ def _flash_sinks(hf_config: Mapping[str, object], used: set[str], record: Decode
     (modeling_mimo_v2_flash.py:348, 363)."""
     kinds = kinds_of(record)
     if 'sliding_attention' in kinds:
-        kinds['sliding_attention'].update(num_kv_heads=2 * _kv_heads(record), sinks=True)
+        kinds['sliding_attention'].update(num_kv_heads=2 * kv_heads(record), sinks=True)
     record['kinds'] = kinds
     return record
 
@@ -425,11 +422,11 @@ def _v2_kinds(hf_config: Mapping[str, object], used: set[str], record: DecoderFi
     pattern, which the sliding layers read too."""
     used.update((*_V2_FIELDS, 'num_nextn_predict_layers'))
     layers = _records.strings(record['layer_types'], 'layer_types')
-    heads, kv_heads = _records.integer(record['num_heads'], 'num_heads'), _kv_heads(record)
+    heads, key_heads = _records.integer(record['num_heads'], 'num_heads'), kv_heads(record)
     head_dim = _records.integer(record['head_dim'], 'head_dim')
     swa_heads = _records.integer(hf_config.get('swa_num_attention_heads') or heads, 'swa_num_attention_heads')
     swa_head_dim = _records.integer(hf_config.get('swa_head_dim') or head_dim, 'swa_head_dim')
-    swa_kv_heads = _records.integer(hf_config.get('swa_num_key_value_heads') or kv_heads,
+    swa_kv_heads = _records.integer(hf_config.get('swa_num_key_value_heads') or key_heads,
                                     'swa_num_key_value_heads')
     slides = 'sliding_attention' in layers
     depths = _records.integer(hf_config.get('num_nextn_predict_layers', int(slides)),

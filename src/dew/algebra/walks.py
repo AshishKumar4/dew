@@ -1,31 +1,20 @@
-"""A declaration's derived forms as the functions a template's walk calls (`derive`: a reduction's init,
-step, merge, finish and mapped outputs over its tiles), each form's terms evaluated over a tile's values as
-Dew computes them (`evaluator`: Dew's products, `float32_dot_general`; every other term the engine's,
-`value_of`). Apart from the derivation (`dew.algebra.derive`), whose stored entries are terms and whose code
-keys them (`dew.algebra.stored.key`): what evaluates a form runs where the form is called, and keys no
-entry."""
+"""An extracted form's terms evaluated over a region's values as Dew computes them (`evaluator`: Dew's
+products, `float32_dot_general`, or a mainloop's own; every other term the engine's, `value_of`): a scan's
+carry split's forms (`dew.algebra.carry`) and a dev-time candidate's (`tools.algebra.error`)."""
 
 from __future__ import annotations
 
-import collections
 from collections.abc import Callable, Hashable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax._src import core as jax_core
 
-from dew import _cache
-from dew._facts import Held
 from dew._rime import terms
 from dew._rime.algebra import NodeArg
 from dew._rime.terms import Term
-from dew.algebra import derive as derivation, engine, rules
-from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused
-from dew.nn.kernels import setting
 from dew.nn.precision import float32_dot_general
 from dew.nn.programs import bound
-from dew.telemetry import derivations
 
 
 def _oriented(numbers, ranks: tuple[int, int]) -> tuple[bool, bool] | None:
@@ -38,24 +27,10 @@ def _oriented(numbers, ranks: tuple[int, int]) -> tuple[bool, bool] | None:
     return left[0] == 0, right[0] == 1
 
 
-def _scaled(operand: terms.Term, value: Callable[[terms.Term], jax.Array]) -> tuple:
-    """An exponential's operand as a declaration's exponential takes it (`derive.Reduction.exponential`): a
-    product of a value and a literal as the value and the literal's scale, so the exponential carries the
-    scale's product itself (raw logits' `exp((s - m) c)`, its rounding compensated); else the value alone."""
-    if (args := terms.args_of(operand, terms.Term.binary)) is not None and terms.text(args[1]) == "mul":
-        for scaled, literal in ((args[0], args[2]), (args[2], args[0])):
-            if terms.args_of(literal, terms.Term.literal) is not None:
-                return value(scaled), float(np.asarray(value(literal)))
-    return (value(operand),)
-
-
 def evaluator(region: terms.Region, leaves: Sequence, known: Mapping[Hashable, jax.Array], *,
               product: Callable[..., jax.Array] | None = None,
               chosen: Mapping[Hashable, terms.Term] | None = None,
-              exponential: tuple[str, Callable[..., jax.Array]] | None = None,
-              named: Callable[[terms.Term, terms.Term], str] | None = None,
-              rescale: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
-              quotient: Callable[[jax.Array, jax.Array], jax.Array] | None = None
+              named: Callable[[terms.Term, terms.Term], str] | None = None
               ) -> Callable[[terms.Term], jax.Array]:
     """The values of a region's forms, each term once however many forms read it: its leaves the given values
     (`leaves`, by index; None for one no form reads) and the outputs of the region's equations outside the
@@ -63,12 +38,7 @@ def evaluator(region: terms.Region, leaves: Sequence, known: Mapping[Hashable, j
     each term `known` names (by `terms.key`) its value there, each matrix product `product(a, b)` where a
     caller holds its own (a mainloop's issuer; `product(name, a, b)` where `named` names each product's
     role from its operands' terms, an issuer staging each role apart) and every other product Dew's
-    (`float32_dot_general`), each exponential a declaration implements by its own (`exponential`: the
-    language's name of its base and its function, `exponential(x, scale=1.0)`,
-    `derive.Reduction.exponential`; a product with a literal its `scale`, `_scaled`), each rescale of
-    two anchors by the declaration's (`rescale`, `terms.RESCALE`) and each division by the declaration's
-    (`quotient(a, b)`, `derive.Reduction.quotient`: a broadcast denominator given before its broadcast, its
-    broadcast axes one, so the function divides a row once), every other term the engine's (`value_of`)."""
+    (`float32_dot_general`), every other term the engine's (`value_of`)."""
     values = dict(known)
     outside = region.made_by
     given = dict(enumerate(leaves))
@@ -81,20 +51,6 @@ def evaluator(region: terms.Region, leaves: Sequence, known: Mapping[Hashable, j
                       for term, literal in zip(opaque.inputs, opaque.literals, strict=True)]
             given.update(zip(opaque.outputs, bound(opaque.equation, inputs), strict=True))
         return given[index]
-
-    def unbroadcast(term: terms.Term) -> tuple[jax.Array, tuple[int, ...]]:
-        # A broadcast operand's value before its broadcast, its broadcast axes one (`quotient`'s), and its
-        # shape broadcast.
-        args = terms.args_of(term, terms.Term.shaped)
-        primitive, params = (None, {}) if args is None else region.params[terms.integer(args[2])]
-        if args is None or primitive is not jax.lax.broadcast_in_dim_p:
-            made = value(term)
-            return made, jnp.shape(made)
-        source, dimensions = value(args[0]), tuple(params["broadcast_dimensions"])
-        kept = [1] * len(params["shape"])
-        for axis, extent in zip(dimensions, source.shape, strict=True):
-            kept[axis] = extent
-        return jax.lax.broadcast_in_dim(source, tuple(kept), dimensions), tuple(params["shape"])
 
     def value(term: terms.Term) -> jax.Array:
         key = terms.key(term)
@@ -117,19 +73,6 @@ def evaluator(region: terms.Region, leaves: Sequence, known: Mapping[Hashable, j
                 made = float32_dot_general(a, b, params["dimension_numbers"],
                                            precision=params.get("precision"),
                                            preferred_element_type=params.get("preferred_element_type"))
-        elif (exponential is not None and (args := terms.args_of(term, terms.Term.unary)) is not None
-              and terms.text(args[1]) == exponential[0]):
-            made = exponential[1](*_scaled(args[0], value))
-        elif (rescale is not None and (args := terms.args_of(term, terms.Term.binary)) is not None
-              and terms.text(args[1]) == terms.RESCALE):
-            made = rescale(value(args[0]), value(args[2]))
-        elif (quotient is not None and (args := terms.args_of(term, terms.Term.binary)) is not None
-              and terms.text(args[1]) == jax.lax.div_p.name):
-            # At the division's own shape, whatever axes the numerator lacks (a literal over a row's total
-            # broadcast over a width).
-            numerator, (denominator, broadcast) = value(args[0]), unbroadcast(args[2])
-            made = jnp.broadcast_to(quotient(numerator, denominator),
-                                    jnp.broadcast_shapes(jnp.shape(numerator), broadcast))
         else:
             made = value_of(term, value, region)
         values[key] = made
@@ -195,172 +138,3 @@ def _aligned_explicit(*operands: jax.Array) -> tuple[jax.Array, ...]:
     return tuple(jax.sharding.reshard(operand, split)
                  if isinstance(operand, jax.Array) and spec is None and operand.shape == shape
                  else operand for operand, spec in zip(aligned, specs, strict=True))
-
-
-def _parts_of(value: Callable, accumulated, added) -> Accumulated | Added | None:
-    """A reduction's step's parts as a mainloop's own step takes them (`Derived.step`'s `stepped`), each
-    evaluated by `value`: a product's (`Accumulated`), a sum's (`Added`), or None."""
-    if accumulated is not None:
-        factor, weights, values = accumulated
-        return Accumulated(None if factor is None else value(factor), value(weights), value(values))
-    if added is not None:
-        factor, summed, terms_of = added
-        return Added(value(factor), value(summed), value(terms_of))
-    return None
-
-
-def _initial(region: terms.Region, reduction: Term, floor: float | None) -> jax.Array:
-    """Initialize the carried value at the type of the traced reduction, without tracing its inputs again."""
-    dtype, shape = region.dtypes[terms.key(reduction)], region.shape(reduction)
-    if floor is None and derivation._role(reduction) == "max":
-        # A reduction over no rows gives JAX's identity, including boolean and finite-only dtypes.
-        return jax.lax.reduce_max(jnp.empty((0, *shape), dtype), axes=(0,))
-    return jnp.full(shape, 0 if floor is None else floor, dtype)
-
-
-def _numerics(declaration: derivation.Reduction) -> dict:
-    """The declaration's own numerics its walk's forms evaluate by (`Reduction.exponential`, `rescale`), as
-    `evaluator` takes them; its finish takes its own quotient beside them (`Reduction.quotient`)."""
-    return {"exponential": None if declaration.exponential is None else
-            (derivation.EXPONENTIALS[declaration.exponent], declaration.exponential),
-            "rescale": declaration.rescale}
-
-
-def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation) -> Derived:
-    """`declaration`'s monoid forms along its walked axis (the module's account), saturated beside the
-    sets both the declaration and the current run admit under `saturation`'s limits, each tile shape's
-    rewrite in the kernel report (`derivations.rewrites`). A retained read no rule rewrites raises
-    `Refused`."""
-    return _binding(declaration, accurate=accurate, saturation=saturation)[0]
-
-
-def _tile_records(declaration: derivation.Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
-                  accurate: bool, saturation: engine.Saturation):
-    """Share a tile's trace, class record and executable forms across calls under the same policy."""
-    traces: collections.OrderedDict = collections.OrderedDict()
-    held: collections.OrderedDict = collections.OrderedDict()
-    classes: collections.OrderedDict[Hashable, Held[dict | None]] = collections.OrderedDict()
-
-    def exact() -> bool:
-        # A recurrence holds its declared walk across runs. Resolve precision when the run
-        # asks for a tile, both for its class record and for its actual derivation.
-        return accurate or setting.accurate()
-
-    def class_of(shapes):
-        return derivation.class_key(declaration, names, walked_axes, shapes, exact(), saturation,
-                                    context=setting.context(), target=setting.target(), traces=traces)
-
-    def derived_at(keyed: tuple, context: tuple, exact_only: bool) -> derivation._Forms:
-        shapes = {name: (shape, dtype) for name, shape, dtype in keyed}
-        made = derivation._derived(declaration, names, walked_axes, shapes, exact_only, saturation,
-                                   context=context, target=setting.target(), classes=classes, traces=traces)
-        derivations.record_rewrite(made.report)
-        return made
-
-    def forms(shapes: Mapping) -> derivation._Forms:
-        # Registration can change which rewrites an already traced tile admits.
-        keyed = tuple((name, tuple(shapes[name][0]), np.dtype(shapes[name][1])) for name in names)
-        context, exact_only = setting.context(), exact()
-        return _cache.holding(held, (context, rules.admitted_key(exact_only), keyed),
-                              lambda: derived_at(keyed, context, exact_only), derivation.FORMS_HELD)
-
-    def holds(key: tuple[Hashable, Hashable]) -> bool:
-        record = classes.get(key[0])
-        return record is not None and record[0] is not None
-
-    return forms, class_of, holds
-
-
-def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation
-             ) -> tuple[Derived, Callable[[Mapping], derivation._Forms],
-                        Callable[[Mapping], tuple[Hashable, Hashable] | None],
-                        Callable[[tuple[Hashable, Hashable]], bool]]:
-    """The executable walk, its forms by shape, the class each shape's forms are bound from (`class_of`) and
-    whether the walk holds that class's record (`holds`). The law proofs read the same forms the walk
-    runs."""
-    names = tuple(declaration.operands)
-    walked_axes = declaration.walked_axes
-    declared = _numerics(declaration)
-    forms, class_of, holds = _tile_records(declaration, names, walked_axes, accurate, saturation)
-
-    def shaped(values):
-        return {name: (value.shape, value.dtype) for name, value in values.items()}
-
-    def init(shapes):
-        made = forms(shapes)
-        return tuple(_initial(made.region, term, floor)
-                     for term, floor in zip(made.reductions, made.floors, strict=True))
-
-    def carried(made: derivation._Forms, *states) -> dict:
-        return {terms.key(Term.state(index, side)): state[index]
-                for side, state in enumerate(states)
-                for index in range(len(made.steps))}
-
-    def step(state, tiles, *, product=None, stepped=None, outputs: Sequence[int] = ()):
-        made = forms(shaped(tiles))
-        value = evaluator(made.region, [*made.consts, *(tiles[name] for name in names)],
-                          carried(made, state), product=product, **declared)
-        # The tile's outputs along the walked axis `outputs` names (by place), by the same evaluation: a
-        # term both read, once.
-        along = []
-        for index in outputs:
-            if not made.mapped[index] or (output := made.outputs[index]) is None:
-                raise Refused(f"output {index} is no output along the walked axis")
-            along.append(value(output))
-        # The mainloop's own step where it gives one, once, over each reduction's parts as the rules state
-        # them (each value evaluated once), every reduction it leaves (None) by its form. Every value the
-        # step computes whatever the mainloop takes (each reduction of no parts, the outputs along the walk)
-        # before it: none written while its products run (a Hopper group's registers, which ptxas otherwise
-        # serializes, C7513).
-        parts = ((None,) * len(made.steps) if stepped is None else
-                 tuple(_parts_of(value, accumulated, added)
-                       for accumulated, added in zip(made.accumulated, made.added, strict=True)))
-        steps = [value(form) if part is None else None for part, form in zip(parts, made.steps, strict=True)]
-        taken = ((None,) * len(made.steps) if stepped is None
-                 else tuple(stepped(tuple(state), parts, tuple(steps))))
-        stepped = [own if own is not None else made_step if made_step is not None else value(form)
-                   for own, made_step, form in zip(taken, steps, made.steps, strict=True)]
-        return tuple(stepped) if not outputs else (tuple(stepped), tuple(along))
-
-    def merge(a, b, operands=None, *, shapes: Mapping, merged=None):
-        made = forms(shapes)
-        # A merge reads no walked operand (`_derived`), its unwalked ones whole.
-        leaves = [*made.consts, *(None if operands is None or name in walked_axes else operands[name]
-                                  for name in names)]
-        value = evaluator(made.region, leaves, carried(made, a, b), **declared)
-        # The mainloop's own merge where it gives one, once, over each rescaled sum's two factors (`step`'s).
-        taken = (None,) * len(made.merges)
-        if merged is not None:
-            parts = tuple(None if factors is None else Merged(*map(value, factors))
-                          for factors in made.merged)
-            taken = tuple(merged(tuple(a), tuple(b), parts))
-        return tuple(value(form) if own is None else own
-                     for own, form in zip(taken, made.merges, strict=True))
-
-    def finish(state, operands=None, *, shapes: Mapping):
-        made = forms(shapes)
-        leaves = [*made.consts, *(None if operands is None else operands[name] for name in names)]
-        value = evaluator(made.region, leaves, carried(made, state), **declared,
-                          quotient=declaration.quotient)
-        # A literal output is its literal; one along the walked axis, `mapped`'s.
-        outputs = [jnp.asarray(literal) if term is None else None if form is None else value(form)
-                   for term, literal, form in zip(made.region.outputs, made.region.literal_outputs,
-                                                  made.finishes, strict=True)]
-        return outputs[0] if len(outputs) == 1 else tuple(outputs)
-
-    def mapped(tiles):
-        made = forms(shaped(tiles))
-        value = evaluator(made.region, [*made.consts, *(tiles[name] for name in names)], {}, **declared)
-        outputs = [value(form) if along and form is not None else None
-                   for form, along in zip(made.outputs, made.mapped, strict=True)]
-        return outputs[0] if len(outputs) == 1 else tuple(outputs)
-
-    def slots(shapes) -> tuple[tuple[str, tuple[int, ...]], ...]:
-        made = forms(shapes)
-        return tuple((derivation._role(reduction), made.region.shape(reduction))
-                     for reduction in made.reductions)
-
-    return Derived(init, step, merge, finish, mapped,
-                   {"rounding": "reorders", "walked": declaration.walked, "exponent": declaration.exponent,
-                    "rules": ("walking", "decoupled")}, slots=slots), forms, class_of, holds
-

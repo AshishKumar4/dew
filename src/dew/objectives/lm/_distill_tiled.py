@@ -15,7 +15,7 @@ from dew.nn.categorical import TokenGate, entropy, label_logit, rescaled, target
 from dew.nn.derivative_kinds import FieldHook
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import hooks
-from dew.nn.precision import at_least_fp32, capped_logits
+from dew.nn.precision import at_least_fp32, capped_logits, widened
 from dew.nn.programs import narrower
 
 
@@ -27,7 +27,7 @@ def _distill_tile_terms(states, matrix, labels, first: int | jax.Array, cap, col
     differentiates the tile, `linear_ce.head_terms`' row terms beside the tile as its product rounds it
     (bf16), which each reader widens where it reads it, no widened copy of the tile held; at least `work`
     otherwise."""
-    from .chunked import _head_form, _row_terms, _whole_logits, _widened, _without
+    from .chunked import _head_form, _row_terms, _whole_logits, _without
 
     if not differentiable:
         from dew.nn.kernels import linear_ce
@@ -40,7 +40,7 @@ def _distill_tile_terms(states, matrix, labels, first: int | jax.Array, cap, col
             target = label_logit(held, labels - first).astype(work)
             return held, target, peak, mass, rest, ((peak, col) if predict and col is not None else None)
     raw = _whole_logits(states, matrix, precision)
-    logits = _without(capped_logits(columns.logits(_widened(raw)), cap), first, excluded)
+    logits = _without(capped_logits(columns.logits(widened(raw)), cap), first, excluded)
     picked, _, top, (peak, mass, rest) = _row_terms(logits, predict, labels - first, picked=True)
     return logits, picked, peak, mass, rest, top
 

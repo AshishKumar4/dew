@@ -21,6 +21,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import _facts
 from dew._cache import Carried, untraced
 from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
+from dew._devices import deviceless
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
 from dew.data.dataset import rows_of
@@ -1101,7 +1102,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 if axis not in ahead_links:
                     self._bandwidths[mesh, axis] = stated.bytes_per_second
                 continue
-            if not all(device in jax.devices() for device in devices):
+            if deviceless(devices[0]):
                 links[axis] = Link(None, peak)
                 continue
             if (mesh, axis) not in self._bandwidths:
@@ -1657,8 +1658,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         None for a run no start resumes (`run`), where JAX keeps no executables here, its devices are no
         process's (a compile-only GPU's), or nothing states the step."""
         settings, mesh, climbed = stepping.settings, stepping.settings.device_mesh, self.rung_now()
-        if (self.run is None or restarts.kept_here() is None
-                or next(iter(mesh.devices.flat)) not in jax.devices()):
+        if self.run is None or restarts.kept_here() is None or deviceless(mesh.devices.flat[0]):
             return None
         shapes = jax.eval_shape(lambda *held: held, windowless(state), batch)
         self.at(self._configured)
@@ -2001,7 +2001,8 @@ class StepCompiler[L, E](Ladder[L, E]):
             micro, None, copies, shardings, prepared, held + queued, built, None, KernelReport((), ()),
             queued=queued, prepared_live=prepared_live, prepared_arg=prepared_arg,
             resident=resident_on(state, batch), share=_rows_share(rows))
-        return dataclasses.replace(candidate, arguments=_arguments(candidate, rows, None)), prepared
+        arguments = _arguments(candidate, rows, stepping.settings.device_mesh)
+        return dataclasses.replace(candidate, arguments=arguments), prepared
 
     def _try_pretrace_ahead(
         self, stepping: Stepping, state: TrainState, batch: Batch, mesh: Mesh, placement,

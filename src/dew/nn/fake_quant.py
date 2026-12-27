@@ -21,7 +21,7 @@ from dew._devices import on_cuda
 from dew.nn.derivatives import contracted, straight_through
 from dew.nn.derived import tangents
 from dew.nn.float_bits import bitwise, exact_power2, largest_magnitude, raw_fields
-from dew.nn.precision import at_least_fp32, correctly_rounded_divide
+from dew.nn.precision import at_least_fp32, correctly_rounded_divide, widened
 
 E2M1 = np.arange(16, dtype=np.uint8).view(ml_dtypes.float4_e2m1fn).astype(np.float32)
 """Each E2M1 code's value in code order (ml_dtypes' float4_e2m1fn): 0 to 6
@@ -133,7 +133,7 @@ def fp8_scale_input(x):
     """Read magnitudes at storage width when each floating value has its own word."""
     if jnp.issubdtype(x.dtype, jnp.floating) and jnp.finfo(x.dtype).bits >= 8:
         return x
-    return x.astype(at_least_fp32(x.dtype))
+    return widened(x)
 
 
 def _channel_blocks(x, block: int):

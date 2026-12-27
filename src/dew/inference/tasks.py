@@ -110,6 +110,7 @@ from dew.telemetry.profile import region
 if TYPE_CHECKING:
     from jax.sharding import Mesh
     from jax.tree_util import KeyPath
+    from jaxlib._jax import Device
 
     from dew.checkpoints import Checkpoints
     from dew.checkpoints._legacy import Migration
@@ -1774,6 +1775,20 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False,
     return held(packed_beside(model, scanned))
 
 
+def _host_target(variables: Variables) -> jax.sharding.Sharding:
+    mesh = mesh_of(variables)
+    return default_placement() if mesh is None else NamedSharding(mesh, P())
+
+
+def held_devices(variables: Variables) -> set[Device]:
+    """The devices `held` uses, including arrays already resident outside a named mesh."""
+    leaves = jax.tree.leaves(variables)
+    placements = {leaf.sharding for leaf in leaves if isinstance(leaf, jax.Array)}
+    if any(isinstance(leaf, (np.ndarray, np.generic)) for leaf in leaves):
+        placements.add(_host_target(variables))
+    return {device for placement in placements for device in placement.device_set}
+
+
 def held(variables: Variables) -> Variables:
     """`variables` placed on the device once (`resident`'s placement, its storage as given): each host
     leaf replicated on the mesh the tree's arrays sit on, or committed to this process's default
@@ -1781,10 +1796,17 @@ def held(variables: Variables) -> Variables:
     is."""
     from dew.distributed.host import placed_leaves, put
 
-    mesh = mesh_of(variables)
-    target = default_placement() if mesh is None else NamedSharding(mesh, P())
-    return placed_leaves(variables, lambda _, leaf: put(leaf, target)
-                         if isinstance(leaf, (np.ndarray, np.generic)) else leaf, in_place=False)
+    target = None
+
+    def place(_, leaf):
+        nonlocal target
+        if not isinstance(leaf, (np.ndarray, np.generic)):
+            return leaf
+        if target is None:
+            target = _host_target(variables)
+        return put(leaf, target)
+
+    return placed_leaves(variables, place, in_place=False)
 
 
 class _Held:

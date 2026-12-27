@@ -110,10 +110,6 @@ class CanvasState:
     decoder_steps: jax.Array
 
 
-def _entropy(logits: jax.Array) -> jax.Array:
-    return categorical.entropy(logits)
-
-
 @dataclass(frozen=True)
 class BlockProcess:
     """Runs uniform-vocabulary diffusion with the published entropy-bound
@@ -162,7 +158,7 @@ class BlockProcess:
     def accept(self, current: jax.typing.ArrayLike, denoised: jax.typing.ArrayLike,
                logits: jax.typing.ArrayLike) -> tuple[jax.Array, jax.Array]:
         """Accepts the lowest-entropy tokens whose cumulative entropy fits the bound."""
-        entropy = _entropy(jnp.asarray(logits))
+        entropy = categorical.entropy(jnp.asarray(logits))
         order = jnp.argsort(entropy, axis=-1, stable=True)
         ranked = jnp.take_along_axis(entropy, order, axis=-1)
         chosen = jnp.cumsum(ranked, axis=-1) - ranked <= self.entropy_bound
@@ -212,7 +208,7 @@ class BlockProcess:
             argmax = jnp.argmax(logits, axis=-1).astype(jnp.int32)
             stable_steps = jnp.where(jnp.all(argmax == state.argmax, axis=-1),
                                      state.stable_steps + 1, 0)
-            confident = _entropy(logits).mean(axis=-1) < self.confidence_threshold
+            confident = categorical.entropy(logits).mean(axis=-1) < self.confidence_threshold
             stop = (stable_steps >= self.stability_threshold) & confident
             active = ~state.finished
             return CanvasState(

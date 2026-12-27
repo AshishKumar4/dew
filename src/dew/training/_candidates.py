@@ -25,6 +25,7 @@ import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cache, newton_schulz
+from dew._devices import deviceless
 from dew._records import scoped
 from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
@@ -65,7 +66,15 @@ from dew.training.ahead import stepping_whole, whole_steps
 from dew.training.candidate import Candidate
 from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
-from dew.training.memory import at_effort, layer_gathers, resident_on, rung_record, step_options, unlimited
+from dew.training.memory import (
+    at_effort,
+    layer_gathers,
+    local_devices,
+    resident_on,
+    rung_record,
+    step_options,
+    unlimited,
+)
 from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
 from dew.training.narrow import (
     HandedCopies,
@@ -569,7 +578,8 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
             for leaf in jax.tree.leaves(shaped))
         else placed_bytes(shaped, memory="device")
     )
-    return dataclasses.replace(candidate, resident=resident, arguments=_arguments(candidate, rows, mesh),
+    arguments = _arguments(candidate, rows, stepping.settings.device_mesh) if mesh is None else {}
+    return dataclasses.replace(candidate, resident=resident, arguments=arguments,
                                sampled=sampled, commit=commit, prepare=prepare,
                                state_resident=state_resident)
 
@@ -615,14 +625,10 @@ def forget_unplanned(lowerings: Sequence[jax.stages.Lowered],
 
 
 
-def _arguments(candidate: Candidate, rows: Batch, mesh: Mesh | AbstractMesh | None) -> dict[Hashable, int]:
-    """The bytes `candidate`'s step's arguments (its prepared state's trees and the batch, `rows`, as
-    placed) take of each of this process's devices' own memory, as XLA counts them; none for a step lowered
-    for other devices (`mesh`)."""
-    if mesh is not None:
-        return {}
+def _arguments(candidate: Candidate, rows: Batch, mesh: Mesh) -> dict[Hashable, int]:
+    """The bytes of the prepared state and batch arguments on each local device of the step's mesh."""
     arguments = [*apart(candidate.prepared), rows]
-    return device_bytes(arguments, jax.local_devices(), memory="device")
+    return device_bytes(arguments, local_devices(mesh), memory="device")
 
 
 def _rows_share(given: Batch) -> float:
@@ -723,7 +729,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         mesh is None
         and platforms is None
         and isinstance(replicated.mesh, Mesh)
-        and set(replicated.mesh.devices.flat) <= set(jax.devices())
+        and not deviceless(replicated.mesh.devices.flat[0])
     )
     mode = tuning_run.tuning_mode(tune_kernels=settings.tune_kernels, physical=live_mesh)
     traced = None

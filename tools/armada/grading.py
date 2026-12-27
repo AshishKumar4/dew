@@ -209,9 +209,9 @@ def ynn_switched(cases) -> list[dict]:
 
 
 def cold(properties) -> bool:
-    """Whether a case's own run missed a shared store, by its (name, value) properties (tests/conftest.py):
-    native compiles the cache lacked (`compiled`), stored derivations derived afresh (`derived`)."""
-    return any(name in ("compiled", "derived") and int(value or 0) > 0 for name, value in properties)
+    """Whether a case's own run compiled what the shared store lacked, by its (name, value) properties
+    (tests/conftest.py's `compiled`)."""
+    return any(name == "compiled" and int(value or 0) > 0 for name, value in properties)
 
 
 def compiled_cold(cases: list) -> list[str]:

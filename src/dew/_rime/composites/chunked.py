@@ -29,6 +29,7 @@ import jax.numpy as jnp
 import rime as _rime
 from jax import lax
 
+from dew.nn.precision import widened
 from dew.nn.sharding import varying_like
 
 from .common import _emit, _take_optional
@@ -125,14 +126,9 @@ def _tokened(y, at, held, length: int, dtype):
     return jnp.zeros((batch, length, *y.shape[3:]), dtype).at[rows, place].set(flat, mode="drop")
 
 
-def _wide(x):
-    """`x` in at least fp32, as the launches hold their states, gates and decays' gradients."""
-    return x.astype(jnp.promote_types(x.dtype, jnp.float32))
-
-
 def _carried(*operands) -> jnp.dtype:
     """The dtype a walk's carried states take of the `operands` its steps read (its chunks, its given states;
-    None where not given): at least fp32, as the launches hold them (`_wide`), and every operand's where one
+    None where not given): at least fp32, as the launches hold them (`widened`), and every operand's where one
     is wider (a float64 reference's tokens over a given fp32 state), so each step's state is its carry's."""
     return jnp.result_type(jnp.float32, *(x.dtype for x in operands if x is not None))
 
@@ -306,7 +302,7 @@ def enter_slot(state, stored, given, entries, some, load, document, frame):
     """Load a fork's selected memory at a document boundary in its frame, then add its entry."""
     memory = _turned(_slot(jnp.concatenate([given, stored], axis=1), load), frame)
     if entries is not None:
-        memory = memory + _entry(_wide(entries), document)
+        memory = memory + _entry(widened(entries), document)
     return jnp.where((some & (load >= 0))[:, None, None, None], memory, state)
 
 
@@ -391,7 +387,7 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
             state = enter_slot(state, stored, given, entries, some, load, document, frame)
         corrected = uc_
         if w is not None:
-            corrected = _wide((uc_ - jnp.einsum("bihd,bhdv->bihv", wc_, state)).astype(u.dtype))
+            corrected = widened((uc_ - jnp.einsum("bihd,bhdv->bihv", wc_, state)).astype(u.dtype))
         carried = _decayed(state, fall_, per_key) * whole_[:, None, None, None]
         after = carried + jnp.einsum("bihd,bihv->bhdv", kept_, corrected)
         stored = leave_slot(stored, after, some, store)
@@ -454,10 +450,10 @@ def _o_decomp(*operands, decay: str, has_own: bool = False, has_chunks: bool = F
     qc, kc, vc = (_chunked(x, at, held) for x in (_grouped(q, heads), _grouped(k, heads), corrected))
     gc = _chunked(g, at) if g is not None else jnp.zeros(vc.shape[:4], jnp.float32)
     entering = jnp.einsum("bnihd,bhndv->bnihv", _scaled(qc, _queried(gc, readout)) * first[..., None, None],
-                          _wide(states))
+                          widened(states))
     within = jnp.einsum("bnhij,bnjhv->bnihv", _scores(qc, kc, gc, documents, per_key, readout, ranks), vc)
     if own is not None:
-        diagonal = jnp.einsum("bnihd,hd,bnihd->bnih", qc, _wide(own), kc).astype(qc.dtype)
+        diagonal = jnp.einsum("bnihd,hd,bnihd->bnih", qc, widened(own), kc).astype(qc.dtype)
         within = within + diagonal[..., None] * vc
     return _tokened(entering + within, at, held, length, jnp.float32 if wide else corrected.dtype)
 
@@ -508,9 +504,10 @@ def _wu_bwd_decomp(*operands, decay: str, has_reads: bool = False, has_chunks: b
 
     (w, u, a), pulled = jax.vjp(meaning, wide)
     (grads,) = pulled((dw.astype(w.dtype), du.astype(u.dtype), jnp.zeros_like(a)))
-    formed = [grads["k"].astype(k.dtype), grads["v"].astype(v.dtype), grads["beta"].astype(_wide(beta).dtype)]
+    formed = [grads["k"].astype(k.dtype), grads["v"].astype(v.dtype),
+              grads["beta"].astype(widened(beta).dtype)]
     if g is not None:
-        formed.append(grads["g"].astype(_wide(g).dtype))
+        formed.append(grads["g"].astype(widened(g).dtype))
     if reads is not None:
         formed.append(grads["reads"].astype(reads.dtype))
     return tuple(formed)
@@ -645,7 +642,7 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
     qc, kc, vc, doc = (_chunked(x, at, held)
                        for x in (_grouped(q, heads), _grouped(k, heads), corrected, dout))
     gc = _chunked(g, at) if g is not None else jnp.zeros(vc.shape[:4], jnp.float32)
-    entering, dh = _wide(states), _wide(exits)
+    entering, dh = widened(states), widened(exits)
     fall = _fall(gc, last, per_key)
     decays = _decays(gc, documents, per_key=per_key, readout=readout, ranks=ranks)
     ds = jnp.einsum("bnihv,bnjhv->bnhij", doc, vc)
@@ -674,7 +671,7 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
         at_last = (jnp.arange(CHUNK) == last[..., None])[..., None, None]
         terms = terms + jnp.where(at_last, end[:, :, None], 0)
         dg = jnp.log(2.0) * (terms if per_key else jnp.sum(terms, axis=-1))
-        grads.append(_tokened(dg, at, held, length, _wide(g).dtype))
+        grads.append(_tokened(dg, at, held, length, widened(g).dtype))
     return tuple(grads)
 
 

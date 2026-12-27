@@ -81,8 +81,7 @@ class Ordered(Protected):
     """A protected span whose value is its operands as they are and whose derivative orders their cotangents
     alone (`dew.nn.derivatives.formed_together`): a reader of a program follows a value through it as
     through a call of the identity (`dew.nn.programs.formed_outputs`). Compared and hashed by its own key,
-    apart from every protected span compared by `Protected.key` (and from `dew.algebra.forms.WalkLaw`, which
-    compares by its own fields, its class among them), so no trace of one stands for the other."""
+    apart from every protected span compared by `Protected.key`, so no trace of one stands for the other."""
 
     def key(self) -> tuple:
         return (Ordered, *super().key())
@@ -139,9 +138,8 @@ def undeclared[K](kind: K) -> K | Protected | KernelGlue:
     operation (`computes`), statement and statics, a launch's statement, statics and layout. What a span is
     bound with once its body or its operands no longer hold what those state: one whose operands a lifted
     value leads (`dew.nn.derivatives.marked`), one a wide pullback widened (`dew.nn.widening`). A protected
-    span of a kind of its own is a plain protected one so: a walk's law (`dew.algebra.forms.WalkLaw`) is
-    stated of the operands it was bound over, which a widened body reads no more (row 15982: rebuilt bare,
-    the law's kind raised)."""
+    span of a kind of its own is a plain protected one so: its kind is stated of the operands it was bound
+    over, which a widened body reads no more (row 15982: rebuilt bare, its kind raised)."""
     if isinstance(kind, Protected):
         return Protected()
     return KernelGlue() if isinstance(kind, KernelGlue) else kind

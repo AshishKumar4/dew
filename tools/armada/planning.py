@@ -620,8 +620,8 @@ def site_rate(python: str, name: str, test: str, mark: "Mark", timings: Mapping[
 
 def site_costs(python: str, name: str, test: str) -> dict[str, float]:
     """A judge's timings of its site's map tasks (`costs.timed`), from their records
-    (`run_keys.site_records`), an earlier run's told rate and cold rate kept (`costs.kept_told`,
-    `costs.kept_cold`); nothing where its inputs hold none of the site's."""
+    (`run_keys.site_records`), an earlier run's told rate kept (`costs.kept_told`); nothing where its inputs
+    hold none of the site's."""
     held = ci.run_keys.sites(name)
     if test not in held:
         return {}
@@ -632,7 +632,7 @@ def site_costs(python: str, name: str, test: str) -> dict[str, float]:
     task = ci.run_keys.site_task(python, name, test)
     before = ci.costs.planned(ci.run_keys.armada_dir("ARMADA_FILES", ci.costs.FILES))
     found = ci.costs.timed(task, records, held[test].units)
-    return ci.costs.kept_cold(task, ci.costs.kept_told(task, found, before), before)
+    return ci.costs.kept_told(task, found, before)
 
 
 def site_classes(python: str, name: str, test: str) -> list[str]:
@@ -728,7 +728,7 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
                 maps += alone
             task = ci.run_keys.site_task(python, name, test)
             # Keep the site's recorded timings (scalars, measured spans, pace, judged, and any inline veto)
-            # across runs that emit no new judge timings so `costs.recorded()` preserves `told` and `cold_untold`.
+            # across runs that emit no new judge timings so `costs.recorded()` preserves `told`.
             kept_site = kept_words(task, timings.get("files", {}))
             entries += [*maps, {"name": task, "python": python, "tests": name, "split": test,
                                 "after": [each["name"] for each in maps],
@@ -742,15 +742,15 @@ def cell_entries(python: str, name: str, test: str, mark: "Mark", cells: Mapping
     """The first wave's map tasks of each cell of site `test` (its parameter id, `cells` by the look its judge
     last stopped it at) stopped past `stopped`, the site's lowest: each later wave of the site's
     (`costs.waves_of` past `stopped`) its look reaches, within its check-1 units, drawn by the cell alone
-    (`test[cell]`, check1_wire's CELL), cut by the cell's share of the site's measured `cost` (its units and
-    their cold floor the site's over its cells), else as the site declares. A wave whole, its own bounds the
+    (`test[cell]`, check1_wire's CELL), cut by the cell's share of the site's measured `cost` (its units the
+    site's over its cells), else as the site declares. A wave whole, its own bounds the
     site's later tasks' ones, so a later wave its judge asks for again draws those units once more and its
     pool reads each once (`map_judge.pooled_units`)."""
     if not cells:
         return []
     most = ci.costs.site_most(target, ceiling)
     share = None if cost is None else dataclasses.replace(
-        cost, unit=cost.unit / len(cells), cold=None if cost.cold is None else cost.cold / len(cells),
+        cost, unit=cost.unit / len(cells),
         spans=tuple((start, stop, rate / len(cells)) for start, stop, rate in cost.spans))
     entries = []
     for cell, look in sorted(cells.items()):

@@ -240,7 +240,7 @@ class Executable:
     trees: tuple
     memory: CompiledMemory | None = None
     device_ids: tuple[int, ...] | None = None
-    """Device IDs of a program using only part of the target, such as a local metric."""
+    """The physical device IDs JAX serialized, in program order. A metric can use a subset."""
 
     @functools.cached_property
     def digest(self) -> str:
@@ -259,8 +259,9 @@ class Executable:
             from dew.distributed.regions import in_order
 
             shardings = jax.tree.leaves((compiled.input_shardings, compiled.output_shardings))
-            if shardings and shardings[0].num_devices < len(target):
-                device_ids = tuple(device.id for device in in_order(shardings[0]))
+            assigned = (in_order(shardings[0]) if shardings and shardings[0].num_devices < len(target)
+                        else target)
+            device_ids = tuple(device.id for device in assigned)
         held = Executable(executable, (in_tree, out_tree), compiled_memory(compiled), device_ids)
         try:
             filed(held)
@@ -338,7 +339,7 @@ class AheadProgram:
         """`compiled`, the executable `program` (`_fingerprint`) compiled to, as a program compiled ahead."""
         return AheadProgram(program, Executable.of(compiled))
 
-    def taken(self, lowered: jax.stages.Lowered, devices: list,
+    def taken(self, lowered: jax.stages.Lowered, devices: Sequence,
               options: jax.stages.CompilerOptions | None) -> jax.stages.Compiled:
         """The executable, loaded onto `devices`, for a run whose program lowered as `lowered` and compiles
         under `options`: refused where that is another program than this one or compiles under other options
@@ -486,19 +487,16 @@ class AheadOfTime:
             xla_flags,
         )
 
-    def taking(self) -> contextlib.AbstractContextManager[None]:
-        """A fit's startup programs, the shared target verified once in this scope, each matching its own
-        lowering before its first load or reuse, loaded with its probes held (`holding`)."""
+    def taking(self, devices: Sequence | None = None) -> contextlib.AbstractContextManager[None]:
+        """A fit's startup programs on its mesh in mesh order. Verify the shared target once on first use."""
         @functools.cache
-        def devices() -> list:
-            found = jax.devices() if self.built is None else self.built.loaded_devices()
-            self.held(found)
-            return found
+        def admitted() -> list:
+            return self.held(devices)
 
         @functools.cache
         def load(digest: str) -> jax.stages.Compiled:
             with self.holding():
-                return self.starts[digest].loaded(devices())
+                return self.starts[digest].loaded(admitted())
 
         return taking({digest: functools.partial(load, digest) for digest in self.starts})
 
@@ -568,15 +566,15 @@ class AheadOfTime:
                 _same_fields(path, companion, label)
                 companions.append(companion.executable)
         _current(path, "step", [step.executable, *companions])
+        _assigned(path, [step.executable, *(step.probes or {}).values()])
         return step
 
-    def loaded(self) -> jax.stages.Compiled:
-        """The executable, loaded onto this process's `devices` GPUs or TPUs of `generation` and admitted as a
+    def loaded(self, devices: Sequence | None = None) -> jax.stages.Compiled:
+        """The executable, loaded onto its recorded assignment, and admitted as a
         compiled one is (`dew.communicators.admit`, its probes held: `holding`), which runs the step. Refused
         where it would not run as its devices' own compile of it (`compiling.compiled_as_here`: untuned where
         they tune, or a choice left to run time, `at_run`; rows 8957, 8986)."""
-        found = jax.devices() if self.built is None else self.built.loaded_devices()
-        self.held(found)
+        found = self.held(devices)
         if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
             raise ValueError((AT_RUN if self.at_run else UNTUNED) % self.generation)
         with self.holding():
@@ -586,14 +584,22 @@ class AheadOfTime:
         """The block its runtime probes are held in, for its run's readying and loads (`probes_handed`)."""
         return probes_handed(self.probes, self.built, self.calls)
 
-    def held(self, devices: Sequence) -> None:
-        """Refused, naming what differs, where `devices` are not the target the step was built for
-        (`BuildTarget.held`), or the step recorded none."""
+    def _assigned(self, devices: Sequence) -> bool:
+        """JAX serializes the device IDs in the shardings as well as the compiled executable."""
+        return self.executable.device_ids == tuple(device.id for device in devices)
+
+    def held(self, devices: Sequence | None = None) -> list:
+        """The exact ordered assignment checked against the build. A process can host several meshes."""
         if self.built is None:
             raise ValueError("this step was compiled ahead before steps recorded the target they were built "
                              "for, which a process loading it must be; compile it ahead again")
+        found = self.built.loaded_devices(self.executable.device_ids) if devices is None else list(devices)
         with measured("verified"):
-            self.built.held(devices)
+            self.built.held(found)
+            if not self._assigned(found):
+                raise ValueError(f"the step was compiled for devices {self.executable.device_ids}, "
+                                 f"but the mesh uses {tuple(device.id for device in found)}")
+        return found
 
     def _supports_device(self, device: GpuTarget) -> bool:
         """Whether `device` runs launches derived for `self.target` (`derived_for`, `load_pretraced`)."""
@@ -622,8 +628,8 @@ class AheadOfTime:
                              "for this GPU")
         return self.target
 
-    def taken(self, lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
-              ) -> jax.stages.Compiled:
+    def taken(self, lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None, *,
+              devices: Sequence | None = None) -> jax.stages.Compiled:
         """The executable, loaded (`loaded`), for a run whose step lowered as `lowered` and compiles under
         `options`: refused where that is another program than the one compiled ahead, a config, a data
         shape, a rung or a Dew that differs, or other XLA options than it compiled under (`_fingerprint`),
@@ -633,7 +639,7 @@ class AheadOfTime:
                 "the step compiled ahead is another program than the one this run compiles first, or "
                 "compiled under other XLA options: compile it ahead from this run's config, data and options "
                 "(dew lower, target:ahead), with this Dew, and no plan recorded for another rung")
-        return self.loaded()
+        return self.loaded(devices)
 
     def pretrace_admits(self, live_key: dict[str, JSON] | None, *, devices: Sequence,
                         has_sampled: bool, has_prepare: bool = False) -> bool:
@@ -647,7 +653,8 @@ class AheadOfTime:
                 or (has_prepare != (self.prepare is not None))):
             return False
         found = list(devices)
-        if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
+        if not self._assigned(found) or not compiling.compiled_as_here(
+                found, tuned=self.tuned, at_run=self.at_run):
             return False
         live = BuildTarget.of(found)
         if self.built.differences(live):
@@ -663,7 +670,7 @@ class AheadOfTime:
     ) -> dict[ProgramRole, jax.stages.Compiled] | None:
         """Deserialize the step and its admitted companions, each by its role, after `pretrace_admits` was
         agreed across every rank (rows 18790, 18939, 18941); None where one is missing or does not load."""
-        if has_prepare and self.prepare is None:
+        if (has_prepare and self.prepare is None) or not self._assigned(devices):
             return None
         companions: dict[ProgramRole, AheadProgram | None] = {
             "sampled": self.sampled if has_sampled else None,
@@ -948,13 +955,13 @@ class BuildTarget:
         """Whether this process has the backend whose devices are its own (`own_backend`)."""
         return (backend := self.own_backend) is None or backend in backends()
 
-    def loaded_devices(self) -> list:
-        """Its own devices (`own_devices`), which a loader loads onto and checks (`held`): a process without
-        their backend is refused as another target, the backend named."""
+    def loaded_devices(self, ids: Sequence[int] | None = None) -> list:
+        """Select the recorded assignment on its own backend. Named programs target its first devices."""
         if not self.in_process:
             raise ValueError(f"these programs were compiled for devices of {self.own_backend}, which this "
                              "process has none of")
-        return self.own_devices()
+        devices = self.own_devices()
+        return devices[:self.devices] if ids is None else _program_devices(devices, ids)
 
     @property
     def own_backend(self) -> str | None:
@@ -1058,6 +1065,7 @@ class AheadPrograms:
             )
         _current(path, "programs", [*programs.programs.values(),
                                     *(each.executable for each in (programs.kept or {}).values())])
+        _assigned(path, (programs.probes or {}).values())
         return programs
 
     def loaded(self) -> dict[str, jax.stages.Compiled]:
@@ -1067,7 +1075,7 @@ class AheadPrograms:
         or its host are not the target they were built for, and where they would not run as this process's
         own compile of them (`compiling.compiled_as_here`: untuned where it tunes, or a choice left to run
         time, `at_run`); each is admitted as a compiled program is (`dew.communicators.admit`)."""
-        devices = self.target.loaded_devices()[:self.target.devices]
+        devices = self.target.loaded_devices()
         self.target.held(devices)
         if not compiling.compiled_as_here(devices, tuned=self.tuned, at_run=bool(self.at_run)):
             raise ValueError(
@@ -1157,6 +1165,14 @@ def _current(path: str | Path, what: str, held: Sequence[object]) -> None:
                          "load: compile them ahead again")
 
 
+def _assigned(path: str | Path, held: Iterable[Executable]) -> None:
+    """Refuse the file at `path` where an executable it loads onto its recorded devices (a step, a runtime
+    probe, `held`) was saved without them, by an earlier Dew: it is compiled again (`probes_handed`)."""
+    if any(executable.device_ids is None for executable in held):
+        raise ValueError(f"{path} holds a step or runtime probe saved without its device assignment; compile "
+                         "it ahead again")
+
+
 def host_cpu() -> str | None:
     """This host's processor as a CPU target states it (`BuildTarget.cpu`): as XLA's CPU compile, which
     chooses a program's code by it, reads it to key its own persistent programs
@@ -1204,6 +1220,8 @@ class Keeping:
     def __init__(self) -> None:
         self.kept: dict[str, KeptProgram] = {}
         self.refused: dict[str, str] = {}
+        self.platform: str | None = None
+        """The platform the programs kept run on, the first's, whatever the default: the file's (`save`)."""
 
     def heard(self, program: OuterProgram, lowered: jax.stages.Lowered,
               executable: jax.stages.Compiled) -> None:
@@ -1221,9 +1239,9 @@ class Keeping:
         loaded = communicators.loaded_program(executable)
         if loaded is None:
             # Compiled for devices this process has not loaded (a compile-only GPU's), refused before it is
-            # serialized: no program of its default backend.
+            # serialized: no program any of its backends runs.
             self.refused[named] = "it was compiled for devices this process has not loaded (a compile-only " \
-                                  "target's), outside the process's default backend"
+                                  "target's)"
             return
         try:
             serialized = Executable.of(executable)
@@ -1233,25 +1251,25 @@ class Keeping:
             self.refused[named] = f"its executable does not serialize: {refusal}"
             return
         ran = loaded.devices
-        if not set(ran) <= set(jax.devices()):
-            # The file's target is the process's default backend's (`save`), which this program is none of.
-            self.refused[named] = f"it runs on {sorted({device.platform for device in ran})} devices, " \
-                                  "outside the process's default backend"
+        if self.platform not in (None, ran[0].platform):
+            self.refused[named] = f"it runs on {ran[0].platform} devices, beside programs kept for " \
+                                  f"{self.platform} ones, the file's target"
             return
+        self.platform = ran[0].platform
         devices = tuple(device.id for device in ran)
         # By its devices too (`options.placed`): one program kept for two of a host's devices is two.
         self.kept[options.placed(fingerprint, devices)] = KeptProgram(program.called, serialized, devices)
 
     def save(self, path: str | Path) -> AheadPrograms:
-        """Write the programs kept so far to `path` with this process's target, for `kept` in a process of
-        it; returns what it wrote. Each program it could not keep is logged with its reason (`refused`). The
-        target states what its programs need of a device (`programs_need`), not the limit of the GPU that
-        kept them, so a smaller GPU that admits them loads them (row 8711, as rows 8094 and 8371 for a
-        build compiled ahead)."""
+        """Write the programs kept so far to `path` with the target of the devices they run on (`platform`),
+        for `kept` in a process of it; returns what it wrote. Each program it could not keep is logged with
+        its reason (`refused`). The target states what its programs need of a device (`programs_need`), not
+        the limit of the GPU that kept them, so a smaller GPU that admits them loads them (row 8711, as rows
+        8094 and 8371 for a build compiled ahead)."""
         for named, reason in self.refused.items():
             _log.warning("the program %s is not kept, and compiles where the file is handed: %s", named,
                          reason)
-        devices = jax.devices()
+        devices = jax.devices(self.platform)
         need = programs_need(devices[0], [(kept.executable.memory, 0, 0) for kept in self.kept.values()])
         target = dataclasses.replace(BuildTarget.of(devices), memory=need)
         cpu_stated(target, devices)
@@ -1328,27 +1346,25 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         yield programs
 
 
-def probes_built(device, programs: Sequence[Libraries]
+def probes_built(devices: Sequence, programs: Sequence[Libraries]
                  ) -> tuple[dict[str, Executable] | None, tuple[str, ...]]:
-    """The runtime's probes of a GPU of `device`'s target (`runtime_calls.probes_compiled`), compiled over
-    their operands' shapes on that compile-only GPU and run nowhere, by their fingerprints, and the library
-    calls `programs` make (`libraries`), each once, sorted: the handles a run of them readies, and the
-    probes it makes them by as it readies (each call's probe types in turn) and as it admits each program
-    (that program's own types first). What it takes in place of compiling each (`probes_handed`), admitted
-    as its programs are: none leaving a choice to run time (`Libraries.at_run`: a convolution's
-    algorithm, row 20333), which its run compiles on its GPU. No probe for a device the runtime probes none
-    of (`runtime_started`: XLA's GPUs alone, `cuda` compile-only)."""
+    """Compile each requested probe once per device. JAX serializes the device ID in a single-device
+    sharding, so these probes cannot be handed across GPUs. Share probes across all programs that
+    request them, excluding algorithms the device must pick at run time."""
     called = [program.calls for program in programs]
     calls = tuple(sorted({call for each in called for call in each}))
-    if device.platform not in XLA_GPU_PLATFORMS:
+    if not calls or devices[0].platform not in XLA_GPU_PLATFORMS:
         return None, calls
-    # Probe selection and admission inspect the same executable. Keep only its library
-    # facts for this collection, including probes shared by several step programs.
-    inspect = functools.cache(libraries)
-    with collecting() as collected:
-        probes_compiled(device, (dict.fromkeys(calls, ()), *called), inspect)
-    return {digest: Executable.of(executable) for digest, executable in collected.items()
-            if not inspect(executable).at_run}, calls
+    requests = (dict.fromkeys(calls, ()), *called)
+
+    def on(device):
+        inspect = functools.cache(libraries)
+        with collecting() as collected:
+            probes_compiled(device, requests, inspect)
+        return {options.placed(digest, [device.id]): Executable.of(executable, target=[device])
+                for digest, executable in collected.items() if not inspect(executable).at_run}
+
+    return {key: probe for group in compiling.independent(devices, on) for key, probe in group.items()}, calls
 
 
 def probes_handed(probes: Mapping[str, Executable] | None = None, target: BuildTarget | None = None,
@@ -1365,8 +1381,8 @@ def probes_handed(probes: Mapping[str, Executable] | None = None, target: BuildT
     def on(device) -> dict[str, Callable[[], jax.stages.Compiled]]:
         if one.differences(BuildTarget.of([device])):
             return {}
-        return {options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
-                for digest, probe in (probes or {}).items()}
+        return {key: functools.partial(probe.loaded, [device])
+                for key, probe in (probes or {}).items() if probe.device_ids == (device.id,)}
 
     return handing(on, calls)
 
@@ -1498,7 +1514,7 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     uses = [libraries(executable) for executable in executables]
     left = tuple(name for name, usage in zip(programs, uses, strict=True) if usage.at_run)
     # The runtime's probes beside them, which their load takes in place of compiling (none a memory's build).
-    probes, calls = (None, None) if memory_only else probes_built(gpus[0], uses)
+    probes, calls = (None, None) if memory_only else probes_built(gpus[:1], uses)
     return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiled_on=gpus[0]),
                          built, tuned=tuned, at_run=left, probes=probes, calls=calls)
 
@@ -2072,9 +2088,7 @@ def compile_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Bat
 def fit_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], dataset: Dataset | Loader | Handed,
                               fit: FitArguments) -> FitPlan:
     """What `trainer.fit(dataset, **fit)` runs (`Trainer._fit_plan`, which states `fit`'s defaults)."""
-    from dew.training.runtime import ready_process
-
-    ready_process()
+    trainer._ready()
     return trainer._fit_plan(dataset, ahead=True, **fit)
 
 
@@ -2244,10 +2258,10 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
                    for path, dtype in sorted(planned.candidate.copies.items()))
     uses = [libraries(executable) for executable, _, _ in programs]
-    probes, calls = probes_built(devices[0], uses)
+    probes, calls = probes_built(devices, uses)
     return AheadOfTime(
         generation, len(devices), dict(trainer.device_mesh.shape),
-        fingerprint, Executable.of(compiled),
+        fingerprint, Executable.of(compiled, target=devices),
         flops=step_flops(compiled),
         argument_bytes=memory.argument, output_bytes=memory.output, alias_bytes=memory.alias,
         temp_bytes=memory.temp, code_bytes=memory.generated_code, live_bytes=memory.live, plan=trainer.plan,

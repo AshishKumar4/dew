@@ -915,8 +915,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         refused: list[JSON] = [refusal_record(*refusal) for refusal in refusals.refused_launches()
                                if refusal not in held]
         rewrites: list[JSON] = [rewrite_record(made) for made in recorded.rewritten]
-        stored: dict[str, JSON] = {str(outcome): count for outcome, count in recorded.stored.items()}
-        self.kernels.update(spills=spills, refused=refused, rewrites=rewrites, stored=stored)
+        self.kernels.update(spills=spills, refused=refused, rewrites=rewrites)
         if split is None:
             allocators = [device_memory(device) for device in local_devices(self.mesh)]
             raise PlanRefused(self.probes, allocators, candidates, self.unmeasured_lighter(),
@@ -1076,10 +1075,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # Taken where every process holds it alone: each holds its own by its own code's bytes, and one
         # compiling while a peer takes its own would wait on XLA's compile as the peer steps on.
         kept = self._taken(looked)
+        assignment = tuple(self.mesh.devices.flat) if ahead is not None else ()
         if ahead is not None:
             self.costs.whole = False
-            executable, self.ahead = admitted_or_missed(lambda: ahead.taken(candidate.lowered, options),
-                                                        self.refusals), None
+            executable, self.ahead = admitted_or_missed(
+                lambda: ahead.taken(candidate.lowered, options, devices=assignment), self.refusals), None
         elif kept is not None:
             executable, taken = kept, True
         else:
@@ -1113,7 +1113,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     sampled = candidate.sampled()
                     sampled_ahead = ahead.sampled
                     loaded = admitted_or_missed(
-                        lambda: sampled_ahead.taken(sampled, jax.devices(), options), self.refusals)
+                        lambda: sampled_ahead.taken(sampled, assignment, options), self.refusals)
                 self.sampled = None if loaded is None else Companion(sampled, loaded)
                 fit, headroom, admitted = self.fitting(loaded, candidate, options)
             else:
@@ -1131,7 +1131,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     prep_lowered = candidate.prepare()
                     prep_ahead = ahead.prepare
                     loaded_prep = admitted_or_missed(
-                        lambda: prep_ahead.taken(prep_lowered, jax.devices(), options), self.refusals)
+                        lambda: prep_ahead.taken(prep_lowered, assignment, options), self.refusals)
                 self.prepare = None if loaded_prep is None else Companion(prep_lowered, loaded_prep)
                 prep_fit, prep_room, prep_admitted = self.fitting(
                     loaded_prep, candidate, options, role="prepare")
@@ -1243,7 +1243,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         refused_by = (None if probe.fits or (failure is None and judged is not None)
                       else "no executable" if failure is None else f"{type(failure).__name__}: {failure}")
         work: dict[str, JSON] = {
-            "derivations": {str(outcome): count for outcome, count in recorded.stored.items()},
             "verdicts": {str(outcome): count for outcome, count in recorded.verdicts.items()},
             "cache_hits": ledger.hits, "cache_misses": ledger.misses, "backend": ledger.backend()}
         probe = dataclasses.replace(probe, refusal=refused_by, work=work, spent=ledger.elapsed,

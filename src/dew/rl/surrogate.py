@@ -38,7 +38,7 @@ import math
 import jax
 import jax.numpy as jnp
 
-from dew.nn.precision import at_least_fp32, softplus, weighted_total
+from dew.nn.precision import softplus, weighted_total, widened
 from dew.rl.advantage import MEAN_EPS, masked_mean
 
 LOG_RATIO_CLAMP = 20.0
@@ -66,9 +66,8 @@ def token_log_ratio(log_probs: jax.Array, old_log_probs: jax.Array) -> jax.Array
     masked token mean of its negation. The result is fp32, or the
     log-probabilities' dtype when that is wider (`at_least_fp32`).
     """
-    log_probs = jnp.asarray(log_probs)
-    work = at_least_fp32(log_probs.dtype)
-    log_ratio = log_probs.astype(work) - jnp.asarray(old_log_probs, work)
+    log_probs = widened(log_probs)
+    log_ratio = log_probs - jnp.asarray(old_log_probs, log_probs.dtype)
     return jnp.clip(log_ratio, -LOG_RATIO_CLAMP, LOG_RATIO_CLAMP)
 
 
@@ -80,8 +79,7 @@ def _segment_totals(values: jax.Array, mask: jax.Array,
     data parallelism the reduction stays on the device that holds the row.
     Without `segments` each row is one sequence.
     """
-    values = jnp.asarray(values)
-    values = values.astype(at_least_fp32(values.dtype))
+    values = widened(values)
     keep = mask.astype(values.dtype)
     kept = jnp.where(keep != 0, values, 0) * keep
     width = values.shape[1]
@@ -153,14 +151,28 @@ def sequence_log_ratio(log_probs: jax.Array, old_log_probs: jax.Array,
     does. Either way, the result is clamped above at 10, which bounds what
     is exponentiated.
     """
-    log_probs = jnp.asarray(log_probs)
-    log_probs = log_probs.astype(at_least_fp32(log_probs.dtype))
+    log_probs = widened(log_probs)
     log_ratio = log_probs - jnp.asarray(old_log_probs, log_probs.dtype)
     pooled = segment_mean(log_ratio, mask, segments)
     # A test pins these gradients, because dropping a stop_gradient would not change the value.
     sequence = (log_probs - jax.lax.stop_gradient(log_probs)
                 + jax.lax.stop_gradient(pooled))
     return jnp.clip(sequence, max=SEQUENCE_RATIO_CLAMP)
+
+
+def _per_token(advantages: jax.Array, dtype) -> jax.Array:
+    """`advantages` in `dtype`, a completion's `[B]` broadcast over its tokens (`[B, 1]`), a token's `[B, T]`
+    as given."""
+    advantages = jnp.asarray(advantages, dtype)
+    return advantages[:, None] if advantages.ndim == 1 else advantages
+
+
+def _ratio_metrics(clipped: jax.Array, log_ratio: jax.Array, keep: jax.Array) -> dict[str, jax.Array]:
+    """verl's ratio metrics over the unmasked tokens `keep`: the share the clip changed (`clipped`), none
+    clipped below, and the mean of `-log_ratio` (`ppo_kl`); a dual clip sets the lower share itself."""
+    return {"pg_clipfrac": masked_mean(clipped.astype(jnp.float32), keep),
+            "pg_clipfrac_lower": jnp.zeros((), jnp.float32),
+            "ppo_kl": masked_mean(-log_ratio, keep)}
 
 
 def clipped_surrogate_terms(log_ratio: jax.Array, advantages: jax.Array, mask: jax.Array,
@@ -190,22 +202,15 @@ def clipped_surrogate_terms(log_ratio: jax.Array, advantages: jax.Array, mask: j
         raise ValueError("the dual clip caps a negative advantage, so it needs "
                          f"dual_clip > 1, got {dual_clip}")
 
-    log_ratio = jnp.asarray(log_ratio)
-    log_ratio = log_ratio.astype(at_least_fp32(log_ratio.dtype))
-    advantages = jnp.asarray(advantages, log_ratio.dtype)
-    if advantages.ndim == 1:
-        advantages = advantages[:, None]
+    log_ratio = widened(log_ratio)
+    advantages = _per_token(advantages, log_ratio.dtype)
     keep = mask.astype(jnp.float32)
 
     ratio = jnp.exp(log_ratio)
     unclipped = -advantages * ratio
     clipped = -advantages * jnp.clip(ratio, 1 - epsilon_low, 1 + epsilon_high)
     worse = jnp.maximum(unclipped, clipped)
-    aux = {
-        "pg_clipfrac": masked_mean(jnp.greater(clipped, unclipped).astype(jnp.float32), keep),
-        "pg_clipfrac_lower": jnp.zeros((), jnp.float32),
-        "ppo_kl": masked_mean(-log_ratio, keep),
-    }
+    aux = _ratio_metrics(jnp.greater(clipped, unclipped), log_ratio, keep)
     if dual_clip is None:
         return worse, aux
     capped = -advantages * dual_clip
@@ -227,21 +232,14 @@ def cispo_terms(log_probs: jax.Array, old_log_probs: jax.Array, advantages: jax.
     gradient of its own log-probability, however far its ratio moved.
     `pg_clipfrac` counts tokens whose ratio the clip changed.
     """
-    log_probs = jnp.asarray(log_probs)
-    log_probs = log_probs.astype(at_least_fp32(log_probs.dtype))
+    log_probs = widened(log_probs)
     log_ratio = token_log_ratio(log_probs, old_log_probs)
-    advantages = jnp.asarray(advantages, log_probs.dtype)
-    if advantages.ndim == 1:
-        advantages = advantages[:, None]
+    advantages = _per_token(advantages, log_probs.dtype)
     keep = mask.astype(jnp.float32)
     ratio = jnp.exp(log_ratio)
     clipped = jnp.clip(ratio, 1 - epsilon_low, 1 + epsilon_high)
     terms = -jax.lax.stop_gradient(clipped) * advantages * log_probs
-    aux = {
-        "pg_clipfrac": masked_mean((ratio != clipped).astype(jnp.float32), keep),
-        "pg_clipfrac_lower": jnp.zeros((), jnp.float32),
-        "ppo_kl": masked_mean(-log_ratio, keep),
-    }
+    aux = _ratio_metrics(ratio != clipped, log_ratio, keep)
     return terms, aux
 
 
@@ -260,9 +258,8 @@ def k3_kl(log_probs: jax.Array, ref_log_probs: jax.Array) -> jax.Array:
     Aggregate it over the same tokens and in the same way as the policy
     loss, and add `beta` times the result.
     """
-    log_probs = jnp.asarray(log_probs)
-    work = at_least_fp32(log_probs.dtype)
-    diff = jnp.asarray(ref_log_probs, work) - log_probs.astype(work)
+    log_probs = widened(log_probs)
+    diff = jnp.asarray(ref_log_probs, log_probs.dtype) - log_probs
     diff = jnp.clip(diff, -KL_DIFF_CLAMP, KL_DIFF_CLAMP)
     return jnp.clip(sampled_kl(diff), -KL_CLAMP, KL_CLAMP)
 
@@ -404,8 +401,7 @@ def clipped_value_loss_terms(predicted: jax.Array, returns: jax.Array, old_value
     them.
     """
     # Ported from verl compute_value_loss at d040717.
-    predicted = jnp.asarray(predicted)
-    predicted = predicted.astype(at_least_fp32(predicted.dtype))
+    predicted = widened(predicted)
     returns = jax.lax.stop_gradient(jnp.asarray(returns, predicted.dtype))
     old_values = jax.lax.stop_gradient(jnp.asarray(old_values, predicted.dtype))
     clipped = jnp.clip(predicted, old_values - clip, old_values + clip)
@@ -423,20 +419,15 @@ def gmpo_terms(log_probs: jax.Array, old_log_probs: jax.Array, advantages: jax.A
     the two for another, `(prod_t min(r_t A, clip(r_t) A))^(1/|o|) sgn(A)` written in log space as the
     paper's algorithm computes it; a session-mean reduction gives the paper's `1/G` average over the
     sequences. A sequence is a row, or with `segments` one packed chain (`segment_mean`)."""
-    log_probs = jnp.asarray(log_probs)
-    log_probs = log_probs.astype(at_least_fp32(log_probs.dtype))
+    log_probs = widened(log_probs)
     log_ratio = log_probs - jnp.asarray(old_log_probs, log_probs.dtype)
-    advantages = jnp.asarray(advantages, log_probs.dtype)
-    if advantages.ndim == 1:
-        advantages = advantages[:, None]
+    advantages = _per_token(advantages, log_probs.dtype)
     clipped = jnp.clip(log_ratio, jnp.log1p(-epsilon_low), jnp.log1p(epsilon_high))
     kept = jnp.where(advantages > 0, jnp.minimum(log_ratio, clipped), jnp.maximum(log_ratio, clipped))
     pooled = segment_mean(kept, mask, segments)
     terms = -advantages * jnp.exp(jnp.minimum(pooled, SEQUENCE_RATIO_CLAMP))
     keep = mask.astype(jnp.float32)
-    aux = {"pg_clipfrac": masked_mean((kept != log_ratio).astype(jnp.float32), keep),
-           "pg_clipfrac_lower": jnp.zeros((), jnp.float32),
-           "ppo_kl": masked_mean(-log_ratio, keep)}
+    aux = _ratio_metrics(kept != log_ratio, log_ratio, keep)
     return terms, aux
 
 
@@ -445,10 +436,7 @@ def reinforce_terms(log_probs: jax.Array, advantages: jax.Array,
     """REINFORCE's per-token terms, `-A * log pi`, with no ratio to the sampler's policy: RLOO's
     estimator (arXiv:2402.14740, equation 6) on each token's log-likelihood, a constant reduction of
     one token summing them into the sequence's."""
-    log_probs = jnp.asarray(log_probs)
-    log_probs = log_probs.astype(at_least_fp32(log_probs.dtype))
-    advantages = jnp.asarray(advantages, log_probs.dtype)
-    if advantages.ndim == 1:
-        advantages = advantages[:, None]
+    log_probs = widened(log_probs)
+    advantages = _per_token(advantages, log_probs.dtype)
     zero = jnp.zeros((), jnp.float32)
     return -advantages * log_probs, {"pg_clipfrac": zero, "pg_clipfrac_lower": zero, "ppo_kl": zero}

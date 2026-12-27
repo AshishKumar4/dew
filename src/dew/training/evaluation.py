@@ -707,7 +707,7 @@ class _MetricPrograms(Protocol):
     @property
     def reads(self) -> type: ...
 
-    def metric_programs(self, artifact, device) -> None: ...
+    def metric_programs(self, artifact) -> None: ...
 
 
 @runtime_checkable
@@ -926,12 +926,8 @@ def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate
 
     def scoring_rules(produced):
         if jax.process_index() == 0:
-            from dew._devices import deviceless
-
-            target = mesh.devices.flat[0]
-            device = target if deviceless(target) else jax.local_devices()[0]
             for metric in local:
-                metric.metric_programs(_pick(_artifacts(produced), metric.reads), device)
+                metric.metric_programs(_pick(_artifacts(produced), metric.reads))
 
     with jax.set_mesh(mesh):
         for index, batch in enumerate(batches, start=start):

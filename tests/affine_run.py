@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 
-from dew.artifacts import Representations
+from dew.artifacts import Decisions, Representations
 from dew.data.dataset import Loader
 from dew.objectives.base import Aux, EMASpec, Objective, mean_of_totals, merge_totals
 
@@ -132,6 +132,20 @@ class Features(Regression):
         params = params if step.ema is None else step.ema
         return Representations(features=self.model.apply(params, batch["x"]),
                                labels=batch["index"])
+
+
+class Answering(Regression):
+    """An objective whose validation answers one two-option question a row from its outputs."""
+
+    def _validation_scores(self, params, batch, step):
+        statistics, _ = self.loss(params, batch, step)
+        answers = jax.nn.softmax(self.model.apply(params, batch["x"]))[:, None]
+        asked = answers.shape[:2]
+        labels = jnp.zeros(asked, jnp.int32)
+        return statistics, Decisions(
+            probabilities=answers, options=jnp.ones(answers.shape, bool), labels=labels,
+            targets=jax.nn.one_hot(labels, answers.shape[-1]), ordinal=jnp.zeros(asked, bool),
+            scored=jnp.ones(asked, bool))
 
 
 class Spread:

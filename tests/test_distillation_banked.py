@@ -179,15 +179,17 @@ def _banked_on_two_devices(student, teacher, shared, hosted, held, monkeypatch, 
     # Each bank its start stacked on the host taken over by the state, no copy of it made: every one donated
     # (a teacher sharing none, whose runs bank whole); one its held rows are the rows of, placed perhaps on
     # its own buffers, copied, the teacher's to read again (each run above).
-    made: list[tuple[jax.Array, set[int]]] = []
+    # The student's runs its stage-local state stacks, made the same way by their leading shape
+    # (`execution.staged_held`), are taken over alike.
+    made: list[tuple[jax.Array, set[int], tuple]] = []
     with monkeypatch.context() as patched:
-        patched.setattr("dew.training.execution.host_bank", lambda rows, target, stacked: made.append(
-            (host_bank(rows, target, stacked), stacked)) or made[-1][0])
+        patched.setattr("dew.training.execution.host_bank", lambda rows, target, stacked, *shape: made.append(
+            (host_bank(rows, target, stacked, *shape), stacked, shape)) or made[-1][0])
         whole = placed(()).fit(BATCH, steps=1, log_every=100)
     banks = [bank for keys, bank in flatten_dict(whole.variables[TEACHER]["params"]).items()
              if any(len(group_layers(name) or ()) > 1 for name in keys)]
-    assert len(made) == len(banks) and all(bank.is_deleted() == (id(bank) in stacked)
-                                           for bank, stacked in made), len(made)
+    assert sum(not shape for _, _, shape in made) == len(banks), len(made)
+    assert all(bank.is_deleted() == (id(bank) in stacked) for bank, stacked, _ in made)
     assert banks or teacher.model.loop is not None
 
 

@@ -181,6 +181,12 @@ def at_least_fp32(dtype: DTypeLike | None, *more: DTypeLike | None) -> jnp.dtype
     return functools.reduce(jnp.promote_types, floors, jnp.dtype(jnp.float32))
 
 
+def widened(x) -> jax.Array:
+    """`x` as an array of at least float32 (`at_least_fp32`): a float64 one's own dtype."""
+    x = jnp.asarray(x)
+    return x.astype(at_least_fp32(x.dtype))
+
+
 def rms_statistics(x: jax.Array, epsilon: float, *, axis=-1, keepdims: bool = True,
                    count: int | None = None) -> tuple[jax.Array, jax.Array]:
     """Mean square and inverse RMS in at least fp32. A padded kernel tile supplies its logical
@@ -188,7 +194,7 @@ def rms_statistics(x: jax.Array, epsilon: float, *, axis=-1, keepdims: bool = Tr
     by the reciprocal count, as XLA's mean does. Callers own when the inverse, normalized values and
     learned scale round. The count's reciprocal is a Python float, where `jnp.reciprocal` of the count's
     array is an integer power, which a Pallas Triton kernel cannot lower on a folded constant."""
-    wide = x.astype(at_least_fp32(x.dtype))
+    wide = widened(x)
     # A multiply carries the caller's mark; otherwise keep square's own JVP.
     square = wide * wide if _MARKING.get() else jnp.square(wide)
     if count is None:
@@ -660,7 +666,7 @@ def logistic_value(x) -> jax.Array:
     differentiates nothing, calls as it is (`activation_and_slope`, the recurrence step's and conv's). JAX's
     derivative of it is no number where `e^-x` overflows (below x near -88 in fp32): what JAX differentiates
     takes `activations.logistic`."""
-    work = jnp.asarray(x).astype(at_least_fp32(jnp.asarray(x).dtype))
+    work = widened(x)
     return 1.0 / (1.0 + accurate_exp(-work))
 
 
@@ -689,7 +695,7 @@ def softplus_series(x) -> jax.Array:
     plus `2 s (s^2 / 3 + ...) - y^2 / (2 + y)`, its one large rounding the last, as exact as XLA's CPU `log1p`
     (jax 0.12.1). In at least float32, rounded once to `x`'s dtype; derivative `activations.logistic`."""
     given = jnp.asarray(x)
-    x = given.astype(at_least_fp32(given.dtype))
+    x = widened(given)
     y = accurate_exp(-jnp.abs(x))
     leading = y / (1.0 + 0.5 * y)
     square = 0.25 * (leading * leading)
@@ -724,7 +730,7 @@ def _softplus_value(x) -> jax.Array:
         return softplus_series(given)
 
     def native(value: jax.Array) -> jax.Array:
-        return jax.nn.softplus(value.astype(at_least_fp32(value.dtype))).astype(value.dtype)
+        return jax.nn.softplus(widened(value)).astype(value.dtype)
 
     return jax.lax.platform_dependent(given, **on_cuda(native), rocm=native, default=softplus_series)
 
@@ -1304,7 +1310,7 @@ def l2_normed(x: jax.Array, dtype, eps: float = L2NORM_EPS) -> jax.Array:
 def _unit_rows_value(eps: float, x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`x`'s rows in at least fp32 over their lengths along its last axis, and their inverse lengths
     `rsqrt(sum(wide^2) + eps)` (its reduced axis kept): `tangent_meanings.unit_rows`' value."""
-    wide = x.astype(at_least_fp32(x.dtype))
+    wide = widened(x)
     inverse = jax.lax.rsqrt(jnp.sum(jnp.square(wide), axis=-1, keepdims=True) + eps)
     return wide * inverse, inverse
 
@@ -1484,7 +1490,7 @@ def scaled(x: jax.Array, factor: float) -> jax.Array:
     bf16 first would shrink every product by a systematic 0.12%."""
     if factor == 1.0:
         return x
-    return (x.astype(at_least_fp32(x.dtype)) * factor).astype(x.dtype)
+    return (widened(x) * factor).astype(x.dtype)
 
 
 def rounded_to(x: jax.Array, dtype: Dtype) -> jax.Array:
@@ -1853,7 +1859,7 @@ def fp32_sum(values: jax.Array, axes: tuple[int, ...]) -> jax.Array:
     (`widened_reduction`, the tests'), as its products' sums are. Integers sum as `jnp.sum`."""
     if not jnp.issubdtype(values.dtype, jnp.floating):
         return jnp.sum(values, axes)
-    wide = values.astype(at_least_fp32(values.dtype))
+    wide = widened(values)
     (total,) = widened_reduction(lambda held: (jnp.sum(held, axes),), wide)
     return total.astype(values.dtype)
 
@@ -1876,13 +1882,13 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
 def _compensated(axes: tuple[int, ...], values: jax.Array, residual: jax.Array) -> jax.Array:
     """The pair's rounded sum, protected (`dew.nn.derivatives.declared_tangent`) so the algebra cannot
     cancel its residual."""
-    wide = values.astype(at_least_fp32(values.dtype))
+    wide = widened(values)
     return summed_total((wide, residual.astype(wide.dtype)), axes).astype(values.dtype)
 
 
 def _compensated_one(axes: tuple[int, ...], values: jax.Array) -> jax.Array:
     """`_compensated` of one word, its residual zero."""
-    wide = values.astype(at_least_fp32(values.dtype))
+    wide = widened(values)
     return summed_total((wide, jnp.zeros_like(wide)), axes).astype(values.dtype)
 
 

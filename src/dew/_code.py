@@ -142,31 +142,23 @@ class _Unreviewed(Exception):
 
 
 @functools.cache
-def _closure_digest(roots: tuple[str, ...], within: tuple[str, ...] | None = None,
-                    apart: tuple[str, ...] = ()) -> str:
+def _closure_digest(roots: tuple[str, ...], apart: tuple[str, ...] = ()) -> str:
     """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
-    passing through none `apart` names, those `within` names alone where given (a package's every module
-    beneath it), each by its path and contents as this process's snapshot of the tree holds them
-    (`_digest`); raising `_Unreviewed`, `_Changed` or `_Untied` where no closure bounds it."""
+    passing through none `apart` names, each by its path and contents as this process's snapshot of the tree
+    holds them (`_digest`); raising `_Unreviewed`, `_Changed` or `_Untied` where no closure bounds it."""
     modules, sites = _kept_closure(roots, apart)
     unreviewed = sorted(set(sites) - REVIEWED.keys())
     if unreviewed:
         raise _Unreviewed(", ".join(unreviewed))
-    if within is not None:
-        modules = [module for module in modules if beneath(module, within)]
     return _digest(modules)
 
 
 @functools.cache
-def code_digest(*roots: str, within: tuple[str, ...] | None = None,
-                apart: tuple[str, ...] | None = None) -> str:
+def code_digest(*roots: str, apart: tuple[str, ...] | None = None) -> str:
     """The digest of the modules `roots` name and every module of Dew's their code can import (`closure`),
     each by its path and contents as this process's snapshot of the tree holds them (`_TREE`), the
     release's version (`dew._version`) not read: what a record of what those modules computed keys on.
-    `within`, where given, keeps the closure's modules it names alone (a package's every module beneath
-    it): a record whose computation runs that code alone, every other module of the closure read only as
-    values the record keys apart (a derivation, `dew.algebra.stored.key`), so an edit of one moves none of
-    it. `apart`, where given, leaves out the modules it names and those the roots reach only through them
+    `apart`, where given, leaves out the modules it names and those the roots reach only through them
     (`closure`'s walk passes through none, nor reads their files or import sites): code whose results the
     record reads only as values its key holds (a certification's
     verdicts, which a stored kernel decision's key holds as the configs refused, `kernel_names.record_code`).
@@ -175,9 +167,8 @@ def code_digest(*roots: str, within: tuple[str, ...] | None = None,
     tree was listed (`_Changed`): keyed by the snapshot, as the process's imports are by the tree they
     read."""
     try:
-        # One call shape a closure's digest is cached by (`scoped_digest`'s, `within` and `apart` left out).
-        return (_closure_digest(roots) if within is None and apart is None
-                else _closure_digest(roots, within, apart or ()))
+        # One call shape a closure's digest is cached by (`scoped_digest`'s, `apart` left out).
+        return _closure_digest(roots) if apart is None else _closure_digest(roots, apart)
     except _Unreviewed as unreviewed:
         # Its text: a log that keeps its records keeps what they hold, an exception's every caller's frame
         # with it (a server's step, and the server past its last name).
@@ -588,7 +579,7 @@ def _kept_closure(roots: tuple[str, ...], apart: tuple[str, ...] = ()
     """`closure(*roots, apart=apart)`, kept beside the compilation cache the verdicts it keys live in
     (`kept_beside`), one record a set of roots (the walk's policy, `_policy`, the Python that parsed it and
     the roots naming it), or where `DEW_CODE_DIR` names (a directory many processes and machines share, as
-    `DEW_DERIVED_DIR` is the derivations'), each closure a record of its own, named by its contents too (each
+    `DEW_DERIVED_DIR` is the verdicts'), each closure a record of its own, named by its contents too (each
     module's and each lookup the walk made), so trees whose closures differ (two commits run side by side)
     keep theirs apart and trees whose closures agree share one; none is removed there (a node may be reading
     it: the shared mount's trim removes them), nor replaced (`keep`'s `once`), nor touched by a read. A start

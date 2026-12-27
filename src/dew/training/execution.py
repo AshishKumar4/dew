@@ -36,7 +36,6 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew.batch import FROZEN, PROBES, Variables, at_path, merge, placed_at, select, thaw
 from dew.distributed.batches import batch_shardings
-from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.distributed.host import transfer
 from dew.distributed.placement import placed_shapes
 from dew.inference.banks import (
@@ -66,6 +65,7 @@ if TYPE_CHECKING:
     from dew.data.pipeline import DeviceStep
     from dew.distributed.placement import Placement
     from dew.state import TrainState
+    from dew.training.stages import StageLocal
 
 BANK_MEMORY = "pinned_host"
 """Where a layer's bank sits beside the accelerator: the stack fetches one
@@ -771,54 +771,85 @@ def held_banks(objective, held: Variables | None, placement=None, *, shared: boo
     return banked_frozen(objective, held, stack, held_release(held) if shared else None, nested=True)
 
 
-def held_initializer(objective, resolved, placement=None, *, shared: bool = False,
-                     tables: HeldRows = NO_TABLES):
+def held_initializer(objective, resolved, staging: StageLocal, placement=None, *, shared: bool = False):
     """`objective`'s initializer (`Objective.initializer`, a subclass's own among them), its held operands
     (`variables`, the held tree `initializer_of` binds) as `held_banks` lays the objective's held tree out
-    (`shared` its), and the positions among its leaves of the banks it stacked, which nothing else holds:
-    where `placement` is given, the banks placed there, which a start takes over as they are
-    (`dew.training.distributed.placed_start`'s `owned`). A bank its rows are the rows of
-    (`host_memory.whole_bank`) is the objective's, its placement perhaps its very buffers, which a start
-    copies. The operands banked are the ones the initializer binds, whatever tree they hold (a subclass's
-    snapshot of its own beside the objective's held tree, row 19919); an initializer binding no held tree, or
-    one laid out otherwise than the objective's, is the objective's as it is (row 19831: a subclass's own
-    initializer was rebuilt as the base's, which `Trainer.initial_state` honors)."""
+    (`shared` its) and `staged_held` the runs `staging` keeps stage-local, and the positions among its leaves
+    of the banks it stacked, which nothing else holds: where `placement` is given, the banks placed there,
+    which a start takes over as they are (`dew.training.distributed.placed_start`'s `owned`). A bank its rows
+    are the rows of (`host_memory.whole_bank`) is the objective's, its placement perhaps its very buffers,
+    which a start copies. The operands banked are the ones the initializer binds, whatever tree they hold (a
+    subclass's snapshot of its own beside the objective's held tree, row 19919); an initializer binding no
+    held tree, or one laid out otherwise than the objective's, is the objective's as it is (row 19831: a
+    subclass's own initializer was rebuilt as the base's, which `Trainer.initial_state` honors). The host
+    tables `staging` holds padded are padded as its placement holds them (`HeldRows.operands`)."""
     stacked: set[int] = set()
     bound = resolved.keywords.get("variables")
     if bound is None or jax.tree.structure(bound) != jax.tree.structure(
             held_traced(objective.held_variables())):
         return resolved, frozenset()
     operands = held_untraced(bound)
-    if tables.entries:
-        operands = tables.operands(operands, placement, stacked)
-    banked = held_traced(held_banks(objective, operands, placement, shared=shared, stacked=stacked))
+    if staging.tables.entries:
+        operands = staging.tables.operands(operands, placement, stacked)
+    banked = held_banks(objective, operands, placement, shared=shared, stacked=stacked)
+    banked = held_traced(staged_held(staging, banked, placement, stacked))
     initializer = type(resolved)(resolved.func, *resolved.args, **{**resolved.keywords, "variables": banked})
     return initializer, frozenset(position for position, leaf in enumerate(jax.tree.leaves(initializer))
                                   if id(leaf) in stacked)
 
 
-def host_bank(rows, target: jax.sharding.NamedSharding, stacked: set[int] | None = None) -> jax.Array:
-    """A scanned run's `rows` as one bank placed at `target`, its id into `stacked` where it is made: the bank
-    every row is its row of, in its order, where one is (`whole_bank`: an objective's held rows a placed run
-    left it, row 19303), as it is; rows an earlier run placed on its devices (a teacher a pool's FSDP fit
-    trained, global arrays whose shards no one host holds, row 19755) stacked where they lie
-    (`placed_stack`); else the rows stacked on the host, whatever memory each lies in (a held tree an
-    earlier run placed holds some on the host and some on a device, a shared layer it pruned stays), each
-    row's pages let go once the bank lands, so the host holds one bank in transit, not the stack."""
-    from dew.distributed.host import place_leaf
-    from dew.distributed.pages import evict
+def staged_held(staging: StageLocal, held: Variables | None, placement=None,
+                stacked: set[int] | None = None) -> Variables | None:
+    """`held` with each run `staging` keeps stage-local stacked as the state holds it
+    (`StageLocal.staged_held`): where `placement` (the state's variables') is given, each made one bank where
+    the state places it (`host_bank`), its id into `stacked`, which the start takes over as it is and its
+    draw passes through, its layers cut and stacked back (`layer_names.restacking`), rather than each layer
+    placed whole on every device, apart from the state, and a copy stacked beside them; without
+    `placement`, each its shape alone, which a start's trace and a start compiled ahead read."""
+    from dew.nn.backbones.layer_names import Stacked, stacked_rows
+    from dew.training.narrow import dict_keys
+
+    if held is None or not staging.sites:
+        return held
+    if placement is None:
+        return staging.staged_held(held, lambda rows, shape: jax.ShapeDtypeStruct(
+            (*shape, *np.shape(rows[0])), rows[0].dtype))
+
+    def placed(path, leaf):
+        if not isinstance(leaf, Stacked):
+            return leaf
+        target = at_path(placement, dict_keys(path))
+        # A run the state keeps nowhere is the held tree's alone, stacked where its rows lie, placed as every
+        # held leaf no variable takes is (`placed_held`).
+        return (host_bank(leaf.rows, target, stacked, leaf.leading) if isinstance(target, NamedSharding)
+                else stacked_rows(leaf.rows, leaf.leading))
+
+    return jax.tree_util.tree_map_with_path(placed, staging.staged_held(held, Stacked),
+                                            is_leaf=lambda leaf: isinstance(leaf, Stacked))
+
+
+def host_bank(rows, target: jax.sharding.NamedSharding, stacked: set[int] | None = None,
+              shape: tuple[int, ...] | None = None) -> jax.Array:
+    """A scanned run's `rows` as one bank of leading `shape` (their count where None) placed at `target`, its
+    id into `stacked` where it is made: the bank every row is its row of, in its order, where one is
+    (`whole_bank`: an objective's held rows a placed run left it, row 19303), as it is; rows an earlier run
+    placed on its devices (a teacher a pool's FSDP fit trained, global arrays whose shards no one host holds,
+    row 19755) stacked where they lie (`placed_stack`); else the rows stacked on the host one device shard at
+    a time (`StackedRows`), whatever memory each lies in (a held tree an earlier run placed holds some on the
+    host and some on a device, a shared layer it pruned stays), each row's pages let go once the bank lands,
+    so the host holds one shard of the bank in transit, never the stack."""
+    from dew.distributed.host import HostSource, StackedRows, place_leaf
     from dew.nn.host_memory import on_host, whole_bank
 
-    whole = whole_bank(rows, (len(rows),))
+    shape = (len(rows),) if shape is None else shape
+    whole = whole_bank(rows, shape)
     if whole is not None:
         return place_leaf(whole, target)
     if all(isinstance(row, jax.Array) for row in rows) and not on_host(rows):
-        bank = placed_stack(rows, target)
+        bank = placed_stack(rows, target, shape)
     else:
-        read = [np.asarray(row) for row in rows]
-        bank = place_leaf(np.stack(read), target)
-        for row in read:
-            evict(row)
+        bank = place_leaf(StackedRows(tuple(row if isinstance(row, HostSource) else np.asarray(row)
+                                            for row in rows), shape), target)
     if stacked is not None:
         stacked.add(id(bank))
     return bank

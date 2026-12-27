@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import itertools
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from typing import Literal
 
 import jax
@@ -18,7 +18,7 @@ import numpy as np
 import rime as _rime
 from jax.typing import DTypeLike
 
-from dew._cache import ALGEBRA, Same
+from dew._cache import ALGEBRA
 
 CONTRACTED = {"mul": "fmul", "add": "fadd", "sub": "fsub"}
 """Fused multiply-add operation tags priced as one FMA instruction."""
@@ -116,7 +116,6 @@ class Rules:
     receipt: str
     families: tuple[RuleFamily, ...] = ()
     dev: bool = False
-    aid: bool = False
     compiled: _rime.RimeCompiledRuleset | None = None
 
     @property
@@ -132,7 +131,6 @@ class Rules:
         receipt: str,
         *,
         dev: bool = False,
-        aid: bool = False,
     ) -> Rules:
         """Compiles a runtime ruleset through Rust `rime_algebra::ast::compile_runtime_ruleset`."""
         egglog_id = f"custom_rs_{next(_CUSTOM_COUNTER)}"
@@ -145,7 +143,6 @@ class Rules:
             receipt,
             families,
             dev=dev,
-            aid=aid,
             compiled=compiled["compiled"],
         )
 
@@ -444,8 +441,7 @@ def _load_sourced_rulesets() -> dict[str, Rules]:
             )
             for fam in spec["families"]
         )
-        sourced[name] = Rules(name, rounding, spec["egglog_id"], _RECEIPTS[name], families,
-                              dev=spec["dev"], aid=spec["aid"])
+        sourced[name] = Rules(name, rounding, spec["egglog_id"], _RECEIPTS[name], families, dev=spec["dev"])
     return sourced
 
 
@@ -528,11 +524,6 @@ def admits(sets: Rules) -> bool:
     return sets.name not in ALGEBRA.value.without
 
 
-def admitted_key(accurate: bool) -> tuple[str | Same, ...]:
-    sets = admitted(accurate)
-    return tuple(group.name for group in sets) if sourced(sets) else tuple(map(Same, sets))
-
-
 def instances() -> Mapping[str, Instance]:
     """Every qualified rule written as JAX, keyed by `'<ruleset>: <family>'`."""
     return {
@@ -545,8 +536,3 @@ def instances() -> Mapping[str, Instance]:
 def qualified() -> Mapping[str, Rules]:
     """Every sourced rule set (`RULES` + `UNDIFFERENTIATED`)."""
     return _SOURCED
-
-
-def sourced(admitted_sets: Sequence[Rules]) -> bool:
-    """Whether every set in `admitted_sets` is a sourced Rust ruleset."""
-    return all(_SOURCED.get(group.name) is group for group in admitted_sets)

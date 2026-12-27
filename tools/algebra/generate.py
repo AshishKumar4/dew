@@ -1355,19 +1355,19 @@ def _dews(path: Path) -> set[str]:
 
 
 def _kept() -> Path | None:
-    """Where the texts generation writes for its inputs are kept (`_inputs`): in the derivations' store
-    (`stored.directory`, a directory processes on many machines may share), its record named by those
+    """Where the texts generation writes for its inputs are kept (`_inputs`): beside the extractions' verdicts
+    (`extract.directory`, a directory processes on many machines may share), its record named by those
     inputs; None where no closure bounds them."""
     import hashlib
     import json
 
-    from dew.algebra import stored
+    from dew.algebra import extract
 
     inputs = _inputs()
     if inputs is None:
         return None
     name = hashlib.blake2b(json.dumps(inputs).encode(), digest_size=20).hexdigest()
-    return Path(stored.directory()) / "generated" / f"{name}.json"
+    return Path(extract.directory()) / "generated" / f"{name}.json"
 
 
 def _read_kept(path: Path) -> dict | None:

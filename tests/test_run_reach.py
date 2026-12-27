@@ -39,12 +39,26 @@ ACCURATE_FORMS = Numerics(forms="accurate")
 
 
 @pytest.mark.mesh(devices=8)
-def test_a_runs_recorded_forms_are_the_forms_it_trains_in(tmp_path):
+def test_a_run_recorded_accurate_trains_serves_scores_and_loads_in_the_forms_it_records(tmp_path):
     """`trainer.precision`'s forms are the form every attention of the run trains in (rows 2245 and
     2500, `generation.run_precision`), on the default route ('auto'): lowered for an H100, an fp32 run
     recorded "accurate" routes each attention to the template or the reference path, which compute the
     form, where the same run recorded with none routes it to an old route (row 2350), and `dew train` of
-    an accurate run's own record, under a new name, runs its attention on the kernels it ran."""
+    an accurate run's own record, under a new name, runs its attention on the kernels it ran.
+
+    The run recorded "accurate" records its form with its checkpoints (`Objective.inference_record`), and
+    every way a saved run is loaded answers as the same weights do in a block that chooses the accurate
+    form, with no form chosen around the call (row 2255): its task from the run
+    (`TextGeneration.from_run`) and from `dew.pipeline` generate and score what a task built in that block
+    generates and scores, bit for bit, the scoring's attention in the accurate form as its routes say
+    (`attention_forms`), and a server of the loaded task draws the tokens the task draws; a run recorded
+    with none scores in the fast form."""
+    import dew
+    from dew.eval.harness import DewLM
+    from dew.inference.serving import Server
+    from dew.inference.tasks import TextGeneration
+    from dew.nn.kernels import generation
+
     run = lm(tmp_path, drawn=False)
 
     def kernels(name: str) -> set[str]:
@@ -64,32 +78,13 @@ def test_a_runs_recorded_forms_are_the_forms_it_trains_in(tmp_path):
         return {route["kernel"] for route in raised.value.kernels.record()["routes"]
                 if route["choice"] == "attention"}
 
-    accurate = lowered("accurate", {"precision": ACCURATE_FORMS})
-    assert accurate and accurate <= {"rime", "reference"}
-    assert not lowered("fast", {}) & {"rime", "reference"}
-    trained(run, tmp_path, "cpu", trainer={"precision": ACCURATE_FORMS})
-    recorded_run = tmp_path / "runs" / "cpu" / "run.json"
-    trained_record(recorded_run.parent, {"trainer.name": "again"})
-    assert kernels("again") == kernels("cpu")
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_saved_run_is_served_scored_and_loaded_in_the_form_it_trained_in(tmp_path):
-    """A run recorded "accurate" records its form with its checkpoints (`Objective.inference_record`), and
-    every way a saved run is loaded answers as the same weights do in a block that chooses the accurate
-    form, with no form chosen around the call (row 2255): its task from the run
-    (`TextGeneration.from_run`) and from `dew.pipeline` generate and score what a task built in that block
-    generates and scores, bit for bit, the scoring's attention in the accurate form as its routes say
-    (`attention_forms`), and a server of the loaded task draws the tokens the task draws; a run recorded
-    with none scores in the fast form."""
-    import dew
-    from dew.eval.harness import DewLM
-    from dew.inference.serving import Server
-    from dew.inference.tasks import TextGeneration
-    from dew.nn.kernels import generation
-
-    run = lm(tmp_path, drawn=False)
+    accurate_routes = lowered("accurate-lowered", {"precision": ACCURATE_FORMS})
+    assert accurate_routes and accurate_routes <= {"rime", "reference"}
+    assert not lowered("fast-lowered", {}) & {"rime", "reference"}
     trained(run, tmp_path, "accurate", trainer={"precision": ACCURATE_FORMS, "checkpoint_final": True})
+    trained_record(tmp_path / "runs" / "accurate", {"trainer.name": "again"})
+    assert kernels("again") == kernels("accurate")
+
     trained(run, tmp_path, "fast", trainer={"checkpoint_final": True})
     accurate, fast = (str(tmp_path / "runs" / name) for name in ("accurate", "fast"))
     loaded = TextGeneration.from_run(accurate)

@@ -38,6 +38,10 @@ def make_trainer(**kwargs):
     return Trainer(Regression(), optax.adam(1e-3), key=jax.random.key(0), **kwargs)
 
 
+def one_device():
+    return jax.sharding.Mesh(jax.devices()[:1], ("data",))
+
+
 # --------------------------------------------------------------------------
 # What the FLOP count counts
 # --------------------------------------------------------------------------
@@ -125,6 +129,18 @@ def test_each_bounds_logged_utilization_reads_back_with_its_bound():
     assert {StepFlops(1.0, 2.0, unsized, bounded).bound
             for unsized, bounded in itertools.product((0.0, 1.0), repeat=2)} == set(BOUND_MARKS)
     assert logged_utilization({"train/mfu": 0.5}, "hfu") is None
+
+
+def test_a_runs_mfu_is_rated_against_its_own_meshs_devices():
+    """A process can train on an accelerator while the CPU, which states no peak, is its first device."""
+    from dew.nn.kernels.generation import compile_only_gpus, gpu_target
+    from dew.training.interval import throughput
+
+    gpus, work = compile_only_gpus("sm90", 2), 8e15
+    mesh, peak = jax.sharding.Mesh(gpus, ("data",)), gpu_target(gpus[0].device_kind).bf16_peak
+    assert jax.devices()[0].platform == "cpu" and peak is not None
+    rated = throughput(10.0, 4, 32, None, mesh, training_flops=work)
+    assert rated["train/mfu"] == work / 2 / 4 / 2.5 / peak
 
 
 class Pending(np.ndarray):
@@ -421,7 +437,7 @@ def test_a_fits_last_log_rates_the_window_whose_commit_finished_before_its_read(
         read, elapsed, done, closed = taken.read(None, 0.0)
         rated, held = windowed(done - elapsed, counts, read, closed, None)
         assert rated is not None and (rated[0].steps, rated[1]) == (4, 10.0), rated
-        scalars = logged_scalars(read, counts, elapsed, 1, rollout=False, pooled=True, rated=rated)
+        scalars = logged_scalars(read, counts, elapsed, one_device(), rollout=False, pooled=True, rated=rated)
         assert scalars["train/step_time_ms"] == 2500.0, scalars
         assert scalars["train/real_token_share"] == 0.8125, scalars
         assert held is not None and held.steps == (2 if logged == 6 else 0), held
@@ -523,7 +539,8 @@ def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_hol
         log = taken(first, last)
         read, elapsed, since, closed = log.read(None, since)
         rated, held = windowed(since - elapsed, log.counts, read, closed, held)
-        logged[last] = logged_scalars(read, log.counts, elapsed, 1, rollout=False, pooled=True, rated=rated)
+        logged[last] = logged_scalars(read, log.counts, elapsed, one_device(), rollout=False, pooled=True,
+                                      rated=rated)
         if last == 6:
             assert rated is None and held is not None and (held.begun, held.steps) == (0.0, 6), held
 
@@ -629,6 +646,46 @@ def a_run_prepared_on_a_gpu_keeps_its_picks_where_the_policy_puts_them(tmp_path)
     picks = pathlib.Path(autotune_dir(str(cache)))
     assert any(path.is_file() for path in picks.rglob("*"))
     assert not (cache / "xla_gpu_per_fusion_autotune_cache_dir").exists()
+
+
+LOOPED = """
+HloModule m
+
+body {
+  p = (s32[], f32[8,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = f32[8,8] get-tuple-element(p), index=1
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  y = f32[8,8] dot(x, x), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT t = (s32[], f32[8,8]) tuple(next, y)
+}
+
+cond {
+  p = (s32[], f32[8,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(5)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY e {
+  x = f32[8,8] parameter(0)
+  zero = s32[] constant(0)
+  start = (s32[], f32[8,8]) tuple(zero, x)
+  w = (s32[], f32[8,8]) while(start), condition=cond, body=body
+  ROOT r = f32[8,8] get-tuple-element(w), index=1
+}
+"""
+"""A loop whose trips no backend states (a TPU executable's), its counter counting from 0 by 1 below 5, its
+body one 8x8x8 product."""
+
+
+def test_a_loop_no_backend_counts_is_counted_by_its_counter_past_what_the_count_keeps():
+    """A count keeps of each computation only what it sizes and what calls a computation (`_counted`); a loop
+    whose trips no backend states (`known_trip_count`) is read off its counter, its condition, its body's
+    step and its start in its caller, which the count reads whole for it: its body's product five times."""
+    flops = hlo_flops(LOOPED)
+    assert flops is not None and flops.hardware == flops.model == 5 * 2 * 8 ** 3 and not flops.unsized
 
 
 @RIME_LAUNCHES

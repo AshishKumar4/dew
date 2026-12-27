@@ -40,7 +40,7 @@ from ..attention import scaled_dot_product_attention
 from ..blocks import Upsample
 from ..conv import Conv
 from ..norms import l2_normalized
-from ..precision import at_least_fp32
+from ..precision import widened
 from .api import AutoEncoder, LatentNormalization
 from .kl import posterior_latent
 
@@ -57,7 +57,7 @@ class WanRMSNorm(nn.Module):
     @nn.compact
     def __call__(self, x):
         gamma = self.param("gamma", nn.initializers.ones, (self.features, *(1,) * (self.rank - 1)))
-        wide = x.astype(at_least_fp32(x.dtype))
+        wide = widened(x)
         return (l2_normalized(wide) * math.sqrt(self.features) * gamma.reshape(-1)).astype(self.dtype)
 
 

@@ -860,16 +860,13 @@ def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_pat
         200.0, 100.0)
 
 
-def test_a_case_that_missed_a_shared_store_is_cold_whether_it_compiled_or_only_derived(ci):
-    """The cases a row's `cold` names, whose times its file's durations take as cold: one that compiled what
-    the cache lacked, and one that only derived what the store lacked."""
+def test_a_case_that_compiled_what_the_shared_store_lacked_is_cold(ci):
+    """The cases a row's `cold` names, whose times its file's durations take as cold."""
     cases = ET.fromstring("<testsuite>" + "".join(
         f'<testcase classname="tests.test_t" name="{name}"><properties>'
-        f'<property name="{held}" value="{count}"/></properties></testcase>' for name, held, count in (
-            ("test_warm", "compiled", 0), ("test_derived", "derived", 2), ("test_compiled", "compiled", 1))
-    ) + "</testsuite>")
-    assert set(ci.grading.compiled_cold(list(cases))) == {"tests/test_t.py::test_compiled",
-                                                          "tests/test_t.py::test_derived"}
+        f'<property name="compiled" value="{count}"/></properties></testcase>' for name, count in (
+            ("test_warm", 0), ("test_compiled", 1))) + "</testsuite>")
+    assert ci.grading.compiled_cold(list(cases)) == ["tests/test_t.py::test_compiled"]
 
 
 def test_structured_collection_grades_errors_and_skipped_imports_without_scraping_stdout(

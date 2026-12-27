@@ -69,37 +69,59 @@ def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Pa
     """The Python of `venv`, created at Python `python` and filled by `install`'s command for the
     environment's Python (run in `cwd`) first if no finished build exists. Builders of one environment take
     turns on a lock file beside it, and a build that never finished is started over. The cache grows by a
-    build alone, and each makes room: the environments nothing asked for in `UNUSED_SECONDS` go."""
+    build alone, which first makes room: the environments nothing asked for in `UNUSED_SECONDS` go, but one a
+    process runs in, each of which holds the environment's `.used` file from its start (`HOLDS`)."""
     executable = venv / "bin" / "python"
     venv.parent.mkdir(parents=True, exist_ok=True)
     with open(venv.parent / f"{venv.name}.lock", "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         if not (venv / "complete").is_file():
+            for lock in venv.parent.glob("*.lock"):
+                drop_unused(lock)
             if venv.exists():
                 shutil.rmtree(venv)
             # Each uv call names its interpreter, so no UV_PYTHON or environment of the caller's is used.
             subprocess.run(["uv", "venv", "-q", "--python", python, str(venv)], check=True)
             subprocess.run(install(executable), cwd=cwd, check=True)
             (venv / "complete").touch()
-            for lock in venv.parent.glob("*.lock"):
-                drop_unused(lock)
+        [packages] = venv.glob("lib/python*/site-packages")
+        # A new one, or one built before any held, but none its owner sealed.
+        holds = packages / "environment_used.pth"
+        if not holds.is_file() and not sealed(packages):
+            used = venv.parent / f"{venv.name}.used"
+            used.touch()
+            holds.write_text(HOLDS.format(used=str(used)))
     return executable
 
 
 UNUSED_SECONDS = 2 * 24 * 3600
-"""How long an environment nothing asked for is kept once another is built: past any job that runs in one."""
+"""How long an environment nothing asked for is kept once another is built."""
+HOLDS = ("import fcntl, sys; sys.environment_used = open({used!r}); "
+         "fcntl.flock(sys.environment_used, fcntl.LOCK_SH)\n")
+"""What an environment's interpreter runs as it starts (a `.pth` line of its site-packages): its `.used` file
+locked shared for the process's life, which holds in another process namespace too (a CI task's)."""
+
+
+def sealed(folder: Path) -> bool:
+    """Whether `folder` of an environment is read-only by its mode, as a session of the CI's or a wave's makes its
+    own and checks each file of it after: its owner's to change. By the mode, which root's access passes over."""
+    return not folder.stat().st_mode & 0o222
 
 
 def drop_unused(lock: Path) -> None:
     """The environment beside `lock` deleted if nothing asked for it in `UNUSED_SECONDS`: each ask opens the
-    lock for writing, which dates it (`built`). One being built is left, its lock held."""
-    with open(lock) as held, contextlib.suppress(BlockingIOError):
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if os.fstat(held.fileno()).st_mtime < time.time() - UNUSED_SECONDS:
-            unused = lock.with_suffix("")
+    lock for writing, which dates it (`built`). One being built or run in is left, its lock or its `.used`
+    file held, as is one made read-only, which its owner removes itself."""
+    unused = lock.with_suffix("")
+    with (open(lock) as asked, open(lock.with_suffix(".used"), "a") as used,
+          contextlib.suppress(BlockingIOError)):
+        for each in asked, used:
+            fcntl.flock(each, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stale = os.fstat(asked.fileno()).st_mtime < time.time() - UNUSED_SECONDS
+        if stale and unused.exists() and not sealed(unused):
             # Its mark first: one half deleted as this is stopped is built again when asked for.
             (unused / "complete").unlink(missing_ok=True)
-            shutil.rmtree(unused, ignore_errors=True)
+            shutil.rmtree(unused)
 
 
 def environment(tree: Path, lock: str, cache: Path = CACHE) -> Path:

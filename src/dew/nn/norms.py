@@ -24,7 +24,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew._rime import rows_dispatch as _rime_rows
 from dew.mesh import mesh_axes
 
-from .activations import GATE_ACTIVATIONS, logistic, silu
+from .activations import GATE_ACTIVATIONS, cast_rounded, logistic, silu
 from .dense import Dense
 from .derivative_kinds import FieldHook
 from .derivatives import Realization, Statement, bind
@@ -37,6 +37,7 @@ from .precision import (
     rms_weighted,
     rounded_to,
     spread,
+    widened,
     widened_reduction,
 )
 from .sharding import (
@@ -99,7 +100,7 @@ def _rms_pre_activation(x, scale, epsilon, dtype, scale_offset: bool, scale_afte
     """RMSNorm value immediately before `activation` and the final cast to `dtype`."""
     weight = rms_gain(scale, scale_offset)
     if fp32_statistics:
-        x = x.astype(at_least_fp32(x.dtype))
+        x = widened(x)
         if inverse is None:
             inverse = rms_statistics(x, epsilon)[1]
         normalized = None
@@ -513,7 +514,7 @@ def residual_rmsnorm(x, eps: float):
 def _unweighted_rms(x, eps: float):
     """`unweighted_rmsnorm`'s arithmetic in XLA: `x`'s statistics in at least fp32, its inverse deviation
     rounded to `x`'s dtype before it multiplies."""
-    fp32 = x.astype(at_least_fp32(x.dtype))
+    fp32 = widened(x)
     inverse = rms_statistics(fp32, eps)[1]
     return x * inverse.astype(x.dtype)
 
@@ -547,7 +548,7 @@ class NormBounds:
 def _centered_spread(x: jax.Array) -> jax.Array:
     """Per row, the root mean square of `x` less its mean over the last axis, in at least fp32: what a
     layer norm's statistic reads (`BoundedNorm.spread`)."""
-    wide = x.astype(at_least_fp32(x.dtype))
+    wide = widened(x)
     return jnp.sqrt(jnp.mean(jnp.square(wide - jnp.mean(wide, axis=-1, keepdims=True)), axis=-1))
 
 
@@ -576,19 +577,13 @@ class RowNorm(FieldHook):
 
     def __call__(self, x: jax.Array, weight: jax.Array | None = None, *, inverse=None) -> jax.Array:
         return _rms_body(x, weight, self.epsilon, self.result_dtype(x.dtype), self.scale_offset,
-                         self.scale_after_cast, fp32_statistics=True, rounding=_cast_through, inverse=inverse)
+                         self.scale_after_cast, fp32_statistics=True, rounding=cast_rounded, inverse=inverse)
 
     def whole(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
         normed = rms_normalized(x, weight, self.epsilon, self.result_dtype(x.dtype), self.scale_offset,
                                 self.scale_after_cast, fp32_statistics=True,
                                 implementation=self.implementation, axes=self.axes)
         return normed if self.axes is None else constrain(normed, self.axes)
-
-
-def _cast_through(x: jax.Array, dtype) -> jax.Array:
-    """`x` rounded to `dtype` by the cast there and back (`RowNorm`'s rounding): the one a kernel's prologue
-    lowers, which holds no optimization barrier nor reduced precision."""
-    return x.astype(dtype).astype(x.dtype)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -684,7 +679,7 @@ class RMSNorm(nn.Module):
     def spread(self, x: jax.Array) -> jax.Array:
         """Per row, the root mean square each of its statistics reads, the least over its groups, in at
         least fp32 (`dew.nn.protocols.BoundedNorm`)."""
-        grouped = x.astype(at_least_fp32(x.dtype)).reshape(*x.shape[:-1], self.groups, -1)
+        grouped = widened(x).reshape(*x.shape[:-1], self.groups, -1)
         return jnp.min(jnp.sqrt(jnp.mean(jnp.square(grouped), axis=-1)), axis=-1)
 
     def derivative_bounds(self, width: int, *, dtype: Dtype = jnp.float32) -> NormBounds:
@@ -895,7 +890,7 @@ def _gain_of(norm: nn.Module, *, offset: bool, dtype=None) -> jax.Array:
     if scale is None:
         return jnp.float32(1.0)
     gain = _offset_gain(scale, dtype) if offset else scale
-    return jnp.max(jnp.abs(gain.astype(at_least_fp32(gain.dtype))))
+    return jnp.max(jnp.abs(widened(gain)))
 
 
 class OffsetLayerNorm(nn.Module):

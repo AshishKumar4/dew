@@ -52,7 +52,14 @@ from dew.batch import thaw
 from dew.layout import Coordinates
 from dew.nn.inputs import ModelKwarg
 from dew.nn.kernels.formats import CodedRows
-from dew.nn.precision import capped_logits, exact_float32, head_product, rounds_to_bf16, scaled_logits
+from dew.nn.precision import (
+    capped_logits,
+    exact_float32,
+    head_product,
+    rounds_to_bf16,
+    scaled_logits,
+    widened,
+)
 
 if TYPE_CHECKING:
     from flax.linen.module import Interceptor
@@ -314,7 +321,7 @@ class OutputTable:
         if exact:
             wide = jnp.promote_types(states.dtype, jnp.float32)
             logits = head_product(subscripts, states.astype(wide),
-                                  matrix.astype(jnp.promote_types(matrix.dtype, jnp.float32)),
+                                  widened(matrix),
                                   exact_float32(None), compute=wide)
         else:
             logits = head_product(subscripts, states, matrix, self.precision, compute=self.compute)
@@ -880,7 +887,7 @@ def label_logits(model: nn.Module, variables, answers: jax.Array, ids: Sequence[
                         f"{type(model).__name__} does not give (AffineHead, LogitsFromHidden)")
     full = jnp.asarray(model.apply(variables, answers, method="logits_from_hidden"))
     picked = jnp.take(full, jnp.asarray(held.reshape(-1)), axis=-1)
-    return picked.astype(jnp.promote_types(picked.dtype, jnp.float32)).reshape(
+    return widened(picked).reshape(
         *answers.shape[:2], *held.shape)
 
 

@@ -211,6 +211,10 @@ def test_a_call_to_its_rows_reach_reads_what_its_caller_states_of_the_slots_it_r
 
     assert_as_exact(called(32), called(None), draw, f"bounded, {kind}, {page_size}, {stated}", seeds=8,
                     truth_fn=called(None, jnp.float64))
+    # A GPU's decode takes no float64 query, whose calls it plans no tile for.
+    with generation.assumed("sm90"), jax.enable_x64(new_val=True):
+        first, several = jax.eval_shape(called(32, jnp.float64), *draw(0))
+    assert (first.shape, several.shape, several.dtype) == ((rows, 1, 32), (rows, 3, 32), jnp.float64)
 
 
 def packed_decoder(kind: str) -> CausalTransformer:

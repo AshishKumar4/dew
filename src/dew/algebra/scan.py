@@ -54,7 +54,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA
 from dew._rime import facts, terms
-from dew.algebra import carry, derive, engine, linear_scan
+from dew.algebra import carry, engine, linear_scan
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits
 from dew.nn.derivatives import Realization, Statement, bind
@@ -70,6 +70,7 @@ from dew.nn.precision import (
     twice_scaled,
     uncontracted,
     vanishing,
+    widened,
 )
 from dew.nn.programs import read_by
 from dew.nn.sharding import placed_like, varied_alike
@@ -87,6 +88,10 @@ so a span's sum takes its token as zero (`vanished`)."""
 
 State = tuple[tuple[int, ...], jnp.dtype]
 """A state's shape and dtype (`Scan.state`)."""
+
+FORMS_HELD = 64
+"""The derived forms one declaration keeps, its least recently traced dropped past them: a process's distinct
+meshes, targets, numerics and chunk shapes, each a saturation's seconds to derive again."""
 
 Reads = Literal["after", "before", "apart"]
 """Where a scan's readout reads its state (`Scan.reads`): after its token's update, as it enters, or after its
@@ -162,7 +167,7 @@ def _decomposed(declaration: Scan, names: tuple[str, ...], saturation: engine.Sa
                 update, readout = trace(declaration.update), trace(declaration.readout)
             return extract(update, readout, saturation, tokens)
 
-        return _cache.holding(decomposed, (tokens, setting.context()), made, derive.FORMS_HELD)
+        return _cache.holding(decomposed, (tokens, setting.context()), made, FORMS_HELD)
 
     return parts
 
@@ -185,10 +190,10 @@ def _token_types(declaration: Scan, names: Sequence[str], chunk: Mapping) -> tup
 
 
 def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
-                splits_held: int = derive.FORMS_HELD) -> Derived:
+                splits_held: int = FORMS_HELD) -> Derived:
     """`declaration`'s chunk forms (the module's account), split into what every chunk computes at once and
     what its carry computes in sequence (`carry.split`, under `saturation`'s limits, the latest `splits_held`
-    contexts' and shapes' splits kept: the bound `derive.FORMS_HELD` sets a declaration's forms, given apart
+    contexts' and shapes' splits kept: the bound `FORMS_HELD` sets a declaration's forms, given apart
     only so a test reaches eviction without 65 derivations, never a knob to tune): `init(shapes)` a zero state
     and no decay, `prepare(chunk)` a chunk's values that read no state (`Prepared`), `step(state, prepared)`
     the state after the chunk, `mapped(prepared, state)` the chunk's outputs from the state entering it,
@@ -418,7 +423,7 @@ def _at_token(declaration: Scan, names: Sequence[str], affine, token: Mapping, *
     resets (65504); a reset token's decay `RESET_DECAY`."""
     extract = _update_token if update_only else _token
     exponent, *values = extract(affine, *token_terms(affine, tuple(token[name] for name in names)))
-    exponent = exponent.astype(at_least_fp32(exponent.dtype))
+    exponent = widened(exponent)
     if declaration.reset is not None:
         exponent = jnp.where(token[declaration.reset], RESET_DECAY, exponent)
     return exponent, *values
@@ -1240,12 +1245,12 @@ def token_terms(parts, token: tuple, states: int = 1) -> tuple[tuple[int, ...], 
         if reader is None:
             reader = readers[id(traced)] = lazily(traced, (*(zero,) * states, *token))
         value = reader(atom) if indexer is None else reader(atom)[indexer]
-        return value if source.narrow_power else value.astype(at_least_fp32(value.dtype))
+        return value if source.narrow_power else widened(value)
 
     def along(term, extent: int | None):
         """`term`'s value broadcast to `[extent]`, or as it is where `extent` is None (a scalar)."""
         value = linear_scan.value_of(term, read, shape[0], carried)
-        value = value.astype(at_least_fp32(value.dtype))
+        value = widened(value)
         if extent is None:
             return value
         return jnp.broadcast_to(jnp.reshape(value, (-1,)) if jnp.ndim(value) == 2 else value, (extent,))

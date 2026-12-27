@@ -55,7 +55,7 @@ from .flops import real_lengths
 from .joined import members_apart
 from .norms import RMSNorm
 from .paged_entries import PagedEntries, window_slice
-from .precision import at_least_fp32, float32_dot_general
+from .precision import at_least_fp32, float32_dot_general, widened
 from .protocols import ProjectionGroup
 from .residuals import SELECTION
 from .sharding import (
@@ -276,7 +276,7 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     if valid is not None:
         real = real & jnp.broadcast_to(valid, real.shape)
     windows = document_windows(docs, real, spec.indexer_compress_ratio)
-    mean = windows.gathered(keys.astype(jnp.promote_types(keys.dtype, jnp.float32))).mean(axis=2)
+    mean = windows.gathered(widened(keys)).mean(axis=2)
     block_keys = _block_keys(indexer, mean.astype(keys.dtype), windows.sources[..., 0], turn)
     places = jnp.broadcast_to(jnp.arange(length, dtype=jnp.int32)[None], (batch, length))
     chosen, start = _windows_seen(spec, query, windows, block_keys, places, docs, indexer)
@@ -411,7 +411,7 @@ def _closed_blocks(visible, keys, *, ratio: int) -> tuple[jax.Array, jax.Array]:
         return jnp.take_along_axis(values, at[..., None] if values.ndim == 3 else at, axis=1)
 
     # None where the walk stands at each key itself.
-    jump, spans = previous, keys.astype(jnp.promote_types(keys.dtype, jnp.float32))
+    jump, spans = previous, widened(keys)
     parts, at, first = [], None, None
     for level in range(ratio.bit_length()):
         if ratio >> level & 1:
@@ -474,7 +474,7 @@ def closed_windows_compact(spec: QSA, slots, starts) -> jax.Array:
 def window_means(spec: QSA, keys) -> jax.Array:
     """The means `[B, S, width]` of windows of raw keys `keys` `[B, S, ratio, width]` (the slots from each's
     first, `window_slots`), in fp32 rounded to the keys' dtype, as `qsa_bits` pools a document's windows."""
-    return keys.astype(jnp.promote_types(keys.dtype, jnp.float32)).mean(axis=2).astype(keys.dtype)
+    return widened(keys).mean(axis=2).astype(keys.dtype)
 
 
 def window_keys(indexer: QSAIndexer, means, firsts, turn, *, traced: bool = False) -> jax.Array:

@@ -47,7 +47,7 @@ from dew.nn.dense import (
 )
 from dew.nn.host_memory import fetched
 from dew.nn.kernels.hooks import NO_HOOK
-from dew.nn.precision import biased, float32_dot_general
+from dew.nn.precision import biased, float32_dot_general, widened
 from dew.nn.protocols import ProjectionGroup
 
 from .kernels import gemm, generation
@@ -391,7 +391,7 @@ def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
         return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
 
     # Widen before entering the map so each shard's bias sum leaves it in fp32.
-    args = (matrix,) if side is None else (matrix, side.astype(jnp.promote_types(side.dtype, jnp.float32)))
+    args = (matrix,) if side is None else (matrix, widened(side))
     return _mapped(local, inputs, args, shards)
 
 

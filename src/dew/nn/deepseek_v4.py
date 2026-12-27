@@ -81,7 +81,7 @@ from dew.nn.kv_cache import (
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mla import IndexerFront, sow_selection
 from dew.nn.norms import RMSNorm, unweighted_rmsnorm
-from dew.nn.precision import at_least_fp32, float32_dot_general
+from dew.nn.precision import at_least_fp32, float32_dot_general, widened
 from dew.nn.residuals import ATTENTION_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, Scaling, rotary_freqs, rotate
 from dew.nn.scatter import gather_positions
@@ -124,7 +124,7 @@ def gated_sum(kv, gate, axis: int):
     """A window's entry: `kv` summed over its `axis` of positions, each weighted by the softmax of
     its `gate` there, taken in at least fp32 and cast to `kv`'s dtype (modeling_deepseek_v4.py's
     compressor), cached or uncached alike."""
-    weights = jax.nn.softmax(gate.astype(at_least_fp32(gate.dtype)), axis=axis).astype(kv.dtype)
+    weights = jax.nn.softmax(widened(gate), axis=axis).astype(kv.dtype)
     return jnp.sum(kv * weights, axis=axis)
 
 

@@ -68,7 +68,7 @@ from dew.nn.derivatives import contracted, surrogate
 from dew.nn.inspection import INSPECTED, QK, Watched, watching
 from dew.nn.kernels.options import Option, compiler_options, merged, owned_program
 from dew.nn.numerics import Numerics
-from dew.nn.precision import ROUNDING_STREAM, accumulated, at_least_fp32, fp32_sum, weighted_total
+from dew.nn.precision import ROUNDING_STREAM, accumulated, at_least_fp32, fp32_sum, weighted_total, widened
 from dew.nn.progress import END, Progress, ReadsProgress
 from dew.nn.protocols import HiddenStates, OutputTable, ProjectsParameters, StagedStacks
 from dew.nn.sharding import LogicalAxes, abstract, boxed, boxed_axes, boxed_dispatches, rows_taken
@@ -1800,8 +1800,7 @@ class Objective(ABC, Generic[Loss, Effects]):
         if isinstance(stats, (Ratio, Weighted)):
             return stats.mean()
         if isinstance(stats, (jax.Array, float, int)):
-            value = jnp.asarray(stats)
-            value = value.astype(at_least_fp32(value.dtype))
+            value = widened(stats)
             if value.ndim != 0:
                 raise ValueError("a unit-mass loss must be scalar")
             return value, jnp.asarray(a=True)
