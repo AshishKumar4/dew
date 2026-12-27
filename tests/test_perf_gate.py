@@ -120,7 +120,7 @@ def test_a_full_disk_loses_its_least_recently_asked_environments_until_there_is_
         os.utime(lock, (now - hours * 3600,) * 2)
         kept[name] = lock, folder
     kept["sealed"][1].chmod(0o555)
-    room = {6: 1, 5: 1, 4: 3, 3: 3}
+    room = {6: 1, 5: 1, 4: 3, 3: 1, 2: 1}
     monkeypatch.setattr(environments.shutil, "disk_usage", lambda path: types.SimpleNamespace(
         free=room[sum((folder / "complete").exists() for _, folder in kept.values())]))
 
@@ -132,7 +132,7 @@ def test_a_full_disk_loses_its_least_recently_asked_environments_until_there_is_
         fcntl.flock(used, fcntl.LOCK_SH)
         assert left(0) == {"sealed", "held", "older", "newer", "asked"}
         assert left(2) == {"sealed", "held", "newer", "asked"}
-        room[4] = room[3] = 1
+        room[4] = 1
         assert left(2) == {"sealed", "held", "asked"}
     assert left(2) == {"sealed", "asked"}
 
