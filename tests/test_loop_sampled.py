@@ -510,7 +510,7 @@ def test_a_decision_heads_cap_program_whose_backbone_encodes_its_context_runs_bo
     capped = objective(model)
     rows = [Example(text, QUESTION, {"pick": label}, context=note) for text, label, note in ROWS[:4]]
     batch = next(decision_rows(rows, 2, objective=capped.data()).train(DataPartition()))
-    passes = np.full((len(batch["labels"]),), count, np.int32)
+    passes = jnp.full((len(batch["labels"]),), count, jnp.int32)
 
     initialized = jax.jit(capped.init)
 
