@@ -99,7 +99,7 @@ def typed_variables(variables, custom: Mapping):
     New steps hold the logical depths of padded matrices in their
     metadata. Older model declarations give the dense parameter shapes.
     """
-    from dew.batch import at_path, thaw
+    from dew.batch import thaw
     from dew.nn.backbones.layer_names import group_layers
     from dew.nn.dense import QUANTIZATION
     from dew.nn.kernels.formats import RECORDS, NvFp4, restored
@@ -110,7 +110,7 @@ def typed_variables(variables, custom: Mapping):
     types = {record.type: cls for cls, record in RECORDS.items()}
 
     @functools.cache
-    def declared_depths():
+    def declared_depths() -> dict[tuple[str, ...], int]:
         from dew.inference.tasks import declared_objective, earlier_shapes, saved_model
         from dew.interop.drawn import declared
 
@@ -120,10 +120,9 @@ def typed_variables(variables, custom: Mapping):
         record = earlier_shapes(artifact)
         owner = declared_objective(record)
         params = thaw(declared(saved_model(record, None).build()))["params"]
-        for name in (owner._recorded_part, owner._model_part):
-            if name is not None:
-                params = {name: params}
-        return params
+        prefix = tuple(name for name in (owner._model_part, owner._recorded_part) if name is not None)
+        return {(*prefix, *_names(path)): leaf.shape[-2]
+                for path, leaf in jax.tree_util.tree_leaves_with_path(params) if leaf.ndim >= 2}
 
     def matrix(path, node):
         if not _record(node):
@@ -136,9 +135,9 @@ def typed_variables(variables, custom: Mapping):
             # A bank of identical layers stores one leading layer axis.
             dense_path = tuple(f"layers_{run.start}" if (run := group_layers(name)) else name
                                for name in names if name != "stages")
-            dense = at_path(declared_depths(), dense_path)
-            if dense is not None and np.shape(dense)[-2] != kind(**leaves).shape[-2]:
-                static = {"depth": np.shape(dense)[-2]}
+            depth = declared_depths().get(dense_path)
+            if depth is not None and depth != kind(**leaves).shape[-2]:
+                static = {"depth": depth}
         bank = kind(**leaves, **(static or {}))
         return restored(bank, node) if isinstance(node.form, jax.Array | np.ndarray) else bank
 
