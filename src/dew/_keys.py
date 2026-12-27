@@ -157,24 +157,23 @@ def plain_key(value, *, sized: bool | None = None) -> Hashable | None:
     if sized is not None and sized != keys_are_sized():
         with _records.scoped(_SIZED, sized) if sized else unsized():
             return plain_key(value)
-    if isinstance(value, jcore.Jaxpr):
-        try:
-            with _records.scoped(_PLAIN_PROGRAM, value=True):
-                key = parameter_key(value)
-        except _OpaqueProgram:
-            return None
-    else:
-        key = parameter_key(value)
     opaques: list[Hashable] = []
-    _collect_opaque(key, opaques)
+    key = _collect_opaque(parameter_key(value), opaques)
     return None if opaques else key
 
 
-class _OpaqueProgram(Exception):
-    """A program dependency requires local identity. A partial digest must never enter a cache."""
-
-
 _PLAIN_PROGRAM = contextvars.ContextVar("plain_program", default=False)
+
+
+def stated_program(program: jcore.Jaxpr) -> Hashable:
+    """A program's portable parameter key. Stop as soon as local identity is required,
+    including inside a nested body. Never cache an incomplete digest."""
+    with _records.scoped(_PLAIN_PROGRAM, value=True):
+        key = plain_key(program)
+    if key is None:
+        # A full digest already in the cache, or a captured value outside the body.
+        raise Unstated("a program with a local dependency")
+    return key
 
 
 _SIZED: contextvars.ContextVar[bool] = contextvars.ContextVar("sized", default=True)
@@ -242,7 +241,7 @@ def _parameter_key(value, seen: set[int] | None) -> Hashable:
 
 
 class Unstated(Exception):
-    """A function no statement holds (a value of a trace it closes over: `StatedFunctions.stated`)."""
+    """A program or function with a dependency its statement cannot represent."""
 
 
 class StatedFunctions(abc.ABC):
@@ -831,7 +830,7 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
         # Stop inside the first nested body that needs a process-local object. Finishing
         # the enclosing scans and custom derivatives cannot make that object portable.
         if plain and opaques:
-            raise _OpaqueProgram
+            raise Unstated("a program with a local dependency")
         primitive = equation.primitive
         if (called := primitives.get(id(primitive))) is None:
             # Like interned equation contexts, the primitive object is held by every equation.
