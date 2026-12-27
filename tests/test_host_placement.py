@@ -1363,6 +1363,23 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
             np.testing.assert_array_equal(getattr(trimmed, plane), getattr(codes, plane))
 
 
+@pytest.mark.mesh(devices=2)
+def test_an_adam_moment_follows_the_axes_of_a_module_named_frozen():
+    from dew.nn.sharding import boxed, boxed_axes
+
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    layout = Layout(min_shard=1, frozen_whole=True, axis_rules=(("columns", "fsdp"),))
+    matrix = nn.LogicallyPartitioned(jnp.ones((8, 4)), (None, "columns"))
+    variables = {"params": {"block": {"frozen": {"kernel": matrix}}}}
+    adam = optax.adam(0.01).init(nn.unbox(variables["params"]))[0]
+    with boxed(boxed_axes(variables)):
+        placed = layout.shardings(mesh, adam)
+        weight = layout.shardings(mesh, nn.unbox(variables))["params"]["block"]["frozen"]["kernel"]
+    assert weight.shard_shape(matrix.value.shape) == (8, 2)
+    for moment in (placed.mu, placed.nu):
+        assert moment["block"]["frozen"]["kernel"] == weight
+
+
 @pytest.mark.mesh(devices=5)
 @pytest.mark.parametrize("frozen", [False, True])
 def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen):
