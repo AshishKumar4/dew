@@ -2096,7 +2096,7 @@ def test_explicit_row_sharded_summed_paired_and_mapped_sides():
         with generation.chosen(grouped_matmul="rime"):
             sum_fn = jax.jit(lambda a, b: gemm.gemm(
                 a, b, epilogue=Hook(sq_ep, ()), out_dtype=jnp.bfloat16,
-                out_dtypes=(jnp.bfloat16, jnp.float32)))
+                out_dtypes=(jnp.bfloat16, jnp.float32), precision=jax.lax.Precision.DEFAULT))
             y_out, s_out = jax.eval_shape(sum_fn, x_s, w_s)
             assert y_out.shape == (256, 128) and y_out.sharding.spec == P("data", None), y_out
             assert s_out.shape == (4, 256) and s_out.sharding.spec == P(None, "data"), s_out
