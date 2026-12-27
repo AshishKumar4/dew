@@ -30,6 +30,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -66,7 +67,8 @@ def machine_lock() -> str:
 def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Path | None = None) -> Path:
     """The Python of `venv`, created at Python `python` and filled by `install`'s command for the
     environment's Python (run in `cwd`) first if no finished build exists. Builders of one environment take
-    turns on a lock file beside it, and a build that never finished is started over."""
+    turns on a lock file beside it, and a build that never finished is started over. The cache grows by a
+    build alone, and each makes room: the environments nothing asked for in `UNUSED_SECONDS` go."""
     executable = venv / "bin" / "python"
     venv.parent.mkdir(parents=True, exist_ok=True)
     with open(venv.parent / f"{venv.name}.lock", "w") as held:
@@ -78,7 +80,28 @@ def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Pa
             subprocess.run(["uv", "venv", "-q", "--python", python, str(venv)], check=True)
             subprocess.run(install(executable), cwd=cwd, check=True)
             (venv / "complete").touch()
+            for lock in venv.parent.glob("*.lock"):
+                drop_unused(lock)
     return executable
+
+
+UNUSED_SECONDS = 2 * 24 * 3600
+"""How long an environment nothing asked for is kept once another is built: past any job that runs in one."""
+
+
+def drop_unused(lock: Path) -> None:
+    """The environment beside `lock` deleted if nothing asked for it in `UNUSED_SECONDS`: each ask opens the
+    lock for writing, which dates it (`built`). One being built is left, its lock held."""
+    with open(lock) as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if os.fstat(held.fileno()).st_mtime < time.time() - UNUSED_SECONDS:
+            unused = lock.with_suffix("")
+            # Its mark first: one half deleted as this is stopped is built again when asked for.
+            (unused / "complete").unlink(missing_ok=True)
+            shutil.rmtree(unused, ignore_errors=True)
 
 
 def environment(tree: Path, lock: str, cache: Path = CACHE) -> Path:
