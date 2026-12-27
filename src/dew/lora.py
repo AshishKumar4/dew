@@ -870,9 +870,9 @@ def _refuse_unadaptable(model: nn.Module) -> None:
 
 
 def _held_factors(module: nn.Module) -> tuple[jax.Array, jax.Array]:
-    """Both factors on the device, even when only one is offloaded."""
+    """The factors where the model holds them. Only their selected consumer moves them."""
     a, b = (meta.unbox(module.get_variable("params", name)) for name in LOW_RANK_FACTORS)
-    return fetched((a, b))
+    return a, b
 
 
 def _scale(target: Target, rslora: bool) -> float:
@@ -1167,7 +1167,7 @@ class _Branch:
                                  "with its adapter's update, one kernel for every row; an adapter set adds "
                                  "each row's own, so serve this model one adapter at a time")
             child = getattr(module, name)
-            a, b = _held_factors(child)
+            a, b = fetched(_held_factors(child))
             return _updated(kernel, a, b, _scale(target, self.rslora))
         target = (_stored_target(self.targets, root, module.path)
                   if context.method_name in ("__call__", "_linear") else None)
@@ -1176,16 +1176,18 @@ class _Branch:
         if not _linear_site(context, "/".join(root + module.path)):
             return next_fun(*args, **kwargs)
         x = args[0] if args else kwargs["inputs"]
-        fused = self._fused(module, x, target)
-        if fused is not None:
-            return fused
+        factors = _held_factors(module) if module.has_variable("params", "lora_A") else None
+        if factors is not None:
+            fused = self._fused(module, x, target, factors)
+            if fused is not None:
+                return fused
         output = next_fun(*args, **kwargs)
         axes, batch_dims = _contractions(module, x.ndim)
         if batch_dims:
             raise TypeError(f"{'/'.join(root + module.path)} contracts with batch dims")
-        if module.has_variable("params", "lora_A"):
+        if factors is not None:
             # A frozen FP8 site holds no kernel past init (`_fp8_packed`); its factors hold their shapes.
-            a, b = _held_factors(module)
+            a, b = fetched(factors)
         else:
             # Each factor declares its kernel's axes on its side of the rank, as its kernel's box names
             # them (`nn.get_partition_spec`, empty for a kernel that names none).
@@ -1210,7 +1212,8 @@ class _Branch:
             x = Dropout(self.dropout, deterministic=False)(x)
         return output + _low_rank(module, x, a, b, _scale(target, self.rslora), axes, rowwise=False)
 
-    def _fused(self, module: nn.Module, x: jax.Array, target: Target) -> jax.Array | None:
+    def _fused(self, module: nn.Module, x: jax.Array, target: Target,
+               factors: tuple[jax.Array, jax.Array]) -> jax.Array | None:
         """The site's adapted output as one template product (`low_rank.low_rank`, row 1304) where its
         selector takes it (`low_rank.LOW_RANK`: wherever the run's recipe takes none of it) and the site is a
         plain dense layer it takes: initialized, its kernel a matrix, a product of its own (no quantizing
@@ -1224,20 +1227,18 @@ class _Branch:
             return None
         kernel = meta.unbox(module.get_variable("params", "kernel"))
         # A plain Dense contracts `x`'s last axis, with no batch axes.
-        if (kernel.ndim != 2
-                or not all(module.has_variable("params", factor) for factor in LOW_RANK_FACTORS)
-                or module.dot_general_cls is not None
+        if (kernel.ndim != 2 or module.dot_general_cls is not None
                 or module.dot_general not in (None, float32_dot_general)
                 or module.promote_dtype is not promote_dtype):
             return None
-        a, b = _held_factors(module)
+        a, b = factors
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
         # The dtype the layer promotes its operands and bias to, and the adapter its factors (`_low_rank`).
         dtype = jnp.dtype(canonicalize_dtype(x, kernel, a, b, bias, dtype=module.dtype))
         case = low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype, launched_whole(x, kernel, a, b, bias))
         if selection.select(low_rank.LOW_RANK, case).kernel != "fused":
             return None
-        kernel, bias = fetched((kernel, bias))
+        kernel, bias, a, b = fetched((kernel, bias, a, b))
         x, kernel, a, b, bias = promote_dtype(x, kernel, a, b, bias, dtype=module.dtype)
         rows = x.reshape(-1, x.shape[-1])
         out = low_rank.low_rank(rows, kernel, a, b, _scale(target, self.rslora), out_dtype=x.dtype,
@@ -1251,7 +1252,7 @@ class _Branch:
         target's scale (a set's at each adapter's own where those holding any differ), of the experts it
         adapts, and where its branch drops its input, the dropout's key for the call."""
         variants = self._variants
-        a, b = _held_factors(module)
+        a, b = fetched(_held_factors(module))
         scale: float | tuple[float, ...] = _scale(target, self.rslora)
         if self.bound.names:
             scales = _stored_target(self.bound.scales, self.root, module.path) or ()
