@@ -94,7 +94,7 @@ PARTS = (
 )
 CALL_KINDS = {"gemm": "gemm", "convolution": "gemm", "attention": "attention",
               "packed_attention": "attention", "triton": "pallas", "mosaic_gpu": "pallas",
-              "mosaic_tpu": "pallas"}
+              "mosaic_tpu": "pallas", "rime": "rime"}
 """A custom call's kind here, from `custom_call_kind`'s: Pallas lowers to Triton and Mosaic calls."""
 FUSED_KINDS = (
     ("gemm", {"dot", "convolution"}),
@@ -142,6 +142,8 @@ def kind_of(row: dict, ops: dict[str, HloInstruction] | None = None) -> str:
         op, target = (found.op, found.target) if found else ("", "")
         fused = frozenset(re.sub(r"\.\d+$", "", name).split("_")) if op == "fusion" else frozenset()
     else:
+        if known.family is not None:
+            return known.family
         op, target, fused = known.op, known.target, known.fused
     if collective(op) is not None:
         return "collective"
@@ -308,16 +310,12 @@ def program_window(planes: dict[str, list] | None, step: str) -> dict[str, float
     return {key: sum(each[key] for each in found) / len(found) for key in found[0]}
 
 
-def _peaks(device: str | None) -> tuple[float | None, float | None, str]:
-    """The device's dense bf16 and FP8 peaks in GFLOP/s, from Dew's table (`gpu_target`), and where they
-    came from: None for a device the table does not name, which gets no peak-derived field at all."""
-    target = gpu_target(device) if device else None
-    known = None if target is None else target.bf16_peak
-    peak = known / 1e9 if known else None
-    fp8_peak = None if target is None or target.fp8_peak is None else target.fp8_peak / 1e9
-    source = (f"dew.nn.kernels.generation.gpu_target for {device}" if known
+def _peaks(device: str | None) -> tuple[dict[str, float], str]:
+    """Dense GFLOP/s by the arithmetic a device can issue."""
+    rates = gpu_target(device).peaks if device else {}
+    source = (f"dew.nn.kernels.generation.gpu_target for {device}" if rates
               else f"unknown device: {device}" if device else "no device named")
-    return peak, fp8_peak, source
+    return {mode: rate / 1e9 for mode, rate in rates.items()}, source
 
 
 @dataclass
@@ -331,14 +329,17 @@ class _Attributed:
     gemms: list = field(default_factory=list)
     layouts: list = field(default_factory=list)
     everything: list = field(default_factory=list)
-    fp8_gflop: float = 0.0
+    model_work: dict[str, float] = field(default_factory=lambda: defaultdict(float))
+    gemm_work: dict[str, float] = field(default_factory=lambda: defaultdict(float))
+    known_work: bool = True
+    known_gemms: bool = True
     # The step's ops whose work the FLOP count leaves unsized (`HloInstruction.flops` None, or no op of the
     # module named), by kind, so a total that skips them (the GEMMs') says how many of its kind it skipped.
     unsized: dict = field(default_factory=lambda: defaultdict(int))
 
 
 def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction] | None,
-                peak: float | None, fp8_peak: float | None) -> _Attributed:
+                peaks: dict[str, float]) -> _Attributed:
     """Each of the step program's rows (`step`), its time a step attributed (`_Attributed`)."""
     runs = program_runs(rows, step, steps, ops)
     found = _Attributed()
@@ -370,7 +371,8 @@ def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction
         # step's FLOP count counts it, None where that count leaves it unsized. XProf's own rates are no
         # measure of it: its model rate counts a cuBLAS weight-gradient GEMM at several times its work, and
         # its normalized rate guesses each op's precision (a step's GEMMs read past the device's peak).
-        flops, calls = (None, 0.0) if known is None else (known.flops, runs * known.runs)
+        flops = None if known is None or known.bounded else known.flops
+        calls = 0.0 if known is None else runs * known.runs
         if flops is None:
             found.unsized[kind] += 1
         # A row the timeline gave counts no calls (`timeline_rows`): its rate unknown.
@@ -386,14 +388,23 @@ def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction
                   "bound_by": row.get("bound_by"),
                   "source": source}
         found.everything.append(record)
+        precision = known.arithmetic if known is not None else None
+        if precision is not None or kind == "gemm":
+            record["precision"] = precision
+        model = known.model_flops if known is not None else None
+        if kind in ("rime", "custom-call") and flops != 0:
+            # With no launch classification this could itself be a low-precision product.
+            found.known_gemms = False
+        if model and precision and calls and counted:
+            found.model_work[precision] += model * calls
+            if kind == "gemm":
+                found.gemm_work[precision] += model * calls
+        elif model != 0 and (flops != 0 or kind == "gemm"):
+            found.known_work = False
+            if kind == "gemm":
+                found.known_gemms = False
         if kind == "gemm":
-            record["precision"] = gemm_precision(row, known)
-            # Model FLOPs exclude remat's recompute, so an FP8 GEMM's recomputed copy is not charged.
-            charged = record["precision"] == "fp8" and not (known is not None and known.recomputed)
-            if gflops is not None and charged:
-                found.fp8_gflop += gflops * us * 1e-6
-            # Each GEMM against its own precision's peak, as mfu_mixed counts it.
-            limit = fp8_peak if record["precision"] == "fp8" else peak
+            limit = peaks.get(precision) if precision is not None else None
             if limit and gflops is not None:
                 record["fraction_of_peak"] = round(gflops / limit, 3)
                 record["lost_us"] = round(us * max(0.0, 1 - gflops / limit), 1)
@@ -403,29 +414,27 @@ def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction
     return found
 
 
-def _utilization(model_flops: float, timeline: dict[str, float] | None, steps: int, fp8_gflop: float,
-                 peak: float | None, fp8_peak: float | None) -> dict:
-    """Utilization of the step's busy device time, the union of its kernels (`program_window`), a
-    diagnostic beside the canonical MFU over wall time (docs/design/training.md), none without an
-    accelerator timeline. It names its precision: mfu_bf16, model FLOPs over the bf16 peak, which is
-    utilization only when every GEMM is bf16 and otherwise a bf16-equivalent throughput; mfu_mixed, each
-    GEMM's FLOPs over its own precision's peak, the true utilization, null where an FP8 GEMM runs on a
-    device with no FP8 peak in Dew's table."""
+def _utilization(model_flops: float, timeline: dict[str, float] | None, steps: int, attributed: _Attributed,
+                 peaks: dict[str, float], whole: bool) -> dict:
+    """Keep BF16-equivalent throughput separate from a complete accounting at actual issue rates."""
     seconds = timeline["busy"] / steps / 1e9 if timeline else None
-    fp8 = fp8_gflop * 1e9
-    throughput = round(model_flops / seconds / 1e12, 2) if seconds else None
-    found = {"model_flops_per_step": model_flops, "fp8_gemm_flops_per_step": fp8,
-             "bf16_equiv_throughput_tflops": throughput,
-             "mfu_bf16_of_device_time": round(model_flops / seconds / (peak * 1e9), 4) if peak and seconds
-             else None}
-    if seconds and peak and not fp8:
-        found["mfu_mixed_of_device_time"] = found["mfu_bf16_of_device_time"]
-    elif seconds and peak and fp8_peak and fp8 <= model_flops:
-        share = ((model_flops - fp8) / (peak * 1e9) + fp8 / (fp8_peak * 1e9)) / seconds
-        found["mfu_mixed_of_device_time"] = round(share, 4)
-    else:
-        found["mfu_mixed_of_device_time"] = None
-    return found
+    peak = peaks.get("bf16")
+    mixed = None
+    work = attributed.model_work
+    if (seconds and whole and attributed.known_work and attributed.known_gemms
+            and sum(work.values()) == model_flops and all(peaks.get(mode) for mode in work)):
+        ideal = sum(flops / (peaks[mode] * 1e9) for mode, flops in work.items())
+        mixed = round(ideal / seconds, 4)
+    known = whole and attributed.known_gemms
+    return {
+        "model_flops_per_step": model_flops,
+        **{f"{mode}_gemm_flops_per_step": attributed.gemm_work[mode] if known else None
+           for mode in ("fp8", "nvfp4")},
+        "bf16_equiv_throughput_tflops": round(model_flops / seconds / 1e12, 2) if seconds else None,
+        "mfu_bf16_of_device_time": (round(model_flops / seconds / (peak * 1e9), 4)
+                                    if peak and seconds else None),
+        "mfu_mixed_of_device_time": mixed,
+    }
 
 
 def attribute_time(read: Capture, steps: int, model_flops: float | None,
@@ -446,10 +455,11 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
     # Dew's dense bf16 peak, the MFU denominator every run reports. XProf's roofline peak is a
     # different kind of figure (on an RTX PRO 6000, 3,742 TFLOP/s, sparse low precision), kept for
     # reference only.
-    peak, fp8_peak, peak_source = _peaks(device)
+    peaks, peak_source = _peaks(device)
+    peak = peaks.get("bf16")
     xprof_peak = float(roofline.get("p", {}).get("peak_flop_rate", 0) or 0) or None
     programs = program_times(rows)
-    attributed = _attributed(rows, step, steps, ops, peak, fp8_peak)
+    attributed = _attributed(rows, step, steps, ops, peaks)
     gemms = attributed.gemms
     timeline = program_window(read.planes, step)
     figure = {} if timeline is None else {key: round(ns / steps / 1e6, 3) for key, ns in timeline.items()}
@@ -459,6 +469,8 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
     # where the step's rows are the timeline's: an unattributed row's time could be any GEMM of any
     # precision, and no row of it counts its calls, so no GEMM's rate is known (`timeline_rows`).
     whole = not any(row.get("category") == TIMELINE and str(row.get("program_id")) == step for row in rows)
+    priced = (whole and attributed.known_gemms
+              and len(gemms) == sum(record["kind"] == "gemm" for record in attributed.everything))
     result = {
         "capture": str(capture), "steps": steps, "peak_gflops": peak, "peak_source": peak_source,
         "xprof_peak_gflops": xprof_peak, "step_program": step,
@@ -476,8 +488,8 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
         "by_kind_ms": ms(attributed.by_kind),
         "by_part_kind_ms": {part: ms(kinds) for part, kinds in heaviest(attributed.by_part_kind)},
         "unsized_by_kind": dict(attributed.unsized),
-        "gemm_fraction_of_peak": round(judged / judged_us, 3) if judged_us and whole else None,
-        "gemm_lost_ms": (round(sum(record["lost_us"] for record in gemms) / 1e3, 3) if peak and whole
+        "gemm_fraction_of_peak": round(judged / judged_us, 3) if judged_us and priced else None,
+        "gemm_lost_ms": (round(sum(record["lost_us"] for record in gemms) / 1e3, 3) if peaks and priced
                          else None),
         "gemms_by_lost_time": sorted(gemms, key=lambda record: -record["lost_us"])[:25],
         "layout_moves": sorted(attributed.layouts, key=lambda record: -record["us"])[:25],
@@ -485,19 +497,8 @@ def attribute_time(read: Capture, steps: int, model_flops: float | None,
         "xprof_steps": report_table(reports / "input_pipeline_analyzer.json", 1)[1][:8],
     }
     if model_flops:
-        result.update(_utilization(model_flops, timeline, steps, attributed.fp8_gflop, peak, fp8_peak))
-        if not whole:
-            # Its FP8 share unknown, so the mixed utilization is too; the bf16 figure names its own basis.
-            result.update(fp8_gemm_flops_per_step=None, mfu_mixed_of_device_time=None)
+        result.update(_utilization(model_flops, timeline, steps, attributed, peaks, whole))
     return result
-
-
-def gemm_precision(row: dict, known: HloInstruction | None) -> str:
-    """'fp8' for a GEMM that multiplies FP8 operands (cuBLASLt's f8 matmul, or f8 operand types in
-    its expression), else 'bf16': the peak its FLOPs count against."""
-    target = known.target if known is not None else ""
-    expression = str(row.get("hlo_op_expression") or "")
-    return "fp8" if "$f8" in target or re.search(r"\bf8e[45]m", expression) else "bf16"
 
 
 # ---- memory, from XLA's dump ------------------------------------------------------------------

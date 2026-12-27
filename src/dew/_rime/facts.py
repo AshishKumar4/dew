@@ -61,6 +61,7 @@ VALUE_TYPES_BY_NAME: dict[str, type] = {cls.__name__: cls for cls in VALUE_TYPES
 capability = _rime.facts_capability
 architecture_for = _rime.facts_architecture_for
 family_for = _rime.facts_family_for
+resolve_generation = _rime.facts_resolve_generation
 catalog_targets = _rime.facts_catalog_targets
 catalog_skus = _rime.facts_catalog_skus
 target_by_sku = _rime.facts_target_by_sku

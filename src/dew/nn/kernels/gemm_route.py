@@ -1,5 +1,5 @@
 """Which launch and route a dense or grouped product's call takes (`gemm`'s): whether its pieces run as one
-launch (`_keeps_launch`, `_prologue_launch`), the route Rime's GEMMs take it by (`_rime_route`), and its bf16
+launch (`_keeps_launch`, `_prologue_launch`), the route Rime's GEMMs take it by (`rime_route`), and its bf16
 parts' counts (`part_counts`). A launch-side module: it reads the grouped selector (`grouped_matmul`), which
 `gemm`'s callers import where a call decides, so a model's import of the product's front door loads no launch
 machinery (row 5556)."""
@@ -62,7 +62,7 @@ as its operands are, no array made (a compile-only GPU's client makes none: a co
 priced a dense launch)."""
 
 
-def _rime_route(case: grouped_matmul.GroupedCase) -> generation.Route | Literal[False]:
+def rime_route(case: grouped_matmul.GroupedCase) -> generation.Route | Literal[False]:
     """The route `grouped_matmul.GROUPED` selects Rime's GEMMs for the call as `case` states it
     (`_gemm_call`'s, `tgmm_call`'s: products in one launch, kernel gradients side by side) by, decided and
     reported nowhere (`selection.decided`: the dispatch that runs it publishes it), else False: XLA's program,
@@ -297,118 +297,6 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
     return hooks, summed
 
 
-def _plan_int(plan: dict, key: str) -> int:
-    value = plan[key]
-    assert isinstance(value, int), f"expected int for {key}, got {value!r}"
-    return value
-
-
-def plan_roofline_seconds(plan: dict, rows: int, width: int, depth: int, *, groups: int = 1,
-                          w_bytes: float, a_bytes: float, out_bytes: float, rates, sms: int,
-                          is_gemv: bool = False) -> float:
-    """Roofline duration (seconds) of a planned Rime GEMM/GEMV launch from its actual tile geometry,
-    split-K count, SM occupancy, HBM traffic (including split-K partial reduction), and compute rates."""
-    import math
-
-    tm = max(1, _plan_int(plan, "tile_m"))
-    tn = max(1, _plan_int(plan, "tile_n"))
-    splits = max(1, _plan_int(plan, "splits"))
-    ctas = max(1, _plan_int(plan, "active_ctas"))
-    g = max(1, groups)
-    m_tiles_per_g = max(1, math.ceil((rows / g) / tm))
-    m_tiles = g * m_tiles_per_g
-    n_tiles = -(-width // tn)
-    hbm_bytes = (
-        float(m_tiles_per_g * g * depth * width) * w_bytes
-        + float(n_tiles * rows * depth) * a_bytes
-        + float(rows * width) * out_bytes
-        + (2.0 * float(splits * rows * width) * 4.0 if splits > 1 else 0.0)
-    )
-    padded_flops = 2.0 * float(m_tiles * tm * n_tiles * tn * depth)
-    compute_rate = (rates.cuda or rates.tensor) if (is_gemv and tm == 1) else rates.tensor
-    occ = min(1.0, float(ctas) / float(max(1, sms)))
-    return max(hbm_bytes / rates.device, padded_flops / (compute_rate * occ))
-
-
-def weight_only_preferred(count: int, width: int, depth: int, matrices: int, *,
-                          scale_mode: str, weight_bits: float) -> bool:
-    """Price Rime's actual planned weight-only grouped GEMM (`nvfp4_w`/`mxfp8_w`) against `rime_read`
-    using both plans' real tile geometries, SM occupancy, HBM traffic, and target compute rates."""
-    import rime as _rime
-
-    from dew._rime import facts as cost, rows_dispatch
-
-    sm = rows_dispatch.target_sm()
-    if sm is None:
-        return False
-    groups = max(1, matrices)
-    try:
-        wo_plan = _rime.codegen_plan_gemm_launch(
-            sm, max(1, count), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
-            scale_mode=scale_mode, groups=groups,
-        )
-        tc_plan = _rime.codegen_plan_gemm_launch(
-            sm, max(1, count), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
-            scale_mode="none", groups=groups,
-        )
-    except ValueError:
-        return False
-    target = generation.gpu_target()
-    rates = cost.rates(target, device=True)
-    if not rates.device or not rates.tensor:
-        return count <= max(1, _plan_int(wo_plan, "tile_m")) * groups
-    w_bytes = weight_bits / 8.0
-    sms = max(1, target.multiprocessors or 1)
-    wo_s = plan_roofline_seconds(wo_plan, max(1, count), width, depth, groups=groups,
-                                 w_bytes=w_bytes, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
-    tc_s = plan_roofline_seconds(tc_plan, max(1, count), width, depth, groups=groups,
-                                 w_bytes=w_bytes, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
-    return wo_s <= tc_s
-
-
-def packed_decode_sized(rows: int, matrices: int, dense: bool, operands: tuple) -> bool:
-    """Whether in-place NVFP4 reads beat decoding the bank once to bfloat16 followed by TMA BF16 GEMM:
-    prices Rime's actual planned weight-only candidate against the decoded alternative (packed read +
-    bf16 write + decoded GEMM) and compares non-TMA `rime_read` against the target's packed-weight
-    bandwidth ridge."""
-    import rime as _rime
-
-    from dew._rime import facts as cost, rows_dispatch
-
-    target = generation.gpu_target()
-    rates = cost.rates(target, device=True)
-    if not rates.device or not rates.tensor:
-        return False
-    groups = max(1, matrices)
-    rows_per = rows / groups
-    w_bytes = 4.5 / 8.0
-    if (2.0 * rows_per) / rates.tensor <= w_bytes / rates.device:
-        return True
-    sm = rows_dispatch.target_sm()
-    if dense or sm is None or len(operands) < 2:
-        return False
-    words = operands[1]
-    width, depth = int(words.shape[-2]), int(words.shape[-1]) * 8
-    try:
-        wo_plan = _rime.codegen_plan_gemm_launch(
-            sm, max(1, rows), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
-            scale_mode="nvfp4_w", groups=groups,
-        )
-        dec_plan = _rime.codegen_plan_gemm_launch(
-            sm, max(1, rows), width, depth, kind="gmm", dtype="bf16", output_dtype="f32",
-            scale_mode="none", groups=groups,
-        )
-    except ValueError:
-        return False
-    sms = max(1, target.multiprocessors or 1)
-    wo_s = plan_roofline_seconds(wo_plan, max(1, rows), width, depth, groups=groups,
-                                 w_bytes=w_bytes, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
-    decode_s = float(groups * depth * width) * (w_bytes + 2.0) / rates.device
-    dec_gemm_s = plan_roofline_seconds(dec_plan, max(1, rows), width, depth, groups=groups,
-                                       w_bytes=2.0, a_bytes=2.0, out_bytes=4.0, rates=rates, sms=sms)
-    return wo_s <= decode_s + dec_gemm_s
-
-
 def device_rows(run: Callable, lhs, matrix, group_sizes, sides: tuple, side_axes: tuple, *, dense: bool,
                 extra: tuple = (), out_specs=None):
     """`run(lhs, matrix, sizes, *sides, *extra)` on each device's rows where a mesh splits `lhs`'s rows alone
@@ -553,7 +441,7 @@ def stores_consumer(rows, matrix, epilogue, after, outputs, *, precision, interp
         with _cache.trial():
             case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options,
                          stages=(stage.choice,))
-            return bool(_rime_route(case))
+            return bool(rime_route(case))
     plain = (epilogue.fn, sides, axes)
     found = _launched(rows, bank, None, after, sides, ((rows.dtype,), outputs), (rows.dtype,), options,
                       side_axes=axes, plain=plain)
@@ -680,7 +568,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
 
     def together(lhs, sizes, table, *cotangents, interpret):
         # Their one launch's call made once (`grouped_matmul.grouped_case`, its operands' placement read), its
-        # route (`_rime_route`: False where Rime's GEMMs take them apart), its admission and its launch read
+        # route (`rime_route`: False where Rime's GEMMs take them apart), its admission and its launch read
         # in this context; Rime's GEMMs refusing the cotangents side by side, or another route chosen, runs
         # them apart.
         tables = None if table is None else (table, None)
@@ -690,7 +578,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
             beside=tuple(each.astype(compute) for each in cotangents[1:]))
         case = grouped_matmul.grouped_case(*call, product=product,
                                            whole=launched_whole(lhs, sizes, table, *cotangents))
-        route = _rime_route(case)
+        route = rime_route(case)
         launched = route and grouped_matmul.case_launch(case, selected=route)
         if callable(launched) and not _UNBUILT.get():
             return tuple(launched())

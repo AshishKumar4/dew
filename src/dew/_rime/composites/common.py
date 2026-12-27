@@ -56,13 +56,26 @@ def _normalize_attr(value: AttrInput) -> bool | int | float | str | tuple[int, .
     raise TypeError(f"Unsupported Rime composite attribute type: {type(value).__name__}")
 
 
+class Quote(NamedTuple):
+    """Admission and predicted duration for the same emitted calls.
+
+    The duration is unknown if any launch is unpriced or declined.
+    """
+    reason: str | None
+    seconds: float | None
+
+    def beats(self, other: Quote) -> bool:
+        """Prefer an admitted call with a lower known price. Ties keep the incumbent."""
+        return self.reason is None and (other.reason is not None or (
+            self.seconds is not None and (other.seconds is None or self.seconds < other.seconds)))
+
+
 @dataclasses.dataclass
 class _Planning:
-    """An open planner (`planned`): the target it plans for and the verdict each composite traced within it
-    adds, `(name, None)` where the planner takes the call, else `(name, its reason)`."""
+    """The planner's answers, including prices, replayed with the span that asked for them."""
 
     target_sm: str
-    verdicts: list[tuple[str, str | None]] = dataclasses.field(default_factory=list)
+    verdicts: list[tuple[str, Quote]] = dataclasses.field(default_factory=list)
 
 
 def _planning_apart(planning: _Planning) -> _Planning:
@@ -87,28 +100,42 @@ def planning_target() -> str | None:
 
 
 @contextlib.contextmanager
-def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
-    """Rime's own planner's verdict on each composite traced within, as XLA's pass plans it at its operands
-    (`codegen_plan_xla_composite`): `(name, None)` where it takes the call, else `(name, its reason)`. Each
-    composite traces its decomposition alone, so a caller asks the planner by tracing its launch abstractly
-    (`jax.eval_shape`) with the very operands and attributes it would emit. The block's own answers of
-    `planning_target` are kept from the recordings around it (`_facts.answering`): a value held around an ask
-    (a verdict, `verdict`) holds where its caller takes it, outside any planner."""
+def _plans(target_sm: str) -> Iterator[list[tuple[str, Quote]]]:
+    """Collect plans for one target, keeping the target fact local to this probe."""
     planning = _Planning(target_sm)
     with _facts.answering(planning_target), scoped(_PLANNING, planning):
         yield planning.verdicts
 
 
-def declined(target_sm: str, launch: Callable, *operands) -> str | None:
-    """Why Rime's own planner declines a composite `launch` makes at `operands` (traced abstractly within
-    `planned`, afresh each ask: JAX keeps a function's trace by its identity and operand types, which would
-    hand a launch asked of before back with none of its composites' verdicts), its verdicts' reasons; None
-    where it takes every one, "no composite" where it makes none."""
-    with planned(target_sm) as verdicts:
-        # Fresh wrapper so abstract probing under `planned` never pollutes `launch`'s own JAX trace cache.
+@contextlib.contextmanager
+def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
+    """Report each composite's admission after tracing the block under the target's planner."""
+    verdicts = []
+    with _plans(target_sm) as calls:
+        yield verdicts
+    verdicts.extend((name, plan.reason) for name, plan in calls)
+
+
+def _probe(target_sm: str, launch: Callable, *operands) -> Quote:
+    with _plans(target_sm) as calls:
+        # A fresh wrapper keeps the probe separate from the caller's JIT trace.
         jax.eval_shape(lambda *ops: launch(*ops), *operands)
-    reasons = [f"{name}: {reason}" for name, reason in verdicts if reason is not None]
-    return None if verdicts and not reasons else "; ".join(reasons) or "no composite"
+    if not calls:
+        return Quote("no composite", None)
+    refused = [f"{name}: {plan.reason}" for name, plan in calls if plan.reason is not None]
+    if refused:
+        return Quote("; ".join(refused), None)
+    total = 0.0
+    for _, plan in calls:
+        if plan.seconds is None:
+            return Quote(None, None)
+        total += plan.seconds
+    return Quote(None, total)
+
+
+def declined(target_sm: str, launch: Callable, *operands) -> str | None:
+    """Why the target declines the composites traced by `launch` at these operands."""
+    return _probe(target_sm, launch, *operands).reason
 
 
 @dataclasses.dataclass(frozen=True)
@@ -147,30 +174,34 @@ def _unplaced(operand):
 
 
 def verdict(sm: str, asked, launch: Callable, *operands) -> str | None:
-    """Why Rime's planner declines on `sm` the composites `launch` makes at `operands` (`declined`), None
-    where it takes them: one trace of a call's launches for every call alike in a process (a model's layers
-    of one shape, its forward and its dispatch's own route), by its key (`verdict_key`: `sm`, the context a
-    trace reads, `asked` and the operands' types, each abstract one probed as it is keyed, unplaced:
-    `_unplaced`), held beside the facts its trace read (`_facts.recording`, a quantized model's rule at the
-    layer among them), so it is taken again only where each answers as it did (`_facts.still`), and those
-    facts read again where it is (`_facts.replay`). The probe's routes are its own
-    (`generation.routes(alone=True)`): its decisions (a prologue's norm) no caller runs. The one cache of the
-    planner's verdicts."""
+    """The admission part of the cached planner quote."""
+    return quote(sm, asked, launch, *operands).reason
+
+
+def quote(sm: str, asked, launch: Callable, *operands) -> Quote:
+    """Rime's verdict and duration for the exact launches traced at the call's operands: one trace of a call's
+    launches for every call alike in a process (a model's layers of one shape, its forward and its dispatch's
+    own route), by its key (`verdict_key`: `sm`, the context a trace reads, `asked` and the operands' types,
+    each abstract one probed as it is keyed, unplaced: `_unplaced`), held beside the facts its trace read
+    (`_facts.recording`, a quantized model's rule at the layer among them), so it is taken again only where
+    each answers as it did (`_facts.still`), and those facts read again where it is (`_facts.replay`). The
+    probe's routes are its own (`generation.routes(alone=True)`): its decisions (a prologue's norm) no caller
+    runs. The one cache of the planner's verdicts."""
     from dew.nn.kernels import generation
 
     operands = jax.tree.map(_unplaced, operands)
     place, held = verdict_key(sm, (asked, operands))
-    for reason, reads, _ in _VERDICTS.get(place, ()):
+    for quoted, reads, _ in _VERDICTS.get(place, ()):
         if _facts.still(reads):
             _facts.replay(reads)
-            return reason
+            return quoted
     with _facts.recording() as reads, generation.routes(alone=True):
-        reason = declined(sm, launch, *operands)
-    _VERDICTS.setdefault(place, []).append((reason, _facts.copied(reads), held))
-    return reason
+        quoted = _probe(sm, launch, *operands)
+    _VERDICTS.setdefault(place, []).append((quoted, _facts.copied(reads), held))
+    return quoted
 
 
-_VERDICTS: dict[Hashable, list[tuple[str | None, _facts.Facts, tuple]]] = {}
+_VERDICTS: dict[Hashable, list[tuple[Quote, _facts.Facts, tuple]]] = {}
 """Rime's planner's verdicts by their key (`verdict`), each beside the facts its trace read and the objects
 its key names by identity, which the entry holds so that no other takes their ids."""
 
@@ -243,14 +274,17 @@ _PLAIN = (np.generic, np.dtype, bool, int, float, complex, str, bytes, enum.Enum
 
 
 def declined_here(launch: Callable, *operands) -> str | None:
-    """Why Rime does not run `launch`'s composites at `operands` (abstract) where the call is traced: no
-    target names Rime's GPU, or its planner declines them (`verdict`, keyed by the launch itself); None
-    where they run."""
+    """Why the active target cannot run this launch, if anything."""
+    return quote_here(launch, *operands).reason
+
+
+def quote_here(launch: Callable, *operands) -> Quote:
+    """Quote a launch against the active target and its actual hardware limits."""
     from dew._rime.rows_dispatch import target_sm
 
     if (sm := target_sm()) is None:
-        return "no target names Rime's GPU"
-    return verdict(sm, launch, launch, *operands)
+        return Quote("no target names Rime's GPU", None)
+    return quote(sm, launch, launch, *operands)
 
 
 class CompositeDeclined(RuntimeError):
@@ -354,14 +388,14 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
     if _makes_nothing(decomposition, args, clean):
         # Nothing to make (a grouped product of no rows): no launch, every planner taking it.
         if planning is not None:
-            planning.verdicts.append((name, None))
+            planning.verdicts.append((name, Quote(None, 0.0)))
         return decomposition(*args, **clean)
     if planning is not None:
         # Its target read as the fact a span held with these verdicts keys on (`planning_target`).
         planning_target()
         jax.monitoring.record_event("/dew/rime/plan", composite=name, target=planning.target_sm)
         plan = composite_plan(planning.target_sm, name, decomposition, clean, args)
-        planning.verdicts.append((name, _verdict(plan)))
+        planning.verdicts.append((name, Quote(_verdict(plan), plan["seconds"])))
         return decomposition(*args, **clean)
     if _MEANING.get():
         return decomposition(*args, **clean)
