@@ -122,17 +122,21 @@ def read_by(sharding: Sharding) -> tuple[tuple[Device, ...], Mesh | AbstractMesh
     return tuple(in_order(sharding)), mesh if explicit else None
 
 
-def local_source(leaf: jax.Array) -> bool:
+def local_source(leaf: jax.Array, *, present: bool) -> bool:
     """Whether every process has an independent whole value. A committed one-process
     mesh can instead be one global submesh with no shards on other ranks. Agree before
-    comparing it with the target, which may happen to coincide on one rank alone."""
+    comparing it with the target, which may happen to coincide on one rank alone.
+    A server has already established that a shard is present on every participant.
+    Its participants can be a strict subset of the pool, even a single process."""
+    if present:
+        return leaf.is_fully_addressable
     if jax.process_count() == 1 or not leaf.committed:
         return True
     return _within_one_process(leaf.sharding) and all(from_every_process(leaf.is_fully_addressable))
 
 
 def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, phase: str,
-             borrowed: bool = True) -> T:
+             borrowed: bool = True, present: bool = False) -> T:
     """`tree` placed by `sharding`, one for every leaf or each leaf's; a leaf that lies so already, where one
     program reads it beside the others (`read_by`), as it is. Within one process's devices, or between two
     orders of the same ones, JAX moves it (`jax.device_put`). Between other meshes over several processes
@@ -143,7 +147,7 @@ def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, p
     placements hold."""
     leaves, structure = jax.tree.flatten(tree)
     targets = [sharding if isinstance(sharding, Sharding) else sharding(leaf) for leaf in leaves]
-    local = [local_source(leaf) for leaf in leaves]
+    local = [local_source(leaf, present=present) for leaf in leaves]
     moving = [index for index, (leaf, target) in enumerate(zip(leaves, targets, strict=True))
               if not borrowed or not leaf.sharding.is_equivalent_to(target, leaf.ndim)
               or read_by(leaf.sharding) != read_by(target)]

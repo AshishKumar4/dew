@@ -171,8 +171,10 @@ class StageLocal:
                          progressed=progressed)
         if layout is None:
             return staged
-        with boxed(objective.parameter_axes):
-            return dataclasses.replace(staged, tables=HeldRows.of(layout, mesh, objective.drawn_shapes()))
+        axes, declared = objective.parameter_declarations
+        with boxed(axes):
+            tables = HeldRows.of(layout, mesh, objective.drawn_shapes(), declared=declared)
+        return dataclasses.replace(staged, tables=tables)
 
     @classmethod
     def _of(cls, objective, mesh: Mesh, *, layout: Layout | None, local: bool = True,

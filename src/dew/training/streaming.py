@@ -204,8 +204,7 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     # parameters again (`StepCompiler._compile_host`).
     split = trainer._shape.split or 1
     whole_batch, batch = batch, microbatch_shapes(batch, split)
-    # The CPU companion read before the devices' mesh is in place: its probe runs a CPU program, which no
-    # trace under a GPU's mesh may.
+    # Pricing needs only the CPU topology. Admission runs when placing the state.
     companion = companion_mesh(mesh)
     watched = None if trainer.inspection is None else trainer.inspection.watched
     prepare_exe = None

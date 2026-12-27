@@ -19,10 +19,57 @@ def padded(args) -> dict:
 
     del args
     found = {"across": _across(), "fit": _handoff(), "loaded": _loaded(), "local": _local(),
-             "submesh": _submesh()}
+             "submesh": _submesh(), "reload": _reload(pooled=True)}
     if not jax.process_index():
         found["within"] = _within()
+        found["alone"] = _reload(pooled=False)
     return found
+
+
+def _reload(*, pooled: bool) -> bool:
+    """The same local stack needs remote rows only on the pooled server."""
+    import jax
+    import numpy as np
+    import pytest
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from test_serving_engine import Named, weights
+
+    from dew.inference.scoring import ScoringServer
+    from dew.nn.backbones.layer_names import Stacked, StoredRow
+
+    first, second = jax.local_devices()[:2]
+    mesh = Mesh(np.array(_target()).reshape(2, -1), ("rank", "device"))
+    rows = np.arange(16, dtype=np.float32).reshape(4, 4)
+
+    def distributed(axis):
+        return jax.make_array_from_callback(rows.shape, NamedSharding(mesh, P(axis)), lambda i: rows[i])
+
+    def update(weight, axis):
+        parts = Stacked([distributed(axis), rows + 1], (2,))
+        return {**jax.device_put(weights(weight), second), "table": distributed(axis), "stack": parts,
+                "local": distributed(axis), "joined": Stacked([distributed(axis), distributed(axis)], (2,)),
+                "selected": StoredRow(distributed(axis), (1,))}
+
+    old = {**weights(1.0), "table": rows, "stack": np.stack((rows, rows)), "joined": np.stack((rows, rows))}
+    served = jax.device_put(old, first)
+    served["selected"] = jax.device_put(rows[0], first)
+    served["local"] = jax.device_put(np.zeros_like(rows), second)
+    if pooled:
+        served["table"] = distributed("rank")
+    server = ScoringServer(Named("before"), served)
+    server.reload(Named("after"), update(2.0, "rank" if pooled else "device"))
+    if not pooled:
+        with pytest.raises(ValueError):
+            server.reload(Named("incomplete"), update(3.0, "rank"))
+    np.testing.assert_array_equal(server.variables["stack"], np.stack((rows, rows + 1)))
+    np.testing.assert_array_equal(server.variables["joined"], np.stack((rows, rows)))
+    np.testing.assert_array_equal(server.variables["local"], rows)
+    np.testing.assert_array_equal(server.variables["selected"], rows[1])
+    for shard in server.variables["table"].addressable_shards:
+        np.testing.assert_array_equal(shard.data, rows[shard.index])
+    reply = server.submit("score")
+    server.run()
+    return reply.result() == ("after", "after", "score", 2.0) and server.variables["w"].devices() == {first}
 
 
 def _target():

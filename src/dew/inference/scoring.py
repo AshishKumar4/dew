@@ -494,7 +494,7 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
         incoming = admitted(laid, pooled=self.pooled)
 
         def placed() -> Variables:
-            return reloaded(incoming, self.variables)
+            return reloaded(incoming, self.variables, pooled=self.pooled)
 
         self._served = (task, agreed("reloaded weights", placed) if self.pooled else placed())
 

@@ -63,6 +63,7 @@ from dew.distributed.batches import (
     split_fields,
 )
 from dew.distributed.held_rows import NO_TABLES
+from dew.distributed.host import admit_companion, companion_mesh, transfer
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
@@ -474,7 +475,8 @@ class Trainer(Generic[Loss, Effects]):
         self._update_known()
         initializer = self.objective.initializer if initializer is None else initializer
         from dew.nn.inputs import request_key
-        self._ready()  # A key given here opens the backend as the run's does (`key`).
+        if jax_core.trace_state_clean():
+            self._ready()
         key = self.key if key is None else request_key(key)
         if not self.host_master and jax_core.trace_state_clean():
             # One program of this body (`drawn_once`), kept by the class only over the objective's own
@@ -616,10 +618,7 @@ class Trainer(Generic[Loss, Effects]):
 
     @functools.cached_property
     def state_mesh(self) -> Mesh:
-        if not self.host_master:
-            return self.device_mesh
-        from dew.distributed.host import companion_mesh
-        return companion_mesh(self.device_mesh)
+        return companion_mesh(self.device_mesh) if self.host_master else self.device_mesh
 
     def _step_key(self, objective: Objective[Loss, Effects], compiler: StepCompiler) -> Hashable | None:
         """A value of everything this trainer's step traces from beside its arguments, equal for two trainers
@@ -780,7 +779,8 @@ class Trainer(Generic[Loss, Effects]):
         or a layout that replicates too much of the model, and ValueError for rules that name an axis the
         mesh lacks."""
         self._horizon(None if steps is None else steps // self.accumulation)
-        state = jax.eval_shape(self._staged_start, self.objective.initializer)
+        key = self._given_key if self.seed is None else jax.eval_shape(lambda: jax.random.key(0))
+        state = jax.eval_shape(self._staged_start, self.objective.initializer, key)
         if batch is None:
             return self._validated(state)[1]
         return self._fitting(state, placed_abstract(
@@ -900,11 +900,11 @@ class Trainer(Generic[Loss, Effects]):
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
         from dew.training.execution import held_initializer
 
-        tables = self._staging.tables if self.layout.host_parameters and not self.host_master else NO_TABLES
-        (initializer, _), key = held_initializer(self.objective, tables=tables), self.key
+        inputs = self.objective.initializer
+        tables = self._staging.tables if inputs.keywords.get("variables") is not None else NO_TABLES
+        (initializer, _), key = held_initializer(self.objective, inputs, tables=tables), self.key
         self._handed_ahead()
         if self.host_master:
-            from dew.distributed.host import transfer
             key = transfer(key, NamedSharding(self.state_mesh, P()))
         # Its kernels certified on the GPU the run targets, outside the mesh its step traces under (row 6824);
         # a host step's start traced on the CPU companion it is built on (`placed_host`, row 10569).
@@ -956,13 +956,16 @@ class Trainer(Generic[Loss, Effects]):
 
     def _placing(self, start: Start, *, positioned: bool
                  ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
+        if self.host_master:
+            admit_companion(self.state_mesh)
         key, abstract, shardings, resume = start.key, start.abstract, start.shardings, start.resume
         checkpoints = self.checkpoints
         if checkpoints is None or resume is None:
             if self.host_master:
                 from dew.training.execution import held_initializer, placed_host
 
-                initializer, _ = held_initializer(self.objective, shardings.variables, shared=True)
+                initializer, _ = held_initializer(self.objective, self.objective.initializer,
+                                                  shardings.variables, shared=True, tables=start.tables)
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
@@ -1632,6 +1635,8 @@ class Trainer(Generic[Loss, Effects]):
         self._declare_input(lambda: self._primed_first(run, dataset))
         resumed = run.resumed  # As the stream that read its first batch admitted it.
         if initial is not None:
+            if self.host_master:
+                admit_companion(self.state_mesh)
             # Its split read from its window as a resume's (`restoring.resume_shape`), before it steps.
             self._shape = _compiler.resumed_stepping(
                 self._stepping(), int(initial.window_size), held=initial.window is not None,

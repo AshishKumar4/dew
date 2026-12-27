@@ -589,6 +589,7 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
                 dict(export.requantize(changed, tuple(shards), {part: stored[part] for part in stored}))
 
 
+@pytest.mark.mesh(devices=2)
 def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     """Mixtral stores gate, down and up as w1, w2 and w3. Serve the gate
     packed, keep a partially packed up projection dense, and write the
@@ -683,6 +684,42 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     expected = logits(coded, tokens)
     for tree in (plain["variables"], placed["variables"]):
         np.testing.assert_array_equal(logits(tree, tokens), expected)
+    _average_mixtral(tmp_path, live, coded, tokens)
+
+
+def _average_mixtral(tmp_path, live, coded, tokens):
+    """The up projection is packed in one run, dense and zero in the other."""
+    import optax
+
+    from dew.checkpoints import Checkpoints, averaged
+    from dew.objectives.lm import LMObjective
+    from dew.quantization import QUANTIZATION, decoded_packed
+    from dew.training import Layout, MeshSpec, Trainer
+
+    dense = decoded_packed(live.variables)
+    up = dense["params"]["layers_0"]["mlp"]["experts"]["up_proj"]
+    kernel = up["kernel"]
+    up["kernel"] = np.zeros_like(kernel)
+    paths = [tmp_path / "packed", tmp_path / "dense"]
+    for path, tree in zip(paths, (coded, dense), strict=True):
+        objective = LMObjective(live.model, 7, variables=tree, ema_decay=None)
+        state = Trainer(objective, optax.sgd(0.01), key=1).initial_state()
+        with Checkpoints(str(path)) as checkpoints:
+            checkpoints.save(0, state, artifact=objective.inference_record())
+            checkpoints.wait()
+    mean = averaged(paths, ema=False, mesh=MeshSpec(fsdp=2), layout=Layout(min_shard=1))
+    actual = mean.variables["params"]["layers_0"]["mlp"]["experts"]["up_proj"]["kernel"]
+    assert not actual.is_fully_replicated
+    np.testing.assert_array_equal(actual, kernel / 2)
+    embedding = coded[QUANTIZATION]["embed_tokens"]["embedding"].decoded()
+    midpoint = (np.asarray(embedding) + np.asarray(dense["params"]["embed_tokens"]["embedding"])) / 2
+    up["kernel"] = kernel / 2
+    dense["params"]["embed_tokens"]["embedding"] = midpoint
+    jax.tree.map(np.testing.assert_array_equal, mean.variables, dense)
+    # Products must take the same FSDP reductions on both sides.
+    placed = jax.tree.map(lambda leaf, value: jax.device_put(value, leaf.sharding), mean.variables, dense)
+    applied = jax.jit(mean.model.build().apply)(mean.variables, tokens)
+    np.testing.assert_array_equal(applied, jax.jit(live.model.apply)(placed, tokens))
 
 
 def _direct_shapes(source, wide):
