@@ -138,18 +138,26 @@ def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization,
     a partial stack ineligible. A layer's other projections are independent.
     """
     names = codec.names(source)
-    weights = {name: codec.as_packed(source, name) for name in names}
+    encoded = set(names)
+    weights: dict[str, PackedWeight | str] = {}
     stacks: dict[tuple[str, ...], list[str]] = {}
     for name in codec.tensor_names(source, names=names):
         slot = None if slots is None else slots(name)
         if slot is not None:
             stacks.setdefault(slot[0], []).append(name)
-        elif isinstance(packed := weights.get(name), PackedWeight) and packed.requires_stack:
-            weights[name] = "its layer multiplies a decoded matrix outside a routed expert bank"
-    if headers:
-        for name, candidate in weights.items():
-            if isinstance(candidate, PackedWeight) and candidate.unread_scales:
-                weights[name] = "packing depends on the stored scales"
+        if name not in encoded:
+            continue
+        packed = codec.as_packed(source, name)
+        if isinstance(packed, PackedWeight):
+            if slot is None and packed.requires_stack:
+                packed = "its layer multiplies a decoded matrix outside a routed expert bank"
+            elif headers and packed.unread_scales:
+                packed = "packing depends on the stored scales"
+            elif headers and slot is None and dtype is not None:
+                # One definite product settles admission without reading
+                # any later bank's exponent plane.
+                _check_products(dtype)
+        weights[name] = packed
     for members in stacks.values():
         if any(name not in weights or isinstance(weights[name], str) for name in members):
             for name in members:
