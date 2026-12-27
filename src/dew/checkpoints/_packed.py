@@ -109,7 +109,9 @@ def _paired_depth(tree, root, owner, names, width, padded) -> int | None:
     if not module:
         return None
 
-    def output(name, leaf=names[len(module):]):
+    suffix = names[len(module):]
+
+    def output(name, leaf=suffix):
         for collection in (QUANTIZATION, "params", FROZEN):
             peer = (*owner, collection, *module[:-1], name, *leaf)
             if peer[:len(root)] == root and (matrix := _at(tree, peer[len(root):])) is not None:
