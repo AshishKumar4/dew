@@ -36,17 +36,18 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Models and interop
 
-- Formats read and written. [871, 2548, 2534, 2535, 13744, 20622]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
+- Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
+- Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Serving and RL measured where users run them. [5568, 20610, 20625]
+- Serving and RL measured where users run them. [5568, 20610]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
@@ -65,9 +66,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- RL: lossless records, composed methods and real publication. [729, 605, 20621]
-- Every nn and interop primitive, seam, contract and derivative has one owner. [20623, 5625]
 - P0 findings. [16709]
+- RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
 ## Algebra
