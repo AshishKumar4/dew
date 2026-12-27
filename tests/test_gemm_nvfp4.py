@@ -131,9 +131,21 @@ def test_an_nvfp4_matrix_of_no_whole_stages_multiplies_as_its_values(kernel, gro
 
 def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
     """`gemm.nvfp4_product`: a cotangent narrowed to bfloat16 first rounds -511/512 to -1, summing to 0."""
-    matrix = formats.NvFp4.quantized(jnp.ones((256, 128), jnp.float32))
+    weights = jnp.ones((256, 128), jnp.float32)
     cotangent = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
-    _held(matrix, np.ones((256, 128)), jnp.zeros((8, 256), jnp.float32), cotangent=cotangent)
+    rows = jnp.broadcast_to(jnp.arange(4, dtype=jnp.float32)[:, None], (4, 256))
+    table = jnp.asarray([3, 2, 3, 0, 2, 3, 3, 2], jnp.int32)
+    for matrix in (formats.NvFp4.quantized(weights), formats.MxFp8Bank.of(weights)):
+        def product(x, matrix=matrix):
+            return gemm.gemm(x, matrix, gather=table, compute=jnp.bfloat16, out_dtype=jnp.float32,
+                             precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
+
+        with generation.assumed("sm90"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
+            out, pull = jax.vjp(product, rows)
+            gradient, = pull(cotangent)
+        np.testing.assert_array_equal(out, rows[table, :128] * 256)
+        counts = np.bincount(np.asarray(table))
+        np.testing.assert_array_equal(gradient, np.broadcast_to(counts[:, None] / 512, rows.shape))
 
 
 SPANS = ((5, 70), (130, 161))
