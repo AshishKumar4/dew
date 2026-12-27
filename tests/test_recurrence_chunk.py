@@ -568,6 +568,25 @@ def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_refer
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, UNTIED))))
 
 
+@pytest.mark.parametrize("rated", [False, True])
+def test_a_float64_scan_keeps_the_low_bits_of_its_writes_on_a_gpu(rated):
+    """The step and its cotangent carry bits a float32 state cannot represent."""
+    hooks = recurrence.Hooks(decay="scalar", delta=False, rated=rated, write_gate=not rated)
+    with jax.enable_x64(new_val=True), jax.default_matmul_precision("default"), generation.assumed("sm90"):
+        x = jnp.ones((1, CHUNK + 1, 1, 16), jnp.float64)
+        basis = jnp.zeros_like(x).at[..., 0].set(1.0)
+        write = 1.0 + 2 ** -30
+        gate = jnp.zeros(x.shape[:-1], x.dtype).at[:, -1].set(write)
+        decay = {"rate": jnp.zeros((1,), x.dtype)} if rated else {"log_decay": jnp.zeros_like(gate)}
+
+        def scan(values):
+            out, final = chunk(hooks, Chunk(basis, basis, values, beta=gate, **decay))
+            return out[0, -1, 0, 0], final[0, 0, 0, 0]
+
+        (out, final), gradient = jax.jit(jax.value_and_grad(scan, has_aux=True))(x)
+        np.testing.assert_array_equal([out, final, gradient[0, -1, 0, 0]], [write] * 3)
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_a_linear_write_uses_the_whole_step_through_the_skip_and_its_pullback(packed):
     """The step gate has no upstream rounded state. A small write below a bf16 ulp of the
