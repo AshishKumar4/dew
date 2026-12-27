@@ -20,7 +20,6 @@ from sympy.core.sympify import sympify
 
 from dew._rime import pricing, terms
 from dew._rime.algebra import Term, TypedJobBuilder, func_id, rel_id
-from dew.algebra import rules
 
 _TERM_METHOD = {op: name for name, op in Term._CONSTRUCTOR_OPS.items()}
 
@@ -36,6 +35,10 @@ PLAIN = DOTS[0]["dimension_numbers"]
 BROADCASTS = [{"shape": shape, "broadcast_dimensions": dims} for shape in SHAPES
               for rank in range(len(shape)) for dims in itertools.combinations(range(len(shape)), rank)]
 ELEMENTWISE = ({},)
+
+
+BOUND_AS = {"fmul": "mul", "fadd": "add", "fsub": "sub"}
+"""A fused multiply-add's operation tags (Rime's contracted set's), each by its primitive over the reals."""
 
 
 class Inadmissible(Exception):
@@ -69,8 +72,8 @@ def _binary(name: str, x, y):
         return np.maximum(x, y) if name == "max" else np.minimum(x, y)
     if x.shape and y.shape and x.shape != y.shape:
         raise Inadmissible(f"{name} of {x.shape} and {y.shape}")
-    # A fused multiply-add's names (`rules.CONTRACTED`) are their primitives' over the reals.
-    real = rules.BOUND_AS.get(name, name)
+    # A fused multiply-add's names (`BOUND_AS`) are their primitives' over the reals.
+    real = BOUND_AS.get(name, name)
     return {"add": np.add, "sub": np.subtract, "mul": np.multiply, "div": np.divide}[real](x, y)
 
 
@@ -96,7 +99,7 @@ def _broadcast(x, params):
 
 
 def _summed(name: str, params, left, right, *side):
-    """A product's sums' plan (`pricing.sums_plan`) as the summed set reads it (`rules._summed`), of its
+    """A product's sums' plan (`pricing.sums_plan`) as the summed set reads it, of its
     parameters and its operands' shapes: the plan's extent, its contracted axes, its sum's and each operand's
     broadcast's and transpose's parameters; whether its operands broadcast as they lie."""
     plan = pricing.sums_plan(params["dimension_numbers"], tuple(left), tuple(right))
@@ -295,7 +298,9 @@ class Evaluated:
 
 _ALL_AST = {rs["name"]: rs for rs in _rime.algebra_rulesets_ast()}
 _ALL_AST["facts"] = _rime.algebra_facts_ruleset_ast()
-SETS = {name: _ALL_AST[name] for name in (*rules.qualified(), "facts", "carried", "carrying")}
+SETS = _ALL_AST
+"""Every rule set Rime holds: the term sets, the fact closure every region's saturation runs, and the carried
+split's."""
 
 
 def _parts(rule: dict) -> tuple:
@@ -546,7 +551,7 @@ class Traced(Evaluated):
             return x.astype(jnp.float32 if target == "convert_float32" else target)
         if name in ("binary", "compare"):
             x, op, y, _ = values
-            return getattr(lax, rules.BOUND_AS.get(op, op))(x, y)
+            return getattr(lax, BOUND_AS.get(op, op))(x, y)
         if name == "unary":
             x, op, param = values
             if op == "integer_pow" and param == "reciprocal":
@@ -846,25 +851,6 @@ def test_each_rule_holds_at_its_admitted_shapes(name):
     all_rules = [rule for family in group["families"] for rule in family["rules"]]
     for index, rule in enumerate(all_rules):
         _check_rule(name, index, rule)
-
-
-@pytest.mark.parametrize("taken", ["registered", "undifferentiated extrema", "carried"])
-def test_a_timing_arm_leaves_out_a_default_rule_set_by_name_and_refuses_any_other_name(taken):
-    """A timing arm leaving a rule set out (`rules.leaving_out`, `tools/timing_cases._algebra_arm`'s
-    "without <set>") admits every set but it, a registered set's, the undifferentiated extrema's or the
-    carried split's alike (`rules.leavable`); it refuses a name no set is registered under, which left out
-    would leave every set in and time the arm as "every", and a development set's, which no derivation
-    takes unless an arm adds it ("with <set>")."""
-    every = (*rules.RULES.values(), rules.UNDIFFERENTIATED, rules.CARRIED)
-    name = (next(group.name for group in rules.RULES.values() if not group.dev) if taken == "registered"
-            else taken)
-    with rules.leaving_out(name):
-        admitted = {group.name for group in every if rules.admits(group)}
-    assert admitted == {group.name for group in every} - {name}, admitted
-    development = next(group.name for group in rules.RULES.values() if group.dev)
-    for refused in (f"{name} misspelled", development):
-        with pytest.raises(ValueError), rules.leaving_out(refused):
-            pass
 
 
 def test_the_oracle_proves_an_extremum_one_argument_of_which_dominates_another():
