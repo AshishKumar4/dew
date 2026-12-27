@@ -1661,12 +1661,8 @@ def _layer_seam(model, env: Environment, *, layers: list | None, loop: Loop | No
     if passes is not None and loop is None:
         raise ValueError("a count of passes runs a loop's passes, and this tier-3 model loops not")
     seam = None if layers is None and loop is None else _seam_of(model, env, layers, loop, passes)
-    tokens = _SEAM.set(seam), _PASS.set(0)
-    try:
+    with scoped(_SEAM, seam), scoped(_PASS, 0):
         yield
-    finally:
-        _PASS.reset(tokens[1])
-        _SEAM.reset(tokens[0])
 
 
 def _seam_of(model, env: Environment, layers: list | None, loop: Loop | None,

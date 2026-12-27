@@ -29,6 +29,7 @@ from .attention import (
     attention_surface,
     attention_surface_backward,
     attention_surface_delta,
+    band_dense,
     initial_gradients,
 )
 from .chunked import (
@@ -121,6 +122,7 @@ __all__ = [
     "attention_surface",
     "attention_surface_backward",
     "attention_surface_delta",
+    "band_dense",
     "batched_gemm",
     "block_quantize",
     "chunked_prefix_scan",

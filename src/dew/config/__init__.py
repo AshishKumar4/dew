@@ -56,7 +56,7 @@ from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same
 from dew._files import write_atomically
 from dew._flags import flag_selected, implied_subcommand
-from dew._records import JSON
+from dew._records import JSON, scoped
 from dew.checkpoints import RUN_FILE, Checkpoints, location
 from dew.config.release import Release
 from dew.config.sweep import RandomSearch, Search, Space, read_ledger, write_ledger
@@ -1476,15 +1476,11 @@ class RunConfig:
         # run (`AheadOfTime.holding`): the process readies on the runtime probes built with it in place of
         # compiling them on its GPUs (row 20332), and its training takes the step read (`_ahead_of`).
         read = None if trainer.ahead is None else (trainer.ahead, AheadOfTime.load(trainer.ahead))
-        token = _AHEAD_READ.set(read)
-        try:
-            with contextlib.nullcontext() if read is None else read[1].holding():
-                prepare_process(trainer.wandb, trainer.multi_host, self.diagnostics.xla_flags,
-                                trainer.compilation_cache_dir)
-                prepared = self.prepare()
-                return prepared.train(prepared.run.run_name())
-        finally:
-            _AHEAD_READ.reset(token)
+        with scoped(_AHEAD_READ, read), contextlib.nullcontext() if read is None else read[1].holding():
+            prepare_process(trainer.wandb, trainer.multi_host, self.diagnostics.xla_flags,
+                            trainer.compilation_cache_dir)
+            prepared = self.prepare()
+            return prepared.train(prepared.run.run_name())
 
     def run_name(self) -> str:
         """The name the run trains under: `trainer.name`, or `<objective>-<data>/date-<time>`."""
@@ -1502,11 +1498,8 @@ class RunConfig:
         prepare_process(None, self.trainer.multi_host, self.diagnostics.xla_flags,
                         self.trainer.compilation_cache_dir)
         # An ahead build uses abstract state. A target check still places a real step.
-        token = SOURCE_SHAPES.set(isinstance(target, AheadTarget))
-        try:
+        with scoped(SOURCE_SHAPES, isinstance(target, AheadTarget)):
             prepared = self.prepare()
-        finally:
-            SOURCE_SHAPES.reset(token)
         prepared.lower(prepared.run.run_name(), target)
 
     def pinned(self) -> Self:

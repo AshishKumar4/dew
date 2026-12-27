@@ -7,11 +7,10 @@ and a fault's refusals derived from its interval's separation from the call's (`
 `assert_refused`). Check 2's per-primitive contracts are tests/certified.py's."""
 
 import dataclasses
-import itertools
 
 import numpy as np
 from certified import allowance, rounded_on_lane
-from op_certificates import BFLOAT16, FORMATS, Format, exact_sum, magnitude_sum, rounded, truncated, two_sum
+from op_certificates import FORMATS, Format, exact_sum, magnitude_sum, rounded, truncated, two_sum
 
 TRUNCATING = {name: dataclasses.replace(fmt, name=f"{name}, truncating adds", precision=fmt.precision - 1)
               for name, fmt in FORMATS.items()}
@@ -202,21 +201,3 @@ TF32_SHARES = {True: (0.85, 0.85, 0.75), False: (0.85, 0.85, 0.95)}
 """The same, on Gaussian draws and on draws of one sign, of an fp32 forward's elements where its operands'
 bf16 values are multiplied and TF32 is declared, its TF32 values where bf16 is, and its truncated TF32 values
 where they are rounded: 92.5%, 92.5% and 79.8%, and 89.3%, 89.3% and all."""
-
-
-def groups(sizes) -> np.ndarray:
-    """Each row's group."""
-    return np.repeat(np.arange(len(sizes)), sizes)
-
-
-def spans(sizes) -> list[tuple[int, int]]:
-    """Each group's first row and its end."""
-    return list(itertools.pairwise(np.cumsum((0, *sizes)).tolist()))
-
-
-def rows_products(x, dy, fmt: Format = BFLOAT16) -> Terms:
-    """`[depth, width, rows]`: the exact products of rows of `x` and of the cotangent `dy` a kernel gradient
-    sums, each element's its rows' column of `x` times theirs of `dy`."""
-    return terms(lambda x, dy: x.T[:, None, :] * dy.T[None, :, :], x, dy, fmt=fmt)
-
-

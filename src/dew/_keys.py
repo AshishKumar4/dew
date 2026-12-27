@@ -406,9 +406,6 @@ _IN_PROCESS_DIGESTS: weakref.WeakKeyDictionary[jcore.Jaxpr, _SubKey] = weakref.W
 _BODY_KEYS: weakref.WeakKeyDictionary[jcore.Jaxpr, _SubKey | None] = weakref.WeakKeyDictionary()
 
 
-_PROVENANCE_KEYS: weakref.WeakKeyDictionary[jcore.Jaxpr, str] = weakref.WeakKeyDictionary()
-
-
 class _Unshareable(Exception):
     """Raised internally by `_body_key_of` when a body holds nested consts, cycles, or device arrays."""
 
@@ -646,7 +643,7 @@ update of 2 KiB or more (`HASHLIB_GIL_MINSIZE`), and from then on for every upda
 
 
 class _Stream:
-    """A digest's byte stream (`_body_digest`, `provenance_key`, `opaque`'s), held and fed to its hasher a
+    """A digest's byte stream (`_body_digest`, `opaque`'s), held and fed to its hasher a
     block at a time, in pieces under the size its hasher releases the GIL for (`_PIECE`): a thread that
     releases the GIL waits to take it again behind the process's other threads (a compile's certifications,
     a GIL switch interval each), so a body digested a part at a time, each part's update releasing it, waited
@@ -879,68 +876,6 @@ def same_closed_program(first: jcore.Jaxpr, other: jcore.Jaxpr) -> bool:
         return False
     return all(_captured_const_key(mine) == _captured_const_key(theirs)
                for mine, theirs in zip(first.consts, other.consts, strict=True))
-
-
-def _walk_sub_provenance(value, out: list[str], seen: set[int]) -> None:
-    """Collect recursive provenance digests for any nested `jcore.Jaxpr` inside equation parameters."""
-    if isinstance(value, jcore.Jaxpr):
-        out.append(provenance_key(value))
-    elif isinstance(value, (tuple, list, Mapping)):
-        parts = value if not isinstance(value, Mapping) else (
-            part for _, part in sorted(value.items(), key=lambda entry: repr(entry[0])))
-        for part in parts:
-            _walk_sub_provenance(part, out, seen)
-    elif dataclasses.is_dataclass(value) and not isinstance(value, type) and id(value) not in seen:
-        seen.add(id(value))
-        try:
-            for field in dataclasses.fields(value):
-                _walk_sub_provenance(getattr(value, field.name), out, seen)
-        finally:
-            seen.discard(id(value))
-
-
-def provenance_key(closed: jcore.Jaxpr) -> str:
-    """DAG-memoized digest of `closed`'s root/nested `debug_info` and every equation's `source_info`
-    (`name_stack` and raw traceback frames), used by `program._STRUCTURAL_CLOSED` so a modified body is never
-    substituted across differing equation or nested-body provenance (row 13020)."""
-    inner = closed.jaxpr
-    # Held by the body's own object: its open program JAX makes anew at each read.
-    if (cached := _PROVENANCE_KEYS.get(closed)) is not None:
-        return cached
-    stream = _Stream()
-
-    def feed(part) -> None:
-        stream.feed(_spelled(part) + b"\0")
-
-    di = inner.debug_info
-    if di is None:
-        feed(("debug_info", None))
-    else:
-        result_paths = (di.result_paths if isinstance(di.result_paths, (type(None), tuple))
-                        else repr(di.result_paths))
-        feed(("debug_info", di.traced_for, di.func_src_info, di.arg_names, result_paths))
-    source_encodings: dict[tuple[int, int], bytes] = {}
-    for equation in inner.eqns:
-        si = equation.source_info
-        tb, names = si.traceback, si.name_stack.stack
-        # The equations keep both inputs live; the same traceback can have different name stacks.
-        source = id(tb), id(names)
-        if (encoded := source_encodings.get(source)) is None:
-            frames = None
-            if tb is not None:
-                codes, lastis = tb.raw_frames()
-                frames = tuple((code.co_filename, code.co_qualname, code.co_firstlineno, lasti)
-                               for code, lasti in zip(codes, lastis, strict=True))
-            encoded = source_encodings[source] = _spelled(("eqn", names, frames)) + b"\0"
-        stream.feed(encoded)
-        if equation.params:
-            nested: list[str] = []
-            _walk_sub_provenance(equation.params, nested, set())
-            if nested:
-                feed(("nested", tuple(nested)))
-    digest = stream.hexdigest()
-    _PROVENANCE_KEYS[closed] = digest
-    return digest
 
 
 class _Identity:

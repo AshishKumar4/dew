@@ -36,6 +36,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache, quantization
+from dew._records import scoped
 from dew._rime import composites
 from dew.batch import Variables
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, spec_axes
@@ -229,11 +230,8 @@ def fixed_routers() -> Iterator[FixedRouters]:
     A router is trained where the trace differentiates its parameters, whatever path a stack, a pipeline
     or a bank stores them under; a frozen one, a distillation's teacher's among them, is not."""
     found = FixedRouters()
-    token = _FIXED.set(found)
-    try:
+    with scoped(_FIXED, found):
         yield found
-    finally:
-        _FIXED.reset(token)
 
 
 def weighs_one(top_k: int, normalized: bool, weight_sum_min: float | None = None, *,

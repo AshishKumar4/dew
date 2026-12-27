@@ -271,8 +271,6 @@ class _CellPolicy:
 
     fallback: tuple[cost.ResidualCalibrator, bool]
     local: tuple[cost.ResidualCalibrator, tuple[float, ...], tuple[float, ...]] | None = None
-    fusions: cost.ResidualCalibrator | None = None
-    """The calibration of the XLA work beside a candidate's launches (`FUSED`), None below `CALIBRATED`."""
 
     def resolve(self, features: tuple[float, ...] | None) -> tuple[cost.ResidualCalibrator, bool]:
         """Select `(calibrator, use_features)` for candidate `features` in O(dim)."""
@@ -303,6 +301,7 @@ class _Calibration:
         self.baseline = baseline
         self.profile = profile
         self._fitted: cost.ResidualCalibrator | None = None
+        self._fused: cost.ResidualCalibrator | None = None
         self._policies: dict[tuple[str, str], _CellPolicy | None] = {}
         self.measured(rows)
 
@@ -343,11 +342,18 @@ class _Calibration:
                 self._fitted = cost.ResidualCalibrator.pure_physics()
         return self._fitted
 
+    def fused(self) -> cost.ResidualCalibrator | None:
+        """The calibration of the XLA work beside a candidate's launches (`FUSED`), fitted alone: among the
+        native rows it would move every family's shared bias. None below `CALIBRATED` rows."""
+        from dew._rime import facts as cost
+
+        if self._fused is None and len(self.fusions) >= CALIBRATED:
+            self._fused = cost.ResidualCalibrator.fit(self.fusions)
+        return self._fused
+
     def _policy_for(self, sku: str, family: str) -> _CellPolicy | None:
         """Resolve fitted calibrators, distinct-feature threshold, and local feature bounding box ONCE
         per `(sku, family)` until `measured()` adds new rows; `None` when the cell is uncalibrated."""
-        from dew._rime import facts as cost
-
         key = (sku, family)
         if key in self._policies:
             return self._policies[key]
@@ -385,9 +391,7 @@ class _Calibration:
                     tuple(min(vec[i] for vec in vectors) for i in range(width)),
                     tuple(max(vec[i] for vec in vectors) for i in range(width)),
                 )
-        # XLA's rows are fitted alone: among the native ones they would move every family's shared bias.
-        fusions = cost.ResidualCalibrator.fit(self.fusions) if len(self.fusions) >= CALIBRATED else None
-        policy = _CellPolicy(fallback=fallback, local=local, fusions=fusions)
+        policy = _CellPolicy(fallback=fallback, local=local)
         self._policies[key] = policy
         return policy
 
@@ -396,7 +400,7 @@ class _Calibration:
         if rows:
             for row in map(_normalized_row, rows):
                 (self.fusions if row[1] == FUSED else self.rows).append(row)
-            self._fitted = None
+            self._fitted = self._fused = None
             self._policies.clear()
 
 
@@ -815,20 +819,32 @@ def _estimate_priced(
     profile: cost.NodeSiliconProfile | None = None,
 ) -> cost.ResidualEstimate:
     """The runtime distribution of `price`: its native launches' by `fitted`, with their Layer 2 GBDT features
-    where `use_features`, and the XLA work's by `fusions` (its analytic seconds without one), each on the node
-    `profile` measured, when given, and their sum moment-matched."""
-    from dew._rime import facts as cost
-
+    where `use_features`, on the node `profile` measured, when given, beside its XLA work's (`_with_xla`)."""
     native = fitted.predict(price.native.seconds, sku=sku, family=family,
                             features=price.native.features if use_features else None)
     if profile is not None:
         native = profile.adjust_estimate(native, features=price.native.features,
                                          launch_count=price.native.launches)
+    return _with_xla(native, price, sku, fusions, profile)
+
+
+def _with_xla(native: cost.ResidualEstimate, price: _Priced, sku: str,
+              fusions: cost.ResidualCalibrator | None,
+              profile: cost.NodeSiliconProfile | None) -> cost.ResidualEstimate:
+    """`native`, the estimate of `price`'s native launches, with its XLA work's where it has any, the two
+    summed and moment-matched: by `fusions` (`_Calibration.fused`), else its analytic seconds with its
+    launches' catalog gaps, which a calibration's rows hold (`facts.normalize_measured_to_catalog`) and the
+    node `profile`, when given, takes off again."""
+    from dew._rime import facts as cost
+
     if not price.mixed:
         return native
     seconds = price.xla.seconds
-    xla = (cost.ResidualEstimate.from_lognormal(seconds, math.log(seconds), 0.0) if fusions is None
-           else fusions.predict(seconds, sku=sku, family=FUSED))
+    if fusions is not None:
+        xla = fusions.predict(seconds, sku=sku, family=FUSED)
+    else:
+        gaps = 0.0 if profile is None else price.xla.launches * float(profile.spec_launch_gap_seconds)
+        xla = cost.ResidualEstimate.from_lognormal(seconds, math.log(seconds + gaps), 0.0)
     if profile is not None:
         xla = profile.adjust_estimate(xla, features=price.xla.features, launch_count=price.xla.launches)
     mean = native.mu_seconds + xla.mu_seconds
@@ -867,7 +883,7 @@ def _fuse_oracle_estimates(
         # (profile is applied once by `refine_finalists_with_oracle`).
         priors.append(
             None if (policy is None and oracle_entry is not None)
-            else _prior_estimate(entry, policy, sku, family)
+            else _prior_estimate(entry, policy, sku, family, fusions=calibration.fused())
         )
         oracles.append(oracle_entry)
         feats.append(entry.native.features)
@@ -888,17 +904,24 @@ def _prior_estimate(
     sku: str,
     family: str,
     *,
+    fusions: cost.ResidualCalibrator | None = None,
     profile: cost.NodeSiliconProfile | None = None,
 ) -> cost.ResidualEstimate:
-    """Calibrated Layer 2 prior for `entry` when `policy` is active, else analytical prior."""
+    """Calibrated Layer 2 prior for `entry` when `policy` is active, else analytical prior on the catalog's
+    basis; its XLA work's by `fusions` wherever they are fitted (`_Calibration.fused`), whatever the native
+    launches' policy."""
     from dew._rime import facts as cost
 
     if policy is not None:
         fitted, use_features = policy.resolve(entry.native.features)
         return _estimate_priced(
-            fitted, entry, sku, family, use_features=use_features, fusions=policy.fusions, profile=profile,
+            fitted, entry, sku, family, use_features=use_features, fusions=fusions, profile=profile,
         )
-    return cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
+    if fusions is None or not entry.mixed:
+        return cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
+    native = entry.native.seconds
+    return _with_xla(cost.ResidualEstimate.from_lognormal(native, math.log(native), 0.35), entry, sku,
+                     fusions, None)
 
 
 def _ranked(
@@ -936,7 +959,7 @@ def _ranked(
     if policy is not None:
         estimates = [
             _prior_estimate(
-                entry, policy, sku, family, profile=active_profile,
+                entry, policy, sku, family, fusions=calibration.fused(), profile=active_profile,
             )
             for at in priced_at if (entry := prices[space[at]]) is not None
         ]
@@ -979,7 +1002,7 @@ def _ranked(
                     entry = prices[space[at]]
                     assert entry is not None
                     mixed.append(_prior_estimate(
-                        entry, policy, sku, family, profile=active_profile,
+                        entry, policy, sku, family, fusions=calibration.fused(), profile=active_profile,
                     ))
             chosen = cost.select_candidates(mixed, min_prob_best=LIKELY)
     assert chosen is not None
@@ -1148,7 +1171,7 @@ def _oracle_measured(
             entry = prices[cfg]
             assert entry is not None
             mixed_estimates.append(_prior_estimate(
-                entry, policy, sku, family, profile=cal.profile,
+                entry, policy, sku, family, fusions=cal.fused(), profile=cal.profile,
             ))
     selection = cost.select_candidates(mixed_estimates, min_prob_best=LIKELY)
     # Admit ONLY candidates that actually received observed simulator timings as BenchmarkData;
@@ -1393,7 +1416,7 @@ def _benchmarks(read: Mapping,
     the kernels it ran named in its metadata (`kernels`) and the median SM clock NVML read as each of its runs
     returned (`sm_clock_after_mhz`, which `silicon_profile` is refined by). Where Dew prices it, its native
     launches and the XLA work around them (`native`, `FUSED`) each hold their price beside their own kernels'
-    time in every run (`_calibration_rows`), a kernel's side told by its name (`kernel_names.native`, the
+    time in every run (`_calibration_rows`), a kernel's side told by its name (`kernel_names.native_kind`, the
     program's Triton kernels among them), under the code that priced it (`calibration_code`)."""
     from dew._rime import facts as cost
 
@@ -1411,7 +1434,8 @@ def _benchmarks(read: Mapping,
                     "priced_seconds": side.seconds, "launches": side.launches,
                     "features": None if side.features is None else list(side.features),
                     "times_ms": [sum(kernel.milliseconds for kernel in run
-                                     if kernel_names.native(kernel.name, named) == native) for run in runs],
+                                     if (kernel_names.native_kind(kernel.name, named) is not None) == native)
+                                 for run in runs],
                 }
         clk = clocks.get(config)
         cfg_profile = profile

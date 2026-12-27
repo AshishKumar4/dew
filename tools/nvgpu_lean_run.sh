@@ -7,6 +7,7 @@
 #                     user's own cache, this machine's alone, unless set)
 #   NVGPU_LEAN_HOME   an unpacked bundle's nvgpu-lean/ (the pinned one, unpacked into the cache, unless set)
 #   NVGPU_LEAN_GPU    the emulated parts (h100x2 unless set)
+#   NVGPU_LEAN_EXIT_STATUS  exit code for a failed context on an otherwise successful process
 set -euo pipefail
 
 # One deadline parser shared across bootstrap and the lane: derive an absolute epoch deadline
@@ -28,6 +29,35 @@ if val is not None:
   [ -z "$_deadline_at" ] || export DEW_TASK_DEADLINE_AT=$_deadline_at
 fi
 
+# Resume a partial download if the release CDN stops moving. When no bytes came in,
+# surface the transfer failure instead of asking for the same range again.
+_download() {
+  local rc received=0 size
+  until curl -fsSL -C - --speed-limit 1 --speed-time 60 -o "$2" "$1"; do
+    rc=$?
+    [ -s "$2" ] || return "$rc"
+    size=$(stat -c %s "$2")
+    [ "$size" -gt "$received" ] || return "$rc"
+    received=$size
+  done
+}
+
+# The bundle and cuDNN are both installed into a shared cache. Only a competing
+# publication of the same directory makes losing the atomic rename a success.
+_publish() {
+  python3 - "$_stage_tmp" "$1" <<'PY'
+import errno, os, shutil, sys
+source, destination = sys.argv[1:]
+try:
+    os.rename(source, destination)
+except OSError as error:
+    if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not os.path.isdir(destination):
+        raise
+    shutil.rmtree(source)
+PY
+  _stage_tmp=""
+}
+
 _bootstrap() {
   export NVGPU_LEAN_CACHE=${NVGPU_LEAN_CACHE:?}
   # Burst hosts reserve memory per task without imposing a hard cgroup limit. Let the emulator
@@ -48,17 +78,11 @@ _bootstrap() {
     if [ ! -f "$NVGPU_LEAN_HOME/env.sh" ]; then
       tmp=$(mktemp -d "$stage_base/.bundle.XXXXXX")
       _stage_tmp=$tmp
-      # A download that stops moving (GitHub's release CDN stalls near the end from Colab) is resumed;
-      # one that is slow but moving is left to finish.
-      for _ in 1 2 3 4 5 6 7 8; do
-        curl -fsSL -C - --speed-limit 1 --speed-time 60 -o "$tmp/b.tgz" "$url" && break
-      done
+      _download "$url" "$tmp/b.tgz"
       echo "$sha  $tmp/b.tgz" | sha256sum -c --quiet
       tar xzf "$tmp/b.tgz" -C "$tmp"
       rm -f "$tmp/b.tgz"
-      # Publish only after complete extraction; a concurrent task that published first wins cleanly.
-      mv -T "$tmp" "$NVGPU_LEAN_CACHE/bundle-${sha:0:12}" 2>/dev/null || rm -rf "$tmp"
-      _stage_tmp=""
+      _publish "$NVGPU_LEAN_CACHE/bundle-${sha:0:12}"
     fi
   fi
   # This GPU's accelerated mode first: accel.sh asks the host's nvidia-smi, which env.sh then shadows.
@@ -92,22 +116,24 @@ _bootstrap() {
       uv pip install -q --no-cache --no-deps --require-hashes --target "$tmp" --python python3 -r "$tmp.txt"
       rm -f "$tmp.txt"
       printf '%s\n' "$shim" > "$tmp/nvidia/__init__.py"
-      # A task on this machine that installed it first installed it whole: it is kept.
-      mv -T "$tmp" "$cudnn" 2>/dev/null || rm -rf "$tmp"
-      _stage_tmp=""
+      _publish "$cudnn"
     fi
     library=$(python3 "$tools/nvgpu_lean_cudnn.py" library "$cudnn" "nvidia-cudnn-cu$major")
     export PYTHONPATH=$cudnn${PYTHONPATH:+:$PYTHONPATH}
   fi
   export LD_LIBRARY_PATH=$library${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
   export NVGPU_LEAN_GPU=${NVGPU_LEAN_GPU:-h100x2} JAX_PLATFORMS=cuda,cpu
-  # A lifted kernel that does not finish fails its launch, naming it, rather than holding the part.
-  accel_cap=${NVGPU_LEAN_ACCEL_TIMEOUT:-300}
+  # A device failure can outlive pytest's last report. The emulator preserves a
+  # nonzero application exit and reports a failed context on a successful one.
+  export NVGPU_LEAN_EXIT_STATUS=${NVGPU_LEAN_EXIT_STATUS:-70}
+  # The emulator owns the per-launch default. A budgeted lane spends at most its
+  # remaining time on a launch, subject to its own shorter or disabled timer.
   if [ -n "${DEW_TASK_DEADLINE_AT:-}" ]; then
-    rem=$(python3 -c 'import os, time; print(max(1, int(float(os.environ["DEW_TASK_DEADLINE_AT"]) - time.time())))')
-    [ "$rem" -lt "$accel_cap" ] && accel_cap=$rem
+    rem=$(python3 -c 'import math, os, time; print(max(1, math.ceil(float(os.environ["DEW_TASK_DEADLINE_AT"]) - time.time())))')
+    if [ -z "${NVGPU_LEAN_ACCEL_TIMEOUT:-}" ] || [ "$rem" -lt "$NVGPU_LEAN_ACCEL_TIMEOUT" ]; then
+      export NVGPU_LEAN_ACCEL_TIMEOUT=$rem
+    fi
   fi
-  export NVGPU_LEAN_ACCEL_TIMEOUT=$accel_cap
 }
 
 if [ "${_NVGPU_LEAN_BOOT_ONLY:-}" = "1" ]; then

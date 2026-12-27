@@ -35,7 +35,7 @@ from flax import linen as nn
 from jax.typing import DTypeLike
 
 from .. import _cache
-from .._records import ADDED
+from .._records import ADDED, scoped
 from ..batch import FROZEN
 from .activations import logistic
 from .derivative_kinds import Protected
@@ -1521,11 +1521,8 @@ def relaying(model) -> Iterator[list]:
     a loop run under another, a lifted transform's of an override, traced apart from the caller, relays none,
     and its values never leave their trace."""
     held: list = []
-    token = _RELAYED.set((model.scope, held))
-    try:
+    with scoped(_RELAYED, (model.scope, held)):
         yield held
-    finally:
-        _RELAYED.reset(token)
 
 
 def relay(model, taps: dict | None) -> None:

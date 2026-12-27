@@ -20,7 +20,7 @@ from flax import linen as nn
 from dew.collective import read_home
 from dew.mesh import LogicalAxes
 
-from .backbones.layer_names import Deferred, StoredRow, deferred
+from .backbones.layer_names import Deferred, StoredRow, built_or_deferred
 from .expert_low_rank import bank_axes
 from .expert_parameters import Layered
 from .kept_slices import StackedLeaf, with_slices
@@ -89,13 +89,8 @@ def expert_matrix(stored, row: int, bank) -> Deferred:
 def with_experts(kernel, kept, experts: tuple[int, ...]) -> jax.Array | Deferred:
     """A bank `kernel` (`[experts, in, out]`) with the rows of `experts` the trained `kept`, in its dtype;
     over leaves an export reads as it writes them (`stored_layers`), the bank it builds as it writes it."""
-    if not any(deferred(leaf) for leaf in (kernel, kept)):
-        return with_slices(jnp.asarray(kernel), experts, kept)
-
-    def built() -> jax.Array:
-        return with_slices(jnp.asarray(np.asarray(kernel)), experts, jnp.asarray(np.asarray(kept)))
-
-    return Deferred(kernel.shape, kernel.dtype, built)
+    return built_or_deferred(lambda kernel, kept: with_slices(jnp.asarray(kernel), experts, kept),
+                             kernel, kept)
 
 
 def rank_padded(leaf: jax.Array | None, axis: int, shape: tuple[int, ...], rank: int) -> jax.Array:

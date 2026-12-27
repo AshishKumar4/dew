@@ -2208,14 +2208,9 @@ def boxed(table: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] 
     (`dew.nn.kernels.generation.chosen`'s, alike). The table it is bound under is read whole, here
     (`_bound_under`)."""
     _bound_under()
-    with _facts.answering(boxed_at, _bound_under):
-        token = _BOXED.set(dict(table))
-        stated = _DISPATCHED.set(_DISPATCHED.get() if dispatches is None else dict(dispatches))
-        try:
-            yield
-        finally:
-            _DISPATCHED.reset(stated)
-            _BOXED.reset(token)
+    with (_facts.answering(boxed_at, _bound_under), _records.scoped(_BOXED, dict(table)),
+          _records.scoped(_DISPATCHED, _DISPATCHED.get() if dispatches is None else dict(dispatches))):
+        yield
 
 
 def current_dispatches() -> Mapping[Suffix, str]:

@@ -79,6 +79,12 @@ def import_causes(skips: Iterable[tuple[str, str]]) -> list[dict]:
     return [{"node": node, "kind": "import", "message": reason} for node, reason in skips]
 
 
+def clean_exit(code: int | None, *, selected: bool) -> bool:
+    """Pytest's no-tests status is valid only for an empty selection. A late exit
+    hook can return the same status after a successful collection or test run."""
+    return code == 0 or (code == 5 and not selected)
+
+
 def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], deselected: bool,
              name: str, reached: str | None = None) -> list[str]:
     """Why pytest's exit `code` reddens file `name`'s row, whose own cases are `own` among the process's
@@ -89,14 +95,17 @@ def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], d
     set aside has no report however pytest exits, another file's failure among the task's included."""
     if code is None:
         return ["pytest has not exited after the bounded stop"]
-    failed = any(case.find(kind) is not None for case in cases for kind in ("failure", "error"))
-    if code == 1 and cases and not failed:
-        return ["the process ended 1 after its tests passed"]
-    if code not in (0, 1, 5) or (not own and not deselected and code == 1):
-        ended = f"pytest was killed by signal {-code}" if code < 0 else f"pytest exited {code}"
-        return [ended + ("" if own else f" with no report of {name}")
-                + (f", the last file a test of began in {reached}" if reached and not own else "")]
-    return []
+    # A module skipped during collection has a JUnit entry but no test class path.
+    if clean_exit(code, selected=any(case.get("classname") for case in cases)):
+        return []
+    if code == 1 and cases:
+        if not any(case.find(kind) is not None for case in cases for kind in ("failure", "error")):
+            return ["the process ended 1 after its tests passed"]
+        if own or deselected:
+            return []
+    ended = f"pytest was killed by signal {-code}" if code < 0 else f"pytest exited {code}"
+    return [ended + ("" if own else f" with no report of {name}")
+            + (f", the last file a test of began in {reached}" if reached and not own else "")]
 
 
 def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: Mapping[str, int],

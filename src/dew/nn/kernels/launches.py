@@ -13,6 +13,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _records
+from dew._records import scoped
 from dew.nn import programs
 from dew.nn.kernels import generation, kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
@@ -138,13 +139,10 @@ def tracing_body(interpret):
     bits whatever `jax_enable_x64` holds, as Mosaic's lowering reads them; the interpreter runs either.
     A body is staged whatever compile-time evaluation encloses its launch (`jax.ensure_compile_time_eval`,
     `programs.on_host`): its primitives of no inputs (a grid's `program_id`) have no eager rule."""
-    token = _INTERPRETING.set(bool(interpret))
-    try:
-        with (contextlib.nullcontext() if interpret else jax.enable_x64(new_val=False),
-              jax_config.eager_constant_folding(new_val=False)):
-            yield
-    finally:
-        _INTERPRETING.reset(token)
+    with (scoped(_INTERPRETING, bool(interpret)),
+          contextlib.nullcontext() if interpret else jax.enable_x64(new_val=False),
+          jax_config.eager_constant_folding(new_val=False)):
+        yield
 
 
 def _traced(body: Callable, interpret) -> Callable:

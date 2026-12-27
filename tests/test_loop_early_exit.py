@@ -43,13 +43,6 @@ def _decoder(name: str) -> CausalTransformer:
     return CausalTransformer(**{**translate_config(config), "dtype": "float32"})
 
 
-def _coda_exiting() -> CausalTransformer:
-    """Qwen 3.5's tiny decoder looping its block [1, 3) three times before its coda, a gate weighing each
-    pass's exit through its own coda, each token leaving at the first pass whose cumulative exit
-    probability reaches 0.6."""
-    return _decoder("qwen35-tiny").with_passes(3, (1, 3), exit_gate=True, exit_threshold=0.6)
-
-
 def _gated(draw, width: int, salt: int, bias: float | None = None):
     """`draw`'s parameters with an exit gate drawn off its zeros (rows exiting at different passes), or its
     kernel zero and its bias `bias` (every row's hazard alike: certain to exit, or never)."""

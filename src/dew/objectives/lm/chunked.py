@@ -48,7 +48,7 @@ from jax.custom_derivatives import zero_from_primal
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew import _cache
-from dew._records import JSON
+from dew._records import JSON, scoped
 from dew.batch import thaw
 from dew.mesh import logical_spec, mesh_axes, spec_axes
 from dew.nn.categorical import (
@@ -172,11 +172,8 @@ def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike |
     through a table (its exact logits, `head_cross_entropy`), scored heads at two products, or traced
     nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed."""
     observed: list[jax.lax.PrecisionLike | None] = []
-    token = _HEAD_PRODUCTS.set(observed)
-    try:
+    with scoped(_HEAD_PRODUCTS, observed):
         traced = trace()
-    finally:
-        _HEAD_PRODUCTS.reset(token)
     # A head scored through its exact logits notes None, which leaves no one product either way.
     taken = set(observed)
     return traced, next(iter(taken)) if len(taken) == 1 else None
@@ -187,11 +184,8 @@ def templated_heads[T](trace: Callable[[], T]) -> tuple[T, bool]:
     (`_noted_template`), none whole or none traced anew (JAX's trace cache) reading False: what a cold fit
     search reads off its start's loss trace before it lowers any step (`dew.training.memory.tiled_start`)."""
     templated: list[bool] = []
-    token = _WHOLE_TEMPLATED.set(templated)
-    try:
+    with scoped(_WHOLE_TEMPLATED, templated):
         traced = trace()
-    finally:
-        _WHOLE_TEMPLATED.reset(token)
     return traced, bool(templated) and all(templated)
 
 

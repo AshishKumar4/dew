@@ -31,7 +31,7 @@ from dew._builds import dew_cache_dir, rime_xla_digest
 from dew._devices import RIME_PLATFORMS, apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
 from dew._facts import Held, answered, answering, recorded, recording, replay, still, traced_fact
 from dew._files import is_uri, publisher, write_atomically, written_once
-from dew._records import JSON
+from dew._records import JSON, scoped
 
 _log = logging.getLogger(__name__)
 
@@ -843,11 +843,8 @@ def _holding(context, value) -> Iterator[None]:
         with context(value):
             yield
         return
-    token = context.set(value)
-    try:
+    with scoped(context, value):
         yield
-    finally:
-        context.reset(token)
 
 
 @contextlib.contextmanager
@@ -1183,12 +1180,8 @@ def ambient_at[Value](variable: contextvars.ContextVar[Value], value: Value) -> 
     `ambient_types` kept from the recordings around it (`answering`): set within a model's own trace (a
     loop's later pass), a program held around the block holds where its caller takes it, never at the types
     the block sets alone."""
-    with answering(ambient_types):
-        token = variable.set(value)
-        try:
-            yield
-        finally:
-            variable.reset(token)
+    with answering(ambient_types), scoped(variable, value):
+        yield
 
 
 def ambient() -> tuple:
@@ -1250,14 +1243,9 @@ def in_executable_only() -> bool:
     return _EXECUTABLE_ONLY.get() > 0
 
 
-@contextlib.contextmanager
-def enter_executable_only() -> Iterator[None]:
+def enter_executable_only() -> contextlib.AbstractContextManager[None]:
     """Increment `executable_only` nesting depth with scoped ContextVar token restoration."""
-    token = _EXECUTABLE_ONLY.set(_EXECUTABLE_ONLY.get() + 1)
-    try:
-        yield
-    finally:
-        _EXECUTABLE_ONLY.reset(token)
+    return scoped(_EXECUTABLE_ONLY, _EXECUTABLE_ONLY.get() + 1)
 
 
 class Same:
