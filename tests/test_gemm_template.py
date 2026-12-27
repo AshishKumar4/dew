@@ -6,7 +6,6 @@ import dataclasses
 import functools
 
 import jax
-import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -15,7 +14,6 @@ from jax.experimental.pallas import fuser
 from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
 
-from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, product
 from dew.nn.kernels._gemm import hooks
 from dew.nn.kernels.hooks import Hook, Side
@@ -218,18 +216,6 @@ def test_the_templates_gradients_hold_check_1(generation_name, case):
         assert_as_exact(_gradients(_dew(spec, interpret_on_cpu=True)), _gradients(_plain(spec)),
                         _gradient_draw(spec), f"{case} gradients on {generation_name}", seeds=SEEDS,
                         truth_fn=_gradients(_plain(spec, truth=True)))
-
-
-def _copied_ahead(jaxpr) -> int:
-    """The copies into shared memory (`copy_gmem_to_smem`) a program of `jaxpr` (it, or one within it: a
-    branch's, a loop's, a kernel's) issues before its own first `griddepcontrol_wait`, at any depth."""
-    def copied(eqn) -> int:
-        within = (each for body in jcore.jaxprs_in_params(eqn.params) for each in programs.equations(body))
-        return sum(each.primitive.name == "copy_gmem_to_smem" for each in (eqn, *within))
-
-    names = [eqn.primitive.name for eqn in jaxpr.eqns]
-    first = names.index("griddepcontrol_wait") if "griddepcontrol_wait" in names else 0
-    return sum(map(copied, jaxpr.eqns[:first])) + sum(map(_copied_ahead, jcore.subjaxprs(jaxpr)))
 
 
 def test_a_named_kernels_derivative_pulled_after_its_block_holds_check_1():

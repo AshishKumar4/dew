@@ -43,22 +43,3 @@ def recurrence_tiles(*, apart=0):
     }
 
 
-def swiglu_pulled(dtype):
-    """A mixture's SwiGLU prologue's pullback as `gemm._prologue_pulled` traces it on a product's tiles in
-    `dtype`: the gate's and up's cotangents from the accumulator's, each row's routed mask beside."""
-    import jax
-    import jax.numpy as jnp
-
-    from dew.nn.activations import gated_hook
-    from dew.nn.kernels import gemm
-
-    meaning = gemm._meaning_of(gated_hook("swiglu"))
-
-    def formed(x, up):
-        return meaning(x.astype(dtype), up).astype(dtype)
-
-    def pulled(acc, gate, up, active):
-        gradients = jax.vjp(formed, gate, up)[1](acc.astype(dtype))
-        return tuple(jnp.where(active[:, None] != 0, each, 0) for each in gradients)
-
-    return pulled

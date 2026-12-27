@@ -17,12 +17,6 @@ from reference_error import assert_rows_near
 from dew.nn.kernels import assembled, generation, mixed_sources, refusals, selection
 from dew.nn.kernels.lowered import kernel_calls
 
-RIME_PRODUCTS = frozenset({"gemm", "grouped_gmm"})
-"""Rime's GEMM launches of a product, by their composites' names (`lowered.kernel_call`)."""
-RIME_GRADIENTS = frozenset({"gemm", "grouped_tgmm"})
-"""Rime's GEMM launches of a kernel gradient."""
-
-
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
 
 WIDTH = 256
