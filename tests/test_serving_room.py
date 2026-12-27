@@ -632,8 +632,7 @@ def test_a_step_is_looked_for_as_its_compile_lowers_it(read_picks):
     for kept in (False, True):
         options.release()
         # A library's function, as nothing is kept of a caller's own code.
-        step = Dispatched(options.answering(optax.huber_loss, static_argnums=(1,)), varying=(0,),
-                          read_picks=read_picks)
+        step = Dispatched(options.answering(optax.huber_loss), varying=(0,), read_picks=read_picks)
         assert step.is_kept(ones) == kept
         step.prepared(ones)
 
