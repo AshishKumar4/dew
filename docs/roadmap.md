@@ -46,6 +46,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
+- Serving and RL measured where users run them. [5568, 20610, 20625]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
@@ -66,10 +67,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - RL: lossless records, composed methods and real publication. [729, 605, 20620, 20621, 20626, 20655, 20657]
-- Serving and RL measured where users run them. [5568, 20610, 20625, 20630]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [20623, 5625]
 - P0 findings. [16709]
-- Every decoder scans: one stacked program from training to serving. [20629]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
 ## Algebra
