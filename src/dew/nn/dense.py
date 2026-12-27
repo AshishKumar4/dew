@@ -67,7 +67,10 @@ def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):
     parameter, `make()`.
     The one reader of a packed matrix every layer that multiplies one takes (row 11641)."""
     if module.has_variable(QUANTIZATION, name):
-        return module.get_variable(QUANTIZATION, name)
+        from .host_memory import fetched, on_host
+
+        packed = module.get_variable(QUANTIZATION, name)
+        return fetched(packed) if isinstance(packed, PACKED_FORMATS) and on_host(packed) else packed
     return make()
 
 

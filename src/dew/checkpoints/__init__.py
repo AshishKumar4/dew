@@ -1683,7 +1683,7 @@ class Checkpoints:
                     item=stored, restore_args=restore_args, partial_restore=not whole))
                 if whole:
                     tables = HeldRows.read().under((name,))
-                    found = _digest(tree, tables.source if (template is None or on_host)
+                    found = _digest(tree, tables.source if (template is None or on_host or not tables.entries)
                                     and tables.source is not None else tables)
                     if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "

@@ -582,9 +582,8 @@ class Layout:
         if not self.host_parameters:
             return hosted
         trained = {"params": state.variables.get("params", {})}
-        tables = [tuple(parameter_path(at))[1:]
-                  for at, leaf in jax.tree_util.tree_flatten_with_path(trained)[0]
-                  if host_selected(self.host_parameters, _variable_path(at)) and looked_up(at, leaf.ndim)]
+        tables = [tuple(parameter_path(at))[1:] for at, _ in jax.tree_util.tree_leaves_with_path(trained)
+                  if host_selected(self.host_parameters, _variable_path(at))]
 
         def mirrored(at, sharding):
             names = tuple(parameter_path(at))
@@ -719,7 +718,8 @@ class Layout:
         (row 19475); every other leaf as it is."""
         within = _within_variables(path)
         if (not self.host_parameters or within is None
-                or not host_selected(self.host_parameters, _variable_path(within))):
+                or not host_selected(self.host_parameters, _variable_path(within))
+                or not looked_up(within, len(shape))):
             return shape
         return vocabulary_held(shape, self._axes(path, len(shape)) or (), rules=self.axis_rules, mesh=mesh)
 
