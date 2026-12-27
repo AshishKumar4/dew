@@ -2293,14 +2293,13 @@ def _declared_keys(path) -> tuple[int, list[Suffix]]:
     stacked, keys = (0, (names,)) if layers is None else (layers[1], (parameter_path(layers[0][0]), names))
     candidates = []
     for key in keys:
-        candidates.append(key)
+        # A module named "frozen" is part of an optimizer's mirror.
+        # Try the full parameter name before substituting a collection.
+        candidates.extend((key, ("params", *key)))
         at = collection_index(key)
         if at is not None and key[at] in ("params", FROZEN):
             other = "params" if key[at] == FROZEN else FROZEN
             candidates.append((*key[:at], other, *key[at + 1:]))
-        # An optimizer mirrors params without its collection. A module
-        # anywhere in that path can itself be named "frozen".
-        candidates.append(("params", *key))
     return stacked, candidates
 
 
