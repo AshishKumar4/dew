@@ -256,6 +256,19 @@ class Capture:
                 **({"natives": "read" if self.read == ended else "unread"} if ended else {})}
 
 
+def combined(captures: list[dict]) -> dict:
+    """A recycled task is armed only if every process was, with a record for every signalled process."""
+    evidence = {"capture": next((part.get("capture", "not armed") for part in captures
+                                 if part.get("capture") != "armed"), "armed")}
+    signals = [part for part in captures if "natives" in part]
+    if signals:
+        read = all(part["natives"] == "read" and part.get("artifacts") for part in signals)
+        evidence["natives"] = "read" if read else "unread"
+    if paths := [path for part in captures for path in part.get("artifacts", [])]:
+        evidence["artifacts"] = paths
+    return evidence
+
+
 UNREAD = "no native stack was read"
 """What the collector's header says of a signalled process none of whose stacks it read (`collect`)."""
 HELD = "its threads' native stacks"

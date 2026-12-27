@@ -48,6 +48,7 @@ collected: dict[str, int] = {}
 is 0."""
 deselected: dict[str, int] = {}
 """Each test file's tests the selection set aside, as pytest reports it (`pytest_deselected`)."""
+import_skips: dict[str, str] = {}
 SHARED_SCOPES = ("session", "package")
 """The fixture scopes whose making and ending serve every file after them: they run for every file."""
 
@@ -71,19 +72,26 @@ def pytest_runtest_protocol(item, nextitem):
         lifetime.readers.pop()
 
 
-@pytest.hookimpl(hookwrapper=True)
+@pytest.hookimpl(wrapper=True)
 def pytest_make_collect_report(collector):
     """A test module's own code runs as it is collected, its marks' conditions among it."""
     if not isinstance(collector, pytest.Module):
-        yield
-        return
+        return (yield)
     lifetime.readers.append(collector.nodeid)
     # Each module body sees every reader it calls, however many bodies called it before.
     sys.monitoring.restart_events()
     try:
-        yield
+        report = yield
+        if report.skipped and (reason := grading.import_skip(report.call)):
+            import_skips[report.nodeid] = reason
+        return report
     finally:
         lifetime.readers.pop()
+
+
+def pytest_runtest_makereport(item, call):
+    if reason := grading.import_skip(call):
+        import_skips[item.nodeid] = reason
 
 
 def pytest_collectreport(report):
@@ -163,5 +171,6 @@ def pytest_sessionfinish(session):
     lifetime.switch(lifetime.SHARED)
     if counted := os.environ.get("DEW_COLLECTED"):
         with open(counted, "w") as out:
-            json.dump({name: {"collected": count, "deselected": deselected.get(name, 0)}
-                       for name, count in collected.items()}, out)
+            counts = {name: {"collected": count, "deselected": deselected.get(name, 0)}
+                      for name, count in collected.items()}
+            json.dump({**counts, "import_skips": import_skips}, out)

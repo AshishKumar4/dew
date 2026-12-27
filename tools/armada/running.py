@@ -522,10 +522,10 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
     finally:
         stacks = capture.stacks()
     root, evidence = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS), capture.evidence()
-    if expired:
+    if capture.signalled or capture.recorded or (returncode is not None and returncode < 0):
+        name, record = f"signalled-{name}", f"{dump}\n== native stacks\n{stacks}"
+    elif expired:
         record = dump
-    elif returncode and (returncode < 0 or capture.signalled or capture.recorded):
-        name, record = f"signalled-{name}", f"== native stacks\n{stacks}"
     else:
         return returncode, output, expired, dump, opened, wrote, evidence
     kept = ci.stalls.kept(root, name, record, time.time() - (time.monotonic() - began), streamed=output)
@@ -646,6 +646,7 @@ class Processes:
     segments: int
     first_selected: list[str]
     first_elig: dict[str, Any] = dataclasses.field(default_factory=dict)
+    import_skips: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 RECORDS = "DEW_RECORDS"
@@ -693,6 +694,8 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
     last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict] | None = None
     first_selected: list[str] = []
     first_elig: dict[str, Any] = {}
+    import_skips: dict[str, str] = {}
+    captures = []
     recycles = 0
     opens: list[set[str] | None] = []
     writes: set[str] = set()
@@ -717,6 +720,8 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
         returncode, output, expired = last[0], last[1], last[2]
         opens.append(last[4])
         writes |= last[5]
+        captures.append(last[6])
+        import_skips.update((ci.read_json(collection) or {}).get("import_skips", {}))
         if not recycles:
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
             first_elig = (ci.read_json(elig_file) or {}).get("by_file", {})
@@ -731,10 +736,11 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
         ci.restored(last[5], before, out)
         aside.write_text(json.dumps(sorted({ci.grading.node_of(case) for case in earlier})))
     # Its last's result, its output and what it opened and wrote every process's.
-    returncode, output, expired, dump, _, _, evidence = last
+    returncode, output, expired, dump, _, _, _ = last
+    evidence = ci.natives.combined(captures)
     opened = None if None in opens else {path for each in opens for path in each or ()}
     last = (returncode, "\n".join([*outputs, output]), expired, dump, opened, writes, evidence)
-    return ci.Processes(last, earlier, outputs, recycles + 1, first_selected, first_elig)
+    return ci.Processes(last, earlier, outputs, recycles + 1, first_selected, first_elig, import_skips)
 
 
 def row_tests(name: str, own: list[ET.Element],
@@ -834,7 +840,9 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
         red, failed, cause = ci.grading.graded(name, own, terminal, counts.get(owner, {}),
                                                reported, returncode, deadline if expired else None,
                                                running, pid.is_file(), running,
-                                               processes.first_selected if processes.segments > 1 else None)
+                                               processes.first_selected if processes.segments > 1 else None,
+                                               [reason for node, reason in processes.import_skips.items()
+                                                if node == owner or ci.grading.holds(name, node)])
         unobserved, seconds = name not in shares, shares.get(name, 0.0)
         ran.append({"name": ci.row(python, name, group), "exitCode": 1 if red else 0, "seconds": seconds,
                     "output": "\n".join(red + ([dump[:12000]] if dump else [])
