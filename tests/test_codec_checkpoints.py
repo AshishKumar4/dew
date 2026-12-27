@@ -274,7 +274,7 @@ def test_a_modelopt_sources_w4a16_linears_served_packed_are_on_par_with_them_dec
                                    {part: stored[part] for part in parts})
 
 
-def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions(tmp_path):
+def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions(tmp_path, monkeypatch):
     """The teacher's embedding, query width and MLP width differ.
     Its checkpoint predates packed descriptors and exposes only the student at inference.
     """
@@ -284,6 +284,7 @@ def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions
     from dew.nn.kernels.formats import NvFp4
     from dew.quantization import QUANTIZATION, decoded_packed
 
+    _legacy_frozen_teacher(tmp_path, monkeypatch)
     source = _w4a16_qwen3(tmp_path / "teacher", attention=True, untied=0.01, width=160, heads=6)
     teacher = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
     nested = {"teacher": teacher.variables}
@@ -325,6 +326,38 @@ def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions
         raw["params"] = {"self_attn": {"o_proj": {"lora_A": jnp.ones((depth, 4))}}}
         adapted = typed_tree(raw, {}, root=("variables", "teacher"))
         assert adapted[QUANTIZATION]["self_attn"]["o_proj"]["kernel"].shape == (depth, 64)
+
+
+def _legacy_frozen_teacher(tmp_path, monkeypatch):
+    """The 256-wide teacher needs no padding. Both reads see the same weights."""
+    import optax
+
+    from dew import checkpoints as store
+    from dew.objectives import DistillationObjective
+    from dew.objectives.lm import LMObjective
+    from dew.training import Trainer
+
+    describe = store.step_record
+
+    def earlier(*args, **kwargs):
+        record = describe(*args, **kwargs)
+        del record["packed"]
+        return record
+
+    teacher = Pretrained.load(_w4a16_qwen3(tmp_path / "exact"), dtype="bfloat16", packed_weights=True)
+    task = DistillationObjective(LMObjective(teacher.model, 7),
+                                 LMObjective(teacher.model, 7, variables=teacher.variables))
+    state = Trainer(task, optax.sgd(0.01), key=0).initial_state()
+    with store.Checkpoints(str(tmp_path / "run")) as checkpoints:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "step_record", earlier)
+            checkpoints.save(0, state, artifact=task.inference_record())
+            checkpoints.wait()
+        host, _ = checkpoints.restore(None, 0)
+        placed, _ = checkpoints.restore(state, 0)
+    expected = state.variables["teacher"]
+    for tree in (host["variables"]["teacher"], placed.variables["teacher"]):
+        jax.tree.map(np.testing.assert_array_equal, tree, expected)
 
 
 @attending("reference")

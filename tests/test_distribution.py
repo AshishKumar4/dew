@@ -347,29 +347,30 @@ def test_processes_that_hold_the_same_rows_read_the_same_share(tmp_path, referen
                       seeds=SEEDS)
 
 
-def stepping_pool(rank_one: str, *, execution_timeout: str | None = None) -> str:
-    """A program that steps a reduction over every device of the pool, where
-    rank 1 runs the statement `rank_one` before its fourth step.
-    `execution_timeout` shortens the pool's bound on one execution."""
-    shortened = ("import dew.training.runtime as runtime\n"
-                 f"runtime.EXECUTION_TIMEOUT = {execution_timeout!r}\n") if execution_timeout else ""
-    return (shortened
-            + "import threading\n"
-            "from dew.training.runtime import prepare_process\n"
-            "prepare_process()\n"
-            "import jax, numpy as np\n"
-            "from jax.sharding import NamedSharding, PartitionSpec\n"
-            "from dew.training import MeshSpec\n"
-            "mesh = MeshSpec(fsdp=jax.device_count()).build()\n"
-            "rows = NamedSharding(mesh, PartitionSpec('fsdp'))\n"
-            "whole = np.ones((jax.device_count() * 256, 256), np.float32)\n"
-            "x = jax.make_array_from_callback(whole.shape, rows, lambda index: whole[index])\n"
-            "step = jax.jit(lambda x: x / x.sum(), out_shardings=rows)\n"
-            "for index in range(100000):\n"
-            "    if index == 3 and jax.process_index() == 1:\n"
-            f"        {rank_one}\n"
-            "    x = step(x)\n"
-            "    x.block_until_ready()\n")
+STALLED_POOL = """
+import sys, threading, time
+from pathlib import Path
+import dew.training.runtime as runtime
+runtime.EXECUTION_TIMEOUT = sys.argv[2]
+runtime.prepare_process()
+import jax, numpy as np
+from jax.sharding import NamedSharding, PartitionSpec
+from dew.training import MeshSpec
+
+mesh = MeshSpec(fsdp=jax.device_count()).build()
+rows = NamedSharding(mesh, PartitionSpec("fsdp"))
+whole = np.ones((jax.device_count() * 256, 256), np.float32)
+x = jax.make_array_from_callback(whole.shape, rows, lambda index: whole[index])
+step = jax.jit(lambda x: x / x.sum(), out_shardings=rows)
+for _ in range(3):
+    x = step(x).block_until_ready()
+rank = jax.process_index()
+(Path(sys.argv[1]) / str(rank)).write_text(str(time.monotonic()))
+if rank == 1:
+    threading.Event().wait()
+else:
+    step(x).block_until_ready()
+"""
 
 
 ONE_SLURM_TASK = {"SLURM_JOB_ID": "4242", "SLURM_NTASKS": "1", "SLURM_PROCID": "0",
@@ -413,18 +414,21 @@ def joined(stdout: str) -> dict:
     return json.loads(line.removeprefix("JOINED "))
 
 
-def a_rank_that_stalls_between_collectives_ends_the_pool():
+def a_rank_that_stalls_between_collectives_ends_the_pool(tmp_path):
     """Rank 1 stops before its fourth step without failing, as a rank blocked
     on a read, or on a compile that waits for its peers, does. Rank 0 waits
     inside that step's reduction. Every process stays alive and none fails,
     so only a bound on one execution can end the pool: rank 0's runs past
     the pool's execution timeout, shortened here, and the launch ends."""
-    started = time.monotonic()
-    done = launch("--processes-per-host", "2", "--", sys.executable, "-c",
-                  stepping_pool("threading.Event().wait()", execution_timeout="20s"),
-                  devices=1, timeout=600)
+    started, bound = time.monotonic(), 20
+    done = launch("--processes-per-host", "2", "--", sys.executable, "-c", STALLED_POOL,
+                  str(tmp_path), f"{bound}s", devices=1, timeout=600)
+    ended = time.monotonic()
     assert done.returncode != 0, done.stdout + done.stderr
-    assert time.monotonic() - started < 150, done.stdout + done.stderr
+    ready = [tmp_path / str(rank) for rank in range(2)]
+    assert all(path.is_file() for path in ready), done.stdout + done.stderr
+    assert ended - float(ready[0].read_text()) >= bound, done.stdout + done.stderr
+    assert ended - started < 150, done.stdout + done.stderr
 
 
 def test_a_launchs_errors_are_read_past_log_lines_written_amid_a_traceback():
