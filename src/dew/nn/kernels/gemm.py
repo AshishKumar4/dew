@@ -413,7 +413,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     tabled = after + len(matrices) - 1 + (first is not None) + (gather is not None)  # the scatter's leaves
     d_lhs, d_prologue, emitted, d_weights, weighed = None, (), None, None, None
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
-        pulled_lhs = tokens if (gather is None or prologue is None) else rows_taken(tokens, rows_of)
+        pulled_lhs = tokens if (rows_of is None or prologue is None) else rows_taken(tokens, rows_of)
         read_options = {**options, 'gather': read}  # the input gradient's products' call options
         if isinstance(scatter, combined.Combined):
             # The input gradient's product, wide, weighed (`combined.pulled`, the routes' weights' too).
@@ -421,7 +421,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
                                         read_options, wide_rows=True)[0]
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *hook_sides.rows(
                         prologue_arrays, prologue_axes, group_sizes, pulled_lhs.shape[0]))
-                    if callable(prologue) else tokens if gather is None else rows_taken(tokens, rows_of))
+                    if callable(prologue) else tokens if rows_of is None else rows_taken(tokens, rows_of))
             d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
             d_lhs, d_prologue = ((d_operand if gather is not None else d_operand.astype(tokens.dtype), ())
                                  if prologue is None else
@@ -433,8 +433,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
             d_lhs, d_prologue, emitted = _input_cotangents(
                 pulled_lhs, d_products, matrices, group_sizes, prologue, prologue_arrays, prologue_axes,
                 compute, read_options, wide_rows=gather is not None, emit_operand=not call.keep_applied)
-        if gather is not None:
-            d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
+        if rows_of is not None:
+            d_lhs = tokens_summed(d_lhs, tokens, rows_of, gathered)
         if d_lhs is not None:
             from .grouped_rows import as_cotangent_placement
 
