@@ -363,6 +363,19 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
             options.RIME_COMPOSITE_PASS} <= embedded_disabled, embedded_opts
 
 
+def _inner_xla_only(a, b):
+    from dew.nn.kernels import gemm
+
+    with kernels.use(grouped_matmul="xla"):
+        return gemm.gemm(a, b, out_dtype=a.dtype)
+
+
+def _inner_xla_grad(a, b):
+    import jax.numpy as jnp
+
+    return jnp.sum(_inner_xla_only(a, b).astype(jnp.float32))
+
+
 def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt():
     """Call-scoped `kernels.use(...="xla")` inside a traced function expires before compile; wrapping the
     forced-XLA op in `rime.xla_passthrough` keeps it on XLA under both `options.program(...).compiled(...)`
@@ -397,14 +410,6 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
         with kernels.use(grouped_matmul="xla"), kernels.use(grouped_matmul="rime"):
             return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
 
-    def inner_xla_grad(a, b):
-        with kernels.use(grouped_matmul="xla"):
-            return jnp.sum(gemm.gemm(a, b, out_dtype=jnp.bfloat16).astype(jnp.float32))
-
-    def inner_xla_only(a, b):
-        with kernels.use(grouped_matmul="xla"):
-            return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
-
     def inner_xla_dot(a, b):
         with kernels.use(grouped_matmul="xla"):
             return xla_products.xla_dot(a, b)
@@ -414,23 +419,25 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
                                     scale_after_cast=False, fp32_statistics=True, implementation="xla")
 
     with compiling_for("sm103", mesh):
-        inner_lowered = jax.jit(inner_xla_only).lower(x, x)
+        inner_lowered = jax.jit(_inner_xla_only).lower(x, x)
         inner_compiled = options.program(inner_xla_mixed).compiled(x, w, sizes)
         direct_compiled = jax.jit(inner_xla_mixed).lower(x, w, sizes).compile()
         xla_only_arms = {
-            "grad": jax.jit(jax.grad(inner_xla_grad, argnums=(0, 1))).lower(x, x).compile(),
-            "vmap_grad": jax.jit(jax.vmap(jax.grad(inner_xla_grad, argnums=(0, 1)))).lower(xb, xb).compile(),
+            "grad": jax.jit(jax.grad(_inner_xla_grad, argnums=(0, 1))).lower(x, x).compile(),
+            "vmap_grad": jax.jit(jax.vmap(jax.grad(_inner_xla_grad, argnums=(0, 1)))).lower(xb, xb).compile(),
             "vmap_grad_unbatched_rhs": jax.jit(
-                jax.vmap(jax.grad(inner_xla_grad, argnums=(0, 1)), in_axes=(0, None))
+                jax.vmap(jax.grad(_inner_xla_grad, argnums=(0, 1)), in_axes=(0, None))
             ).lower(xb, x).compile(),
-            "vmap_paired": jax.jit(jax.vmap(inner_xla_only)).lower(xb, xb).compile(),
-            "vmap_unbatched_rhs": jax.jit(jax.vmap(inner_xla_only, in_axes=(0, None))).lower(xb, x).compile(),
+            "vmap_paired": jax.jit(jax.vmap(_inner_xla_only)).lower(xb, xb).compile(),
+            "vmap_unbatched_rhs": jax.jit(
+                jax.vmap(_inner_xla_only, in_axes=(0, None))
+            ).lower(xb, x).compile(),
             "vmap_xla_dot": jax.jit(jax.vmap(inner_xla_dot)).lower(xb, xb).compile(),
             "norm_numpy": jax.jit(inner_xla_norm_numpy).lower(x).compile(),
         }
         override_compiled = jax.jit(inner_overridden).lower(x, x).compile()
     with generation.assumed("sm103", rime=True):
-        rime_pjrt_lowered = jax.jit(inner_xla_only).lower(x, x)
+        rime_pjrt_lowered = jax.jit(_inner_xla_only).lower(x, x)
     assert "stablehlo.composite" not in lowered_mod.operations(rime_pjrt_lowered)
     for compiled in (inner_compiled, direct_compiled):
         (mod,) = hlo.compiled_modules(compiled)
@@ -450,7 +457,8 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     assert any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(override_mod))
 
     # Multi-device Explicit mesh preserves both call-scoped XLA choice and shard-local lowering
-    # with zero cross-device collectives.
+    # with zero cross-device collectives, and separates Explicit TP contraction reductions outside
+    # `rime.xla_passthrough` so `P(None, 'tp') @ P('tp', None)` stays on XLA too (row 20502).
     from jax.sharding import AxisType
     from sharded import collective_axes
 
@@ -461,7 +469,321 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     w_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
                                  sharding=NamedSharding(exp_mesh, PartitionSpec()))
     with generation.assumed("sm103"), jax.set_mesh(exp_mesh):
-        exp_compiled = jax.jit(inner_xla_only).lower(x_exp, w_exp).compile()
+        exp_compiled = jax.jit(_inner_xla_only).lower(x_exp, w_exp).compile()
     (exp_mod,) = hlo.compiled_modules(exp_compiled)
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
     assert not collective_axes(exp_compiled, exp_mesh), collective_axes(exp_compiled, exp_mesh)
+
+
+def test_explicit_tp_xla_passthrough_and_gemm_t():
+    """Explicit TP contractions (`P(None,'tp') @ P('tp',None)`, `gemm.gemm_t` on `P('tp',None)`, and
+    2D `P('fsdp','tp') @ P('tp','fsdp')`) keep local dots in `rime.xla_passthrough` and run
+    `jax.lax.psum` outside it (row 20502)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from sharded import collective_axes
+
+    from dew.nn.kernels import gemm
+    from dew.telemetry import hlo
+
+    def inner_xla_gemm_t(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return gemm.gemm_t(a, b, None, out_dtype=jnp.bfloat16)
+
+    tp_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("tp",),
+                   axis_types=(AxisType.Explicit,))
+    x_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(tp_mesh, PartitionSpec(None, "tp")))
+    w_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(tp_mesh, PartitionSpec("tp", None)))
+    lhs_t = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16,
+                                 sharding=NamedSharding(tp_mesh, PartitionSpec("tp", None)))
+    rep_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                  sharding=NamedSharding(tp_mesh, PartitionSpec()))
+    with generation.assumed("sm103"), jax.set_mesh(tp_mesh):
+        tp_compiled = jax.jit(_inner_xla_only).lower(x_tp, w_tp).compile()
+        tp_grad_compiled = jax.jit(jax.grad(_inner_xla_grad, argnums=(0, 1))).lower(x_tp, w_tp).compile()
+        tp_t_compiled = jax.jit(inner_xla_gemm_t).lower(lhs_t, lhs_t).compile()
+        onesided_l = jax.jit(_inner_xla_only).lower(x_tp, rep_tp).compile()
+        onesided_r = jax.jit(_inner_xla_only).lower(rep_tp, w_tp).compile()
+    for compiled in (tp_compiled, tp_grad_compiled, tp_t_compiled, onesided_l, onesided_r):
+        (tp_mod,) = hlo.compiled_modules(compiled)
+        assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(tp_mod))
+    assert collective_axes(tp_compiled, tp_mesh) == {("all-reduce", frozenset({"tp"}))}
+    assert collective_axes(tp_t_compiled, tp_mesh) == {("all-reduce", frozenset({"tp"}))}
+
+    ft_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 4)).reshape(2, 2), ("fsdp", "tp"),
+                   axis_types=(AxisType.Explicit, AxisType.Explicit))
+    x_ft = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(ft_mesh, PartitionSpec("fsdp", "tp")))
+    w_ft = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(ft_mesh, PartitionSpec("tp", "fsdp")))
+    x_free_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                     sharding=NamedSharding(tp_mesh, PartitionSpec("tp", None)))
+    w_free_tp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                     sharding=NamedSharding(tp_mesh, PartitionSpec(None, "tp")))
+    with generation.assumed("sm103"), jax.set_mesh(ft_mesh):
+        ft_compiled = jax.jit(_inner_xla_only).lower(x_ft, w_ft).compile()
+        ft_grad_compiled = jax.jit(jax.grad(_inner_xla_grad, argnums=(0, 1))).lower(x_ft, w_ft).compile()
+        ft_dx_shape, ft_dw_shape = jax.eval_shape(
+            jax.grad(_inner_xla_grad, argnums=(0, 1)), x_ft, w_ft)
+    with generation.assumed("sm103"), jax.set_mesh(tp_mesh):
+        free_compiled = jax.jit(_inner_xla_only).lower(x_free_tp, w_free_tp).compile()
+        free_grad_compiled = jax.jit(
+            jax.grad(_inner_xla_grad, argnums=(0, 1))
+        ).lower(x_free_tp, w_free_tp).compile()
+        free_dx_shape, free_dw_shape = jax.eval_shape(
+            jax.grad(_inner_xla_grad, argnums=(0, 1)), x_free_tp, w_free_tp)
+    for compiled in (ft_compiled, ft_grad_compiled, free_compiled, free_grad_compiled):
+        (mod,) = hlo.compiled_modules(compiled)
+        assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(mod))
+    assert ft_dx_shape.sharding.spec == x_ft.sharding.spec and ft_dw_shape.sharding.spec == w_ft.sharding.spec
+    assert free_dx_shape.sharding.spec == x_free_tp.sharding.spec
+    assert free_dw_shape.sharding.spec == w_free_tp.sharding.spec
+
+
+def test_explicit_contraction_alignment_numerics(tmp_path):
+    """Non-uniform 4-device Explicit numerical verification of `contracted_placement` and `as_given`
+    against unsharded references: reversed compound contracted axes, one-sided and reversed compound
+    batched `dot_general`, 2D Explicit `P('fsdp','tp') @ P('tp','fsdp')`, mixed data+FSDP and
+    replicated reduced weights, and free-axis collision gradients (rows 20502, F3/F4)."""
+    from process_support import fresh
+
+    script = """
+import json, jax, jax.numpy as jnp, numpy as np
+from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+from dew import kernels
+from dew.nn import sharding
+from dew.nn.kernels import gemm, xla_products
+
+devs = np.array(jax.devices()[:4])
+mesh = Mesh(devs.reshape(2, 2), ("fsdp", "tp"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+df_mesh = Mesh(devs.reshape(2, 2), ("data", "fsdp"), axis_types=(AxisType.Explicit, AxisType.Explicit))
+tp_mesh = Mesh(devs[:2], ("tp",), axis_types=(AxisType.Explicit,))
+rng = np.random.default_rng(7)
+a2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
+b2 = jnp.asarray(rng.standard_normal((16, 16), dtype=np.float32), jnp.bfloat16)
+a3 = jnp.asarray(rng.standard_normal((8, 4, 8), dtype=np.float32), jnp.bfloat16)
+b3 = jnp.asarray(rng.standard_normal((8, 8, 4), dtype=np.float32), jnp.bfloat16)
+put = lambda arr, m, *spec: jax.device_put(arr, NamedSharding(m, PartitionSpec(*spec)))
+def fgemm(x, w):
+    with kernels.use(grouped_matmul="xla"):
+        return gemm.gemm(x, w, out_dtype=jnp.bfloat16)
+fgrad = lambda x, w: jax.grad(lambda p, q: jnp.sum(fgemm(p, q).astype(jnp.float32)), (0, 1))(x, w)
+def fbatched(x, w):
+    with kernels.use(grouped_matmul="xla"):
+        return xla_products.xla_contracted_dot(x, w, dimension_numbers=(((2,), (1,)), ((0,), (0,))))
+def fred(x, w, dead, force=True):
+    def loss(p, q, d):
+        gq = sharding.gathered_over(q, PartitionSpec("fsdp", None), "fsdp")
+        gd = sharding.gathered_over(d, PartitionSpec("fsdp", None), "fsdp")
+        call = lambda: gemm.gemm(p, gq, paired=gd, out_dtype=jnp.bfloat16,
+                                 out_dtypes=(jnp.bfloat16, jnp.bfloat16))[0]
+        if force:
+            with kernels.use(grouped_matmul="xla"):
+                return jnp.sum(call().astype(jnp.float32))
+        return jnp.sum(call().astype(jnp.float32))
+    return jax.grad(loss, (0, 1, 2))(x, w, dead)
+ref_mm = a2.astype(jnp.float32) @ b2.astype(jnp.float32)
+ref_g0, ref_g1 = jax.grad(
+    lambda p, q: jnp.sum(p.astype(jnp.float32) @ q.astype(jnp.float32)), (0, 1))(a2, b2)
+ref_bmm = jax.lax.dot_general(a3.astype(jnp.float32), b3.astype(jnp.float32), (((2,), (1,)), ((0,), (0,))))
+with jax.set_mesh(mesh):
+    rev_out = jax.jit(fgemm)(put(a2, mesh, None, ("fsdp", "tp")), put(b2, mesh, ("tp", "fsdp"), None))
+    ft_out = jax.jit(fgemm)(put(a2, mesh, "fsdp", "tp"), put(b2, mesh, "tp", "fsdp"))
+    ft_g0, ft_g1 = jax.jit(fgrad)(put(a2, mesh, "fsdp", "tp"), put(b2, mesh, "tp", "fsdp"))
+    b_rev = jax.jit(fbatched)(put(a3, mesh, ("fsdp", "tp"), None, None),
+                              put(b3, mesh, ("tp", "fsdp"), None, None))
+    red_g0, red_g1, red_gd = jax.jit(fred)(
+        put(a2, mesh, "fsdp", None), put(b2, mesh, "fsdp", None), put(b2, mesh, "fsdp", None))
+    rep_g0, rep_g1, _ = jax.jit(fred)(
+        put(a2, mesh), put(b2, mesh, "fsdp", None), put(b2, mesh, "fsdp", None))
+with jax.set_mesh(df_mesh):
+    df_g0, df_g1, df_gd = jax.jit(lambda p, q, d: fred(p, q, d, False))(
+        put(a2, df_mesh, ("data", "fsdp"), None),
+        put(b2, df_mesh, "fsdp", None), put(b2, df_mesh, "fsdp", None))
+with jax.set_mesh(tp_mesh):
+    b_one = jax.jit(fbatched)(put(a3, tp_mesh, "tp", None, None), put(b3, tp_mesh))
+    free_out = jax.jit(fgemm)(put(a2, tp_mesh, "tp", None), put(b2, tp_mesh, None, "tp"))
+    free_g0, free_g1 = jax.jit(fgrad)(put(a2, tp_mesh, "tp", None), put(b2, tp_mesh, None, "tp"))
+err = lambda x, y: float(np.max(np.abs(np.asarray(x, np.float32) - np.asarray(y, np.float32))))
+print(json.dumps({
+    "errs": {
+        "rev": err(rev_out, ref_mm), "ft": err(ft_out, ref_mm),
+        "ft0": err(ft_g0, ref_g0), "ft1": err(ft_g1, ref_g1),
+        "red0": err(red_g0, ref_g0), "red1": err(red_g1, ref_g1),
+        "rep0": err(rep_g0, ref_g0), "rep1": err(rep_g1, ref_g1),
+        "df0": err(df_g0, ref_g0), "df1": err(df_g1, ref_g1),
+        "b_one": err(b_one, ref_bmm), "b_rev": err(b_rev, ref_bmm),
+        "free": err(free_out, ref_mm), "free0": err(free_g0, ref_g0), "free1": err(free_g1, ref_g1),
+    },
+    "dead": [float(np.max(np.abs(np.asarray(red_gd, np.float32)))),
+             float(np.max(np.abs(np.asarray(df_gd, np.float32))))],
+    "specs": [list(g.sharding.spec) for g in (ft_g0, ft_g1, red_g1, red_gd, rep_g1, df_g1, free_g0, free_g1)],
+}))
+"""
+    got = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
+                variables={"CUDA_VISIBLE_DEVICES": ""},
+                flags="--xla_force_host_platform_device_count=4")
+    assert all(v < 0.25 for v in got["errs"].values()), got
+    assert got["dead"] == [0.0, 0.0], got
+    assert got["specs"] == [
+        ["fsdp", "tp"], ["tp", "fsdp"], ["fsdp", None], ["fsdp", None],
+        ["fsdp", None], ["fsdp", None], ["tp", None], [None, "tp"],
+    ], got
+
+
+def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
+    """Covers rows 20504, 20505, and 20506 (+ F2 parameter barrier):
+    - Operand-sharded `compile_only_gpus('sm103')` direct `jax.jit` (with no ambient `assumed()` /
+      `compiling_for`) still protects call-scoped XLA ops, while CPU lowering stays composite-free.
+    - Effective Stage 5 pass exclusions enter `compiling.option_key`, `options.program_digest`, and
+      `CompiledOnce.key` so `options.taking` never replays an unforced `__rime$kernel` executable.
+    - Dynamic traced `eps` on `norms.residual_rmsnorm`, `unweighted_rmsnorm`, `stream_rms_normalized`,
+      and `gated_rms_normalized` lowers cleanly on CUDA and preserves the `scale` parameter barrier."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.extend.mlir import ir
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.nn import norms
+    from dew.nn.kernels import compiling, lowered as lowered_mod, options
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    whole = NamedSharding(mesh, PartitionSpec())
+    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
+    s = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=whole)
+    eps_sds = jax.ShapeDtypeStruct((), jnp.float32, sharding=whole)
+
+    # Row 20504: target comes strictly from operand sharding; plain CPU lowering stays composite-free.
+    (op_mod,) = hlo.compiled_modules(jax.jit(_inner_xla_only).lower(x, x).compile())
+    assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(op_mod))
+    cpu_x = jax.ShapeDtypeStruct((16, 16), jnp.bfloat16)
+    assert "stablehlo.composite" not in lowered_mod.operations(jax.jit(_inner_xla_only).lower(cpu_x, cpu_x))
+
+    # Row 20505: ambient `kernels.use(...="xla")` changes `option_key`, `program_digest`, and
+    # `CompiledOnce.key`, and explicit compile-time pass lists keep XLA last-value-wins semantics.
+    with compiling_for("sm103", mesh):
+        dot_prog = options.program(lambda a, b: a @ b)
+        dot_lowered = jax.jit(lambda a, b: a @ b).lower(x, x)
+        unforced_key = compiling.option_key(dot_lowered, None)
+        unforced_digest = options.program_digest(dot_lowered, None)
+        unforced_once = compiling.CompiledOnce.key(dot_lowered, None)
+        unforced_exe = dot_prog.compiled(x, x)
+        with kernels.use(grouped_matmul="xla"):
+            assert compiling.option_key(dot_lowered, None) != unforced_key
+            assert options.program_digest(dot_lowered, None) != unforced_digest
+            assert compiling.CompiledOnce.key(dot_lowered, None) != unforced_once
+            with options.taking({unforced_digest: lambda: unforced_exe}):
+                taken_exe = dot_prog.compiled(x, x)
+    assert any(op.custom_call_target == "__rime$kernel"
+               for op in hlo.instructions(hlo.compiled_modules(unforced_exe)[0]))
+    assert not any(op.custom_call_target == "__rime$kernel"
+                   for op in hlo.instructions(hlo.compiled_modules(taken_exe)[0]))
+
+    with compiling_for("sm103", mesh), compiling.compiled_once():
+        emb_dot = jax.jit(
+            lambda a, b: a @ b,
+            compiler_options={options.DISABLED_PASSES: options.RIME_FUSION_PASS},
+        ).lower(x, x)
+        cse_only = compiling.xla_compiled(emb_dot, {options.DISABLED_PASSES: "cse"})
+        both_off = compiling.xla_compiled(
+            emb_dot, {options.DISABLED_PASSES: f"{options.RIME_FUSION_PASS},cse"})
+    assert any(op.custom_call_target == "__rime$kernel"
+               for op in hlo.instructions(hlo.compiled_modules(cse_only)[0]))
+    assert not any(op.custom_call_target == "__rime$kernel"
+                   for op in hlo.instructions(hlo.compiled_modules(both_off)[0]))
+
+    # Row 20506 + F2: traced `eps` across norms lowers cleanly and keeps `scale` on the barrier.
+    def gated_xla(a, g, sc, eps):
+        return norms.gated_rms_normalized(a, g, sc, eps, jnp.bfloat16, "silu", implementation="xla")
+
+    def stream_xla(a, sc, eps):
+        return norms.stream_rms_normalized(a, None, sc, eps, jnp.bfloat16, scale_offset=False,
+                                           scale_after_cast=False, fp32_statistics=True,
+                                           implementation="xla")
+
+    with compiling_for("sm103", mesh):
+        stream_grad_lowered = jax.jit(jax.grad(
+            lambda a, sc, e: jnp.sum(stream_xla(a, sc, e)[1].astype(jnp.float32)), argnums=(0, 1)
+        )).lower(x, s, eps_sds)
+        gated_grad_lowered = jax.jit(jax.grad(
+            lambda a, g, sc, e: jnp.sum(gated_xla(a, g, sc, e).astype(jnp.float32)), argnums=(0, 2)
+        )).lower(x, x, s, eps_sds)
+        norm_compiled = {
+            "residual": jax.jit(norms.residual_rmsnorm).lower(x, eps_sds).compile(),
+            "unweighted": jax.jit(
+                lambda a, e: norms.unweighted_rmsnorm(a, e, implementation="xla")
+            ).lower(x, eps_sds).compile(),
+            "stream": jax.jit(stream_xla).lower(x, s, eps_sds).compile(),
+            "stream_grad": stream_grad_lowered.compile(),
+            "gated": jax.jit(gated_xla).lower(x, x, s, eps_sds).compile(),
+            "gated_grad": gated_grad_lowered.compile(),
+        }
+    for name, compiled in norm_compiled.items():
+        (nmod,) = hlo.compiled_modules(compiled)
+        assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(nmod)), name
+    for name, lowered in (("stream_grad", stream_grad_lowered), ("gated_grad", gated_grad_lowered)):
+        barrier_shapes: list[set[tuple[int, ...]]] = []
+
+        def _visit(op, out=barrier_shapes):
+            if op.name == "stablehlo.optimization_barrier":
+                out.append({
+                    tuple(ir.RankedTensorType(arg.type).shape)
+                    for arg in op.operands if isinstance(arg.type, ir.RankedTensorType)
+                })
+            return ir.WalkResult.ADVANCE
+
+        lowered.compiler_ir("stablehlo").operation.walk(_visit)
+        assert any((256, 256) in shapes and (256,) in shapes for shapes in barrier_shapes), (
+            name, barrier_shapes)
+
+
+def test_compiled_with_ambient_pass_keys_and_compiled_passes():
+    """Warm dispatch (`OuterProgram`), `Fetched`, and `compiled_passes` preserve ambient
+    `compiled_with` Rime pass exclusions without altering default `execution_context` keys (F6, F7)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.nn.kernels import options
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
+    jitted_dot = options.jit(lambda a, b: a @ b)
+    fetched_dot = options.Fetched(options.jit(lambda a, b: a @ b))
+    no_rime = options.without_pass(None, options.RIME_REWRITER_PASS)
+    with compiling_for("sm103", mesh):
+        assert len(jitted_dot.execution_context()) == 2
+        with options.compiled_with(no_rime):
+            warm_xla_exe = jitted_dot.executable(x, x)
+            xla_ctx = jitted_dot.execution_context()
+        warm_rime_exe = jitted_dot.executable(x, x)
+        assert xla_ctx != jitted_dot.execution_context()
+
+        batched_dot = options.jit(lambda a, b: a @ b)
+
+        def warm_xla_pass():
+            with options.compiled_with(no_rime):
+                return batched_dot(x, x)
+
+        xla_pass, rime_pass = options.compiled_passes([warm_xla_pass, lambda: batched_dot(x, x)])
+    cpu_a = jnp.ones((8, 8), jnp.bfloat16)
+    with options.compiled_with(no_rime):
+        fetched_dot(cpu_a, cpu_a)
+    fetched_dot(cpu_a, cpu_a)
+    assert len(fetched_dot._executables) == 2
+    for exe in (warm_xla_exe, xla_pass[0].executable):
+        assert not any(op.custom_call_target == "__rime$kernel"
+                       for op in hlo.instructions(hlo.compiled_modules(exe)[0]))
+    for exe in (warm_rime_exe, rime_pass[0].executable):
+        assert any(op.custom_call_target == "__rime$kernel"
+                   for op in hlo.instructions(hlo.compiled_modules(exe)[0]))

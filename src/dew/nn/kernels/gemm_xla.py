@@ -2,7 +2,6 @@
 `xla_mainloop`): the program a call runs where no launch takes it, and every derivative's tangent."""
 
 import dataclasses
-import functools
 import math
 from collections.abc import Callable
 
@@ -13,7 +12,7 @@ from flax.typing import PrecisionLike
 from dew.nn.kernels import xla_products
 from dew.nn.kernels._gemm import hooks, quantized, sides
 from dew.nn.kernels.grouped_rows import gather_rows, routed_rows, scattered
-from dew.nn.precision import accumulated, at_least_fp32
+from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import effective_precision, precision_names
 from dew.nn.sharding import explicit_spec
 
@@ -196,6 +195,7 @@ class Transposed:
     dense: bool
     precision: PrecisionLike
     out_dtype: object
+    unreduced: frozenset[str] = frozenset()
 
 
 def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays,
@@ -224,13 +224,18 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     # sums a contraction (XLA's own on a CPU, row 5448).
     if call.dense:
         left, right = lhs.astype(compute), rhs.astype(compute)
-        product = functools.partial(jax.lax.dot_general, dimension_numbers=(((0,), (0,)), ((), ())),
-                                    precision=precision,
-                                    out_sharding=xla_products.ragged_placement(((lhs, 1), (rhs, 1))))
         target = (direct_dtype(left, 0, right, 0, call.out_dtype, precision, wide)
                   if direct_bf16 and call.epilogue is None else wide)
-        out = xla_products._forced_xla_product(
-            lambda a, b: accumulated(product, a, b, preferred_element_type=target), left, right)[None]
+        placed = xla_products.ragged_placement(((lhs, 1), (rhs, 1)))
+        if call.unreduced and placed is not None:
+            from dew.mesh import spec_axes
+
+            axes = call.unreduced & set(placed.mesh.explicit_axes) - spec_axes(placed.spec)
+            if axes:
+                placed = jax.sharding.NamedSharding(placed.mesh, placed.spec.update(unreduced=axes))
+        out = xla_products.xla_contracted_dot(
+            left, right, dimension_numbers=(((0,), (0,)), ((), ())), precision=precision,
+            preferred_element_type=target, placed=placed)[None]
         return stored_through(call.epilogue, out, call.out_dtype, stored)
     placed = xla_products.ragged_placement((None, (lhs, 1), (rhs, 1)), group_sizes)
     summed = xla_products.contracted_rows(lhs.astype(compute), rhs.astype(compute), group_sizes,

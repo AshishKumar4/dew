@@ -37,7 +37,7 @@ with chosen(attention="xla", layer_scan="scanned"):
         placed = placed_shapes(start.abstract, start.shardings)
         with options.lowering(("cuda",)) as lowered:
             trainer._staging.stored(dataclasses.replace(placed, compute=None), consumed=True)
-digests = [options.stated_digest(program) for _, program in lowered]
+    digests = [options.stated_digest(program) for _, program in lowered]
 print(json.dumps({"unstacks": len(digests), "carried": [digest in ahead.starts for digest in digests]}))
 """
     untuned = f"{os.environ.get('XLA_FLAGS', '')} --xla_gpu_autotune_level=0".strip()

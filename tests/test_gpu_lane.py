@@ -38,6 +38,10 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
         "@pytest.mark.users_process\ndef test_as_a_user():\n    said('test_as_a_user')\n")})
     interpreter(tmp_path, "3.12")
     monkeypatch.setattr(ci.session, "fetch_fixtures", lambda *_: None)
+    # The caller's own pytest selection and installed plugins must not decide which
+    # processes the lane starts. The task will run all its tests under its own selection.
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k as_a_user")
+    monkeypatch.setenv("DEW_TEST_USERS_ARITHMETIC", "1")
     out = tmp_path / "verdict.json"
     assert ci.gpu_prepared("3.12", [file], out, processes=2, deadline=600.0) == 0
     units = [file, f"{file}#@users"]
@@ -54,6 +58,7 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
     # On the A10 each half needs just one process. Both use the whole file's cut, before
     # separating the arithmetic modes.
     monkeypatch.setenv(ci.TIER_GPU, "any")
+    monkeypatch.setenv("PYTEST_PLUGINS", "a_plugin_outside_the_lane")
     record = tmp_path / "weights.json"
     record.write_text(json.dumps({f"{file}::test_decodes": 8, f"{file}::test_as_a_user": 4}))
     monkeypatch.setenv("DEW_SPLIT_DURATIONS", str(record))

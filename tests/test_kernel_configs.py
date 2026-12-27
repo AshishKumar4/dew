@@ -94,6 +94,41 @@ def test_triton_attention_trains_wide_heads_within_each_gpus_block(target):
     assert not failures(found), found
 
 
+def test_a_vmapped_triton_pullback_reuses_the_vendors_tuning_for_shared_keys():
+    """Only the query and values vary across this outer batch. The VJP still sees batched saved keys."""
+    import tokamax
+
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.kernels.tuning import Timings
+
+    def vendor(q, k, v):
+        return tokamax.dot_product_attention(q * q.shape[-1] ** -0.5, k, v, scale=1.,
+                                             is_causal=True, implementation="triton")
+
+    def step(run):
+        return lambda q, k, v: jax.vjp(run, q, k, v)[1](q)
+
+    def broadcast(run):
+        return jax.vmap(step(run), in_axes=(0, None, 0))
+
+    def shape(*dimensions):
+        return jax.ShapeDtypeStruct(dimensions, jnp.bfloat16)
+
+    q, k = shape(1, 128, 4, 64), shape(1, 128, 2, 64)
+    batch = shape(2, *q.shape), k, shape(2, *k.shape)
+    # Tokamax traces the unmapped call to establish the result shape before its batching rule.
+    calls = (lowered_for(step(vendor), (q, k, k), "sm80"),
+             lowered_for(broadcast(vendor), batch, "sm80"))
+    timing = tokamax.BenchmarkData(1., 1., (1.,), {})
+    picks = tuple((bound, Timings({bound.heuristics_config: timing}))
+                  for call in calls for bound in tokamax.autotuning.get_bound_args(call))
+    device, = generation.compile_only_gpus("sm80")
+    read = functools.partial(scaled_dot_product_attention, causal=True, implementation="triton")
+    with (tokamax.AutotuningResult(device.device_kind, picks),
+          tokamax.config.autotuning_cache_miss_fallback("error")):
+        lowered_for(broadcast(read), batch, "sm80").compile()
+
+
 @pytest.mark.parametrize("case_index", [0, 1], ids=["kda", "kda-keys-256"])
 @pytest.mark.parametrize("target", TRITON_TARGETS)
 def test_kimi_delta_attentions_kernels_compile_on_tritons_compiler_within_each_gpus_block(target, case_index):

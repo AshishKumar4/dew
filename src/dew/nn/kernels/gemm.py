@@ -54,7 +54,15 @@ from dew import _cache
 from dew._facts import Held
 from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
+from dew.nn.derivatives import (
+    Realization,
+    Statement,
+    Tiling,
+    bind,
+    marked,
+    with_gradients_formed,
+    zero_cotangent,
+)
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
 from dew.nn.kernels._gemm import epilogue_vjp, quantized, sides as hook_sides
 from dew.nn.kernels._gemm.factored import factored
@@ -417,6 +425,11 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
                 compute, read_options, wide_rows=gather is not None, emit_operand=not call.keep_applied)
         if gather is not None:
             d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
+        if d_lhs is not None:
+            from ..sharding import holds_sum, placed_like
+
+            if not holds_sum(tokens):
+                d_lhs = placed_like(d_lhs, tokens)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
     # it through the existing prologue when the derivative ran apart.
     formed = applied if call.keep_applied else emitted
@@ -431,7 +444,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     active_wanted = tuple(i for i, p in enumerate(places) if p in wanted and d_products[i] is not None)
     by_index = _gradients_together(multiplied, active_wanted, (d_products, matrices, given), group_sizes,
                                    compute, unnarrowed, tabled) or {}
-    gradients = [None if p not in wanted else jnp.zeros_like(own) if dp is None
+    gradients = [None if p not in wanted else zero_cotangent(own) if dp is None
                  else by_index[i] if i in by_index else as_given(_kernel_gradient(
                      multiplied[0], dp, m, group_sizes, *multiplied[1:], compute, w, tabled), own)
                  for i, (p, dp, m, own, w) in enumerate(zip(places, d_products, matrices, given, unnarrowed,
@@ -744,7 +757,8 @@ def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tu
 def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, out_dtype,
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None,
             epilogue: Callable | None = None, epilogue_sides: tuple = ((), ()), summed_as=None,
-            stages: tuple[generation.Choice, ...] = ()) -> jax.Array:
+            stages: tuple[generation.Choice, ...] = (),
+            unreduced: frozenset[str] = frozenset()) -> jax.Array:
     """Multiply in the joint operand dtype and apply the store after the complete gradient sum."""
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import cells_mapped, product_dtype, transposed_hooks
@@ -752,7 +766,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     # Each device computes its gradient cells over the full contraction.
     if (mapped := cells_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
-            interpret_on_cpu=interpret_on_cpu, stages=stages), lhs, rhs, group_sizes,
+            interpret_on_cpu=interpret_on_cpu, stages=stages, unreduced=unreduced), lhs, rhs, group_sizes,
             (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
             out_dtype=out_dtype)) is not None:
         return mapped
@@ -761,7 +775,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
     epilogue_arrays, epilogue_axes = epilogue_sides
     portable = functools.partial(transposed_mainloop, Transposed(
-        prologue, prologue_axes, epilogue, epilogue_axes, compute, dense, precision, out_dtype))
+        prologue, prologue_axes, epilogue, epilogue_axes, compute, dense, precision, out_dtype,
+        unreduced=unreduced))
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays, *, interpret):
         group_sizes = held(group_sizes)
@@ -791,7 +806,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         lambda lf, rf, s, pa, ep, *, dense, prologue=prologue, prologue_axes=prologue_axes: _gemm_t(
             lf, rf, None if dense else s, prologue, pa, prologue_axes,
             out_dtype=out_dtype, precision=precision, interpret_on_cpu=interpret_on_cpu,
-            epilogue=epilogue, epilogue_sides=ep, summed_as=summed_as, stages=stages),
+            epilogue=epilogue, epilogue_sides=ep, summed_as=summed_as, stages=stages,
+            unreduced=unreduced),
         portable, dense=dense, prologue=(prologue, prologue_axes), epilogue_axes=epilogue_axes,
         required=bool(grouped_matmul.required(stages)))
     # Its `custom_vmap` dispatch bound by its meaning, so reverse-mode higher orders differentiate `portable`
@@ -821,9 +837,12 @@ def _gradients_together(multiplied: tuple, indices: Sequence[int], products: tup
     rows, prologue = multiplied[0], multiplied[1]
     table, read = plain['tables']
     d_products, matrices, given = (tuple(seq[i] for i in indices) for seq in products)
+    from dew.nn.sharding import holds_sum
+
     if (len(indices) < 2 or prologue is not None or read is not None or plain['first'] is not None
             or plain['transpose_rhs'] or any(works[i] is not None for i in indices)
-            or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1):
+            or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1
+            or any(holds_sum(own) for own in given)):
         return None
     from dew.nn.kernels.gemm_route import kernel_gradients_beside
 
@@ -2267,7 +2286,11 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     pair = (d_product, operand) if turned else (operand, d_product)
     if turned and options['gather'] is not None:
         options = {**options, 'gather': options['gather'][::-1]}
-    gradient = _gemm_t(*pair, sizes, *hooked, **options)
+    from dew.mesh import explicit_placement
+
+    placed = explicit_placement(jax.typeof(matrix))
+    unreduced = placed.spec.reduced if placed is not None else frozenset()
+    gradient = _gemm_t(*pair, sizes, *hooked, unreduced=unreduced, **options)
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] and not turned else gradient
     if plain['first'] is None:
         return gradient

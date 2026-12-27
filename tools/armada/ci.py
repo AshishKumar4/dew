@@ -201,7 +201,7 @@ kept_token, kept_tasks, kept_of = run_keys.kept_token, run_keys.kept_tasks, run_
     run_keys.sites, run_keys.site_task, run_keys.COLLECT, run_keys.SITE_MARK, run_keys.INPUTS,
     run_keys.ARTIFACTS)
 VARIED, varied, cut_of, place_variant = rows.VARIED, rows.varied, rows.cut_of, rows.place_variant
-shares, collection = (_loaded(HERE / f"{name}.py") for name in ("shares", "collection"))
+shares = _loaded(HERE / "shares.py")
 gpu_measures = _loaded(HERE / "measures.py")
 GPU_HEADROOM, gpu_needs = gpu_measures.GPU_HEADROOM, gpu_measures.gpu_needs
 apportioned, deadline_shares, task_shares = shares.apportioned, shares.deadline_shares, shares.task_shares
@@ -430,6 +430,7 @@ def _sibling(name: str):
 
 
 # The definitions this file's code shares, by concern, each in a module of its own.
+collection = _sibling("collection")
 packing = _sibling("packing")
 (recorded_plan, recorded_tests, cut_histories, measured_weights, estimated, APART, packed,
  PLACED, PLACED_FILES, policy, same_shared, at_commit, borrowed) = (

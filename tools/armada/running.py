@@ -915,6 +915,14 @@ INTERRUPTED = 2
 """pytest's exit where a plugin stopped its session (`session.shouldstop`, pytest's ExitCode.INTERRUPTED)."""
 
 
+def pytest_environment(environ: Mapping[str, str], network: bool) -> dict[str, str]:
+    """Collection and execution use the same plugin, selection and Hub environment."""
+    environment = ci.invocation.pytest_environment(environ)
+    if network:
+        return {key: value for key, value in environment.items() if key not in ci.invocation.CLOSED_HUB}
+    return environment
+
+
 def task_environment(environ: Mapping[str, str], site: re.Match[str] | None, root: str,
                      files: tuple[Path, Path, Path], aside: Path | None, network: bool,
                      tests: Sequence[str] = ()) -> dict[str, str]:
@@ -923,15 +931,12 @@ def task_environment(environ: Mapping[str, str], site: re.Match[str] | None, roo
     and `aside`, the tests a run past a recycle sets aside, where it recycles; with `network`, the Hub
     open."""
     log, collection, pid = files
-    environment = ci.site_child(ci.invocation.pytest_environment({
+    return ci.site_child(pytest_environment({
         **environ, **ci.site_environment(site, tests), "DEW_EXECUTED_LOG": str(log),
         "PYTEST_DEBUG_TEMPROOT": root,
         "DEW_COLLECTED": str(collection), "DEW_PYTEST_PID": str(pid),
         "DEW_STACKS_READER": str(os.getpid()), ci.run_keys.RAN: "",
-        **({ci.progress.SET_ASIDE: str(aside)} if aside else {})}), site)
-    if network:
-        return {key: value for key, value in environment.items() if key not in ci.invocation.CLOSED_HUB}
-    return environment
+        **({ci.progress.SET_ASIDE: str(aside)} if aside else {})}, network), site)
 
 
 def reported_cases(report: Path) -> tuple[list[ET.Element], bool]:
