@@ -104,9 +104,9 @@ def pytest_runtest_teardown(item, nextitem):
     """Mark this case cold only for the native compile-cache misses this pytest process observed within it
     (`CompileAccounting.sample`, `compiled`)."""
     yield
-    if _accounting is not None and (mark := item.stash.get(_COMPILE_MARK, None)) is not None:
-        if (after := _accounting.sample()) > mark:
-            item.user_properties.append(("compiled", after - mark))
+    if (_accounting is not None and (mark := item.stash.get(_COMPILE_MARK, None)) is not None
+            and (after := _accounting.sample()) > mark):
+        item.user_properties.append(("compiled", after - mark))
 
 
 @pytest.hookimpl(tryfirst=True)
