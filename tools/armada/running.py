@@ -85,18 +85,14 @@ def stopped_at_deadline(command: list[str], environment: Mapping[str, str], dead
     deadline of its own, and armada's kill left no stack and an empty log). An exit status of a run stopped
     so that is none, or 0, is 1."""
     began = time.monotonic()
-    done = ci.child_groups.start(command, env=dict(environment))
+    spy = Path(f".venv-{python}/bin/py-spy")
+    status, output, expired, record, _ = _run_group(command, environment, deadline, ci.session.GRACE, None, spy)
+    if not expired:
+        return status
     root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
-    pid = ci.marked_pid(done.pid)
-    try:
-        return done.wait(deadline)
-    except subprocess.TimeoutExpired:
-        record = ci.stalls.stood(pid, Path(f".venv-{python}/bin/py-spy"), ci.host.state)
-        kept = ci.stalls.kept(root, "targeted", record, time.time() - (time.monotonic() - began))
-        print(f"\n== past its {deadline:.0f} s deadline, as it stood (kept as {kept.name})\n{record}",
-              flush=True)
-        ci.child_groups.stop([done], grace=ci.session.GRACE, interrupt=signal.SIGINT, settle=ci.SETTLE)
-        return done.returncode or 1
+    kept = ci.stalls.kept(root, "targeted", record, time.time() - (time.monotonic() - began), streamed=output)
+    print(f"\n== past its {deadline:.0f} s deadline, as it stood (kept as {kept.name})\n{record}", flush=True)
+    return status or 1
 
 
 def task(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str = "on",
@@ -367,14 +363,26 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     outlived the kill, and the checkout's files it wrote (`watched.changed`). pytest leads its own process
     group; its output streams through a reader nothing waits on past its end, so a child holding the pipe
     open cannot keep the verdict from being written."""
-    lines: list[str] = []
     # Every data file the task's processes open, held from before pytest starts until its group stopped
     # (`watched`): each is the input of every file the task runs; and every file of the checkout as it stood
     # then, so a file the run wrote is told from one it read alone (`watched.changed`, `record`).
     before = ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS)
     opens = ci.watched.Opens(os.getcwd(), frozenset({str(ci.invocation.DURATIONS)}))
+    status, output, expired, dump, left = _run_group(command, environment, deadline, grace, pid, spy)
+    # A process of the group still running may yet open a file: no record of this task keeps a key.
+    closed = opens.closed()
+    wrote = ci.watched.changed(before, ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS))
+    return status, output, expired, dump, None if left else closed, wrote
+
+
+def _run_group(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
+               pid: Path | None, spy: Path) -> tuple[int, str, bool, str, bool]:
+    """Run and reap a pytest group. Retain its pipe for the artifact even when pytest captures nothing."""
+    lines: list[str] = []
     done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                 env=dict(environment))
+                                 errors="replace", env=dict(environment))
+    if pid is None:
+        pid = ci.marked_pid(done.pid)
 
     def read() -> None:
         for line in done.stdout or ():
@@ -399,11 +407,8 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     if left := ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
                                     interrupt=signal.SIGINT, settle=ci.SETTLE):
         print(f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL", flush=True)
-    # A process of the group still running may yet open a file: no record of this task keeps a key.
-    closed = opens.closed()
     reader.join(10)
-    wrote = ci.watched.changed(before, ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS))
-    return done.returncode, "".join(lines), expired, dump, None if left else closed, wrote
+    return done.returncode, "".join(lines), expired, dump, bool(left)
 
 
 def evidence_name(python: str, tests: list[str], group: str) -> str:
