@@ -679,6 +679,16 @@ def _dtype_tag(dtype: jnp.dtype) -> str:
     return tag
 
 
+def accurate_asked(accurate: bool | None) -> bool:
+    """Whether a composite uses accurate arithmetic: an explicit override if given, else the active
+    `generation.numerics().accurate` policy."""
+    if accurate is not None:
+        return accurate
+    from dew.nn.kernels import generation
+
+    return generation.numerics().accurate
+
+
 def _dtype_from_tag(tag: str) -> jnp.dtype:
     table = {
         "bf16": jnp.bfloat16,

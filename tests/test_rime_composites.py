@@ -2287,3 +2287,104 @@ def test_tgmm_ragged_decomp_and_sharded_logical_locality():
     _assert_tgmm_ragged_decomp(rng)
     _assert_sharded_gemm_t_logical_locality(rng)
 
+
+def _composite_accurate_flags(lowered) -> list[tuple[str, bool]]:
+    """Return `(composite_name, accurate)` for every GEMM-family or linear-CE Rime composite in `lowered`."""
+    from jax._src.lib.mlir import ir
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    family = {
+        "rime.gemm", "rime.grouped_gmm", "rime.grouped_tgmm", "rime.batched_gemm",
+        "rime.splitk_gemv", "rime.linear_ce", "rime.linear_ce_merge",
+    }
+
+    def read(op):
+        name = rime_launch(op)
+        if name not in family:
+            return None
+        stated = ir.DictAttr(op.attributes["composite_attributes"])
+        attrs = {stated[i].name: stated[i].attr for i in range(len(stated))}
+        return name, bool(ir.BoolAttr(attrs["accurate"]).value) if "accurate" in attrs else False
+
+    return reached_operations(lowered, read)
+
+
+@COMPILES_ON_CPU
+def test_gemm_family_and_linear_ce_carry_accurate_policy_and_overrides():
+    """`Numerics(forms='accurate')` propagates `accurate=True` across dense, grouped, gradient, batched,
+    scaled, scaled-gradient, single-split GEMV, and fused linear-CE (both `linear_ce` and `linear_ce_merge`)
+    launches while preserving explicit overrides."""
+    from dew.nn import moe
+    from dew.nn.kernels import formats, gemm, generation, linear_ce
+    from dew.nn.kernels.hooks import Hook
+    from dew.nn.numerics import Numerics
+
+    x = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    dy = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    w_grp = jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((2,), jnp.int32)
+    bx = jax.ShapeDtypeStruct((2, 64, 128), jnp.bfloat16)
+    bw = jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
+    targets = jax.ShapeDtypeStruct((128,), jnp.int32)
+    mx_blocks = jax.ShapeDtypeStruct((1,), jnp.int32)
+    dec_x = jax.ShapeDtypeStruct((4, 128), jnp.bfloat16)
+    dec_w = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
+    ep = Hook(lambda acc: acc / jnp.sqrt(acc * acc + jnp.float32(1.0)))
+
+    def _bank1(mat):
+        return jax.tree.map(lambda t: t[None], formats.MxFp8.quantized(mat.T))
+
+    def _lower_family(forms: str, want_acc: bool):
+        with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+              generation.run_precision(Numerics(forms=forms)),
+              generation.chosen(grouped_matmul="rime", mxfp8="rime", linear_ce="rime"),
+              moe.inference_exchanges()):
+            return (
+                ("dense", jax.jit(lambda a, b: gemm.gemm(
+                    a, b, epilogue=ep, out_dtype=jnp.bfloat16)).lower(x, w),
+                 [("rime.gemm", want_acc)]),
+                ("grouped", jax.jit(lambda a, b, s: gemm.gemm(
+                    a, b, s, epilogue=ep, out_dtype=jnp.bfloat16)).lower(x, w_grp, sizes),
+                 [("rime.grouped_gmm", want_acc)]),
+                ("tgmm", jax.jit(lambda a, b: gemm.gemm_t(
+                    a, b, None, epilogue=ep, out_dtype=jnp.float32,
+                    precision=jax.lax.Precision.DEFAULT)[0]).lower(x, dy),
+                 [("rime.grouped_tgmm", want_acc)]),
+                ("batched", jax.jit(lambda a, b: jax.vmap(
+                    lambda ai, bi: gemm.gemm(ai, bi, transpose_rhs=True, out_dtype=jnp.bfloat16)
+                )(a, b)).lower(bx, bw),
+                 [("rime.batched_gemm", want_acc)]),
+                ("gemv", jax.jit(lambda a, b: composites.splitk_gemv(
+                    a, b, output_dtype=jnp.bfloat16)).lower(dec_x, dec_w),
+                 [("rime.splitk_gemv", want_acc)]),
+                ("scaled_dense", jax.jit(lambda a, b, bl: gemm.scaled_plan(
+                    formats.MxFp8.quantized(a), _bank1(b), bl,
+                    dtypes=(jnp.bfloat16,), epilogue=ep, dense=True)()).lower(x, w, mx_blocks),
+                 [("rime.gemm", want_acc)]),
+                ("scaled_grouped", jax.jit(lambda a, b, bl: gemm.scaled_plan(
+                    formats.MxFp8.quantized(a), _bank1(b), bl,
+                    dtypes=(jnp.bfloat16,), epilogue=ep, dense=False)()).lower(x, w, mx_blocks),
+                 [("rime.grouped_gmm", want_acc)]),
+                ("scaled_grad", jax.jit(lambda a, b, bl: gemm.gradient_plan(
+                    formats.MxFp8.quantized(a.astype(jnp.float32), transpose=True),
+                    formats.MxFp8.quantized(b.astype(jnp.float32), transpose=True),
+                    bl, gemm.MXFP8, jnp.float32, ep)()).lower(x, dy, mx_blocks),
+                 [("rime.grouped_tgmm", want_acc)]),
+                ("linear_ce", jax.jit(lambda a, b, t: linear_ce.fused_linear_ce(
+                    a, b, t, precision=linear_ce.BF16_HEAD, form=linear_ce.HeadForm())
+                ).lower(x, w, targets),
+                 [("rime.linear_ce", want_acc), ("rime.linear_ce_merge", want_acc)]),
+                ("overrides", jax.jit(lambda a, b: (
+                    composites.gemm(a, b, accurate=not want_acc, output_dtype=jnp.bfloat16),
+                    composites.splitk_gemv(a[:4], b, requested_splits=4, output_dtype=jnp.float32),
+                )).lower(x, w),
+                 [("rime.gemm", not want_acc), ("rime.splitk_gemv", False)]),
+            )
+
+    for forms, want_acc in (("fast", False), ("accurate", True)):
+        for label, low, expected in _lower_family(forms, want_acc):
+            assert _composite_accurate_flags(low) == expected, (
+                forms, label, _composite_accurate_flags(low))
+
