@@ -134,6 +134,27 @@ def test_a_kinds_key_data_seed_mesh_and_adapter_reach_what_it_trains(kind, tmp_p
     assert 0 < factors < sum(leaf.size for leaf in held)
 
 
+@pytest.mark.parametrize("kind", ["lm", "diffusion", "jepa"])
+def test_a_fresh_adapter_prepares_only_the_shapes_its_real_start_uses(kind, tmp_path):
+    from dew.config.trainer import SOURCE_SHAPES
+
+    run = KINDS[kind](tmp_path, drawn=False)
+    run = dataclasses.replace(run, trainer=dataclasses.replace(run.trainer, key=19, steps=1),
+                              lora=LoRA(rank=2, modules=ADAPTED[kind]))
+    token = SOURCE_SHAPES.set(True)
+    try:
+        with jax.transfer_guard_host_to_device("disallow_explicit"):
+            planned = run.prepare().objective
+    finally:
+        SOURCE_SHAPES.reset(token)
+    live = run.prepare().objective
+    held = planned.held_variables()
+    assert jax.tree.leaves(held) and all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(held))
+    jax.tree.map(lambda shape, value: np.testing.assert_equal(
+        (shape.shape, shape.dtype), (value.shape, value.dtype)), held, live.held_variables())
+    assert planned.drawn_shapes() == live.drawn_shapes()
+
+
 # ----------------------------------------------------------- options a saved task is built with (row 2285)
 
 CELLS = [pytest.param(settings, runs,

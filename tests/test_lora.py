@@ -450,9 +450,14 @@ def test_a_fresh_adapter_is_the_identity_and_matches_by_suffix(decoder, referenc
     """PEFT's target_modules: a suffix names every projection under it; B
     starts at zero so the adapted forward is the base forward; A is drawn
     on +-1/sqrt(fan_in). An unset alpha is PEFT's own default, twice the rank."""
-    adapter = LoRA(rank=3, modules=("q_proj", "layers.1.mlp.up_proj")).apply(
-        decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+    spec = LoRA(rank=3, modules=("q_proj", "layers.1.mlp.up_proj"))
+    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
     variables = adapter.variables
+    with jax.transfer_guard_host_to_device("disallow_explicit"):
+        declared = Pretrained.load(LLAMA, dtype="float32", weights=False).adapt(spec, key=0)
+    assert declared.adapter is not None and declared.adapter.targets == adapter.targets
+    jax.tree.map(lambda shape, value: np.testing.assert_equal(
+        shape, jax.ShapeDtypeStruct(value.shape, value.dtype)), declared.variables, variables)
     assert set(adapter.targets) == {("params", "layers_0", "self_attn", "q_proj"),
                                     ("params", "layers_1", "self_attn", "q_proj"),
                                     ("params", "layers_1", "mlp", "up_proj")}
