@@ -45,7 +45,15 @@ from .copies import read_narrow
 from .derivative_kinds import KernelGlue
 from .derivatives import Realization, Statement, bind, with_tangents_formed
 from .kernels import projections
-from .kernels.formats import PACKED_FORMATS, WORD_PACKED_FORMATS, Bf16Window, MxFp8Bank, NvFp4, TernaryWeights
+from .kernels.formats import (
+    PACKED_FORMATS,
+    WORD_PACKED_FORMATS,
+    Bf16Window,
+    CodedRows,
+    MxFp8Bank,
+    NvFp4,
+    TernaryWeights,
+)
 from .numerics import LowPrecision, refuse_recipe
 from .precision import accumulated, biased, exact_products, float32_dot_general
 from .sharding import abstract, contracted_alike, declared
@@ -83,28 +91,30 @@ def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):
         from .host_memory import fetched, on_host
 
         packed = module.get_variable(QUANTIZATION, name)
-        return fetched(packed) if isinstance(packed, PACKED_FORMATS) and on_host(packed) else packed
+        return fetched(packed) if on_host(packed) else packed
     return make()
 
 
-def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int, ...], dtype):
+def lookup_table(module: nn.Module, name: str, init: Callable, shape: tuple[int, ...], dtype
+                 ) -> jax.Array | CodedRows:
     """`module`'s lookup table `name` of `shape`, read as `packed_matrix` reads a matrix: a parameter its
     placement holds padded past its own rows (`dew.distributed.held_rows`, row 19475), its rows past them
     addressed by no id, read as it is held, which Flax's check of a parameter's shape against its draw would
     refuse; else the parameter `init` draws. The rows it holds are its own rounded up to the devices the
     rules in context split its vocabulary over on the mesh in context (`dew.mesh.vocabulary_held`), the
     shape its placement holds it in."""
-    def drawn():
-        if module.has_variable("params", name):
-            held = meta.unbox(module.get_variable("params", name))
-            if np.shape(held) != tuple(shape):
-                box = abstract(lambda: init(jax.random.key(0), shape, dtype))
-                names = tuple(box.names) if isinstance(box, nn.Partitioned) else ()
-                if np.shape(held) == vocabulary_held(tuple(shape), names):
-                    return held
-        return module.param(name, init, shape, dtype)
-
-    return packed_matrix(module, name, drawn)
+    # A lookup consumes selected rows. Keep both coded planes on their
+    # original devices or host until that reader has the indices.
+    if module.has_variable(QUANTIZATION, name):
+        return module.get_variable(QUANTIZATION, name)
+    if module.has_variable("params", name):
+        held = meta.unbox(module.get_variable("params", name))
+        if np.shape(held) != tuple(shape):
+            box = abstract(lambda: init(jax.random.key(0), shape, dtype))
+            names = tuple(box.names) if isinstance(box, nn.Partitioned) else ()
+            if np.shape(held) == vocabulary_held(tuple(shape), names):
+                return held
+    return module.param(name, init, shape, dtype)
 
 
 def packed_ternary(module: nn.Module, name: str = "kernel") -> bool:
