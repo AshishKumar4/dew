@@ -97,10 +97,10 @@ class Padding:
     """What each step last ran for, a few times of it."""
     spent: dict[Step, float] = dataclasses.field(default_factory=lambda: collections.defaultdict(float))
     """The seconds each smaller step would have saved at most of those that ran in its place."""
-    served: collections.deque[tuple[int, int]] = dataclasses.field(
-        default_factory=lambda: collections.deque(maxlen=64))
-    """Of the last requests that ended, the tokens of its prompt that steps read (`Row.read`) and the
-    iterations it drew at."""
+    served: dict[int, collections.deque[tuple[int, int, int]]] = dataclasses.field(default_factory=dict)
+    """The last roomful of requests to end: prompt tokens read, iterations drawn and the last iteration."""
+    iteration: int = 0
+    occupied: dict[int, int] = dataclasses.field(default_factory=dict)
     last: tuple[Step, float] | None = None
     """The step whose draws this process read last, and the most seconds it ran for as this process saw it."""
     ended: float = 0.0
@@ -161,23 +161,44 @@ class Padding:
             least[tokens] = min(past, least.get(tokens, past))
         return Reading(drawing, fed, tuple(sorted(least.items())))
 
-    def _coming(self, seated: int, groups: int) -> tuple[float, float]:
-        """The prompts that come to each of `groups` an iteration, and the tokens of one, where each of the
-        `seated` rows is followed as it ends by a request like the last that did (`served`)."""
-        if not self.served:
-            return 0.0, 0.0
-        tokens, drew = map(sum, zip(*self.served, strict=True))
-        return seated / groups * len(self.served) / drew, tokens / len(self.served)
+    def completed(self, iteration: int, slots: int, requests: Iterable[tuple[int, int, int, int]],
+                  occupied: dict[int, int]) -> None:
+        """Count iterations where all rows keep drawing as well as those where a request ends."""
+        self.iteration, self.occupied = iteration, occupied
+        for group, tokens, draws, end in requests:
+            if group not in self.served:
+                self.served[group] = collections.deque(maxlen=slots)
+            self.served[group].append((tokens, draws, end))
 
-    def lost_in_lanes(self, ends: Sequence[Sequence[int]], beside: int, width: int, iterations: int, *,
-                      groups: int) -> Callable[[int, int], float]:
+    def _coming(self) -> Callable[[int], float]:
+        """The most pieces arriving per iteration at any group with work waiting, by piece width.
+        A group cannot use another's lanes. Rows that finish first can be much shorter than the rest,
+        so bound their replacement rate by what actually finished, counting quiet iterations too."""
+        rates = []
+        for group, seated in self.occupied.items():
+            if not (done := self.served.get(group)):
+                continue
+            drew = sum(draws for _, draws, _ in done)
+            elapsed = self.iteration - done[0][2] + 1
+            rate = min(seated / drew, 1 / elapsed)
+            rates.append((rate, [read for read, _, _ in done]))
+
+        @functools.cache
+        def pieces(width: int) -> float:
+            return max((rate * sum(-(-read // width) for read in reads)
+                        for rate, reads in rates), default=0.0)
+
+        return pieces
+
+    def lost_in_lanes(self, ends: Sequence[Sequence[int]], beside: int, width: int, iterations: int
+                      ) -> Callable[[int, int], float]:
         """What prompts laid in lanes (`StepSizes.lane`) and the `beside` rows that draw lose (`_lost`) where
         a step reads a count of lanes a group, each of a width: called with both. `ends` counts the lanes of
         each group with any, of the server's `groups`, up to each of its prompts' last, the oldest first.
         Steps of that count read them, and one of the least power of two that holds what they leave."""
         reading, last = self.reading(width, iterations), [end for group in ends for end in group]
         past, drawing, waiting = functools.cache(reading.past), reading.drawing, max(last)
-        coming, each = self._coming(len(last) + beside, groups)
+        coming = self._coming()
 
         def lost(lanes: int, padded: int) -> float:
             whole = max(1, waiting // lanes)
@@ -185,14 +206,14 @@ class Padding:
             rest = past((1 << (left - 1).bit_length()) * padded) if left else 0.0
             steps = [(end - 1) // lanes for end in last]
             behind = sum(at * step if at < whole else (at - 1) * step + drawing + rest for at in steps)
-            share = 0.0 if 2 * lanes >= waiting else coming * each / (lanes * padded)
+            share = 0.0 if 2 * lanes >= waiting else coming(padded) / lanes
             return _lost(len(last), beside, step, behind + sum(steps) * drawing,
                          whole * (step - drawing) + rest, share)
 
         return lost
 
-    def lost_in_rows(self, left: Sequence[Sequence[int]], beside: int, width: int, iterations: int, *,
-                     groups: int) -> Callable[[int, int], float]:
+    def lost_in_rows(self, left: Sequence[Sequence[int]], beside: int, width: int, iterations: int
+                     ) -> Callable[[int, int], float]:
         """What prompts padded a row each and the `beside` rows that draw lose (`_lost`) where a step reads a
         count of rows a group, each padded to a width or cut to it, what is left of its prompt the next
         steps': called with both. `left` holds the tokens left of the prompts of each group with any, of the
@@ -204,7 +225,7 @@ class Padding:
         ends every one is alike, so it plays out those alone, however long the prompts are."""
         reading, prompts = self.reading(width, iterations), sum(map(len, left))
         past, drawing, most = functools.cache(reading.past), reading.drawing, max(map(sum, left))
-        coming, each = self._coming(prompts + beside, groups)
+        coming = self._coming()
 
         @functools.cache
         def pieces(padded: int) -> list[list[tuple[int, int]]]:
@@ -243,7 +264,7 @@ class Padding:
                 behind, before = behind + ending * (clock + at * drawing), at + 1
             assert opening is not None, "prompts that wait"
             first = past(rows * padded)
-            share = 0.0 if 2 * rows * padded >= most else coming * max(1.0, each / padded) / rows
+            share = 0.0 if 2 * rows * padded >= most else coming(padded) / rows
             return _lost(prompts, beside, drawing + first, behind - prompts * (drawing + opening),
                          spent + first - opening, share)
 
