@@ -380,28 +380,6 @@ def custom_calls(module: NativeModule, classify: Callable[[str], str | None]
             yield family, target, dtype, proto.backend_config
 
 
-def states(module: NativeModule | Module | bytes, name: str) -> bool:
-    """Whether an instruction of `module` holds the text `name` (a frontend attribute's), read off each one's
-    serialization and none decoded."""
-    native: Any = _native(module)
-    return any(name.encode() in instruction.as_serialized_proto()
-               for computation in native.computations() for instruction in computation.instructions())
-
-
-def parameters_written(module: NativeModule | Module | bytes) -> frozenset[int]:
-    """The entry parameters of `module` an output of its aliases or its caller donates, by their numbers."""
-    native: Any = _native(module)
-    aliased: Any = message_class("xla.HloInputOutputAliasProto").FromString(native.input_output_alias_proto())
-    donated: Any = message_class("xla.HloBufferDonorProto").FromString(native.buffer_donor_proto())
-    return frozenset(entry.parameter_number for entry in (*aliased.entries, *donated.entries))
-
-
-def entry_computation(module: NativeModule | Module | bytes) -> int:
-    """The id of `module`'s entry computation."""
-    native: Any = _native(module)
-    return native.entry_computation().unique_id
-
-
 def _native(module: NativeModule | Module | bytes) -> NativeModule:
     """`module` as XLA's bindings hold it: a read one's (`Module.native`), and a serialization (an
     `xla.HloModuleProto`'s bytes, as a record keeps it) read as XLA reads it

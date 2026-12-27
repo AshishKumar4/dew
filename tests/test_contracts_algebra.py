@@ -301,109 +301,34 @@ def test_a_launch_bound_to_its_twin_holds_every_order(realized):
                     plain_fn=launched)
 
 
-CALLED = ("traced", "differentiated forward", "differentiated reverse", "by name",
-          "by name past a default", "differentiated by name past a default",
-          "differentiated past its defaults")
+def test_custom_rules_keep_static_positions_and_defaults_under_jit():
+    """Bind a keyword past an omitted default and transpose the resulting rule."""
+    from dew.nn.derivative_kinds import Protected
+    from dew.nn.derivatives import declared_derivative, declared_tangent
 
+    def affine(gain, x, offset=3.0):
+        return gain * x + offset
 
-@pytest.mark.parametrize("called", CALLED)
-def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(called):
-    """A launch bound through the binder (`bind`: its custom rule, its marked span, each traced on fresh
-    tracers) reads the operand an engine states settled where its step is traced (`derivatives.settled`,
-    a server's weights) as settled within its launch, which reads it ahead of its wait, and the operand it
-    states nothing of as not: called plainly, differentiated forward (`jax.jvp`: the rule's tangent) or in
-    reverse (`jax.vjp`), and a declared reverse's (`declared_derivative`) called with its operands by name,
-    with a keyword past a default it omits, plainly and in reverse, or in reverse by place with its defaults
-    omitted; its span held by that pattern, a step
-    stating the other operand settled tracing it again."""
-    from dew.nn import derivative_kinds, derivatives
-    from dew.nn.derivatives import Realization, Statement, bind, declared_derivative
+    def forward(gain, x, offset=3.0):
+        return affine(gain, x, offset), ()
 
-    seen = []
+    def backward(gain, offset, saved, dy):
+        return (dy * gain,)
 
-    def launched(x, w):
-        seen.append((derivatives.is_settled(x), derivatives.is_settled(w)))
-        return x * w
+    def tangent(gain, offset, primals, tangents):
+        return affine(gain, primals[0], offset), tangents[0] * gain
 
-    product = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w),
-                   Realization(launched, launch=True))
-    def forward(x, w):
-        return launched(x, w), (x, w)
+    reverse = declared_derivative(Protected(), affine, forward, backward, nondiff_argnums=(2, 0))
+    direct = declared_tangent(Protected(), affine, tangent, nondiff_argnums=(2, 0))
 
-    def backward(saved, cotangent):
-        x, w = saved
-        return cotangent * w, cotangent * x
+    def evaluate(x):
+        primal, pull = jax.vjp(lambda v: reverse(x=v, gain=2.0), x)
+        output, change = jax.jvp(lambda v: direct(2.0, v, offset=5.0), (x,), (x,))
+        return primal, pull(x)[0], output, change
 
-    named = declared_derivative(derivative_kinds.Protected(), launched, forward, backward)
-
-    def offset(x, w, scale=1.0, bias=0.0):
-        return launched(x, w) * scale + bias
-
-    def offset_forward(x, w, scale=1.0, bias=0.0):
-        return offset(x, w, scale, bias), (x, w, scale)
-
-    def offset_backward(saved, cotangent):
-        x, w, scale = saved
-        return cotangent * w * scale, cotangent * x * scale, jnp.sum(cotangent * x * w), jnp.sum(cotangent)
-
-    defaulted = declared_derivative(derivative_kinds.Protected(), offset, offset_forward, offset_backward)
-    bias = jnp.float32(0.5)
-    calls = {"traced": lambda x, w: product(x, w),
-             "differentiated forward": lambda x, w: jax.jvp(product, (x, w), (x, w))[1],
-             "differentiated reverse": lambda x, w: jax.vjp(product, x, w)[1](x),
-             "by name": lambda x, w: named(x=x, w=w),
-             "by name past a default": lambda x, w: defaulted(x, w=w, bias=bias),
-             "differentiated by name past a default": lambda x, w: jax.vjp(
-                 lambda x, w: defaulted(x, w=w, bias=bias), x, w)[1](x),
-             "differentiated past its defaults": lambda x, w: jax.vjp(defaulted, x, w)[1](x)}
-    # Each case's own program (its operands' length), none taking another's held spans.
-    length = 4 + CALLED.index(called)
-    operands = (jnp.ones(length, jnp.float32), jnp.full(length, 2.0, jnp.float32))
-
-    def stepped(settled: int) -> set:
-        """What the launch saw of its operands where a step traced afresh states the one at `settled`."""
-        seen.clear()
-
-        def step(*values):
-            with derivatives.settled(values[settled]):
-                return calls[called](*values)
-
-        jax.jit(step).lower(*operands)
-        return set(seen)
-
-    assert (stepped(1), stepped(0)) == ({(False, True)}, {(True, False)})
-
-
-def test_a_declared_tangents_statics_named_out_of_order_read_their_own_settled_places():
-    """A declared tangent (`declared_tangent`) naming its static arguments out of order
-    (`nondiff_argnums=(2, 0)`), the first an array an engine states settled where its step is traced
-    (`derivatives.settled`) and the last None: differentiated forward (`jax.jvp`) and through its
-    registered tangent as JAX calls it (`.jvp`), its tangent reads each static at its own place, the array
-    as settled, both statics in their places' order."""
-    from dew.nn import derivative_kinds, derivatives
-    from dew.nn.derivatives import declared_tangent
-
-    seen = []
-
-    def primal(w, x, unused):
-        return w * x
-
-    def tangent(w, unused, primals, tangents):
-        seen.append((derivatives.is_settled(w), unused))
-        (x,), (dx,) = primals, tangents
-        return w * x, w * dx
-
-    rule = declared_tangent(derivative_kinds.Protected(), primal, tangent, nondiff_argnums=(2, 0))
-    w, x = jnp.full(4, 2.0, jnp.float32), jnp.ones(4, jnp.float32)
-
-    def step(w, x):
-        with derivatives.settled(w):
-            moved = jax.jvp(lambda x: rule(w, x, None), (x,), (x,))[1]
-            _, called = rule.jvp(w, None, (x,), (x,))
-        return moved + called
-
-    jax.jit(step).lower(w, x)
-    assert seen and set(seen) == {(True, None)}, seen
+    values = jnp.arange(4.0)
+    np.testing.assert_array_equal(jax.jit(evaluate)(values),
+                                  (values * 2 + 3, values * 2, values * 2 + 5, values * 2))
 
 
 PLACED = ("called in a block", "in none", "pulled back in a block",

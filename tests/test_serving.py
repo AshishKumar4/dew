@@ -1118,12 +1118,11 @@ def test_a_servers_programs_are_kept_by_their_admissions_trees():
     from dew.inference.serving_kernel import Dispatched
     from dew.nn.kernels.options import program
 
-    def weighed(weight, admission, settled=False):
-        del settled
+    def weighed(weight, admission):
         scale = 2 if "image_groups" in admission else 3
         return weight * scale + sum(jnp.sum(leaf) for leaf in jax.tree.leaves(admission))
 
-    dispatched = Dispatched(program(weighed, static_argnums=(2,)), varying=(1,))
+    dispatched = Dispatched(program(weighed), varying=(1,))
     tokens, weight = jnp.ones((2, 4), jnp.int32), jnp.float32(10)
     for name, scale in (("image_groups", 2), ("block_groups", 3)):
         for ids in (tokens, tokens.astype(jnp.int16), tokens + 1):

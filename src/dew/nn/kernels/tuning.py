@@ -631,7 +631,6 @@ class KernelOp(tokamax.Op):
     def _captured(self, config: Hashable, args: tuple, kwargs: dict, hooked: bool,
                   capture: Callable | None = None):
         """Name hooked kernels and certify the same program the launch executes."""
-        from dew.nn import derivatives
         from dew.nn.kernels import launch_names
 
         if capture is None and not hooked:
@@ -642,8 +641,7 @@ class KernelOp(tokamax.Op):
             args, kwargs = fill(xs)
             return self._fwd(*args, config=config, **kwargs)[0]
 
-        traced = derivatives.settled_through(call, arrays)
-        closed, shapes = jax.make_jaxpr(traced, return_shape=True)(*arrays)
+        closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
         closed = closed.replace(jaxpr=launch_names.kernels_renamed(closed.jaxpr))
         if capture is not None:
             capture(closed)
@@ -845,7 +843,6 @@ class KernelOp(tokamax.Op):
         their abstract values, each of its array's weak type and manual axis type in its call's map
         (`programs.manual_spec`), which a certification's map casts it to (`report.lowered_launch`);
         compiled, not interpreted, where the launch takes `interpret`."""
-        from dew.nn import derivatives
         from dew.nn.kernels import launch_names
 
         dynamic, fill = programs.holes((ba.args, ba.kwargs), traced_operand)
@@ -862,9 +859,7 @@ class KernelOp(tokamax.Op):
                 return self._captured(config, args, kwargs, hooks)
 
         typed = [jax.typeof(leaf) for leaf in dynamic]
-        # Lowered with its settled arrays settled again as the lowering's fresh tracers of them, as the call
-        # reads them (`derivatives.settled_through`).
-        return derivatives.settled_through(fn, dynamic), tuple(
+        return fn, tuple(
             programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh,
                                  weak_type=each.weak_type)
             for leaf, each in zip(dynamic, typed, strict=True))
