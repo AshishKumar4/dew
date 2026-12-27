@@ -145,6 +145,14 @@ def test_a_fresh_adapter_prepares_only_the_shapes_its_real_start_uses(kind, tmp_
     with scoped(SOURCE_SHAPES, value=True), jax.transfer_guard_host_to_device("disallow_explicit"):
         planned = run.prepare().objective
         shapes = planned.drawn_shapes()
+        if kind == "lm":
+            from dew.nn.kernels.options import collecting
+            from dew.objectives.base import Step
+
+            step = jax.eval_shape(lambda: Step(jax.numpy.int32(0), jax.random.key(19), None, training=False))
+            with collecting() as previews:
+                planned.preview_programs(shapes, {}, step, scored=False)
+            assert previews
     live = run.prepare().objective
     held = live.held_variables()
     assert held and planned.held_variables() == jax.tree.map(
