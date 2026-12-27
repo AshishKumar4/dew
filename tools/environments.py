@@ -3,7 +3,7 @@
 
     python tools/environments.py TREE [--lock cpu|cuda12|cuda13] [--cache DIR]
     python tools/environments.py --reference NAME [--python 3.12] [--cache DIR] -- INSTALL...
-    python tools/environments.py --evict BYTES [--cache DIR] [--also LOCK FOLDER]...
+    python tools/environments.py --evict BYTES [--cache DIR | --of LOCK FOLDER...]
 
 The first prints the Python of TREE's environment: TREE's `locks/<lock>.txt`
 installed by TREE's own tools/install_environment.sh at TREE's .python-version,
@@ -15,8 +15,9 @@ Python of a reference environment (torch's, an engine's): INSTALL, uv pip
 install's arguments, installed into CACHE/NAME-<digest of INSTALL, the lines
 of each file it reads (requirements, constraints, overrides, and the files they
 read) in place of its path> (`reference`). The third deletes CACHE's environments
-nothing uses, and more while less than BYTES are free on their disk (`evict`), with
-those kept elsewhere, each named by its lock file and its folder.
+that nothing uses, or, of those kept elsewhere, the ones named by their lock files
+and folders, and one more while less than BYTES are free on their disk (`evict`):
+run with the rights of whoever may write there, as it follows what it finds.
 
 The standard library alone, so it runs on a machine that holds no environment
 yet: tools/perf_gate.py builds each tree's with it, and so do GPU sessions.
@@ -125,27 +126,33 @@ def last_asked(lock: Path, folder: Path) -> float:
 
 def evict(environments: Iterable[tuple[Path, Path]], free: int = 0) -> None:
     """Of `environments`, each its lock file and its folder, those nothing asked for in `UNUSED_SECONDS` deleted,
-    and, while less than `free` bytes are free on their disk, the one least recently asked for, but none asked
-    for in `ASKED_SECONDS`."""
-    there = [each for each in environments if each[1].exists()]
-    for lock, folder in sorted(there, key=lambda each: last_asked(*each)):
-        short = shutil.disk_usage(folder.parent).free < free
-        drop_unused(lock, folder, ASKED_SECONDS if short else UNUSED_SECONDS)
+    and, where less than `free` bytes are then free on their disk, the one least recently asked for, but none
+    asked for in `ASKED_SECONDS`. One a call, so that whoever keeps several caches on a disk takes from each in
+    turn."""
+    there = sorted((each for each in environments if each[1].exists()), key=lambda each: last_asked(*each))
+    left = [each for each in there if not dropped(*each, UNUSED_SECONDS)]
+    if left and shutil.disk_usage(left[0][1].parent).free < free:
+        any(dropped(*each, ASKED_SECONDS) for each in left)
 
 
-def drop_unused(lock: Path, folder: Path, seconds: float) -> None:
-    """The environment `folder` deleted if nothing asked for it in `seconds`. One being built or run in is left,
-    its `lock` or its `.used` file held, as is one made read-only, which its owner removes itself."""
-    with contextlib.ExitStack() as held, contextlib.suppress(BlockingIOError):
+def dropped(lock: Path, folder: Path, seconds: float) -> bool:
+    """Whether the environment `folder` was deleted, as it is if nothing asked for it in `seconds`. One being built
+    or run in is left, its `lock` or its `.used` file held, as is one made read-only, which its owner removes."""
+    with contextlib.ExitStack() as held:
         for path in lock, folder.with_name(f"{folder.name}.used"):
             if path.exists():
-                fcntl.flock(held.enter_context(open(path)), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    fcntl.flock(held.enter_context(open(path)), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
         unused = time.time() - last_asked(lock, folder)
-        if unused > seconds and not sealed(folder):
-            # Its mark first: one half deleted as this is stopped is built again when asked for.
-            (folder / "complete").unlink(missing_ok=True)
-            shutil.rmtree(folder)
-            print(f"evicted {folder.name}, unused for {unused / 3600:.0f} h", file=sys.stderr)
+        if unused <= seconds or sealed(folder):
+            return False
+        # Its mark first: one half deleted as this is stopped is built again when asked for.
+        (folder / "complete").unlink(missing_ok=True)
+        shutil.rmtree(folder)
+        print(f"evicted {folder.name}, unused for {unused / 3600:.0f} h", file=sys.stderr)
+        return True
 
 
 def environment(tree: Path, lock: str, cache: Path = CACHE) -> Path:
@@ -222,9 +229,9 @@ def main() -> int:
                         help="a reference environment's name, its installation after --")
     parser.add_argument("--python", default="3.12", help="a reference environment's Python")
     parser.add_argument("--evict", type=int, default=None, metavar="BYTES",
-                        help="delete what nothing uses, and more until BYTES are free")
-    parser.add_argument("--also", type=Path, nargs=2, action="append", default=[], metavar=("LOCK", "FOLDER"),
-                        help="an environment outside the cache --evict may delete")
+                        help="delete what nothing uses, and one more while less than BYTES are free")
+    parser.add_argument("--of", type=Path, nargs="+", default=[], metavar="LOCK FOLDER",
+                        help="the environments --evict reads, in place of the cache's")
     parser.add_argument("--cache", type=Path, default=CACHE)
     args = parser.parse_args(argv[:cut])
     install = argv[cut + 1:] if args.reference is not None else []
@@ -233,7 +240,7 @@ def main() -> int:
     if [args.tree, args.reference, args.evict].count(None) != 2:
         parser.error("name a TREE, a --reference and its installation after --, or the bytes to --evict to")
     if args.evict is not None:
-        evict([*kept(args.cache), *map(tuple, args.also)], args.evict)
+        evict(zip(args.of[::2], args.of[1::2], strict=True) if args.of else kept(args.cache), args.evict)
     elif args.reference is not None:
         if not install:
             parser.error("a --reference needs its installation after --")
