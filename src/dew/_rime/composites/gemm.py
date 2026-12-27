@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -593,7 +592,9 @@ def _product_parts(target_sm: str, kind: str, m: int, n: int, k: int, dtype, out
         target_sm, m, n, k, kind=kind, dtype=_dtype_tag(dtype), output_dtype=output_dtype,
         gather_mode=gather_mode, groups=groups, persistent=kind != "splitk_gemv", allow_split_k=True,
         sm_count=sms, smem_per_block_optin=shared)
-    return cast(int, plan["splits"])
+    splits = plan["splits"]
+    assert isinstance(splits, int), plan
+    return splits
 
 
 def gemv_parts(target_sm: str, x, width: int, output_dtype: jnp.dtype) -> int:

@@ -13,7 +13,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -655,7 +655,8 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None):
         return APART
     if route.kernel == RIME.name:
         # The selector chose Rime's GEMMs only where its plan takes the call (the `rime` need).
-        admitted = cast(RimeLaunch, case.rime)
+        admitted = case.rime
+        assert isinstance(admitted, RimeLaunch), admitted
         return functools.partial(admitted.launch, *admitted.operands)
     return None
 

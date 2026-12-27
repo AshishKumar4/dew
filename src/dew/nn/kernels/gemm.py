@@ -41,7 +41,7 @@ import functools
 import types
 import weakref
 from collections.abc import Callable, Hashable, Sequence
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -157,13 +157,6 @@ def _widened(rows, *, dtype):
     return rows.astype(dtype)
 
 
-def _formed_alone(epilogue, out_dtypes, beside) -> bool:
-    """Whether a `gemm` asking for one output (no `out_dtypes`, nothing `beside`) runs as its tuple of one:
-    its epilogue states that output's form (`hooks.Formed`: `wide.Narrowed`'s narrowed product), which a
-    launch stores only as one of several outputs, its one output returned alone."""
-    return out_dtypes is None and not beside and stated_forms(epilogue) is not None
-
-
 def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | MxFp8Bank,
          group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
@@ -228,7 +221,10 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
-    several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)
+    # One output whose epilogue states its form (`hooks.Formed`) runs as its tuple of one, which a launch
+    # stores only as one of several outputs, and is returned alone.
+    formed_alone = out_dtypes is None and not beside and stated_forms(after) is not None
+    several = bool(formed_alone or out_dtypes or beside)
     residuals = after.residuals if isinstance(after, Residualized) else 0  # what a derivative alone reads
 
     def value(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -560,11 +556,8 @@ def _packed_takes(refused: tuple) -> bool:
 
 
 def _packed_sizes(sizes, gather, *, rows=None):
-    """A table over one matrix routes one group. Keep the table until its FP32 pullback.
-
-    A packed kernel also takes the size of an ungathered dense call. Build that operand
-    only after selection, when the launch needs it.
-    """
+    """A packed launch's group sizes: the call's, else one group of the rows it walks (its gather's or its
+    rows'), built after selection, where the launch needs it."""
     if sizes is not None:
         return sizes
     walked = rows if gather is None else gather
@@ -572,11 +565,8 @@ def _packed_sizes(sizes, gather, *, rows=None):
 
 
 def _packed_groups(matrix, group_sizes, layer) -> tuple:
-    """One read per distinct matrix, with the physical stride of a stacked layer.
-
-    A layer holding one shared expert becomes that bank's call at the sum of the routed
-    sizes. Keep the caller's original sizes outside the product for its per-group sides.
-    """
+    """`(matrix, sizes, layer)`: one read per distinct matrix at a stacked layer's stride, a layer of one
+    shared expert its bank's call at the routed sizes' sum; the caller's sizes stay for its groups' sides."""
     matrix.admitted()
     if group_sizes is None:
         return matrix if layer is None else matrix.layer(layer), None, None
@@ -696,7 +686,8 @@ def decoded_product(rows: jax.Array, matrix, group_sizes: jax.Array | None,
     decoded: decoded depth-major, every call past a decode's rows wrote its whole bank turned."""
     summed = gemm(rows, _decoded_for(matrix, rows), group_sizes, transpose_rhs=True, out_dtype=jnp.float32,
                   precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=interpret_on_cpu, gather=gather)
-    return cast(jax.Array, summed)
+    assert isinstance(summed, jax.Array), "an unpaired product has one output"
+    return summed
 
 
 def _interpreted(product: Callable, interpret_on_cpu: bool, *operands) -> jax.Array:
@@ -944,7 +935,8 @@ def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.A
                                 output_dtype=jnp.dtype(jnp.float32),
                                 gather_mode='gathered_rows' if tables else 'none',
                                 first=first, **reads)
-    return cast(jax.Array, made)
+    assert isinstance(made, jax.Array), "an unpaired product has one output"
+    return made
 
 
 NVFP4_READ = RimeRead(NVFP4_PACKING, _nvfp4_read)
@@ -990,8 +982,8 @@ def _weight_only(rows, stored, scales, sizes, gather, first) -> jax.Array:
         jax.lax.bitcast_convert_type(blocks, jnp.uint8), *tables,
         scale_mode="nvfp4_w" if packed else "mxfp8_w", output_dtype=jnp.dtype(jnp.float32),
         gather_mode="gathered_rows" if tables else "none", first=first)
-    result = cast(jax.Array, made)
-    return result * jnp.float32(1.0 / bits.NVFP4_OWED) if packed else result
+    assert isinstance(made, jax.Array), "an unpaired product has one output"
+    return made * jnp.float32(1.0 / bits.NVFP4_OWED) if packed else made
 
 
 @functools.cache
@@ -1068,7 +1060,8 @@ class PackedCase:
         # A forced ordinary XLA product or a named launch that cannot run has no Rime price.
         if not gemm_route.rime_route(case):
             return PACKED.name
-        ordinary = cast(grouped.RimeLaunch, case.rime)
+        ordinary = case.rime
+        assert isinstance(ordinary, grouped.RimeLaunch), ordinary
         if ordinary.quote.seconds is not None:
             decode = _decode_seconds(case.target, groups, words, scales, self.depth)
             if packed.seconds is None or ordinary.quote.seconds + decode < packed.seconds:
@@ -1347,13 +1340,7 @@ def _rime_scaled(route: generation.Route) -> bool:
     return route.kernel in (STEP_SCALED.name, STEP_SCALED_SUMS.name)
 
 
-def _no_sides(sides: tuple) -> tuple:
-    """The sides a launch with no epilogue program reads: none."""
-    del sides
-    return ()
-
-
-NO_PROGRAM: tuple[None, Callable[[tuple], tuple]] = (None, _no_sides)
+NO_PROGRAM: tuple[None, Callable[[tuple], tuple]] = (None, lambda sides: ())
 """A scaled launch's epilogue program and its sides' reads (`_scaled_program`'s) where it stores its fp32
 sums: none."""
 
@@ -1893,16 +1880,6 @@ def _local_rime_row_programs(split, lhs, rhs, group_sizes, prologue, prologue_ar
     return grouped_matmul.row_programs(case, lhs.shape[0])
 
 
-def _row_split_out_specs(split: jax.sharding.PartitionSpec, epilogue, dtypes, several: bool):
-    """Output shard specs for `device_rows` when any quantized epilogue stores transposed rows."""
-    forms = quantized.forms_of(stated_forms(epilogue), dtypes)
-    if not (forms and any(form is not None and form.transposed for form in forms)):
-        return None
-    transposed = jax.sharding.PartitionSpec(None, split[0] if len(split) else None)
-    specs = tuple(transposed if form is not None and form.transposed else split for form in forms)
-    return specs if several else specs[0]
-
-
 @combined.through
 def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
           epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret_on_cpu: bool,
@@ -1971,7 +1948,13 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         if programs is None:
             return None
         count = len(prologue_arrays)
-        out_specs = _row_split_out_specs(split, epilogue, dtypes, several)
+        # A quantized epilogue storing transposed rows splits those outputs along their second axis.
+        forms = quantized.forms_of(stated_forms(epilogue), dtypes)
+        out_specs = None
+        if forms and any(form is not None and form.transposed for form in forms):
+            transposed = jax.sharding.PartitionSpec(None, split[0] if len(split) else None)
+            specs = tuple(transposed if form is not None and form.transposed else split for form in forms)
+            out_specs = specs if several else specs[0]
 
         def local(lhs, rhs, sizes, *rest):
             return _gemm(lhs, rhs, sizes, prologue, rest[:count], prologue_axes, epilogue,
