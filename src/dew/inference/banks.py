@@ -236,9 +236,11 @@ class CheckpointBanks(LayerBanks):
         from dew.nn.sharding import boxed
         from dew.quantization import bank_axes, for_products
 
-        with self._reader() as checkpoints, boxed(bank_axes(checkpoints.boxed_axes(self.step), self.shapes())):
-            values = _stored(self, model, mesh, layout, functools.partial(self._restored, checkpoints),
-                             functools.partial(self._bank, checkpoints))
+        with self._reader() as checkpoints:
+            axes = bank_axes(checkpoints.boxed_axes(self.step), self.shapes())
+            with boxed(axes):
+                values = _stored(self, model, mesh, layout, functools.partial(self._restored, checkpoints),
+                                 functools.partial(self._bank, checkpoints))
         return for_products(model, values)
 
     def _reader(self) -> Checkpoints:

@@ -381,7 +381,9 @@ def _packed_run(source: Path, directory: Path, steps: int):
             assert any(isinstance(bank, NvFp4) for bank in leaves)
             for bank in leaves:
                 if isinstance(bank, NvFp4):
-                    assert bank.words.addressable_shards[0].data.shape[-3] * 2 == bank.words.shape[-3]
+                    words = bank.words
+                    assert isinstance(words, jax.Array)
+                    assert words.addressable_shards[0].data.shape[-3] * 2 == words.shape[-3]
         wide = Pretrained.from_saved(resumed.run, dtype="float32", ema=False)
         jax.tree.map(np.testing.assert_array_equal, wide.variables, decoded_packed(host))
     objective = LMObjective(model, seq_len=8, ema_decay=None, variables=variables)

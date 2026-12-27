@@ -91,7 +91,7 @@ def quantization_records(collection):
             return record_of(matrix, node["form"])
         return {key: visit(child) for key, child in node.items()}
 
-    return visit(collection)
+    return {name: visit(node) for name, node in collection.items()}
 
 
 def typed_variables(variables, custom: Mapping):
@@ -137,8 +137,8 @@ def typed_variables(variables, custom: Mapping):
             dense_path = tuple(f"layers_{run.start}" if (run := group_layers(name)) else name
                                for name in names if name != "stages")
             dense = at_path(declared_depths(), dense_path)
-            if dense is not None and dense.shape[-2] != node.words.shape[-1] * 8:
-                static = {"depth": dense.shape[-2]}
+            if dense is not None and np.shape(dense)[-2] != kind(**leaves).shape[-2]:
+                static = {"depth": np.shape(dense)[-2]}
         bank = kind(**leaves, **(static or {}))
         return restored(bank, node) if isinstance(node.form, jax.Array | np.ndarray) else bank
 

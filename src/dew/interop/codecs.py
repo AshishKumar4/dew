@@ -650,7 +650,7 @@ def _mxfp4_as_packed(tensors: Mapping[str, Stored], name: str) -> PackedWeight |
         held = scales.read() if isinstance(scales, unread.Ranged) else scales
         if not unread.valued(held):
             return PackedWeight(shape, shaped, rows, unread_scales=True)
-        powers = _bytes(held, _E8M0_DTYPES).astype(np.int32) - 127
+        powers = np.asarray(_bytes(held, _E8M0_DTYPES), dtype=np.int32) - 127
         low, high = E4M3_POWERS
         if not ((np.ptp(powers, axis=(1, 2)) <= high - low).all()
                 and (powers >= high - 126).all() and (powers < 128).all()):

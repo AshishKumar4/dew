@@ -619,7 +619,8 @@ class SavedRun:
         """The run's variables in a form the chosen model can multiply without rounding its inputs."""
         from dew.quantization import for_products
 
-        variables = self.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype, on_host=on_host)
+        variables = self.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=param_dtype,
+                                   on_host=on_host)
         return for_products(model, variables, param_dtype)
 
     def _placed_rows(self, checkpoints: Checkpoints, mesh: Mesh | None, layout: Layout | None
