@@ -329,8 +329,8 @@ def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions
 
 @attending("reference")
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("native", [True, False], ids=["native", "hf"])
-def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, native):
+@pytest.mark.parametrize("layout", ["native", "hf", "ternary"])
+def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, layout):
     """A native release keeps the codes and projection depths. A Hugging Face
     release writes the embedding its decoder reads, including a tied head.
     """
@@ -343,13 +343,19 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, native
     from dew.quantization import QUANTIZATION, coded_tables
     from dew.state import TrainState
 
-    if native:
+    if layout != "hf":
         from dew.nn.kernels.formats import Bf16Window, TernaryWeights
 
-        model = CausalTransformer(emb_features=256, num_layers=1, num_heads=2, vocab_size=96,
-                                  max_seq_len=16, mlp_features=32, mlp="swiglu", attention_bias=False,
-                                  dtype="bfloat16", parallel_residual=True, shared_parallel_norm=True,
-                                  head_bias=True, position_embedding="learned")
+        if layout == "native":
+            model = CausalTransformer(emb_features=256, num_layers=1, num_heads=2, vocab_size=96,
+                                      max_seq_len=16, mlp_features=32, mlp="swiglu", attention_bias=False,
+                                      dtype="bfloat16", parallel_residual=True, shared_parallel_norm=True,
+                                      head_bias=True, position_embedding="learned")
+        else:
+            # This decoder's fields alone fit Qwen3. A ternary projection
+            # changes how it reads tokens, not just its kernel values.
+            decoder = Pretrained.load(CODECS.parent / "hf/qwen3-tiny", dtype="bfloat16")
+            model = decoder.model.clone(emb_features=256, head_dim=64)
         variables = initialized(model, jax.random.key(0))
         layer = variables["params"]["layers_0"]
         down = NvFp4.quantized(layer["mlp"].pop("down_proj")["kernel"])
@@ -373,18 +379,18 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, native
     assert main(["export", str(source), str(export)]) == 0
 
     released = Pretrained.load(export, dtype=model.dtype)
-    if native:
+    if layout != "hf":
         shapes = Pretrained.load(export, dtype=model.dtype, weights=False)
         assert jax.tree.structure(shapes.variables) == jax.tree.structure(coded)
         jax.tree.map(np.testing.assert_array_equal, released.variables, coded)
         from dew.distributed.placement import Layout, MeshSpec
         from dew.inference.models import ReleasedRun
 
-        mesh, layout = MeshSpec(tensor=2), Layout(min_shard=1)
-        placed = Pretrained.load(export, dtype=model.dtype, mesh=mesh, layout=layout)
+        mesh, placement = MeshSpec(tensor=2), Layout(min_shard=1)
+        placed = Pretrained.load(export, dtype=model.dtype, mesh=mesh, layout=placement)
         saved = ReleasedRun.of(export)
         host = saved.variables(ema=None, on_host=True)
-        deferred = saved.placement(mesh=mesh, layout=layout).place(host)
+        deferred = saved.placement(mesh=mesh, layout=placement).place(host)
         for tree in (placed.variables, deferred):
             planes = tree[QUANTIZATION]
             for plane in jax.tree.leaves((planes["embed_tokens"], planes["layers_0"]["self_attn"])):
@@ -394,6 +400,30 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, native
         np.testing.assert_array_equal(read_weights(export)["model.embed_tokens.weight"], table.decoded())
     ids = jnp.asarray([[2, 7, 4, 3, 2]], jnp.int32)
     np.testing.assert_array_equal(released.model.apply(released.variables, ids), model.apply(coded, ids))
+    if layout == "ternary":
+        from dew.interop.decoder_parts import ExportRefused
+        from dew.interop.pretrained import PretrainedDecoder
+
+        bundle = PretrainedDecoder.from_model(model, variables)
+        with pytest.raises(ExportRefused):
+            bundle.export()
+
+
+def test_an_untied_mxfp8_head_exposes_the_vocabulary_rows_its_planes_encode():
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.fake_quant import mxfp8_on_host
+    from dew.nn.kernels.formats import MxFp8Bank
+    from dew.quantization import QUANTIZATION
+
+    model = CausalTransformer(emb_features=64, num_heads=2, num_layers=1, vocab_size=96,
+                              max_seq_len=8, tie_embeddings=False, dtype="bfloat16")
+    matrix = MxFp8Bank.of(jax.random.normal(jax.random.key(0), (64, 96)))
+    rows = mxfp8_on_host(np.asarray(matrix.codes), np.asarray(matrix.scales))
+    pinned = matrix.codes.sharding.with_memory_kind("pinned_host")
+    read = jax.jit(lambda bank: model.apply({QUANTIZATION: {"lm_head": {"kernel": bank}}},
+                                           method=model.vocabulary_rows))
+    for bank in (matrix, jax.device_put(matrix, pinned)):
+        np.testing.assert_array_equal(read(bank), rows)
 
 
 def _decoded_truth(model, dense):
