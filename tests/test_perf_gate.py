@@ -32,8 +32,8 @@ version = "0"
 
 
 def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(gate, tmp_path):
-    """Check each installed wheel and its source tree, including a shared environment. A new environment takes the
-    place of those nothing asked for in two days, and of no other."""
+    """Check each installed wheel and its source tree, including a shared environment. A new environment takes
+    the place of those nothing asked for in two days, and of no other."""
     trees = {}
     for name, version in (("main", "1.0"), ("head", "2.0"), ("next", "3.0")):
         tree = trees[name] = tmp_path / name

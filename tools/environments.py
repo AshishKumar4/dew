@@ -20,6 +20,7 @@ yet: tools/perf_gate.py builds each tree's with it, and so do GPU sessions.
 """
 
 import argparse
+import contextlib
 import fcntl
 import functools
 import hashlib
@@ -92,11 +93,8 @@ UNUSED_SECONDS = 2 * 24 * 3600
 def drop_unused(lock: Path) -> None:
     """The environment beside `lock` deleted if nothing asked for it in `UNUSED_SECONDS`: each ask opens the
     lock for writing, which dates it (`built`). One being built is left, its lock held."""
-    with open(lock) as held:
-        try:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
+    with open(lock) as held, contextlib.suppress(BlockingIOError):
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if os.fstat(held.fileno()).st_mtime < time.time() - UNUSED_SECONDS:
             unused = lock.with_suffix("")
             # Its mark first: one half deleted as this is stopped is built again when asked for.
