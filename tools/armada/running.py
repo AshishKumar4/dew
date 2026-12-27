@@ -723,11 +723,18 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
         opens.append(last[4])
         writes |= last[5]
         captures.append(last[6])
-        import_skips.update((ci.read_json(collection) or {}).get("import_skips", {}))
+        provenance = (ci.read_json(collection) or {}).get("import_skips")
         if not recycles:
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
             first_elig = (ci.read_json(elig_file) or {}).get("by_file", {})
         done, _ = ci.reported_cases(report)
+        if isinstance(provenance, dict):
+            import_skips.update(provenance)
+        else:
+            for case in done:
+                if case.find("skipped") is not None:
+                    node = ci.grading.node_of(case) if case.get("classname") else ci.grading.file_of(case)
+                    import_skips[node] = f"{node} skipped without a collection record"
         stopped = recycled.read_text() if recycled.is_file() else None
         if (expired or stopped is None or returncode != ci.INTERRUPTED
                 or stopped not in {ci.grading.node_of(case) for case in done}):

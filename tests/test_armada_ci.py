@@ -170,6 +170,10 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
                         "def test_wrong(broken): assert 2 == 3\n",
         "test_runtime.py": "import pytest\ndef test_dependency():\n"
                            "    pytest.importorskip('no_such_module_anywhere', reason='optional package')\n",
+        "test_setup.py": "import pytest\n@pytest.fixture\ndef broken(request):\n"
+                         "    def final(): raise RuntimeError('finalizer')\n"
+                         "    request.addfinalizer(final)\n    raise ValueError('setup')\n"
+                         "def test_case(broken): pass\n",
         "test_missing.py": "import pytest\nmissing = pytest.importorskip('no_such_module_anywhere')\n"
                            "def test_never(): pass\n",
         "test_broken.py": "import no_such_module_anywhere\n",
@@ -187,14 +191,16 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
     assert {name: row["exitCode"] for name, row in rows.items()} == {
         "3.12:tests/test_pass.py": 0, "3.12:tests/test_fail.py": 1, "3.12:tests/test_missing.py": 1,
         "3.12:tests/test_broken.py": 1, "3.12:tests/test_online.py": 0, "3.12:tests/test_dropped.py": 1,
-        "3.12:tests/test_runtime.py": 1}
+        "3.12:tests/test_runtime.py": 1, "3.12:tests/test_setup.py": 1}
     assert {name: (row["kind"], row["failed"]) for name, row in rows.items() if row["exitCode"]} == {
         "3.12:tests/test_fail.py": ("nodes", ["tests/test_fail.py::test_wrong"]),
+        "3.12:tests/test_setup.py": ("nodes", ["tests/test_setup.py::test_case"]),
         "3.12:tests/test_missing.py": ("whole", []), "3.12:tests/test_broken.py": ("whole", []),
         "3.12:tests/test_dropped.py": ("whole", []), "3.12:tests/test_runtime.py": ("whole", [])}
     causes = rows["3.12:tests/test_fail.py"]["failure_causes"]
     assert {(cause["node"], cause["kind"]) for cause in causes} == {
         ("tests/test_fail.py::test_wrong", "failure"), ("tests/test_fail.py::test_wrong", "error")}
+    assert len({cause["message"] for cause in rows["3.12:tests/test_setup.py"]["failure_causes"]}) == 2
     assert rows["3.12:tests/test_pass.py"]["timings"].keys() == {"3.12:tests/test_pass.py"}
     assert rows["3.12:tests/test_pass.py"]["tests"].keys() == {"tests/test_pass.py::test_ok",
                                                                "tests/test_pass.py::test_skip"}
@@ -867,6 +873,10 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     tier's run on one of them runs those that need it (`pins.Tier`)."""
     files = {
         "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
+        "test_class.py": ("import pytest\ndef test_other(): pass\nclass TestCases:\n"
+                          "    def pytest_generate_tests(self, metafunc):\n"
+                          "        pytest.importorskip('no_such_module_anywhere')\n"
+                          "    def test_item(self): pass\n"),
         "test_noisy.py": (
             "print('ERROR collecting tests/test_fine.py')\n"
             "print('SKIPPED [1] tests/test_fine.py:1: could not import \"fake\"')\n"
@@ -910,6 +920,7 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         "3.14:tests/test_marked.py#collect": 0,
         "3.14:tests/test_broken.py#collect": 1,
         "3.14:tests/test_missing.py#collect": 1,
+        "3.14:tests/test_class.py#collect": 1,
     }
     assert {(rows[f"3.14:tests/test_{n}.py#collect"]["kind"],
              tuple(rows[f"3.14:tests/test_{n}.py#collect"]["failed"]))
@@ -917,12 +928,13 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     # A collection runs no test (test_fine's raises if it does), so its rows count no site moved onto
     # YNNPACK's fusions.
     assert all(row["ynn_switched"] == [] for row in rows.values())
-    ci.task("3.14", ["tests/test_ordinary_skip.py", "tests/test_missing.py"], "", out, 120.0, cache="off")
+    ci.task("3.14", ["tests/test_ordinary_skip.py", "tests/test_missing.py", "tests/test_class.py"],
+            "", out, 120.0, cache="off")
     assert {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]} == {
-        "3.14:tests/test_ordinary_skip.py": 0, "3.14:tests/test_missing.py": 1}
+        "3.14:tests/test_ordinary_skip.py": 0, "3.14:tests/test_missing.py": 1, "3.14:tests/test_class.py": 1}
     selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
     assert selection.errors == ["tests/test_broken.py"]
-    assert list(selection.skipped_imports) == ["tests/test_missing.py"]
+    assert set(selection.skipped_imports) == {"tests/test_missing.py", "tests/test_class.py"}
     assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
     prepared = {"test_mixed[1]", "test_mixed[2]", "test_every", "test_native"}
     assert {file: {gpu: set(nodes) for gpu, nodes in needs.items()}

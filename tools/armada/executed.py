@@ -75,18 +75,19 @@ def pytest_runtest_protocol(item, nextitem):
 @pytest.hookimpl(wrapper=True)
 def pytest_make_collect_report(collector):
     """A test module's own code runs as it is collected, its marks' conditions among it."""
-    if not isinstance(collector, pytest.Module):
-        return (yield)
-    lifetime.readers.append(collector.nodeid)
-    # Each module body sees every reader it calls, however many bodies called it before.
-    sys.monitoring.restart_events()
+    module = isinstance(collector, pytest.Module)
+    if module:
+        lifetime.readers.append(collector.nodeid)
+        # Each module body sees every reader it calls, however many bodies called it before.
+        sys.monitoring.restart_events()
     try:
         report = yield
         if report.skipped and (reason := grading.import_skip(report.call)):
             import_skips[report.nodeid] = reason
         return report
     finally:
-        lifetime.readers.pop()
+        if module:
+            lifetime.readers.pop()
 
 
 def pytest_runtest_makereport(item, call):

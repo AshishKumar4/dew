@@ -112,8 +112,7 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     and ended with no report is a red of its file whole, the file it `reached` last and its exit, a signal's
     named, kept for whoever it routes to (a write the runner could not make filed 43 GPU
     tier parts' files as reds)."""
-    failed = [(case, kind, node) for case in own for kind in ("failure", "error")
-              if (node := case.find(kind)) is not None]
+    failed = [(case, node.tag, node) for case in own for node in case if node.tag in ("failure", "error")]
     red = [f"{kind.upper()} {case.get('classname')}::{case.get('name')}: {node.get('message')}"
            for case, kind, node in failed]
     skipped = list(import_skips)
