@@ -394,18 +394,18 @@ def _scheduled(node) -> TypeGuard[RateState | ProgressState]:
     return isinstance(node, RateState | ProgressState)
 
 
-def schedule_states(optimizer: optax.GradientTransformation, params) -> optax.OptState:
-    """`optimizer.init(params)` as its shapes, but for its schedules' states (`RateState`,
+def schedule_states(init: Callable, params) -> optax.OptState:
+    """`init(params)` as its shapes, but for its schedules' states (`RateState`,
     `ProgressState`), which are computed: the form `reclocked` gives a supplied state, its step horizons
     the optimizer's own values. One program computes them alone; the moments it would hold it never
     makes."""
     from dew.nn.kernels.options import owned_program
 
     def states(params) -> list:
-        return [node for node in jax.tree.leaves(optimizer.init(params), is_leaf=_scheduled)
+        return [node for node in jax.tree.leaves(init(params), is_leaf=_scheduled)
                 if _scheduled(node)]
 
-    shapes = jax.eval_shape(optimizer.init, params)
+    shapes = jax.eval_shape(init, params)
     if not any(_scheduled(node) for node in jax.tree.leaves(shapes, is_leaf=_scheduled)):
         return shapes
     held = iter(owned_program(states)(params))

@@ -24,6 +24,7 @@ tools/benchmark_host_offload.py.
 
 import dataclasses
 import functools
+import json
 from pathlib import Path
 
 import jax
@@ -813,7 +814,7 @@ def test_a_host_table_its_devices_do_not_divide_is_held_split_and_restored_onto_
 
 @pytest.mark.mesh(devices=5)
 def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_elsewhere(tmp_path):
-    from flax.traverse_util import flatten_dict
+    from flax.traverse_util import flatten_dict, unflatten_dict
 
     objective, layout, table = frozen_engram_run()
     checkpoints = Checkpoints(str(tmp_path / "frozen"))
@@ -823,6 +824,20 @@ def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_e
     restored, _ = checkpoints.restore(second, 6)
     held_split(restored.variables, table, 170, np.asarray(flatten_dict(first.variables)[table]))
     assert identical(restored.variables, second.variables)
+    # The same step as written before physical extents were recorded.
+    path = tmp_path / "frozen" / "6" / "_CHECKPOINT_METADATA"
+    record = json.loads(path.read_text())
+    for entry in record["custom_metadata"]["held"]:
+        del entry["held"]
+    path.write_text(json.dumps(record))
+    legacy = Checkpoints(str(tmp_path / "frozen"))
+    assert identical(legacy.restore(second, 6)[0].variables, second.variables)
+    leaves = flatten_dict(second.variables)
+    active = leaves[table]
+    assert isinstance(active, jax.Array)
+    leaves[table] = jax.ShapeDtypeStruct((175, *active.shape[1:]), active.dtype, sharding=active.sharding)
+    with pytest.raises(ValueError):
+        legacy.restore(dataclasses.replace(second, variables=unflatten_dict(leaves)), 6)
 
 
 def test_a_prefix_stores_name_of_a_host_table_is_that_of_its_own_rows_however_many_devices_pad_it():
@@ -1120,9 +1135,40 @@ def test_a_vocabulary_keeps_its_logical_optimizer_axes_and_declared_extent(tmp_p
         np.testing.assert_array_equal(gradient, expected)
     elif vocab == 127:
         assert [x.shape for x in slots if x.size > 1] == [(128, 130)]
+    if vocab % 4:
+        _factored_donor(model, state, vocab)
     larger = jax.ShapeDtypeStruct((vocab + 4, width), table.dtype, sharding=table.sharding)
     with pytest.raises(ValueError):
         checkpoints.restore({"variables": {"params": {"embed_tokens": {"embedding": larger}}}})
+
+
+def _factored_donor(model, donor, vocab):
+    """The receiver's factor axes depend on logical rows even when only the donor pads them."""
+    from dew.objectives.lm import LMObjective
+
+    objective = LMObjective(model, 7, variables=donor.variables, ema_decay=None)
+    mesh = MeshSpec(fsdp=4).build(jax.devices()[:4])
+    optimizer = optax.adafactor(1e-3)
+    trainer = Trainer(objective, optimizer, mesh=mesh, key=1,
+                      advanced=TrainerAdvanced(layout=DEVICE))
+    fresh = trainer.initial_state()
+    trainer.validate()
+    for state in (fresh, trainer.place()[0]):
+        slots = table_copies(state.opt_state, ("params", "embed_tokens", "embedding"))
+        assert sorted(x.shape for x in slots if x.size > 1) == (
+            [(129,), (130,)] if vocab == 129 else [(127, 130)])
+    actual = fit_three_steps(objective, DEVICE, devices=4, optimizer=optimizer,
+                             state=fresh, steps=1)
+    assert int(actual.updates) == 1
+    if vocab == 129:
+        def tables(params):
+            return jax.tree.map(lambda x: x.shape == (vocab, 130), params)
+
+        masked = optax.masked(optax.adam(1e-3), tables)
+        state = Trainer(objective, masked, mesh=mesh, key=2).initial_state()
+        moved = fit_three_steps(objective, DEVICE, devices=4, optimizer=masked, state=state, steps=1)
+        slots = table_copies(moved.opt_state, ("params", "embed_tokens", "embedding"))
+        assert len(slots) == 2 and all(x.shape == (vocab, 130) for x in slots)
 
 
 HOST_TABLE_SEEDS: dict[tuple[str, int], int] = {("adamw", 1): 32, ("muon", 1): 128, ("adamw", 2): 8}

@@ -94,7 +94,7 @@ class HeldRows:
     """Each vocabulary's full path, including its collection, its axis, logical rows and placed rows.
     A placement can need no padding itself and still receive an array or reuse a frozen store that does."""
 
-    entries: tuple[tuple[Names, int, int, int], ...] = ()
+    entries: tuple[tuple[Names, int, int, int | None], ...] = ()
     prefix: Names = ()
     """The path to a collection being read or written separately from its state."""
     ranks: tuple[int, ...] = ()
@@ -169,7 +169,7 @@ class HeldRows:
         for entry in record or ():
             roots = (entry["collection"],) if "collection" in entry else ("params", FROZEN)
             rows = int(entry["rows"])
-            held = int(entry.get("held", rows))
+            held = int(entry["held"]) if "held" in entry else None
             for root in roots:
                 entries.append(((root, *entry["path"]), int(entry["axis"]), rows, held))
                 ranks.append(int(entry.get("rank", 0)))
@@ -179,7 +179,7 @@ class HeldRows:
         """Each table's path, axis and own rows, as a checkpoint's step records them: what a read onto any
         count of devices compares the table by and holds of it."""
         return [{"collection": names[0], "path": list(names[1:]), "axis": axis, "rows": rows,
-                 "rank": self.ranks[i] if self.ranks else 0, "held": held}
+                 "rank": self.ranks[i] if self.ranks else 0, **({} if held is None else {"held": held})}
                 for i, (names, axis, rows, held) in enumerate(self.entries)]
 
     @contextlib.contextmanager
@@ -209,7 +209,7 @@ class HeldRows:
         return dataclasses.replace(self, prefix=self.prefix + path,
                                    source=None if self.source is None else self.source.under(path))
 
-    def axes(self, names: Names, rank: int) -> Iterator[tuple[int, int, int]]:
+    def axes(self, names: Names, rank: int) -> Iterator[tuple[int, int, int | None]]:
         """The axis, own rows and held rows of each entry the leaf at `names` (of `rank` dimensions) holds."""
         names = self.prefix + names
         grouped = names[:1] == ("inner",)
@@ -247,12 +247,25 @@ class HeldRows:
         """Whether the optimizer needs a logical view of any trained leaf."""
         return any(names[0] == "params" and rows != held for names, _, rows, held in self.entries)
 
-    def held_shape(self, names: Names, shape: Sequence[int]) -> tuple[int, ...]:
+    def held_shape(self, names: Names, shape: Sequence[int], *, template=None) -> tuple[int, ...]:
         """`shape`, of the leaf at `names`, with each table axis holding its own rows or more (another
-        placement's padding) at its held rows."""
+        placement's padding) at its held rows. An earlier step recorded only its logical extent. A shared
+        frozen store can predate its placement, so recover the padding from the template's table shards."""
+        from dew.mesh import vocabulary_held
+        from dew.nn.host_memory import on_host
+
         held = list(shape)
         for axis, rows, kept in self.axes(names, len(shape)):
-            held[axis] = kept if held[axis] >= rows else held[axis]
+            if kept is None:
+                sharding = getattr(template, "sharding", None)
+                if isinstance(sharding, NamedSharding) and on_host(template):
+                    split = spec_partitions(sharding.spec, len(shape))[axis]
+                    kept, = vocabulary_held((rows,), ("vocab",), rules=(("vocab", split),),
+                                            mesh=sharding.mesh)
+                else:
+                    kept = rows
+            if held[axis] >= rows:
+                held[axis] = kept
         return tuple(held)
 
     def own_size(self, tree) -> int:

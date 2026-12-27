@@ -1126,6 +1126,28 @@ def test_a_host_step_under_autopgle_runs_its_programs_guided_by_a_trials_profile
     assert stepped and profiled.isdisjoint(id(each) for each in stepped), (len(stepped), len(ran))
 
 
+def test_validating_before_first_use_preserves_the_training_pool(tmp_path):
+    from test_imports import with_cuda_plugin
+
+    from dew._devices import DEW_SHARE
+
+    probe = """
+import json, jax, optax
+from dew._devices import cuda_pool
+from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.objectives.lm import LMObjective
+from dew.training import Trainer
+model = CausalTransformer(vocab_size=8, emb_features=16, num_layers=1, num_heads=2,
+                          mlp_features=32, max_seq_len=16)
+trainer = Trainer(LMObjective(model, 7), optax.sgd(0.01), key=1)
+with jax.transfer_guard("disallow_explicit"):
+    trainer.validate()
+print(json.dumps([cuda_pool()]))
+"""
+    (pool,) = with_cuda_plugin(tmp_path, probe)
+    assert pool["share"] == DEW_SHARE
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_streamed_step_on_gpus_is_priced_over_the_hosts_cpu_companion():
     """The streamed step of a bf16 decoder on GPUs (one compile-only H100) is admitted over this host's CPUs
