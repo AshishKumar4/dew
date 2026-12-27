@@ -1171,16 +1171,12 @@ class _Branch:
             return _updated(kernel, a, b, _scale(target, self.rslora))
         target = (_stored_target(self.targets, root, module.path)
                   if context.method_name in ("__call__", "_linear") else None)
-        if target is None:
-            return next_fun(*args, **kwargs)
-        if not _linear_site(context, "/".join(root + module.path)):
+        if target is None or not _linear_site(context, "/".join(root + module.path)):
             return next_fun(*args, **kwargs)
         x = args[0] if args else kwargs["inputs"]
         factors = _held_factors(module) if module.has_variable("params", "lora_A") else None
-        if factors is not None:
-            fused = self._fused(module, x, target, factors)
-            if fused is not None:
-                return fused
+        if factors is not None and (fused := self._fused(module, x, target, factors)) is not None:
+            return fused
         output = next_fun(*args, **kwargs)
         axes, batch_dims = _contractions(module, x.ndim)
         if batch_dims:
