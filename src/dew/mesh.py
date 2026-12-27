@@ -311,7 +311,7 @@ def contracted_placement(
     independently of `summed`: every batch pair aligns both operands to the same ordered Explicit
     axes (dropping any conflicting one-sided contracted axis), and any free dimension losing an
     Explicit axis is resharded ahead of the dot, preserving unrelated `reduced` metadata via
-    `kept_sums` and non-Explicit/UNCONSTRAINED entries. `out_placed` is returned when `summed` is
+    `with_partitions` and non-Explicit/UNCONSTRAINED entries. `out_placed` is returned when `summed` is
     non-empty."""
     if not (isinstance(lhs, jax.Array) and isinstance(rhs, jax.Array)):
         return lhs, rhs, None, ()
@@ -379,10 +379,10 @@ def contracted_placement(
 
     if lefts != list(spec_partitions(left.spec, lhs.ndim)):
         lhs = jax.sharding.reshard(lhs, jax.sharding.NamedSharding(
-            left.mesh, kept_sums(left.spec, tuple(lefts))))
+            left.mesh, with_partitions(left.spec, tuple(lefts))))
     if rights != list(spec_partitions(right.spec, rhs.ndim)):
         rhs = jax.sharding.reshard(rhs, jax.sharding.NamedSharding(
-            right.mesh, kept_sums(right.spec, tuple(rights))))
+            right.mesh, with_partitions(right.spec, tuple(rights))))
     out_placed = (jax.sharding.NamedSharding(left.mesh, jax.sharding.PartitionSpec(*owned))
                   if summed else None)
     return lhs, rhs, out_placed, tuple(summed)

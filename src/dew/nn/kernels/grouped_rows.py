@@ -261,9 +261,11 @@ def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct | np.ndarray) -> jax.Sh
 
 def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
     """A kernel gradient of `as_groups(matrix)` in `matrix`'s own shape and Explicit cotangent placement."""
-    from dew.mesh import explicit_placement
+    import functools
 
-    from ..sharding import placed_like
+    from dew.mesh import explicit_placement, with_partitions
+
+    from ..sharding import mapped_part, placed_like
 
     if matrix.ndim == 2:
         shaped = jnp.squeeze(gradient, 0)
@@ -273,8 +275,27 @@ def as_given(gradient: jax.Array, matrix: jax.Array) -> jax.Array:
     target = explicit_placement(ct_aval)
     if target is None:
         return shaped
-    if target.spec.unreduced:
-        cur = explicit_placement(jax.typeof(shaped))
-        if cur is None or not (target.spec.unreduced <= cur.spec.unreduced):
-            return shaped
-    return placed_like(shaped, ct_aval)
+    cur = explicit_placement(jax.typeof(shaped))
+    cur_unreduced = cur.spec.unreduced if cur is not None else frozenset()
+    missing = target.spec.unreduced - cur_unreduced
+    if not missing:
+        return placed_like(shaped, ct_aval)
+    aligned = jax.sharding.reshard(
+        shaped,
+        jax.sharding.NamedSharding(
+            target.mesh,
+            with_partitions(target.spec.update(unreduced=cur_unreduced), target.spec.partitions),
+        ),
+    )
+
+    def _to_unreduced(local: jax.Array) -> jax.Array:
+        keep = functools.reduce(
+            jnp.logical_and, (jax.lax.axis_index(axis) == 0 for axis in sorted(missing)))
+        return jnp.where(keep, local, jnp.zeros_like(local))
+
+    return jax.shard_map(
+        _to_unreduced, mesh=target.mesh,
+        in_specs=jax.sharding.PartitionSpec(),
+        out_specs=mapped_part(target.spec, missing),
+        axis_names=missing, check_vma=False,
+    )(aligned)

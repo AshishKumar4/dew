@@ -71,7 +71,6 @@ from dew.mesh import (
     kept_axes,
     logical_spec,
     mesh_axes,
-    placed_once,
     row_axes,
     spec_axes,
     spec_partitions,
