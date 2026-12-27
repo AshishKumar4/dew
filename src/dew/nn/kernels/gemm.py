@@ -426,7 +426,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
         if gather is not None:
             d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
         if d_lhs is not None:
-            from .grouped_rows import as_cotangent_placement
+            from ..contracted import as_cotangent_placement
 
             d_lhs = as_cotangent_placement(d_lhs, tokens)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
@@ -2146,7 +2146,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     from dew.mesh import explicit_placement, summed_over
     from dew.nn.kernels.gemm_route import Consumer, _keeps_launch, prologue_pulled
 
-    from .grouped_rows import align_cotangent_pair, compatible_added, cotangent_aval
+    from ..contracted import align_cotangent_pair, compatible_added, cotangent_aval
 
     # The reverse pass's role on every probe and launch these options reach (`GroupedCase.derived`).
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
@@ -2386,7 +2386,7 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
     nonempty = jnp.sum(group_sizes) > 0
     independent = independent_pullback(prologue, lhs, arrays, axes_of, dtype)
 
-    from .grouped_rows import as_cotangent_placement, select_placed
+    from ..contracted import as_cotangent_placement, select_placed
 
     def kept(array, axis):
         # An axis of no rows (a call of none, row 7610) holds no row to keep and none to take in its place.
