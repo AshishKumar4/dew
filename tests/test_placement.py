@@ -245,6 +245,37 @@ def test_a_leaf_is_placed_by_its_own_declaration_never_by_one_declared_under_ano
     assert placed["outer"]["a"]["kernel"].spec == owned["outer"]["a"]["kernel"].spec
 
 
+@pytest.mark.mesh(devices=5)
+def test_coded_policy_and_adapter_inputs_split_their_codes_and_scales_by_vocabulary():
+    from dew.lora import LoRA
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.rl import PPOObjective, ValueHead
+    from dew.quantization import coded_tables
+    from dew.training import MeshSpec
+
+    model = CausalTransformer(vocab_size=129, emb_features=16, num_heads=2, num_layers=1,
+                              max_seq_len=8, mlp_features=32, tie_embeddings=False)
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)))
+    adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
+    policy = PPOObjective(model, 7, critic=ValueHead(model),
+                          variables=coded_tables(variables, sites=("embed_tokens",)))
+    frozen = LMObjective(adapter.model, 7, variables=coded_tables(adapter.variables, sites=("embed_tokens",)))
+    mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+    for objective, inner in ((policy, ("policy",)), (frozen, ())):
+        path = "/".join((QUANTIZATION, *inner, "embed_tokens", "embedding"))
+        layout = Layout(host_parameters=(path,), min_shard=1, tolerance=1.)
+        trainer = Trainer(objective, optax.sgd(0.01), key=4, mesh=mesh,
+                          advanced=TrainerAdvanced(layout=layout))
+        with objective.boxes():
+            held = trainer.place()[0].variables[QUANTIZATION]
+        for key in inner:
+            held = held[key]
+        table = held["embed_tokens"]["embedding"]
+        for plane in (table.codes, table.scales):
+            assert plane.sharding.memory_kind == "pinned_host"
+            assert {shard.data.shape[0] for shard in plane.addressable_shards} == {26}
+
+
 def test_a_lookup_reads_a_split_packed_banks_fields_by_the_bank_they_pack():
     """A split packed bank's fields (`NvFp4`'s, each a tree path ending in its field's attribute key) are
     read by the bank's own path (`sharding.looked_up`): an expert bank's packed fields are no lookup table,
