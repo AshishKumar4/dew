@@ -368,7 +368,7 @@ class LazyTensors[T: np.ndarray | Unread](Mapping[str, T]):
             raise KeyError(name)
         return self._build(name)
 
-    def __contains__(self, name: object) -> bool:
+    def __contains__(self, name) -> bool:
         return name in self.specs
 
     def __iter__(self) -> Iterator[str]:
