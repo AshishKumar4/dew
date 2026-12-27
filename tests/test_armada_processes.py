@@ -132,14 +132,18 @@ def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path
     interpreter(tmp_path, "3.12")
     monkeypatch.delenv("DEW_RECORDS", raising=False)
     monkeypatch.setattr(ci.run_keys, "record", lambda *args, **_kw: set())
-    if "launch" in fail:
+    if fail:
         watched = ci.watched_pytest
         starts = 0
 
         def launch(*args):
             nonlocal starts
             starts += 1
-            return watched(*args) if starts == 1 else (1, "", False, "", None, set(), {})
+            if starts == 2 and "launch" in fail:
+                return 1, "", False, "", None, set(), {}
+            *ran, _ = watched(*args)
+            return (*ran, {"capture": "armed" if starts > 1 else "denied",
+                           "natives": "read" if starts > 1 else "unread", "artifacts": [f"log-{starts}"]})
 
         monkeypatch.setattr(ci, "watched_pytest", launch)
     out = tmp_path / "verdict.json"
@@ -147,6 +151,9 @@ def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path
               recorded=True)
     [row] = json.loads(out.read_text())["rows"]
     assert row["exitCode"] == int(bool(fail)), row["output"]
+    if fail:
+        assert row["capture"] != "armed" and row["natives"] == "unread"
+        assert set(row["artifacts"]) == ({"log-1"} if "launch" in fail else {"log-1", "log-2"})
     if "launch" in fail:
         assert row["kind"] == "whole" and row["failed_cases"] == ["tests/test_recycled.py::test_a"]
     elif fail:

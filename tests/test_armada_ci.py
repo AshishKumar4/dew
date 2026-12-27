@@ -165,7 +165,11 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
     files = {
         "test_pass.py": "import pytest\ndef test_ok(): pass\n"
                         "def test_skip(): pytest.skip('a GPU test on a CPU run')\n",
-        "test_fail.py": "def test_ok(): pass\ndef test_wrong(): assert 2 == 3\n",
+        "test_fail.py": "import pytest\ndef test_ok(): pass\n"
+                        "@pytest.fixture\ndef broken():\n    yield\n    raise RuntimeError('teardown')\n"
+                        "def test_wrong(broken): assert 2 == 3\n",
+        "test_runtime.py": "import pytest\ndef test_dependency():\n"
+                           "    pytest.importorskip('no_such_module_anywhere', reason='optional package')\n",
         "test_missing.py": "import pytest\nmissing = pytest.importorskip('no_such_module_anywhere')\n"
                            "def test_never(): pass\n",
         "test_broken.py": "import no_such_module_anywhere\n",
@@ -182,11 +186,14 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
     rows = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
     assert {name: row["exitCode"] for name, row in rows.items()} == {
         "3.12:tests/test_pass.py": 0, "3.12:tests/test_fail.py": 1, "3.12:tests/test_missing.py": 1,
-        "3.12:tests/test_broken.py": 1, "3.12:tests/test_online.py": 0, "3.12:tests/test_dropped.py": 1}
+        "3.12:tests/test_broken.py": 1, "3.12:tests/test_online.py": 0, "3.12:tests/test_dropped.py": 1,
+        "3.12:tests/test_runtime.py": 1}
     assert {name: (row["kind"], row["failed"]) for name, row in rows.items() if row["exitCode"]} == {
         "3.12:tests/test_fail.py": ("nodes", ["tests/test_fail.py::test_wrong"]),
         "3.12:tests/test_missing.py": ("whole", []), "3.12:tests/test_broken.py": ("whole", []),
-        "3.12:tests/test_dropped.py": ("whole", [])}
+        "3.12:tests/test_dropped.py": ("whole", []), "3.12:tests/test_runtime.py": ("whole", [])}
+    assert {(cause["node"], cause["kind"]) for cause in rows["3.12:tests/test_fail.py"]["failure_causes"]} == {
+        ("tests/test_fail.py::test_wrong", "failure"), ("tests/test_fail.py::test_wrong", "error")}
     assert rows["3.12:tests/test_pass.py"]["timings"].keys() == {"3.12:tests/test_pass.py"}
     assert rows["3.12:tests/test_pass.py"]["tests"].keys() == {"tests/test_pass.py::test_ok",
                                                                "tests/test_pass.py::test_skip"}
@@ -883,7 +890,7 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         "test_broken.py": "import no_such_module_anywhere\n",
         "test_missing.py": (
             "import pytest\n"
-            "pytest.importorskip('no_such_module_anywhere')\n"
+            "pytest.importorskip('no_such_module_anywhere', reason='dependency missing')\n"
             "def test_never(): pass\n"
         ),
     }
@@ -909,6 +916,9 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     # A collection runs no test (test_fine's raises if it does), so its rows count no site moved onto
     # YNNPACK's fusions.
     assert all(row["ynn_switched"] == [] for row in rows.values())
+    ci.task("3.14", ["tests/test_ordinary_skip.py", "tests/test_missing.py"], "", out, 120.0, cache="off")
+    assert {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]} == {
+        "3.14:tests/test_ordinary_skip.py": 0, "3.14:tests/test_missing.py": 1}
     selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
     assert selection.errors == ["tests/test_broken.py"]
     assert list(selection.skipped_imports) == ["tests/test_missing.py"]
