@@ -1590,8 +1590,8 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
 
 def rewrite_record(made) -> dict[str, JSON]:
     """A region the algebra derived as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
-    `derivations.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes
-    and limits, the price of the forms taken and its seconds."""
+    `derivations.rewrites`): its equations, the sets admitted and the matches each fired, its iterations,
+    nodes and limits, the price of the forms taken and its seconds."""
     fired: dict[str, JSON] = dict(made.fired)
     limits: list[JSON] = list(made.limits)
     admitted: list[JSON] = list(made.admitted)

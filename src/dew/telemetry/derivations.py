@@ -50,8 +50,8 @@ class Records:
 
 @dataclasses.dataclass
 class Recorded:
-    """The rewrites, verdicts and spans recorded within a `recording` scope, every one: one search's own, which
-    its plan reports."""
+    """The rewrites, verdicts and spans recorded within a `recording` scope, every one: one search's own,
+    which its plan reports."""
 
     rewritten: list[AlgebraReport] = dataclasses.field(default_factory=list)
     verdicts: collections.Counter[VerdictOutcome] = dataclasses.field(default_factory=collections.Counter)

@@ -579,7 +579,7 @@ def _kept_closure(roots: tuple[str, ...], apart: tuple[str, ...] = ()
     """`closure(*roots, apart=apart)`, kept beside the compilation cache the verdicts it keys live in
     (`kept_beside`), one record a set of roots (the walk's policy, `_policy`, the Python that parsed it and
     the roots naming it), or where `DEW_CODE_DIR` names (a directory many processes and machines share, as
-    `DEW_DERIVED_DIR` is the extractions' verdicts'), each closure a record of its own, named by its contents too (each
+    `DEW_DERIVED_DIR` is the verdicts'), each closure a record of its own, named by its contents too (each
     module's and each lookup the walk made), so trees whose closures differ (two commits run side by side)
     keep theirs apart and trees whose closures agree share one; none is removed there (a node may be reading
     it: the shared mount's trim removes them), nor replaced (`keep`'s `once`), nor touched by a read. A start

@@ -33,8 +33,8 @@ LOCATIONS = frozenset({
     "DEW_HUB_ANSWERS", "DEW_XLA_CACHE_ROOT", "DEW_CODE_DIR", "DEW_CODE_ID", "DEW_RUNG_RECORDS",
     "DEW_DERIVED_DIR", "DEW_DATA_CACHE"})
 """Of `VARIABLES`, those naming where Dew keeps records: stores whose entries are keyed by their own inputs
-(compiled programs, closures, extraction verdicts, rung records, a data chain's fills), and the Hub's answers, which
-data loading alone reads; and what a run calls Dew's code in its records (`dew._code.whole_digest`). A
+(compiled programs, closures, extraction verdicts, rung records, a data chain's fills), and the Hub's answers,
+which data loading alone reads; and what a run calls Dew's code in its records (`dew._code.whole_digest`). A
 store's location changes no value a trace or a price computes, so their keys hold none of these (`KEYED`):
 the suite gives each test its own, and every trace, kernel identity and stored rewrite keyed by them was
 each test's alone, written and never read."""

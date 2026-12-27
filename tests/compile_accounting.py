@@ -168,8 +168,9 @@ class CompileAccounting:
         monitoring.register_event_duration_secs_listener(self.end)
 
     def sample(self) -> int:
-        """This pytest process's eligible native compile-cache misses so far, completed or in flight, not other
-        workers' cache writes. A case whose run raises it missed the shared cache (tests/conftest.py)."""
+        """This pytest process's eligible native compile-cache misses so far, completed or in flight, not
+        other workers' cache writes. A case whose run raises it missed the shared cache
+        (tests/conftest.py)."""
         requests, hits, _ = self.cache.counts()
         return requests - hits
 
