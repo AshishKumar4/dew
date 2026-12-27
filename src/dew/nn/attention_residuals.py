@@ -956,9 +956,12 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     partial = _is_partial(values[-1])
     shifted_partial = state is not None and partial and state is values[-1].state
-    # Priced only where a shift is offered (adapters): a decode step's tokens or a scalar time's read XLA's.
-    on_xla = adapted and (_under_a_tile(values)
-                          or (fixed_scores is not None and scalar_time_prefers_xla(values, at)))
+    # Priced only where a shift is offered (adapters): a decode step's tokens read XLA's. A scalar time's
+    # read, on a target whose receipt prefers XLA's departure (`scalar_time_prefers_xla`), forms its
+    # departure in XLA within `adapted_shift_bound` (`xla_epilogue`), whose single-pass row-tiled pullback it
+    # keeps, rather than XLA autodiff saving its intermediates a layer of a scanned loop at a time.
+    on_xla = adapted and _under_a_tile(values)
+    xla_epilogue = adapted and fixed_scores is not None and scalar_time_prefers_xla(values, at)
     if adapted and not on_xla and _shift_launches(values) and (
             _batch_rows(at, _leaf(values[0])) is not None
             or tables.bias is None
@@ -970,7 +973,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         # layer row, concrete or traced) an operand of its map.
         stated = isinstance(starts, tuple)
         read = functools.partial(_adapted_shift, norm_eps=norm_eps, scaled=scaled,
-                                 shifted_partial=shifted_partial)
+                                 shifted_partial=shifted_partial, xla_epilogue=xla_epilogue)
 
         def shifting(values, at, state, fixed_scores, tables, valid, *operand):
             return (read(values, at, state, starts if stated else operand[0], tables, valid,
@@ -1207,7 +1210,7 @@ def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weigh
 def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
                    valid: jax.Array | None, *, norm_eps: float, scaled: bool,
                    shifted_partial: bool = False, fixed_scores: jax.Array | None = None,
-                   interpret=None) -> jax.Array:
+                   xla_epilogue: bool = False, interpret=None) -> jax.Array:
     """Unified adapted anchored/mixture read on the shared tensor-core GEMM contraction (rows 17674, 17943,
     18759, 18901), its operands prepared once inside `adapted_read.adapted_shift_bound`."""
     from .kernels import adapted_read, mixed_sources
@@ -1217,7 +1220,7 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
     wide = at_least_fp32(leaf.dtype)
     batch_rows = _batch_rows(at, leaf)
     gpu_packed = mixed_sources.launches(values)
-    use_shifted = (
+    use_shifted = not xla_epilogue and (
         (batch_rows is not None and tables.bias is not None and (batch_rows > 1 or not gpu_packed))
         or (tables.bias is None and (not gpu_packed or not any(_is_partial(value) for value in values)))
     )
@@ -1225,7 +1228,7 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
         values, at, state, starts, tables.queries, tables.bias,
         _known(tables, wide, values), valid,
         tables.adapter_a, tables.adapter_b, fixed_scores, norm_eps=norm_eps, scaled=scaled,
-        shifted_partial=shifted_partial, use_shifted=use_shifted,
+        shifted_partial=shifted_partial, use_shifted=use_shifted, xla_epilogue=xla_epilogue,
         axes=residual_axes(leaf), interpret=interpret)
 
 

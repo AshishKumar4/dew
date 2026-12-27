@@ -608,7 +608,7 @@ def adapted_shift_bound(
     values, at, state: jax.Array | None, starts, queries: jax.Array, bias: jax.Array | None,
     known: jax.Array | None, valid: jax.Array | None, adapter_a: jax.Array, adapter_b: jax.Array,
     fixed_scores: jax.Array | None, *, norm_eps: float, scaled: bool, shifted_partial: bool,
-    use_shifted: bool, axes=None, interpret=None,
+    use_shifted: bool, xla_epilogue: bool = False, axes=None, interpret=None,
 ) -> jax.Array:
     """Unified forward and single-pass row-tiled reverse for adapted shifts (rows 18901, 19476, 19479):
     prepares operands once (`_prepare_shift`), its forward the GEMM's epilogue, its reverse the shared
@@ -658,7 +658,16 @@ def adapted_shift_bound(
         low_raw = computed_einsum("td,rdk->trk", normed, a_m, dtype=compute)
         low = (low_raw * mixed_sources._expanded_rows(per, ws)[..., None]).astype(compute)
         held = srcs[-1].state if shifted_partial else st_f
-        if use_shifted:
+        if xla_epilogue:
+            # The sources whole in at least float32, as the read's meaning forms them (`_whole`), so each
+            # start weighs its source unrounded.
+            formed = [mixed_sources._whole(v) for v in srcs]
+            departed = mixed_sources._portable_departure_from_shares(
+                formed, st_arr[0], shares,
+                mixed_sources._flat_mixer(ws, per, wide, prep.device_rows), bias=bs)
+            departed = departed + computed_einsum("trk,rkd->td", low, b_m, dtype=compute)
+            out = ((held.astype(wide) + departed) if held is not None else departed).astype(out_dtype)
+        elif use_shifted:
             formed = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v for v in srcs)
             betas = None if bs is None else jnp.einsum("ar,rnd->and", ws, bs)
             out = shifted(
