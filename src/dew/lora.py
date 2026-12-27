@@ -110,6 +110,7 @@ from dew.nn.flops import (
     parameter_flops,
     projection_flops,
 )
+from dew.nn.host_memory import fetched
 from dew.nn.kept_slices import ExpertBank, Kept, StackedLeaf, with_slices
 from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
@@ -140,6 +141,7 @@ from dew.nn.protocols import (
 )
 from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, launched_whole, stored_paths
 from dew.quantization import (
+    FROZEN_FP8,
     QUANTIZATION,
     InputQuantization,
     decoded_frozen_fp8,
@@ -867,6 +869,12 @@ def _refuse_unadaptable(model: nn.Module) -> None:
                         "flax.nnx.LoRA beside it")
 
 
+def _held_factors(module: nn.Module) -> tuple[jax.Array, jax.Array]:
+    """Both factors on the device, even when only one is offloaded."""
+    a, b = (meta.unbox(module.get_variable("params", name)) for name in LOW_RANK_FACTORS)
+    return fetched((a, b))
+
+
 def _scale(target: Target, rslora: bool) -> float:
     return target.alpha / (math.sqrt(target.rank) if rslora else target.rank)
 
@@ -876,6 +884,7 @@ def _merged(kernel, a, b, scale: float, experts: Groups | None = None) -> jax.Ar
     leaves an export reads as it writes them (a bank's rows, `stored_layers`) the merge it builds as it
     writes it (`Deferred`)."""
     def updated(kernel, a, b) -> jax.Array:
+        kernel, a, b = fetched((kernel, a, b))
         if experts is None:
             return _updated(kernel, a, b, scale)
         rows = np.asarray(experts.ids)
@@ -1142,7 +1151,8 @@ class _Branch:
                 raise ValueError(f"{'/'.join((*root, *module.path))} holds a leaf the adapter trains slices "
                                  f"{list(slices)} of alone, which {type(module).__name__} reads whole")
             if context.method_name == "kept":
-                return Kept(slices, jnp.asarray(meta.unbox(module.get_variable("params", KEPT_EXPERTS))))
+                selected = meta.unbox(module.get_variable("params", KEPT_EXPERTS))
+                return Kept(slices, jnp.asarray(fetched(selected)))
         if context.method_name == "applied_kernel":
             # A model asks for the kernel its submodule multiplies by
             # (`CausalTransformer.applied_kernel`): a target's carries the
@@ -1157,7 +1167,7 @@ class _Branch:
                                  "with its adapter's update, one kernel for every row; an adapter set adds "
                                  "each row's own, so serve this model one adapter at a time")
             child = getattr(module, name)
-            a, b = (meta.unbox(child.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
+            a, b = _held_factors(child)
             return _updated(kernel, a, b, _scale(target, self.rslora))
         target = (_stored_target(self.targets, root, module.path)
                   if context.method_name in ("__call__", "_linear") else None)
@@ -1175,7 +1185,7 @@ class _Branch:
             raise TypeError(f"{'/'.join(root + module.path)} contracts with batch dims")
         if module.has_variable("params", "lora_A"):
             # A frozen FP8 site holds no kernel past init (`_fp8_packed`); its factors hold their shapes.
-            a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
+            a, b = _held_factors(module)
         else:
             # Each factor declares its kernel's axes on its side of the rank, as its kernel's box names
             # them (`nn.get_partition_spec`, empty for a kernel that names none).
@@ -1220,13 +1230,14 @@ class _Branch:
                 or module.dot_general not in (None, float32_dot_general)
                 or module.promote_dtype is not promote_dtype):
             return None
-        a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
+        a, b = _held_factors(module)
         bias = meta.unbox(module.get_variable("params", "bias")) if module.use_bias else None
         # The dtype the layer promotes its operands and bias to, and the adapter its factors (`_low_rank`).
         dtype = jnp.dtype(canonicalize_dtype(x, kernel, a, b, bias, dtype=module.dtype))
         case = low_rank.LowRankCase(recipe_takes(*kernel.shape), dtype, launched_whole(x, kernel, a, b, bias))
         if selection.select(low_rank.LOW_RANK, case).kernel != "fused":
             return None
+        kernel, bias = fetched((kernel, bias))
         x, kernel, a, b, bias = promote_dtype(x, kernel, a, b, bias, dtype=module.dtype)
         rows = x.reshape(-1, x.shape[-1])
         out = low_rank.low_rank(rows, kernel, a, b, _scale(target, self.rslora), out_dtype=x.dtype,
@@ -1240,7 +1251,7 @@ class _Branch:
         target's scale (a set's at each adapter's own where those holding any differ), of the experts it
         adapts, and where its branch drops its input, the dropout's key for the call."""
         variants = self._variants
-        a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
+        a, b = _held_factors(module)
         scale: float | tuple[float, ...] = _scale(target, self.rslora)
         if self.bound.names:
             scales = _stored_target(self.bound.scales, self.root, module.path) or ()
@@ -1949,10 +1960,9 @@ def bound_layouts(model: nn.Module, variables: Variables,
     """
     if layouts:
         return layouts
-    # A draw boxes the kernels its modules declare the axes of; their shapes are their values'.
-    derived = {".".join(module): _kernel_layout(module, kernel)
-               for module, kernel in _kernels(unboxed(variables).get("params", {}), ())
-               if kernel.ndim == 2 or (kernel.ndim == 3 and expert_kernel(("params", *module, "kernel")))}
+    derived = {".".join(module): _kernel_layout(module, shape)
+               for module, shape in _kernels(unboxed(variables))
+               if len(shape) == 2 or (len(shape) == 3 and expert_kernel(("params", *module, "kernel")))}
     if not derived:
         raise ValueError(
             f"this {type(model).__name__}'s variables hold no two-axis kernel to adapt; "
@@ -1987,26 +1997,19 @@ def layer_shapes(model: nn.Module, variables: Variables, *, banks: bool = False)
     return jax.eval_shape(functools.partial(unpacked, model), shapes)
 
 
-type _Kernel = np.ndarray | jax.Array | jax.ShapeDtypeStruct
-"""A kernel an adapter binds by: its value, or its shape alone (`layer_shapes`)."""
+def _kernels(variables: Variables) -> Iterator[tuple[Path, tuple[int, ...]]]:
+    """A plain, packed or frozen projection has the same module name.
+    Its factors bind the logical kernel, independent of its storage.
+    """
+    for collection in ("params", QUANTIZATION):
+        for path in traverse_util.flatten_dict(dict(variables.get(collection, {}))):
+            if path[-1] == "kernel" or (collection == QUANTIZATION and path[-1] == FROZEN_FP8[0]):
+                yield path[:-1], matrix_geometry(variables, ("params", *path[:-1])).shape
 
 
-def _kernels(node: Mapping, path: Path) -> Iterator[tuple[Path, _Kernel]]:
-    """Yield every `kernel` leaf under `node`, its value or its shape (`layer_shapes`), with the module path
-    that holds it."""
-    for name, child in node.items():
-        if not isinstance(child, Mapping):
-            continue
-        kernel = child.get("kernel")
-        if isinstance(kernel, (np.ndarray, jax.Array, jax.ShapeDtypeStruct)):
-            yield (*path, name), kernel
-        yield from _kernels(child, (*path, name))
-
-
-def _kernel_layout(module: Path, kernel: _Kernel) -> WeightLayout:
-    """Return one `[in, out]` kernel as the `[out, in]` weight a PEFT file names, an expert bank's
-    `[experts, in, out]` each expert's so."""
-    *experts, inner, out = kernel.shape
+def _kernel_layout(module: Path, shape: tuple[int, ...]) -> WeightLayout:
+    """The file's output axis precedes the input axis, inside any expert axis."""
+    *experts, inner, out = shape
     lead = tuple(range(len(experts)))
     return WeightLayout(f"{'.'.join(module)}.weight", (("params", *module, "kernel"),),
                         (*experts, out, inner), (*lead, len(lead) + 1, len(lead)))

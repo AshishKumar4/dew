@@ -528,14 +528,12 @@ class SourceQuantization:
         return out
 
     def requantize(self, tensors: Mapping[str, np.ndarray], names: Iterable[str],
-                   stored: Mapping[str, jax.ShapeDtypeStruct]) -> LazyTensors[np.ndarray]:
-        """Write each of `names` back in the format, for the names a source
-        shipped quantized (`names`), as the tensors `stored` states it stored
-        them (their headers' shapes and dtypes, `Pretrained.quantized_specs`),
-        encoded from the values an export's leaves hold where it sends them in
-        another dtype (`as_held`). Every other tensor passes through as itself.
-        A part already among the tensors is refused, since the encoding would
-        overwrite it.
+                   stored: Mapping[str, jax.ShapeDtypeStruct], *,
+                   inputs: Mapping[str, np.ndarray] | None = None) -> LazyTensors[np.ndarray]:
+        """Encode the source's quantized weights in their stored shapes and
+        dtypes from the values the model holds (`as_held`). Use its current
+        input scales (`inputs`) where supplied. Pass other tensors through,
+        refusing a part the encoding would overwrite.
 
         The table is lazy (`LazyTensors`): a weight is encoded when the first of
         its stored tensors is read and its group held until each of them has been
@@ -567,6 +565,8 @@ class SourceQuantization:
             with as_held():
                 weight = np.asarray(tensors[name])
             written = self.encode(name, weight)
+            if inputs:
+                written.update((part, inputs[part]) for part in parts[name] if part in inputs)
             if set(written) != set(parts[name]) or any(
                     (np.shape(written[part]), np.dtype(written[part].dtype))
                     != (tuple(specs[part].shape), np.dtype(specs[part].dtype)) for part in parts[name]):

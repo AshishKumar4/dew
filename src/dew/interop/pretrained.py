@@ -800,9 +800,15 @@ class Pretrained(decoders.ReleaseRecord):
         each layer's differential folded into its output projection (`dew.nn.dex.folded`).
         """
         from dew.batch import thaw
+        from dew.interop.layouts import unwritten_products
         from dew.nn.projections import model_tree
         from dew.nn.protocols import Differential
+        from dew.quantization import deferred_packed
 
+        given = self.variables if variables is None else variables
+        quantization = self._quantization()
+        if (products := unwritten_products(given, quantization)) is not None:
+            raise decoder_parts.ExportRefused(products.reason)
         # A residual-read loop's model writes the decoder it repeats, the loop beside it (`loop_release`).
         model, config = loops.unlooped(self.model, self.config)
         family = decoders.families().get(str(config.get("model_type")))
@@ -813,14 +819,8 @@ class Pretrained(decoders.ReleaseRecord):
         inverse = family is not None and family.unprepare is not None and self.export_adapter is not None
         if not inverse and (looped := unwritten_loop(model)) is not None:
             raise decoder_parts.ExportRefused(f"no layout Dew writes holds this loop: {looped.reason}")
-        # A tree enters plain: a draw's boxes are its model's table, which no export reads. A stage-local
-        # fit's store, and a banked one, is read by its layers' names (`stored_layers`), a bank's rows read
-        # home as they are written.
-        from dew.quantization import deferred_packed
-
-        # A packed load's banks are written as the dense matrices they hold, each decoded as it is written
-        # (`deferred_packed`), which the source's format encodes back.
-        held = unboxed(deferred_packed(self.variables if variables is None else variables))
+        # Decode one row at a time under each layer's original name.
+        held = unboxed(deferred_packed(given))
         values = model_tree(self.model, held, banks=True)
         # A split tree is written whole: an adapter's factors merged, any other frozen weight (a partly frozen
         # backbone's) beside the rest, read by its route under `params` (row 15718).
@@ -834,9 +834,11 @@ class Pretrained(decoders.ReleaseRecord):
         sent = cast_as_read(values, self.export_dtype)
         tensors = (self.export_adapter(model, sent, config) if self.export_adapter is not None else
                    decoder_parts.bound_tensors(self.weight_layouts, sent, self.retained_tensors))
-        if (quantization := self._quantization()) is not None:
+        if quantization is not None:
             # Each weight encoded as its stored tensors are read, a group at a time, from the values held.
-            tensors = quantization.requantize(tensors, self.quantized_tensors, self.quantized_specs)
+            specs = self.quantized_specs
+            inputs = quantized_loads.exported_inputs(values, self.weight_layouts, quantization, specs)
+            tensors = quantization.requantize(tensors, self.quantized_tensors, specs, inputs=inputs)
         return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
     def _quantization(self) -> SourceQuantization | None:

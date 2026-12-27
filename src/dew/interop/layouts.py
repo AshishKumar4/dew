@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     import numpy as np
     from flax import linen as nn
 
+    from dew.interop.codecs import SourceQuantization
     from dew.interop.decoder_parts import DecoderFamily, SourceCode
     from dew.interop.streaming import WeightLayout
     from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -986,6 +987,28 @@ def rebased_config(config: Mapping[str, object], before: nn.Module, after: nn.Mo
               **{key: value for key, value in new.items() if old.get(key, unset) != value}}
     hf_decoders.refuse_lossy_export(decoder, merged)
     return merged
+
+
+def unwritten_products(variables: Mapping[str, object],
+                       codec: SourceQuantization | None = None) -> Unwritable | None:
+    """Whether a stored projection changes more than its matrix.
+    BitNet's ternary product also quantizes each input token to int8.
+    A dense family tensor cannot carry that operation.
+    """
+    from flax.traverse_util import flatten_dict
+
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels.formats import TernaryWeights
+    from dew.quantization import INPUT_SCALES
+
+    packed = variables.get(QUANTIZATION)
+    if isinstance(packed, Mapping):
+        for path, value in flatten_dict(dict(packed)).items():
+            if isinstance(value, TernaryWeights):
+                return Unwritable(f"{'/'.join(path)} uses a ternary product with per-token int8 inputs")
+            if path[-1] in INPUT_SCALES.values() and (codec is None or codec.input_scale_dtype is None):
+                return Unwritable(f"the target format has no input quantizer for {'/'.join(path[:-1])}")
+    return None
 
 
 def source_layout(model: nn.Module) -> SourceLayout | Unwritable:

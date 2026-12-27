@@ -99,3 +99,17 @@ def test_a_modelopt_fp8_model_with_fused_projections_quantizes_every_member_inpu
                                       np.asarray(value, np.float32))
     reloaded = Pretrained.load(tmp_path / 'export', **load)
     np.testing.assert_array_equal(np.asarray(reloaded.model.apply(reloaded.variables, ids)), logits)
+
+    # A fused scale can move only for all its members together.
+    def calibrated(projections):
+        changed = {site: value * np.float32(1.37) if site[-2] in projections else value
+                   for site, value in held.items()}
+        return {**quantized.variables, QUANTIZATION: unflatten_dict(changed)}
+
+    with pytest.raises(ValueError):
+        quantized.save(tmp_path / 'apart', variables=calibrated({'q_proj'}))
+    joined = calibrated({'q_proj', 'k_proj', 'v_proj'})
+    quantized.save(tmp_path / 'together', variables=joined)
+    updated = Pretrained.load(tmp_path / 'together', **load)
+    np.testing.assert_array_equal(updated.model.apply(updated.variables, ids),
+                                  quantized.model.apply(joined, ids))

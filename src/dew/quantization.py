@@ -111,7 +111,7 @@ if TYPE_CHECKING:
 
     from dew.batch import Variables
     from dew.diffusion.process import Conditioning
-    from dew.nn.kernels.formats import NvFp4, PackedBank
+    from dew.nn.kernels.formats import PackedBank
 
 QuantizedDtype = Literal["int8", "fp8"]
 """The gemm dtypes a run trains with: int8 on any backend, fp8 where the
@@ -396,7 +396,7 @@ class LinearProducts(nn.Module):
         interceptor that changes that answers for itself: `dew.lora`'s adds its factors' update, and a
         frozen FP8 site's is its codes decoded. `get_variable` hands back the box the kernel was drawn in
         (`nn.with_logical_partitioning`)."""
-        from dew.nn.kernels.formats import Bf16Window, NvFp4, TernaryWeights
+        from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window, TernaryWeights
 
         module = getattr(self, name)
         kernel = packed_matrix(module, "kernel", lambda: module.get_variable("params", "kernel"))
@@ -407,7 +407,7 @@ class LinearProducts(nn.Module):
         if isinstance(kernel, TernaryWeights):
             # A BitNet b1.58 matrix's codes times its scale (row 1464), once the format admits it.
             return kernel.admitted().decoded(jnp.float32)
-        return packed_values(kernel) if isinstance(kernel, NvFp4) else meta.unbox(kernel)
+        return packed_values(kernel) if isinstance(kernel, PACKED_BANKS) else meta.unbox(kernel)
 
     def nonlinear_input(self, name: str, qwix: bool = True, input_scales: bool = True) -> bool:
         """Whether this call computes the submodule `name`, or a module under it, other than as a linear
@@ -853,15 +853,18 @@ def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
     return {**variables, "params": unflatten_dict(rest), QUANTIZATION: unflatten_dict(held)}
 
 
-def packed_values(matrix: NvFp4) -> jax.Array:
-    """A packed matrix's values, float32 (`[..., depth, width]`): each code times its block's scale times the
-    matrix's (`NvFp4.decoded`, whose values owe `bits.NVFP4_OWED`, times its stored tensor scale), the exact
+def packed_values(matrix: PackedBank) -> jax.Array:
+    """A packed matrix's values, float32 (`[..., depth, width]`): each code times its block's scale and,
+    for NVFP4, its matrix scale (`NvFp4.decoded` owes `bits.NVFP4_OWED`), the exact
     product rounded once, a subnormal among them and an overflow an infinity (`float_bits.owed_product`). The
     one decode of a packed matrix's values, a Linear's applied kernel's (`LinearProducts.applied_kernel`, row
     11740) and an export's (`decoded_packed`)."""
     from dew.nn.float_bits import owed_product
     from dew.nn.kernels.bits import NVFP4_OWED
+    from dew.nn.kernels.formats import MxFp8Bank
 
+    if isinstance(matrix, MxFp8Bank):
+        return matrix.admitted().decoded(jnp.float32)
     # Its words read once the format admits them (`NvFp4.admitted`), an export's and a Linear's alike.
     # A tensor scale one a matrix, or one a column (`NvFp4.columned`), against its values' [..., depth,
     # width].
