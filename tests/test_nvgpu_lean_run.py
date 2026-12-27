@@ -110,7 +110,8 @@ def test_a_bundle_another_machine_published_first_is_kept_and_the_task_runs(tmp_
     bin_ = tmp_path / "bin"
     (bin_ / "curl").write_text(f"""#!/bin/sh
 while [ "$1" != -o ]; do shift; done
-cp {tmp_path}/b.tgz "$2"
+if [ ! -s "$2" ]; then head -c 5 {tmp_path}/b.tgz > "$2"; exit 18; fi
+tail -c +6 {tmp_path}/b.tgz >> "$2"
 mkdir {tmp_path}/other && tar xzf {tmp_path}/b.tgz -C {tmp_path}/other && mv -T {tmp_path}/other {published}
 """)
     (bin_ / "curl").chmod(0o755)
@@ -130,6 +131,11 @@ mkdir {tmp_path}/other && tar xzf {tmp_path}/b.tgz -C {tmp_path}/other && mv -T 
         assert ran.returncode == 0, ran.stderr
         assert ran.stdout.split() == ["first", "first", str(min(requested or reservation, reservation))]
     assert sorted(path.name for path in cache.iterdir() if "bundle" in path.name) == [published.name]
+    # With no bytes to resume, propagate curl's HTTP failure and publish nothing.
+    (bin_ / "curl").write_text("#!/bin/sh\nexit 22\n")
+    missing = tmp_path / "missing"
+    failed = subprocess.run(["bash", str(script), "true"], env={**environ, "NVGPU_LEAN_CACHE": str(missing)})
+    assert failed.returncode == 22 and not list(missing.iterdir())
     # A bootstrap download that stalls past `--task-deadline` tears down its whole child process group
     # through `tools/armada/child_groups.py`, removes staging, and hands off `DEW_TASK_DEADLINE_AT=0` (19208).
     stall_cache = tmp_path / "stall-cache"
