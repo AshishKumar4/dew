@@ -47,10 +47,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20627, 20628, 20646]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20628]
 - P0 findings. [16816, 16817]
-- Metamorphic run flows: a run equals its saved, reloaded and restarted self. [20638]
-- Training & Data's tests on check 1. [20656]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16805]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
@@ -80,7 +78,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239, 20633]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20645]
-- Attention tests to the testing spec's rules and native qualification. [20634, 20659]
 - algebra.md and the engine agree. [20618]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - Dory: the release qualified and its tests' oracles. [638]
@@ -95,7 +92,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 20613, 20624]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 20613]
 - P0 findings. [16588]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469, 20632, 20640]
 - Final post18 native wheels and Python correction. [19945]
