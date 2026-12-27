@@ -8,17 +8,16 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964, 20653, 20654]
-- Performance measurements. [569, 1378, 20615]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964, 20654]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 14190, 14493, 19611]
 - The kernel challenge's lessons in the templates. [5271]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19914, 19967, 20007, 20389, 20390, 20400, 20607, 20611, 20612, 20614, 20672, 20729, 20731, 20736, 20748, 20749, 20769]
 - P0 findings. [16706, 20045, 20046, 20063]
-- Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20645, 20742]
 - The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20394, 20609, 20689, 20728, 20732, 20753, 20758]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 20652]
+- Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 20651]
@@ -73,6 +72,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
+- Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20742]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - algebra.md and the engine agree. [20618]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
