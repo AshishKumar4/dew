@@ -87,8 +87,8 @@ def test_a_ternary_checkpoint_average_keeps_the_per_token_input_quantizer(tmp_pa
     weight = TernaryWeights.of(layer.pop("k_proj")["kernel"], scale=0.03125)
     original = {**dense, QUANTIZATION: {"layers_0": {"self_attn": {"k_proj": {"kernel": weight}}}}}
 
-    def saved(name, tree):
-        objective = LMObjective(decoder, 7, variables=tree)
+    def saved(name, tree, module=decoder):
+        objective = LMObjective(module, 7, variables=tree)
         state = Trainer(objective, optax.sgd(0.1), key=3).initial_state()
         path = tmp_path / name
         with Checkpoints(str(path)) as store:
@@ -99,6 +99,29 @@ def test_a_ternary_checkpoint_average_keeps_the_per_token_input_quantizer(tmp_pa
     mean = averaged([first, first])
     np.testing.assert_array_equal(mean.model.build().apply(mean.variables, TOKENS),
                                   decoder.apply(original, TOKENS))
+    # Two different low-rank updates beside a nonlinear product, plus a donor with
+    # none. Their disjoint coordinates let us build the expected single adapter
+    # directly without using either the mean or its factor assembly.
+    def adapted(rank, rows, scale):
+        adapter = LoRA(rank=rank, modules=("k_proj",), alpha=scale * rank).apply(decoder, original, key=4)
+        factors = adapter.variables["params"]["layers_0"]["self_attn"]["k_proj"]
+        a, b = factors["lora_A"], factors["lora_B"]
+        factors["lora_A"] = jnp.eye(a.shape[0], dtype=a.dtype)[:, rows]
+        factors["lora_B"] = jnp.eye(b.shape[-1], dtype=b.dtype)[rows] * 0.5
+        return adapter
+
+    one, two = adapted(1, slice(0, 1), 3), adapted(2, slice(1, 3), 6)
+    donors = [first, saved("one", one.variables, one.model), saved("two", two.variables, two.model)]
+    identical = averaged([donors[-1], donors[-1]])
+    np.testing.assert_array_equal(identical.model.build().apply(identical.variables, TOKENS),
+                                  two.model.apply(two.variables, TOKENS))
+    blended = averaged(donors)
+    expected = adapted(3, slice(0, 3), 1)
+    target = expected.variables["params"]["layers_0"]["self_attn"]["k_proj"]
+    target["lora_B"] = target["lora_B"].at[1:].multiply(2)
+    correct = expected.model.apply(expected.variables, TOKENS)
+    assert not np.array_equal(correct, decoder.apply(original, TOKENS))
+    np.testing.assert_array_equal(blended.model.build().apply(blended.variables, TOKENS), correct)
     layer["k_proj"] = {"kernel": weight.decoded(jnp.float32)}
     other = saved("dense", dense)
     with pytest.raises(NotOneModel):

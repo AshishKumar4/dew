@@ -315,6 +315,10 @@ def test_a_mapping_keeps_arrays_and_plane_dictionaries_distinct_from_coded_table
 
 def test_a_coded_teacher_restores_through_its_frozen_collection(tmp_path):
     """Distillation holds the teacher's complete variables tree as a collection of its own."""
+    from typing import NamedTuple
+
+    from flax import struct
+
     from dew.objectives import DistillationObjective
     from dew.quantization import coded_tables
 
@@ -333,6 +337,24 @@ def test_a_coded_teacher_restores_through_its_frozen_collection(tmp_path):
                      checkpoints.variables(ema=False, on_host=True),
                      checkpoints.variables(ema=False, mesh=one_device())):
             jax.tree.map(np.testing.assert_array_equal, tree["teacher"], teacher)
+
+        # Attribute paths on a registered frozen state must survive the read,
+        # even though Orbax describes those fields as plain mapping keys.
+        @struct.dataclass
+        class Stats:
+            mean: jax.Array
+
+        class Lookup(NamedTuple):
+            stats: Stats
+            table: object
+
+        lookup = Lookup(Stats(normal(2)), coded["quantization"]["embed_tokens"]["embedding"])
+        variables = {**state.variables, "base": {"lookup": lookup}}
+        held = dataclasses.replace(state, step=jnp.int32(2), variables=variables)
+        checkpoints.save(2, held)
+        checkpoints.wait()
+        restored, _ = checkpoints.restore(held, 2)
+        jax.tree.map(np.testing.assert_array_equal, restored.variables["base"]["lookup"], lookup)
 
 
 def test_a_frozen_references_weights_are_stored_once(tmp_path):
