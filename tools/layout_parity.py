@@ -1436,19 +1436,25 @@ def count_flops(row: dict[str, Any], compiled: Mapping[str, Any], fields: Layout
     (`Judge.work_per_device`), held to `flops_bound`, REDUNDANT where the row works and even the least its
     devices compute is past the least the reference does. Work its data decides, which a step states at its
     most (`StepFlops.bounded`: a dropless routing's every round, as many as its shards where it takes one or
-    two), may be none of it, on the layout and on the reference alike: the least is the rest of each, the
-    layout's over the reference's (`flops_least`: over the reference's most, a layout whose rounds are
-    most of its work read none of the rest as redundant), and the most (`flops_ratio`) proves no
-    layout REDUNDANT, as it ranks no layout's price (`dew.training.memory.device_price`, row 20752)."""
+    two), may be none of it: the least is the rest, the layout's over the reference's (`flops_least`), where
+    both leave out work their data decides or neither does, and the reference computes some exactly. A
+    layout that bounds work the reference counts exactly (a mixture's exchange, which one device runs none
+    of) has no least to judge: its rest over the reference's whole read a layout whose rounds are most of its
+    work as computing a fifth of the reference, so no redundancy in the rest could show. Its least stays
+    unjudged (None), as the most (`flops_ratio`) proves no layout REDUNDANT, as it ranks no layout's price
+    (`dew.training.memory.device_price`, row 20752)."""
     if not (compiled["flops_per_device"] and reference):
         return
     most, bounded = reference
     # Above one when devices compute what one device need not.
     devices = math.prod(compiled["mesh"].values())
-    ratio = compiled["flops_per_device"] * devices / most
-    least = (compiled["flops_per_device"] - compiled["bounded_per_device"]) * devices / (most - bounded)
-    row.update(flops_ratio=ratio, flops_least=least,
+    row.update(flops_ratio=compiled["flops_per_device"] * devices / most,
                flops_bound=flops_bound(sizes(fields), compiled["replicated"]))
+    if bool(compiled["bounded_per_device"]) != bool(bounded) or most <= bounded:
+        row.update(flops_least=None)
+        return
+    least = (compiled["flops_per_device"] - compiled["bounded_per_device"]) * devices / (most - bounded)
+    row.update(flops_least=least)
     if row["status"] == "works" and least > row["flops_bound"]:
         row["status"] = "REDUNDANT"
 
@@ -1577,8 +1583,9 @@ def run(models: Sequence[str], layouts: Sequence[str], *, dtype: str, seeds: int
             keep(rows)
             judged_whole = row["status"] in ("works", "REDUNDANT")
             least = row.get("flops_least", row.get("flops_ratio", float("nan")))
+            floor = "its data-decided rounds unjudged" if least is None else f"at least x{least:.2f}"
             said = (f"over {count} draws, flops x{row.get('flops_ratio', float('nan')):.2f} "
-                    f"(at least x{least:.2f}) of x{row.get('flops_bound', float('nan')):.2f}" if judged_whole
+                    f"({floor}) of x{row.get('flops_bound', float('nan')):.2f}" if judged_whole
                     else str(row.get("reason", row.get("error", "")))[:300])
             speak(f"[{model}/{name}] {row['status']} {said}")
     return rows
