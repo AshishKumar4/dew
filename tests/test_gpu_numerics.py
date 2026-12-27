@@ -40,7 +40,7 @@ import test_norm_swiglu as norm_swiglu_tests
 import test_precision_policy as precision_policy
 import test_schedulers as schedulers_tests
 import test_view_buffers as view_buffers
-from gpu_flow import Cell, covering, isolated, run_cells, when
+from gpu_flow import Cell, covering, isolated, parted, run_cells, when
 
 from dew.nn.kernels.generation import triton_runs
 from tools.weighting_reference import TABLES
@@ -153,11 +153,16 @@ def test_a_gpus_numerics_and_kernels_hold_on_this_gpu(group, tmp_path_factory):
     run_cells(covering(GROUPS[group](tmp_path_factory)))
 
 
-@kernel_matrix.on_its_gpus("norm_swiglu")
-def test_the_norm_swiglu_matrix_holds_on_this_gpu():
+NORM_PARTS = 5
+"""Split the row kernels by turn on each generation so the tier can schedule a cold lift of the
+training steps within its task budget."""
+
+
+@kernel_matrix.in_parts_on_its_gpus("norm_swiglu", NORM_PARTS)
+def test_the_norm_swiglu_matrix_holds_on_this_gpu(part):
     """The row kernels' check-1 matrix (`norm_swiglu_matrix`): RMS normalization, SwiGLU and the gated
     stream read fused into one entry, its training step on par, every cell on its own GPU."""
-    run_cells(kernel_matrix.cells_on("norm_swiglu", "gpu"))
+    run_cells(parted(kernel_matrix.cells_on("norm_swiglu", "gpu"), part, NORM_PARTS))
 
 
 @kernel_matrix.on_its_gpus("sinkhorn")
