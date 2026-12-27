@@ -36,7 +36,7 @@ loaded("dew._rime", source / "_rime/__init__.py")
 loaded("dew._rime.facts", source / "_rime/facts.py")
 targets_mod = loaded("dew.nn.kernels.targets", source / "nn/kernels/targets.py")
 
-device = targets_mod.sku_target("NVIDIA GB200")
+device = targets_mod.named_target("NVIDIA GB200")
 print(json.dumps(["jax" in sys.modules or "jaxlib" in sys.modules, device.bf16_peak]))
 """
 
