@@ -55,17 +55,17 @@ collection (a frozen base's, or as its rows' codes, `formats.CodedRows`, in `QUA
 def fetched_with_layers(params) -> bool:
     """Whether a stack brings any of `params` to the device with their layer: any in host memory but a table
     its layer looks rows up in (`LOOKUP_TABLES`)."""
-    return any(on_host(leaf) and not looked_up(at)
+    return any(on_host(leaf) and not looked_up(at, len(leaf.shape))
                for at, leaf in jax.tree_util.tree_leaves_with_path(params, is_leaf=_coded))
 
 
-def looked_up(at: tuple) -> bool:
-    """Whether the parameter at `at` is a table read by its rows (`LOOKUP_TABLES`), which stays in host memory
-    and sends those rows alone (`rows_at`)."""
-    from .sharding import parameter_path
+def looked_up(at: tuple, ndim: int) -> bool:
+    """Declared vocabulary rows, plus a layer's local lookups outside a bound model."""
+    from .sharding import looked_up as vocabulary, parameter_path
 
     names = parameter_path(at)
-    return any(names[-len(table):] == table for table in LOOKUP_TABLES)
+    return any(names[-len(table):] == table for table in LOOKUP_TABLES) or (
+        bool(names) and vocabulary(at, ndim))
 
 
 def fetched_layer(variables):
@@ -73,7 +73,8 @@ def fetched_layer(variables):
     stays where it lies (`LOOKUP_TABLES`), in whichever collection holds it: its parameters, or a frozen
     base's (`dew.batch.FROZEN`, a LoRA run's), whose table a training step reads by its rows alike."""
     return jax.tree_util.tree_map_with_path(
-        lambda at, leaf: leaf if looked_up(at) else fetched(leaf), dict(variables), is_leaf=_coded)
+        lambda at, leaf: leaf if looked_up(at, len(leaf.shape)) else fetched(leaf),
+        dict(variables), is_leaf=_coded)
 
 
 def _coded(leaf) -> bool:
@@ -238,8 +239,11 @@ def lying[R](function: Callable[..., R]) -> Callable[..., R]:
 
         def hosted(*values: jax.Array) -> R:
             given = list(leaves)
+            # Inside device_host the executing device is the CPU. Type operands
+            # like constants made there (e.g. an optimizer's ones_like). The
+            # enclosing call still consumes and produces host buffers.
             for index, value in zip(arrays, values, strict=True):
-                given[index] = value
+                given[index] = jax.device_put(value, jax.memory.Space.Device)
             called, named = structure.unflatten(given)
             return function(*called, **named)
 

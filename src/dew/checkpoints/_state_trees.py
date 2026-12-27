@@ -24,7 +24,7 @@ from dew import _records
 from dew._devices import deviceless
 from dew._records import JSON, record
 from dew.batch import Variables, under_roots
-from dew.distributed.held_rows import HeldRows
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.nn.kernels import options
 from dew.nn.kernels.options import program
 from dew.nn.kernels.selection import Unlowerable
@@ -278,11 +278,12 @@ def _refuse_reshaped(template, stored, where: str) -> None:
     among them) compared at its own rows, which a read pads or cuts the zero rows past (Orbax's
     `global_shape`); a key is stored as its key data."""
     rows = HeldRows.read()
+    written = rows.source or NO_TABLES
     held = ocp.tree.to_flat_dict(stored)
     wrong = [f"{'/'.join(name)} {tuple(held[name].shape)} for {tuple(want.shape)}"
              for name, want in ocp.tree.to_flat_dict(template).items()
              if name in held and not jnp.issubdtype(want.dtype, jax.dtypes.prng_key)
-             and rows.own_shape(tuple(map(str, name)), held[name].shape)
+             and written.own_shape(tuple(map(str, name)), held[name].shape)
              != rows.own_shape(tuple(map(str, name)), want.shape)]
     if wrong:
         raise ValueError(f"The checkpoint at {where} holds {', '.join(wrong[:6])}"
@@ -800,7 +801,7 @@ def _stored_base_template(keys, leaf, stored_base: Mapping, recorded: dict):
         return leaf
     recorded[keys] = leaf
     dev_sharding = None if sharding is None else sharding.with_memory_kind("device")
-    return jax.ShapeDtypeStruct(want.shape, want.dtype, sharding=dev_sharding)
+    return jax.ShapeDtypeStruct(leaf.shape, want.dtype, sharding=dev_sharding)
 
 
 def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
@@ -828,7 +829,7 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
                 if slot < len(avgs):
                     avgs[slot], profile_targets[slot] = _plane_template(avgs[slot], planes)
             # Expand selective later-slot requests to read any omitted predecessor leaves in stored dtype.
-            needed_by_slot: dict[int, dict[jax.tree_util.KeyPath, object]] = {}
+            needed_by_slot: dict[int, dict[jax.tree_util.KeyPath, jax.Array | jax.ShapeDtypeStruct]] = {}
             for slot, req_targets in profile_targets.items():
                 for keys, target_leaf in req_targets.items():
                     for prev_slot in range(slot):
@@ -848,12 +849,12 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
                     dev_sh = None if sh is None else sh.with_memory_kind("device")
                     if prev_slot == 0:
                         want = stored_base[keys]
-                        ancestor = jax.ShapeDtypeStruct(want.shape, want.dtype, sharding=dev_sh)
+                        ancestor = jax.ShapeDtypeStruct(target_leaf.shape, want.dtype, sharding=dev_sh)
                         injected_base.add(keys)
                     else:
                         want = profile_deltas[prev_slot][keys]
                         ancestor = jax.ShapeDtypeStruct(
-                            (np.dtype(want.dtype).itemsize, *want.shape), np.uint8,
+                            (np.dtype(want.dtype).itemsize, *target_leaf.shape), np.uint8,
                             sharding=_planes_sharding(dev_sh))
                         decode_keys.setdefault(prev_slot, set()).add(keys)
                     avgs[prev_slot] = _insert_keypath(avgs[prev_slot], keys, ancestor)

@@ -510,10 +510,9 @@ def _placements[Held](held: Held, variables: Variables, shardings: Placement[Var
         return sharding if shape == np.shape(leaf) else None
 
     leaves, structure = jax.tree_util.tree_flatten_with_path(held)
-    where = [shared.get(position) or variable(path, leaf) or replicated
-             for position, (path, leaf) in enumerate(leaves)]
-    takes = [variable(path, leaf) is not None and position not in shared
-             for position, (path, leaf) in enumerate(leaves)]
+    targets = [variable(path, leaf) for path, leaf in leaves]
+    where = [shared.get(i) or target or replicated for i, target in enumerate(targets)]
+    takes = [target is not None and i not in shared for i, target in enumerate(targets)]
     return structure.unflatten(where), structure.unflatten(takes)
 
 

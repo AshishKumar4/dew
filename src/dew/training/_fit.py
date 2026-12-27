@@ -69,6 +69,7 @@ from dew.distributed.batches import (
     source_place,
     split_fields,
 )
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.distributed.placement import MeshSpec, Placement, placed_shapes
 from dew.held_updates import waiting
 from dew.objectives.base import Initializer, Metric, Objective, TrainingScalar
@@ -81,7 +82,6 @@ from dew.telemetry.records import EvaluationFailed
 from dew.training.budget import Pause, Plateau, every_step, recorded
 from dew.training.cadence import AtSteps, Cadence, Counted
 from dew.training.cooldown import Branch, Cooldowns
-from dew.training.diloco import regrouped
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
 from dew.training.memory import CodeBounded, code_bytes
@@ -1120,16 +1120,17 @@ def afresh(initial: TrainState, made: optax.OptState, examples: int | None) -> T
     on that clock too (`dew.state.WindowStart`), and its schedules in the form the run's
     own optimizer makes (`made`, its init's shapes; `dew.optim_schedules.reclocked`), a DiLoCo run's in each
     group's inner state, its outer optimizer's as it is."""
-    consumed = Count.examples(examples)
-    if initial.inner is not None:
-        return dataclasses.replace(initial, consumed=consumed, inner=regrouped(
-            initial.inner, lambda own: dataclasses.replace(
-                own, opt_state=reclocked(own.opt_state, made),
-                deferred=waiting(made) if own.deferred is None else own.deferred,
-                accumulation=_rebased(own.accumulation, examples))))
-    return dataclasses.replace(initial, consumed=consumed, opt_state=reclocked(initial.opt_state, made),
-                               deferred=waiting(made) if initial.deferred is None else initial.deferred,
-                               accumulation=_rebased(initial.accumulation, examples))
+    def reset(own):
+        return dataclasses.replace(own, opt_state=reclocked(own.opt_state, made),
+                                   deferred=waiting(made) if own.deferred is None else own.deferred,
+                                   accumulation=_rebased(own.accumulation, examples))
+
+    initial = dataclasses.replace(initial, consumed=Count.examples(examples))
+    if initial.inner is None:
+        return reset(initial)
+    # Change the clocks in place along the replica axis. Taking groups apart to reset
+    # them would gather even untouched tables and optimizer moments from host memory.
+    return dataclasses.replace(initial, inner=jax.vmap(reset)(initial.inner))
 
 
 def _rebased(window: Accumulation | None, examples: int | None) -> Accumulation | None:
@@ -1816,6 +1817,7 @@ class Start:
     trainer's step key): only such a build's program a refit reads again (`start_build`)."""
     restoring: Future[tuple[TrainState, bytes | None]] | None = None
     """An array read or fresh draw under way. The caller has already admitted the input cursor."""
+    tables: HeldRows = NO_TABLES
 
     def pending(self, mesh: Mesh) -> int | Callable[[], tuple[TrainState, bytes | None]]:
         """The state bytes still to place, or the placement to finish before measuring free memory."""
@@ -1826,7 +1828,7 @@ class Start:
         from dew.training.distributed import placed_start
         from dew.training.execution import held_initializer
 
-        initializer, owned = held_initializer(objective, self.shardings.variables)
+        initializer, owned = held_initializer(objective, self.shardings.variables, tables=self.tables)
         return functools.partial(placed_start, self.placing, initializer, self.key, self.abstract,
                                  self.shardings, mesh, owned)
 

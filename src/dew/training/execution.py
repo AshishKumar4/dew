@@ -36,6 +36,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew.batch import FROZEN, PROBES, Variables, at_path, merge, placed_at, select, thaw
 from dew.distributed.batches import batch_shardings
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.distributed.host import transfer
 from dew.distributed.placement import placed_shapes
 from dew.inference.banks import (
@@ -758,7 +759,7 @@ def held_banks(objective, held: Variables | None, placement=None, *, shared: boo
     return banked_frozen(objective, held, stack, held_release(held) if shared else None, nested=True)
 
 
-def held_initializer(objective, placement=None, *, shared: bool = False):
+def held_initializer(objective, placement=None, *, shared: bool = False, tables: HeldRows = NO_TABLES):
     """`objective`'s initializer (`Objective.initializer`, a subclass's own among them), its held operands
     (`variables`, the held tree `initializer_of` binds) as `held_banks` lays the objective's held tree out
     (`shared` its), and the positions among its leaves of the banks it stacked, which nothing else holds:
@@ -775,6 +776,8 @@ def held_initializer(objective, placement=None, *, shared: bool = False):
     if bound is None or jax.tree.structure(bound) != jax.tree.structure(held_traced(held)):
         return resolved, frozenset()
     operands = held_untraced(bound)
+    if tables.entries:
+        operands = tables.operands(operands, placement, stacked)
     banked = held_traced(held_banks(objective, operands, placement, shared=shared, stacked=stacked))
     initializer = type(resolved)(resolved.func, *resolved.args, **{**resolved.keywords, "variables": banked})
     return initializer, frozenset(position for position, leaf in enumerate(jax.tree.leaves(initializer))

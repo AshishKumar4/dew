@@ -62,6 +62,7 @@ from dew.distributed.batches import (
     source_place,
     split_fields,
 )
+from dew.distributed.held_rows import NO_TABLES
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
@@ -498,7 +499,10 @@ class Trainer(Generic[Loss, Effects]):
         # The optimizer reads the axes the tree boxes (`optim.declaring`), Muon's grouping among them, each
         # rule a stage-local run's leaves as its layers (`StageLocal.held`).
         with self._staging.held():
-            opt_state = self.optimizer.init(params["params"])
+            tables = self._staging.tables
+            weights = params["params"]
+            opt_state = self.optimizer.init(tables.under(("params",)).trimmed(weights)
+                                            if tables.pads_parameters else weights)
         if NVFP4_HISTORY in params and holds_back(opt_state):
             # What the calls an optimizer applies no update in record waits for the one that does (row 12994).
             params = {**params, NVFP4_PENDING: pending_amax(params[NVFP4_HISTORY])}
@@ -530,7 +534,7 @@ class Trainer(Generic[Loss, Effects]):
     def stored(self, state: TrainState) -> TrainState:
         """`state` with a stage-local run's layers on `layers_N`, whole on every stage, every mirror alike,
         each host table at its own rows: for a reader by layer name (an export), each layer on each device."""
-        return self._staging.state(self._staging.stored(state), self._staging.tables.trimmed)
+        return self._staging.tables.trimmed(self._staging.stored(state))
 
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
@@ -542,7 +546,7 @@ class Trainer(Generic[Loss, Effects]):
         state = self.initial_state(initializer, key)
         state = dataclasses.replace(state, variables=banked_frozen(
             self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
-        return self._staging.state(state, self._staging.held_staged)
+        return self._staging.tables.padded(self._staging.state(state, self._staging.staged))
 
     @property
     def key(self) -> jax.Array:
@@ -895,7 +899,8 @@ class Trainer(Generic[Loss, Effects]):
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
         from dew.training.execution import held_initializer
 
-        (initializer, _), key = held_initializer(self.objective), self.key
+        tables = self._staging.tables if self.layout.host_parameters and not self.host_master else NO_TABLES
+        (initializer, _), key = held_initializer(self.objective, tables=tables), self.key
         self._handed_ahead()
         if self.host_master:
             from dew.distributed.host import transfer
@@ -921,7 +926,7 @@ class Trainer(Generic[Loss, Effects]):
         abstract = _restoring.stamped(self, abstract)
         shardings, validation = self._validated(abstract)
         return Start(initializer, key, abstract, draw.through, draw.built, step, shardings, draw.replay,
-                     validation.device_bytes, kept=stated is not None)
+                     validation.device_bytes, kept=stated is not None, tables=tables)
 
     def _placed(self, start: Start, *, positioned: bool
                 ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
@@ -1651,7 +1656,7 @@ class Trainer(Generic[Loss, Effects]):
             return (int(initial.step), None,
                     lambda begun=None: self._staging.supplied(
                         initial, lambda staged: self._validated(staged)[0], consumed=True, sources=handed),
-                    self._staging.stacked_shapes(initial), None)
+                    self._staging.supplied_shapes(initial)[1], None)
         assert resumed is not None
         start = streaming.laid_start(self, run, dataset, resumed)
         if checkpoints is None or start.resume is None:

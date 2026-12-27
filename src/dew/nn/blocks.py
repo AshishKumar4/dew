@@ -31,11 +31,13 @@ from .sharding import (
     automatic_axes,
     constrain,
     constrained,
+    declared_axes,
     explicit_spec,
     manual_map,
     placed_on_mesh,
     rows_taken,
     spec_partitions,
+    stored_path,
     typed_mesh,
     whole_spec,
 )
@@ -492,10 +494,15 @@ class TokenEmbedding(nn.Embed):
     def __call__(self, inputs: jax.Array) -> jax.Array:
         if not jnp.issubdtype(inputs.dtype, jnp.integer):
             raise ValueError("Input type must be an integer or unsigned integer.")
-        if isinstance(self.embedding, CodedRows):
+        if on_host(self.embedding):
+            path = tuple(jax.tree_util.DictKey(name) for name in ("params", *self.path, "embedding"))
+            axes = declared_axes(stored_path(path), 2) or (None, None)
+            ids = jnp.zeros_like(inputs) if self.num_embeddings == 1 else inputs
+            rows = host_rows(self.embedding, ids, self.dtype or self.rows_dtype, axes)
+        elif isinstance(self.embedding, CodedRows):
             # Frozen: its rows decoded, no gradient to keep from a padding row.
             return rows_at(self.embedding, inputs).astype(self.dtype or jnp.float32)
-        if self.num_embeddings == 1:
+        elif self.num_embeddings == 1:
             values = jnp.broadcast_to(self.embedding, (*inputs.shape, self.features))
             rows, = self.promote_dtype(values, dtype=self.dtype, inexact=False)
             if rows is None:
