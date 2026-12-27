@@ -847,7 +847,7 @@ class Decide(SavedRunTask, InItsForm):
             hold_sources(artifact, str(path.parent), self.tokenizer)
             write_atomically(path, saved.written())
 
-        plan = native_plan(self.variables, record(artifact, "decision"), weights.step, why=why,
+        plan = native_plan(self.model, self.variables, record(artifact, "decision"), weights.step, why=why,
                            averaged=weights.ema)
         return replace(plan, head=HeadFiles({}, files={TASK_FILE: write_task}))
 

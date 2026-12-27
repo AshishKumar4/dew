@@ -50,10 +50,13 @@ from dew.interop.safetensors_io import (
 )
 
 if TYPE_CHECKING:
+    from flax import linen as nn
+
     from dew.batch import Variables
     from dew.interop.hf_decoders import ExportTokenizer
     from dew.interop.layouts import Unwritable
     from dew.interop.pretrained import Pretrained
+    from dew.nn.wrapping import HeadedModel
 
 type Part = tuple[Mapping[str, object], Mapping[str, np.ndarray]]
 """One folder of a model's release: its config and its tensors by their names there."""
@@ -416,20 +419,27 @@ def bundle_plan(bundle: Pretrained, variables: Mapping[str, object] | None = Non
                        envelope=envelope)
 
 
-def native_plan(variables: Variables, record: Mapping[str, object], step: int, *, why: str = "",
-                averaged: bool = False, records: Sequence[tuple[epath.Path, PurePath]] = ()) -> ReleasePlan:
+def native_plan(model: nn.Module | HeadedModel | None, variables: Variables, record: Mapping[str, object],
+                step: int, *, why: str = "", averaged: bool = False,
+                records: Sequence[tuple[epath.Path, PurePath]] = ()) -> ReleasePlan:
     """The native release of a run's step (0 for a model released outside a run): its variables, the files
     its task keeps by the step, and in its record the run's declaration `record`, whether `variables` are
     its average and why no family's layout writes its model where one was asked (`why`, the layout's
-    reason): `ReleasedRun.of` reads `run`, `step`, `averaged` and `unstated`."""
+    reason): `ReleasedRun.of` reads `run`, `step`, `averaged` and `unstated`. A host table that a live
+    state holds padded is written at the rows `model` draws it in (`export_rows`, row 19475); None for the
+    variables of a saved step, which every read gives at their own rows (`Checkpoints.stored`)."""
     import orbax.checkpoint as ocp
 
     from dew._records import json_value
     from dew.batch import unboxed
     from dew.checkpoints._packed import _stored, packed_fields
+    from dew.interop.drawn import export_rows
 
     task: dict[str, object] = {"run": json_value(record, "run"), "step": step, "averaged": averaged}
-    stored = _stored(unboxed(variables))
+    variables = unboxed(variables)
+    if model is not None:
+        variables = export_rows(model, variables, hosted_only=True)
+    stored = _stored(variables)
     if fields := packed_fields(stored):
         # The same named planes and logical depths as a step, even for
         # two matrices with the same physical padding.
