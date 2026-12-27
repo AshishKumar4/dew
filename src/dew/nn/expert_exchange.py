@@ -564,6 +564,9 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     del saved
     runs, plain_call, rebuilt, landing_rows, share, axes, lazy_plain, lazy_consts = stages
     rounds, leaves, wide, runs_held, cur_plain, rebuilt_held = operands
+    # Saved a device apart (an unchecked `shard_map`'s residual), the count is made every device's again: a
+    # compiler takes the exchanges of a loop whose condition it sees is the same on all of them.
+    rounds = jax.lax.pmax(rounds, axes)
     active_plain = lazy_consts if lazy_plain else cur_plain
     send, pull_send = jax.vjp(rebuilt, rebuilt_held)
     # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.

@@ -21,6 +21,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - Hybrid servers can lay prompts of different lengths end to end when that saves time. Gated delta net
   and Kimi delta attention layers pass state between each prompt's 64-token pieces. Equal-length prompts
   still run one per row.
+- A server's step that admits a prompt reads its drawing rows as a step that only draws does, by a launch
+  of their own. They shared one with the prompts' tokens, each row's one query padded to a prompt tile's,
+  so a few tokens admitted beside many drawing rows cost a step far more than the tokens did.
 - A server weighs every number of waiting prompts a step could read, at every width, before it takes one. It
   stopped at the first number that lost more than the one before it and missed a better one past that.
 - A weight push (`NCCLPush`, `SafetensorsReload`) casts each tensor as it sends it, once an adapter is merged.
