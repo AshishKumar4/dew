@@ -354,10 +354,7 @@ def dew_path(fn):
     if isinstance(fn, _Windowed):
         return _Windowed(dew_path(fn.fn))
 
-    # Declaring another Dew path changes only the comparison. Preserve
-    # a jit's lowering method, which lives on its type, so a NumPy draw
-    # does not force another trace of a program already staged by JAX.
-    @functools.wraps(fn, assigned=(*functools.WRAPPER_ASSIGNMENTS, "lower"))
+    @functools.wraps(fn)
     def path(*inputs, **options):
         return fn(*inputs, **options)
     path.dew_path = True
@@ -381,7 +378,11 @@ def _compiles(fn) -> bool:
     """Whether the gate compiles `fn` itself: a plain function, not an arm it runs as given, a program
     already compiled (a jit) or an arm of Dew's own programs (`dew_programs`)."""
     fn = fn.fn if isinstance(fn, _Windowed) else fn
-    return not (_given(fn) or getattr(fn, "dew_programs", False) or hasattr(fn, "lower"))
+    # A dew_path declaration only forwards its arguments. Its operand
+    # can already be staged. Keep the declaration itself intact for the
+    # independent choices of rounding and compiler options in _compiled.
+    program = getattr(fn, "__wrapped__", fn) if getattr(fn, "dew_path", False) else fn
+    return not (_given(fn) or getattr(fn, "dew_programs", False) or hasattr(program, "lower"))
 
 
 def _refuse_numpy_arms(draw, *arms) -> None:
