@@ -2411,3 +2411,15 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
     measured = scanning(lowered) if train else lowered
     four = measured(4)
     assert measured(8) - four < four / 10
+
+
+def test_a_recomputed_pass_keeps_its_own_answer_from_the_recordings_around_it():
+    """A recomputed pass (`spanned.in_recomputed`) answers its fact (`in_recomputed_pass`) to what it traces
+    alone: a recording around it (a step's at its compile point) holds no answer the pass gives, so what it
+    holds is taken again outside the pass, where its caller's own answer holds, not traced again."""
+    from dew import _facts
+    from dew.nn.backbones import spanned
+
+    with _facts.recording() as reads, spanned.in_recomputed():
+        assert spanned.in_recomputed_pass()
+    assert not spanned.in_recomputed_pass() and _facts.still(reads), reads
