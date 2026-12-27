@@ -58,7 +58,8 @@ def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, V
                     if jax.tree.leaves(asked) else {})
         # Each tree the template asks, one whose every leaf the store holds or `unread` names among them.
         asked_trees = {name: restored.get(name, {}) for name in template}
-        restored = tables.trimmed(checkpoints._with_frozen(asked_trees, frozen, held, on_host=True))
+        restored = tables.trimmed(checkpoints._with_frozen(
+            asked_trees, snapshot.custom_metadata or {}, held, on_host=True))
     cast = set() if storage is None else parameter_paths(template["variables"], parameter_roots)
     restored = jax.tree_util.tree_map_with_path(
         lambda path, leaf: leaf.astype(jax.dtypes.canonicalize_dtype(

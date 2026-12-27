@@ -1000,7 +1000,7 @@ def _bank_plan(model: BankedStacks, source: LayerBanks, mesh: MeshSpec | Mesh | 
     device_mesh = resolve_mesh(DefaultMesh() if mesh is None else mesh)
     chosen = DefaultLayout() if layout is None else layout
     placement = chosen.offloaded(device_mesh, shapes)
-    chosen.check(shapes["params"], placement["params"], device_mesh)
+    chosen.check(shapes, placement, device_mesh)
     entries = entry_tree(placement, sites)
     outside = [jax.tree_util.keystr(path) for path, sharding in
                jax.tree_util.tree_flatten_with_path(entries)[0] if sharding.memory_kind == "pinned_host"]

@@ -54,60 +54,49 @@ def _stored(tree):
     return jax.tree.map(lambda node: stored(node) if _packed(node) else node, tree, is_leaf=_packed)
 
 
-def packed_fields(variables) -> dict:
-    """Packed fields absent from the array tree, notably the true depth
-    of a weight whose words include stage padding. The planes identify
-    the matrix type and the stored digest still authenticates its form.
+def packed_fields(tree: Mapping) -> dict:
+    """The tree of packed nodes before Orbax serializes them as mappings.
+    Each terminal holds a registered type and the static fields absent
+    from the arrays. Keep path components separate, including nested
+    variables trees, lists and names containing a slash.
     """
-    from dew.nn.dense import QUANTIZATION
-    from dew.nn.kernels.formats import RECORDS
+    from dew.nn.kernels.formats import RECORDS, CodedRows
 
-    if not isinstance(variables, Mapping) or QUANTIZATION not in variables:
-        return {}
-    records = {description.type: description for description in RECORDS.values()}
-    leaves, _ = jax.tree_util.tree_flatten_with_path(variables[QUANTIZATION], is_leaf=_record)
-    return {"/".join(_names(path)): {field: getattr(node, field) for field in fields}
-            for path, node in leaves if _record(node) and (fields := records[type(node)].static)}
-
-
-def quantization_records(collection):
-    """Orbax stores dataclasses as dictionaries. Put each plane back in
-    its registered record before matching paths or checking content.
-    A coded lookup has no form digest and is its own record.
-    """
-    from dew.nn.kernels.formats import RECORDS, CodedRows, record_of
-
-    tables = frozenset(field.name for field in dataclasses.fields(CodedRows))
-    formats = {frozenset((*record.leaves, "form")): cls for cls, record in RECORDS.items()}
-
-    def visit(node):
-        if not isinstance(node, Mapping):
-            return node
-        names = frozenset(node)
-        if names == tables:
-            return CodedRows(**node)
-        if (kind := formats.get(names)) is not None:
-            matrix = kind(**{key: node[key] for key in RECORDS[kind].leaves})
-            return record_of(matrix, node["form"])
-        return {key: visit(child) for key, child in node.items()}
-
-    return {name: visit(node) for name, node in collection.items()}
+    kinds = {record.type: (kind.__name__, record.static) for kind, record in RECORDS.items()}
+    kinds[CodedRows] = (CodedRows.__name__, ())
+    fields = {}
+    for path, node in jax.tree_util.tree_leaves_with_path(tree, is_leaf=lambda x: type(x) in kinds):
+        if type(node) in kinds:
+            name, static = kinds[type(node)]
+            *parents, key = _names(path)
+            at = fields
+            for parent in parents:
+                at = at.setdefault(parent, {})
+            at[key] = [name, {field: getattr(node, field) for field in static}]
+    return fields
 
 
-def typed_variables(variables, custom: Mapping):
-    """A model's matrix types on shapes and template-free reads.
-    New steps hold the logical depths of padded matrices in their
-    metadata. Older model declarations give the dense parameter shapes.
+def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bool = False):
+    """Recover the registered nodes in a step or the subtree at `root`.
+    A frozen store's digest reads the checkpoint records in their declared
+    field order. A model read then checks their forms and returns matrices.
+    Ordinary mappings retain their structure, even in a quantization collection.
     """
     from dew.batch import thaw
+    from dew.checkpoints._state_trees import _at
     from dew.nn.backbones.layer_names import group_layers
     from dew.nn.dense import QUANTIZATION
-    from dew.nn.kernels.formats import RECORDS, NvFp4, restored
+    from dew.nn.kernels.formats import RECORDS, CodedRows, NvFp4, record_of, restored
 
-    if QUANTIZATION not in variables:
-        return variables
-    fields = custom.get("packed", {})
-    types = {record.type: cls for cls, record in RECORDS.items()}
+    # Only older train states lack descriptors. A user's mapping has
+    # no reserved collection names and never infers a type from its keys.
+    legacy = "packed" not in custom and not custom.get("tree")
+    fields = _at(custom.get("packed", {}), root)
+    if not fields and not legacy:
+        return tree
+    kinds = {cls.__name__: cls for cls in (*RECORDS, CodedRows)}
+    forms = {frozenset((*record.leaves, "form")): cls for cls, record in RECORDS.items()}
+    forms[frozenset(field.name for field in dataclasses.fields(CodedRows))] = CodedRows
 
     @functools.cache
     def declared_depths() -> dict[tuple[str, ...], int]:
@@ -124,26 +113,46 @@ def typed_variables(variables, custom: Mapping):
         return {(*prefix, *_names(path)): leaf.shape[-2]
                 for path, leaf in jax.tree_util.tree_leaves_with_path(params) if leaf.ndim >= 2}
 
-    def matrix(path, node):
-        if not _record(node):
+    def visit(node, fields, path):
+        if isinstance(fields, list):
+            name, static = fields
+            kind = kinds[name]
+        elif legacy and QUANTIZATION in path and isinstance(node, Mapping) and frozenset(node) in forms:
+            kind, static = forms[frozenset(node)], {}
+        elif _record(node):
+            # A frozen collection already read through its typed metadata.
+            kind = next(cls for cls, record in RECORDS.items() if isinstance(node, record.type))
+            static = {key: getattr(node, key) for key in RECORDS[kind].static}
+        elif isinstance(node, Mapping) and (legacy or fields):
+            return {key: visit(value, (fields or {}).get(str(key)), (*path, str(key)))
+                    for key, value in node.items()}
+        elif isinstance(node, list | tuple) and (legacy or fields):
+            return type(node)(visit(value, (fields or {}).get(str(i)), (*path, str(i)))
+                              for i, value in enumerate(node))
+        else:
             return node
-        kind = types[type(node)]
-        names = _names(path)
-        static = fields.get("/".join(names))
-        leaves = {key: getattr(node, key) for key in RECORDS[kind].leaves}
-        bank = kind(**leaves, **(static or {}))
-        if static is None and isinstance(bank, NvFp4):
-            # A bank of identical layers stores one leading layer axis.
+
+        if kind is CodedRows:
+            return kind(**node) if isinstance(node, Mapping) else node
+        if _packed(node):
+            return node
+        record = RECORDS[kind]
+        fields = node if isinstance(node, Mapping) else vars(node)
+        bank = kind(**{key: fields[key] for key in record.leaves}, **static)
+        if legacy and isinstance(bank, NvFp4) and not static:
+            # An old bank of identical layers stores one leading layer axis.
+            names = path[path.index(QUANTIZATION) + 1:]
             dense_path = tuple(f"layers_{run.start}" if (run := group_layers(name)) else name
                                for name in names if name != "stages")
             depth = declared_depths().get(dense_path)
             if depth is not None and depth != bank.shape[-2]:
                 bank = dataclasses.replace(bank, depth=depth)
-        return restored(bank, node) if isinstance(node.form, jax.Array | np.ndarray) else bank
+        record = record_of(bank, fields["form"]) if isinstance(node, Mapping) else node
+        if records:
+            return record
+        return restored(bank, record) if isinstance(record.form, jax.Array | np.ndarray) else bank
 
-    records = quantization_records(variables[QUANTIZATION])
-    banks = jax.tree_util.tree_map_with_path(matrix, records, is_leaf=_record)
-    return {**variables, QUANTIZATION: banks}
+    return visit(tree, fields, root)
 
 
 def _stored_template(tree, stored):
