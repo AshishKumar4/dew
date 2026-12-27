@@ -18,7 +18,7 @@ from lane_environment import outside_any_cluster
 from process_support import device_flags, raised
 from reference_error import as_given, assert_as_exact
 
-from dew._cli.launch import coordinator_port
+from dew._cli.launch import FAILURE_GRACE, coordinator_port
 from dew.distributed.placement import parameter_axes
 from dew.parity import FEWEST_SEEDS
 from dew.parity_stages import staged_units
@@ -78,10 +78,15 @@ def finished(process: subprocess.Popen, timeout: float = 600) -> subprocess.Comp
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        # SIGTERM, not the SIGKILL a timed-out run sends: the launcher stops
-        # its ranks, which run in sessions of their own, before it exits.
+        # A test deadline is a failed run. A first signal asks the launcher
+        # for graceful shutdown. Its second stops every remaining rank's
+        # process group, including those that ignore the first signal.
         process.terminate()
-        stdout, stderr = process.communicate(timeout=60)
+        try:
+            stdout, stderr = process.communicate(timeout=FAILURE_GRACE)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            stdout, stderr = process.communicate()
         pytest.fail(f"the pool was still running after {timeout}s\n{stdout}{stderr}")
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
