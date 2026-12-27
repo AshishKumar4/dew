@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import types
 from pathlib import Path
@@ -133,6 +134,21 @@ def test_a_full_disk_loses_the_environment_least_recently_asked_for_a_call(tmp_p
         assert left() == {"sealed", "held", "newer", "asked"}
         assert left() == left() == {"sealed", "held", "asked"}
     assert left() == left() == {"sealed", "asked"}
+
+
+def test_each_short_disk_loses_an_environment_and_one_with_room_none(tmp_path, monkeypatch):
+    """Environments on two disks, the least recently asked for on the one with room: the other, short of the
+    room asked for, loses its own (its disk was not read)."""
+    with run_from("environments", "tools") as environments, tempfile.TemporaryDirectory(dir="/dev/shm") as other:
+        roomy, short = tmp_path / "roomy", Path(other) / "short"
+        assert tmp_path.stat().st_dev != Path(other).stat().st_dev
+        for folder, hours in (roomy, 40), (short, 9):
+            folder.mkdir()
+            os.utime(folder, (time.time() - hours * 3600,) * 2)
+        monkeypatch.setattr(environments.shutil, "disk_usage",
+                            lambda path: types.SimpleNamespace(free=3 if path == tmp_path else 1))
+        environments.evict([(each.with_suffix(".lock"), each) for each in (roomy, short)], 2)
+        assert (roomy.exists(), short.exists()) == (True, False)
 
 
 def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path):
