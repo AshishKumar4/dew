@@ -494,14 +494,21 @@ class TokenEmbedding(nn.Embed):
     def __call__(self, inputs: jax.Array) -> jax.Array:
         if not jnp.issubdtype(inputs.dtype, jnp.integer):
             raise ValueError("Input type must be an integer or unsigned integer.")
+        # Relative indices and padding_idx address the model's vocabulary. A shard
+        # layout may keep additional rows which no input token can address.
+        padding = padded_row(self.padding_idx, self.num_embeddings)
+        valid = None
+        if self.embedding.shape[0] != self.num_embeddings:
+            inputs = _from_the_first(inputs, self.num_embeddings)
+            valid = (inputs >= 0) & (inputs < self.num_embeddings)
+            inputs = jnp.where(valid, inputs, 0)
         if on_host(self.embedding):
             path = tuple(jax.tree_util.DictKey(name) for name in ("params", *self.path, "embedding"))
             axes = declared_axes(stored_path(path), 2) or (None, None)
             ids = jnp.zeros_like(inputs) if self.num_embeddings == 1 else inputs
             rows = host_rows(self.embedding, ids, self.dtype or self.rows_dtype, axes)
         elif isinstance(self.embedding, CodedRows):
-            # Frozen: its rows decoded, no gradient to keep from a padding row.
-            return rows_at(self.embedding, inputs).astype(self.dtype or jnp.float32)
+            rows = rows_at(self.embedding, inputs).astype(self.dtype or jnp.float32)
         elif self.num_embeddings == 1:
             values = jnp.broadcast_to(self.embedding, (*inputs.shape, self.features))
             rows, = self.promote_dtype(values, dtype=self.dtype, inexact=False)
@@ -509,10 +516,12 @@ class TokenEmbedding(nn.Embed):
                 raise ValueError("Embedding dtype promotion must return an array")
         else:
             rows = table_rows(self.embedding, inputs, self.dtype or self.embedding.dtype)
-        padding = padded_row(self.padding_idx, self.num_embeddings)
+        if valid is not None:
+            rows = jnp.where(valid[..., None], rows, jnp.nan)
         if padding is None:
             return rows
-        return jnp.where((inputs == padding)[..., None], jax.lax.stop_gradient(rows), rows)
+        ids = inputs if valid is not None else _from_the_first(inputs, self.num_embeddings)
+        return jnp.where((ids == padding)[..., None], jax.lax.stop_gradient(rows), rows)
 
 
 class FourierEmbedding(nn.Module):
