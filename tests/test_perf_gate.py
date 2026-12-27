@@ -64,10 +64,14 @@ def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(ga
     following, last = trees.pop("next"), trees.pop("last")
     pythons = {name: gate.environment(tree, "cpu", cache) for name, tree in trees.items()}
     assert pythons["main"] != pythons["head"]
-    # One built before its interpreter held it is given what holds it when it is next asked for.
+    # One built before its interpreter held it is given what holds it when it is next asked for, but one made
+    # read-only is served as it is.
     [holds] = pythons["head"].parent.parent.glob("lib/*/site-packages/environment_used.pth")
     holds.unlink()
-    assert gate.environment(trees["head"], "cpu", cache) == pythons["head"]
+    for sealed in (True, False):
+        holds.parent.chmod(0o555 if sealed else 0o755)
+        assert gate.environment(trees["head"], "cpu", cache) == pythons["head"]
+        assert holds.is_file() is not sealed
     for (name, tree), version in zip(trees.items(), ("1.0", "2.0"), strict=True):
         assert imported(tree, pythons[name]) == (version, tree / "src" / "dew" / "__init__.py")
 
@@ -86,6 +90,11 @@ def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(ga
         built = gate.environment(following, "cpu", cache)
         assert (unused / "complete").is_file()
         running.stdin.write("\n")
+    # Read-only, another's to remove, it stays, whoever asks; writable, it goes before the next installs.
+    unused.chmod(0o555)
+    load("environments").drop_unused(cache / f"{unused.name}.lock")
+    assert (unused / "complete").is_file()
+    unused.chmod(0o755)
     install = last / "tools" / "install_environment.sh"
     install.write_text(f"test ! -e '{unused}' || exit 9\n" + install.read_text())
     kept = {shared, built, gate.environment(last, "cpu", cache)}

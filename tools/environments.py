@@ -85,8 +85,9 @@ def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Pa
             subprocess.run(install(executable), cwd=cwd, check=True)
             (venv / "complete").touch()
         [packages] = venv.glob("lib/python*/site-packages")
-        # A new one, or one built before any held.
-        if not (holds := packages / "environment_used.pth").is_file():
+        # A new one, or one built before any held, but none its owner sealed: a CI node's session makes its own
+        # read-only and checks each file of it.
+        if os.access(packages, os.W_OK) and not (holds := packages / "environment_used.pth").is_file():
             used = venv.parent / f"{venv.name}.used"
             used.touch()
             holds.write_text(HOLDS.format(used=str(used)))
@@ -104,13 +105,13 @@ locked shared for the process's life, which holds in another process namespace t
 def drop_unused(lock: Path) -> None:
     """The environment beside `lock` deleted if nothing asked for it in `UNUSED_SECONDS`: each ask opens the
     lock for writing, which dates it (`built`). One being built or run in is left, its lock or its `.used`
-    file held."""
+    file held, as is one made read-only, which its owner removes itself."""
     unused = lock.with_suffix("")
     with (open(lock) as asked, open(lock.with_suffix(".used"), "a") as used,
           contextlib.suppress(BlockingIOError)):
         for each in asked, used:
             fcntl.flock(each, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if unused.exists() and os.fstat(asked.fileno()).st_mtime < time.time() - UNUSED_SECONDS:
+        if os.access(unused, os.W_OK) and os.fstat(asked.fileno()).st_mtime < time.time() - UNUSED_SECONDS:
             # Its mark first: one half deleted as this is stopped is built again when asked for.
             (unused / "complete").unlink(missing_ok=True)
             shutil.rmtree(unused)
