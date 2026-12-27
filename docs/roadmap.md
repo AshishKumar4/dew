@@ -17,6 +17,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The kernel challenge's lessons in the templates. [5271]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19914, 19967, 20007, 20389, 20390, 20400, 20607, 20611, 20612, 20614, 20672, 20729, 20731, 20736]
 - P0 findings. [16706, 20045, 20046, 20063]
+- Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20645, 20742]
 - The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20394, 20609, 20665, 20689, 20728, 20732]
 - Cached and block visibility on the template's spans. [245]
 - One attention algebra: state, visibility, hooks. [1293]
@@ -72,7 +73,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
-- Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20645]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - algebra.md and the engine agree. [20618]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
