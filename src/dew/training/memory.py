@@ -8,12 +8,10 @@ splits the step's batch until the step fits everywhere
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import contextvars
 import dataclasses
 import functools
-import heapq
 import json
 import logging
 import math
@@ -25,6 +23,7 @@ from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
+import rime as _rime
 from flax import linen as nn
 from jax._src import config as jax_config
 from jax.sharding import AbstractMesh, Mesh, NamedSharding
@@ -63,6 +62,8 @@ from dew.telemetry.room import admission, available, spare_bytes, unclaimed
 from dew.training.live_buffers import UNPLACED, Fused, LiveInterval, assignment_of
 
 if TYPE_CHECKING:
+    from rime._rime import RematSpanDict
+
     from dew.nn.backbones.decoder_block import RematPolicy
 
 _log = logging.getLogger(__name__)
@@ -1083,7 +1084,7 @@ class LiveProfile:
                 # past the backward's start too, is one the stack is built for (train 1497's F2: a forward's
                 # read inside the backward cut, a 90-byte peak priced at 70).
                 read = [position for position, op_name in uses if not backward_made(op_name)]
-            return max(read, default=interval.start) + 1
+            return min(interval.end, max(read, default=interval.start) + 1)
 
         def read_by(interval: LiveInterval, backward: bool) -> bool:
             # Read while it holds the value by the backward's ops (each read placed and named), or by any
@@ -1110,13 +1111,6 @@ class LiveProfile:
             for interval in whole))
 
     @functools.cached_property
-    def _events(self) -> list[tuple[int, int, int]]:
-        """Each buffer's start and end, in the schedule's order: (position, whether it starts, its index);
-        ends before starts at one position, as an interval is half-open."""
-        return sorted(event for index, buffer in enumerate(self.held)
-                      for event in ((buffer.start, 1, index), (buffer.end, 0, index)))
-
-    @functools.cached_property
     def most(self) -> int:
         """Its peak, every buffer kept (`peak`)."""
         return self.peak()
@@ -1136,52 +1130,32 @@ class LiveProfile:
         reads a rung recomputes, is never built: every buffer of it, the zeros its loop fills and each
         step's write among them, is made none; one its loop fills it through neither asks for it nor drops
         it (`Held.filling`)."""
-        held = self.held + tuple(added)
-        # A value its loop fills a stack through is no residual a rung recomputes: held whole while its stack
-        # is built, made none with it where it is not (review of row 12463).
-        keeps = [buffer.filling or kept(buffer) for buffer in self.held] + [True] * len(added)
-        # A residual not kept ends where its forward last reads it, ahead of any end at that position.
-        remade = [not keeps[index] and recomputed(buffer) for index, buffer in enumerate(self.held)]
-        # A stack held for the backward alone, a row a step, is built by no rung that recomputes it (row
-        # 12463: a cold 4B start's forward held 167 GiB of its stacks' in-loop values, none a residual, and
-        # no remat was priced to free them).
-        unbuilt = ({buffer.stack for buffer in self.held if buffer.stack is not None}
-                   - {buffer.stack for index, buffer in enumerate(self.held)
-                      if buffer.stack is not None and not buffer.filling and not remade[index]})
-        for index, buffer in enumerate(self.held):
-            if buffer.stack is not None and buffer.stack in unbuilt:
-                keeps[index] = remade[index] = False
-        cut = sorted((buffer.start + 1 if buffer.until is None else buffer.until, -1, index)
-                     for index, buffer in enumerate(self.held) if remade[index])
-        extra = sorted(event for at, buffer in enumerate(added, len(self.held))
-                       for event in ((buffer.start, 1, at), (buffer.end, 0, at)))
-        events: Iterable[tuple[int, int, int]] = (self._events if not added and not cut
-                                                  else heapq.merge(self._events, extra, cut))
-        covering: dict[tuple[int, int], collections.Counter[int]] = {}
-        live = most = 0
-
-        def moved(index: int, starts: bool) -> None:
-            nonlocal live, most
-            buffer = held[index]
-            size = buffer.bytes
+        # Rime owns the sweep, including overlapping aliases and unbuilt stacks. A fixed rung
+        # drops its residuals together. Only the forward part of a remade value is held in
+        # this schedule: the layer's replay is charged separately by `ladder.priced`.
+        storage: dict[tuple[int, int], int] = {}
+        stacks: dict[tuple[int, int], int] = {}
+        spans: list[RematSpanDict] = []
+        for index, buffer in enumerate(self.held + tuple(added)):
+            keep = index >= len(self.held) or buffer.filling or kept(buffer)
+            remake = not keep and recomputed(buffer)
+            # A removed non-remat member costs no memory but still distinguishes
+            # its stack from one whose every non-fill member is recomputed.
+            size = buffer.bytes if keep or remake else 0
             if buffer.scaled or (forecast_from is not None and buffer.scaled is None):
                 size = -(-size * (forecast_from or 1) // split)
-            sizes = covering.setdefault((buffer.trace, buffer.storage), collections.Counter())
-            before = max(sizes, default=0)
-            sizes[size] += 1 if starts else -1
-            if not sizes[size]:
-                del sizes[size]
-            live += max(sizes, default=0) - before
-            most = max(most, live)
-
-        for _, starts, index in events:
-            if starts < 0:
-                moved(index, starts=False)
-            elif keeps[index]:
-                moved(index, bool(starts))
-            elif starts and index < len(remade) and remade[index]:
-                moved(index, starts=True)
-        return most
+            slot = storage.setdefault((buffer.trace, buffer.storage), len(storage))
+            span: RematSpanDict = {
+                "storage_group": slot, "start": buffer.start, "end": buffer.end, "bytes": size}
+            if buffer.stack is not None:
+                span["stack_group"] = stacks.setdefault(buffer.stack, len(stacks))
+                span["is_stack_fill"] = buffer.filling
+            if remake:
+                span["remat_unit"] = 0
+                span["forward_end"] = buffer.until if buffer.until is not None else buffer.start + 1
+                span["recompute_start"] = buffer.end
+            spans.append(span)
+        return _rime.remat_evaluate_schedule_peak(spans, [0.0], [True])["peak_bytes"]
 
     def frees(self, dropped: Callable[[str, tuple[str, ...]], bool], split: int = 1) -> int:
         """What its schedule's peak would fall by at `split` without the residuals (`Held.residual`) that
