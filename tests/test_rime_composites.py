@@ -2021,10 +2021,10 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
             lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
         )(x, w)
     np.testing.assert_array_equal(np.asarray(y_closed), np.asarray(y_arg))
-    q_x = formats.NvFp4.quantized(x).decoded(jnp.float32)
-    q_w = formats.NvFp4.quantized(w.T).decoded(jnp.float32)
-    assert_rows_near(np.asarray(y_arg, np.float64),
-                     np.asarray(q_x @ q_w.T, np.float64),
+    q_x = formats.NvFp4Block.quantized(x)
+    q_w = formats.NvFp4Block.quantized(w.T)
+    ref_nv = (q_x.decoded(jnp.float32) * q_x.scale) @ (q_w.decoded(jnp.float32) * q_w.scale).T
+    assert_rows_near(np.asarray(y_arg, np.float64), np.asarray(ref_nv, np.float64),
                      "nvfp4 closed vs argument group blocks", scaled=2e-2)
     mx_rime = {call.name.split("__")[0] for call in kernel_calls(mx_lowered) if call.kind == "rime"}
     nv_calls = [call for call in kernel_calls(nv_lowered)
