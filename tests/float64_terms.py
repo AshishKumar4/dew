@@ -13,7 +13,7 @@ from typing import Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
-from arm_arithmetic import on_float64_device, on_float64_host, shared, unrewritten
+from arm_arithmetic import IDENTITIES, on_float64_device, on_float64_host, shared, unrewritten
 from jax.extend.core import primitives
 from jax.interpreters import partial_eval as pe
 from store_wire import COMPILED as STORE, running
@@ -36,10 +36,9 @@ transpose, which the kernel's gradient runs, is one too."""
 
 CARRIES = frozenset({jax.lax.add_p, primitives.add_jaxvals_p, jax.lax.sub_p, jax.lax.neg_p,
     jax.lax.convert_element_type_p, jax.lax.reshape_p, jax.lax.transpose_p, jax.lax.broadcast_in_dim_p,
-    jax.lax.squeeze_p, jax.lax.copy_p, jax.lax.reduce_precision_p, jax.lax.slice_p, jax.lax.dynamic_slice_p,
+    jax.lax.squeeze_p, jax.lax.reduce_precision_p, jax.lax.slice_p, jax.lax.dynamic_slice_p,
     jax.lax.concatenate_p, jax.lax.stack_p, jax.lax.unstack_p, jax.lax.pad_p, jax.lax.select_n_p,
-    jax.lax.optimization_barrier_p,
-    primitives.name_p, jax.lax.psum_p, primitives.psum_invariant_p, primitives.reduce_scatter_p,
+    *IDENTITIES, jax.lax.psum_p, primitives.psum_invariant_p, primitives.reduce_scatter_p,
     jax.lax.all_gather_p, primitives.all_gather_invariant_p, jax.lax.all_to_all_p, jax.lax.ppermute_p,
     primitives.pvary_p})
 """The operations that carry the terms of sums into a leaf without making
