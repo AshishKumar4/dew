@@ -326,23 +326,25 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("wide", [False, True], ids=["unsplit", "read wide"])
-def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide):
+@pytest.mark.parametrize("head, state", [(64, 64), (8, 16)],
+                         ids=["heads of 64 over a state of 64", "a state smaller than a chunk's scores"])
+def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide, head, state):
     """Mamba-2's chunked scan as its layer runs it (`mamba2._chunked`: bf16 `x`, `B` and `C`, fp32 steps,
-    rates and skip; four heads of 64 reading one group's state of 64 over 256 tokens), its output in the
-    tokens' dtype, unsplit, or `wide`, fp32 as a sequence split reads it to add the earlier shards' state,
-    trained as the automatic route gives it on an H100: the scan's selector takes Rime's linear rule
+    rates and skip; four heads of `head` reading one group's state of `state` over 256 tokens), its output in
+    the tokens' dtype, unsplit, or `wide`, fp32 as a sequence split reads it to add the earlier shards'
+    state, trained as the automatic route gives it on an H100: the scan's selector takes Rime's linear rule
     (`recurrence_chunk.RIME_SCAN`; a wide output its output launch's fp32, `rime.recurrence_chunk_o`'s
-    `wide`), each of its forward's and backward's launches Rime's native kernel, none spilling, and no
-    template launch beside them."""
+    `wide`), each of its forward's and backward's launches Rime's native chunked kernel, a head's state
+    smaller than a chunk's score tile among them, none spilling, and no template launch beside them."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import assembled
     from dew.nn.mixers.mamba2 import _chunked
 
-    tokens = jax.ShapeDtypeStruct((1, 256, 4, 64), jnp.bfloat16)
+    tokens = jax.ShapeDtypeStruct((1, 256, 4, head), jnp.bfloat16)
     steps = jax.ShapeDtypeStruct((1, 256, 4), jnp.float32)
     heads = jax.ShapeDtypeStruct((4,), jnp.float32)
-    group = jax.ShapeDtypeStruct((1, 256, 1, 64), jnp.bfloat16)
+    group = jax.ShapeDtypeStruct((1, 256, 1, state), jnp.bfloat16)
 
     def trained(x, dt, rate, b, c, skip):
         def scan(*operands):

@@ -696,7 +696,8 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
         grads.append(_tokened(dw, at, held, length, k.dtype))
     if g is not None:
         # The scalar state inner product reads the live tapes in full precision.
-        held_states = jnp.einsum("bhndv,bhndv->bnhd", widened(states), widened(exits)) * whole[..., None, None]
+        held_states = (jnp.einsum("bhndv,bhndv->bnhd", widened(states), widened(exits))
+                       * whole[..., None, None])
         end = jnp.sum(kc * inter_k, axis=2) + held_states * jnp.exp2(fall if per_key else fall[..., None])
         queried = qc * dq
         if readout == "before":
