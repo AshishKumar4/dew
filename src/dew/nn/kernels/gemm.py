@@ -2195,15 +2195,14 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
         def _keeps_partial(d_part: jax.Array, m_part: jax.Array) -> bool:
             if not unreduced:
                 return False
+            from dew.mesh import mesh_axes, spec_partitions
+
             dp, mp = explicit_placement(jax.typeof(d_part)), explicit_placement(jax.typeof(m_part))
             if dp is None or mp is None:
                 return False
-            d_ax = dp.spec.partitions[1] if len(dp.spec.partitions) > 1 else None
-            m_dim = (2 if options['transpose_rhs'] else 1) if m_part.ndim == 3 else int(options['transpose_rhs'])
-            m_ax = mp.spec.partitions[m_dim] if len(mp.spec.partitions) > m_dim else None
-            d_set = set() if d_ax is None else {d_ax} if isinstance(d_ax, str) else set(d_ax)
-            m_set = set() if m_ax is None else {m_ax} if isinstance(m_ax, str) else set(m_ax)
-            return bool(unreduced & d_set & m_set)
+            d_axes = set(mesh_axes(spec_partitions(dp.spec, d_part.ndim)[-1]))
+            m_axes = set(mesh_axes(spec_partitions(mp.spec, m_part.ndim)[-1 if options['transpose_rhs'] else -2]))
+            return bool(unreduced & d_axes & m_axes)
 
         if (d_operand is not None and not _unreduced_of(d_operand) and not _keeps_partial(d, matrix)
                 and _keeps_launch(d, matrix, group_sizes, _added, (d_operand,), (out,),

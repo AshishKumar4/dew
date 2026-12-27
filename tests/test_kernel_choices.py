@@ -556,7 +556,7 @@ import json, jax, jax.numpy as jnp, numpy as np
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 from dew import kernels
 from dew.nn import sharding
-from dew.nn.kernels import gemm, xla_products
+from dew.nn.kernels import gemm, lowered, xla_products
 
 devs = np.array(jax.devices()[:4])
 mesh = Mesh(devs.reshape(2, 2), ("fsdp", "tp"), axis_types=(AxisType.Explicit, AxisType.Explicit))
@@ -635,10 +635,10 @@ with jax.set_mesh(mesh):
         put(a2, mesh, "fsdp", None), put(b2.T, mesh), put(b2, mesh, None, "fsdp"))
     lp_def_g0, lp_def_g1, lp_def_g2 = jax.jit(lambda p, q0, q1: fled_paired(p, q0, q1, False))(
         put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh))
-    lp_fwd_ir = jax.jit(fled_paired).lower(
-        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh)).as_text()
-    lp_rev_ir = jax.jit(fled_paired).lower(
-        put(a2, mesh, "fsdp", None), put(b2.T, mesh), put(b2, mesh, None, "fsdp")).as_text()
+    lp_fwd_ops = lowered.operations(jax.jit(fled_paired).lower(
+        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh)))
+    lp_rev_ops = lowered.operations(jax.jit(fled_paired).lower(
+        put(a2, mesh, "fsdp", None), put(b2.T, mesh), put(b2, mesh, None, "fsdp")))
 with jax.set_mesh(df_mesh):
     df_g0, df_g1, df_gd = jax.jit(lambda p, q, d: fred(p, q, d, False))(
         put(a2, df_mesh, ("data", "fsdp"), None),
@@ -666,7 +666,7 @@ print(json.dumps({
     },
     "dead": [float(np.max(np.abs(np.asarray(red_gd, np.float32)))),
              float(np.max(np.abs(np.asarray(df_gd, np.float32))))],
-    "paired_all_reduce": [lp_fwd_ir.count("stablehlo.all_reduce"), lp_rev_ir.count("stablehlo.all_reduce")],
+    "paired_all_reduce": [lp_fwd_ops.count("stablehlo.all_reduce"), lp_rev_ops.count("stablehlo.all_reduce")],
     "specs": [list(g.sharding.spec) for g in (ft_g0, ft_g1, red_g1, red_gd, rep_g1, df_g1,
                                               lhs_g0, lhs_def_g0, lhs_rep_g0, lp_g0, lp_rev_g0, lp_def_g0,
                                               free_g0, free_g1)],
