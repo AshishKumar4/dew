@@ -414,7 +414,12 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
         lowered = lowered_for(kept, (call,), "sm103")
         calls = kernel_calls(lowered)
         ((reads, writes),) = staged(calls)
-        assert token.state.shape in {shape for shape, _ in writes}, writes
+        assert (call.state.shape, "f32") in writes and (call.held.shape, "bf16") in writes
+        # Only verification needs the norm gate and scale, and writes
+        # a token output. A fold commits just the two live cache leaves.
+        gate, scale = (call.z.shape, "bf16"), (call.weight.shape, "f32")
+        assert (gate in writes) == outputs, writes
+        assert (gate in reads) == (scale in reads) == outputs, reads
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         assert len(launched := launches(lowered.compile())) == 1, launched
 

@@ -616,31 +616,29 @@ class Adapter:
         return _scale(target, self.rslora)
 
     def merge(self, variables: Variables) -> Variables:
-        """Return `variables` with every delta added into its kernel and the factors removed.
+        """Merge each delta into its kernel and remove the factors. The sum uses at least fp32 and
+        is stored in the kernel's dtype. Frozen FP8 kernels are decoded, their codes removed."""
+        merged, packed = self._merged_weights(variables)
+        if packed:
+            raise ValueError(f"{'/'.join(next(iter(packed)))} is packed (codes served as they are, "
+                             "`packed_weights`), which a merge would rewrite: serve the adapter beside them, "
+                             "or load the source without packed_weights to merge it")
+        return merged
 
-        `variables` is the adapted tree, whole or split as a trainer keeps it. The sum
-        runs in at least fp32 at full precision and is stored in the kernel's dtype,
-        as PEFT's `merge_and_unload` does. A frozen FP8 site's kernel is the one its
-        codes decode to (`dew.quantization.decoded_frozen_fp8`), targeted or not, and
-        the codes go, since a model under the record would multiply them in the merged
-        kernel's place. The result is one `params` collection.
-        """
-        # The base model's own tree (`model_tree`), its every group split and every run on its layers, as an
-        # export writes it: a merge writes the whole base anew.
+    def _merged_weights(self, variables: Variables):
+        """The effective tree and any low-rank terms that must stay beside a packed product."""
         variables = self._binding.composed(decoded_frozen_fp8(thaw(model_tree(
             unadapted(self.model), variables, planned_from=_bare(variables)))))
-        merged: dict = {}
+        merged, packed = {}, {}
         for path, target in self.targets.items():
-            if matrix_geometry(variables, path).held == "packed":
-                raise ValueError(f"{'/'.join(path)} is packed (codes served as they are, `packed_weights`), "
-                                 "which a merge would rewrite: serve the adapter beside them, or load the "
-                                 "source without packed_weights to merge it")
             node = _node(variables, path)
-            kernel = _merged(node["kernel"], node["lora_A"], node["lora_B"], self.scale(target),
-                             target.experts)
-            _insert(merged, (*path, "kernel"), kernel)
+            factors = node["lora_A"], node["lora_B"], self.scale(target)
+            if matrix_geometry(variables, path).held == "packed":
+                packed[path] = factors
+            else:
+                _insert(merged, (*path, "kernel"), _merged(node["kernel"], *factors, target.experts))
         dropped = {(*path, factor) for path in self.targets for factor in FACTORS}
-        return select(overlay(variables, merged), lambda path: path not in dropped)
+        return select(overlay(variables, merged), lambda path: path not in dropped), packed
 
     def save(self, variables: Variables, path: str | FilePath) -> None:
         """Write the adapter's factors from `variables` under its own module names.

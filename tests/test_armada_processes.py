@@ -132,14 +132,18 @@ def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path
     interpreter(tmp_path, "3.12")
     monkeypatch.delenv("DEW_RECORDS", raising=False)
     monkeypatch.setattr(ci.run_keys, "record", lambda *args, **_kw: set())
-    if "launch" in fail:
+    if fail:
         watched = ci.watched_pytest
         starts = 0
 
         def launch(*args):
             nonlocal starts
             starts += 1
-            return watched(*args) if starts == 1 else (1, "", False, "", None, set(), {})
+            if starts == 2 and "launch" in fail:
+                return 1, "", False, "", None, set(), {}
+            *ran, _ = watched(*args)
+            return (*ran, {"capture": "armed" if starts > 1 else "denied",
+                           "natives": "read" if starts > 1 else "unread", "artifacts": [f"log-{starts}"]})
 
         monkeypatch.setattr(ci, "watched_pytest", launch)
     out = tmp_path / "verdict.json"
@@ -147,6 +151,9 @@ def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path
               recorded=True)
     [row] = json.loads(out.read_text())["rows"]
     assert row["exitCode"] == int(bool(fail)), row["output"]
+    if fail:
+        assert row["capture"] != "armed" and row["natives"] == "unread"
+        assert set(row["artifacts"]) == ({"log-1"} if "launch" in fail else {"log-1", "log-2"})
     if "launch" in fail:
         assert row["kind"] == "whole" and row["failed_cases"] == ["tests/test_recycled.py::test_a"]
     elif fail:
@@ -196,17 +203,22 @@ def test_a_report_its_killed_pytest_cut_short_greens_nothing_and_the_tasks_other
     (tmp_path / "tests/cut").mkdir(parents=True)
     cutting = ("import os\n"
                "def pytest_unconfigure(config):\n"
-               "    for cut in (config.option.xmlpath, os.environ['DEW_COLLECTED']):\n"
+               "    paths = [os.environ['DEW_COLLECTED']]\n"
+               "    if 'test_cut' in config.option.file_or_dir[0]: paths.append(config.option.xmlpath)\n"
+               "    for cut in paths:\n"
                "        with open(cut, 'r+') as kept:\n"
                "            kept.truncate(5)\n")
     written(tmp_path, {"cut/conftest.py": cutting,
                        "cut/test_cut.py": "def test_cut():\n    pass\n",
+                       "cut/test_import.py": "import pytest\npytest.importorskip('no_such_package')\n",
                        "test_whole.py": "def test_whole():\n    pass\n"})
     interpreter(tmp_path, "3.12")
     out = tmp_path / "verdict.json"
-    ci.task("3.12", ["tests/cut/test_cut.py", "tests/test_whole.py"], "", out, 600.0, cache="off")
+    ci.task("3.12", ["tests/cut/test_cut.py", "tests/test_whole.py", "tests/cut/test_import.py"],
+            "", out, 600.0, cache="off")
     rows = {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]}
-    assert rows == {"3.12:tests/cut/test_cut.py": 1, "3.12:tests/test_whole.py": 0}
+    assert rows == {"3.12:tests/cut/test_cut.py": 1, "3.12:tests/test_whole.py": 0,
+                    "3.12:tests/cut/test_import.py": 1}
 
 
 def test_each_file_of_a_task_runs_on_the_commits_checkout_whatever_an_earlier_file_wrote(ci, tmp_path):

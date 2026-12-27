@@ -1418,6 +1418,27 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
             np.testing.assert_array_equal(getattr(trimmed, plane), getattr(codes, plane))
 
 
+@pytest.mark.mesh(devices=2)
+def test_an_adam_moment_follows_the_axes_of_a_module_named_frozen():
+    from dew.nn.sharding import boxed, boxed_axes
+
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    layout = Layout(min_shard=1, frozen_whole=True, rules=(("columns", "fsdp"),))
+    matrix = nn.with_logical_partitioning(jnp.ones, (None, "columns"))((8, 4))
+    other = nn.with_logical_partitioning(jnp.ones, ("columns", None))((8, 4))
+    variables = {"params": {"kernel": other, "frozen": {"kernel": matrix},
+                            "block": {"frozen": {"kernel": matrix}}}}
+    adam = optax.adam(0.01).init(nn.unbox(variables["params"]))[0]
+    with boxed(boxed_axes(variables)):
+        placed = layout.shardings(mesh, adam)
+        weights = layout.shardings(mesh, nn.unbox(variables))["params"]
+    assert weights["frozen"]["kernel"].shard_shape(matrix.value.shape) == (8, 2)
+    assert weights["kernel"].shard_shape(other.value.shape) == (4, 4)
+    moments = [shard for path, shard in jax.tree_util.tree_leaves_with_path(placed)
+               if path[-1] == jax.tree_util.DictKey("kernel")]
+    assert moments == jax.tree.leaves(weights) * 2
+
+
 @pytest.mark.mesh(devices=5)
 @pytest.mark.parametrize("frozen", [False, True])
 def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen):
@@ -1443,6 +1464,25 @@ def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen)
 
     donor = placed(variables, 4)
     held_split(placed(donor, 5), table, 130, np.asarray(value(variables)))
+    if frozen:
+        from dew.objectives import DistillationObjective
+
+        objective = DistillationObjective(LMObjective(model, 7), LMObjective(model, 7, variables=donor))
+        nested = dataclasses.replace(layout, host_parameters=("/".join(("teacher", *table)),))
+        mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+        trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
+                          advanced=TrainerAdvanced(layout=nested))
+        placed_tree = trainer.place()[0].variables
+        held_split(placed_tree["teacher"], table, 130, np.asarray(value(variables)))
+        student_table = objective.student_variables(placed_tree)["params"]["embed_tokens"]["embedding"]
+        assert student_table.shape[0] == 129
+
+        whole = dataclasses.replace(nested, frozen_whole=True)
+        trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
+                          advanced=TrainerAdvanced(layout=whole))
+        replicated = value(trainer.place()[0].variables["teacher"])
+        assert replicated.shape[0] == 130 and replicated.sharding.is_fully_replicated
+        np.testing.assert_array_equal(np.asarray(replicated)[:129], value(variables))
     bad = jax.tree.map(lambda x: np.array(x, copy=True), donor)
     value(bad)[-1] = 1
     with pytest.raises(ValueError):

@@ -150,19 +150,13 @@ class HeldRows:
         with boxed(bank_axes(boxed_axes(drawn), held)):
             for path, shape in hosted:
                 names = tuple(parameter_path(path))
-                # A policy can serve a frozen base merged into params, or keep it
-                # separate while its plain model declares the table under params.
-                source = names
-                if names not in own and names[:1] in (("params",), (FROZEN,)):
-                    source = (FROZEN if names[0] == "params" else "params", *names[1:])
-                # A coded table's fields have the dense parameter's row dimensions.
-                # Its last dimension is a feature or scale, never a vocabulary.
-                original = (dense_entry(own.get, source[:-1]) if QUANTIZATION in source
-                            else own.get(source))
-                keys = path if source == names else tuple(jax.tree_util.DictKey(name) for name in source)
-                if original is not None and len(original) == len(shape) and looked_up(keys, len(shape)):
+                # The original table supplies the row extent even when a
+                # nested module freezes it or stores its fields separately.
+                table = names[:-1] if QUANTIZATION in names else names
+                original = own[table] if table in own else dense_entry(own.get, table)
+                if original is not None and len(original) == len(shape) and looked_up(path, len(shape)):
                     entries.extend((names, axis, original[axis], shape[axis])
-                                   for axis, name in enumerate(declared_axes(keys, len(shape)) or ())
+                                   for axis, name in enumerate(declared_axes(path, len(shape)) or ())
                                    if name == "vocab")
         return cls(tuple(entries))
 

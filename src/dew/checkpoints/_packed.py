@@ -54,16 +54,32 @@ def _stored(tree):
     return jax.tree.map(lambda node: stored(node) if _packed(node) else node, tree, is_leaf=_packed)
 
 
-def _descriptors(tree):
-    """The logical type and static fields a storage record describes."""
+def _packed_records(tree):
+    """The storage records held in a tree, at the paths Orbax assigns them."""
     from dew.nn.kernels.formats import RECORDS, CodedRows
 
     kinds = {record.type: (kind.__name__, record.static) for kind, record in RECORDS.items()}
     kinds[CodedRows] = (CodedRows.__name__, ())
     for path, node in jax.tree_util.tree_leaves_with_path(tree, is_leaf=lambda x: type(x) in kinds):
         if type(node) in kinds:
-            name, static = kinds[type(node)]
-            yield _names(path), [name, {field: getattr(node, field) for field in static}]
+            yield _names(path), node, kinds[type(node)]
+
+
+def _descriptors(tree):
+    """The logical type and static fields a storage record describes."""
+    for path, node, (name, static) in _packed_records(tree):
+        yield path, [name, {field: getattr(node, field) for field in static}]
+
+
+def digest_records(tree, written):
+    """Restore the stored type at packed sites requested by plane name.
+    A user's other containers retain the template's attribute paths."""
+    from dew.checkpoints._state_trees import _at, _with
+
+    for path, storage, _ in _packed_records(written):
+        if isinstance(requested := _at(tree, path), Mapping):
+            tree = _with(tree, path, dataclasses.replace(storage, **requested))
+    return tree
 
 
 def packed_fields(tree: Mapping) -> dict:

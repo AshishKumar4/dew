@@ -3,6 +3,7 @@ collection, its exit, and the task's deadline, what makes the row red and what t
 `red_as`), each case by its node id (`node_of`) and its file (`file_of`). Loaded by ci.py by its path."""
 
 import json
+import traceback
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 
@@ -52,6 +53,19 @@ def of(case: ET.Element, name: str) -> bool:
     return holds(name, node_of(case))
 
 
+def import_skip(call) -> str | None:
+    """A skip raised by pytest's import helper, including one with a caller-supplied reason."""
+    if call.excinfo is None:
+        return None
+    import pytest
+    error = call.excinfo.value
+    if (isinstance(error, pytest.skip.Exception)
+            and any(frame.f_code is pytest.importorskip.__code__
+                    for frame, _ in traceback.walk_tb(error.__traceback__))):
+        return f"SKIPPED on a missing import: {error}"
+    return None
+
+
 def red_as(kind: str, nodes: list[str]) -> dict:
     """What turned a red row red, for grading it again (`land.sh`, `suspect.sh`): `kind` "nodes", its
     `failed` tests alone, by node id; "collect", its file's collection; "deadline", its task's; or
@@ -82,7 +96,8 @@ def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], d
 
 def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: Mapping[str, int],
            reported: bool, returncode: int | None, expired: float | None, running: str | None,
-           started: bool = True, reached: str | None = None, first_selected: Sequence[str] | None = None
+           started: bool = True, reached: str | None = None, first_selected: Sequence[str] | None = None,
+           import_skips: Sequence[str] = ()
            ) -> tuple[list[str], list[tuple[ET.Element, str, ET.Element]], dict]:
     """Test file `name`'s grade in its task (ci.py's `tested`): what makes its row red, its failed cases, and
     what turned it red (`red_as`). `own` contains the file's cases across all processes. Only the last
@@ -97,13 +112,10 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     and ended with no report is a red of its file whole, the file it `reached` last and its exit, a signal's
     named, kept for whoever it routes to (a write the runner could not make filed 43 GPU
     tier parts' files as reds)."""
-    failed = [(case, kind, node) for case in own for kind in ("failure", "error")
-              if (node := case.find(kind)) is not None]
+    failed = [(case, node.tag, node) for case in own for node in case if node.tag in ("failure", "error")]
     red = [f"{kind.upper()} {case.get('classname')}::{case.get('name')}: {node.get('message')}"
            for case, kind, node in failed]
-    skipped = [f"SKIPPED on a missing import {case.get('classname')}::{case.get('name')}: "
-               f"{node.get('message')}" for case in own for node in case.iter("skipped")
-               if "could not import" in f"{node.get('message')} {node.text}"]
+    skipped = list(import_skips)
     deselected = bool(counted) and counted["collected"] == counted["deselected"]
     # The executed log's visits name files: a test node's row is spent where its file's test was running.
     spent = expired is not None and (owning(name) == running or running is None)
@@ -154,8 +166,9 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
              else red_as("deadline", []) if spent
              else red_as("whole", []) if whole else red_as("nodes", nodes))
     if nodes:
-        cause["failure_messages"] = {node_of(case): node.get("message") or ""
-                                     for case, _, node in failed if case.get("classname")}
+        # A failing call and a fixture error can be two JUnit cases with the same node id.
+        cause["failure_causes"] = [{"node": node_of(case), "kind": kind, "message": node.get("message") or ""}
+                                   for case, kind, node in failed if case.get("classname")]
         if not cause["failed"]:
             cause["failed_cases"] = nodes
     return red, failed, cause

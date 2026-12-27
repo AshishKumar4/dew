@@ -689,8 +689,13 @@ class Layout:
         whole: `FROZEN` heads a variables tree, the tree placed or one of a
         train state's (`VARIABLE_FIELDS`). The optimizer's state mirrors the
         trained parameters' paths, so a module or a group named so is none."""
-        within = _within_variables(path)
-        return self.frozen_whole and within is not None and within[:1] == (jax.tree_util.DictKey(FROZEN),)
+        from dew.nn.dense import collection_index
+
+        if not self.frozen_whole or (within := _within_variables(path)) is None:
+            return False
+        names = parameter_path(within)
+        at = collection_index(names)
+        return at is not None and names[at] == FROZEN
 
     def offloaded[TreeT](self, mesh: Mesh, tree: TreeT) -> Placement[TreeT]:
         """Return `shardings`, with the memory kind each leaf's path asks for.
