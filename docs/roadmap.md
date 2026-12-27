@@ -58,7 +58,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Data
 
 - P0 findings. [16800]
-- The saved data plan as recorded rules, one last version, and the resume modes. [20647, 20648, 20649]
 - P1 findings. [16021]
 - Training and serving efficiency. [5292]
 - The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
