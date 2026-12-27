@@ -86,11 +86,15 @@ def slot_tokens(order: jax.Array, top_k: int) -> jax.Array:
     return jax.lax.div(order, jnp.asarray(top_k, order.dtype))
 
 
+def _landed(rows: jax.Array, slots: jax.Array) -> jax.Array:
+    """Scatter a permutation of the rows, writing each destination exactly once."""
+    return jnp.empty_like(rows).at[slots].set(rows, unique_indices=True, wrap_negative_indices=False)
+
+
 def _inverted(order: jax.Array) -> jax.Array:
     """The inverse of the permutation `order` (`inverted[order] == arange`), each place written once and none
     read as a negative one."""
-    return jnp.zeros_like(order).at[order].set(jnp.arange(order.size, dtype=order.dtype), unique_indices=True,
-                                               wrap_negative_indices=False)
+    return _landed(jnp.arange(order.size, dtype=order.dtype), order)
 
 
 def _local_capacity_positions(indices: jax.Array, num_experts: int) -> tuple[jax.Array, jax.Array]:
@@ -103,8 +107,7 @@ def _local_capacity_positions(indices: jax.Array, num_experts: int) -> tuple[jax
 
     order, starts, counts = jax.vmap(queued)(flat)
     places = jnp.arange(local_len * top_k) - jnp.take_along_axis(starts, order.ids, axis=-1)
-    rows = jnp.arange(flat.shape[0])[:, None]
-    positions = jnp.zeros(flat.shape, places.dtype).at[rows, order.slots].set(places, unique_indices=True)
+    positions = jax.vmap(_landed)(places, order.slots)
     return positions.reshape(indices.shape), counts
 
 
@@ -503,4 +506,4 @@ def _scattered(rows: jax.Array, scatter: jax.Array | Combined | None) -> jax.Arr
     permutation), weighed and summed into its token (`Combined`), or as they are."""
     if isinstance(scatter, Combined):
         return _combined_with(rows, scatter)
-    return rows if scatter is None else jnp.zeros_like(rows).at[scatter].set(rows, unique_indices=True)
+    return rows if scatter is None else _landed(rows, scatter)
