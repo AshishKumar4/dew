@@ -116,9 +116,16 @@ def test_a_program_calling_a_library_its_runtime_could_not_make_ahead_is_refused
 def test_a_programs_library_calls_are_read_with_the_types_they_read():
     """Read the actual library targets and operand types, including variant spellings."""
     from dew.nn.kernels import generation
-    from dew.runtime_calls import _library_program, _probe, program_calls
+    from dew.runtime_calls import _library_program, _probe, libraries, program_calls
 
     module = """HloModule calls
+
+convolve {
+  lhs = f32[8,16]{1,0} parameter(0)
+  rhs = f32[16,4]{1,0} parameter(1)
+  ROOT conv = (f32[8,4]{1,0}, u8[0]{0}) custom-call(lhs, rhs), custom_call_target="__cudnn$convForward",
+    backend_config={"cudnn_conv_backend_config":{"algorithm":{"algo_id":"-1"}}}
+}
 
 ENTRY main {
   x = f32[8,16]{1,0} parameter(0)
@@ -130,14 +137,18 @@ ENTRY main {
   a = (f32[8,4]{1,0}, s8[1024]{0}) custom-call(x, w), custom_call_target="__cublas$gemm"
   b = (bf16[8,4]{1,0}, s8[1024]{0}) custom-call(y, v), custom_call_target="__cublas$lt$matmul"
   c = (bf16[8,4]{1,0}, s8[1024]{0}) custom-call(e, u), custom_call_target="__cublas$lt$matmul$f8"
-  d = (f32[8,4]{1,0}, u8[0]{0}) custom-call(x, w), custom_call_target="__cudnn$convForward"
+  d = (f32[8,4]{1,0}, u8[0]{0}) call(x, w), to_apply=convolve
   s = f64[16,16]{1,0} parameter(6)
   t = f64[16,16]{1,0} custom-call(s, s), custom_call_target="__cublas$triangularSolve"
   ROOT k = f32[8,16]{1,0} custom-call(x), custom_call_target="dew_kernel"
 }
 """
-    assert program_calls(module) == {"__cublas$gemm": ("f32", "f64"),
-                                     "__cublas$lt$matmul": ("bf16", "f8e4m3fn"), "__cudnn$conv": ("f32",)}
+    uses = libraries(module)
+    assert uses.calls == {"__cublas$gemm": ("f32", "f64"),
+                          "__cublas$lt$matmul": ("bf16", "f8e4m3fn"), "__cudnn$conv": ("f32",)}
+    assert uses.at_run
+    picked = libraries(module.replace('"algo_id":"-1"', '"algo_id":"4"'))
+    assert not picked.at_run and picked.calls == uses.calls
 
     mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103"), ("data",))
     square = jax.ShapeDtypeStruct((256, 256), jax.numpy.bfloat16,
@@ -146,6 +157,43 @@ ENTRY main {
         function, _, options = _probe("__cublas$lt$matmul", "bf16", mesh.devices.flat[0])
         probe = _library_program(function, options, (square, square))
         assert program_calls(probe) == {"__cublas$lt$matmul": ("bf16",)}
+
+
+def test_a_subbyte_shard_boundary_needs_no_library_probe():
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew import jit
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.runtime_calls import program_calls
+
+    mesh = jax.sharding.Mesh(compile_only_gpus("sm90", 2), ("data",))
+    with jax.set_mesh(mesh):
+        unpack = jax.shard_map(lambda x: x.astype(jax.numpy.bfloat16), mesh=mesh,
+                               in_specs=P("data"), out_specs=P("data"))
+        encoded = jax.ShapeDtypeStruct((128, 128), jax.numpy.uint2, sharding=NamedSharding(mesh, P("data")))
+        hlo = jit(unpack).lower(encoded).compiler_ir(dialect="hlo")
+        assert program_calls(hlo.as_hlo_text()) == {}
+
+
+def test_advance_compilation_shares_the_library_probe_across_programs():
+    from dew.nn.kernels.options import owned_program
+    from dew.runtime_calls import _probe
+    from dew.telemetry.compiles import Compiles
+    from dew.training.ahead import compile_programs
+
+    square = jax.ShapeDtypeStruct((256, 256), jax.numpy.bfloat16)
+    products = {"plain": (lambda a, b: a @ b, (square, square)),
+                "transposed": (lambda a, b: a.T @ b, (square, square))}
+    family = "__cublas$lt$matmul"
+    _, _, settings = _probe(family, "bf16", jax.devices()[0])
+
+    def compile_product(fn, **kwargs):
+        return owned_program(fn, step=settings, **kwargs)
+
+    with Compiles(None) as work:
+        ahead = compile_programs(products, "sm103", compiled=compile_product)
+    assert ahead.calls == (family,) and ahead.probes and len(ahead.probes) == 1
+    assert work.count == len(products) + len(ahead.probes), work.programs
 
 
 _ORDINALS = itertools.count(1 << 20)

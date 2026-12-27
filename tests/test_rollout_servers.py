@@ -196,11 +196,7 @@ def emulated():
     return (lambda ordinal: EmulatedLibrary(fabric)), (lambda ordinal: EmulatedWorker(fabric))
 
 
-class NCCLReplica(BaseHTTPRequestHandler):
-    """A one-worker vLLM replica's weight-transfer endpoints over `server.worker`, logging each
-    request's `ORDER` tick as it arrives and as it is answered, its path, query and body. A replica
-    whose `server.refuses` names a path answers it 500 without acting on it."""
-
+class _JSONEngine(BaseHTTPRequestHandler):
     def answer(self, status, body):
         encoded = json.dumps(body).encode()
         self.send_response(status)
@@ -208,6 +204,12 @@ class NCCLReplica(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
+
+
+class NCCLReplica(_JSONEngine):
+    """A one-worker vLLM replica's weight-transfer endpoints over `server.worker`, logging each
+    request's `ORDER` tick as it arrives and as it is answered, its path, query and body. A replica
+    whose `server.refuses` names a path answers it 500 without acting on it."""
 
     def handle_one(self, body):
         path, _, query = self.path.partition("?")
@@ -613,23 +615,22 @@ def token_route():
 
     held = SimpleNamespace(arrived=queue.Queue(), answers=queue.Queue(), left=queue.Queue(), serves=1)
 
-    class Engine(BaseHTTPRequestHandler):
+    class Engine(_JSONEngine):
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/update_weight_version":
+                held.serves = int(request["new_version"])
+                self.answer(200, {"success": True})
+                return
             first = 10 + held.serves
             held.arrived.put(self.path)
             if held.answers.get(timeout=60) == "hold":
                 # What its client sends next: nothing, once it has hung up.
                 held.left.put(self.rfile.read(1))
                 return
-            body = json.dumps({"choices": [{
+            self.answer(200, {"choices": [{
                 "token_ids": [first, 2], "logprobs": {"content": [{"logprob": -0.5}, {"logprob": -0.25}]},
-                "finish_reason": "stop", "stop_reason": 2, "sampling_mask": [[6, first], [2, 3]]}]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+                "finish_reason": "stop", "stop_reason": 2, "sampling_mask": [[6, first], [2, 3]]}]})
 
         def log_message(self, *args):
             pass
@@ -827,14 +828,267 @@ def test_a_server_that_closes_as_another_thread_submits_cancels_every_draw_it_to
 
 
 @pytest.mark.distributed
-def test_a_pool_whose_processes_load_two_versions_at_once_pushes_neither(tmp_path):
+def test_a_pool_whose_processes_load_two_versions_at_once_pushes_neither(tmp_path, fleet):
     """Two processes that load their remote rollout server at one version, as two threads of each may meet in
     opposite orders, at two: neither is pushed, every process is told (`PoolDiffers`), and the version served
     before goes on until they load one again. Process 0 pushed its own, and the other stamped draws with
     the version it had asked for."""
     from process_support import run_pool
 
+    fleet[0].state["passes"] = 1
     pool = run_pool("crossed_loads", tmp_path, 2, script=Path(__file__).with_name("serving_worker.py"),
-                    devices=1, timeout=150)
+                    devices=1, timeout=150, replica=fleet[0].url)
     crossed = {"pushed": [1, 4], "raised": "PoolDiffers", "served": [1, 4]}
-    assert pool == [{"server": crossed, "publication": crossed}] * 2
+    assert pool == [{"launch": 0, "server": crossed, "publication": crossed}] * 2
+
+
+class _Fleet(_JSONEngine):
+    """vLLM's token route and its fleet control routes, each request recorded as its path, body and
+    session (`calls`) and each draw answered as the engine's `state` says: the passes it runs, the version
+    it serves, a draw drawn by two versions, at another count of passes, or with a lost log-probability,
+    and once its `gate` opens where it holds one."""
+
+    calls: ClassVar[list] = []
+    state: ClassVar[dict] = {}
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        body = json.loads(raw) if raw else None
+        self.calls.append((self.path, body, self.headers.get("X-Session-Id")))
+        state = self.state
+        if state.get("generation_only") and self.path != "/inference/v1/generate":
+            self.answer(404, {})
+            return
+        if self.path == "/update_weight_version":
+            state["version"] = int(body["new_version"])
+            answer = {"success": True}
+        elif self.path == "/set_loop_passes":
+            if not state.get("refuse"):
+                state["passes"] = body["num_passes"]
+            answer = {"success": not state.get("refuse")}
+        elif self.path == "/close_session":
+            answer = {"success": True}
+        elif self.path == "/inference/v1/generate":
+            if "gate" in state:
+                state["gate"].wait(30)
+            served = state["version"]
+            versions = [served, served + 1] if state.get("mixed") else [served, served]
+            answer = {"choices": [{
+                "token_ids": [5, 2], "finish_reason": "stop", "stop_reason": 2,
+                "logprobs": {"content": [{"token_id": 5, "logprob": -9999.0 if state.get("lost") else -0.5},
+                                         {"token_id": 2, "logprob": -0.25}]},
+                "sampling_mask": [[5, 6], [2, 3]], "loop_passes": state["passes"] + state.get("off", 0),
+                "weight_versions": [{"start": 0, "end": 1, "version": str(versions[0])},
+                                    {"start": 1, "end": 2, "version": str(versions[1])}]}]}
+        else:
+            answer = {"status": "ok"}
+        self.answer(200, answer)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def fleet():
+    """Two engines, each with its own listener, state and request log."""
+    listeners, replicas = [], []
+    try:
+        for _ in range(2):
+            class Replica(_Fleet):
+                calls: ClassVar[list] = []
+                state: ClassVar[dict] = {"version": "default", "passes": 0}
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), Replica)
+            listeners.append(httpd)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            replicas.append(SimpleNamespace(url=f"http://127.0.0.1:{httpd.server_port}",
+                                            calls=Replica.calls, state=Replica.state))
+        yield replicas
+    finally:
+        for listener in listeners:
+            listener.shutdown()
+            listener.server_close()
+
+
+def test_a_generation_only_replica_names_the_launch_weights_only_until_the_first_push(fleet):
+    """A token service without RL control routes starts at vLLM's default
+    stamp. A load at that same trainer version still ends the launch.
+    """
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling import Sampling
+
+    engine = fleet[0]
+    engine.state["passes"] = 1
+    engine.state["generation_only"] = True
+    server = VLLMGenerateServer(engine.url, Sampling(top_k=2, eos_token_ids=(2,)),
+                                lambda variables, version: None, version=7)
+    try:
+        server.launched()
+        assert server.submit((1, 3), 2, key=1).result(timeout=30).version == 7
+        server.load({}, 7)
+        for stale in ("default", 8):
+            engine.state["version"] = stale
+            with pytest.raises(ValueError):
+                server.submit((1, 3), 2, key=2).result(timeout=30)
+        engine.state["version"] = 7
+        assert server.submit((1, 3), 2, key=3).result(timeout=30).version == 7
+    finally:
+        server.close()
+
+
+def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_sleeps_between_rollouts(fleet):
+    """A `VLLMGenerateServer` over two replicas sends a session's draws (`session_scope`) to one of them,
+    named in `X-Session-Id`, and releases it on both (`close_session`); switches both to a cohort's count of
+    passes before its first draw, each draw reporting it; puts both to sleep once a rollout is admitted
+    (`after_rollout`) and wakes their weights before the next push and their cache after it. A draw an
+    engine says two versions drew, at another count of passes than it was sent for, or with a lost
+    log-probability (-9999) is refused."""
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling.text import Sampling
+
+    def pushed(_variables, version):
+        for engine in fleet:
+            engine.state["version"] = version
+
+    sampling = Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,))
+    server = VLLMGenerateServer(tuple(engine.url for engine in fleet), sampling, pushed,
+                                version=1, workers=2, timeout=30.0, require_version=True, loop_passes=True,
+                                colocated_sleep=True)
+    try:
+        with server.session_scope("session-7"):
+            drawn = [server.submit((1, 3, 4), 8, key=key, loop_passes=2).result(timeout=30) for key in (1, 2)]
+        assert [(draw.version, draw.loop_passes, draw.tokens) for draw in drawn] == [(1, 2, (5, 2))] * 2
+        server.close_session("session-7")
+        fleet[1].state["refuse"] = True
+        with pytest.raises(RuntimeError):
+            server.submit((1, 3), 8, key=1, loop_passes=3).result(timeout=30)
+        server.load({}, 1)
+        with pytest.raises(ValueError):
+            server.submit((1, 3), 8, key=1)
+        fleet[1].state["refuse"] = False
+        server.after_rollout()
+        server.load({}, 2)
+        assert server.version == 2
+        # An uncounted draw of the full policy must leave the previous
+        # two-pass cohort before its first turn.
+        server.cohort(4, server.drain)
+        assert server.submit((1, 3, 4), 8, key=3).result(timeout=30).loop_passes == 4
+        for wrong in ({"mixed": True}, {"off": 1}, {"lost": True}):
+            for engine in fleet:
+                engine.state.update(wrong)
+            with pytest.raises(ValueError):
+                server.submit((1, 3, 4), 8, key=3).result(timeout=30)
+            for engine in fleet:
+                for name in wrong:
+                    del engine.state[name]
+    finally:
+        server.close()
+    draws = [sum(session == "session-7" and path == "/inference/v1/generate"
+                 for path, _, session in engine.calls) for engine in fleet]
+    assert sorted(draws) == [0, 2]
+    for engine in fleet:
+        paths = [path for path, _, _ in engine.calls]
+        assert engine.state["passes"] == 4
+        assert paths.count("/close_session") == paths.count("/sleep?level=1&mode=wait") == 1
+        assert (paths.index("/sleep?level=1&mode=wait") < paths.index("/wake_up?tags=weights")
+                < paths.index("/wake_up?tags=kv_cache"))
+
+
+def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
+    """A draw queued ahead must not switch the shared engines during the current call.
+    A subsequent full-depth call restores all passes and can open its same-depth neighbor.
+    """
+    from model_support import TINY_DECODER
+    from test_grpo import trainer_of
+    from test_rl_methods import VOCAB, Served, varying
+
+    from dew.batch import LOOP_PASSES
+    from dew.data.dataset import DataPartition, Loader, replayed
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.rl import RolloutScheduler
+    from dew.objectives.rl.grpo import GRPOObjective
+    from dew.objectives.rl.scheduler import Asynchronous
+    from dew.sampling import Sampling
+
+    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, dtype="float32",
+                              loop=Loop(3, step_norm=False))
+    objective = GRPOObjective(model, 15, behavior_importance=2.)
+    sampling = Sampling(temperature=1., top_k=20)
+    server = VLLMGenerateServer(tuple(engine.url for engine in fleet), sampling,
+                                lambda _variables, _version: None, version=0, loop_passes=True)
+    source = Served({str(task): varying(task) for task in range(3)})
+    acquisition = Asynchronous(source, server, objective, width=16, rows=2, ahead=1)
+    completed = {}
+    scheduler = RolloutScheduler(acquisition, groups=2, scorer=objective,
+                                 on_group_complete=lambda task, _, depth: completed.update({task.id: depth}))
+    state = trainer_of(objective).initial_state()
+    loader = Loader(train=replayed(lambda _: ({"task_id": np.array([i])} for i in range(3))),
+                    val=None, records=None, batch=1)
+    try:
+        first, second, third = scheduler.tasks(loader).train(DataPartition())
+        scheduler.draws_passes(lambda step: 2 if step == 0 else 3)
+        sampled = scheduler(state, first, jax.random.key(0), objective=objective)
+        np.testing.assert_array_equal(sampled[LOOP_PASSES], np.full(2, 2))
+        assert source.submitted == [("0", 2)]
+        assert all(engine.state["passes"] == 2 for engine in fleet)
+        scheduler.draws_passes(None)
+        full = scheduler(state, second, jax.random.key(1), objective=objective)
+        assert LOOP_PASSES not in full
+        assert {task for task, _ in source.submitted} == {"0", "1", "2"}
+        assert all(engine.state["passes"] == 3 for engine in fleet)
+
+        def phase(actor):
+            return trainer_of(actor, phase_passes=(2, 3)).phase_passes.objective_for(2)
+
+        with pytest.raises(ValueError):
+            scheduler(state, third, jax.random.key(2), objective=phase(GRPOObjective(model, 15)))
+        variant = phase(objective)
+        with pytest.raises(ValueError):
+            scheduler(state, third, jax.random.key(2),
+                      objective=variant.substituted([model.clone(tie_embeddings=False)]))
+        fixed = scheduler(state, third, jax.random.key(2), objective=variant)
+        assert LOOP_PASSES not in fixed
+        assert all((engine.state["passes"], engine.state["version"]) == (2, 0) for engine in fleet)
+        assert completed == {"0": 2, "1": 3, "2": 2}
+    finally:
+        scheduler.close()
+        server.close()
+
+
+def test_a_cancelled_queued_draw_holds_up_no_cohort_switch_nor_sleep(fleet):
+    """A draw cancelled while it waits for the server's one request thread is never sent and counts out at
+    once: the rollout's sleep (`after_rollout`, which waits until no draw is outstanding) and the next
+    cohort's switch of passes go on, and a draw of another count waits for the one in flight alone."""
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling.text import Sampling
+
+    engine = fleet[0]
+    server = VLLMGenerateServer(engine.url, Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)),
+                                lambda _variables, _version: None, version=1, workers=1, timeout=30.0,
+                                loop_passes=True, colocated_sleep=True)
+    engine.state["gate"] = threading.Event()
+    try:
+        running = server.submit((1, 3), 4, key=1, loop_passes=4)
+        # A later depth returns a cancellable future even with its
+        # predecessor unable to finish until this caller releases the gate.
+        future = []
+        submitting, raised = begun(
+            lambda: future.append(server.submit((1, 3), 4, key=2, loop_passes=2)))
+        try:
+            submitting.join(timeout=5)
+            assert not submitting.is_alive() and not raised
+            assert future[0].cancel()
+        finally:
+            engine.state["gate"].set()
+        assert running.result(timeout=30).loop_passes == 4
+        server.after_rollout()
+        assert server.version < 0
+        server.load({}, 1)
+        assert server.submit((1, 3), 4, key=3, loop_passes=3).result(timeout=30).loop_passes == 3
+    finally:
+        server.close()
+    paths = [path for path, _, _ in engine.calls]
+    assert paths.count("/inference/v1/generate") == 2, paths
+    assert engine.state["passes"] == 3

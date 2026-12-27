@@ -3,6 +3,7 @@ generations, kernels (`flash`, `triton`, `cudnn`, `rime`, `tpu`, the split forwa
 masks."""
 
 import contextlib
+import importlib
 import os
 from typing import get_args
 
@@ -31,7 +32,8 @@ DOCUMENTS = 4
 SEEDS = 8
 HEADS = {"mha": (8, 8), "gqa-8-2": (8, 2)}
 VENDOR = frozenset({"attention", "packed_attention"})
-"""The launches a vendor's fused attention lowers to, cuDNN's or FlashAttention's (`custom_call_kind`)."""
+"""The kinds of launch a vendor's fused attention lowers to, cuDNN's or FlashAttention's (`custom_call_kind`),
+which reads them alike: whose each is, `_vendors` reads by the targets FlashAttention's wheel registers."""
 
 
 def _kept(mask: str) -> np.ndarray:
@@ -182,15 +184,32 @@ def a_kernels_training_step_is_on_par(case: tuple[str, ...]) -> None:
         _forward_is_on_par(named, "-".join(case), draw, keep)
 
 
+def _vendors(calls) -> set[str]:
+    """Whose launches `calls` (a lowered program's custom calls) make: 'flash' for a fused attention whose
+    target FlashAttention's wheel registers (`dew_flash_attn.TARGETS`), 'cudnn' for any other (cuDNN's, the
+    only other fused attention `custom_call_kind` reads), 'rime' for Rime's launch."""
+    flash = importlib.import_module("dew_flash_attn").TARGETS
+    found = set()
+    for call in calls:
+        kind = custom_call_kind(call.target)
+        if kind == "rime":
+            found.add("rime")
+        elif kind in VENDOR:
+            found.add("flash" if call.target in flash else "cudnn")
+    return found
+
+
 def _forward_is_on_par(named: dict[str, str], label: str, draw, keep) -> None:
-    """A split route's undifferentiated call (`attention_kernels.primal_alone`): lowered to its vendor's fused
-    attention and no Rime launch, and on par with XLA's attention from float64 truth."""
+    """A split route's undifferentiated call (`attention_kernels.primal_alone`): lowered to its own vendor's
+    fused attention alone, FlashAttention's or cuDNN's as the route names it, no other's and no Rime launch,
+    and on par with XLA's attention from float64 truth."""
     import tier_wire
 
+    vendor = attention_kernels.primal_alone(named["kernel"])[0]
     forward = jax.jit(_attended(named, named["kernel"]))
     if not tier_wire.preparing():
-        kinds = {custom_call_kind(call.target) for call in custom_calls(forward.lower(*_spec(named)[:3]))}
-        assert kinds & VENDOR and "rime" not in kinds, sorted(map(str, kinds))
+        calls = custom_calls(forward.lower(*_spec(named)[:3]))
+        assert _vendors(calls) == {vendor}, (vendor, [call.target for call in calls])
     assert_as_exact(forward, jax.jit(_attended(named, REFERENCE)), lambda seed: draw(seed)[:3],
                     f"{label} undifferentiated", seeds=SEEDS, terms=_forward_terms(keep))
 

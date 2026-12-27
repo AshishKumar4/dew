@@ -59,20 +59,31 @@ KINDS = ("gemm", "attention", "gdn", "elementwise", "reduce", "layout", "optimiz
 
 
 def _rime_cuda_requirements() -> tuple[list[str], str]:
-    """Read Dew's pinned `rime==<version>` and package index lines from `constraints.txt` so the
-    CUDA reference environment resolves the exact standalone wheel without duplicating its pin."""
+    """Read Dew's single unmarked `rime==<version>` pin and package index lines from `constraints.txt` so
+    the CUDA reference environment resolves the exact standalone wheel without duplicating its pin."""
     constraints = Path(__file__).resolve().parents[2] / "constraints.txt"
     indexes: list[str] = []
-    rime_version: str | None = None
+    rime_versions: list[str] = []
     for raw in constraints.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
         if line.startswith("--extra-index-url "):
             indexes.append(line)
         elif line.startswith("rime=="):
-            rime_version = line.removeprefix("rime==").split()[0]
-    if not indexes or rime_version is None:
-        raise RuntimeError(f"constraints.txt ({constraints}) does not pin rime and Dew's package index")
-    return indexes, rime_version
+            if ";" in line:
+                raise RuntimeError(
+                    f"constraints.txt ({constraints}) must pin rime unconditionally: {raw!r}"
+                )
+            version = line.removeprefix("rime==").strip()
+            if not version or any(ch.isspace() for ch in version):
+                raise RuntimeError(f"constraints.txt ({constraints}) has malformed rime pin: {raw!r}")
+            rime_versions.append(version)
+    if not indexes or len(rime_versions) != 1:
+        raise RuntimeError(
+            f"constraints.txt ({constraints}) must pin exactly one rime version and Dew's package index"
+        )
+    return indexes, rime_versions[0]
 
 
 class Requirements(argparse.Action):

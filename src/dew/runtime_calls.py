@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import json
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from dew._builds import CUDA_BUILDS, LEAST_CUBLAS_BESIDE_TENSOR_MEMORY, PACKAGE_INDEX
 from dew._devices import _lowering_target, cublas_version, nvidia_gpus
@@ -147,34 +148,39 @@ def runtime_call(target: str) -> str | None:
     return "__cudnn$conv" if target.startswith("__cudnn$") else None
 
 
-def program_calls(program: jax.stages.Compiled | str) -> dict[str, tuple[str, ...]]:
-    """Each library call (`RUNTIME_CALLS`, by `runtime_call`) a compiled program (or a module's HLO text)
-    makes, with the element types its calls read (each call's first operand's, as XLA's schema states it,
-    by its HLO name), in the order they first appear: the types a probe of that call is tried in first
-    (`runtime_started`). Read off the module's instructions as XLA holds them (`dew.telemetry.hlo`), every
-    variant of a call's target and whatever its printed text omits."""
-    from dew.telemetry import hlo
-    from dew.telemetry.instrumentation import hlo_module
+class Libraries(NamedTuple):
+    """A program's runtime handle families and whether cuDNN must pick an algorithm on the device."""
+    calls: dict[str, tuple[str, ...]]
+    at_run: bool
 
-    module = hlo_module(program)
-    if module is None:
-        return {}
-    names = hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_number
+
+def libraries(program: jax.stages.Compiled | str) -> Libraries:
+    """Read all optimized modules once for both probe construction and ahead-of-time admission.
+
+    Keep each family's operand types in order of first use. A convolution with algorithm -1
+    leaves the choice to the device, even where other calls use the same cuDNN handle.
+    """
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import custom_call_kind
+
+    modules = (hlo.module_from_text(program),) if isinstance(program, str) else hlo.compiled_modules(program)
     found: dict[str, list[str]] = {}
-    for computation in hlo.walk(module).computations:
-        # Each instruction's result type by its id, within its computation, whatever order it is listed in.
-        typed = {instruction.id: instruction.shape.element_type for instruction in computation.instructions}
-        for instruction in computation.instructions:
-            call = (runtime_call(instruction.custom_call_target) if instruction.opcode == "custom-call"
-                    else None)
-            if call is None:
-                continue
+    at_run = False
+    for module in modules:
+        for call, target, dtype, backend in hlo.custom_calls(module, runtime_call):
             types = found.setdefault(call, [])
-            element = typed.get(instruction.operand_ids[0]) if instruction.operand_ids else None
-            name = names[element].name.lower() if element else ""
-            if name and name not in types:
-                types.append(name)
-    return {call: tuple(types) for call, types in found.items()}
+            if dtype and dtype not in types:
+                types.append(dtype)
+            if not at_run and custom_call_kind(target) == "convolution":
+                config = json.loads(backend or "{}")
+                algorithm = config.get("cudnn_conv_backend_config", {}).get("algorithm", {})
+                at_run = algorithm.get("algo_id") in (-1, "-1")
+    return Libraries({call: tuple(types) for call, types in found.items()}, at_run)
+
+
+def program_calls(program: jax.stages.Compiled | str) -> dict[str, tuple[str, ...]]:
+    """The library handles and input types to probe before this executable runs (`runtime_started`)."""
+    return libraries(program).calls
 
 
 def _convolved(image, kernel):
@@ -216,22 +222,30 @@ def runtime_probe(call: str, device: Device, element: str
         return _library_program(function, options, operands), operands
 
 
-def probes_compiled(device: Device, calls: Mapping[str, Sequence[str]]) -> None:
-    """Compile on `device` each probe `runtime_started` makes there for the library calls `calls` names with
-    their operands' types (`program_calls`), each over its operands' shapes and run nowhere: what a build
-    compiles ahead on a compile-only GPU of its target (`dew.nn.kernels.options.collecting`), so its run
-    takes each probe's program in place of compiling it. Each call's types in `runtime_started`'s order, up
-    to the first whose probe calls it alone."""
+def probes_compiled(device: Device, requests: Iterable[Mapping[str, Sequence[str]]],
+                    inspect: Callable[[jax.stages.Compiled], Libraries]) -> None:
+    """Compile each probe once in this device's collection.
+
+    The handles requested at startup and by each program have their own preferred types.
+    Check them in the same order as `runtime_started`, sharing the outcome of a candidate
+    across requests whether or not its program called just the requested family.
+    """
     import jax
 
     placed = jax.sharding.SingleDeviceSharding(device)
-    for call in sorted(set(calls) & set(RUNTIME_CALLS)):
-        for element in _probe_types(call, calls[call], device):
-            function, shapes, options = _probe(call, element, device)
-            with _wide(element):
-                operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed)
-                                 for shape, dtype in shapes)
-                if set(program_calls(_library_program(function, options, operands))) == {call}:
+
+    @functools.cache
+    def alone(call: str, element: str) -> bool:
+        function, shapes, options = _probe(call, element, device)
+        with _wide(element):
+            operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed)
+                             for shape, dtype in shapes)
+            return set(inspect(_library_program(function, options, operands)).calls) == {call}
+
+    for calls in requests:
+        for call in sorted(set(calls) & set(RUNTIME_CALLS)):
+            for element in _probe_types(call, calls[call], device):
+                if alone(call, element):
                     break
 
 
@@ -273,7 +287,7 @@ def _probe(call: str, element: str, device: Device
     which Rime's rewriter in XLA (`options.RIME_REWRITER_PASS`) takes none of. cuDNN's handle is made by a
     fused attention where `device` takes one (`_attends`), whose compile builds and serializes its plan,
     one without its GPU among them (`compiling.CUDNN_DEVICELESS`); elsewhere by a convolution, whose
-    algorithm a compile without its GPU leaves to run time (`compiling.left_at_run`, row 20333). A product
+    algorithm a compile without its GPU leaves to run time (`Libraries.at_run`, row 20333). A product
     forced through XLA to the family asked; a floating-point triangular solve cuBLAS's own call alone, a
     product beside it calling cuBLASLt's, whose handle the probe was not asked to make (row 15997)."""
     import jax.numpy as jnp

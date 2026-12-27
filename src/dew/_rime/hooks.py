@@ -179,21 +179,26 @@ class Program:
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
-            unsigned: Sequence[int] = (), tile: tuple[int, int] = TILE) -> Program:
+            unsigned: Sequence[int] = (), tile: tuple[int, int] = TILE,
+            out_spans: Sequence[int | None] | None = None) -> Program:
     """The program and live sides of `fn` over `lanes` tiles of `tile_dtype` (each `TILE`; those
     `unsigned` names uint32, a packed operand's codes of each stream, `Packing`'s) and of each side's
     tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of one and
     blocks of the depth one value wide, and the launch axes the side lies on, which say where each element
-    reads it), its outputs stored as `out_dtypes`, the tile lying on `tile_axes` (an epilogue's
-    `('rows', 'columns')`, a prologue's `('rows', 'depth')`). Its lanes traced at `tile` (`TILE`'s where
-    unstated): a hook reading no shape of its own traces one program at any tile."""
+    reads it), its outputs stored as `out_dtypes` (or summed over `out_spans` runs of columns in FP32 where
+    given), the tile lying on `tile_axes` (an epilogue's `('rows', 'columns')`, a prologue's
+    `('rows', 'depth')`). Its lanes traced at `tile` (`TILE`'s where unstated): a hook reading no shape of
+    its own traces one program at any tile."""
     entries = [entry for side, axes in sides for entry in _entries(side, axes, tile_axes)]
     traced = _traced(fn, lanes, sides, tile_dtype, unsigned, tile)
     outs = traced.jaxpr.outvars
     if len(outs) != len(out_dtypes):
         raise Untranslatable(f"a hook making {len(outs)} outputs where its call stores {len(out_dtypes)}")
+    spans = (None,) * len(out_dtypes) if out_spans is None else tuple(out_spans)
+    if len(spans) != len(out_dtypes):
+        raise Untranslatable(f"a hook stating {len(spans)} output spans for {len(out_dtypes)} outputs")
     try:
-        return _built(traced, lanes, unsigned, entries, out_dtypes)
+        return _built(traced, lanes, unsigned, entries, out_dtypes, spans)
     except _rime.HookRefused as refused:
         # Rime's builder refuses what no element program states (`hooks::HookError`: an operation of a kind
         # it does not take, a program past its nodes or sides, a side held whole of too many entries); any
@@ -203,7 +208,7 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
 
 def _built(traced, lanes: int, unsigned: Sequence[int],
            entries: Sequence[tuple[jax.ShapeDtypeStruct, tuple[bool, str, str]] | _Declared],
-           out_dtypes: Sequence) -> Program:
+           out_dtypes: Sequence, out_spans: tuple[int | None, ...]) -> Program:
     """`program`'s canonical text and live-operand mask of `traced` (its lanes, then each entry of its
     sides, `_entries`), built by Rime's builder."""
     builder = _rime.HookBuilder(lanes, list(unsigned))
@@ -232,8 +237,14 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
-    for var, dtype in zip(traced.jaxpr.outvars, out_dtypes, strict=True):
-        builder.output(_read(builder, env, var), tag(dtype))
+    for var, dtype, span in zip(traced.jaxpr.outvars, out_dtypes, out_spans, strict=True):
+        output_value = _read(builder, env, var)
+        if span is not None:
+            if jnp.dtype(dtype) != jnp.float32:
+                raise Untranslatable(f"a summed output stores float32, not {jnp.dtype(dtype)}")
+            builder.output_summed(output_value, int(span))
+        else:
+            builder.output(output_value, tag(dtype))
     return Program(builder.finish(), tuple(read))
 
 

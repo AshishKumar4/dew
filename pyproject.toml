@@ -33,7 +33,7 @@ dependencies = [
     # release sorts below the build named here, so an install from PyPI alone
     # stops at resolving jax rather than running on a jax without them
     # (docs/installation.md). Its jaxlib is Dew's build on Linux x86_64 and
-    # aarch64, macOS arm64 and Windows x86_64, as no JAX release has a jaxlib
+    # aarch64, as no JAX release has a jaxlib
     # 0.12.2; the CUDA and PJRT plugins the cuda12 and cuda13 extras name are
     # Dew's builds too, as a GPU program's buffer assignment reaches jaxlib's
     # client of the plugin through them alone (Compiled.buffer_assignment). A
@@ -63,15 +63,12 @@ dependencies = [
     # propagation, keeps host-to-host `compute_on('device_host')` intermediates in `S(5)`, emits
     # structured rendezvous-stall events on `XLA_RENDEZVOUS_STALL_FD`, hoists nested and summed commuting
     # loop all-reduces, and caches prevalidated `const_args` XLA layouts in `pjit.cc`.
-    # Its jax and jaxlib are 0.12.2.post51 on Linux x86_64, and 0.12.2.post31 on every
-    # other machine (docs/installation.md).
+    # Its jax and jaxlib are 0.12.2.post51 on Linux x86_64 and 0.12.2.post31 on Linux aarch64.
     "jaxlib==0.12.2.post51; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "jaxlib==0.12.2.post31; sys_platform != 'linux' or platform_machine != 'x86_64'",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
-    # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64, macOS arm64 and Windows amd64 by
-    # Dew's package index (pypi.dewml.dev).
-    "rime>=0.2.23rc1,<0.3; sys_platform == 'linux'",
-    "rime>=0.2.20,<0.3; sys_platform != 'linux'",
+    # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64 by Dew's package index (pypi.dewml.dev).
+    "rime>=0.2.23rc1,<0.3",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -146,6 +143,7 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.14",

@@ -30,6 +30,12 @@ fi
 
 _bootstrap() {
   export NVGPU_LEAN_CACHE=${NVGPU_LEAN_CACHE:?}
+  # Burst hosts reserve memory per task without imposing a hard cgroup limit. Let the emulator
+  # divide that reservation among its compilers, respecting a smaller caller budget.
+  if [ -n "${ARMADA_MEMORY_BYTES:-}" ] &&
+      [ "$ARMADA_MEMORY_BYTES" -le "${NVGPU_LEAN_MEMORY_BYTES:-$ARMADA_MEMORY_BYTES}" ]; then
+    export NVGPU_LEAN_MEMORY_BYTES=$ARMADA_MEMORY_BYTES
+  fi
   NVGPU_LEAN_TOOLS=${NVGPU_LEAN_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/nvgpu-lean-tools}
   mkdir -p "$NVGPU_LEAN_CACHE"
   stage_base=${NVGPU_LEAN_STAGE_ROOT:-$NVGPU_LEAN_CACHE}

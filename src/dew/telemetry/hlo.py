@@ -354,6 +354,32 @@ def computations_held(module: NativeModule | Module | bytes) -> tuple[Computatio
     return tuple(held)
 
 
+def custom_calls(module: NativeModule, classify: Callable[[str], str | None]
+                 ) -> Iterator[tuple[str, str, str, bytes]]:
+    """Classified calls in all computations, with target, first operand type and backend config.
+
+    Only the requested targets need operands. Read their individual shape protos using XLA's
+    schema, which includes subbyte types missing from the Python PrimitiveType binding.
+    """
+    from .instrumentation import element_type
+
+    native: Any = module
+    custom = importlib.import_module("jaxlib._hlo").HloOpcode.kCustomCall
+    decode = message_class("xla.HloInstructionProto").FromString
+    shape = message_class("xla.ShapeProto").FromString
+    for computation in native.computations():
+        for instruction in computation.instructions():
+            if instruction.opcode != custom:
+                continue
+            proto: Any = decode(instruction.as_serialized_proto())
+            target = proto.custom_call_target
+            if (family := classify(target)) is None:
+                continue
+            operands = instruction.operands()
+            dtype = element_type(shape(operands[0].shape.to_serialized_proto())) if operands else ""
+            yield family, target, dtype, proto.backend_config
+
+
 def states(module: NativeModule | Module | bytes, name: str) -> bool:
     """Whether an instruction of `module` holds the text `name` (a frontend attribute's), read off each one's
     serialization and none decoded."""

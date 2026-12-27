@@ -1351,7 +1351,7 @@ class RoutingEntries(Protocol):
     (`dew.objectives.rl.sessions.per_entry_routing`); None where it replays none so (a wrapper's over a
     decoder stating none, `dew.nn.wrapping.DecoderHooks`)."""
 
-    def routing_entries(self) -> tuple[int, ...] | None: ...
+    def routing_entries(self, steps: int | None = None) -> tuple[int, ...] | None: ...
 
 
 @runtime_checkable

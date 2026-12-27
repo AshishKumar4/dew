@@ -73,12 +73,8 @@ MACHINES = {
                      "os_name": "posix"},
     "Linux aarch64": {"sys_platform": "linux", "platform_system": "Linux", "platform_machine": "aarch64",
                       "os_name": "posix"},
-    "macOS arm64": {"sys_platform": "darwin", "platform_system": "Darwin", "platform_machine": "arm64",
-                    "os_name": "posix"},
-    "Windows x86_64": {"sys_platform": "win32", "platform_system": "Windows", "platform_machine": "AMD64",
-                       "os_name": "nt"},
 }
-"""The machines Dew's JAX build is built for, as an environment marker reads each."""
+"""The machines with native wheels for both Rime and JAX, as environment markers read them."""
 
 
 def machines(requirements: list[str], names: tuple[str, ...], on: tuple[str, ...]) -> dict[str, str]:
@@ -103,26 +99,19 @@ def builds_sentence(project: dict) -> list[str]:
     every machine it is built for, as no JAX release has its version (train 1111's review: the page named
     post114's and post111's while the pins were post117's)."""
     optional, dependencies = project["optional-dependencies"], project["dependencies"]
-    linux = ("Linux x86_64", "Linux aarch64")
+    linux = tuple(MACHINES)
     x86, aarch64 = machines(optional["cuda12"] + optional["cuda13"], tuple(
         f"jax-cuda{cuda}-{part}" for cuda in (12, 13) for part in ("plugin", "pjrt")), linux).values()
     plugins = (f"{post(x86)}'s on x86_64 and aarch64 (a GH200's Grace) alike" if x86 == aarch64 else
                f"{post(x86)}'s on x86_64 and {post(aarch64)}'s on aarch64 (a GH200's Grace)")
     compiling = post(machines(optional["kernel-compile"], ("jax-cuda12-plugin", "jax-cuda12-pjrt"),
                               ("Linux x86_64",))["Linux x86_64"])
-    jaxlibs = machines(dependencies, ("jaxlib",), tuple(MACHINES))
-    host_x86, *others = jaxlibs.values()
-    if set(others) == {host_x86}:
-        hosts = f"`jaxlib=={host_x86}` on every machine"
-    elif len(set(others)) == 1:
-        hosts = f"{post(host_x86)}'s on Linux x86_64 and {post(others[0])}'s on every other machine"
-    else:
-        hosts = ", ".join(f"{post(release)}'s on {machine}" for machine, release in jaxlibs.items())
+    jaxlibs = machines(dependencies, ("jaxlib",), linux)
+    hosts = " and ".join(f"{post(release)} on {machine}" for machine, release in jaxlibs.items())
     libtpu = agreed(optional["tpu"], ("libtpu",)).removesuffix(".*")
     return [f"Dew's CUDA and PJRT plugins are {plugins}, and the `kernel-compile` extra's (x86_64 only) are "
-            f"{compiling}'s. jaxlib is Dew's build too, {hosts}. These pins cover Linux x86_64 and aarch64, "
-            f"macOS arm64 and Windows x86_64. No JAX release has that version: the plugin client reads its "
-            f"native metadata, and libtpu {libtpu} loads into it as into the stock one."]
+            f"{compiling}'s. Dew ships jaxlib {hosts}. The plugin client reads its native metadata, "
+            f"and libtpu {libtpu} loads into it as into the stock one."]
 
 
 def documented_extras(text: str) -> set[str]:
@@ -198,6 +187,7 @@ def main() -> None:
                          f"{sorted(extras - documented_extras(page))} and names "
                          f"{sorted(documented_extras(page) - extras)}, which pyproject.toml does not declare")
     shell = [f"python_min={python}", f"package_index={index}", f"pip_least='{pip}'",
+             "wheel_hosts='" + " ".join(machine.replace(" ", "-") for machine in MACHINES) + "'",
              "cuda_builds='" + " ".join(f"{build}:{driver}:{major}.{minor}"
                                         for build, driver, (major, minor), _ in builds) + "'",
              f"tensor_memory_sms='{' '.join(map(str, tensor_sms))}'",
@@ -210,7 +200,8 @@ def main() -> None:
     table += ["", f"A GPU that holds tensor memory (SM {' and '.join(f'{major}.x' for major in tensor_sms)}: a "
               f"B200, a B300) runs `{held}` or newer alone: an older build's cuBLAS frees a kernel's tensor "
               "memory twice beside Dew's own kernels there, so Dew and the installer take no older one."]
-    least = [f"Dew needs Python {python} or newer, and CI tests {' and '.join(PYTHONS)}."]
+    least = [f"Dew runs on {' and '.join(MACHINES)} with Python {python} or newer. "
+             f"CI tests Python {' and '.join(PYTHONS)}."]
     advice = [f"Use pip {pip_version} or newer and uv {uv} or newer: older ones trust the roots of "
               "eMudhra's compromised certificate authorities (October 2026). Update pip from its wheel by "
               "hash, so the update holds whatever the older pip trusts, and uv through the system's "

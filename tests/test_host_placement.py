@@ -31,7 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import BATCH, Counting, Features, Spread, val_batches
+from affine_run import BATCH, Counting, Features, Replaying, Spread, val_batches
 from flax import linen as nn
 from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
@@ -116,12 +116,25 @@ def test_a_scheduled_optimizer_keeps_its_rates_on_the_device_and_trains_as_the_r
     horizons and update counts stay on the device, which the run computes its reported rate on before its
     first step (`with_horizons`), and it trains the resident run's model exactly (row 15761: every leaf
     on the host, a GH200's run failed XLA's host offload, E1200, before step 0)."""
+    from recording import RecordingTracker
+
     from dew.optim import Cosine, OptimConfig
 
-    def run(layout):
-        return trained(layout, 0, 4, optimizer=OptimConfig(lr=0.1, schedule=Cosine(warmup_steps=1)))
+    def run(layout, tracker=None):
+        return trained(layout, 0, 4, tracker=tracker, optimizer=OptimConfig(
+            lr=0.1, schedule=Cosine(warmup_steps=1)))
 
-    on_host, on_device = run(HOST), run(DEVICE)
+    log = RecordingTracker()
+    with jax.set_mesh(MeshSpec().build(jax.devices())):
+        on_host = run(HOST, log)
+    on_device = run(DEVICE)
+    # The pinned draw starts after validating the whole state. Planning and placing overlap,
+    # and the allocator sees the finished draw before the fit dispatches its first update.
+    started = next(report for _, report in log.scalars if "startup/result_seconds" in report)
+    assert started["startup/start_overlapped"] == 1
+    assert (started["startup/check_end_s"] <= started["startup/compile_begin_s"]
+            <= started["startup/draw_begin_s"] < started["startup/draw_end_s"]
+            <= started["startup/place_end_s"] <= started["startup/dispatch_begin_s"])
     scalars = [leaf for leaf in jax.tree.leaves(on_host.opt_state) if leaf.ndim == 0]
     assert scalars and memory_kinds(scalars) == {"device"}
     assert identical(on_host.variables, on_device.variables)
@@ -714,18 +727,21 @@ def test_a_residual_read_training_pass_leaves_a_layers_lookup_table_in_host_memo
 
 def fit_three_steps(objective, layout: Layout, checkpoints: Checkpoints | None = None,
                     devices: int | None = None, rows: int | None = None, optimizer=None,
-                    accumulation: int = 1, **options):
+                    accumulation: int = 1, diloco=None, **options):
     """`objective` trained three steps of `optimizer` (SGD where None) on `rows` rows (a row a device where
     None) of fixed tokens, each update of `accumulation` microbatches, placed by `layout` over `devices`
     devices split by fsdp (every device where None), saving into `checkpoints` where given, `options` the
     fit's."""
     rows = (jax.device_count() if devices is None else devices) if rows is None else rows
     tokens = (np.arange(8 * rows).reshape(rows, 8) % VOCAB).astype(np.int32)
-    data = Loader(train=lambda partition: iter([{"text": tokens}] * 3), val=None, records=rows, batch=rows)
+    data = Loader(train=lambda partition: Replaying(lambda _: {"text": tokens}),
+                  val=None, records=rows, batch=rows)
     mesh = MeshSpec() if devices is None else MeshSpec(fsdp=devices).build(jax.devices()[:devices])
     trainer = Trainer(objective, optimizer or optax.sgd(0.1), key=jax.random.key(3), checkpoints=checkpoints,
-                      mesh=mesh, accumulation=accumulation, advanced=TrainerAdvanced(layout=layout))
-    return trainer.fit(data, steps=3, log_every=3, **options)
+                      mesh=mesh, accumulation=accumulation,
+                      advanced=TrainerAdvanced(layout=layout, diloco=diloco))
+    start = int(options["state"].step) if "state" in options else 0
+    return trainer.fit(data, steps=options.pop("steps", start + 3), log_every=3, **options)
 
 
 def frozen_engram_run():
@@ -780,6 +796,14 @@ def test_a_host_table_its_devices_do_not_divide_is_held_split_and_restored_onto_
     read = Checkpoints(str(tmp_path / "run")).variables(mesh=MeshSpec(fsdp=4).build(jax.devices()[:4]),
                                                         layout=DEVICE)
     np.testing.assert_array_equal(np.asarray(flatten_dict(read)[table]), own)
+    # A direct handoff has no checkpoint metadata. Execute the next update, so Flax reads
+    # the supplied table against the four-device layout as well as the draw.
+    snapshot = jax.device_get(hosted)
+    continued = fit_three_steps(objective, layout, devices=4, rows=40, state=hosted)
+    assert int(continued.step) == 6
+    held_split(continued.variables, table, 168, own)
+    restored = fit_three_steps(objective, layout, devices=4, rows=40, state=snapshot)
+    assert identical(restored.variables, continued.variables)
 
 
 def test_a_prefix_stores_name_of_a_host_table_is_that_of_its_own_rows_however_many_devices_pad_it():
@@ -803,7 +827,7 @@ def test_a_prefix_stores_name_of_a_host_table_is_that_of_its_own_rows_however_ma
         return store_identity(model, variables, {}, progress=END, prng=None, lookahead=0,
                               devices=jax.devices(), alone=True, tables=tables)
 
-    padded = HeldRows(((table, 0, own.shape[0], own.shape[0] + 2),))
+    padded = HeldRows(((("params", *table), 0, own.shape[0], own.shape[0] + 2),))
     assert named(jnp.pad(own, ((0, 2), (0, 0))), padded) == named(own)
     assert named(own.at[0].add(1.0)) != named(own)
 
@@ -915,9 +939,9 @@ def test_a_host_table_two_processes_hold_parts_of_is_padded_with_every_row_it_ho
     host, every process taking part)."""
     from process_support import run_pool
 
-    reports = run_pool("padded", tmp_path / "pool", 2, devices=4, timeout=300,
+    reports = run_pool("padded", tmp_path / "pool", 2, devices=5, timeout=300,
                        script=Path(__file__).with_name("held_rows_worker.py"))
-    assert reports == [{"across": True, "within": True}, {"across": True}], reports
+    assert reports == [{"across": True, "within": True, "fit": True}, {"across": True, "fit": True}], reports
 
 
 def trained_engram_run():
@@ -937,6 +961,140 @@ def table_copies(opt_state, table) -> list:
 
     return [leaf for path, leaf in jax.tree_util.tree_flatten_with_path(opt_state)[0]
             if tuple(parameter_path(path))[-(len(table) - 1):] == table[1:]]
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("make", [trained_engram_run, frozen_engram_run])
+def test_a_grouped_host_table_meets_and_moves_its_vocabulary_beside_the_replica_axis(tmp_path, make):
+    from flax.traverse_util import flatten_dict
+
+    from dew.training import DiLoCo
+
+    objective, layout, table = make()
+    run = functools.partial(fit_three_steps, objective, layout, rows=40, optimizer=optax.adamw(0.01),
+                            diloco=DiLoCo(every=1))
+    checkpoints = Checkpoints(str(tmp_path / "groups"))
+    first = run(devices=5, checkpoints=checkpoints, checkpoint_every=3)
+    snapshots = run(devices=4, checkpoints=checkpoints, resume="require")
+    continued = run(devices=4, state=first, checkpoints=checkpoints, checkpoint_every=3)
+    assert int(continued.step) == 6
+    # The second save may reuse a frozen store that still physically holds 170 rows.
+    latest = run(devices=4, checkpoints=checkpoints, resume="require", steps=6)
+    assert identical(continued.variables, latest.variables)
+    for state in (snapshots, continued, latest):
+        outer = np.asarray(flatten_dict(state.variables)[table])
+        inner = np.asarray(flatten_dict(state.inner.variables)[table])
+        assert outer.shape[0] == 168 and inner.shape == (1, *outer.shape)
+        np.testing.assert_array_equal(outer, inner[0])
+        moments = table_copies(state.inner.opt_state, table)
+        assert [x.shape for x in moments] == ([inner.shape] * 2 if table[0] == "params" else [])
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("grouped", [False, True])
+def test_host_vocabulary_profiles_follow_their_weights_across_layouts(tmp_path, grouped):
+    from flax.traverse_util import flatten_dict
+
+    from dew.objectives.lm import LMObjective
+    from dew.optim import power_profiles
+    from dew.training import DiLoCo
+
+    task, layout, table = trained_engram_run()
+    task = LMObjective(task.model, 7, variables=task.held_variables(), ema_decay=0.75)
+    checkpoints = Checkpoints(str(tmp_path / "averages"))
+    run = functools.partial(fit_three_steps, task, rows=40, checkpoints=checkpoints,
+                            optimizer=power_profiles(optax.adamw(0.01), (0.05, 0.1)),
+                            diloco=DiLoCo(1) if grouped else None, checkpoint_every=3)
+    first = run(DEVICE, devices=5)
+    resumed = run(layout, devices=5, resume="require")
+    held_split(resumed.ema, table, 170, np.asarray(flatten_dict(first.ema)[table]))
+    later = run(layout, devices=5, resume="require", steps=6)
+    assert int(later.step) == 6
+    for average in checkpoints.restore_profiles(6):
+        assert np.shape(flatten_dict(average)[table[1:]]) == ((1, 168, 4) if grouped else (168, 4))
+    combined = np.asarray(flatten_dict(checkpoints.posthoc_ema(0.08))[table[1:]])
+    assert combined.shape == (168, 4) and np.isfinite(combined).all()
+
+
+@pytest.mark.mesh
+def test_students_held_rows_never_change_a_teachers_table_at_the_same_layer():
+    from flax.traverse_util import flatten_dict
+
+    from dew.objectives import DistillationObjective
+    from dew.objectives.lm import LMObjective
+    from dew.training.distributed import held_shapes
+
+    student, layout, table = trained_engram_run()
+    model = student.model.clone(engram=dataclasses.replace(student.model.engram, row_multiple=64,
+                                                          num_embeddings=()))
+    weights = nn.unbox(model.init(jax.random.key(13), jnp.zeros((1, 4), jnp.int32)))
+    task = DistillationObjective(student, LMObjective(model, 7, variables=weights))
+    mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+    trainer = Trainer(task, optax.adamw(0.001), key=0, mesh=mesh, advanced=TrainerAdvanced(layout=layout))
+    start = trainer._started()
+    expected = np.asarray(flatten_dict(weights)[table])
+    assert np.shape(flatten_dict(start.abstract.variables["teacher"])[table]) == expected.shape
+    args = held_shapes(start.initializer, start.abstract.variables, start.shardings.variables,
+                       mesh, start.placing.shared)
+    tables = [leaf for leaf in jax.tree.leaves(args) if leaf.shape in ((168, 4), (170, 4))]
+    assert len(tables) == 1 and tables[0].shape == (170, 4)
+    assert tables[0].sharding.memory_kind == "pinned_host"
+    assert tables[0].sharding.shard_shape(tables[0].shape) == (34, 4)
+    state = trainer.place()[0]
+    held_split(state.variables, table, 170, np.asarray(flatten_dict(student.held_variables())[table]))
+    np.testing.assert_array_equal(np.asarray(flatten_dict(state.variables["teacher"])[table]), expected)
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("vocab, width, heads", [(128, 256, 4), (129, 130, 5), (127, 130, 5)])
+def test_a_vocabulary_keeps_its_logical_optimizer_axes_and_declared_extent(tmp_path, vocab, width, heads):
+    from dew.objectives.lm import LMObjective
+
+    model = models.build("causal_transformer", vocab_size=vocab, emb_features=width, num_heads=heads,
+                         mlp_features=256, num_layers=1, max_seq_len=8, tie_embeddings=False,
+                         padding_idx=0)
+    objective = LMObjective(model, 7, ema_decay=None)
+    checkpoints = Checkpoints(str(tmp_path / "factored"))
+    layout = (dataclasses.replace(DEVICE, host_parameters=("params/embed_tokens/embedding",))
+              if vocab % 4 else DEVICE)
+    state = fit_three_steps(objective, layout, checkpoints, devices=4, optimizer=optax.adafactor(1e-3))
+    assert int(state.updates) == 3
+    table = state.variables["params"]["embed_tokens"]["embedding"]
+    # Padding 129 to 132 changes which dimension is larger. Padding 127 to 128
+    # would make a previously unfactored table cross the optimizer's threshold.
+    slots = table_copies(state.opt_state, ("params", "embed_tokens", "embedding"))
+    if vocab == 129:
+        from dew.mesh import DEFAULT_RULES
+
+        assert sorted(x.shape for x in slots if x.size > 1) == [(129,), (130,)]
+
+        def read(weights, tokens):
+            variables = {"params": {"embed_tokens": {"embedding": weights}}}
+            rows = model.apply(variables, tokens, method=model.token_embeddings)
+            return jnp.sum(rows), rows
+
+        with jax.set_mesh(table.sharding.mesh), nn.logical_axis_rules(DEFAULT_RULES), objective.boxes():
+            ids = jnp.asarray([[-1, vocab - 1, -vocab, 0]])
+            (_, looked), gradient = jax.jit(jax.value_and_grad(read, has_aux=True))(table, ids)
+            # A byte indexes every data token. The vocabulary and its padded size
+            # are both larger than the byte's range.
+            byte_model = model.clone(vocab_size=257)
+            values = np.arange(260 * width, dtype=np.float32).reshape(260, width)
+            held = jax.device_put(values, table.sharding)
+            tokens = jnp.asarray([[0, 1, 255]], jnp.uint8)
+            byte_rows = jax.jit(lambda x, indices: byte_model.apply(
+                {"params": {"embed_tokens": {"embedding": x}}}, indices,
+                method=byte_model.token_embeddings))(held, tokens)
+            np.testing.assert_array_equal(byte_rows[0], values[[0, 1, 255]])
+        np.testing.assert_array_equal(looked[0], np.asarray(table)[[vocab - 1, vocab - 1, 0, 0]])
+        expected = np.zeros(table.shape, table.dtype)
+        expected[vocab - 1] = 2
+        np.testing.assert_array_equal(gradient, expected)
+    elif vocab == 127:
+        assert [x.shape for x in slots if x.size > 1] == [(128, 130)]
+    larger = jax.ShapeDtypeStruct((vocab + 4, width), table.dtype, sharding=table.sharding)
+    with pytest.raises(ValueError):
+        checkpoints.restore({"variables": {"params": {"embed_tokens": {"embedding": larger}}}})
 
 
 HOST_TABLE_SEEDS: dict[tuple[str, int], int] = {("adamw", 1): 32, ("muon", 1): 128, ("adamw", 2): 8}
@@ -1012,6 +1170,13 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
         assert copy.shape[0] == 170 and copy.sharding.memory_kind == "pinned_host", copy.sharding
         assert {shard.data.shape[0] for shard in copy.addressable_shards} == {34}
         assert not np.asarray(copy)[168:].any()
+    # A device-resident layout on the same mesh needs no padding. Keep every trained
+    # row of the table and its moments, dropping only the two extra rows.
+    resident = trainer("device", wide=False)._as_step(hosted)
+    moved = [flatten_dict(resident.variables)[table], *table_copies(resident.opt_state, table)]
+    for before, after in zip(copies, moved, strict=True):
+        assert after.sharding.memory_kind == "device"
+        np.testing.assert_array_equal(np.asarray(after), np.asarray(before)[:168])
 
 
 def test_a_trained_host_tables_run_whose_update_reads_several_parameters_together_is_refused():

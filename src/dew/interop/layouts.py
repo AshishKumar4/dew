@@ -20,7 +20,7 @@ import re
 import types
 import typing
 from collections.abc import Callable, Collection, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from os import PathLike
 from pathlib import Path as FilePath
 from types import MappingProxyType
@@ -865,11 +865,20 @@ class SourceLayout:
     writer: Callable[[Mapping[str, object]], Mapping[str, np.ndarray]]
     code: SourceCode | None = None
     """The family's `SourceCode`, whose modules `assets` writes; None for a family transformers implements."""
+    loop_model: nn.Module | None = None
+    """The model whose loop surrounds the family `writer`, where it runs a residual-read loop."""
 
     def tensors(self, variables: Mapping[str, object]) -> Mapping[str, np.ndarray]:
         """`variables` (the model's, every collection) as the release's tensors, by their names, each built
         when it is read (`safetensors_io.LazyTensors`)."""
-        return self.writer(variables)
+        if self.loop_model is None:
+            return self.writer(variables)
+        from dew.interop.pretrained import PretrainedDecoder
+        from dew.lora import unadapted
+
+        model = self.loop_model
+        bundle = PretrainedDecoder.from_model(unadapted(model), variables, layout=self)
+        return bundle.bound(model, variables).export()
 
     def assets(self, directory: str | PathLike) -> None:
         """Write the modules the family's own code is into `directory`, beside its weights."""
@@ -986,13 +995,26 @@ def source_layout(model: nn.Module) -> SourceLayout | Unwritable:
     adapter's, the decoder's they extend, folded or merged as it is written), its config the one it writes
     there, read back as the same model (`refuse_lossy_export`), and every parameter and router state a
     route of the family's writes (`decoder_parts.unrouted`)."""
-    from dew.interop import hf_decoders
+    from dew.interop import hf_decoders, loop_release
     from dew.lora import unadapted
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.multimodal import MultimodalTransformer
     from dew.nn.protocols import MediaWrapper
     from dew.registry import from_record
 
+    # The family writes the block the loop repeats. This holds for a
+    # wrapper's text_config and language_model just as for a plain decoder.
+    if loop_release.held_loop(model):
+        if (reason := unwritten_extension(model)) is not None:
+            return Unwritable(reason)
+        try:
+            plain, _ = loop_release.unlooped(model, {})
+        except ValueError as refusal:
+            return Unwritable(str(refusal))
+        layout = source_layout(plain)
+        if isinstance(layout, Unwritable):
+            return layout
+        return replace(layout, config=loop_release.released_config(layout.config, model), loop_model=model)
     if isinstance(model, MediaWrapper):
         from dew.interop.wrappers import wrapper_layout
 

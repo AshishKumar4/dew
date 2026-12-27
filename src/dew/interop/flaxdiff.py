@@ -243,6 +243,7 @@ def text_to_image(directory: str | os.PathLike, config: Mapping[str, object], *,
     from dew.inputs import Field, InputSpec
     from dew.interop.weights import check_tree
     from dew.nn.dit import TextContext
+    from dew.nn.sharding import abstract_draw
     from dew.registry import models, resolve_dtype
     from dew.sampling import CFG, EulerAncestral
 
@@ -273,13 +274,12 @@ def text_to_image(directory: str | os.PathLike, config: Mapping[str, object], *,
     condition, vae = _towers(clip, unconditional, _records.text(options["modelname"], "modelname"),
                              "bfloat16")
     encoder = condition.encoder
-    context = encoder.encode(encoder.params, encoder.tokenize([unconditional]))
+    context = jax.eval_shape(encoder.encode, encoder.params, encoder.tokenize([unconditional]))
     if not isinstance(context, TextContext):
         raise TypeError(f"{clip} encodes to {type(context).__name__}, not a TextContext")
     factor = vae.downscale_factor
-    check_tree(variables, model,
-               jnp.zeros((1, height // factor, width // factor, vae.latent_channels)), jnp.zeros((1,)),
-               TextContext(jnp.zeros(context.hidden.shape), jnp.ones(context.mask.shape, jnp.int32)))
+    image = jax.ShapeDtypeStruct((1, height // factor, width // factor, vae.latent_channels), jnp.float32)
+    check_tree(variables, abstract_draw(model.init, image, jax.ShapeDtypeStruct((1,), jnp.float32), context))
 
     inputs = InputSpec(sample=Field("image", (height, width, channels)), conditions={keyword: condition})
     params = {**variables, "encoders": {keyword: encoder.params}, "autoencoder": vae.params}

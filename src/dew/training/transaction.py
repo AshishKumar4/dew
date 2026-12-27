@@ -35,6 +35,7 @@ from dew._records import scoped
 from dew.averaging import ema_update
 from dew.batch import EXAMPLE_ROWS, FROZEN, Batch, Variables, dicts, leaves_by_path, merge, under_roots
 from dew.data.dataset import rows_of
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.gauss_newton import solves_equations
 from dew.held_updates import holds_back, refuse_untold, update_applied, update_status
 from dew.mesh import LayoutRefused
@@ -451,7 +452,7 @@ the EMA but where the objective reads it in its forward (`Transaction.fetch`).""
 
 
 def optimizer_update(optimizer: optax.GradientTransformation, gradient, opt_state, params, *, qk=None,
-                     statistics=None, progress=None) -> tuple:
+                     statistics=None, progress=None, tables: HeldRows = NO_TABLES) -> tuple:
     """`optimizer`'s update of `gradient` from `opt_state` over `params`, called as a step's commit calls
     it (`Transaction.commit`) and as the planner traces it (`leaf_local`): an update taking extra arguments
     is handed the attention logits' maxima (`qk`), the run's `progress` where it has one (a run bounded in
@@ -476,12 +477,13 @@ def optimizer_update(optimizer: optax.GradientTransformation, gradient, opt_stat
         return optimizer.update(gradient, state, params, **clipped)
 
     extras = (qk, statistics, progress)
+    solve = host_tables.logical(update, tables) if tables.pads_parameters else update
 
     def taken(state) -> tuple:
         if not any(host_tables.hosted(params)):
-            return update(gradient, state, params, extras)
-        _parameters_apart(update, gradient, state, params, extras)
-        return host_tables.split(update, gradient, state, params, extras, widening=widens(optimizer))
+            return solve(gradient, state, params, extras)
+        _parameters_apart(solve, gradient, state, params, extras)
+        return host_tables.split(solve, gradient, state, params, extras, widening=widens(optimizer))
 
     # Under its own scope, so a compile's live set tells its values (`UPDATE_SCOPE`).
     with jax.named_scope(UPDATE_SCOPE):
@@ -1142,7 +1144,7 @@ class Transaction:
                  record: bool = False, resting: Mapping[str, object] | None = None,
                  inspection: Inspection | None = None, examples: int | None = None, placed=None,
                  skip: bool = False, calls: bool = False, apart: bool = False,
-                 handed: HandedCopies | None = None,
+                 handed: HandedCopies | None = None, tables: HeldRows = NO_TABLES,
                  copy_gradients: frozenset[tuple[str, ...]] = frozenset()):
         """Hold the objective, the optimizer and the shapes a step traces for.
 
@@ -1189,6 +1191,7 @@ class Transaction:
         self.resting = dict(resting or {})
         self.placed = placed
         self.handed = handed
+        self.tables = tables
         # Whether a step with no loss scale whose loss or gradient is not finite is skipped (the run's opt-in,
         # `TrainerAdvanced(skip_nonfinite=True)`): else it is taken as it is formed and the run stops at its
         # next log, naming it (training.md, a step that is not finite).
@@ -1585,7 +1588,8 @@ class Transaction:
             # Muon's spread over the links of the mesh the update lies on (`spread_on`).
             with spread_on(self.placed):
                 update, opt_state = optimizer_update(self.optimizer, native, current.opt_state, stored,
-                                                     qk=qk, statistics=statistics, progress=progress)
+                                                     qk=qk, statistics=statistics, progress=progress,
+                                                     tables=self.tables)
             update = zeroed_unless(native_finite, update) if gated else update
             # The update moves the weights, and each post-step effect of this update (QK-Clip's
             # rescale, a bounded group's clamp) acts on them (`stepped`): on a gated step's only where it is

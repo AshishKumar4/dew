@@ -17,6 +17,7 @@ import inspect
 import itertools
 import traceback
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 import lane_environment
 import pytest
@@ -268,22 +269,41 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
     return skipped
 
 
-def in_parts(parts: int | Iterable[str],
-             marked: Callable[[int], Sequence | pytest.MarkDecorator] = lambda part: ()):
+def in_parts(parts: Sequence, cells: Callable[[Any], Sequence[Cell]], *generations: str,
+             beside: bool = False):
     """A flow's test split into parts by its cells (`part`, its parameter): one long flow is a GPU tier's
-    floor, which cuts a file by test id, and each part still runs its cells in one process. `parts` a count
-    splits it by turn (`[part0]` and on, `parted`: each generation's cells by turn, so a check's grid
-    spreads over the parts), each part marked `marked(part)` (none, or the generations of the cells it
-    holds, the matrices' `in_parts_on_its_gpus`); names split it into those groups, each its cells (a
-    family's, by name)."""
-    if isinstance(parts, int):
-        return pytest.mark.parametrize("part", [pytest.param(at, id=f"part{at}", marks=marked(at))
-                                                for at in range(parts)])
-    return pytest.mark.parametrize("part", list(parts))
+    floor, which cuts a file by test id, and each part still runs its cells in one process. `parts` are the
+    parts' ids, a count's (`by_turn`: `[part0]` and on) or names (each its group), `cells(part)` the cells a
+    part holds, which mark it for the GPUs that run them (`part_mark`, the flow's own `generations` and
+    `beside` those of its unpinned cells): no part goes to a GPU none of its cells runs on. The test keeps
+    `cells` (`part_cells`), which the part schedule check reads back."""
+    def marked(test):
+        test.part_cells = cells
+        return pytest.mark.parametrize("part", [
+            pytest.param(part, id=f"part{part}" if isinstance(part, int) else part,
+                         marks=part_mark(cells(part), generations, beside=beside)) for part in parts])(test)
+    return marked
+
+
+def by_turn(count: int, cells: Callable[[], Sequence[Cell]]) -> tuple[range, Callable[[int], list[Cell]]]:
+    """A flow of `cells()` in `count` parts by turn (`parted`), as `in_parts` takes them: the parts' ids and
+    each part's cells."""
+    return range(count), lambda part: parted(cells(), part, count)
+
+
+def part_mark(cells: Sequence[Cell], generations: Sequence[str] = (), *, beside: bool = False):
+    """The `generations` mark of a part holding `cells` (tools/armada/pins.py's `gpus` reads it): each pinned
+    cell's generation; and where it holds an unpinned cell, which runs on whatever GPU runs its part, the
+    flow's `generations` and, `beside` them or where the flow names none, any GPU's. A part holding no cell
+    is marked for none, which no tier selects."""
+    pinned = {cell.generation for cell in cells if cell.generation is not None}
+    unpinned = any(cell.generation is None for cell in cells)
+    return pytest.mark.generations(*sorted(pinned | set(generations) if unpinned else pinned),
+                                   beside=unpinned and (beside or not generations))
 
 
 def parted(cells: Iterable[Cell], part: int, count: int) -> list[Cell]:
-    """`part`'s cells of a flow split into `count` parts (`in_parts`): each generation's cells by turn
+    """`part`'s cells of a flow split into `count` parts (`by_turn`): each generation's cells by turn
     (`Cell.generation`: every `count`-th of its own, from `part`), in the flow's order. Each part holds its
     share of every generation's cells, so a part a generation's GPU runs holds some wherever that generation
     has `count` or more; the flow's cells taken by turn whole left a generation's part none of them."""
@@ -394,11 +414,12 @@ BF16_PRODUCTS = "needs a GPU whose bf16 products run, sm80 or later"
 products do (`bf16_dot_runs`), an A10 and an L4 among them, whatever Dew's own launches' sizes."""
 
 
-def when(holds: bool, reason: str, check: Callable[[], None]) -> Callable[[], None]:
-    """`check` where `holds`, else skipped for `reason`: a cell gated on a capability (`bf16_dot_runs`, a
-    package) rather than on a generation's launch sizes (`Cell.generation`)."""
+def when(holds: Callable[[], bool], reason: str, check: Callable[[], None]) -> Callable[[], None]:
+    """`check` where `holds()`, read as the cell runs, else skipped for `reason`: a cell gated on a capability
+    (`bf16_dot_runs`, a package) rather than on a generation's launch sizes (`Cell.generation`). Read at the
+    run, so a flow builds its cells, its parts' marks among them (`in_parts`), asking no device."""
     def run():
-        if not holds:
+        if not holds():
             pytest.skip(reason)
         check()
     return run
@@ -408,7 +429,7 @@ def on_two_gpus(check: Callable[[], None]) -> Callable[[], None]:
     """`check` where this process sees two GPUs, else skipped (`when`): a two-GPU flow's cell."""
     import jax
 
-    return when(jax.default_backend() == "gpu" and jax.device_count() >= 2, "needs two GPUs", check)
+    return when(lambda: jax.default_backend() == "gpu" and jax.device_count() >= 2, "needs two GPUs", check)
 
 
 def isolated(tmp_path_factory) -> Callable[..., Callable[[], None]]:

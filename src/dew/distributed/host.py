@@ -16,6 +16,7 @@ from typing import Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import Tracer
 from jax.experimental.layout import Format
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 from jax.tree_util import KeyPath
@@ -484,7 +485,8 @@ def place_leaf(value, target: Sharding | Format) -> jax.Array:
     return landed
 
 
-def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding) -> TreeT:
+def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding, *,
+                    donate: bool = False) -> TreeT:
     """Move each leaf to its placement, retaining its global shape: within one process by JAX, onto other
     devices over several processes by its parts (`dew.distributed.regions.moved`).
 
@@ -494,26 +496,37 @@ def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding) ->
     Host snapshots and CPU gradients are real copies unless the runtime
     proves otherwise. No donation or aliasing assumption can invalidate a
     retained state or an asynchronous checkpoint. The caller bounds snapshot
-    assembly by bank.
+    assembly by bank. A consumed state may donate its moving leaves. Frozen inputs
+    retain their buffers. A cross-process move makes independent output shards for
+    donated arrays so the caller can release the displaced inputs.
     """
+    if not donate and jax.process_count() == 1 and not any(
+            getattr(value, "dtype", None) == jax.dtypes.float0 for value in jax.tree.leaves(tree)):
+        return jax.device_put(tree, placement)
+
     def leaf(path, value, target):
         # Integer statistic cotangents are symbolic float0 arrays. They have
         # no device buffer and must remain zero tangents, not numeric zeros.
         if getattr(value, "dtype", None) == jax.dtypes.float0:
             return value
         if not isinstance(value, jax.Array):
-            return jax.make_array_from_process_local_data(target, np.asarray(value))
+            return put(np.asarray(value), target)
+        if isinstance(value, Tracer):
+            return jax.device_put(value, target, donate=donate)
         if value.sharding == target:
             return value
         source = value.sharding
+        # A changed placement may otherwise borrow a subset of a replicated input's
+        # buffers. The owner of a consumed tree releases displaced arrays after transfer.
+        alias = False if donate else None
         if not isinstance(source, NamedSharding):
             if not value.is_fully_addressable:
                 raise ValueError(f"{jax.tree_util.keystr(path)} requires named global shard coordinates")
             if not target.is_fully_addressable:
                 return jax.make_array_from_process_local_data(target, value, global_shape=value.shape)
-            return jax.device_put(value, target)
+            return jax.device_put(value, target, may_alias=alias)
         if value.is_fully_addressable and target.is_fully_addressable:
-            return jax.device_put(value, target)
+            return jax.device_put(value, target, may_alias=alias)
         # Onto other devices over several processes, by its parts: each process's shards made of the parts
         # its devices hold, the rest sent device to device, whatever the two meshes (row 19766); a key array
         # as its data, its bits a trailing axis.
@@ -521,9 +534,10 @@ def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding) ->
 
         phase = f"placing {jax.tree_util.keystr(path)}"
         if not jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
-            return moved(value, target, phase=phase)
+            return moved(value, target, phase=phase, borrowed=not donate)
         words = jax.random.key_data(value)
         bits = P(*target.spec, *(None,) * (words.ndim - len(target.spec)))
-        placed = moved(words, NamedSharding(target.mesh, bits, memory_kind=target.memory_kind), phase=phase)
+        placed = moved(words, NamedSharding(target.mesh, bits, memory_kind=target.memory_kind),
+                       phase=phase, borrowed=not donate)
         return jax.random.wrap_key_data(placed, impl=jax.random.key_impl(value))
     return jax.tree_util.tree_map_with_path(leaf, tree, placement)

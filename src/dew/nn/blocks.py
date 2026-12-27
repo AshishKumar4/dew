@@ -22,7 +22,7 @@ from dew.nn.kernels.formats import CodedRows
 from . import activations
 from .conv import Conv
 from .flops import projection_flops
-from .host_memory import decoded_whole, fetched, host_added, on_host, rows_at
+from .host_memory import decoded_whole, fetched, host_added, on_host, row_indices, rows_at
 from .norms import GroupNorm, RMSNorm
 from .precision import at_least_fp32, exact_float32, float32_dot_general, float32_einsum
 from .rope import sinusoid_frequencies, sinusoids
@@ -31,11 +31,13 @@ from .sharding import (
     automatic_axes,
     constrain,
     constrained,
+    declared_axes,
     explicit_spec,
     manual_map,
     placed_on_mesh,
     rows_taken,
     spec_partitions,
+    stored_path,
     typed_mesh,
     whole_spec,
 )
@@ -101,7 +103,7 @@ def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
     # Never scatter onto an Explicit vocabulary axis when `ids` arrived replicated over it.
     scattered = (not (set(vocabulary) & set(mesh.explicit_axes))
                  and ids.shape[0] % (math.prod(mesh.shape[axis] for axis in first) * shards) == 0)
-    ids = _from_the_first(ids, table.shape[0])
+    ids = row_indices(ids, table.shape[0])
 
     def local(shard: jax.Array, ids: jax.Array) -> jax.Array:
         rows = _held_rows(shard, ids, vocabulary, dtype)
@@ -114,15 +116,6 @@ def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
                                       *placed_parts[1:], *tail_parts)
     table_spec = jax.sharding.PartitionSpec(vocabulary, *tail_parts)
     return manual_map(local, in_specs=(table_spec, placed), out_specs=rows)(table, ids)
-
-
-def _from_the_first(ids: jax.Array, rows: int) -> jax.Array:
-    """`ids` of a table of `rows`, each counted from its first row before its shard is found: a negative id
-    counts from the table's end, as the whole take and the gradient's scatter read it (row 16038), in a dtype
-    that holds the table's rows (row 16042: an int8 -1 of a 256-row table)."""
-    if jnp.issubdtype(ids.dtype, jnp.signedinteger):
-        ids = ids.astype(jnp.promote_types(ids.dtype, jnp.int32))
-    return jnp.where(ids < 0, ids + rows, ids)
 
 
 def _held_rows(shard: jax.Array | CodedRows, ids: jax.Array, vocabulary: tuple[str, ...],
@@ -154,7 +147,7 @@ def host_rows(table: jax.Array | CodedRows, ids: jax.Array, dtype: DTypeLike, ax
     split = jax.sharding.PartitionSpec(*leading, width)
     held = _HeldSplit(vocabulary, jnp.dtype(dtype), split, placed,
                       jax.sharding.PartitionSpec(*spec_partitions(placed, ids.ndim), width))
-    ids = _from_the_first(ids, math.prod(codes.shape[:-1]))
+    ids = row_indices(ids, math.prod(codes.shape[:-1]))
     if isinstance(table, CodedRows):
         # A coded table's codes split as a table's rows are, its scales as its rows alone; a frozen base's,
         # which takes no gradient.
@@ -492,20 +485,34 @@ class TokenEmbedding(nn.Embed):
     def __call__(self, inputs: jax.Array) -> jax.Array:
         if not jnp.issubdtype(inputs.dtype, jnp.integer):
             raise ValueError("Input type must be an integer or unsigned integer.")
-        if isinstance(self.embedding, CodedRows):
-            # Frozen: its rows decoded, no gradient to keep from a padding row.
-            return rows_at(self.embedding, inputs).astype(self.dtype or jnp.float32)
-        if self.num_embeddings == 1:
+        # Relative indices and padding_idx address the model's vocabulary. A shard
+        # layout may keep additional rows which no input token can address.
+        padding = padded_row(self.padding_idx, self.num_embeddings)
+        valid = None
+        if self.embedding.shape[0] != self.num_embeddings:
+            inputs = row_indices(inputs, self.num_embeddings)
+            valid = (inputs >= 0) & (inputs < self.num_embeddings)
+            inputs = jnp.where(valid, inputs, 0)
+        if on_host(self.embedding):
+            path = tuple(jax.tree_util.DictKey(name) for name in ("params", *self.path, "embedding"))
+            axes = declared_axes(stored_path(path), 2) or (None, None)
+            ids = jnp.zeros_like(inputs) if self.num_embeddings == 1 else inputs
+            rows = host_rows(self.embedding, ids, self.dtype or self.rows_dtype, axes)
+        elif isinstance(self.embedding, CodedRows):
+            rows = rows_at(self.embedding, inputs).astype(self.dtype or jnp.float32)
+        elif self.num_embeddings == 1:
             values = jnp.broadcast_to(self.embedding, (*inputs.shape, self.features))
             rows, = self.promote_dtype(values, dtype=self.dtype, inexact=False)
             if rows is None:
                 raise ValueError("Embedding dtype promotion must return an array")
         else:
             rows = table_rows(self.embedding, inputs, self.dtype or self.embedding.dtype)
-        padding = padded_row(self.padding_idx, self.num_embeddings)
+        if valid is not None:
+            rows = jnp.where(valid[..., None], rows, jnp.nan)
         if padding is None:
             return rows
-        return jnp.where((inputs == padding)[..., None], jax.lax.stop_gradient(rows), rows)
+        ids = inputs if valid is not None else row_indices(inputs, self.num_embeddings)
+        return jnp.where((ids == padding)[..., None], jax.lax.stop_gradient(rows), rows)
 
 
 class FourierEmbedding(nn.Module):

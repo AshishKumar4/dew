@@ -18,7 +18,7 @@ import contextlib
 import contextvars
 import dataclasses
 import math
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -27,77 +27,101 @@ from jax.core import Tracer
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew import _cache
-from dew.batch import unboxed
+from dew.batch import FROZEN, Variables, unboxed
 from dew.distributed.regions import Region, held_where_placed, host_read, joined, on_every_host, regions
 from dew.nn.kernels.options import program
-from dew.nn.sharding import boxed_axes, parameter_path, spec_partitions
+from dew.nn.protocols import GATHERED_COPY
+from dew.nn.sharding import boxed, boxed_axes, declared_axes, parameter_path, spec_partitions
 
 Names = tuple[str, ...]
 
 
 @dataclasses.dataclass(frozen=True)
 class HeldRows:
-    """Each table a placement holds padded: the names its parameter's path ends in, below its collection
-    (`sharding.parameter_path`'s, which its mirrors share: an optimizer's moments, an average, a frozen
-    copy), its vocabulary axis, its own rows and those its placement holds."""
+    """Each vocabulary's full path, including its collection, its axis, logical rows and placed rows.
+    A placement can need no padding itself and still receive an array or reuse a frozen store that does."""
 
     entries: tuple[tuple[Names, int, int, int], ...] = ()
+    prefix: Names = ()
+    """The path to a collection being read or written separately from its state."""
+    ranks: tuple[int, ...] = ()
+    """A reduced optimizer statistic has its own axes. Only full parameter mirrors share the layout."""
+    source: HeldRows | None = None
+    """The sender's declarations during a checkpoint read. They do not describe the destination."""
 
     @classmethod
     def of(cls, layout, mesh, shapes) -> HeldRows:
-        """The tables of `shapes` (a variables tree's, under the axes its modules box in context) that
-        `layout` holds padded on `mesh` (`Layout.held_shape`)."""
-        if not layout.host_parameters:
-            return cls()
-        entries = []
+        """The draw's vocabulary extents, including a device-resident receiver's unpadded ones."""
+        entries, ranks = [], []
         with layout._declared(shapes):
             for path, leaf in jax.tree_util.tree_flatten_with_path(shapes)[0]:
+                axes = declared_axes(path, len(np.shape(leaf))) or ()
+                if "vocab" not in axes:
+                    continue
                 held = layout.held_shape(mesh, path, np.shape(leaf))
-                entries += [(tuple(parameter_path(path))[1:], axis, size, kept)
-                            for axis, (size, kept) in enumerate(zip(np.shape(leaf), held, strict=True))
-                            if kept != size]
-        return cls(tuple(entries))
+                for axis, name in enumerate(axes):
+                    if name == "vocab":
+                        entries.append((tuple(parameter_path(path)), axis, leaf.shape[axis], held[axis]))
+                        ranks.append(len(leaf.shape))
+        return cls(tuple(entries), ranks=tuple(ranks))
 
     @classmethod
-    def placed(cls, drawn, held) -> HeldRows:
-        """Each table `held` (a placed variables tree, or its placed shapes) keeps in host memory, by the
-        vocabulary axes the tree its model draws (`drawn`, as shapes, its boxes kept) names it: its own rows
-        and those it holds, padded or not, as a model reads it (`dew.nn.dense.lookup_table`)."""
-        axes = {names[1:]: names_of for names, names_of in boxed_axes(drawn).items()}
-        own = {tuple(parameter_path(path))[1:]: np.shape(leaf)
+    def placed(cls, held: Variables, draw: Callable[[], Variables]) -> HeldRows:
+        """A served tree's host tables by their complete paths. Device-only trees need no draw."""
+        from dew.nn.host_memory import on_host
+
+        hosted = [(path, leaf.shape)
+                  for path, leaf in jax.tree_util.tree_flatten_with_path(held)[0]
+                  if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and on_host(leaf)]
+        if not hosted:
+            return cls()
+        drawn = draw()
+        own = {tuple(parameter_path(path)): np.shape(leaf)
                for path, leaf in jax.tree_util.tree_flatten_with_path(unboxed(drawn))[0]}
         entries = []
-        for path, leaf in jax.tree_util.tree_flatten_with_path(held)[0]:
-            names = tuple(parameter_path(path))[1:]
-            if not (isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and leaf.sharding is not None
-                    and leaf.sharding.memory_kind == "pinned_host"):
-                continue
-            if len(own.get(names, ())) == len(leaf.shape):
-                entries += [(names, axis, own[names][axis], leaf.shape[axis])
-                            for axis, name in enumerate(axes.get(names, ())) if name == "vocab"]
-        return cls(tuple(dict.fromkeys(entries)))
+        with boxed(boxed_axes(drawn)):
+            for path, shape in hosted:
+                names = tuple(parameter_path(path))
+                # A policy can serve a frozen base merged into params, or keep it
+                # separate while its plain model declares the table under params.
+                source = names
+                if names not in own and names[:1] in (("params",), (FROZEN,)):
+                    source = (FROZEN if names[0] == "params" else "params", *names[1:])
+                original = own.get(source, ())
+                if len(original) == len(shape):
+                    keys = tuple(jax.tree_util.DictKey(name) for name in source)
+                    entries.extend((names, axis, original[axis], shape[axis])
+                                   for axis, name in enumerate(declared_axes(keys, len(shape)) or ())
+                                   if name == "vocab")
+        return cls(tuple(entries))
 
     @classmethod
     def recorded(cls, record: Sequence[Mapping] | None) -> HeldRows:
         """The tables a checkpoint's step records (`record`), by their own rows alone."""
-        return cls(tuple((tuple(entry["path"]), int(entry["axis"]), int(entry["rows"]), int(entry["rows"]))
-                         for entry in record or ()))
+        # Earlier steps omitted the collection. Their path starts just below the root
+        # parameters or frozen collection, never at an arbitrary suffix of another model.
+        entries, ranks = [], []
+        for entry in record or ():
+            roots = (entry["collection"],) if "collection" in entry else ("params", FROZEN)
+            rows = int(entry["rows"])
+            for root in roots:
+                entries.append(((root, *entry["path"]), int(entry["axis"]), rows, rows))
+                ranks.append(int(entry.get("rank", 0)))
+        return cls(tuple(entries), ranks=tuple(ranks))
 
     def record(self) -> list[dict]:
         """Each table's path, axis and own rows, as a checkpoint's step records them: what a read onto any
         count of devices compares the table by and holds of it."""
-        return [{"path": list(names), "axis": axis, "rows": rows} for names, axis, rows, _ in self.entries]
-
-    def merged(self, other: HeldRows) -> HeldRows:
-        """These tables and `other`'s."""
-        return HeldRows(tuple(dict.fromkeys((*self.entries, *other.entries))))
+        return [{"collection": names[0], "path": list(names[1:]), "axis": axis, "rows": rows,
+                 "rank": self.ranks[i] if self.ranks else 0}
+                for i, (names, axis, rows, _) in enumerate(self.entries)]
 
     @contextlib.contextmanager
-    def reading(self) -> Iterator[None]:
+    def reading(self, source: HeldRows | None = None) -> Iterator[None]:
         """The context in which a checkpoint's read compares these tables by their own rows (`read`): a
         restore into a placement that holds them padded, of a step that records them or of one an earlier
         Dew wrote at their own rows."""
-        token = _READ.set(self)
+        token = _READ.set(self if source is None else dataclasses.replace(self, source=source))
         try:
             yield
         finally:
@@ -108,11 +132,41 @@ class HeldRows:
         """The tables the read in context holds (`reading`), none outside one."""
         return _READ.get()
 
+    @staticmethod
+    def names(path: jax.tree_util.KeyPath) -> Names:
+        """Keep the owning state field through dataclass and optimizer containers."""
+        return tuple(jax.tree_util.keystr((key,), simple=True) for key in path)
+
+    def under(self, path: Names) -> HeldRows:
+        """Rows for a subtree taken out of a state, including a frozen collection stored
+        separately. A DiLoCo group's table has a replica dimension before its own axes."""
+        return dataclasses.replace(self, prefix=self.prefix + path,
+                                   source=None if self.source is None else self.source.under(path))
+
     def axes(self, names: Names, rank: int) -> Iterator[tuple[int, int, int]]:
         """The axis, own rows and held rows of each entry the leaf at `names` (of `rank` dimensions) holds."""
-        for key, axis, rows, held in self.entries:
-            if names[-len(key):] == key and rank > axis:
-                yield axis, rows, held
+        names = self.prefix + names
+        grouped = names[:1] == ("inner",)
+        if grouped:
+            names = names[1:]
+        moments = names[:1] == ("opt_state",)
+        if names[:1] in (("variables",), ("ema",), ("compute",)):
+            names = names[1:]
+        if names[:2] == ("accumulation", "gradient"):
+            names = ("params", *names[2:])
+        if names[:1] == (GATHERED_COPY,):
+            names = ("params", *names[1:])
+        for index, (key, axis, rows, held) in enumerate(self.entries):
+            # Optimizers wrap the trained params tree in their own records. No other
+            # collection, including a teacher with the same layer names, is a moment.
+            mirror = moments and key[:1] == ("params",) and names[1 - len(key):] == key[1:]
+            if not (names == key or mirror):
+                continue
+            dim = axis + grouped
+            if mirror and self.ranks and self.ranks[index] and rank != self.ranks[index] + grouped:
+                continue
+            if grouped <= dim < rank:
+                yield dim, rows, held
 
     def own_shape(self, names: Names, shape: Sequence[int]) -> tuple[int, ...]:
         """`shape`, of the leaf at `names`, with each table axis holding its own rows where it holds as
@@ -121,6 +175,11 @@ class HeldRows:
         for axis, rows, _ in self.axes(names, len(shape)):
             own[axis] = rows if own[axis] >= rows else own[axis]
         return tuple(own)
+
+    @property
+    def pads_parameters(self) -> bool:
+        """Whether the optimizer needs a logical view of any trained leaf."""
+        return any(names[0] == "params" and rows != held for names, _, rows, held in self.entries)
 
     def held_shape(self, names: Names, shape: Sequence[int]) -> tuple[int, ...]:
         """`shape`, of the leaf at `names`, with each table axis holding its own rows or more (another
@@ -133,16 +192,48 @@ class HeldRows:
     def own_size(self, tree) -> int:
         """The elements `tree`'s leaves hold of their own, a table's rows past its own not counted: what a
         run's record counts of its parameters."""
-        return sum(math.prod(self.own_shape(tuple(parameter_path(path)), np.shape(leaf)))
+        if not self.entries:
+            return sum(np.size(leaf) for leaf in jax.tree.leaves(tree))
+        return sum(math.prod(self.own_shape(("params", *self.names(path)), np.shape(leaf)))
                    for path, leaf in jax.tree_util.tree_flatten_with_path(tree)[0])
+
+    def check_padding(self, tree) -> None:
+        """A larger real vocabulary is not padding, even when its physical shape happens to match."""
+        for path, leaf in jax.tree_util.tree_flatten_with_path(tree)[0]:
+            shape = tuple(np.shape(leaf))
+            own = self.own_shape(self.names(path), shape)
+            if own != shape and held_past(leaf, own):
+                raise ValueError(f"supplied {jax.tree_util.keystr(path)} of shape {shape} holds "
+                                 f"values beyond the model's own rows {own}")
+
+    def operands(self, variables, placement, owned: set[int]):
+        """The held inputs of a fresh draw, which may supply only some of the final variables.
+        Give the trace the padded shape and the execution exactly those shards. The caller
+        owns any new buffers, so the start can donate them instead of making a second copy."""
+        from dew.distributed.host import target
+
+        def prepare(path, leaf):
+            shape = self.held_shape(self.names(path), np.shape(leaf))
+            if shape == tuple(np.shape(leaf)):
+                return leaf
+            if placement is None:
+                return jax.ShapeDtypeStruct(shape, leaf.dtype)
+            prepared = padded_leaf(leaf, shape, target(placement, path))
+            owned.add(id(prepared))
+            return prepared
+
+        return jax.tree_util.tree_map_with_path(prepare, variables)
 
     def padded(self, tree, placement=None):
         """`tree` (a state's field that holds or mirrors the variables: arrays, host arrays or their shapes)
         with each table at its own rows, or another placement's padding of them, padded with zero rows or cut
         to its held ones (`padded_leaf`), placed as `placement` (that field's shardings, or shapes carrying
         them) places it where given, else as it lies, whole along its table axes."""
+        if not self.entries:
+            return tree
+
         def pad(path, leaf, placed=None):
-            shape = self.held_shape(tuple(parameter_path(path)), np.shape(leaf))
+            shape = self.held_shape(self.names(path), np.shape(leaf))
             if shape == tuple(np.shape(leaf)):
                 return leaf
             sharding = (placed.sharding if isinstance(placed, jax.Array | jax.ShapeDtypeStruct) else placed
@@ -158,8 +249,11 @@ class HeldRows:
     def trimmed(self, tree):
         """`padded`'s inverse: each table's own rows alone, as an export holds them, whole along its table
         axes (which no split need divide), in the memory it lies in."""
+        if not self.entries:
+            return tree
+
         def trim(path, leaf):
-            shape = self.own_shape(tuple(parameter_path(path)), np.shape(leaf))
+            shape = self.own_shape(self.names(path), np.shape(leaf))
             if shape == tuple(np.shape(leaf)):
                 return leaf
             if isinstance(leaf, jax.ShapeDtypeStruct):
@@ -231,8 +325,9 @@ def padded_leaf(leaf, shape: tuple[int, ...], sharding, dtype=None):
         return _padded(leaf, shape, dtype)
     if sharding is None:
         return program(_padded, static_argnums=(1, 2))(leaf, shape, dtype)
-    if isinstance(leaf, jax.Array) and leaf.sharding.memory_kind in (None, "device") and not (
-            leaf.committed and leaf.sharding.device_set != sharding.device_set):
+    if (isinstance(leaf, jax.Array) and sharding.memory_kind != "pinned_host"
+            and leaf.sharding.memory_kind in (None, "device") and not (
+                leaf.committed and leaf.sharding.device_set != sharding.device_set)):
         return program(_padded, static_argnums=(1, 2), out_shardings=sharding)(leaf, shape, dtype)
     parts = _parts(leaf, sharding, shape)
     return jax.make_array_from_callback(

@@ -71,7 +71,7 @@ from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
-from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
+from dew._cache import cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu, xla_flag
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON, boolean, record, scoped
@@ -102,7 +102,7 @@ from dew.nn.kernels.options import (
 from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
 from dew.nn.sharding import Link
-from dew.runtime_calls import handing, probes_compiled, program_calls
+from dew.runtime_calls import Libraries, handing, libraries, probes_compiled
 from dew.telemetry.compiles import DUMP_FLAGS, Ledger, measured
 from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
@@ -1006,7 +1006,7 @@ class AheadPrograms:
     heuristic to pick a non-deterministic algorithm). Stated by every constructor, and a file saved
     without it refused at its load (row 8459)."""
     at_run: tuple[str, ...]
-    """The programs leaving a choice to run time their device's own compile makes (`compiling.left_at_run`: a
+    """The programs leaving a choice to run time their device's own compile makes (`Libraries.at_run`: a
     convolution compiled without its GPU, as `compile_programs` reads one for its memory alone), which
     `loaded` refuses on any GPU (row 8688)."""
     kept: dict[str, KeptProgram] | None = None
@@ -1315,25 +1315,27 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         yield programs
 
 
-def probes_built(device, programs: Sequence[jax.stages.Compiled]
+def probes_built(device, programs: Sequence[Libraries]
                  ) -> tuple[dict[str, Executable] | None, tuple[str, ...]]:
     """The runtime's probes of a GPU of `device`'s target (`runtime_calls.probes_compiled`), compiled over
     their operands' shapes on that compile-only GPU and run nowhere, by their fingerprints, and the library
-    calls `programs` make (`program_calls`), each once, sorted: the handles a run of them readies, and the
+    calls `programs` make (`libraries`), each once, sorted: the handles a run of them readies, and the
     probes it makes them by as it readies (each call's probe types in turn) and as it admits each program
     (that program's own types first). What it takes in place of compiling each (`probes_handed`), admitted
-    as its programs are: none leaving a choice to run time (`compiling.left_at_run`: a convolution's
+    as its programs are: none leaving a choice to run time (`Libraries.at_run`: a convolution's
     algorithm, row 20333), which its run compiles on its GPU. No probe for a device the runtime probes none
     of (`runtime_started`: XLA's GPUs alone, `cuda` compile-only)."""
-    called = [program_calls(program) for program in programs]
+    called = [program.calls for program in programs]
     calls = tuple(sorted({call for each in called for call in each}))
     if device.platform not in XLA_GPU_PLATFORMS:
         return None, calls
+    # Probe selection and admission inspect the same executable. Keep only its library
+    # facts for this collection, including probes shared by several step programs.
+    inspect = functools.cache(libraries)
     with collecting() as collected:
-        for stated in (dict.fromkeys(calls, ()), *called):
-            probes_compiled(device, stated)
+        probes_compiled(device, (dict.fromkeys(calls, ()), *called), inspect)
     return {digest: Executable.of(executable) for digest, executable in collected.items()
-            if not compiling.left_at_run(executable)}, calls
+            if not inspect(executable).at_run}, calls
 
 
 def probes_handed(probes: Mapping[str, Executable] | None = None, target: BuildTarget | None = None,
@@ -1478,10 +1480,10 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
                              "constant of its program, which no executable serializes: pass it as an "
                              f"argument): {refused}") from refused
     need = programs_need(gpus[0], [(executable.memory, 0, 0) for executable in built.values()])
-    left = tuple(name for name, compiled in zip(programs, executables, strict=True)
-                 if compiling.left_at_run(compiled))
+    uses = [libraries(executable) for executable in executables]
+    left = tuple(name for name, usage in zip(programs, uses, strict=True) if usage.at_run)
     # The runtime's probes beside them, which their load takes in place of compiling (none a memory's build).
-    probes, calls = (None, None) if memory_only else probes_built(gpus[0], executables)
+    probes, calls = (None, None) if memory_only else probes_built(gpus[0], uses)
     return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiler=compiler_of(gpus)),
                          built, tuned=tuned, at_run=left, probes=probes, calls=calls)
 
@@ -1888,11 +1890,9 @@ class LaterPlans:
             return None
         from dew.training._candidates import _shapes
         from dew.training.compiler import fresh
+        from dew.training.startup import submit
 
         shapes, stop, seen = _shapes(fresh(state)), threading.Event(), {key}
-        # Each plan traces under the loop's contexts as it stands, its JAX states carried (`carried`: they
-        # hold per thread), its context variables copied.
-        entered = carried()
 
         def planned(phase: int) -> Speculated:
             # `seen` is this one thread's alone, its phases planned in their order.
@@ -1910,15 +1910,14 @@ class LaterPlans:
                 return None
             seen.add(held)
             try:
-                with entered():
-                    return held, _phase_plan(trainer, shapes, device, phase)
+                return held, _phase_plan(trainer, shapes, device, phase)
             except Exception as failed:
                 return held, failed
 
         later = range(first + 1, phases)
         pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-later-phases")
         try:
-            futures = {phase: pool.submit(contextvars.copy_context().run, planned, phase) for phase in later}
+            futures = {phase: submit(pool, functools.partial(planned, phase)) for phase in later}
         finally:
             pool.shutdown(wait=False)
         _log.info("planning the steps of data phases %s off the loop", list(later))
@@ -2227,7 +2226,8 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         target=target, mesh=mesh, links=trainer._compiler.links(mesh), split=planned.split)
     copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
                    for path, dtype in sorted(planned.candidate.copies.items()))
-    probes, calls = probes_built(devices[0], [executable for executable, _, _ in programs])
+    uses = [libraries(executable) for executable, _, _ in programs]
+    probes, calls = probes_built(devices[0], uses)
     return AheadOfTime(
         generation, len(devices), dict(trainer.device_mesh.shape),
         _fingerprint(lowered, planned.options), Executable.of(compiled),
@@ -2238,7 +2238,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         capacity=capacity, links=dict(trainer.links), target=target,
         built=dataclasses.replace(built, memory=need),
         refusals=refusals.refused_launches(), sampled=sampled, prepare=prepare,
-        at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
+        at_run=any(usage.at_run for usage in uses),
         starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()},
         pretrace_key=pretrace_key, copies=copies,
         probes=probes, calls=calls)

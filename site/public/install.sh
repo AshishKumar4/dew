@@ -27,6 +27,7 @@ set -eu
 python_min=3.12
 package_index=https://pypi.dewml.dev/simple
 pip_least='pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70'
+wheel_hosts='Linux-x86_64 Linux-aarch64'
 cuda_builds='cuda13:580:7.5 cuda12:525:5.2'
 tensor_memory_sms='10 11'
 tensor_memory_cuda=13
@@ -90,6 +91,12 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
+host="$(uname -s)-$(uname -m)"
+case " $wheel_hosts " in
+	*" $host "*) ;;
+	*) die "Dew has no native wheels for $host. Supported platforms are $wheel_hosts." ;;
+esac
+
 # Questions go to the terminal, which `curl ... | sh` leaves free. With none, or with -y,
 # each takes its default.
 ask=
@@ -140,8 +147,6 @@ elif { [ -e /dev/accel0 ] || ls /dev/vfio/[0-9]* >/dev/null 2>&1; } &&
 	tpu=$(curl -fsS -m 2 -H 'Metadata-Flavor: Google' \
 		http://metadata.google.internal/computeMetadata/v1/instance/attributes/accelerator-type 2>/dev/null); then
 	runs=tpu hardware="TPU VM, $tpu"
-elif [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
-	runs=cpu hardware="Apple silicon, where JAX runs on the CPU"
 else
 	runs=cpu hardware="no GPU or TPU, so the CPU build"
 fi

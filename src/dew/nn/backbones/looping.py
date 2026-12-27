@@ -330,17 +330,18 @@ def routed_layers(loop: Loop | None, layers: int) -> int:
     return len(routed_physical(loop, layers))
 
 
-def routed_physical(loop: Loop | None, layers: int) -> tuple[int, ...]:
+def routed_physical(loop: Loop | None, layers: int, steps: int | None = None) -> tuple[int, ...]:
     """The stack layer each entry of a routing record runs (`routed_layers`), in the record's order: a record
     of one entry a stack layer (an engine's that replays a layer's choice on every pass) reads as this one,
     each entry its layer's."""
     if loop is None:
         return tuple(range(layers))
+    later = (loop.steps if steps is None else steps) - 1
     entries = list(range(layers))
     for first, end in loop.schedule(layers):
-        entries += [*range(first, end)] * (loop.steps - 1)
+        entries += [*range(first, end)] * later
     if _exit_codas(loop, layers):
-        entries += [*range(_coda_start(loop, layers), layers)] * (loop.steps - 1)
+        entries += [*range(_coda_start(loop, layers), layers)] * later
     return tuple(entries)
 
 

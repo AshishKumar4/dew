@@ -13,7 +13,7 @@ import test_gemm_blockwise as gemm_blockwise
 import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
 from arm_store import ShapedAlike
-from gpu_flow import Cell, covering, in_parts, parted, run_cells
+from gpu_flow import Cell, by_turn, covering, in_parts, parted, run_cells
 from jax.experimental.pallas import fuser
 from reference_error import ahead_arm, assert_as_exact
 from test_gemm_template import rms_norm as template_rms_norm
@@ -204,7 +204,7 @@ CUBLAS_BF16 = "cuBLASLt's dense bf16 product stored in bf16, which no CPU dot co
 
 
 KERNEL_PARTS = 6
-"""The kernels flow's parts (`in_parts`): six, so each part's prepare, its native tail and fallback cells
+"""The kernels flow's parts (`by_turn`): six, so each part's prepare, its native tail and fallback cells
 among them, stays within a prepare group's bound beside the join matrix's (rows 12759, 13037)."""
 
 JOIN_PARTS = 2
@@ -216,12 +216,10 @@ GEMM_PARTS = 3
 GPU among them, end within a part's bound."""
 
 
-@in_parts(KERNEL_PARTS)
-@pytest.mark.generations("sm80", "sm90", "sm100", beside=True)
-def test_the_gemm_kernels_run_on_this_gpu(part):
-    """`gpu_flow.covering`: each kept for a GPU-only fault by name, the fewest others covering native axes,
-    the rest the CPU's, interpreted and compile-gated."""
-    run_cells(parted(covering([
+def _kernel_cells() -> list[Cell]:
+    """The GEMM kernels flow's cells (`gpu_flow.covering`): each kept for a GPU-only fault by name, the fewest
+    others covering native axes, the rest the CPU's, interpreted and compile-gated."""
+    return covering([
         Cell("a fused projection trains its producer and epilogue",
              a_fused_projection_trains_its_producer_and_epilogue, "sm90",
              native={"launch": "fuser's stages", "pass": "training"}),
@@ -238,7 +236,14 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                native={"launch": "nvfp4 packed"})
           for name in ("sm90", "sm80")),
         *_syrk_and_tail_cells(),
-    ]), part, KERNEL_PARTS))
+    ])
+
+
+@in_parts(*by_turn(KERNEL_PARTS, _kernel_cells), "sm80", "sm90", "sm100", beside=True)
+def test_the_gemm_kernels_run_on_this_gpu(part):
+    """The GEMM kernels flow (`_kernel_cells`), a part of it each (`KERNEL_PARTS`): its unpinned cells on an
+    A100, an H100, a B200 and any GPU, each pinned one on its own."""
+    run_cells(parted(_kernel_cells(), part, KERNEL_PARTS))
 
 
 @kernel_matrix.in_parts_on_its_gpus("gemm", GEMM_PARTS)

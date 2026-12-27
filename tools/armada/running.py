@@ -3,19 +3,24 @@ kept, and a site's map and judge environment. Loaded by tools/armada/ci.py by it
 hands itself here as `ci`: the names ci.py's code shares are read through it, so one replaced there is
 replaced for every caller."""
 
+import contextlib
 import dataclasses
+import fcntl
 import hashlib
+import io
 import json
 import os
 import re
+import select
 import shutil
 import signal
+import socket
+import stat
 import subprocess
-import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -61,7 +66,7 @@ PID_ARTIFACT = "pytest.pid"
 """Where among a targeted run's artifacts its pytest's process id is written, whole, as it starts
 (`stopped_at_deadline`): the one process whose stacks are read from outside it (py-spy, `stalls.dumped`), by
 the run past its deadline or by armada's agent before it kills the task. A task's own run writes its pytest's
-beside its verdict (executed.py), and its map tasks' artifacts are its judge's inputs, so it writes none here."""
+beside its verdict (executed.py). Its map tasks' artifacts feed the judge, so it writes none here."""
 
 
 def marked_pid(pid: int) -> Path:
@@ -85,18 +90,17 @@ def stopped_at_deadline(command: list[str], environment: Mapping[str, str], dead
     deadline of its own, and armada's kill left no stack and an empty log). An exit status of a run stopped
     so that is none, or 0, is 1."""
     began = time.monotonic()
-    done = ci.child_groups.start(command, env=dict(environment))
-    root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
-    pid = ci.marked_pid(done.pid)
-    try:
-        return done.wait(deadline)
-    except subprocess.TimeoutExpired:
-        record = ci.stalls.stood(pid, Path(f".venv-{python}/bin/py-spy"), ci.host.state)
-        kept = ci.stalls.kept(root, "targeted", record, time.time() - (time.monotonic() - began))
-        print(f"\n== past its {deadline:.0f} s deadline, as it stood (kept as {kept.name})\n{record}",
-              flush=True)
-        ci.child_groups.stop([done], grace=ci.session.GRACE, interrupt=signal.SIGINT, settle=ci.SETTLE)
-        return done.returncode or 1
+    spy = Path(f".venv-{python}/bin/py-spy")
+    with _console() as console:
+        status, output, expired, record, _ = _run_group(
+            command, environment, deadline, ci.session.GRACE, None, spy, console)
+        if not expired:
+            return status
+        root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
+        kept = ci.stalls.kept(root, "targeted", record, time.time() - (time.monotonic() - began),
+                              streamed=output)
+        console.say(f"\n== past its {deadline:.0f} s deadline, as it stood (kept as {kept.name})\n{record}")
+        return status or 1
 
 
 def task(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str = "on",
@@ -190,7 +194,7 @@ def told(out: Path, code: int) -> int:
             lines = (found.get("output") or "").strip().splitlines()
             shown = (lines if len(lines) <= 2 * ci.TOLD_LINES
                      else [*lines[:ci.TOLD_LINES], "...", *lines[-ci.TOLD_LINES:]])
-            print("\n".join([f"RED {found['name']}", *(f"  | {line}" for line in shown)]), flush=True)
+            _say("\n".join([f"RED {found['name']}", *(f"  | {line}" for line in shown)]))
     config = ci.REPO / ".armada.json"
     red = int(json.loads(config.read_text()).get("task", {}).get("redExit", 0)) if config.is_file() else 0
     return code or (red if any(found["exitCode"] for found in rows) else 0)
@@ -338,8 +342,7 @@ def reused_rows(python: str, tests: list[str], group: str, common: str, network:
                                    inline=inline, replacement=True, held_class=held_class, until=until))]
     if rows:
         classes = ci.reused_classes(network, held_class=held_class)
-        print(f"{len(rows)} files ran green on these inputs on {', '.join(classes)}; "
-              "their rows are reused")
+        _say(f"{len(rows)} files ran green on these inputs on {', '.join(classes)}; their rows are reused")
     return rows
 
 
@@ -367,22 +370,107 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
     outlived the kill, and the checkout's files it wrote (`watched.changed`). pytest leads its own process
     group; its output streams through a reader nothing waits on past its end, so a child holding the pipe
     open cannot keep the verdict from being written."""
-    lines: list[str] = []
     # Every data file the task's processes open, held from before pytest starts until its group stopped
     # (`watched`): each is the input of every file the task runs; and every file of the checkout as it stood
     # then, so a file the run wrote is told from one it read alone (`watched.changed`, `record`).
     before = ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS)
     opens = ci.watched.Opens(os.getcwd(), frozenset({str(ci.invocation.DURATIONS)}))
-    done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    with _console() as console:
+        status, output, expired, dump, left = _run_group(command, environment, deadline, grace, pid, spy,
+                                                         console)
+    # A process of the group still running may yet open a file: no record of this task keeps a key.
+    closed = opens.closed()
+    wrote = ci.watched.changed(before, ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS))
+    return status, output, expired, dump, None if left else closed, wrote
+
+
+@dataclasses.dataclass
+class _Console:
+    """Retain every byte. Forward what the launcher can take without waiting for it to read."""
+    fd: int
+    write: Callable[[memoryview], int]
+    output: bytearray = dataclasses.field(default_factory=bytearray)
+    sent: int = 0
+
+    def flush(self) -> bool:
+        """Whether more can be sent when the launcher becomes writable again."""
+        with memoryview(self.output) as buffered:
+            while self.sent < len(buffered):
+                try:
+                    self.sent += self.write(buffered[self.sent:])
+                except BlockingIOError:
+                    return True
+                except (BrokenPipeError, ConnectionResetError):
+                    # A launcher that has gone away cannot receive the report. Keep the artifact.
+                    self.sent = len(buffered)
+        return False
+
+    def say(self, message: str) -> None:
+        self.output.extend(f"{message}\n".encode())
+        self.flush()
+
+    def relay(self, pipe: io.FileIO, finished: int) -> None:
+        """Read through backpressure. At shutdown take the pipe's remaining bytes in one read,
+        even if a descendant holds its writer and the last diagnostic has no newline."""
+        fd = pipe.fileno()
+        os.set_blocking(fd, False)
+        capacity = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        poller.register(finished, select.POLLIN)
+        while True:
+            ready = dict(poller.poll())
+            if fd in ready or finished in ready:
+                chunk = pipe.read(capacity)
+                if chunk:
+                    self.output.extend(chunk)
+                elif fd in ready:
+                    poller.unregister(fd)
+            pending = self.flush()
+            if finished in ready:
+                return
+            if pending:
+                poller.register(self.fd, select.POLLOUT)
+            elif self.fd in ready:
+                poller.unregister(self.fd)
+
+
+@contextlib.contextmanager
+def _console() -> Iterator[_Console]:
+    """Do not change the launcher's inherited file status flags or acquire Python's stdout lock.
+    A pipe or terminal gets its own open file description. A socket has nonblocking sends.
+    A regular file must keep the caller's offset."""
+    fd = 1  # The launcher's stdout, even when Python is capturing output in memory.
+    mode = os.fstat(fd).st_mode
+    if stat.S_ISSOCK(mode):
+        with socket.socket(fileno=os.dup(fd)) as sock:
+            yield _Console(sock.fileno(), lambda data: sock.send(data, socket.MSG_DONTWAIT))
+    elif stat.S_ISFIFO(mode) or os.isatty(fd):
+        private = os.open(f"/proc/self/fd/{fd}", os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            yield _Console(private, lambda data: os.write(private, data))
+        finally:
+            os.close(private)
+    else:
+        yield _Console(fd, lambda data: os.write(fd, data))
+
+
+def _say(message: str) -> None:
+    """A supervisor message outside the relay, even when a preceding run filled the launcher's pipe."""
+    with _console() as console:
+        console.say(message)
+
+
+def _run_group(command: list[str], environment: Mapping[str, str], deadline: float, grace: float,
+               pid: Path | None, spy: Path, console: _Console) -> tuple[int, str, bool, str, bool]:
+    """Run and reap a pytest group. Retain its pipe for the artifact even when pytest captures nothing."""
+    done = ci.child_groups.start(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
                                  env=dict(environment))
+    if pid is None:
+        pid = ci.marked_pid(done.pid)
 
-    def read() -> None:
-        for line in done.stdout or ():
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            lines.append(line)
-
-    reader = threading.Thread(target=read, daemon=True)
+    finished, signal_end = os.pipe()
+    reader = threading.Thread(target=console.relay, args=(done.stdout, finished))
     reader.start()
     expired, dump, spent = False, "", 0.0
     try:
@@ -394,16 +482,21 @@ def ran_pytest(command: list[str], environment: Mapping[str, str], deadline: flo
         reading = time.monotonic()
         expired, dump = True, ci.stalls.stood(pid, spy, ci.host.state)
         spent = time.monotonic() - reading
-    # Past the deadline ^C first, so pytest reports what ran; a test stuck in C ignores it. Then the group is
-    # killed, what pytest's tests left running with it, and given `SETTLE` to be gone.
-    if left := ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
-                                    interrupt=signal.SIGINT, settle=ci.SETTLE):
-        print(f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL", flush=True)
-    # A process of the group still running may yet open a file: no record of this task keeps a key.
-    closed = opens.closed()
-    reader.join(10)
-    wrote = ci.watched.changed(before, ci.watched.stamps(os.getcwd(), ci.followed.HIDDEN_INPUTS))
-    return done.returncode, "".join(lines), expired, dump, None if left else closed, wrote
+    finally:
+        # Keep draining through ^C and group shutdown, even if the supervisor itself is interrupted.
+        try:
+            left = ci.child_groups.stop([done], grace=max(grace - spent, 0.0) if expired else 0.0,
+                                        interrupt=signal.SIGINT, settle=ci.SETTLE)
+        finally:
+            os.close(signal_end)
+            reader.join()
+            os.close(finished)
+            done.stdout.close()
+    if left:
+        message = f"processes {left} of the task's group still ran {ci.SETTLE:.0f} s after SIGKILL"
+        dump += f"\n{message}"
+        console.say(message)
+    return done.returncode, console.output.decode(errors="replace"), expired, dump, bool(left)
 
 
 def evidence_name(python: str, tests: list[str], group: str) -> str:
@@ -431,13 +524,12 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
         stacks = capture.stacks()
     root, evidence = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS), capture.evidence()
     if expired:
-        kept = ci.stalls.kept(root, name, dump, time.time() - (time.monotonic() - began))
-    elif returncode not in (None, 0) and (returncode is not None and returncode < 0
-                                          or capture.signalled or capture.recorded):
-        kept = ci.stalls.kept(root, f"signalled-{name}", f"{output}\n== native stacks\n{stacks}",
-                              time.time() - (time.monotonic() - began))
+        record = dump
+    elif returncode and (returncode < 0 or capture.signalled or capture.recorded):
+        name, record = f"signalled-{name}", f"== native stacks\n{stacks}"
     else:
         return returncode, output, expired, dump, opened, wrote, evidence
+    kept = ci.stalls.kept(root, name, record, time.time() - (time.monotonic() - began), streamed=output)
     return returncode, output, expired, dump, opened, wrote, {**evidence,
                                                               "artifacts": [str(kept.relative_to(root))]}
 
@@ -454,7 +546,7 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     # A check-1 site's judge or map task reuses no row of its own: its draws are judged afresh beside
     # them. Only a judge row its plan kept whole (`kept`: found green at its key, every draw's inputs
     # among them) is read here.
-    rows = ([] if cache == "off" or site is not None and not site["inline"] and not kept
+    rows = ([] if cache == "off" or (site is not None and not site["inline"] and not kept)
             else ci.reused_rows(python, tests, group, common, network, kept, named, reading,
                                 inline=bool(site and site["inline"]),
                                 held_class=held_class, until=publish_by))
@@ -667,7 +759,8 @@ def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element]
                + (", ".join(never_ran[:6]) if chosen else "its first process's selection unread")]
     if not before:
         return red, failed, own
-    red_before, failed_before, _ = ci.grading.graded(name, before, processes.earlier, {}, True, 0, None, None)
+    red_before, failed_before, _ = ci.grading.graded(
+        name, before, processes.earlier, {}, reported=True, returncode=0, expired=None, running=None)
     return red_before + red, failed_before + failed, before + own
 
 
@@ -858,7 +951,7 @@ def read_json(path: Path) -> dict | None:
     try:
         found = json.loads(path.read_text())
     except json.JSONDecodeError as cut:
-        print(f"ci: {path} holds no whole JSON ({cut}): read as none", flush=True)
+        _say(f"ci: {path} holds no whole JSON ({cut}): read as none")
         return None
     return found if isinstance(found, dict) else None
 
