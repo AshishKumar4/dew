@@ -247,7 +247,7 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     layer loop a run named, which a live run's config refuses, `_records.RETIRED_KERNELS`) load as no pin,
     every other pin as written:
     the loaded run's selectors choose as an unpinned run's (no route forced), so where Rime refuses a call (a
-    jaxlib lowering no Rime composite, an aarch64 host's) its route states the refusal and takes XLA's, where
+    JAX build without composite support) its route states the refusal and takes XLA's, where
     a pin read as Rime's launch forced it and refused the call."""
     import itertools
     import json

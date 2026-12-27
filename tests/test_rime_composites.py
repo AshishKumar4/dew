@@ -543,15 +543,15 @@ def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.
 
 
 def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
-    """Dew's public selectors route eligible ops to `rime.*` on post34 and fall back cleanly on post31."""
+    """Dew's public selectors emit `rime.*` on both Linux builds and explain any post31 fallback."""
     import platform
     import sys
 
     from dew.nn import activations, hyper_connections, linear, norms
     from dew.nn.kernels import generation, norm_swiglu, routed, selection
 
-    if sys.platform == "linux" and platform.machine() == "x86_64":
-        assert composites.rime_composites_supported()
+    linux_build = sys.platform == "linux" and platform.machine() in {"x86_64", "aarch64"}
+    emits_rime = linux_build or composites.rime_composites_supported()
 
     rng = np.random.default_rng(19302)
     x = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
@@ -584,7 +584,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
         yg = routed.gather_sum(xi, tbi)
         return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
 
-    if composites.rime_composites_supported():
+    if emits_rime:
         outs = _assert_emits_rime(
             run_seams, x, w, g, u, sk, logits, tbl, lanes, mix, rate, xc, tc, bc,
             expected_names={
@@ -598,12 +598,11 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     # XLA's arithmetic.
     with generation.assumed("sm100"):
         mixed = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
-        assert mixed == ("rime" if composites.rime_composites_supported() else "xla"), mixed
+        assert mixed == ("rime" if emits_rime else "xla"), mixed
         with generation.chosen(routed_sum="rime"):
             assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "xla"
 
-    # Fallback contract (post31 / non-linux-x86_64): every family Rime alone launches selects XLA without
-    # Rime, never in silence: each route states its refusal, this jaxlib's.
+    # With post31, each route reports the missing composite support and uses XLA.
     with monkeypatch.context() as mp:
         mp.setattr(composites, "rime_composites_supported", lambda: False)
         with generation.assumed("sm100"), generation.routes() as fallen:

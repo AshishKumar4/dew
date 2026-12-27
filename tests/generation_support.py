@@ -42,9 +42,8 @@ TOPOLOGY = tier_wire.TOPOLOGY
 
 RIME_LAUNCHES = pytest.mark.skipif(
     not composites.rime_composites_supported(),
-    reason="a witness of Rime's own launch, a composite this jaxlib lowers none of (an aarch64 host's): its "
-           "calls take XLA's arithmetic there, each route stating Rime's refusal (rime_runtime, "
-           "test_rime_composites' fallback contract)")
+    reason="This JAX build cannot lower the Rime composites used by the kernel under test.",
+)
 """The mark of a witness of Rime's own launch (`rime.*`), which a jaxlib lowering no Rime composite
 (`composites.rime_composites_supported`) never takes."""
 """The node's GPUs' serialized topology, the tier's contract's variable (`tier_wire.TOPOLOGY`)."""
