@@ -1,6 +1,6 @@
 """The test tasks a train runs on GitHub (.github/workflows/train-gha.yml, mode shards), in bundles its
 runners take (.github/actions/bundle; `main`). Each task (`ran`) runs inside a dedicated two-layer
-per-task subreaper (`PR_SET_CHILD_SUBREAPER` on Linux) so its output streams as it runs, its leader and every
+per-task subreaper (`PR_SET_CHILD_SUBREAPER`) so its output streams as it runs, its leader and every
 descendant — including separate-session processes launched without a `child_groups` lifeline — are killed and
 reaped through `ECHILD` on exit, inner timeout, or hard outer failsafe while preserving PID-lifetime safety
 (`WNOWAIT` before signaling, zero unpinned or post-reap PID signals), exact signal termination status (e.g.
@@ -36,8 +36,7 @@ DRAIN_SECONDS = 30
 """How long a task's output is read after its subreaper ended and its tree was killed."""
 REAP_GRACE_SECONDS = 10.0
 """How long a subreaper drives SIGKILL + `wait4(-1, WNOHANG)` sweeps to reap all adopted descendants through
-`ECHILD`; if any descendant still cannot be reaped or subreaper setup failed, CPU accounting is reported as
-`None` (incomplete) rather than returning a partial number."""
+`ECHILD`; if any descendant still cannot be reaped, CPU accounting is reported as `None` (incomplete) rather than returning a partial number."""
 _PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -46,13 +45,10 @@ def _kill_group(pgid: int) -> None:
         os.killpg(pgid, signal.SIGKILL)
 
 
-def _enable_subreaper() -> bool:
-    if not sys.platform.startswith("linux"):
-        return False
-    try:
-        return ctypes.CDLL(None).prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
-    except (OSError, AttributeError):
-        return False
+def _enable_subreaper() -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "could not become a child subreaper")
 
 
 def _direct_child_pids(my_pid: int) -> list[int] | None:
@@ -209,7 +205,7 @@ def _wait_helper_or_ctrl(helper_pid: int, ctrl_r: int) -> bool:
 
 
 def _subreaper_main(seconds: float, status_fd: int, command: list[str]) -> int:
-    subreaper_ok = _enable_subreaper()
+    _enable_subreaper()
     my_pid = os.getpid()
     try:
         child = subprocess.Popen(command, start_new_session=True)
@@ -234,7 +230,7 @@ def _subreaper_main(seconds: float, status_fd: int, command: list[str]) -> int:
         "expired": expired,
         "returncode": child.returncode,
         "launch_failed": False,
-        "complete": reached_echild and subreaper_ok,
+        "complete": reached_echild,
     })
     return 0
 
@@ -251,7 +247,7 @@ def _scope_main(seconds: float, status_fd: int, ctrl_r: int, command: list[str])
     """Outer per-task subreaper scope: stays alive even if the inner helper hangs or dies, so killing the
     inner helper reparents the payload and all separate-session descendants directly to this scope for
     kernel-pinned direct-child termination and reaping through `ECHILD`."""
-    scope_subreaper_ok = _enable_subreaper()
+    _enable_subreaper()
     helper_r = helper_w = -1
     try:
         helper_r, helper_w = os.pipe()
@@ -318,8 +314,7 @@ def _scope_main(seconds: float, status_fd: int, ctrl_r: int, command: list[str])
         "expired": bool(helper_meta.get("expired")) or outer_triggered,
         "returncode": None if outer_triggered else helper_rc,
         "launch_failed": launch_failed and not outer_triggered,
-        "complete": bool(helper_meta.get("complete")) and scope_subreaper_ok and clean_helper
-        and strays_cleared,
+        "complete": bool(helper_meta.get("complete")) and clean_helper and strays_cleared,
     })
     return 0
 
