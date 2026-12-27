@@ -1707,7 +1707,7 @@ class OuterProgram:
         else:
             lowered, refused, reads, restart = self._lowered_once(args, kwargs, relowered)
         # A program compiled ahead or kept for this target runs as it was compiled (`taking`).
-        if (ahead := taken(lowered, self.options)) is not None:
+        if (ahead := taken(lowered, None)) is not None:
             return ahead(), None, _accepted([], lowered, relowered, refused, reads)
         # Its first compile from that thread, where it lowers the program begun there.
         first = None
@@ -1737,7 +1737,7 @@ class OuterProgram:
         # a call over arrays alike still runs it (`_Shapes`).
         digest = None
         if (collected := _COLLECTED.get()) is not None:
-            digest = stated_digest(lowered, self.options)
+            digest = stated_digest(lowered, None)
             collected.add(digest, executable)
         _heard(self, lowered, executable)
         return executable, digest, settled

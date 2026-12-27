@@ -2188,15 +2188,20 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
             if pulled is not None:
                 return pulled
         out = stored if last else wide
-        if d_operand is not None and _keeps_launch(d, matrix, group_sizes, _added, (d_operand,), (out,),
-                                                   (operand_dtype,), options, consumer=Consumer.PRIOR_ADD):
+        if (d_operand is not None and not unreduced
+                and _keeps_launch(d, matrix, group_sizes, _added, (d_operand,), (out,),
+                                  (operand_dtype,), options, consumer=Consumer.PRIOR_ADD)):
             d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), _added, (d_operand,),
                                           (('rows', 'columns'),), (out,), several=False,
-                                          summed_as=(operand_dtype,), unreduced=unreduced, **options))
+                                          summed_as=(operand_dtype,), **options))
             continue
         product = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), None, (), (),
                                     (out if d_operand is None else wide,), several=False,
                                     summed_as=(operand_dtype,), unreduced=unreduced, **options))
+        if unreduced:
+            from .grouped_rows import as_cotangent_placement
+
+            product = as_cotangent_placement(product, lhs)
         d_operand = product if d_operand is None else (d_operand + product).astype(out)
     if d_operand is None:
         return jnp.zeros_like(lhs), tuple(_as_cotangent(jnp.zeros_like(a, dtype=wide), a)

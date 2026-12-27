@@ -595,9 +595,25 @@ def fled(x, w, force=True):
                 return jnp.sum(call().astype(jnp.float32))
         return jnp.sum(call().astype(jnp.float32))
     return jax.grad(loss, (0, 1))(x, w)
+def fled_paired(x, w0, w1, force=True):
+    def loss(p, q0, q1):
+        gp = sharding.gathered_over(p, PartitionSpec("fsdp", None), "fsdp")
+        call = lambda: gemm.gemm(gp, q0, paired=q1, out_dtype=jnp.bfloat16,
+                                 out_dtypes=(jnp.bfloat16, jnp.bfloat16))
+        if force:
+            with kernels.use(grouped_matmul="xla"):
+                y0, y1 = call()
+        else:
+            y0, y1 = call()
+        return jnp.sum(y0.astype(jnp.float32) + y1.astype(jnp.float32))
+    return jax.grad(loss, (0, 1, 2))(x, w0, w1)
 ref_mm = a2.astype(jnp.float32) @ b2.astype(jnp.float32)
 ref_g0, ref_g1 = jax.grad(
     lambda p, q: jnp.sum(p.astype(jnp.float32) @ q.astype(jnp.float32)), (0, 1))(a2, b2)
+ref_p0, ref_p1, ref_p2 = jax.grad(
+    lambda p, q0, q1: jnp.sum(p.astype(jnp.float32) @ q0.astype(jnp.float32)
+                              + p.astype(jnp.float32) @ q1.astype(jnp.float32)),
+    (0, 1, 2))(a2, b2, b2.T)
 ref_bmm = jax.lax.dot_general(a3.astype(jnp.float32), b3.astype(jnp.float32), (((2,), (1,)), ((0,), (0,))))
 with jax.set_mesh(mesh):
     rev_out = jax.jit(fgemm)(put(a2, mesh, None, ("fsdp", "tp")), put(b2, mesh, ("tp", "fsdp"), None))
@@ -613,6 +629,10 @@ with jax.set_mesh(mesh):
     lhs_def_g0, lhs_def_g1 = jax.jit(lambda p, q: fled(p, q, False))(
         put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"))
     lhs_rep_g0, lhs_rep_g1 = jax.jit(fled)(put(a2, mesh, "fsdp", None), put(b2, mesh))
+    lp_g0, lp_g1, lp_g2 = jax.jit(fled_paired)(
+        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh))
+    lp_def_g0, lp_def_g1, lp_def_g2 = jax.jit(lambda p, q0, q1: fled_paired(p, q0, q1, False))(
+        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh))
 with jax.set_mesh(df_mesh):
     df_g0, df_g1, df_gd = jax.jit(lambda p, q, d: fred(p, q, d, False))(
         put(a2, df_mesh, ("data", "fsdp"), None),
@@ -631,6 +651,8 @@ print(json.dumps({
         "lhs0": err(lhs_g0, ref_g0), "lhs1": err(lhs_g1, ref_g1),
         "lhs_def0": err(lhs_def_g0, ref_g0), "lhs_def1": err(lhs_def_g1, ref_g1),
         "lhs_rep0": err(lhs_rep_g0, ref_g0), "lhs_rep1": err(lhs_rep_g1, ref_g1),
+        "lp0": err(lp_g0, ref_p0), "lp1": err(lp_g1, ref_p1), "lp2": err(lp_g2, ref_p2),
+        "lp_def0": err(lp_def_g0, ref_p0), "lp_def1": err(lp_def_g1, ref_p1), "lp_def2": err(lp_def_g2, ref_p2),
         "df0": err(df_g0, ref_g0), "df1": err(df_g1, ref_g1),
         "b_one": err(b_one, ref_bmm), "b_rev": err(b_rev, ref_bmm),
         "free": err(free_out, ref_mm), "free0": err(free_g0, ref_g0), "free1": err(free_g1, ref_g1),
@@ -638,7 +660,8 @@ print(json.dumps({
     "dead": [float(np.max(np.abs(np.asarray(red_gd, np.float32)))),
              float(np.max(np.abs(np.asarray(df_gd, np.float32))))],
     "specs": [list(g.sharding.spec) for g in (ft_g0, ft_g1, red_g1, red_gd, rep_g1, df_g1,
-                                              lhs_g0, lhs_def_g0, lhs_rep_g0, free_g0, free_g1)],
+                                              lhs_g0, lhs_def_g0, lhs_rep_g0, lp_g0, lp_def_g0,
+                                              free_g0, free_g1)],
 }))
 """
     got = fresh(script, cache_dir=tmp_path / "cache", platforms="cpu",
@@ -649,7 +672,7 @@ print(json.dumps({
     assert got["specs"] == [
         ["fsdp", "tp"], ["tp", "fsdp"], ["fsdp", None], ["fsdp", None],
         ["fsdp", None], ["fsdp", None], ["fsdp", None], ["fsdp", None],
-        ["fsdp", None], ["tp", None], [None, "tp"],
+        ["fsdp", None], ["fsdp", None], ["fsdp", None], ["tp", None], [None, "tp"],
     ], got
 
 
