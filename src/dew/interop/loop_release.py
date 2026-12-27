@@ -29,14 +29,14 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _records
-from dew.batch import Variables
+from dew.batch import Variables, unboxed
 from dew.collective import read_home
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.unread import Stored, Unread
 from dew.interop.weights import check_shapes, checkpoint_dtype
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads, read_scope
-from dew.nn.protocols import Looped, MediaWrapper, WrapsDecoder, prediction_depths
+from dew.nn.protocols import Looped, MediaWrapper, WrapsDecoder
 
 if TYPE_CHECKING:
     from dew.interop.pretrained import _Translated
@@ -350,44 +350,42 @@ def looped_translation(translated: _Translated, stated: Mapping[str, object], te
     states (`loaded`): the loop's own leaves it holds exactly those the looped model draws, each at its
     shape, else refused naming every missing, unexpected and misshaped one (`check_shapes`), the base's
     own unchecked again (a packed one's banks among them); its axes the draw's."""
+    from dew.interop import drawn
     from dew.nn.sharding import boxed_axes
 
     built = translated.built
     model, variables = loaded(built.model, built.variables, stated, tensors, release, param_dtype)
-    ids = np.zeros((1, 2 + prediction_depths(model)), np.int32)
-    boxed = jax.eval_shape(model.init, jax.random.key(0), ids)
+    boxed = drawn.boxed(model, tokens=2)
 
     def loop_shapes(tree) -> dict[tuple[str, ...], tuple[int, ...]]:
         leaves = jax.tree_util.tree_leaves_with_path(dict(_decoder_params(model, tree)))
         shapes = {tuple(key.key for key in path): np.shape(leaf) for path, leaf in leaves}
         return {path: shape for path, shape in shapes.items() if own(path)}
 
-    check_shapes(loop_shapes(variables).items(), loop_shapes(nn.unbox(boxed)))
+    check_shapes(loop_shapes(variables).items(), loop_shapes(unboxed(boxed)))
     return translated._replace(built=built._replace(model=model, variables=variables, axes=boxed_axes(boxed)))
 
 
-def loaded(model, variables: Variables, stated: Mapping[str, object], tensors: Mapping[str, Stored],
-           release: Mapping[str, object], param_dtype: str) -> tuple[nn.Module, Variables]:
+def loaded(model: nn.Module, variables: Variables, stated: Mapping[str, object],
+           tensors: Mapping[str, Stored], release: Mapping[str, object],
+           param_dtype: str) -> tuple[nn.Module, Variables]:
     """`model` and its `variables`, the decoder a residual-read loop repeats, running the loop its release's
     `stated` section states, the loop's own parameters read from the release's `tensors` (each by the name
     `loop_split` gives it, `loop_tensors`) in `dtype`; of a load reading no values, their shapes."""
     decoder = decoder_of(model)
     at = prefix(release)
 
-    def leaf(value: Stored, *, swapped: bool):
-        # Each leaf in the dtype the load keeps its stored one in (`checkpoint_dtype`): a float32 one whole.
-        dtype = checkpoint_dtype(np.dtype(value.dtype), param_dtype)
-        value = value.swapaxes(1, 2) if swapped else value
-        return (jax.ShapeDtypeStruct(value.shape, dtype) if isinstance(value, Unread)
-                else np.asarray(value).astype(dtype))
-
+    root = ("params", model.wraps) if isinstance(model, WrapsDecoder) else ("params",)
     held = {}
     for name in loop_tensors(tensors, at):
         parts = name.removeprefix(at).split(".")
-        if parts[0] == "layers" and parts[2:] == ["mlp", "gate", ROUTER_DELTA]:
-            held[(f"layers_{parts[1]}", "mlp", "gate", ROUTER_DELTA)] = leaf(tensors[name], swapped=True)
-        else:
-            held[tuple(parts)] = leaf(tensors[name], swapped=False)
+        path = (f"layers_{parts[1]}", *parts[2:]) if parts[0] == "layers" else tuple(parts)
+        value = tensors[name]
+        if _routed_delta(path) is not None:
+            value = value.swapaxes(1, 2)
+        dtype = checkpoint_dtype(np.dtype(value.dtype), param_dtype, path=(*root, *path))
+        held[path] = (jax.ShapeDtypeStruct(value.shape, dtype) if isinstance(value, Unread)
+                      else np.asarray(value, dtype=dtype))
     params = unflatten_dict({**flatten_dict(dict(_decoder_params(model, variables))), **held})
     return (_with_decoder(model, decoder.clone(loop=looped(stated, decoder))),
             _with_decoder_params(model, variables, params))

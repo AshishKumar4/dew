@@ -126,8 +126,8 @@ class _TextTower(ConditionEncoder[str, TextContext]):
     def drawn(self) -> Mapping:
         """The transformer drawn over a row of token ids and its mask, as `encode` reads it
         (`ConditionEncoder.drawn`)."""
-        ids = jnp.zeros((1, 2), jnp.int32)
-        return abstract_draw(self.transformer.init, jax.random.key(0), ids, jnp.ones_like(ids))
+        ids = jax.ShapeDtypeStruct((1, 2), jnp.int32)
+        return abstract_draw(self.transformer.init, ids, ids)
 
     def encode(self, params, tokens) -> TextContext:
         mask = jnp.asarray(tokens["attention_mask"])

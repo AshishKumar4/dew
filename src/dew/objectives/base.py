@@ -483,8 +483,6 @@ class Step:
     (`dew.nn.dense.NVFP4_HISTORY`, row 12721): the objective opens the `NVFP4_AMAX` collection in the model
     calls it trains through and returns what they recorded (`Aux.amax`), which the trainer rolls into the
     histories once per committed update. Static, as `qk_stats` is."""
-    _admitted: bool = struct.field(pytree_node=False, default=False)
-    """The trainer applies the update-dependent verdict outside the differentiated loss."""
 
     def sown(self, *collections: str) -> list[str]:
         """The collections a model call the objective trains through opens: `collections`, the ones its
@@ -1769,7 +1767,8 @@ class Objective(ABC, Generic[Loss, Effects]):
             # The trainer's column of the examples' places is the step's (`Step.example_index`).
             batch = {name: value for name, value in batch.items() if name != EXAMPLE_ROWS}
         witness = Witness() if step.record and not validation else None
-        step = replace(step, witness=witness if witness is not None else step.witness, _admitted=True)
+        if witness is not None:
+            step = replace(step, witness=witness)
         if not (self.passes_progress or validation):
             self._refuse_unpassed_progress()
         if validation:

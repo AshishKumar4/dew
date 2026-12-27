@@ -357,6 +357,32 @@ def test_ppo_samples_its_actor_at_the_pass_count_the_step_scores():
     expected = scored_as(objective.actor, state, batch, subtree="policy")
     assert_rows_near(np.asarray(batch[OLD_LOG_PROBS_KEY]), expected, "one-pass PPO", scaled=1e-5)
 
+    from test_rl_methods import Served, varying
+
+    from dew.data.dataset import DataPartition, Loader, replayed
+    from dew.objectives.rl.scheduler import Asynchronous
+
+    class Publisher(Served):
+        def load(self, variables, updates):
+            expected = state.variables["params"]["policy"]
+            jax.tree.map(np.testing.assert_array_equal, variables["params"], expected)
+            super().load(variables, updates)
+
+    serving = Publisher({"0": varying(0)})
+    acquisition = Asynchronous(serving, serving, objective.actor, width=8, rows=2, ahead=0, max_lag=0)
+    scheduler = RolloutScheduler(acquisition, groups=2, scorer=objective, estimates_advantages=False)
+    loader = Loader(train=replayed(lambda _: iter([{"task_id": np.array([0])}])),
+                    val=None, records=None, batch=1)
+    try:
+        (task,) = scheduler.tasks(loader).train(DataPartition())
+        with pytest.raises(ValueError):
+            scheduler(state, task, jax.random.key(5), objective=GRPOObjective(model, 7))
+        remote = scheduler(state, task, jax.random.key(5), objective=objective)
+        expected = scored_as(objective.actor, state, remote, subtree="policy")
+        np.testing.assert_array_equal(remote[OLD_LOG_PROBS_KEY], expected)
+    finally:
+        scheduler.close()
+
 
 def test_a_ppo_rollout_splits_its_rows_and_its_loss_states_its_actors_pooled_statistics():
     """A PPO rollout splits its rows as the scheduler packing them does (`PPORollout.splits_rows`), so its
@@ -772,7 +798,12 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     assert float(grpo_loss(scheduled, params, None, expired, updates=4)) == float(alone)
     from jax.experimental import checkify
 
-    checked = jax.jit(checkify.checkify(lambda at: grpo_loss(scheduled, params, None, expired, updates=at)))
+    def after_decay(at):
+        return grpo_loss(scheduled, params, None, expired, updates=at)
+
+    np.testing.assert_array_equal(jax.jit(after_decay)(jnp.asarray(4)),
+                                  jax.jit(lambda: grpo_loss(plain, params, None, distilled, updates=4))())
+    checked = jax.jit(checkify.checkify(after_decay))
     for at in (3, 4):
         error, _ = checked(jnp.asarray(at))
         assert (error.get() is None) == (at == 4)
