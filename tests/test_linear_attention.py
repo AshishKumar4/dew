@@ -26,7 +26,7 @@ from model_support import as_stepped, decode_through, float64_twin
 from reference_error import as_given, assert_as_exact, widened, without_ynn
 
 from dew.nn.inputs import MixerCall
-from dew.nn.kernels import generation, recurrence as kernel
+from dew.nn.kernels import recurrence as kernel
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
 from dew.nn.kernels.recurrence_mainloop import Tiles, xla_mainloop
