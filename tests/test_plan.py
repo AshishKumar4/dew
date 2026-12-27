@@ -1430,7 +1430,9 @@ def test_a_borrowed_compile_under_autopgle_profiles_beside_the_state_only_where_
     copy = placed_bytes(apart(state)[0])
 
     def copies(state) -> int:
-        """The arrays the backend holds shaped as the state's widest moving leaf, its own among them."""
+        """The arrays the backend holds shaped as the state's widest moving leaf, its own among them, the
+        garbage an earlier test left collected first."""
+        gc.collect()
         widest = max(jax.tree.leaves(apart(state)[0]), key=lambda leaf: leaf.size)
         return sum(live.shape == widest.shape and live.dtype == widest.dtype and not live.is_deleted()
                    for live in jax.live_arrays())
