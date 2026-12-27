@@ -89,32 +89,30 @@ def activity(pid: Path, seconds: float = ACTIVITY_SECONDS) -> tuple[Thread, ...]
     return tuple(threads)
 
 
-PRINTED_BYTES = 4000
-"""The most of a stalled test's output a record holds (`printed`), its end."""
-
-
 def printed(pid: Path) -> str:
-    """The end of what a task's pytest had printed as it stood, its standard output's and error's: pytest
-    holds a test's in files no name leads to, told with its report, which one killed never makes. None
-    where it writes to no file (a pipe, whose reader has it) or has gone."""
+    """Snapshot pytest's anonymous capture files before interrupting it. A pipe belongs to its reader.
+
+    A watchdog's first lines name the operation holding up the rest. Read each regular file once,
+    through the size it had at the snapshot, even if the child continues writing.
+    """
     if not pid.is_file():
         return ""
     found: dict[tuple[int, int], str] = {}
     for number in (1, 2):
         path = Path("/proc") / pid.read_text().strip() / "fd" / str(number)
         try:
-            # A read of a pipe would take its bytes from their reader, or wait for some.
-            if stat.S_ISREG((held := path.stat()).st_mode):
-                with path.open("rb") as out:
-                    out.seek(max(held.st_size - PRINTED_BYTES, 0))
-                    found[held.st_dev, held.st_ino] = out.read(PRINTED_BYTES).decode(errors="replace").strip()
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as out:
+                held = os.fstat(out.fileno())
+                identity = held.st_dev, held.st_ino
+                if stat.S_ISREG(held.st_mode) and identity not in found:
+                    found[identity] = out.read(held.st_size).decode(errors="replace").rstrip("\n")
         except OSError:
             continue
     return "\n".join(filter(None, found.values()))
 
 
 def stood(pid: Path, spy: Path, host: Callable[[], str]) -> str:
-    """A task's pytest past its deadline as it stood, all of it read before anything stops it: the end of
+    """A task's pytest past its deadline as it stood, all of it read before anything stops it:
     what its test had printed (`printed`), its threads' activity over `ACTIVITY_SECONDS` (`activity`),
     every thread's stacks (`dumped`), then the `host` it stood on (host.py's `state`), its processes the
     stalled pytest among them: read after the interrupt, the host's processes held pytest no more and said
@@ -122,14 +120,17 @@ def stood(pid: Path, spy: Path, host: Callable[[], str]) -> str:
     stalled = time.strftime(STAMP, time.gmtime())
     threads = activity(pid)
     said = printed(pid)
-    lines = [f"stalled {stalled}", "", *(["the end of what its test had printed:", said, ""] if said else []),
+    lines = [f"stalled {stalled}", "",
              f"threads over {ACTIVITY_SECONDS:.1f} s, {sum(thread.cpu for thread in threads):.2f} s of CPU:"]
     lines += [f"  {thread.tid} {thread.name}: {thread.state}, {thread.cpu:.2f} s, waits in {thread.waits}"
               for thread in threads]
-    return "\n".join([*lines, "", dumped(pid, spy), host()])
+    lines.extend(["", dumped(pid, spy), host()])
+    if said:
+        lines.extend(["", "== captured output", said])
+    return "\n".join(lines)
 
 
-def kept(artifacts: Path, name: str, record: str, began: float) -> Path:
+def kept(artifacts: Path, name: str, record: str, began: float, *, streamed: str = "") -> Path:
     """A pytest past its deadline kept whole under the task's `artifacts`, `stalls/<name>-<n>.txt`, `n` the
     first ordinal no record of the name holds yet (made exclusively, so a task's runs of the same rows each
     keep their own): its `record` as it stood (`stood`) after when the task began (`began`, epoch seconds).
@@ -144,6 +145,9 @@ def kept(artifacts: Path, name: str, record: str, began: float) -> Path:
         try:
             with path.open("x") as out:
                 out.write(f"task began {time.strftime(STAMP, time.gmtime(began))}\n{record}")
+                if streamed:
+                    out.write("\n== streamed output\n")
+                    out.write(streamed)
             return path
         except FileExistsError:
             ordinal += 1

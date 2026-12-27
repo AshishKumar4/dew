@@ -42,13 +42,15 @@ class Referenced(Protocol):
     holds (`dew.objectives.rl.RolloutScheduler.reads_reference`), which the trainer copies onto the devices
     it samples on only where it does (`on_devices`); a rollout stating none is handed it, as any may."""
 
-    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool: ...
+    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT],
+                                       updates: int = 0) -> bool: ...
 
 
-def referenced[LossT, EffectsT](rollout: Rollout, objective: Objective[LossT, EffectsT]) -> bool:
+def referenced[LossT, EffectsT](rollout: Rollout, objective: Objective[LossT, EffectsT],
+                               updates: int = 0) -> bool:
     """Whether `rollout`'s call for `objective` reads the run's reference: as it states (`Referenced`), else
     as any rollout may."""
-    return not isinstance(rollout, Referenced) or rollout.reads_reference(objective)
+    return not isinstance(rollout, Referenced) or rollout.reads_reference(objective, updates)
 
 
 class Rollout(Protocol):
@@ -197,7 +199,8 @@ def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batc
     consumed = _Consumed(batch)
     further = {"further": consumed.reading(run.further(interval))} if _draws_further(rollout) else {}
     with run.held():
-        policy, key, held = on_devices(state, key, mesh, reference=referenced(rollout, objective))
+        reference = referenced(rollout, objective, int(state.updates))
+        policy, key, held = on_devices(state, key, mesh, reference=reference)
         # The copy's bytes on a device, each call's (`Interval.rollout_copied`): what a run that keeps its
         # variables on the host moves to sample, the step aside.
         interval.rollout_copied += max((copy for copy, _ in held.values()), default=0)

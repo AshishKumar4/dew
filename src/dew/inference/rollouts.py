@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import inspect
+import itertools
 import math
 import socket
 import threading
@@ -706,9 +708,21 @@ class NativeRolloutServer:
 
 
 def _served(variables: Variables, dtype: jnp.dtype) -> Variables:
-    """Cast floating leaves to the serving dtype, leaving integer state alone."""
-    return jax.tree.map(lambda leaf: leaf.astype(dtype) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf,
-                        thaw(variables))
+    """Cast floating leaves to the serving dtype as a checkpoint stored at it holds them
+    (`dew.interop.weights.Storage`): integer state as it is, and the leaves storage keeps at fp32 at least
+    (a loop's residual reads, its routers' per-pass deltas, a delta net's `A_log` and `dt_bias`, a head's
+    bias) kept so, as an engine loading that checkpoint serves them."""
+    from dew.interop.weights import Storage
+
+    storage = Storage(param_dtype=np.dtype(dtype))
+
+    def cast(path: tuple[jax.tree_util.KeyEntry, ...], leaf):
+        if not jnp.issubdtype(leaf.dtype, jnp.floating):
+            return leaf
+        target = storage.leaf(path, np.dtype(leaf.dtype))
+        return leaf if np.dtype(leaf.dtype) == target else leaf.astype(target)
+
+    return jax.tree_util.tree_map_with_path(cast, thaw(variables))
 
 
 def _published(source: Pretrained, variables: Variables, dtype: jnp.dtype) -> Pretrained:
@@ -824,6 +838,14 @@ def _refused(version: int, engines: Sequence[str], failures: Mapping[str, BaseEx
                            + "; ".join(f"{root}: {failure}" for root, failure in failures.items()))
 
 
+def _stamp_versions(engines: Sequence[str], version: int, timeout: float) -> None:
+    """Establish the version of every replica before admitting its first draw."""
+    def stamp(root: str) -> None:
+        _post(root, "/update_weight_version", {"new_version": str(version)}, timeout, reports=True)
+
+    _refused(version, engines, _on_every(engines, stamp))
+
+
 def _vllm_publication(engines: Sequence[str], version: int, timeout: float,
                       deliver: Callable[[], Mapping[str, BaseException]], *, stamped: bool = False) -> None:
     """Publish `version` to vLLM replicas (v0.35.0, `VLLM_SERVER_DEV_MODE=1`) around a transport's `deliver`.
@@ -847,16 +869,90 @@ def _vllm_publication(engines: Sequence[str], version: int, timeout: float,
     def reset(root: str) -> None:
         _post(root, "/reset_prefix_cache", None, timeout, reports=True)
 
-    def stamp(root: str) -> None:
-        _post(root, "/update_weight_version", {"new_version": str(version)}, timeout, reports=True)
-
     def resume(root: str) -> None:
         _post(root, "/resume", None, timeout)
 
     _refused(version, engines, _on_every(engines, pause))
     _refused(version, engines, deliver())
-    for step in (reset, resume) if stamped else (reset, stamp, resume):
-        _refused(version, engines, _on_every(engines, step))
+    _refused(version, engines, _on_every(engines, reset))
+    if not stamped:
+        _stamp_versions(engines, version, timeout)
+    _refused(version, engines, _on_every(engines, resume))
+
+
+def _vllm_sleep(engines: Sequence[str], level: int, timeout: float) -> None:
+    """Put every vLLM replica to sleep at `level` (1 offloads its weights to the host, 2 discards them), each
+    once its own requests have ended (`mode=wait`)."""
+    def sleep(root: str) -> None:
+        _post(root, f"/sleep?level={level}&mode=wait", None, timeout)
+
+    _refused(-1, engines, _on_every(engines, sleep))
+
+
+def _vllm_wake(engines: Sequence[str], tags: Sequence[str], timeout: float) -> None:
+    """Wake every vLLM replica's `tags` (`weights`, `kv_cache`)."""
+    suffix = "?" + "&".join(f"tags={tag}" for tag in tags)
+
+    def wake(root: str) -> None:
+        _post(root, f"/wake_up{suffix}", None, timeout)
+
+    _refused(-1, engines, _on_every(engines, wake))
+
+
+def _vllm_set_loop_passes(engines: Sequence[str], passes: int, timeout: float) -> None:
+    """Have every vLLM replica run a looped model's block `passes` times a request, its caches reset."""
+    def switch(root: str) -> None:
+        _post(root, "/set_loop_passes", {"num_passes": passes}, timeout, reports=True)
+
+    _refused(-1, engines, _on_every(engines, switch))
+
+
+def _authoritative_version(spans: object, tokens: int, expected: int, *, required: bool) -> int:
+    """The one weight version vLLM says drew a draw of `tokens` ids (`weight_versions`: spans covering
+    `[0, tokens)` in order, each naming the version that drew it), refused where the spans leave an id
+    uncovered, overlap, name two versions or another than the `expected` one the draw was sent under (where
+    it names one, from zero). `expected` where vLLM states none and none is `required`."""
+    if spans is None:
+        if required:
+            raise ValueError("vLLM returned no weight_versions; start it reporting a draw's weight version")
+        return expected
+    if not isinstance(spans, list) or not all(isinstance(span, Mapping) for span in spans):
+        raise ValueError(f"vLLM returned malformed weight_versions: {spans!r}")
+    if not spans:
+        if tokens:
+            raise ValueError(f"vLLM returned no weight_versions span for {tokens} drawn ids")
+        return expected
+    cursor, named = 0, set()
+    for span in spans:
+        start, end, version = span.get("start"), span.get("end"), span.get("version")
+        if type(start) is not int or type(end) is not int or version is None:
+            raise ValueError(f"malformed weight_versions span {span!r} in {spans!r}")
+        if start != cursor or end <= start:
+            raise ValueError(f"weight_versions spans {spans!r} leave or overlap the ids from {cursor}")
+        cursor = end
+        named.add(str(version))
+    if cursor != tokens:
+        raise ValueError(f"weight_versions spans {spans!r} end at id {cursor} of {tokens} drawn")
+    if len(named) != 1:
+        raise ValueError(f"one draw drawn by several weight versions: {spans!r}")
+    (version,) = named
+    try:
+        drawn = int(version)
+    except ValueError as error:
+        raise ValueError(f"vLLM named weight version {version!r}, no integer, in {spans!r}") from error
+    if expected >= 0 and drawn != expected:
+        raise ValueError(f"vLLM drew under weight version {drawn}, the draw sent under {expected}")
+    return drawn
+
+
+def _authoritative_passes(choice: Mapping[str, object], expected: int | None) -> int | None:
+    """Keep the engine's actual count, checking it against the requested one."""
+    returned = choice.get("loop_passes")
+    if returned is None and expected is None:
+        return None
+    if type(returned) is not int or returned < 1 or (expected is not None and returned != expected):
+        raise ValueError(f"vLLM drew at loop_passes={returned!r}, the draw sent for {expected}")
+    return returned
 
 
 class _Request:
@@ -868,11 +964,17 @@ class _Request:
     connection (`traced`) and shuts the connection down there: the read fails
     at once, and the engine sees the disconnect and stops drawing. A request
     aborted before it connects ends as it connects. Its route calls `taken`
-    once the engine has said it has the request, before it ends.
+    once the engine has said it has the request, before it ends. It is sent
+    for the `session` its caller drew it in (`_RequestServer.session_scope`),
+    and a looped model's count of `passes` the engine runs it at, None where
+    neither is stated.
     """
 
-    def __init__(self, taken: Callable[[_Request], None]) -> None:
+    def __init__(self, taken: Callable[[_Request], None], *, session: str | None = None,
+                 passes: int | None = None) -> None:
         self.taken = functools.partial(taken, self)
+        self.session, self.passes = session, passes
+        self.version: int | None = None
         self._holding = threading.Lock()
         self._connection: socket.socket | None = None
         self.aborted = False
@@ -916,8 +1018,9 @@ class _Request:
 
 
 def _post(root: str, path: str, body: JSON, timeout: float, *, reports: bool = False,
-          request: _Request | None = None) -> httpx.Response:
-    """POST `body`, refusing any answer but 200 and, when the call `reports`, a `success` that is not true.
+          request: _Request | None = None, headers: Mapping[str, str] | None = None) -> httpx.Response:
+    """POST `body` with `headers`, refusing any answer but 200 and, when the call `reports`, a `success` that
+    is not true.
 
     An engine that cannot be reached, times out, or answers 5xx or 429 raises
     `InfrastructureError`, as a `request` aborted while it waits does; any
@@ -929,7 +1032,7 @@ def _post(root: str, path: str, body: JSON, timeout: float, *, reports: bool = F
     extensions = None if request is None else {"trace": request.traced}
     try:
         with httpx.Client(timeout=timeout) as client:
-            response = client.post(root.rstrip("/") + path, json=body, extensions=extensions)
+            response = client.post(root.rstrip("/") + path, json=body, headers=headers, extensions=extensions)
     except httpx.TransportError as error:
         raise InfrastructureError(f"{route} failed: {type(error).__name__}: {error}") from error
     if response.status_code >= 500 or response.status_code == 429:
@@ -1007,6 +1110,19 @@ _RETURN_IDS: dict[EngineProvider, dict[str, JSON]] = {"vllm": {"return_tokens_as
                                            "sglang": {"return_token_ids": True}}
 
 
+@runtime_checkable
+class _Replicas(Protocol):
+    """A weight push naming the engine replicas it reaches (`SafetensorsReload`, `NCCLPush`)."""
+
+    engines: tuple[str, ...]
+
+
+class _Session(threading.local):
+    """The session a thread draws in (`_RequestServer.session_scope`), None outside one."""
+
+    session: str | None = None
+
+
 class _RequestServer:
     """The request pool, version and weight sync the HTTP rollout servers share.
 
@@ -1025,9 +1141,17 @@ class _RequestServer:
     old and some paused, which no one version names. So the draws queued
     behind it, and every later one, fail with `InfrastructureError` until a
     push succeeds.
+
+    A server whose engines run a looped model's block a stated count of
+    passes (`passes`, `VLLMGenerateServer(loop_passes=True)`) takes a draw's
+    `loop_passes`: a count other than the one they run switches them
+    (`_switch_passes`) once no draw is outstanding, as a cohort of draws at
+    one count ends before the next begins. A draw submitted inside
+    `session_scope` is sent for that session.
     """
 
-    def __init__(self, sampling: Sampling, weights: WeightSync, version: int, workers: int):
+    def __init__(self, sampling: Sampling, weights: WeightSync, version: int, workers: int, *,
+                 passes: bool = False):
         if sampling.temperature == 0:
             raise ValueError("a rollout samples; greedy decoding gives every group member the same draw")
         if type(workers) is not int or workers < 1:
@@ -1042,8 +1166,10 @@ class _RequestServer:
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dew-rollout-request")
         self._changed = threading.Condition()
         """Told as any of what follows changes, which it guards."""
-        self._outstanding: dict[Future[Draw], int | None] = {}
-        """The version each unfinished draw was sent under, None for one still queued."""
+        self._outstanding: dict[Future[Draw], _Request] = {}
+        """Requests in submission order through their last network operation."""
+        self._enqueue = threading.Lock()
+        """Register and enqueue in one order so a waiter never occupies an earlier draw's worker."""
         self._sent: set[_Request] = set()
         """The requests sent whose engine has not said it has them."""
         self._pushing = False
@@ -1051,6 +1177,15 @@ class _RequestServer:
         """Held by the one load that pushes, from before it holds draws back until its version is served."""
         self._unserved: str | None = None
         """What failed the last push, None where it succeeded."""
+        self._passes = passes
+        self._running: int | None = None
+        """The count last set on every replica. None means no confirmed count."""
+        self._switching = False
+        self._depth_changed = False
+        self._launch: Callable[[], None] | None = None
+        self._cohort: int | None = None
+        """The scheduler's agreed depth, fixed for every turn of every admitted session."""
+        self._session = _Session()
 
     @property
     def sampling(self) -> Sampling:
@@ -1060,60 +1195,173 @@ class _RequestServer:
     def version(self) -> int:
         return self._version
 
+    @contextlib.contextmanager
+    def session_scope(self, session_id: str) -> Iterator[None]:
+        """Draws this thread submits inside it sent for session `session_id`: an engine keeping a session's
+        cache (`X-Session-Id`) serves its next call from it, and a server of several replicas sends them all
+        to one (`VLLMGenerateServer`), until `close_session` lets it go."""
+        if not session_id:
+            raise ValueError(f"a session is named by a nonempty string, got {session_id!r}")
+        outer, self._session.session = self._session.session, session_id
+        try:
+            yield
+        finally:
+            self._session.session = outer
+
+    def _switch_passes(self, passes: int) -> None:
+        """Have the engines run a looped model's block `passes` times a draw (`passes` servers only)."""
+        raise NotImplementedError
+
+    def _run_at(self, loop_passes: int | None) -> int | None:
+        """Admit the requested count without waiting for an earlier cohort to drain."""
+        if self._cohort is not None:
+            if loop_passes is not None and loop_passes != self._cohort:
+                raise ValueError(f"the current rollout runs {self._cohort} passes, got {loop_passes}")
+            return self._cohort
+        if loop_passes is None:
+            if self._depth_changed or any(r.passes is not None for r in self._outstanding.values()):
+                raise ValueError("after switching engine depth, give the full count for an unabridged draw")
+            return None
+        if not self._passes:
+            raise ValueError(f"loop_passes={loop_passes} runs a looped model's block that many passes, which "
+                             "this server's engines are not stated to switch; serve the rollouts natively "
+                             "(NativeRolloutServer), or from engines that switch (VLLMGenerateServer's "
+                             "loop_passes)")
+        if type(loop_passes) is not int or loop_passes < 1:
+            raise ValueError(f"loop_passes is a positive count of passes, got {loop_passes!r}")
+        return loop_passes
+
+    def _ready(self, future: Future[Draw], request: _Request) -> bool:
+        """The first contiguous cohort can draw together. Later ones wait for
+        all earlier requests, including any still disconnecting on cancellation.
+        """
+        if future.cancelled():
+            return True
+        if self._switching or self._pushing:
+            return False
+        for older in self._outstanding.values():
+            if older is request:
+                return True
+            if older.passes != request.passes:
+                return False
+        return False
+
+    def _dispatch(self, future: Future[Draw], request: _Request) -> int:
+        """Reserve the served version and any fleet change in submission order.
+        Only the request worker waits or talks to engines. A publisher waits
+        for this request to arrive before changing its version.
+        """
+        with self._changed:
+            self._changed.wait_for(lambda: self._ready(future, request))
+            if future.cancelled():
+                raise CancelledError
+            if self._unserved is not None:
+                raise InfrastructureError("no version is served whole, the last push of weights having "
+                                          f"failed: {self._unserved}")
+            version = request.version = self._version
+            self._sent.add(request)
+            launch, passes = self._launch, request.passes
+            if launch is None and self._running == passes:
+                return version
+            self._switching = True
+        with self._switched(passes):
+            if launch is not None:
+                launch()
+                self._launch = None
+            if passes is not None and passes != self._running:
+                self._switch_passes(passes)
+        return version
+
+    @contextlib.contextmanager
+    def _switched(self, passes: int | None) -> Iterator[None]:
+        """Complete a reserved switch. No following draw sees a partial fleet."""
+        if passes is not None:
+            # Even a failed switch can change a subset of the engines.
+            # A later publication restores weights, never their depth.
+            self._depth_changed = True
+        try:
+            yield
+        except BaseException as error:
+            with self._changed:
+                if self._launch is not None:
+                    self._unserved = f"{type(error).__name__}: {error}"
+                self._running = self._cohort = None
+            raise
+        else:
+            with self._changed:
+                self._running = passes
+        finally:
+            with self._changed:
+                self._switching = False
+                self._changed.notify_all()
+
+    def drain(self, timeout: float | None = None) -> None:
+        """Wait until no draw is outstanding, each ended, failed or cancelled with its request; TimeoutError
+        past `timeout` seconds."""
+        with self._changed:
+            if not self._changed.wait_for(lambda: not self._outstanding, timeout=timeout):
+                raise TimeoutError(f"{len(self._outstanding)} rollout draws outstanding after {timeout} s")
+
+    def after_rollout(self) -> None:
+        """Told once a rollout's draws are admitted, before the step trains on them: nothing here
+        (`VLLMGenerateServer(colocated_sleep=True)` puts its engines to sleep)."""
+
     def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
                loop_passes: int | None = None) -> Future[Draw]:
-        if loop_passes is not None:
-            raise ValueError(f"loop_passes={loop_passes} runs a looped model's block that many passes, which "
-                             "no remote engine's route takes; serve the rollouts natively "
-                             "(NativeRolloutServer)")
         seed = key_seed(key)
         assert seed is not None
-        ids, budget, request = _prompt(prompt), _budget(max_new_tokens), _Request(self._taken)
+        ids, budget = _prompt(prompt), _budget(max_new_tokens)
+        request = _Request(self._taken, session=self._session.session)
         future: Future[Draw] = Future()
 
         def drawn() -> Draw:
-            with self._changed:
-                self._changed.wait_for(lambda: not self._pushing or future not in self._outstanding)
-                if future not in self._outstanding:
-                    raise CancelledError
-                if self._unserved is not None:
-                    raise InfrastructureError("no version is served whole, the last push of weights having "
-                                              f"failed: {self._unserved}")
-                version = self._outstanding[future] = self._version
-                self._sent.add(request)
             try:
+                version = self._dispatch(future, request)
+                if future.cancelled():
+                    raise CancelledError
                 with request:
                     return self._draw(ids, budget, seed, version, request)
             finally:
                 self._taken(request)
 
+        def retired() -> None:
+            with self._changed:
+                self._outstanding.pop(future, None)
+                self._changed.notify_all()
+
         def ended(sent: Future[Draw]) -> None:
             if sent.cancelled():
-                # Never sent: its caller cancelled it while it was queued, or the server closed.
                 future.cancel()
                 future.set_running_or_notify_cancel()
-                return
-            failure = sent.exception()
-            settled(future, sent.result() if failure is None else failure)
+            else:
+                failure = sent.exception()
+                settled(future, sent.result() if failure is None else failure)
+            if future.cancelled():
+                # A cancellation that interrupted a running request settled
+                # its public future before the worker left the network.
+                retired()
 
         def finished(done: Future[Draw]) -> None:
-            with self._changed:
-                del self._outstanding[done]
-                self._changed.notify_all()
-            if done.cancelled() and not sending.cancel():
+            if sending.done():
+                retired()
+            elif done.cancelled() and not sending.cancel():
                 request.abort()
+                with self._changed:
+                    self._changed.notify_all()
 
-        with self._changed:
-            self._outstanding[future] = None
-        # Outside the lock: the pool holds its own as it cancels the queued, each of which takes this one.
-        try:
-            sending = self._pool.submit(drawn)
-        except RuntimeError:
+        with self._enqueue:
             with self._changed:
-                del self._outstanding[future]
-            raise
-        sending.add_done_callback(ended)
+                request.passes = self._run_at(loop_passes)
+                self._outstanding[future] = request
+            # The pool holds its own lock as it cancels the queued, each of
+            # which takes the condition to retire.
+            try:
+                sending = self._pool.submit(drawn)
+            except RuntimeError:
+                retired()
+                raise
         future.add_done_callback(finished)
+        sending.add_done_callback(ended)
         return future
 
     def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:
@@ -1127,7 +1375,8 @@ class _RequestServer:
 
     def drawing_version(self, draw: Future[Draw]) -> int | None:
         with self._changed:
-            return self._outstanding.get(draw)
+            request = self._outstanding.get(draw)
+            return None if request is None else request.version
 
     def load(self, variables: Variables, version: int) -> None:
         def sent() -> int:
@@ -1145,11 +1394,16 @@ class _RequestServer:
                 self._pushed(self._version, self._unserved)
                 raise
             try:
-                self._weights(variables, version)
+                self._publish(variables, version)
             except BaseException as failure:
                 self._pushed(self._version, f"{type(failure).__name__}: {failure}")
                 raise
+            self._launch = None
             self._pushed(version, None)
+
+    def _publish(self, variables: Variables, version: int) -> None:
+        """One publication, with new draws held back until every replica is ready."""
+        self._weights(variables, version)
 
     def _pushed(self, version: int, unserved: str | None) -> None:
         """A push ended, its engines serving `version`, or none whole for `unserved`: draws go on, or fail."""
@@ -1347,8 +1601,10 @@ def _finished(reason: str | None, matched: str | int | None, tokens: Sequence[in
 def _drawn(prompt: tuple[int, ...], tokens: Sequence[int], probabilities: Sequence[float],
            version: int, sampling: Sampling, budget: int, reason: str | None, matched: str | int | None, *,
            ended: int | None = None, decode: Callable[[Sequence[int]], str] | None = None,
-           routed=None, routing: bool = False, support: tuple[tuple[int, ...], ...] | None = None) -> Draw:
-    """Apply the engine stop or a streamed EOS to the entire action, including its replay data."""
+           routed=None, routing: bool = False, support: tuple[tuple[int, ...], ...] | None = None,
+           loop_passes: int | None = None) -> Draw:
+    """Apply the engine stop or a streamed EOS to the entire action, including its replay data; drawn at a
+    looped model's `loop_passes` where stated."""
     terminated = ended is not None or _finished(reason, matched, tokens, budget, sampling)
     if routing and routed is None:
         raise ValueError("vLLM returned no routed_experts; start it with --enable-return-routed-experts")
@@ -1360,7 +1616,8 @@ def _drawn(prompt: tuple[int, ...], tokens: Sequence[int], probabilities: Sequen
         routed = None if routed is None else routed[:len(prompt) + kept - 1]
         support = None if support is None else support[:kept]
     return Draw(prompt, tuple(tokens), tuple(probabilities), "stop" if terminated else "length", version,
-                routed_experts=routed if routing else None, support=support).checked(sampling)
+                routed_experts=routed if routing else None, support=support,
+                loop_passes=loop_passes).checked(sampling)
 
 
 def _engine_chunks[Chunk](chunks: Iterable[Chunk], failure: type[Exception]) -> Iterator[Chunk]:
@@ -1398,10 +1655,30 @@ class VLLMGenerateServer(_RequestServer):
     Cancelling a draw's future disconnects its request. vLLM then aborts it,
     so a weight push, which waits for the draws in flight, waits for no draw
     its caller gave up.
+
+    `base_url` names one replica, or several: a draw submitted in a session
+    (`session_scope`) goes to the one its name hashes to, whose cache keeps
+    the session's blocks until `close_session`, any other to each in turn.
+    The fleet's control calls (a pass count's switch, sleep, wake, a
+    session's release) reach every replica: `control_engines`, else those the
+    weights push reaches (`SafetensorsReload.engines`, `NCCLPush.engines`),
+    else `base_url`'s. With `loop_passes`, a looped model's draws take their
+    `loop_passes`, its replicas switched to a count between cohorts
+    (`/set_loop_passes`), and each draw's answer must state the count it ran.
+    With `require_version`, each draw's answer must state the one weight
+    version that drew it (`weight_versions`), the one it was sent under;
+    a stated one is checked wherever given. With `colocated_sleep`, its
+    replicas sleep at `sleep_level` once a rollout's draws are admitted
+    (`after_rollout`), freeing their GPUs to the training step beside them,
+    and wake as the next weights are pushed, their weights before the push
+    and their cache after it: for a run that draws nothing between a
+    rollout and the next push.
     """
 
-    def __init__(self, base_url: str, sampling: Sampling, weights: WeightSync, *, version: int = 0,
-                 workers: int = 64, routing: bool = False, timeout: float = 600.0):
+    def __init__(self, base_url: str | Sequence[str], sampling: Sampling, weights: WeightSync, *,
+                 version: int = 0, workers: int = 64, routing: bool = False, timeout: float = 600.0,
+                 require_version: bool = False, loop_passes: bool = False,
+                 control_engines: Sequence[str] = (), colocated_sleep: bool = False, sleep_level: int = 1):
         if sampling.top_k is None:
             raise ValueError("vLLM returns a sampling mask only under a finite top-k")
         unmatched = sampling.active(("repetition_penalty", "presence_penalty", "frequency_penalty",
@@ -1410,10 +1687,116 @@ class VLLMGenerateServer(_RequestServer):
         if unmatched:
             raise ValueError(f"the token route draws under temperature, top-k, top-p and min-p alone; "
                              f"{unmatched} would not shape its draws")
-        super().__init__(sampling, weights, version, workers)
-        self._root = base_url.rstrip("/")
+        if sleep_level not in (1, 2):
+            raise ValueError(f"vLLM sleeps at level 1 or 2, got {sleep_level!r}")
+        roots = tuple(url.rstrip("/") for url in ((base_url,) if isinstance(base_url, str) else base_url))
+        if not roots or not all(roots):
+            raise ValueError(f"base_url names one engine or more, got {base_url!r}")
+        super().__init__(sampling, weights, version, workers, passes=loop_passes)
+        self._roots = roots
+        self._turn = itertools.count()
         self._routing = routing
         self._timeout = timeout
+        self._require_version = require_version
+        control = tuple(control_engines) or (weights.engines if isinstance(weights, _Replicas) else roots)
+        self._control = tuple(root.rstrip("/") for root in control)
+        self._launch_agreed = False
+        if version >= 0:
+            self._launch = functools.partial(_stamp_versions, self._control, version, timeout)
+        self._colocated_sleep, self._sleep_level = colocated_sleep, sleep_level
+        self._sleeping = False
+
+    def launched(self) -> None:
+        """Stamp the launch weights once across all data shares. A load
+        already stamped its own version, so this only runs when a scheduler
+        starts from the very checkpoint its replicas already serve.
+        """
+        def stamped() -> int:
+            # An individual process may already have warmed up its server.
+            # That local draw cannot decide who joins the agreement.
+            if jax.process_index() == 0 and self._launch is not None:
+                self._launch()
+            return self._version
+
+        with self._publishing:
+            if not self._launch_agreed:
+                agreed_same("stamp rollout launch", stamped)
+                self._launch = None
+                self._launch_agreed = True
+
+    def _root(self, session: str | None) -> str:
+        """The replica a draw of `session` is sent to: its name's 4-byte BLAKE2b digest, little-endian, modulo
+        the replicas, every draw of it the same one's, as the earlier server placed a session, so a run's
+        sessions keep their replicas across it; each in turn where it states none."""
+        if session is None:
+            return self._roots[next(self._turn) % len(self._roots)]
+        hashed = hashlib.blake2b(session.encode("utf-8"), digest_size=4).digest()
+        return self._roots[int.from_bytes(hashed, "little") % len(self._roots)]
+
+    def _switch_passes(self, passes: int) -> None:
+        _vllm_set_loop_passes(self._control, passes, self._timeout)
+
+    @property
+    def switches_passes(self) -> bool:
+        """Whether each scheduler cohort sets a single depth across the engines."""
+        return self._passes
+
+    def cohort(self, passes: int, sessions: Callable[[], None]) -> None:
+        """Switch once on behalf of all data shares. Each finishes its earlier
+        sessions, including turns still running tools, before any engine switches.
+        Request workers never enter a process collective.
+        """
+        agreed_same("rollout cohort depth", lambda: (passes, self._cohort))
+        if self._cohort == passes:
+            return
+        agreed("finish previous rollout sessions", sessions)
+        with self._publishing:
+            with self._changed:
+                agreed("drain previous rollout draws", lambda: self.drain(timeout=self._timeout))
+                self._cohort = passes
+                self._switching = True
+            with self._switched(passes):
+                agreed("set rollout cohort depth", lambda: self._switch_passes(passes)
+                       if jax.process_index() == 0 else None)
+
+    def _publish(self, variables: Variables, version: int) -> None:
+        # A draw may proceed only after both the push and the KV cache wakeup.
+        if self._sleeping:
+            agreed("vllm wake weights", lambda: _vllm_wake(self._control, ("weights",), self._timeout)
+                   if jax.process_index() == 0 else None)
+        super()._publish(variables, version)
+        if self._sleeping:
+            agreed("vllm wake cache", lambda: _vllm_wake(self._control, ("kv_cache",), self._timeout)
+                   if jax.process_index() == 0 else None)
+            self._sleeping = False
+
+    def after_rollout(self, sessions: Callable[[], None] | None = None) -> None:
+        if not self._colocated_sleep:
+            return
+        if sessions is not None:
+            agreed("finish rollout sessions before sleep", sessions)
+        with self._publishing, self._changed:
+            if self._sleeping:
+                return
+            agreed("drain rollout draws before sleep", lambda: self.drain(timeout=self._timeout))
+            # No version is available during sleep. The next acquisition must
+            # publish even when its ordinary synchronization interval is longer.
+            self._sleeping = True
+            self._version = -1
+            self._unserved = "the rollout engines are asleep"
+            agreed("vllm sleep", lambda: _vllm_sleep(self._control, self._sleep_level, self._timeout)
+                   if jax.process_index() == 0 else None)
+
+    def close_session(self, session_id: str) -> None:
+        """Let every replica release what it keeps for session `session_id`: its idle blocks and its host
+        cache's."""
+        if not session_id:
+            raise ValueError(f"a session is named by a nonempty string, got {session_id!r}")
+
+        def close(root: str) -> None:
+            _post(root, "/close_session", {"session_id": session_id}, self._timeout, reports=True)
+
+        _refused(-1, self._control, _on_every(self._control, close))
 
     def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:
         sampling = self._sampling
@@ -1421,18 +1804,39 @@ class VLLMGenerateServer(_RequestServer):
                                        "top_k": sampling.top_k, "min_p": sampling.min_p,
                                        "max_tokens": budget, "seed": seed, "logprobs": 0,
                                        **_engine_stops(sampling, "vllm")}
-        response = _post(self._root, "/inference/v1/generate",
+        response = _post(self._root(request.session), "/inference/v1/generate",
                          {"token_ids": list(prompt), "sampling_params": parameters}, self._timeout,
-                         request=request)
+                         request=request,
+                         headers=None if request.session is None else {"X-Session-Id": request.session})
         (choice,) = response.json()["choices"]
-        tokens = tuple(choice["token_ids"])
-        probabilities = tuple(float(entry["logprob"]) for entry in choice["logprobs"]["content"])
+        tokens = tuple(int(token) for token in choice["token_ids"])
+        probabilities = _sampled_log_probs(tokens, choice["logprobs"]["content"])
+        drawn_by = _authoritative_version(choice.get("weight_versions"), len(tokens), version,
+                                          required=self._require_version)
+        passes = _authoritative_passes(choice, request.passes)
         # vLLM defines sampling_mask in entrypoints/scale_out/token_in_token_out (at 1c0eee9).
         mask = choice.get("sampling_mask")
         if mask is None:
             raise ValueError("vLLM returned no sampling_mask; start it with --return-sampling-mask")
         routed = choice.get("routed_experts")
-        return _drawn(prompt, tokens, probabilities, version, sampling, budget,
+        return _drawn(prompt, tokens, probabilities, drawn_by, sampling, budget,
                       choice["finish_reason"], matched_stop(choice),
                       routed=None if routed is None else decode_routed_experts(routed), routing=self._routing,
-                      support=tuple(tuple(kept) for kept in mask))
+                      support=tuple(tuple(kept) for kept in mask), loop_passes=passes)
+
+
+def _sampled_log_probs(tokens: tuple[int, ...], entries: Sequence[Mapping]) -> tuple[float, ...]:
+    """Each drawn id's log-probability as vLLM's token route reports it, one entry an id: refused where the
+    entries are another count, one names another id than the one drawn, or holds none, a non-finite one or
+    vLLM's stand-in for one it lost (-9999), which no likelihood the sampler drew from is."""
+    if len(entries) != len(tokens):
+        raise ValueError(f"vLLM returned {len(entries)} log-probabilities for {len(tokens)} drawn ids")
+    found = []
+    for place, (token, entry) in enumerate(zip(tokens, entries, strict=True)):
+        named, value = entry.get("token_id"), entry.get("logprob")
+        if named is not None and int(named) != token:
+            raise ValueError(f"vLLM's log-probability {place} is of id {named!r}, the draw's id {token}")
+        if value is None or not math.isfinite(float(value)) or float(value) <= -9999.0:
+            raise ValueError(f"vLLM returned log-probability {value!r} for drawn id {place}")
+        found.append(float(value))
+    return tuple(found)

@@ -334,6 +334,30 @@ def test_a_ppo_rollout_scores_its_actor_and_pays_its_kl_in_reward():
     assert not np.array_equal(np.asarray(paid[RETURNS_KEY]), np.asarray(unpaid[RETURNS_KEY]))
 
 
+def test_ppo_samples_its_actor_at_the_pass_count_the_step_scores():
+    """A PPO cohort at one pass draws and packs the count its looped actor will replay."""
+    from episode_support import VOCAB as vocabulary, TokenFeatures
+    from test_text_rollout_contract import answered
+
+    from dew.objectives.rl import PPORollout, ValueHead
+    from dew.objectives.rl.episodes import EpisodeCollector
+    from dew.training.rollout import passes_drawn
+
+    model = CausalTransformer(vocab_size=vocabulary, **TINY_DECODER, dtype="float32",
+                              loop=Loop(3, step_norm=False))
+    objective = PPOObjective(model, 7, critic=ValueHead(TokenFeatures()))
+    state = trainer_of(objective).initial_state()
+    sampling = Sampling(temperature=1., eos_token_ids=tuple(range(vocabulary)))
+    episodes = EpisodeCollector(objective.policy(state.variables), answered, lambda episode: 1.,
+                                4, 4, 1, sampling=sampling)
+    rollout = PPORollout(objective, episodes, groups=2)
+    passes_drawn(rollout, lambda _: 1)
+    batch = rollout(state, {"task_id": np.array([31], np.int32)}, jax.random.key(5), objective=objective)
+    np.testing.assert_array_equal(batch[LOOP_PASSES], np.ones(2, np.int32))
+    expected = scored_as(objective.actor, state, batch, subtree="policy")
+    assert_rows_near(np.asarray(batch[OLD_LOG_PROBS_KEY]), expected, "one-pass PPO", scaled=1e-5)
+
+
 def test_a_ppo_rollout_splits_its_rows_and_its_loss_states_its_actors_pooled_statistics():
     """A PPO rollout splits its rows as the scheduler packing them does (`PPORollout.splits_rows`), so its
     trainer may read a step in microbatches, and its objective's loss states its actor's pooled statistics as
@@ -469,6 +493,29 @@ def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_poli
     assert records.shape[1:] == (len(physical), 2)
     seen = {record.tobytes() for record in records}
     assert seen == {np.asarray(each, records.dtype).tobytes() for each in (stack[0, physical], fresh[0])}
+
+    # A two-pass draw from an engine whose six-pass allocation has
+    # fourteen slots. Inactive slots must not supply expert decisions.
+    wide = np.zeros((forwarded, 14, 2), np.int32)
+    wide[:, :4] = stack
+    wide[:, 4:6] = 3
+    scheduler = RolloutScheduler(Synchronous(Routed(wide, wide)), groups=2, scorer=objective)
+    scheduler.draws_passes(lambda _: 2)
+    packed = scheduler(state, {"task_id": np.asarray([31], np.int32)}, jax.random.key(9), objective=objective)
+    records = np.asarray(packed[ROUTED_EXPERTS_KEY])[np.asarray(packed[ROUTED_KEY]) != 0]
+    expected = np.concatenate((wide[0, :6], stack[0, 1:3]))
+    np.testing.assert_array_equal(records, np.broadcast_to(expected, records.shape))
+
+    # An exit coda that the short phase drops still occupies capacity
+    # in the serving model's record.
+    from dew.objectives.rl.sessions import per_entry_routing
+
+    full = decoder.clone(loop=Loop(4, layers=(1, 3), exits=(2,), step_norm=False))
+    short = full.with_passes(2)
+    call = Call((1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0, routed_experts=wide[:, :13])
+    session = Session("31", "31", 0, 0, (call,), Status.COMPLETED, 1.0)
+    replayed = per_entry_routing(session, short, None, capacity=full)
+    np.testing.assert_array_equal(replayed.calls[0].routed_experts, wide[:, :6])
 
 
 COUNT_HIGH = 11
@@ -695,7 +742,11 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     centered, distilled = ({**batch, OLD_LOG_PROBS_KEY: old, BEHAVIOR_LOG_PROBS_KEY: old} for batch, old in (
         (drawn(0), np.zeros((3, 12), np.float32)) for drawn in (_centered_batch, _distilled_batch)))
     teacher = distilled[TEACHER_LOG_PROBS_KEY]
+    scheduled = GRPOObjective(TinyHead(vocab_size=16), 11, oprd_lambda=0.5, oprd_decay_steps=4, oprd_top_k=4)
+    columns = (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)
+    missing = {name: value for name, value in distilled.items() if name not in columns}
     for objective, batch in (
+            (scheduled, missing),
             (centering, {key: value for key, value in centered.items() if key != HEAD_IDS_KEY}),
             (distilling, {key: value for key, value in distilled.items() if key != DISTILLED_SUPPORT_KEY}),
             (distilling, {**distilled, TEACHER_LOG_PROBS_KEY: teacher[..., :1]})):
@@ -708,6 +759,32 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     ended, alone = (grpo_loss(objective, params, None, distilled, updates=4)
                     for objective in (distilling, plain))
     assert float(ended) == float(alone) != float(grpo_loss(distilling, params, None, distilled))
+    from dew.objectives.rl.scheduler import reads_reference
+
+    expired = {**missing, **{key: distilled[key][..., :0] for key in columns}}
+    assert reads_reference(scheduled, 3) and not reads_reference(scheduled, 4)
+    with pytest.raises(ValueError):
+        grpo_loss(scheduled, params, None, expired, updates=3)
+    trainer = trainer_of(scheduled)
+    state = trainer.initial_state()
+    with pytest.raises(ValueError):
+        trainer.compile(state, expired)
+    assert float(grpo_loss(scheduled, params, None, expired, updates=4)) == float(alone)
+    from jax.experimental import checkify
+
+    checked = jax.jit(checkify.checkify(lambda at: grpo_loss(scheduled, params, None, expired, updates=at)))
+    for at in (3, 4):
+        error, _ = checked(jnp.asarray(at))
+        assert (error.get() is None) == (at == 4)
+
+    # The source columns are valid. Only the compiled transform removes
+    # them, after host admission, on each part of a split step.
+    _, state, step = stepping(distilled, change="teacher removed", objective=scheduled, split=3)
+    for at in (0, 4):
+        state = dataclasses.replace(state, updates=jnp.asarray(at, state.updates.dtype))
+        state, _, _, _, accepted, committed = step(state, distilled)
+        assert bool(committed.admitted) == bool(accepted) == (at == 4)
+        assert int(state.updates) == at + int(at == 4)
 
 
 # --- a head's selected columns, its table split over devices --------------------
@@ -1126,6 +1203,8 @@ def flagged(batch):
 
 CHANGES = {
     "heads assembled": assembled,
+    "teacher removed": lambda batch: {**batch, **{key: batch[key][..., :0]
+                                                 for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)}},
     "an id past the head": lambda batch: {**batch, HEAD_IDS_KEY: batch[HEAD_IDS_KEY].at[..., 0].set(16)},
     "a probability of nan": lambda batch: {
         **batch, HEAD_LOG_PROBS_KEY: batch[HEAD_LOG_PROBS_KEY].at[..., 0].set(jnp.nan)},

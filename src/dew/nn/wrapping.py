@@ -129,10 +129,10 @@ class DecoderHooks(nn.Module):
         return block_chunks_of(self._hooked)
 
     @nn.nowrap
-    def routing_entries(self) -> tuple[int, ...] | None:
+    def routing_entries(self, steps: int | None = None) -> tuple[int, ...] | None:
         """The stack layer each entry of its decoder's routing record runs (`RoutingEntries`), whose records a
         rollout of the wrapper replays; None where its decoder states none."""
-        return self._hooked.routing_entries() if isinstance(self._hooked, RoutingEntries) else None
+        return self._hooked.routing_entries(steps) if isinstance(self._hooked, RoutingEntries) else None
 
 
 class DecoderWrapper(DecoderHooks):

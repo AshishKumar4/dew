@@ -18,10 +18,39 @@ def padded(args) -> dict:
     import jax
 
     del args
-    found = {"across": _across()}
+    found = {"across": _across(), "fit": _handoff()}
     if not jax.process_index():
         found["within"] = _within()
     return found
+
+
+def _target():
+    import jax
+
+    return [device for rank in range(jax.process_count())
+            for device in [d for d in jax.devices() if d.process_index == rank][:4]]
+
+
+def _handoff() -> bool:
+    """Both ranks give a full optimizer state and typed PRNG key to a smaller mesh."""
+    import jax
+    import optax
+    from affine_run import Counting, Regression
+
+    from dew.data.dataset import Loader
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    def run(devices):
+        return Trainer(Regression(), optax.adamw(0.01), key=4,
+                       mesh=MeshSpec(fsdp=len(devices)).build(devices),
+                       advanced=TrainerAdvanced(layout=Layout(tolerance=1.0)))
+
+    state = run(jax.devices()).place()[0]
+    target = _target()
+    data = Loader(train=lambda part: Counting(len(target) // part.count), val=None, records=None,
+                  batch=len(target))
+    updated = run(target).fit(data, state=state, steps=1)
+    return int(updated.step) == 1 and all(x.devices() == set(target) for x in jax.tree.leaves(updated))
 
 
 def _across() -> bool:
@@ -37,7 +66,7 @@ def _across() -> bool:
     source = jax.make_array_from_callback(
         rows.shape, NamedSharding(Mesh(np.array(firsts), ("x",)), P("x"), memory_kind="pinned_host"),
         lambda index: rows[index])
-    every = NamedSharding(Mesh(np.array(jax.devices()), ("x",)), P("x"), memory_kind="pinned_host")
+    every = NamedSharding(Mesh(np.array(_target()), ("x",)), P("x"), memory_kind="pinned_host")
     return _padded(source, (168, 4), every, rows)
 
 
@@ -50,8 +79,7 @@ def _within() -> bool:
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
     rows = np.arange(168 * 4, dtype=np.float32).reshape(168, 4)
-    mesh = Mesh(np.array(sorted(jax.devices(), key=lambda device: (device.process_index, device.id)))
-                .reshape(2, -1), ("process", "x"))
+    mesh = Mesh(np.array(_target()).reshape(2, -1), ("process", "x"))
     source = jax.make_array_from_callback(rows.shape, NamedSharding(mesh, P("x", "process"),
                                                                     memory_kind="pinned_host"),
                                           lambda index: rows[index])

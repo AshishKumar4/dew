@@ -152,6 +152,7 @@ from dew.checkpoints._state_trees import (
     _named,
     _plane_templates,
     _profile_deltas,
+    _profile_location,
     _profile_metadata,
     _profiles_at,
     _refuse_reshaped,
@@ -1580,8 +1581,12 @@ class Checkpoints:
                                if (name != 'params' or (frozen_ema and path[-1] == 'ema'))
                                and jax.tree.leaves(value)}
                 for path, collections in trees.items()}
-        digests = {tree: {name: _planes.frozen_store_key(_digest(value, rows), value, self.codec)
-                          for name, value in values.items()} for tree, values in held.items()}
+        digests = {}
+        for path in trees:
+            tree = _named(path)
+            digests[tree] = {
+                name: _planes.frozen_store_key(_digest(value, rows.under((*path, name))), value, self.codec)
+                for name, value in held[tree].items()}
         root = epath.Path(self.directory) / FROZEN_STORE
         recorded = {digest for values in digests.values() for digest in values.values()}
         if jax.process_index() == 0 and root.exists():
@@ -1628,8 +1633,9 @@ class Checkpoints:
                 collections = {}
             if isinstance(collections, Mapping):
                 wanted = names if templates is None else {name: names[name] for name in templates}
-                restored = _with(restored, path, {**collections, **self._frozen_values(wanted, templates,
-                                                                                       on_host=on_host)})
+                with HeldRows.read().under(path).reading():
+                    values = self._frozen_values(wanted, templates, on_host=on_host)
+                restored = _with(restored, path, {**collections, **values})
         return restored
 
     def _frozen_values(self, digests: Mapping[str, str], templates: Mapping | None, *,
@@ -1673,7 +1679,8 @@ class Checkpoints:
                     _refuse_lacking(_paths(template) - _paths(kept), f"{path} ({name})")
                     stored, template = narrowed(stored, template), kept
                 if template is not None:
-                    _refuse_reshaped(template, stored, f"{path} ({name})")
+                    with HeldRows.read().under((name,)).reading():
+                        _refuse_reshaped(template, stored, f"{path} ({name})")
                     # Read into the template's containers: a sown collection's tuples (Flax's `sow`), which
                     # the metadata lists.
                     stored = ocp.tree.from_flat_dict(ocp.tree.to_flat_dict(stored), target=template)
@@ -1683,7 +1690,9 @@ class Checkpoints:
                 tree = checkpointer.restore(path, args=ocp.args.PyTreeRestore(
                     item=stored, restore_args=restore_args, partial_restore=not whole))
                 if whole:
-                    found = _digest(tree, HeldRows.read())
+                    tables = HeldRows.read().under((name,))
+                    found = _digest(tree, tables.source if (template is None or on_host)
+                                    and tables.source is not None else tables)
                     if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")
@@ -1732,7 +1741,11 @@ class Checkpoints:
             held = facts.trees[PROFILES]
             restored = self._restored(step, None, {PROFILES: jax.tree.map(lambda _: host, held)}, local=False,
                                       partial=False, by_payload=True)
-            return _decode_profile_averages_host(restored[PROFILES]['averages'], facts.custom_metadata)
+            custom = facts.custom_metadata or {}
+            decoded = _decode_profile_averages_host(restored[PROFILES]['averages'], custom)
+            rows = HeldRows.recorded(custom.get("held"))
+            path, _ = _profile_location(custom)
+            return rows.under(path or ("opt_state",)).trimmed(decoded)
         raise ValueError(f"the checkpoint at step {step} holds its post-hoc EMA profiles in its optimizer's "
                          "state, one item, as an earlier Dew wrote it: read them with the Dew that wrote it")
 
@@ -2191,7 +2204,7 @@ class Checkpoints:
         legacy = Migration({}, {}, {})
         # Each host table compared, read and digested at its own rows, which the step records (row 19475).
         recorded = HeldRows.recorded((snapshot.custom_metadata or {}).get('held'))
-        with HeldRows.read().merged(recorded).reading():
+        with HeldRows.read().reading(recorded):
             if template is None:
                 restored = self._host_restored(step, snapshot, metadata, local=from_local)
             else:
@@ -2220,8 +2233,8 @@ class Checkpoints:
         state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
         p_path, p_node, p_deltas = _profile_deltas(snapshot)
         encoding = _delta_encoding(snapshot)
-        legacy = migration(state_tree, _logical_averages(checked_meta, deltas, p_path, p_deltas, p_node),
-                           (self.directory, frozen))
+        logical = _logical_averages(checked_meta, deltas, p_path, p_deltas, p_node)
+        legacy = migration(state_tree, logical, (self.directory, frozen))
         state_tree = asked_fields(state_tree, legacy,
                                   metadata if from_local and jax.process_count() > 1 else None)
         held = _held_apart(state_tree, frozen)
@@ -2237,9 +2250,11 @@ class Checkpoints:
         placement = (snapshot.custom_metadata or {}).get("placement", {})
         if from_local:
             self._check_placement(step, state_tree, snapshot, recovery)
+        # The extra leading axis of a byte-plane stack belongs to the encoding.
+        # Compare model rows before replacing the requests with their storage form.
+        _refuse_reshaped(state_tree, logical, where)
         state_tree, targets, p_plan = _plane_templates(
             state_tree, deltas, p_path, p_deltas, p_node)
-        _refuse_reshaped(state_tree, metadata, where)
         positioned = 'position' in stored and not mapping and share is not None
         if recovery is not None and recovery.lost:
             written = _written(state_tree, placement)
@@ -2305,7 +2320,7 @@ class Checkpoints:
             else:
                 sharding = getattr(target, "sharding", None)
                 unread[keys] = jax.ShapeDtypeStruct(
-                    deltas[keys].shape, deltas[keys].dtype,
+                    target.shape, deltas[keys].dtype,
                     sharding=None if sharding is None else sharding.with_memory_kind("device"))
         if unread:
             recovery = self._recovering(step) if local else None
@@ -2314,9 +2329,9 @@ class Checkpoints:
             else:
                 weights = _with({}, weights_path, jax.tree_util.tree_map_with_path(
                     lambda keys, _: unread.get(keys, ocp.PLACEHOLDER), _at(dict(metadata), weights_path)))
-                read = self._restored(step, weights, jax.tree.map(
-                    lambda leaf: ocp.ArrayRestoreArgs(sharding=getattr(leaf, "sharding", None)), weights),
-                    local=local)
+                args = jax.tree.map(lambda leaf: ocp.ArrayRestoreArgs() if leaf is ocp.PLACEHOLDER
+                                    else _read(leaf, leaf.dtype), weights)
+                read = self._restored(step, weights, args, local=local)
                 loaded = _by_path(_at(read, weights_path))
                 values = [loaded[key] for key in unread]
             # A cast or host copy cannot undo the XOR. Recover the original words too.

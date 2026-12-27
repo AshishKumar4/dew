@@ -427,21 +427,10 @@ def read_observations(sown: Variables, opened: Sequence[str]
 
 @struct.dataclass
 class Step:
-    """What the trainer tells an objective about the current step.
-
-    `step` is the count of accepted microbatches over the microbatches each
-    step's batch is read in (`Trainer.compile`), which is what an objective's
-    own schedules index by, however the trainer splits its batches. `key` is
-    new for every attempt at a microbatch, and a replayed microbatch gets the
-    key of the attempt that first read it, so it draws the same randomness:
-    the key a model's own streams (dropout) take.
-
-    An example's draws are its own (`sample`): each row of the batch is an
-    example of the update (`example_index`), and its draws fold from the
-    update's key (`example_key`) and its place, so a step reads the same
-    noise, times and masks for an example however the batch is split, pooled,
-    sharded or resumed. A step built outside a run, with neither, reads its
-    rows as the examples 0, 1, ... under `key`.
+    """The trainer's clocks and keys. Schedules count accepted steps independent of a
+    batch's split. Each microbatch attempt gets a fresh key and keeps it on replay.
+    `sample` folds the example's index into the update's key, so its draws survive
+    splitting, pooling, sharding and resume. Outside a run rows use their indices under `key`.
     """
     step: jax.Array
     key: jax.Array
@@ -494,6 +483,8 @@ class Step:
     (`dew.nn.dense.NVFP4_HISTORY`, row 12721): the objective opens the `NVFP4_AMAX` collection in the model
     calls it trains through and returns what they recorded (`Aux.amax`), which the trainer rolls into the
     histories once per committed update. Static, as `qk_stats` is."""
+    _admitted: bool = struct.field(pytree_node=False, default=False)
+    """The trainer applies the update-dependent verdict outside the differentiated loss."""
 
     def sown(self, *collections: str) -> list[str]:
         """The collections a model call the objective trains through opens: `collections`, the ones its
@@ -1032,7 +1023,9 @@ class Objective(ABC, Generic[Loss, Effects]):
     any the data would give, or declares none."""
 
     ema: EMASpec | None = None
+    _phase_source: tuple[weakref.ReferenceType[Self], weakref.ReferenceType[Self]] | None = None
     untraced: ClassVar[Mapping[str, str]] = {
+        "_phase_source": "only the rollout checks who made a fixed-depth phase's policy",
         "parameter_axes": "a function of the modules its programs run (`program_key`), which the key holds",
         "_drawn_axes": "its draw's boxes, a memo `init` writes: a function of the modules the key holds",
         "_drawn_dispatches": "its draw's expert banks' dispatches, a memo beside `_drawn_axes`, as it is",
@@ -1775,7 +1768,7 @@ class Objective(ABC, Generic[Loss, Effects]):
             # The trainer's column of the examples' places is the step's (`Step.example_index`).
             batch = {name: value for name, value in batch.items() if name != EXAMPLE_ROWS}
         witness = Witness() if step.record and not validation else None
-        step = step if witness is None else replace(step, witness=witness)
+        step = replace(step, witness=witness if witness is not None else step.witness, _admitted=True)
         if not (self.passes_progress or validation):
             self._refuse_unpassed_progress()
         if validation:
@@ -1999,14 +1992,8 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
                            evaluate: bool) -> tuple[Loss | None, Artifacts | None]:
-        """One validation batch's loss statistics where `loss`, and what
-        `evaluate` returns where `evaluate`.
-
-        `variables` are the weights `evaluate` takes; the loss reads their
-        `evaluation_variables`. Where both are asked for and the objective
-        scores them together (`joint_scores`), the batch is scored once.
-        `step` is the evaluation's, no training step (`Step.training`).
-        """
+        """Validation scores a batch once for both results where `joint_scores` is available.
+        Evaluation reads the supplied variables. Loss reads their `evaluation_variables`."""
         weights = self.evaluation_variables(variables, step)
         if loss and evaluate and (joint := self.joint_scores) is not None:
             report = self.program('report', joint)
@@ -2058,6 +2045,10 @@ class Objective(ABC, Generic[Loss, Effects]):
         """Refuse a host batch failing token bounds or objective-specific invariants."""
         if self.inputs is not None:
             self.inputs.bounded(batch)
+
+    def admit_at(self, batch: Batch, updates: jax.Array, prior: jax.Array | None = None) -> jax.Array | None:
+        """Combine the post-transform verdict with any constraint on the committed clock."""
+        return prior
 
     def admit_shapes(self, batch: Batch) -> None:
         """Refuse post-`DeviceStep` abstract shapes (`check_inputs`, row 18751)."""

@@ -21,6 +21,7 @@ from collections.abc import Callable, Sequence
 import jax
 import optax
 
+from dew.distributed.held_rows import HeldRows
 from dew.nn.host_memory import global_norm, held, looked_up, lying, on_host
 from dew.optim import _widened
 
@@ -32,7 +33,7 @@ arguments (`dew.training.transaction.optimizer_update`), to its updates and new 
 def hosted(params) -> tuple[bool, ...]:
     """Whether each leaf of `params` is a trained table in host memory: one its layers read by its rows
     (`looked_up`), lying on the host."""
-    return tuple(looked_up(path) and on_host(leaf)
+    return tuple(on_host(leaf) and looked_up(path, leaf.ndim)
                  for path, leaf in jax.tree_util.tree_flatten_with_path(params)[0])
 
 
@@ -49,6 +50,21 @@ def positions(tree, params) -> list[int | None]:
         else:
             found.append(None)
     return found
+
+
+def logical(update: Update, tables: HeldRows) -> Update:
+    """Run the solver at the shapes it initialized. Padding must not change a reduction's
+    denominator, a factorization threshold or the axes selected by a factored optimizer.
+    The host-side commit puts the zeros back where the sharded state stores them."""
+    params = tables.under(("params",))
+    moments = tables.under(("opt_state",))
+
+    def apply(gradient, state, weights, extras):
+        updates, after = update(params.trimmed(gradient), moments.trimmed(state),
+                                params.trimmed(weights), extras)
+        return params.padded(updates), moments.padded(after)
+
+    return apply
 
 
 def split(update: Update, gradient, state, params, extras: tuple, *, widening: bool) -> tuple:

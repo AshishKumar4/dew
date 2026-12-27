@@ -1008,7 +1008,15 @@ def source_layout(model: nn.Module) -> SourceLayout | Unwritable:
     # A differential extension is folded into each layer's output projection and an adapter's factors
     # merged into their kernels as it is written (`Pretrained.export`): the layout is the decoder's they
     # extend.
+    from dew.interop import loop_release
+
     base = decoder.with_dex(None)
+    # The family describes the block being repeated. The residual-read
+    # schedule and its weights have their own section in the release.
+    if loop_release.held_loop(base):
+        if lost := loop_release.unstated(base):
+            return Unwritable(f"the residual-read checkpoint extension cannot store {', '.join(lost)}")
+        base = base.clone(loop=None)
     held = _decoder_layout(base)
     if isinstance(held, Unwritable):
         return held
@@ -1020,7 +1028,8 @@ def source_layout(model: nn.Module) -> SourceLayout | Unwritable:
 
         return PretrainedDecoder.from_model(decoder, variables).bound(model, variables).export()
 
-    return SourceLayout(held, {}, tensors, hf_decoders.release_code(base))
+    config = loop_release.released_config(held, decoder)
+    return SourceLayout(config, {}, tensors, hf_decoders.release_code(base))
 
 
 def _wrapper_layout(model: nn.Module, error: ValueError) -> SourceLayout | Unwritable:

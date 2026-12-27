@@ -17,7 +17,7 @@ from dew.checkpoints._state_trees import (
     parameter_storage,
     stored_shapes,
 )
-from dew.distributed.held_rows import HeldRows
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -53,7 +53,7 @@ def host_variables(checkpoints: Checkpoints, step: int, template: Mapping[str, V
     asked = stored_shapes(files)
     # Each host table read as the step holds it, digested and handed back at its own rows (row 19475).
     tables = HeldRows.recorded((snapshot.custom_metadata or {}).get('held'))
-    with tables.reading():
+    with NO_TABLES.reading(tables):
         restored = (checkpoints._host_restored(step, snapshot, metadata, local=False, asked=asked)
                     if jax.tree.leaves(asked) else {})
         # Each tree the template asks, one whose every leaf the store holds or `unread` names among them.
