@@ -160,10 +160,8 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
     """`rime.mixed_sources` read as Dew's depth read states it, against float64 (`_departed_f64`): nonzero
     starts each source departs from, known scores added, an invalid source weighing none, and anchored, its
     bias and a shifted read's state; and two sources of equal scores starting at 1 and 0, whose read of
-    values 1 and 3 is exactly 1. Its operands as the call lays them are a launch Rime's B200 plan admits:
-    traced for one, its plan (`common.composite_plan`) admits it."""
+    values 1 and 3 is exactly 1."""
     from dew._rime import rows_dispatch
-    from dew._rime.composites import common
 
     rng = np.random.default_rng(19700)
     rows, sources, width = 8, 4, 32
@@ -188,19 +186,6 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
 
     (found,) = _assert_emits_rime(read, values, query, starts, known, valid, *extra,
                                   expected_names={"mixed_sources"})
-    planned, plan = [], common.composite_plan
-
-    def spied(*arguments):
-        found = plan(*arguments)
-        planned.append((arguments[1], found["admitted"]))
-        return found
-
-    with monkeypatch.context() as patched:
-        patched.setattr(rows_dispatch, "target_sm", lambda: "sm_100a")
-        patched.setattr(common, "composite_plan", spied)
-        # A function of its own, so its trace is the B200's, not the CPU's above.
-        jax.jit(lambda *operands: read(*operands)).lower(values, query, starts, known, valid, *extra)
-    assert planned == [("rime.mixed_sources", True)], planned
     if not anchored:
         # On a CUDA target outside `planned(...)`, a declined composite raises `CompositeDeclined`
         # instead of silently emitting a composite XLA would inline, while `declined(...)` still

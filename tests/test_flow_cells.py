@@ -83,6 +83,39 @@ def test_a_gpu_part_runs_its_own_generations_cells_alone(tmp_path, monkeypatch):
         gpu_flow.NAMED.reset(named)
 
 
+def test_the_library_attention_parts_run_packed_and_wide_heads_on_hopper(monkeypatch):
+    """Exercise the actual covering and partitioning, including a skip beside passing cells."""
+    import dataclasses
+
+    import generation_support
+    import test_gpu_attention as attention
+    import test_kernels as kernels
+
+    packed = kernels.cudnn_runs_a_calls_packed_documents_on_par
+    wide = kernels.fused_kernels_are_as_exact_as_the_xla_kernel_from_float64
+    seen = set()
+
+    def exercise(cell):
+        axes = cell.native
+        seen.add((axes["check"], axes.get("implementation"), axes.get("width") or axes.get("head_dim")))
+
+    monkeypatch.setattr(generation_support, "here", lambda: "sm90")
+    cells = attention._fused_cells()
+    parts = [gpu_flow.parted(cells, part, attention.FUSED_PARTS)
+             for part in range(attention.FUSED_PARTS)]
+    runs = [dataclasses.replace(cell, run=lambda cell=cell: exercise(cell))
+            for part in parts for cell in part if cell.generation is not None]
+    assert runs
+    run_cells(runs)
+    assert {(packed.__name__, None, repr(width)) for width in (64, 256)} <= seen
+    assert {(wide.__name__, repr(arm), repr(256)) for arm in ("flash", "cudnn")} <= seen
+    # A required cell skipped at runtime must not borrow a sibling's success.
+    missing = next(cell for cell in runs if cell.native["check"] == packed.__name__)
+    with pytest.raises(gpu_flow.CellsFailed) as failed:
+        run_cells([dataclasses.replace(cell, run=pytest.skip) if cell is missing else cell for cell in runs])
+    assert failed.value.labels == [missing.label]
+
+
 def test_a_classs_covering_holds_every_native_value_and_pair_and_every_named_fault():
     """A class's covering (`gpu_flow.covering`) keeps each cell named for a GPU-only fault, and of the rest
     the fewest whose native axes hold every value and every pair of values the class's cells hold, each

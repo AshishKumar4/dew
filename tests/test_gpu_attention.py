@@ -119,7 +119,8 @@ KERNEL_CELLS = (
     kernels.single_query_cudnn_decode_matches_float64_attention_and_gradients,
     kernels.a_kernels_requirements_are_what_the_kernel_takes_on_this_gpu,
 )
-LIBRARY_AXES = ("implementation", "kernel", "causal", "sunk", "window", "sinks", "as_mask", "call", "case")
+LIBRARY_AXES = ("implementation", "kernel", "width", "head_dim", "causal", "sunk", "window", "sinks",
+                "as_mask", "call", "case")
 
 
 def library_cells(check, **fixtures) -> list[Cell]:
