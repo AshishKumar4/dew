@@ -13,7 +13,7 @@ from jax import lax
 from jax.typing import DTypeLike
 
 from .common import (
-    DEFAULT_SCAN_THREADS,
+    SCHEMA,
     AttrInput,
     CompositeOut,
     _dtype_from_tag,
@@ -1095,7 +1095,8 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
                                 uses_pdl: bool, threads_per_block: int, input_scale: float = 1.0,
                                 has_addend: bool = False, has_zero_mask: bool = False) -> CompositeOut:
     del uses_pdl
-    tile = (threads_per_block if threads_per_block > 0 else DEFAULT_SCAN_THREADS) * 4
+    # Rime's tile at the threads it launches (its default where none is stated) and each one's items.
+    tile = (threads_per_block or SCHEMA["scan_default_threads"]) * SCHEMA["scan_items_per_thread"]
     is_affine = op == "affine"
     if is_affine:
         a, b = operands[0].astype(jnp.float32), operands[1].astype(jnp.float32)
@@ -1182,7 +1183,7 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
 def chunked_prefix_scan(first: jax.Array, *rest: jax.Array, op: str = "add",
                         exclusive: bool = False, reverse: bool = False,
                         emit_chunk_totals: bool = False, has_carry_in: bool = False,
-                        uses_pdl: bool = False, threads_per_block: int = DEFAULT_SCAN_THREADS,
+                        uses_pdl: bool = False, threads_per_block: int = 0,
                         input_scale: float = 1.0, addend: jax.Array | None = None,
                         zero_mask: jax.Array | None = None) -> CompositeOut:
     """Scan axis 1 of [rows, tokens] or [rows, tokens, channels] in independent tiles.
