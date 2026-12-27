@@ -90,6 +90,8 @@ def fetched(tree):
     run issues. A leaf already in device memory is not moved, so a bank the layout left resident reads
     the same way and gives the same values.
     """
+    if not on_host(tree):
+        return tree
     return jax.tree.map(lambda leaf: jax.device_put(leaf, jax.memory.Space.Device), tree)
 
 
@@ -138,8 +140,7 @@ def decoded_whole(table: CodedRows) -> jax.Array:
     """A table held as its rows' codes (`formats.CodedRows`) decoded whole in float32 on the device, as a
     product over every row reads it (a tied head's, a soft lookup's): its codes and scales brought from host
     memory where they lie there (`fetched`). A reader of some rows decodes those alone (`rows_at`)."""
-    return CodedRows(*(fetched(part) if on_host(part) else part for part in (table.codes, table.scales))
-                     ).decoded()
+    return fetched(table).decoded()
 
 
 def row_indices(ids: jax.Array, rows: int) -> jax.Array:
