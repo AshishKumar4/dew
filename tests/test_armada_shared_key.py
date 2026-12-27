@@ -134,6 +134,11 @@ def test_a_cuda_lock_rekeys_a_gpu_lanes_files_and_no_cpu_tasks(ci, tmp_path, mon
         monkeypatch.setenv("NVGPU_LEAN_GPU", emulated)
         keys.add(ci.lane_inputs("3.12"))
     assert len(keys) == 3
+    # A process that ignores a failed device context cannot vouch for a checked run.
+    monkeypatch.setenv("NVGPU_LEAN_EXIT_STATUS", "0")
+    unchecked = ci.lane_inputs("3.12")
+    monkeypatch.setenv("NVGPU_LEAN_EXIT_STATUS", "70")
+    assert ci.lane_inputs("3.12") != unchecked and ci.shared("3.12") == cpu
 
 
 def test_a_pin_rekeys_the_rows_that_imported_its_distribution_and_a_shared_pin_runs_cold(ci, tmp_path):

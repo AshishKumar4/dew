@@ -386,13 +386,15 @@ def lane_inputs(python: str) -> str:
     (`tier_wire.GPU_TIER`, its caller's), that its files run their gpu-marked tests alone, those that need its
     GPU where it names one (`TIER_GPU`), so a submitted job's run of every test it names is never a tier's row
     of the same file, nor a tier's a job's; and on emulated GPUs (NVGPU_LEAN_GPU, which
-    tools/nvgpu_lean_run.sh sets), which they are and how many, and the emulator (`EMULATOR`)."""
+    tools/nvgpu_lean_run.sh sets), which they are and how many, how a failed context exits,
+    and the emulator (`EMULATOR`)."""
     locks = tuple(map(str, Path("locks").glob("*.txt")))
     own = "".join(code_of(name).hex() for name in GPU_LANE)
     if os.environ.get(tier_wire().GPU_TIER) == "1":
         own += f"\0gpu-marked {os.environ.get(TIER_GPU, '')}"
     if emulated := os.environ.get("NVGPU_LEAN_GPU"):
-        own += emulated + "".join(hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in EMULATOR)
+        own += emulated + "\0" + os.environ.get("NVGPU_LEAN_EXIT_STATUS", "")
+        own += "".join(hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in EMULATOR)
     common = shared(python, locks)
     lane = hashlib.sha256((common + own).encode()).hexdigest()
     run_keys.SHARED_PARTS[lane] = {**run_keys.SHARED_PARTS[common],

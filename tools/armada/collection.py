@@ -111,7 +111,7 @@ def selected(python: str, marks: str, files: Sequence[str], within: float | None
     selection, done = collected(python, files, within, marks=marks or None, tolerant=tolerant,
                                 tier_gpu=tier_gpu, network=network)
     if isinstance(selection, Selection):
-        if not selection.errors and done.returncode in (0, 5):
+        if not selection.errors and ci.grading.clean_exit(done.returncode, selected=bool(selection.nodes)):
             return selection
         if (tolerant and done.returncode == 1 and selection.errors
                 and set(selection.errors).issubset(files)):
