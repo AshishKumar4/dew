@@ -1349,30 +1349,6 @@ def architecture_template_figure():
           headings={0: layers, 6: call})
 
 
-def architecture_derived_figure():
-    """How a template's algebra is derived from a declaration."""
-    label = ("The derivation of a Reduction: the declaration is traced at one tile into terms, facts mark "
-             "the walked sums and maxima, the step, merge and finish readings saturate under the decoupled "
-             "rules, and extraction priced by the tile walk yields init, step, merge and finish, or "
-             "refuses. The template's plain_step, merge and finish compute by the derived forms.")
-    parts = [
-        ("declaration", ["a Reduction:", "softmax(s)·v by keys"], "plain", (16, 16, 172, 81), 0),
-        ("traced at a tile", ["terms; facts mark", "walked sums, maxima"], "dew", (200, 16, 172, 81), 1),
-        ("saturate", ["step, merge, finish;", "decoupled rules"], "dew", (384, 16, 172, 81), 2),
-        ("extract", ["priced by the tile", "walk, or refused"], "dew", (568, 16, 176, 81), 3),
-        ("Derived", ["init, step, merge,", "finish"], "dew", (568, 143, 176, 81), 4),
-        ("plain_step, merge, finish", [], "plain", (352, 252, 392, 40), 5),
-    ]
-
-    def wide(svg: Figure) -> None:
-        for x1, y1, x2, y2 in ((188, 56, 198, 56), (372, 56, 382, 56), (556, 56, 566, 56),
-                               (656, 97, 656, 141), (656, 224, 656, 250)):
-            svg.arrow(x1, y1, x2, y2)
-
-    drawn("architecture-derived", label, (760, 300), parts, wide, flows=range(5),
-          headings={4: "DERIVED"})
-
-
 def architecture_cost_figure():
     """One cost vocabulary, two schedules."""
     label = ("One cost vocabulary, two schedules. Rime's Work counts tensor-core FLOPs, fp32 "
@@ -1943,7 +1919,7 @@ FIGURES = {"mesh": mesh_figure, "training-loop": training_step_figure, "data-pip
            "lm-next-token": lm_next_token_figure, "agent-episode": agent_episode_figure,
            "agent-lanes": agent_lanes_figure, "architecture-flow": architecture_flow_figure,
            "architecture-template": architecture_template_figure,
-           "architecture-derived": architecture_derived_figure, "architecture-cost": architecture_cost_figure,
+           "architecture-cost": architecture_cost_figure,
            "world-loop": world_loop_figure, "world-rssm": world_rssm_figure,
            "world-imagine": world_imagine_figure, "world-shortcut": world_shortcut_figure,
            "world-racing": world_racing_figure, "sky-loop": sky_loop_figure,
