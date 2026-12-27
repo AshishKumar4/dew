@@ -30,7 +30,7 @@ from flax import linen as nn
 from jax.ad_checkpoint import checkpoint_name
 from jax.dtypes import float0
 
-from dew import _cache
+from dew import _cache, _facts
 from dew._records import scoped
 from dew.batch import sows_appended
 
@@ -68,12 +68,13 @@ SPANNED_ENDPOINTS = "spanned_endpoints"
 checkpoint over the pass keeps (`recomputed_pass`) in place of running its sub-blocks again before the
 reverse recomputes each one."""
 
-_RECOMPUTED = _cache.outside_pricing(
-    contextvars.ContextVar("dew.nn.backbones.spanned: a recomputed pass", default=False))
+_RECOMPUTED = _cache.read_as_fact(_cache.outside_pricing(
+    contextvars.ContextVar("dew.nn.backbones.spanned: a recomputed pass", default=False)))
 """Whether a loop's checkpoint over its pass (`recomputed_pass`) holds the span being traced: its reverse
-then recomputes each sub-block from the kept endpoints, whatever its run's rung keeps (`spanned_run`). Held
-in the trace's key and read by no kernel's price (`_cache.outside_pricing`), as
-`decoder_block._SCANNED_REMAT`."""
+then recomputes each sub-block from the kept endpoints, whatever its run's rung keeps (`spanned_run`). Read by
+no kernel's price (`_cache.outside_pricing`), and only as a fact (`in_recomputed_pass`), as
+`decoder_stages.LOOPED`: a marked span held with the facts it read that never asks (a kernel's, within a
+sub-block) keys alike inside and outside a recomputed pass, and is traced once for both."""
 
 def in_recomputed() -> contextlib.AbstractContextManager[None]:
     """Mark the dynamic extent as inside a recomputed loop pass (`in_recomputed_pass`)."""
@@ -107,9 +108,11 @@ def offloads(model: nn.Module) -> bool:
     return isinstance(model, Rematted) and isinstance(model.remat, RematPolicy) and bool(model.remat.offload)
 
 
+@_facts.traced_fact
 def in_recomputed_pass() -> bool:
     """Whether a loop's checkpoint over its pass holds the run being traced (`recomputed_pass`), which keeps
-    a span's endpoints alone: a run there spans its sub-blocks whatever it reads (`spanned_run`)."""
+    a span's endpoints alone: a run there spans its sub-blocks whatever it reads (`spanned_run`). The state's
+    one reader (`_RECOMPUTED`)."""
     return _RECOMPUTED.get()
 
 
@@ -160,7 +163,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     # Outside a recomputed pass, each sub-block saves its own pullback (`saveable_args=False` suppresses
     # verbatim primal arguments such as `fixed` and the pre-split `finished` slots, which `_pulled` restores
     # from `endpoints` before invoking the pullback; row 16804, 17070).
-    pulled = not _RECOMPUTED.get()
+    pulled = not in_recomputed_pass()
     policy = jax.checkpoint_policies.save_only_these_names(*kept) if pulled and kept is not None else None
     row_groups = (tuple(run.groups) if pulled and reading is not None and isinstance(run, _ChunkedStage)
                   else ())
