@@ -283,6 +283,8 @@ CASES = (
     ('sm90', 'rime', 'dense', 'k-major', 'plain', 'bfloat16'),
     ('sm90', 'rime', 'dense', 'window', 'plain', 'bfloat16'),
     ('sm80', 'rime', 'dense', 'ternary', 'plain', 'bfloat16'),
+    ('sm90', 'rime', 'dense', 'n-major', 'paired', 'bfloat16'),
+    ('sm80', 'rime', 'grouped', 'k-major', 'paired', 'float16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("gemm")`, regenerated where the axes or the route's support change)."""

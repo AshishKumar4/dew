@@ -1138,8 +1138,7 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
         mx_modes = composite_modes(mx_lowered)
         assert nv_modes == [("nvfp4_w", False)], (sm, nv_modes)
         assert mx_modes == [("mxfp8_w", False)], (sm, mx_modes)
-    with (generation.assumed("sm103", interpreted=True),
-          generation.chosen(nvfp4="packed", grouped_matmul="rime")):
+    with generation.assumed("sm103"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
         got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(x, bank, sz, g, out_dtype=jnp.float32))(
             rows, sizes, gather)
         got_mx = jax.jit(lambda x, sz, g: gemm.gemm(x, mx_bank, sz, gather=g, out_dtype=jnp.float32))(

@@ -257,7 +257,8 @@ def _rime_epilogue(case: GroupedCase) -> Program | None:
     rows, _, width = case.extents
     if two_part and options['hooks'].epilogue is None:
         out_dt = jnp.dtype(options['out_dtype'])
-        out_dtypes = tuple(jnp.dtype(dt) for dt in options['hooks'].out_dtypes) or (out_dt, out_dt)
+        stated = options['hooks'].out_dtypes
+        out_dtypes = tuple(jnp.dtype(dt) for dt in stated) if stated else (out_dt, out_dt)
         return rime_hooks.program(lambda gate, up: (gate, up), 2, (), ('rows', 'columns'), jnp.float32,
                                   out_dtypes, tile=(rows, width))
     return epilogue_program(options['hooks'], _epilogue_operands(case), options['out_dtype'], (rows, width),

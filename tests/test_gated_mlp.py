@@ -374,7 +374,7 @@ def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
         return arr, inp, cot
 
     def fused_run(p, inp):
-        with (generation.assumed(generation_name, interpreted=True),
+        with (generation.assumed(generation_name),
               generation.chosen(gated_mlp="fused", grouped_matmul="rime"),
               generation.routes() as run_routes):
             out = layer.apply(p, inp)
@@ -382,7 +382,7 @@ def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
         return out
 
     def apart_run(p, inp):
-        with (generation.assumed(generation_name, interpreted=True),
+        with (generation.assumed(generation_name),
               generation.chosen(gated_mlp="apart", swiglu="xla")):
             return layer.apply(p, inp)
 

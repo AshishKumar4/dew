@@ -1860,7 +1860,7 @@ def _assert_vmapped_hooks_and_forms(rng):
     b_w = jnp.asarray(rng.standard_normal((3, 64, 128)) / 8, jnp.bfloat16)
     b_bias = jnp.asarray(rng.standard_normal((3, 1, 128)) / 8, jnp.bfloat16)
     bias_hook = ColumnLocal(lambda acc, b: acc + b.astype(jnp.float32), rows_local=True)
-    with generation.assumed("sm103", interpreted=True):
+    with generation.assumed("sm103"):
         got_b = jax.vmap(lambda a, m, bi: gemm.gemm(
             a, m, epilogue=Hook(bias_hook, (Side(bi, (None, "columns")),)), out_dtype=jnp.bfloat16))(
                 b_x, b_w, b_bias)
@@ -1873,7 +1873,7 @@ def _assert_vmapped_hooks_and_forms(rng):
     pro_s = jnp.asarray(rng.uniform(0.5, 1.5, (3, 64)), jnp.float32)
     pro_hook = ColumnLocal(lambda v, s: (v.astype(jnp.float32) * s).astype(jnp.bfloat16), rows_local=True)
     b_dy = jnp.asarray(rng.standard_normal((3, 16, 128)) / 8, jnp.bfloat16)
-    with generation.assumed("sm103", interpreted=True):
+    with generation.assumed("sm103"):
         got_dw = jax.vmap(lambda a, dy, sc: gemm.gemm_t(
             a, dy, prologue=Hook(pro_hook, (Side(sc, ("depth",)),)), out_dtype=jnp.float32))(
                 b_x, b_dy, pro_s)
@@ -1888,7 +1888,7 @@ def _assert_vmapped_hooks_and_forms(rng):
     p_x = jnp.asarray(rng.standard_normal((4, 64, 64)) / 8, jnp.bfloat16)
     p_w1 = jnp.asarray(rng.standard_normal((64, 128)) / 8, jnp.bfloat16)
     p_w2 = jnp.asarray(rng.standard_normal((64, 128)) / 8, jnp.bfloat16)
-    with generation.assumed("sm103", interpreted=True):
+    with generation.assumed("sm103"):
         sq_out, sq_part = jax.vmap(lambda a: gemm.gemm(
             a, p_w1, paired=p_w2, epilogue=Hook(sq_ep, ()),
             out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.float32)))(p_x)
@@ -1948,7 +1948,7 @@ def _assert_partial_and_nonuniform_scaled(rng, x, w, blocks, nv_fn):
 
     x256 = jnp.asarray(rng.standard_normal((256, 256)) / 8, jnp.bfloat16)
     dy256 = jnp.asarray(rng.standard_normal((256, 256)) / 8, jnp.bfloat16)
-    with generation.assumed("sm103", interpreted=True):
+    with generation.assumed("sm103"):
         with generation.chosen(nvfp4_block="rime"):
             y_part, pull_part = jax.vjp(
                 lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16), x256, w)
@@ -1976,13 +1976,13 @@ def _assert_partial_and_nonuniform_scaled(rng, x, w, blocks, nv_fn):
     assert bw_calls, kernel_calls(bw_lowered)
     assert any(shape == (1, 2, 2) for shape, _ in bw_calls[0].signature[0]), bw_calls[0].signature
 
-    with generation.assumed("sm103", interpreted=True):
+    with generation.assumed("sm103"):
         with generation.chosen(nvfp4_block="rime"):
             nv_got = jax.jit(nv_fn)(x, w)
         with generation.chosen(nvfp4_block="xla"):
             nv_ref = jax.jit(nv_fn)(x, w)
     np.testing.assert_array_equal(np.asarray(nv_got), np.asarray(nv_ref))
-    with generation.assumed("sm90", interpreted=True):
+    with generation.assumed("sm90"):
         with generation.chosen(blockwise_fp8="rime"):
             bw_got = jax.jit(
                 lambda a, b, rs, cs: gemm.blockwise_fp8_product(a, b, sizes, rs, cs, out_dtype=jnp.bfloat16)
@@ -2001,7 +2001,7 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
     blocks on rank-2 weights keep exact zero tail outputs/gradients, blockwise FP8 passes 128-column tiled
     step scales without repetition, and Rime decompositions match forced XLA on nonuniform scales."""
     from dew.nn.kernels import generation, projections
-    from dew.nn.numerics import LowPrecision, projection_role
+    from dew.nn.numerics import LowPrecision, Numerics, projection_role
 
     rng = np.random.default_rng(20391)
     x = jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16)
@@ -2010,13 +2010,15 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
 
     def recipe_fn(recipe):
         def run(a, b):
-            with generation.run_precision(LowPrecision(recipe=recipe)), projection_role("mlp"):
+            with (generation.run_precision(Numerics(low_precision=LowPrecision(recipe=recipe))),
+                  projection_role("mlp")):
                 return projections.recipe_projection(a, b, out_dtype=jnp.bfloat16)
 
         return run
 
     def mx_chain_fn(a, g, u, d, names=None):
-        with generation.run_precision(LowPrecision(recipe="mxfp8")), projection_role("mlp"):
+        with (generation.run_precision(Numerics(low_precision=LowPrecision(recipe="mxfp8"))),
+              projection_role("mlp")):
             return projections.recipe_chain(a, u, d, lambda ga, ua: jax.nn.silu(ga) * ua,
                                             out_dtype=jnp.bfloat16, gate=g, names=names)
 
