@@ -22,8 +22,9 @@ if TYPE_CHECKING:
 
 @dataclasses.dataclass(frozen=True)
 class Saturation:
-    """The limits a region's saturation stops at, from its size (`limits`): nodes at `growth` per equation,
-    iterations at `depth` per level of its longest chain of the language's equations, each at least one."""
+    """The limits a region's saturation stops at, from its size (Rime's saturation reads them): nodes at
+    `growth` per equation, iterations at `depth` per level of its longest chain of the language's equations,
+    each at least one."""
 
     growth: int
     depth: int
@@ -33,15 +34,6 @@ class Saturation:
             raise ValueError(f"a saturation's limits are each at least one, not growth {self.growth} and "
                              f"depth {self.depth}: none would stop a region before its first iteration")
 
-    def limits(self, region: terms.Region) -> tuple[int, int]:
-        """The nodes and iterations `region` may take."""
-        return self.sized(region.equations, region.depth)
-
-    def sized(self, equations: int, depth: int) -> tuple[int, int]:
-        """The nodes and iterations an input of `equations` equations whose longest chain is `depth` may
-        take."""
-        return self.growth * max(1, equations), self.depth * max(1, depth)
-
 
 SATURATION = Saturation(growth=64, depth=4)
 """The engine's limits (§6.6)."""
@@ -50,9 +42,8 @@ SATURATION = Saturation(growth=64, depth=4)
 @dataclasses.dataclass(frozen=True)
 class AlgebraReport:
     """What one region's rewrite did: the equations it read, the sets admitted and the matches each fired,
-    its limits, its iterations and nodes, whether a limit stopped it, the region's price before and after in
-    seconds, the seconds this program's rewrite of it took, the roots whose cheaper form the program took
-    (`spliced`), and whether an earlier window of its structure derived its forms (`reused`)."""
+    its limits, its iterations and nodes, whether a limit stopped it, the price of the forms taken in seconds
+    (`after`) and the seconds this took."""
 
     equations: int
     admitted: tuple[str, ...]
@@ -61,11 +52,8 @@ class AlgebraReport:
     iterations: int
     nodes: int
     limited: bool
-    before: float | None
     after: float | None
     seconds: float
-    spliced: int = 0
-    reused: bool = False
 
 
 def split_native_rulesets(
@@ -92,7 +80,6 @@ def report_from_rust(raw: SaturationReportDict, began: float, *, after: float | 
         iterations=raw["iterations"],
         nodes=raw["nodes"],
         limited=raw["limited"],
-        before=None,
         after=after,
         seconds=time.perf_counter() - began,
     )

@@ -147,21 +147,19 @@ class Startup:
 
     def timeline(self) -> str:
         """The start in one line, as its first step's result logs it: each phase's seconds and the rest's,
-        and its work (`work`), the persistent cache's misses and its stored derivations' lookups among it."""
+        and its work (`work`), the persistent cache's misses among it."""
         assert self.stepped is not None and self.reached is not None
         work = self.reached
         held = sum(seconds for name, seconds in self.seconds.items() if name not in self.apart)
         phases = ", ".join(f"{name} {seconds:.1f} s" for name, seconds in self.seconds.items())
         missed = work["missed_programs"]
-        stored = {str(outcome): count for outcome, count in self.algebra.stored.items()}
         took = self.stepped - self.began
         return (f"the first step's result came {took:.1f} s into the run's start: {phases}, other "
                 f"{took - held:.1f} s; JAX traced for {work['traced_seconds']:.1f} s, lowered for "
                 f"{work['lowered_seconds']:.1f} s and compiled {work['compiled_programs']:.0f} programs "
                 f"in {work['built_seconds']:.1f} s ({missed:.0f} misses), read {work['loaded_programs']:.0f} "
                 f"from cache in {work['loaded_seconds']:.1f} s, verified in {work['verified_seconds']:.1f} s,"
-                f" deserialized in {work['deserialized_seconds']:.1f} s; the algebra's stored derivations "
-                f"{stored or 'unread'}")
+                f" deserialized in {work['deserialized_seconds']:.1f} s")
 
     def scalars(self) -> dict[str, float]:
         """Report the first beginning and last end of each phase relative to fit. A repeated phase

@@ -502,8 +502,7 @@ package-dir = {"" = "src"}
 version = {attr = "dew._version.__version__"}
 
 [tool.setuptools.package-data]
-# algebra/derived: the derivations a built package ships (tools/derived_catalogue.py), none in the tree.
-dew = ["py.typed", "telemetry/xla_protos.binpb", "algebra/derived/*.json", "lineage.json"]
+dew = ["py.typed", "telemetry/xla_protos.binpb", "lineage.json"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,34 +1,14 @@
-"""Law certificates of a derived algebra (docs/design/algebra.md §6.9): the laws every mainloop's schedule
-relies on, proven over the reals with SymPy for a declaration's derived forms before any form is emitted.
-
-For forms `init`, `step`, `merge` and `finish` (`dew.algebra.forms.Derived`) over states `a`, `b`, `c` and
-tiles `t`, `u`:
-
-- `identity`: `merge(init, a) = a = merge(a, init)`;
-- `associative`: `merge(merge(a, b), c) = merge(a, merge(b, c))`;
-- `consistent`: `step(a, t) = merge(a, step(init, t))`, a tile folded into a state as a walk of it merged;
-- `declared`: `finish(step(step(init, t), u)) = f(t ++ u)`, the walk computing the declared function `f`
-  over the tiles joined along the walked axis.
-
-Together they prove schedule independence: by `consistent` and `associative` every walk of the same tiles,
-in any chunking, merged in any tree (a split walk's fix-up, a split decode's combine), reaches the one state,
-and by `declared` its finish is the function; `finish` commuting with any split follows, as it is applied to
-equal states. A metamorphic test then only samples what this proves.
-
-The proof is over the reals: each form traced and its program evaluated over SymPy symbols, every element
-its own symbol, a dtype's largest magnitude read as a finite value below every other (`LEAST`: the empty
-state's anchor, whose weights vanish, as its exponentials underflow); each comparison the sides hold decided
-each way in turn (`_cases`; a row that sees no key, where the declared softmax is 0/0, is no case), each
-maximum and minimum by each order of the values it compares (`_orderings`), and the two sides' difference
-zero as a rational function of exponentials (`_zero`). A certificate is a reduced-tile proof, shared by a
-kernel's tile whose forms' structure (`skeleton`) and pattern of equal extents are the small tile's
-(tests/test_algebra_laws.py); that a law proven at three walked elements holds at a kernel's extents is not
-proven."""
+"""A program's value over the reals (`evaluate`): each array an object array of SymPy expressions, every
+element its own symbol, a dtype's largest magnitude read as a finite value below every other (`LEAST`); and
+two sides' equality decided (`_equal`): each comparison the sides hold decided each way in turn (`_cases`),
+each maximum and minimum by each order of the values it compares (`_orderings`), and the two sides'
+difference zero as a rational function of exponentials (`_zero`). The rules' soundness proofs read it
+(tests/test_algebra_rules_sound.py), as does a scan's affine reading (tests/test_linear_scan.py)."""
 
 import functools
 import itertools
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 
 import jax
 import jax.numpy as jnp
@@ -44,13 +24,7 @@ from sympy.core.sorting import default_sort_key
 from sympy.core.sympify import sympify
 from sympy.functions.elementary.miscellaneous import Max, Min
 
-from dew import _keys
-from dew._rime import terms
-from dew._rime.algebra import AlgebraNode
-from dew.algebra import SATURATION, forms, walks
 from dew.nn import programs
-
-LAWS = ("identity", "associative", "consistent", "declared")
 
 
 class Unlawful(ValueError):
@@ -59,189 +33,6 @@ class Unlawful(ValueError):
     def __init__(self, law: str, detail: str):
         super().__init__(f"the derived forms break {law}: {detail}")
         self.law = law
-
-
-def certify(*, init: Callable, step: Callable, merge: Callable, finish: Callable, declared: Callable,
-            shapes: Mapping, walked: Mapping[str, int], mapped: Callable | None = None,
-            anchored: bool = False) -> None:
-    """`LAWS` proven for forms `init(shapes)`, `step(state, tiles)`, `merge(a, b, shapes=)` and
-    `finish(state, tiles, shapes=)` at `shapes`, `declared(**operands)` the function over the
-    whole operands, each traced at its operands' own dtypes; `Unlawful` where a law fails. An output along the
-    walked axis, which `finish` gives as None, is each tile's own (`mapped(tiles)`, `Derived.mapped`): the
-    tiles' joined along it are the declared function's. A walk whose step keeps its anchor past a lag
-    (`anchored`, `derive.Reduction.lag`) reaches one state up to its anchor (each sum at the anchor it
-    carries), so its states' laws compare the two sides re-anchored at the larger of their anchors: each
-    merged with an empty state held there (an anchor its empty state holds at the least value, its sums
-    nothing)."""
-    empty = init(shapes)
-    tile_types = {name: jax.ShapeDtypeStruct(shape, dtype) for name, (shape, dtype) in shapes.items()}
-    if not empty:
-        # A declaration that carries no state walks nothing: each tile's forms are its function's (a tile
-        # declaration's, its positions the tile's own), and the walk's laws hold of no state.
-        tile = _symbolic_tiles(shapes, "t0")
-        _equal("declared", _outputs(_evaluate(mapped, (tile_types,), (tile,))),
-               _outputs(_evaluate(lambda given: declared(**given), (tile_types,), (tile,))))
-        return
-    state_types = tuple(jax.ShapeDtypeStruct(np.shape(part), part.dtype) for part in empty)
-    # Each tile's walked operands its own, its others whole and shared, as a walk's tiles hold them.
-    first = _symbolic_tiles(shapes, "t0")
-    tiles = [first, {name: first[name] if name not in walked else value
-                     for name, value in _symbolic_tiles(shapes, "t1").items()}]
-    states = [_symbolic_state(empty, f"s{index}") for index in range(3)]
-    whole = {name: first[name] for name in shapes if name not in walked}
-    whole_types = {name: tile_types[name] for name in whole}
-
-    merging = _program(lambda x, y, given: merge(x, y, given, shapes=shapes),
-                       (state_types, state_types, whole_types))
-    stepping = _program(step, (state_types, tile_types))
-
-    def merged(a, b):
-        return merging(a, b, whole)
-
-    def stepped(state, tile):
-        return stepping(state, tile)
-
-    # A finish reads no walked operand, its others whole.
-    def finished_of(state, given):
-        return finish(state, {**dict.fromkeys(walked), **given}, shapes=shapes)
-
-    finishing = _program(finished_of, (state_types, whole_types))
-    empty_symbols = tuple(_constant(part) for part in empty)
-    anchors = [any(element in (-oo, LEAST) for element in np.ravel(part)) for part in empty_symbols]
-    larger = np.frompyfunc(lambda first, second: _extremum(Max, first, second), 2, 1)
-
-    def alike(law, first, second):
-        if anchored:
-            held = tuple(np.asarray(larger(mine, theirs), object) if anchor else nothing
-                         for mine, theirs, nothing, anchor in zip(first, second, empty_symbols, anchors,
-                                                                  strict=True))
-            first, second = merged(first, held), merged(second, held)
-        _equal(law, first, second)
-
-    alike("identity", merged(empty_symbols, states[0]), states[0])
-    alike("identity", merged(states[0], empty_symbols), states[0])
-    alike("associative", merged(merged(states[0], states[1]), states[2]),
-          merged(states[0], merged(states[1], states[2])))
-    alike("consistent", stepped(states[0], tiles[0]), merged(states[0], stepped(empty_symbols, tiles[0])))
-    walked_state = stepped(stepped(empty_symbols, tiles[0]), tiles[1])
-    joined = {name: np.concatenate([tiles[0][name], tiles[1][name]], axis=walked[name])
-              if name in walked else tiles[0][name] for name in shapes}
-    joined_types = {name: jax.ShapeDtypeStruct(np.shape(value), shapes[name][1])
-                    for name, value in joined.items()}
-    finished = _outputs(finishing(walked_state, whole))
-    theirs = _outputs(_evaluate(lambda tile: declared(**tile), (joined_types,), (joined,)))
-    mapping = _program(mapped, (tile_types,)) if mapped else None
-    along = [_outputs(mapping(tile)) for tile in tiles] if mapping else None
-    for index, (mine, their) in enumerate(zip(finished, theirs, strict=True)):
-        if mine is None and along is not None:
-            parts = [np.asarray(found[index], object) for found in along]
-            # The walked axis: the one the joined tiles' output is longer along than a tile's.
-            axis = next(axis for axis, (one, both)
-                        in enumerate(zip(parts[0].shape, np.shape(their), strict=True)) if one != both)
-            mine = np.concatenate(parts, axis=axis)
-        _equal("declared", mine, their)
-
-
-def _outputs(value) -> tuple:
-    """A form's or a function's outputs as a tuple: one output alone, or each of several."""
-    return value if isinstance(value, tuple) else (value,)
-
-
-def skeletons(declaration, shapes: Mapping, at=None) -> tuple:
-    """The typed structure of the executable forms, preserving output positions.
-
-    Shapes come from the witness tile. Slice limits, opaque arguments and
-    captured constants stay in the key because they can change the computation.
-    """
-    if at is None:
-        _, at, *_ = walks._binding(declaration, accurate=False, saturation=SATURATION)
-    made = at(shapes)
-    region = made.region
-
-    def operation(primitive, params):
-        return _keys.parameters_key(primitive, {k: v for k, v in params.items() if k not in SHAPES})
-
-    def root(term):
-        return None if term is None else walk(term)
-
-    @functools.cache
-    def walk(node):
-        if not isinstance(node, AlgebraNode):
-            return node
-        op = node.op
-        args = node.args
-        if op in ("TermLeaf", "TermLiteral") and isinstance(args[0], int):
-            index = args[0]
-            if op == "TermLiteral":
-                return op, _keys.parameter_key(region.literals[index])
-            if (opaque := region.made_by.get(index)) is not None:
-                eqn = opaque.equation
-                values = tuple(root(term) if term is not None else _keys.parameter_key(value)
-                               for term, value in zip(opaque.inputs, opaque.literals, strict=True))
-                return operation(eqn.primitive, eqn.params), values, opaque.outputs.index(index)
-            if index < len(made.consts):
-                return op, index, _keys.parameter_key(made.consts[index])
-        if op in PARAMETER_OPS and args and isinstance(args[-1], int):
-            return op, tuple(map(walk, args[:-1])), operation(*region.params[args[-1]])
-        return op, tuple(map(walk, args))
-
-    return (made.mapped, made.floors, tuple(map(_keys.parameter_key, region.literal_outputs)),
-            *(tuple(map(root, group)) for group in (made.steps, made.merges, made.finishes, made.outputs)))
-
-
-SHAPES = frozenset({"shape", "new_sizes", "sizes"})
-PARAMETERS = {op.constructor for op in terms.WRITTEN.values() if op.arity != 3}
-PARAMETER_OPS = frozenset(terms.Term._CONSTRUCTOR_OPS[name] for name in PARAMETERS)
-
-
-def certified(declaration, shapes: Mapping, made) -> None:
-    """Certify the same walk that supplied the witness's structure."""
-    certify(init=made.init, step=made.step, merge=made.merge, finish=made.finish,
-            declared=declaration.function, shapes=shapes, walked=declaration.walked_axes, mapped=made.mapped,
-            anchored=declaration.lag is not None)
-
-
-def _symbolic_tiles(shapes: Mapping, prefix: str) -> dict:
-    """A tile of fresh real symbols by operand."""
-    return {name: _symbols(f"{prefix}_{name}", shape) for name, (shape, _) in shapes.items()}
-
-
-def _symbolic_state(empty: Sequence, prefix: str) -> tuple:
-    """A state of fresh real symbols, shaped as the empty state's parts."""
-    return tuple(_symbols(f"{prefix}_{index}", np.shape(part)) for index, part in enumerate(empty))
-
-
-def _symbols(prefix: str, shape) -> np.ndarray:
-    count = math.prod(shape)
-    found = sympy.symbols(f"{prefix}_0:{count}", real=True) if count else ()
-    return np.asarray(found, dtype=object).reshape(shape)
-
-
-def _program(function: Callable, types: tuple) -> Callable:
-    """`function` as a function over SymPy arrays: traced once at `types` (each argument's shapes and dtypes),
-    each choice by platform its default branch (`forms.inlined`: every branch computes one real function),
-    and its program evaluated over the arrays it is given (`evaluate`), in its output's structure. A form
-    traces alike at the same types, so a law's sides that apply it again evaluate the one program."""
-    leaves, structure = jax.tree.flatten(types)
-
-    def flat(*values):
-        nonlocal made
-        result = function(*jax.tree.unflatten(structure, values))
-        made = jax.tree.structure(result)
-        return result
-
-    made = None
-    closed = jax.make_jaxpr(forms.inlined(flat))(*leaves)
-
-    def run(*arguments):
-        return jax.tree.unflatten(made, evaluate(closed.jaxpr, closed.consts, jax.tree.leaves(arguments)))
-
-    return run
-
-
-def _evaluate(function: Callable, types: tuple, arguments: tuple):
-    """`function` over SymPy arrays `arguments`, traced at `types` (`_program`)."""
-    return _program(function, types)(*arguments)
 
 
 def evaluate(jaxpr: jcore.Jaxpr, consts, arguments) -> list:

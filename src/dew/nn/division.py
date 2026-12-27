@@ -262,8 +262,8 @@ def row_quotient(numerator: jax.Array, total: jax.Array, *, fma, reciprocal) -> 
     """`numerator / total`, both fp32, `total` broadcastable to `numerator` (a row's total, its other axes
     one), IEEE division's bit for bit, from the row's reciprocal and fused multiply-adds: one division a row
     and an element's quotient in fmas and products, a kernel's finish where a division of each element is
-    its register peak (an H100's attention forward at a head of 256, 245 live registers of 255; its stated
-    division, `dew.algebra.derive.Reduction.quotient`). `reciprocal(total)` must be `RN(1 / total)`: a
+    its register peak (an H100's attention forward at a head of 256, 245 live registers of 255).
+    `reciprocal(total)` must be `RN(1 / total)`: a
     Mosaic kernel's `div.rn.f32` (its plain division lowers to `div.full.f32`, which is not), or
     `correctly_rounded_divide(1, total)` in JAX. `fma(x, y, z)` is `x y + z` rounded once (a kernel's
     `math.fma`). Its domain: a total of zero or in [1, 2^116], any numerator; operands of other dtypes

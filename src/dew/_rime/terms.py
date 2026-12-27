@@ -157,18 +157,6 @@ _HOLDS_NAME = {written.constructor: written.names is not None for written in WRI
 """Whether a term of each operation's constructor holds a name (its second argument)."""
 
 
-RESCALE = "rescale"
-"""A binary no program holds: a derived walk's rescale of a carried state from its first operand's anchor to
-its second's where the declaration states its own (`derive.Reduction.rescale`), evaluated by that function
-(`walks.evaluator`) and priced as an exponential (`cost.work`); no rule rewrites it."""
-
-
-def reduce_of(term: Term) -> tuple[str, Hashable] | None:
-    """A reduction's monoid and the key of its operand."""
-    args = args_of(term, Term.reduce)
-    return None if args is None else (text(args[1]), key(args[0]))
-
-
 @dataclasses.dataclass
 class Opaque:
     """An equation outside the language: its inputs' terms (None for a literal, kept in `literals`) and the
@@ -723,17 +711,6 @@ def input_proof(value, dtype) -> tuple[Magnitude | None, Apart]:
     return _declared(value), _held_apart(_declared_apart(value), dtype)
 
 
-def normal_or_zero(dtype, bound: Magnitude | None, apart: Apart) -> bool:
-    if is_opaque_dtype(dtype) or not jnp.issubdtype(dtype, jnp.floating):
-        return True
-    floor = apart.floor if apart.floor is not None else apart.nonzero_floor
-    return apart.finite and (bound == NOTHING or (floor is not None and floor >= jnp.finfo(dtype).minexp))
-
-
-def literal_proof(atom: jcore.Literal) -> tuple[Magnitude | None, Apart]:
-    return _magnitude(atom.val), _constant_apart(atom.val)
-
-
 def proven(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None = None,
            targets: Sequence[jcore.Var] | None = None,
            deep: bool = False, given: Mapping[jcore.Var, tuple[Magnitude | None, Apart]] | None = None,
@@ -822,8 +799,8 @@ def stocked() -> Mapping[str, tuple[jcore.Primitive, Mapping]]:
 
 def operations_written(constructor: str, named: str | None = None) -> tuple[Operation, ...] | None:
     """The operations a term of `constructor` (a `Term` method's name) holding the name `named` writes,
-    `_term`'s writing read back (`WRITTEN`), once for every reader (a rule's left side's head, `written_as`;
-    a stored term's parameters, `dew.algebra.stored`): of its kind, the one whose symbol it holds where its
+    `_term`'s writing read back (`WRITTEN`), once for every reader (a rule's left side's head, `written_as`):
+    of its kind, the one whose symbol it holds where its
     kind's terms hold their symbol, the reduction over the monoid it holds, each of its kind where its terms
     hold no name (`named` read past); none where it holds a name no operation has (a variable's, None); None
     for a constructor that writes no operation (a leaf, a literal, a state). Read from one index

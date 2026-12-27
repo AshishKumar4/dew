@@ -3,10 +3,8 @@ applied in named sets (`rules`), and each value's cheapest form under a device's
 each rewrite joins the one kernel report (`dew.telemetry.derivations.rewrites`). Its saturation stops at
 `SATURATION`'s limits (§6.6).
 
-Its derivation of a template's walk forms from its declaration (`derive`: a `Reduction` to its forms as
-terms; `walks.derive`: those forms as the `Derived` init, step, merge, finish and mapped outputs a template
-calls) and of a recurrence's chunk forms and adjoint from its token update (`scan`), each shared piece in
-`forms`.
+Its derivation of a recurrence's chunk forms and adjoint from its token update (`scan`), each shared piece
+in `forms`, each extracted form's value `walks.evaluator`'s.
 
 Each submodule and name is loaded where it is first read (PEP 562's module `__getattr__`, the shared
 `dew._exports.lookup` over `_EXPORTS`), never with the package: importing one module of it
@@ -20,20 +18,17 @@ from typing import TYPE_CHECKING
 from dew._exports import lookup as _lookup
 
 if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
-    from dew.algebra import derive, engine, forms, rules, scan, walks
-    from dew.algebra.derive import Reduction
+    from dew.algebra import engine, forms, rules, scan, walks
     from dew.algebra.engine import SATURATION, AlgebraReport, Saturation
     from dew.algebra.forms import Derived, Refused
     from dew.algebra.scan import Scan
 
 _EXPORTS = {
-    "derive": "dew.algebra.derive",
     "engine": "dew.algebra.engine",
     "forms": "dew.algebra.forms",
     "rules": "dew.algebra.rules",
     "scan": "dew.algebra.scan",
     "walks": "dew.algebra.walks",
-    "Reduction": "dew.algebra.derive",
     "SATURATION": "dew.algebra.engine",
     "AlgebraReport": "dew.algebra.engine",
     "Saturation": "dew.algebra.engine",
@@ -48,11 +43,9 @@ __all__ = [
     "SATURATION",
     "AlgebraReport",
     "Derived",
-    "Reduction",
     "Refused",
     "Saturation",
     "Scan",
-    "derive",
     "engine",
     "forms",
     "rules",

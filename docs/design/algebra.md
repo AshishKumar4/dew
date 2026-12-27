@@ -24,13 +24,13 @@ runtime.
 ### 1.1 When it runs
 
 **The dev-time mode** (§6.11) generates stable numeric forms (`StableForm`, including §1.5's acceptance
-cases) and checks flat component pilots. Production still derives a template's forms at trace time and
+cases) and checks flat component pilots. Production derives a recurrence's chunk forms at trace time and
 traces each surrogate's written bodies, not its pilot's generated functions.
 
 | Mode | When | Input | Rule sets | Output |
 |---|---|---|---|---|
 | Dev time | `python -m tools.algebra.generate` | stable forms and flat component pilots | search and sample stable forms; check components as written (§1.5) | checked-in modules with a shared accuracy and regeneration suite |
-| Trace time | a template's or a recurrence's first trace at a tile or chunk | a declaration (`derive.Reduction`, `scan.Scan`) | the registered sets but the dev-time ones, by rounding class (§6.4), and the derivation's own (§6.9) | the walk's forms, stored across processes (§6.9) |
+| Trace time | a recurrence's first trace at a chunk | a declaration (`scan.Scan`) | the derivation's own (§6.9) and the carried split's (`rules.CARRIED`) | the chunk's forms, held in process (§6.9) |
 | Runtime | never | — | — | — |
 
 - **Dev time** searches and checks stable numeric forms. It emits flat template and surrogate component
@@ -65,11 +65,8 @@ traces each surrogate's written bodies, not its pilot's generated functions.
     widened path, a span of its own whatever its caller's)
     and the numerics bodies of custom derivatives (§1.3). A dev-time region holds one as a leaf, which no rule
     touches. A trace-time derivation opens its declaration's calls and keeps whole only a span that states
-    the operation it computes (`Protected.computes`: Dew's one logistic), so a declaration states its own
-    numerics beside its function (`Reduction.exponential`, `rescale`, `quotient`, §6.9), never within it. A
-    walk's law (`forms.WalkLaw`) stands for its span only in a monoid's walk whose weights are proven zero or
-    normal. The generator searches separately declared stable forms (§1.5), whose results land only as
-    reviewed generated code.
+    the operation it computes (`Protected.computes`: Dew's one logistic). The generator searches separately
+    declared stable forms (§1.5), whose results land only as reviewed generated code.
   - `Surrogate`: a declared surrogate gradient's forward or backward body (§1.3), which no rule relates to
     anything outside it.
   - `KernelGlue`: the XLA glue of a kernel's custom derivative around its launches. A launch the binder binds
@@ -146,11 +143,9 @@ and binds its static arguments (`bound_span`).
     neither flush nor overflow (row 13162); that move is not admitted today. A row or column scale
     can be lifted along the axis a product keeps (`(diag(s) X) Yᵀ ≡ diag(s) (X Yᵀ)`). An extremum
     stays over its written rounded products: scaling can collapse distinct values into a tie and
-    change how its cotangent is shared. A derivation whose forms nothing differentiates (a template's
-    own walk, `derive.Reduction.undifferentiated`) of the fast class takes a positive literal scale out of
-    it (`rules.UNDIFFERENTIATED`, the same bits): attention's forward takes its raw products' maximum and
-    scales it once a row, as FA3 does; an accurate form's scaled tile is formed anyway for the
-    comparison that holds its largest weight to one.
+    change how its cotangent is shared. An extremum nothing differentiates may take a positive literal
+    scale out of it (`rules.UNDIFFERENTIATED`, the same bits), as FA3's forward takes its raw products'
+    maximum and scales it once a row.
     The direct transposed byte product distinguishes the RHS kept axis. It lifts a positive dyadic
     scale only over exact byte casts and full float32 accumulation with at most 256 contracted entries
     (row 13172): every integer partial sum fits, and the shift stays normal for each nonzero term.
@@ -184,10 +179,10 @@ and binds its static arguments (`bound_span`).
     normal float above the narrowest float's least normal power, `least`) and either `|y| >= 1`
     (`floor >= 0`, so `0 < |1/y| <= 1` can never overflow any finite dividend, with positivity required for
     reciprocal-root reuse) or the dividend is bounded with the product under the reach (§6.3);
-  - **decoupled reductions** (declared forms and dev-time rules): dependent nonlinear reductions broken
+  - **decoupled reductions** (dev-time rules): dependent nonlinear reductions broken
     with correction terms. Stateful softmax and log-sum-exp merges use their own rescale; weighted or
     masked variance and bilinear covariance walk as Chan, Golub and LeVeque join them
-    (`derive_moments`, row 9036): each side's count, first sums and central sum, two sides joined as
+    (row 9036): each side's count, first sums and central sum, two sides joined as
     `t_0 + t_1 + (mx_1 - mx_0)(my_1 - my_0) (n_0 / n) n_1`, an empty side adding nothing, as references
     join them. A Boolean mask excludes a sample before the centered square, including in its derivative;
   - **stable forms** (`stable`, dev time; §1.5; row 9037): `log1p` and `expm1`, a sum's logarithm taken out
@@ -299,11 +294,8 @@ fitted to them, and a rule set ships only with measured receipts.
 
 ## 2. Where it applies
 
-- **Template algebra (trace time):** a template's online, tiled and combine forms, forward and backward, are
-  derived from a declaration as a program traces it (§6.9; a reduction's tile derivations stored and shipped,
-  §6.8):
-  - attention's score function, mask and reduction;
-  - a recurrence's state update.
+- **Recurrence algebra (trace time):** a recurrence's chunk forms, forward and backward, are derived from its
+  token update as a program traces it (§6.9). Attention's launches are Rime's, their walk derived there.
 
   The hand-written algebra modules are the reference a generated form is held to. It need not equal them. It
   replaces one when it meets both bars §4 states.
@@ -478,14 +470,14 @@ The region states the traced dtypes and the parameters that fix a result's dtype
 The fact rules propagate them through equivalent forms, including new elementwise terms. Pricing uses
 the operands and parameter type facts; missing evidence does not select a measured fp32 form.
 Not built, and read by nothing: constant axes (a hoisting rule reads a broadcast's laid axes),
-sharded axes (no price reads a link, §1.6), a walked axis (the derivation's own `walked` fact, `derive.py`),
+sharded axes (no price reads a link, §1.6), a walked axis,
 per-token, decay and structure facts (`linear_scan`'s affine forms hold them), and a rounding class per value
 (each rule set states its own, §6.4).
 
 The magnitude bound (`log2_bound`, `terms.Magnitude`): a number, `|x| <= 2**log2`, proved from the program's
 constants, its declared ranges and its equations, or none. The region states it as it traces a program (`terms.Region.magnitudes`). A
 constant's bound is its largest element's magnitude (a complex one's modulus), and a declared operand's is its
-range (`scan.Scan.ranges`, `derive.Reduction.ranges`, by input, the program's constants apart: l2-normalised
+range (`scan.Scan.ranges`, by input, the program's constants apart: l2-normalised
 keys 1, a sigmoid's gate 1, a recurrence's decays 1). An operand with no declared range, and an equation
 outside the language, has none. Each equation in the language composes its operands' bounds (today those whose
 transfer is stated here do; the others prove none, and a comparison or a bounded function
@@ -579,14 +571,9 @@ Notes on the table:
   value here (it keys the trace's context alone).
 
 A reduction names its monoid in the language (`Term.reduce`'s name), from the closed set the language holds
-(the reductions' declarations, `terms.OPERATIONS`: `sum`, `max`, `min`). There is no open registry: the derivation reads each monoid's
-algebra in its own rules (`derive.py`'s `summed` and `peaked` facts, the walked merge's `max` and `add`, the
-softmax's rescaling by `exp(k_carried - k_new)`) and its identity in `walks._identity` (a sum's zero, a
-maximum's least value), so a new reduction is a new declaration with the rules and the identity that read
-it, each held by the laws (`tests/test_algebra_laws.py`). An open `Monoid` registry, whose
-combine and identity were jaxprs a rule could read, was the earlier draft: no reduction the templates take
-needs one, and a monoid's rules cannot be written from its combine alone (the softmax's rescaling is a rule
-about `exp`, not about the monoid).
+(the reductions' declarations, `terms.OPERATIONS`: `sum`, `max`, `min`). There is no open registry: a
+monoid's rules cannot be written from its combine alone (the softmax's rescaling is a rule about `exp`, not
+about the monoid).
 
 ### 6.4 Rules
 
@@ -606,7 +593,6 @@ class Rules:
     families: tuple[RuleFamily, ...] = ()
     dev: bool = False                        # dev time alone (stable: each candidate's error measured first;
                                              # reuse: buys no speed), unless a scope enables it
-    aid: bool = False                        # only aids saturation (identities, contracted)
 
 RULES: Mapping[str, Rules]                   # every registered set, by name
 def register(rules: Rules) -> None: ...
@@ -695,8 +681,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   choice a DAG. The nodes and their prices are the greedy extractor's own. Over the
   algebra's and the templates' test derivations it priced no template's form below greedy's and took twice its
   time, so greedy stays the default. The test suite holds each derivation's greedy choice to the exact optimum
-  (`dew._cache.Passes.checked`); a declaration greedy prices dearer is refused there until it is extracted
-  exactly (`derive.Reduction.exact`).
+  (`dew._cache.Passes.checked`); a chunk greedy prices dearer is refused there.
 - Rime compares the levels of an `ExactCost` in order. Each level is the larger of its
   pieces, each a sum over the chosen nodes, and its nodes' largest peak (a span), plus what the nodes add
   beside it. A schedule's seconds are exactly such a level (`Schedule.pieces`, `spanned`), and its tiebreak
@@ -831,21 +816,10 @@ one record a region a derivation read (`derivations.rewrites`), each holding:
 - the saturation's iterations and node count, its limits, and whether a limit stopped it;
 - the seconds its derivation took, and whether its forms were read from the store.
 
-### 6.9 Derived template forms
+### 6.9 Derived scan forms
 
-A walk's derivation (`derive.py`) runs through the e-graph. The declaration, traced at one tile, enters as
-terms. Facts saturate first: each value's walked axis, which values read no walked reduction, which reductions
-sum or take the maximum along the walk, and which values scale as `exp(-k)` with a function `k` of walked
-maxima. The derivation's readings (`Term.stepped`, `merged`, `finished`, `held`) distribute over the language
-under its rules (`decoupled`). At a walked reduction a monoid's identity holds, a sum that scales with a maximum
-rescaled by `exp(k_carried - k_new)` first. A carried state is `Term.state(index, side)`. The engine's sets the
-numerics admit saturate in the same e-graph, so a form is extracted from the language and the engine's rewrites
-together, under the tile walk's cost (`cost.Walk`: a kernel's mainloop, not an XLA program's fusions; a scan's
-chunk and carry are priced as the program, `facts.Fused`). The readings cost without bound: a value no rule
-rewrites leaves its form unpriced, and the declaration is refused. Each tile shape's rewrite joins the kernel
-report (§6.8).
-
-A scan's chunk forms are split by extraction (`carry.py`). The chunk function, traced at one chunk, enters
+A recurrence's chunk forms are derived at trace time from its token update (`scan.Scan`), and split by
+extraction (`carry.py`). The chunk function, traced at one chunk, enters
 the e-graph with the values that read the state marked. The products' linear algebra saturates over them: a
 transposed operand's product as a plain product of its transpose, a product distributed over a sum that reads
 the state, two products associated so the state is last, two products of one operand factored. The carried
@@ -908,26 +882,7 @@ by doubling is proven from the template's own implementation (`recurrence_algebr
 SymPy at two, four and eight rows) and its level's join at every block size (the block inverse over
 symbolic sizes), so at every chunk size.
 
-A derived algebra's laws are proven before its forms ship, in the suite (tests/algebra_laws.py; today at the
-extents it walks, two and three keys a tile over every kernel tile shape, for the attention forward's and
-backward's declarations at each dtype and the recurrence's tiles, their fast forms; that the laws at those
-extents carry to every chunking is the induction the laws state, which the suite does not itself prove): identity, associativity, consistency
-(a tile folded into a state is a walk of it merged), and the declared function (a walk of two tiles finishes
-as the function of them joined, an output along the walk each tile's own joined). Together they make a
-walk's result independent of its chunking and its merge tree. The proof is over the reals: the forms traced
-and evaluated over SymPy symbols, a float's largest read as a finite value below every other (the empty
-state's anchor), each comparison decided both ways and each maximum by each order of its arguments, and
-the two sides' difference zero as a rational function of exponentials. A declaration that carries no state
-(a tile's) is certified tile by tile. Extraction is priced, so a declaration's forms can take another
-structure at another tile. The suite enumerates every tile the mainloops' derivations emit for an A100, an
-H100 and an RTX PRO 6000 and certifies each distinct structure at a small tile of it, at two and at three
-walked elements, each other axis's extent past one and the kernel tile's equal extents equal
-(tests/test_algebra_laws.py). No proof runs at trace time.
-
-The templates compute by their derived forms where the declarations state the walk; each hand-written form a
-derived one replaced is deleted with it, check 1 holding the derived forms to XLA's reference:
-
-- The recurrence. The plain-JAX path runs `derive_scan`'s chunk forms with their carry split
+The recurrence computes by its derived forms, check 1 holding them to XLA's reference. The plain-JAX path runs `derive_scan`'s chunk forms with their carry split
   (`recurrence_mainloop.xla_mainloop`), differentiated at every order through `derivatives.linear_tangent` by the
   token update's replay (reverse mode the forms' `backward`, forward mode and every higher order their
   `replay`, below; never the forms' own derivative), its
@@ -937,27 +892,12 @@ derived one replaced is deleted with it, check 1 holding the derived forms to XL
   a pair no decay joins selected away before its decay multiplies it. On a GPU the chunked
   launches are Rime's (`dew._rime.composites`).
 
-The template's own forms, kept by hand rather than derived, run on every mainloop, the portable plain-JAX
-one among them, in three places:
-- the accurate forms' anchor split and keyed sums (the accurate exponential, its rescale, the largest weight
-  held to 1 and raw logits' scale the declaration states, `declaration`'s `natural` and `raw`, which the
-  derivation evaluates as written, its step, merge and output derived around them);
-- compensated running sums and the scaled walk's sums at each row's power of two;
-- representations the template keeps: the compensated prefix, the inverse by doubling, the launch structure.
-Those are rounding and representation choices the fast class does not make. The replacement rule holds:
+The representations the recurrence keeps are written by hand rather than derived: the compensated prefix,
+the inverse by doubling, the launch structure. Those are rounding and representation choices the fast class
+does not make. The replacement rule holds:
 a derived form replaces a hand-written one only where it states the walk, passes check 1 and is no slower.
 
 **Drift to fix.**
-- The accurate forms (row 4228, theme AL03) are the declaration's numerics, not rewrites: the accurate
-  numerics admit only the `exact` sets, so no rule could reach them. A declaration states its exponential's
-  implementation (`Reduction.exponential`) and the rescale a carried state takes from one anchor to the next
-  (`Reduction.rescale`, the language's binary `rescale`, `terms.RESCALE`, which no rule rewrites), and may
-  hold its largest weight to 1 by a select (`exp(where(x < b, x - b, 0))`, `b` the broadcast of `x`'s own
-  maximum). A compensated walk's running sums are the mainloop's own additions over the derived forms
-  (`Derived.step`'s `stepped`, the mainloop's one step over each sum's parts, `Accumulated` and `Added`).
-  Error-aware
-  extraction (§1.5) waits for a cell whose cheapest form fails check 1 where an equal one passes: row 3310's
-  was the test's schedule, not a form.
 - The chunk's decays (`scan._decays_value`: each span's sum and its exponential) and a gram's evaluation by
   decay kind (`scan._paired`) are written, not extracted. Each span's sum is its own float32 sum
   (`scan._spans`: one masked cumsum of the span's terms, as transformers' Mamba-2 `segment_sum` takes them),
@@ -968,91 +908,11 @@ a derived form replaces a hand-written one only where it states the walk, passes
   prefix held at its accuracy and speed. Every derivative of the decays is JAX's through them, a reverse
   cumsum of the spans' cotangents; a broadcast summed back is the same kind of map
   (`precision.broadcast_summed`).
-- The derived forms run at trace time. A template derivation's forms at one tile (`derive._derived`) are
-  stored across processes in Dew's cache (`dew.algebra.stored`), keyed by everything they read: the
-  declaration's traced program (its structural digest and its captured constants), its walked axes, the
-  tile's shapes and dtypes, its numerics' class and limits, the context it is priced and traced in
-  (`setting.context`, in a canonical form), the rule sets it saturates with (by name, each as `rules.py`'s
-  source registers it), the algebra's code and Rime's and JAX's versions. The program's digest states a
-  primitive by its name, so a program is keyed only where each primitive it holds, at every depth, is the
-  one JAX binds to that name (`jax.lax`, `jax.extend.core.primitives`): a region tells primitives apart by
-  identity, and a user's primitive under a JAX name is not keyed. An entry holds each chosen term as the
-  Term language's constructors write it, each distinct term once in a table its forms index (a term shared
-  along a chain is written once, not once per path), and the parameters and literals the derivation
-  appended to its region (each appended literal shaped as it is, which a derivation that appends other
-  shapes is not stored past), the region itself traced again. Its text is digested with its name, and one whose digest is
-  not its own is not decoded; it is checked against that region, each value of its kind and its finishes
-  and merges as a derivation holds them, before any of it is taken, and the region is extended only once
-  all of it has read. A missing or torn entry triggers a fresh derivation. A program the key or codec
-  cannot describe stays in memory. Under the extractor's oracle (`Passes.checked`) only checked entries
-  made with the same solver and options qualify. A registered rule set is
-  immutable once built (`Rules.declared`). A set registered at run time stores nothing. Each outcome is
-  counted in the kernel report (`derivations.stored`) and a plan's kernel record, the plan's search's own
-  (`refusals.recording`). A cold attention step's forms, a large part of its cold compile, read back in a
-  fresh process with the store alone warm, the step faster to its first run, its program the same.
-- A declaration's tiles of one class of sizes take one derivation: the class's canonical sizes'
-  (`derive._classed`). A class is its region's structure with each extent past one a symbol and what a
-  derivation reads of the sizes beside it (`derive._shape_of`): the power of two (`log2_of`) of each
-  extent a reduction reduces or a product contracts (`derive._summed`, the only extents whose power a rule's
-  fact reads), the order of all their values, each reduction's length's power and whether it counts exactly,
-  each product's contracted length's power and whether it is at most 256 (`pricing.reduced`,
-  `pricing.contracted`, the facts' own), and every other value as it is (an extent of none or one, a literal, a
-  bound, a captured constant a host holds) beside what every derivation reads (`setting.context`, 64-bit
-  values and JAX's promotion modes among it); every rule reads an extent only as that (equal to another,
-  ordered, a summed one's power), so forms derived at one size of a class compute the declaration at every
-  other. A class is taken only under the source's rule sets (`rules.sourced`: a set registered at run time
-  states no such contract). Its canonical sizes are the class's alone (`derive._canonical`: each summed extent
-  the top of its power of two's range, distinct ones of one power just below it in their order; each other
-  extent the greatest power of two below the extent above it, or past the largest summed one the least above
-  the one below; none where the order holds at no such sizes, each size then derived at its own), traced once
-  a class and held to the class's key and to those sizes (a declaration's own test of a size, or a reshape of
-  its sizes, derives that size at its own), derived and stored as any sizes are, and the class's record held
-  by its key (never by the canonical sizes alone, whose trace may read what a shape does not) with the facts
-  its canonical trace read, checked wherever it is taken (`_cache.holding`): each size of the class is bound
-  from it as a stored entry is, its appended parameters' extents mapped (`derive.SIZED_PARAMETERS`), at its
-  own trace's cost, and its forms are its class's whichever size a process (or an earlier one, through the
-  store) derived first. They are priced at the canonical sizes, not at each size's own, the class's trade: a
-  summed extent lies within twice its canonical one, but an extent no sum reads only keeps its order among the
-  others, so a choice the extraction weighs by those extents' magnitudes rather than their order (a sum of
-  products of them) may be the canonical sizes' where a size's own would differ; every such choice computes
-  the declaration (the rules fired are the class's), and a declaration's tiles take one derivation a class
-  rather than one a tile. The oracle derives each classed size afresh beside it and holds the tables it
-  appends to the class's (`derive.Diverged`).
-- A released package ships the entries of the derivations its declared steps' templates request
-  (`tools/derived_catalogue.py`, run by the release CI's derived job for the CUDA generations it configures
-  and handed to the package's build, `tools/ci/package.sh`'s `DEW_DERIVED`, its output the package data under
-  `dew/algebra/derived`, never in the tree; a package built from source without it ships none and derives each
-  on first use), so a first process on a fresh install reads them where Dew's cache holds none: Dew's cache is
-  read first, the read-only entries after it (`stored.shipped`: the package's, or a store a site built for its
-  own GPUs and meshes, `DEW_DERIVATIONS`), never written, each through the same checks. A key holds Rime's
-  and JAX's exact builds, so a shipped entry is read only where the package's builds are installed;
-  elsewhere a derivation is derived afresh. A key states every mesh by its axes' names and
-  types and none of their sizes (`dew._keys.unsized`), beside its region's own interning (each use's parameter
-  slot and the normalized slot table): a derivation reads whether an axis is explicit or manual (a tangent
-  sum's add, an fp32-exact product, a cast's round trip, `terms.unplaced_equation`), never its size, so a step
-  on one device and on eight read one entry. It states the target its forms are priced for
-  (`targets.pricing_key`): the shipped entries, derived for each generation's canonical GPU, are read where a
-  step is priced by the table's facts (a step compiled or lowered ahead for a generation, on any host); a run
-  on its own GPU prices by the facts the driver reports (`generation.runtime_facts`) and derives its first
-  step's forms into its own cache.
-
-Production derives these forms at trace time (`walks.derive`, `scan.derive_scan`). The component pilots
-in §6.11 emit checked-in cases without replacing the launches. Generating and taking a complete template
-still needs its own qualification (row 3272). A declaration states semantics only: plain JAX on whole
-operands, or token functions along a walked axis. It never states a hand-written form.
+Production derives these forms at trace time (`scan.derive_scan`), a declaration's latest `FORMS_HELD` held
+in its process. The component pilots in §6.11 emit checked-in cases without replacing the launches. A
+declaration states semantics only: token functions along a walked axis. It never states a hand-written form.
 
 ```python
-@dataclass(frozen=True)
-class Reduction:                     # attention, and any walk whose state is a monoid's
-    function: Callable               # the math on whole operands: softmax_keys(where(seen, score(q, k), -inf)) @ v
-    operands: Mapping[str, Axes]     # each operand's named axes: q (rows, d), k (keys, d), v (keys, e)
-    walked: str                      # the axis the kernel walks in tiles: "keys"
-    exponent: Literal[2, "e"]        # stated by each template per call (a scale folded with log2(e)), never found
-    ranges: Mapping[str, float] = {} # operands' magnitude bounds by name (§6.3)
-    exact: bool = False              # extracted exactly where greedy prices dearer (§6.5)
-    exponential: Callable | None = None   # (x, scale=1.0) -> exp(x scale), its exponential's implementation
-    rescale: Callable | None = None  # (carried, now) -> exp((carried - now) c), c its weights' literal or 1
-
 @dataclass(frozen=True)
 class Scan:                          # a recurrence
     update: Callable                 # (h, **token) -> h, read as h <- A_t h + B_t U_t^T by rules; a pair's
@@ -1074,24 +934,20 @@ class Scan:                          # a recurrence
 
 class Derived(NamedTuple):           # dew.algebra.forms
     init: Callable                   # shapes -> the empty state
-    step: Callable                   # (state, tiles) -> state; a scan's (state, prepared) -> (state, kept),
-                                     # kept what its chunk solved for its outputs (a pair's inputs, else None)
-    merge: Callable                  # two states of disjoint walks joined: split walks, the work scheduler's
-                                     # fix-up (a coupled pair's refused: its walks are walked whole)
+    step: Callable                   # (state, prepared) -> (state, kept), kept what its chunk solved for its
+                                     # outputs (a pair's inputs, else None)
+    merge: Callable                  # two states of disjoint walks joined (a coupled pair's refused: its walks
+                                     # are walked whole)
     finish: Callable                 # (state, operands) -> the outputs the walk reduces
-    mapped: Callable                 # a tile's outputs along the walked axis; a scan's (prepared, state, kept)
+    mapped: Callable                 # (prepared, state, kept) -> the chunk's outputs
     report: Mapping                  # what the derivation decoupled and its rounding class
-    backward: Callable | None = None # a scan's chunk adjoint, its replay's derivative; a reduction's backward is a declaration of its own
-    prepare: Callable = ...          # a tile's values that read no state, for every tile at once
-    slots: Callable | None = None    # a reduction's carried states' roles (max, sum, contraction) and shapes
-    replay: Callable | None = None   # a scan's chunk walked token by token: (outputs, state leaving) from (chunk, h)
+    backward: Callable | None = None # the chunk's adjoint, its replay's derivative
+    prepare: Callable = ...          # a chunk's values that read no state, for every chunk at once
+    replay: Callable | None = None   # the chunk walked token by token: (outputs, state leaving) from (chunk, h)
 
-def derive(declaration: Reduction, *, accurate: bool, saturation: Saturation) -> Derived: ...
 def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int = FORMS_HELD) -> Derived: ...
 ```
 
-- `step` takes the walk's tile as the template forms it: logits scaled, coordinates, and the mask and score
-  hook applied. Places and tile layouts are the schedule's, not the algebra's.
 - A scan derives its update and readout from the operand types of one token, including JAX weak types.
   The walked length affects chunk geometry and the coupled range bound, not the token program.
   A rotating state uses the [recurrence template's document frames](kernel-templates.md#appendix-b-coverage-linear-recurrence)
@@ -1113,8 +969,6 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
   The casts use the operands' bits so a subnormal scale or rounded result is not flushed; JAX transposes
   the reshardings outside the nonlinear derivative, back to the original operands.
 - The rule sets derivation needs beside §6.4's:
-  - `decoupled`: dependent reductions split with correction terms; a running maximum chosen by `range`;
-    log-sum-exp and moment merges;
   - `linear_scan`: a token's algebra over its state and its affine forms; the chunk's identities, compact
     WY, the state-space dual, a solve's inverse by doubling or its substitution, and a solve's linearity.
     A scan's adjoint is its token update's, replayed per chunk: from each chunk's
@@ -1125,11 +979,9 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
     A decay is one exponential and a pair one dot of its decayed factors, as a reference's: a decay past the
     format's least normal flushes what it multiplies. A pair's nonfinite dot takes the exact sum.
   - no `error_free` set: the e-graph's equality is the reals', in which a transform's error term is zero, so
-    extraction would cancel what a rule wrote. A derivation's compensated form is the declaration's own
-    numerics (`Reduction.exponential`, `rescale`: the natural exponent through `two_product` and `2**k`) or
-    the mainloop's own step over the derived parts (`Derived.step`'s `stepped`: the compensated and the
-    guarded sums, an argmax anchor's split); a dev-time stable form's is the chooser's error-free derivation
-    (`error.compensated`, §1.4), each candidate's sums compensated, measured as every candidate is.
+    extraction would cancel what a rule wrote. A scan's compensated sums are its written representations
+    (above); a dev-time stable form's is the chooser's error-free derivation (`error.compensated`, §1.4),
+    each candidate's sums compensated, measured as every candidate is.
 
 ### 6.10 Marked regions and custom derivatives
 
@@ -1254,16 +1106,13 @@ own layout and live results. The
 generator admits the final emitted entrypoint, including its case dispatch and shared helpers, against
 the written trace and independent truth. Sharing and case selection add no run-time branch to the program.
 
-- **Templates.** A case builds an existing `derive.Reduction` or `scan.Scan` and states the tile's
+- **Templates.** A case builds an existing `scan.Scan` and states the chunk's
   operands, static numerics flags, and target. Use the existing derivation to choose state slots and their
   order. Print value-taking components of `forms.Derived` (prepare, step, merge, finish, mapped, and
   backward where present) over a flat array signature. The wrapper restores the named state and operand
-  trees. The existing initializer still owns the actual slot values, including reduction floors and
-  corrected scans' identity matrices; slot metadata records their order and types. For a template with
-  a product issuer, emit its pure factors and finish expressions; the template still owns the dot, tile
-  schedule and accumulation callbacks. A callback that cannot be separated from its math is not a
-  printable case. Declared reduction backward tiles use their own declarations; scan
-  backward retains its incoming state, output cotangent and outgoing state cotangent inputs. Do not use a
+  trees. The existing initializer still owns the actual slot values, including corrected scans' identity
+  matrices; slot metadata records their order and types. A callback that cannot be separated from its math
+  is not a printable case. A scan's backward retains its incoming state, output cotangent and outgoing state cotangent inputs. Do not use a
   derivative of the generated forward in place of either.
 - **Surrogates.** A `SurrogateBodies` entry names the forward and tangent bodies passed to
   `dew.nn.derivatives.surrogate`, their separate cases and their nondifferentiable arguments. A tangent

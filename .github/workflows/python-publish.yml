@@ -31,7 +31,7 @@ jobs:
           # The private fleet publishes an immutable release candidate, never a production dewml release.
           mkdir "$RUNNER_TEMP/dist"; cd "$RUNNER_TEMP/dist"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern fleet-receipt.json
-          jq -e --arg sha "$GITHUB_SHA" '.sha==$sha and .package=="pass" and (.generations|length>0) and
+          jq -e --arg sha "$GITHUB_SHA" '.sha==$sha and .package=="pass" and
             (.files|length==2) and ([.files[].name|select(endswith(".whl"))]|length==1) and
             ([.files[].name|select(endswith(".tar.gz"))]|length==1)' fleet-receipt.json >/dev/null
           jq -r '.files[] | [.name,.sha256] | @tsv' fleet-receipt.json | while read -r name sha; do
