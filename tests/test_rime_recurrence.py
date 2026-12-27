@@ -427,7 +427,9 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
     # a filled wave, the state step takes the convolved operands instead.
     from test_linear_attention import fused_prefill
 
+    from dew.nn import kv_cache
     from dew.nn.inputs import MixerCall
+    from dew.nn.staged_steps import committed
 
     layer, prefilled = fused_prefill(16, 128, jnp.bfloat16)
     step = MixerCall(decode=True)
@@ -435,10 +437,19 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
     def decode(variables, cache, token):
         return layer.apply({**variables, "cache": cache}, token, step, mutable=["cache"])
 
-    for batch in (1, 32):
+    def accepted(variables, cache, proposed, kept):
+        with kv_cache.staged():
+            tokens, left = layer.apply({**variables, "cache": cache}, proposed, step,
+                                       mutable=["cache", kv_cache.STAGED])
+        return tokens, committed(cache, left["cache"], left[kv_cache.STAGED], kept)
+
+    def wave(batch, length):
         hidden = jax.ShapeDtypeStruct((batch, 5, layer.emb_features), jnp.bfloat16)
         variables, cache = jax.eval_shape(prefilled, jax.random.key(0), hidden)
-        next_token = hidden.update(shape=(batch, 1, layer.emb_features))
+        return variables, cache, hidden.update(shape=(batch, length, layer.emb_features))
+
+    for batch in (1, 32):
+        variables, cache, next_token = wave(batch, 1)
         lowered = lowered_for(decode, (variables, cache, next_token), "sm103")
         ((reads, writes),) = staged(kernel_calls(lowered))
         assert cache["recurrent_state"].shape in {shape for shape, _ in writes}
@@ -451,6 +462,22 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
         steps = [binary for binary in assembled.binaries(lowered.compile())
                  if binary.kind == "rime" and "rec_staged" in binary.kernel]
         assert steps and all(binary.frame == 0 for binary in steps)
+
+    # Verify a real wave and commit a different accepted prefix on each
+    # row. Only verification reads the output gate and returns token values.
+    variables, cache, proposed = wave(rows, 3)
+    prefixes = jax.ShapeDtypeStruct((rows,), jnp.int32)
+    lowered = lowered_for(accepted, (variables, cache, proposed, prefixes), "sm103")
+    pair = staged(kernel_calls(lowered))
+    gate = ((rows, 3, layer.num_v_heads, layer.head_v_dim), "bf16")
+    assert sorted(gate in writes for _, writes in pair) == [False, True], pair
+    for reads, writes in pair:
+        assert (gate in reads) == (((layer.head_v_dim,), "f32") in reads) == (gate in writes)
+        assert {cache[name].shape for name in ("conv_state", "recurrent_state")} <= {
+            shape for shape, _ in writes}
+    native = [binary for binary in assembled.binaries(lowered.compile())
+              if binary.kind == "rime" and "rec_staged" in binary.kernel]
+    assert len(native) == 2 and all(binary.frame == 0 for binary in native), native
 
     # Mamba-2's fused token (`mixers.mamba2.FUSED` with its gates): its conv of x, B and C with their bias,
     # its step `dt` in fp32 through the softplus to an open upper limit, the step its write gate without the
