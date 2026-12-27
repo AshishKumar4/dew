@@ -296,20 +296,15 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
         ("test_site.draws-0-3", 60.0, False), ("test_site.draws-3-4", 20.0, False),
         *((f"test_site.draws-{start}-{min(start + 3, 20)}", 20.0 * (min(start + 3, 20) - start), True)
           for start in range(4, 20, 3))]
-    # Recorded store-free costs merge the later 16 in one task; row-only durations (`fitted`) expand past the
-    # declared 8 only by the cold headroom.
-    assert [split for split, _ in draw_tasks(ci, 30.0, recorded(0.0, 1.0))] == [
-        "test_site.draws-0-4", "test_site.draws-4-20"]
-    assert [split for split, _, _ in maps(30.0, 4.0)] == [
-        "test_site.draws-0-4", "test_site.draws-4-17", "test_site.draws-17-20"]
-    assert [split for split, _, _ in maps(30.0, 2.0)] == ["test_site.draws-0-4", "test_site.draws-4-20"]
+    # A second a seed, whether its records or its rows' durations (`fitted`) say so: the later 16 in one task.
+    merged = ["test_site.draws-0-4", "test_site.draws-4-20"]
+    assert [split for split, _ in draw_tasks(ci, 30.0, recorded(0.0, 1.0))] == merged
+    assert [split for split, _, _ in maps(30.0, 4.0)] == merged
     # 400 s of setup and 2 s a draw, told by tasks of 4 and 8: one 432 s task for the 16.
     assert measured({(0, 4): 408.0, (4, 12): 416.0}) == [
         ("test_site.draws-0-4", 408.0), ("test_site.draws-4-20", 432.0)]
-    # 480 s of setup: no cold headroom past the declared 8 for a blind row fit; recorded costs merge the 16.
-    assert measured({(0, 4): 488.0, (4, 12): 496.0}) == [
-        ("test_site.draws-0-4", 488.0), ("test_site.draws-4-12", 496.0), ("test_site.draws-12-20", 496.0)]
-    assert draw_tasks(ci, 256.0, recorded(480.0, 2.0)) == [
+    # 480 s of setup, told either way: the 16 fill two targets.
+    assert measured({(0, 4): 488.0, (4, 12): 496.0}) == draw_tasks(ci, 256.0, recorded(480.0, 2.0)) == [
         ("test_site.draws-0-4", 488.0), ("test_site.draws-4-20", 512.0)]
     # 600 s of setup, past two targets alone: the declared cut stands.
     assert measured({(0, 4): 840.0, (4, 12): 1080.0}) == [
