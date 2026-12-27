@@ -67,7 +67,7 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
     with the wrong activation forward. Every stored scale must bind a Linear. `codec` is the source's
     quantization (`source_quantization`), None for a source of none.
     """
-    from dew.quantization import INPUT_SCALES, QUANTIZATION, InputKind, InputQuantization, InputQuantizer
+    from dew.quantization import INPUT_SCALES, QUANTIZATION, InputQuantization, InputQuantizer
 
     if codec is None or codec.input_scale_dtype is None:
         return model, variables
