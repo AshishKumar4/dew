@@ -87,27 +87,39 @@ import pins
 
 
 def pytest_collection_finish(session):
+    found = {}
+    for item in session.items:
+        found[item.nodeid] = {"scheduled": sorted({pins.NATIVE if on == "any" else on.split("x")[0]
+                                                   for on in pins.gpus(item)})}
+        if (cells := getattr(getattr(item, "function", None), "part_cells", None)) is not None:
+            held = cells(item.callspec.params["part"])
+            found[item.nodeid].update(pinned=sorted({cell.generation for cell in held if cell.generation}),
+                                      unpinned=any(cell.generation is None for cell in held))
     with open(os.environ["FLOW_SCHEDULE"], "w") as out:
-        json.dump({item.nodeid: sorted({pins.NATIVE if on == "any" else on.split("x")[0]
-                                        for on in pins.gpus(item)}) for item in session.items}, out)
+        json.dump(found, out)
 """
-"""A pytest plugin writing each test collected and the generations whose GPUs a GPU tier runs it on, by the
-tier's own reading of its marks (tools/armada/pins.py's `gpus`), to the file `FLOW_SCHEDULE` names."""
+"""A pytest plugin writing each test collected: the generations whose GPUs a GPU tier runs it on, by the
+tier's own reading of its marks (tools/armada/pins.py's `gpus`), and, for a part of a flow
+(`gpu_flow.in_parts`), the generations its cells are pinned to and whether it holds an unpinned one, to the
+file `FLOW_SCHEDULE` names."""
+
+GPU_FLOWS = sorted(str(path.relative_to(TESTS.parent)) for path in TESTS.glob("test_gpu_*.py"))
+"""The GPU tier's flow files, whose every flow in parts the part schedule check reads."""
 
 
-def _scheduled(flows: dict[str, str], tier: str, tmp_path: Path) -> dict[str, set[str]]:
-    """Each test of `flows` pytest collects under `tier`'s selection (`-m gpu`, `-m tpu`), whole or in parts
-    (`[part0]` and on), by node id: the generations whose GPUs a GPU tier runs it on (`SCHEDULED`)."""
+def _scheduled(targets: list[str], tier: str, tmp_path: Path) -> dict[str, dict]:
+    """Each test of `targets` (node ids or files) pytest collects under `tier`'s selection (`-m gpu`,
+    `-m tpu`), whole or in parts (`[part0]` and on), by node id: what `SCHEDULED` writes of it."""
     (tmp_path / "flow_schedule.py").write_text(SCHEDULED)
     out = tmp_path / "scheduled.json"
     path = os.pathsep.join([str(tmp_path), str(TESTS.parent / "tools" / "armada"),
                             os.environ.get("PYTHONPATH", "")])
     command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-p",
-               "flow_schedule", "-m", tier, *flows.values()]
+               "flow_schedule", "-m", tier, *targets]
     collected = subprocess.run(command, cwd=TESTS.parent, capture_output=True, text=True, check=False,
                                env={**os.environ, "PYTHONPATH": path, "FLOW_SCHEDULE": str(out)})
     assert out.exists(), (collected.stdout[-2000:], collected.stderr[-2000:])
-    return {node: set(generations) for node, generations in json.loads(out.read_text()).items()}
+    return json.loads(out.read_text())
 
 
 @pytest.mark.parametrize(("flows", "tier"), [(kernel_matrix.FLOWS, "gpu"), (kernel_matrix.TPU_FLOWS, "tpu")],
@@ -121,26 +133,32 @@ def test_every_matrix_flow_is_a_test_its_tier_selects(flows, tier, tmp_path):
     unflowed = sorted(family for family in kernel_matrix.CELLS
                       if family not in flows and kernel_matrix.cells_on(family, tier))
     assert not unflowed, f"families whose {tier} cells no flow runs: {unflowed}"
-    missing = sorted(set(flows.values()) - {node.split("[")[0] for node in _scheduled(flows, tier, tmp_path)})
+    found = {node.split("[")[0] for node in _scheduled(list(flows.values()), tier, tmp_path)}
+    missing = sorted(set(flows.values()) - found)
     assert not missing, missing
 
 
 def test_a_gpu_flow_runs_on_the_gpus_of_the_cells_it_holds(tmp_path):
-    """Each GPU flow, whole or each part of it (`gpu_flow.parted`), runs on the GPUs of the generations its
-    cells are pinned to and on no other, as the tier reads its marks: every cell on its own GPU, and no part
-    a GPU runs holding none of its cells (a part marked for its family's every generation ran no cell on an
-    A100, its matrix's cells taken by turn whole)."""
-    scheduled = _scheduled(kernel_matrix.FLOWS, "gpu", tmp_path)
+    """Each GPU flow runs on the GPUs its cells run on and on no other, as the tier reads its marks: a
+    matrix's whole flow on its cells' generations (`FLOWS`, `cells_on`); and each part of every flow in parts,
+    any GPU flow file's (`gpu_flow.in_parts`), on each generation its cells are pinned to, and on another only
+    where it holds an unpinned cell, which any GPU runs. So no cell goes unrun and no part runs on a GPU
+    holding none of its cells (the GEMM kernels flow's parts 1 to 5 once ran on an A100 holding none, every
+    part marked for the flow's every generation)."""
+    files = {flow.split("::")[0] for flow in kernel_matrix.FLOWS.values()}
+    scheduled = _scheduled(sorted({*files, *GPU_FLOWS}), "gpu", tmp_path)
     wrong = {}
     for family, flow in kernel_matrix.FLOWS.items():
-        cells = kernel_matrix.cells_on(family, "gpu")
-        nodes = [node for node in scheduled if node.split("[")[0] == flow]
-        for node in nodes:
-            held = cells if node == flow else gpu_flow.parted(cells, int(node[node.index("[part") + 5:-1]),
-                                                              len(nodes))
-            if scheduled[node] != {cell.generation for cell in held}:
-                wrong[node] = (sorted(scheduled[node]), sorted({cell.generation for cell in held}))
-    assert not wrong, wrong
+        if flow in scheduled:
+            held = {cell.generation for cell in kernel_matrix.cells_on(family, "gpu")}
+            if set(scheduled[flow]["scheduled"]) != held:
+                wrong[flow] = (scheduled[flow]["scheduled"], sorted(held))
+    parts = {node: found for node, found in scheduled.items() if "pinned" in found}
+    for node, found in parts.items():
+        on, pinned = set(found["scheduled"]), set(found["pinned"])
+        if not pinned <= on or not (on <= pinned or found["unpinned"]) or (found["unpinned"] and not on):
+            wrong[node] = found
+    assert parts and not wrong, wrong
 
 
 @pytest.mark.parametrize("family", [family for family in sorted(kernel_matrix.CELLS)
