@@ -33,7 +33,7 @@ from dew.mesh import DILOCO_AXIS
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import spec_partitions, with_partitions
-from dew.state import REPLICA_FIELDS, Replicas, ReplicaState, TrainState
+from dew.state import REPLICA_FIELDS, Replicas, TrainState
 from dew.training.transaction import example_groups, window_dropped
 
 DILOCO_ON_HOST = 8471
@@ -158,14 +158,6 @@ class DiLoCo:
         # A group that rejected an attempt holds a part-filled window of the parameters it leaves: dropped,
         # as a rejection drops one, so its next update pools the met parameters' gradients alone.
         return _dropped(met)
-
-
-def regrouped(inner: ReplicaState, change: Callable[[ReplicaState], ReplicaState]) -> ReplicaState:
-    """`inner` with each group's state as `change` makes it of that group's alone, restacked: a host-side
-    change of a supplied state (`dew.training._fit.afresh`), once a run."""
-    groups = jax.tree.leaves(inner.variables)[0].shape[0]
-    each = [change(jax.tree.map(lambda leaf, group=group: leaf[group], inner)) for group in range(groups)]
-    return jax.tree.map(lambda *made: jnp.stack(made), *each)
 
 
 def _groups_dropped(first, microstep, window):

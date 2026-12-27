@@ -237,6 +237,7 @@ class Stepping[LossT, EffectsT]:
                            copies, split=split, record=settings.record, examples=self.shape.examples,
                            inspection=settings.inspection if sampled else None, skip=settings.skip_nonfinite,
                            apart=separate, resting=self.resting(shardings), calls=self.sampled_passes,
+                           tables=self.staging.tables,
                            placed=None if shardings is None else shardings.variables["params"],
                            handed=None if shardings is None else handed_in(shardings.compute),
                            copy_gradients=at_copies(once, copies or {}, window=split * settings.accumulation,

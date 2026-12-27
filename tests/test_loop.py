@@ -2002,11 +2002,18 @@ def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the
     layout = Layout(min_shard=1, tolerance=1., host_parameters=("params/embed_tokens/embedding",))
     receiving = Trainer(LMObjective(model, 16), optax.adamw(1e-3), mesh=MeshSpec(fsdp=2),
                         advanced=TrainerAdvanced(layout=layout))
-    converted = receiving._staging.received(receiving.objective, state)
+    converted = receiving._as_step(state)
     for tree in (converted.variables["params"], *converted.opt_state[0][1:]):
         table = tree["embed_tokens"]["embedding"]
         assert len(table) == VOCAB + 1
-        np.testing.assert_array_equal(table[-1], 0)
+        np.testing.assert_array_equal(np.asarray(table)[-1], 0)
+    # The same physical width can hold one more real token. That row must not disappear
+    # when a smaller model is handed the state on a layout without padding.
+    larger = Trainer(LMObjective(model.clone(vocab_size=VOCAB + 1), 16), optax.adamw(1e-3),
+                     mesh=MeshSpec(fsdp=2), advanced=TrainerAdvanced(layout=layout))
+    full, _, _ = larger.place()
+    with pytest.raises(ValueError):
+        trainer._as_step(full)
 
 
 def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, int], devices: int,
