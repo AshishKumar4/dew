@@ -24,7 +24,8 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
     file = "tests/test_gpu_vae.py"
     written(tmp_path, {"conftest.py": (
         "import os, pytest\ndef pytest_configure(config):\n"
-        "    for mark in ('gpu', 'users_process'):\n        config.addinivalue_line('markers', mark)\n"
+        "    for mark in ('gpu', 'users_process', 'generations'):\n"
+        "        config.addinivalue_line('markers', mark)\n"
         "def pytest_runtest_setup(item):\n"
         "    users = os.environ.get('DEW_TEST_USERS_ARITHMETIC') == '1'\n"
         "    if users != (item.get_closest_marker('users_process') is not None):\n"
@@ -33,7 +34,7 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
         "def said(name):\n    with open('prepared.log', 'a') as log:\n"
         f"        log.write(' '.join([name, os.environ['JAX_PLATFORMS'], os.environ['{tier_wire.PREPARE}'],\n"
         f"                            os.environ['{tier_wire.UNIT}']]) + chr(10))\n"
-        "def test_decodes():\n    said('test_decodes')\n"
+        "@pytest.mark.generations('sm90', beside=True)\ndef test_decodes():\n    said('test_decodes')\n"
         "@pytest.mark.users_process\ndef test_as_a_user():\n    said('test_as_a_user')\n")})
     interpreter(tmp_path, "3.12")
     monkeypatch.setattr(ci.session, "fetch_fixtures", lambda *_: None)
@@ -43,11 +44,25 @@ def test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_uni
     assert sorted((tmp_path / "prepared.log").read_text().splitlines()) == [
         f"test_as_a_user cpu 1 {units[1]}", f"test_decodes cpu 1 {units[0]}"]
     assert [row["name"] for row in json.loads(out.read_text())["rows"]] == [f"3.12:{unit}" for unit in units]
-    held = ci.lane_units("3.12", [file])
-    monkeypatch.setattr(ci, "lane_units", lambda *_: held)
+    # Only the decode test also runs on Hopper. Its deadline must never leave a stale user's row.
+    monkeypatch.setenv(ci.TIER_GPU, "sm90x2")
     assert ci.gpu_prepared("3.12", [file], out, processes=2, deadline=5.0) == 1
-    assert [row["kind"] for row in json.loads(out.read_text())["rows"]] == [ci.grading.STALE] * 2
+    [late] = json.loads(out.read_text())["rows"]
+    assert (late["name"], late["kind"]) == (f"3.12:{file}", ci.grading.STALE)
     assert len((tmp_path / "prepared.log").read_text().splitlines()) == 2
+
+    # On the A10 each half needs just one process. Both use the whole file's cut, before
+    # separating the arithmetic modes.
+    monkeypatch.setenv(ci.TIER_GPU, "any")
+    record = tmp_path / "weights.json"
+    record.write_text(json.dumps({f"{file}::test_decodes": 8, f"{file}::test_as_a_user": 4}))
+    monkeypatch.setenv("DEW_SPLIT_DURATIONS", str(record))
+    parts = [f"{file}#1/2", f"{file}#2/2"]
+    assert ci.gpu_prepared("3.12", parts, out, processes=2, deadline=600.0) == 0
+    assert {row["name"] for row in json.loads(out.read_text())["rows"]} == {
+        f"3.12:{parts[0]}@users", f"3.12:{parts[1]}"}
+    assert sorted((tmp_path / "prepared.log").read_text().splitlines()[2:]) == [
+        f"test_as_a_user cpu 1 {parts[0]}@users", f"test_decodes cpu 1 {parts[1]}"]
 
 
 def test_a_file_that_does_not_collect_is_its_own_red_row_and_the_lanes_other_files_run(
@@ -67,13 +82,13 @@ def test_a_file_that_does_not_collect_is_its_own_red_row_and_the_lanes_other_fil
                        deadline=600.0) == 0
     rows = {row["name"]: row["exitCode"] for row in json.loads(out.read_text())["rows"]}
     assert rows == {"3.12:tests/test_broken.py": 1, "3.12:tests/test_whole.py": 0}
-    assert ci.collected("3.12", "users_process", []) == {}
+    assert ci.lane_units("3.12", []) == {}
     # A reading that was interrupted is no reading: the lane stops, where one that went on would run its files
     # with no second process and leave green rows of tests that ran nowhere (review).
     (tmp_path / "tests/conftest.py").write_text(
         "import pytest\n"
         "def pytest_collection_modifyitems(config, items):\n"
-        "    if config.option.markexpr == 'users_process':\n"
+        "    if config.option.collectonly:\n"
         "        pytest.exit('interrupted', returncode=2)\n")
     with pytest.raises(SystemExit):
         ci.gpu_lane("3.12", ["tests/test_whole.py"], out, cache="on", processes=1, deadline=600.0)

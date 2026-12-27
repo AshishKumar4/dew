@@ -86,7 +86,8 @@ def _parsed(path: Path) -> Selection | str:
 
 
 def collected(python: str, files: Sequence[str], within: float | None = None, *, marks: str | None = None,
-              tolerant: bool = False) -> tuple[Selection | str, subprocess.CompletedProcess[str]]:
+              tolerant: bool = False, tier_gpu: str | None = None
+              ) -> tuple[Selection | str, subprocess.CompletedProcess[str]]:
     """Run one structured pytest collection pass via `pins`, `within` seconds at most, and return
     `(Selection | error, done)`."""
     here = os.pathsep.join(
@@ -98,19 +99,21 @@ def collected(python: str, files: Sequence[str], within: float | None = None, *,
             [f".venv-{python}/bin/python", "-m", "pytest", "--collect-only", "-q",
              *(["-m", marks] if marks else []),
              *(["--continue-on-collection-errors"] if tolerant else []),
-             "-p", "pins", f"--selection-out={result}", *files],
+             "-p", "pins", f"--selection-out={result}", *([f"--tier-gpu={tier_gpu}"] if tier_gpu else []),
+             *files],
             capture_output=True, text=True, errors="replace", check=False, timeout=within,
             env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": here})
         return _parsed(result), done
 
 
 def selected(python: str, marks: str, files: Sequence[str], within: float | None = None,
-             tolerant: bool = False) -> Selection:
+             tolerant: bool = False, tier_gpu: str | None = None) -> Selection:
     """What one collection pass selected. Tolerant collection still rejects interruption, plugin failure, or
     unattributable errors."""
     if not files:
         return Selection({}, {}, [])
-    selection, done = collected(python, files, within, marks=marks or None, tolerant=tolerant)
+    selection, done = collected(python, files, within, marks=marks or None, tolerant=tolerant,
+                                tier_gpu=tier_gpu)
     if isinstance(selection, Selection):
         if not selection.errors and done.returncode in (0, 5):
             return selection
