@@ -100,6 +100,10 @@ def test_keep_retains_latest_periodic_and_best_tree_steps(tmp_path):
         assert not checkpoints.would_keep(Ranking("loss", loss))
         checkpoints.wait()
     assert [checkpoint.step for checkpoint in checkpoints.kept()] == [3, 4, 8, 9]
+    # Step seven was still a candidate when nine was submitted. Late
+    # evaluation can rank the surviving saves only.
+    checkpoints.scored(9, {"quality": 0.75})
+    assert checkpoints.kept()[-1].metrics["quality"] == 0.75
     assert checkpoints.best == 3
     np.testing.assert_array_equal(checkpoints.restore(step="best")[0]["x"], np.full((3,), 3))
 

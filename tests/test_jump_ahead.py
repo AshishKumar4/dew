@@ -599,19 +599,22 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
         recurrent, context, full = (need_ahead(cut(ROOMY, remat), HYBRID_TEXT)
                                     for remat in ("all_but_recurrence_memory", CONTEXT, "full"))
         assert full < context < recurrent, (full, context, recurrent)
-        # Calibrate the start's peak under a tight limit (`context`) so the midpoint lies between `context`
-        # and the actual tight-device start need, independent of `ROOMY`-vs-tight XLA savings.
-        tight_start = need_ahead(cut(context), HYBRID_TEXT)
+        # A tight device can get a different XLA schedule from ROOMY. The refusal
+        # already measures its first miss, before searching for the nearest place.
+        limit = 2 * full - recurrent
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
+        with pytest.raises(PlanRefused) as refused:
+            planned(cut(limit), HYBRID_TEXT)
+        refused_at_closest(refused.value)
+        headroom = refused.value.probes[0].headroom
+        assert headroom is not None and headroom < 0, refused.value.probes
+        tight_start = limit - headroom
         assert context < tight_start, (full, context, tight_start, recurrent)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
         plan = planned(cut((context + min(recurrent, tight_start)) // 2), HYBRID_TEXT)
-        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
-        with pytest.raises(PlanRefused) as refused:
-            planned(cut(2 * full - recurrent), HYBRID_TEXT)
     probes = plan["probes"]
     assert [probe["fits"] for probe in probes] == [False, True], (full, context, recurrent, probes,
                                                                   plan.get("jump"))
     assert probes[1]["remat"] == CONTEXT and plan["remat"] == CONTEXT, (probes, plan.get("jump"))
     kept = ("narrow", "split", "pipelined", "xla_defaults")
     assert all(probes[1].get(at) == probes[0].get(at) for at in kept), probes
-    refused_at_closest(refused.value)

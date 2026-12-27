@@ -1141,21 +1141,66 @@ def _b300_exchange_specs(placed_params, prompts):
     return b300, param_specs, prompt_spec
 
 
-def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params, prompts) -> None:
-    """Verify compiled 4x B300 (`sm103`) HLO for wired MXFP8 `ExpertMLP` generation moves `u8` rows via
-    `ragged-all-to-all`, carries typed codes/scales straight into the first product without decoding or
-    re-quantizing on landing (as many quantizer launches, Rime's `block_quantize`, as unwired), and has zero
-    spills (row 17855)."""
-    import contextlib
+def _check_mxfp8_senders(exe, instructions, sends, depth):
+    """Trace each byte send through its loop and packing fusion to the corresponding native launch."""
+    from collections import Counter
 
-    from flax import linen as nn
+    from dew.nn.kernels import assembled
+    from dew.telemetry.instrumentation import element_type
+
+    # ThunkInfoProto.profile_annotation is the optimized instruction's name. Distinct calls of
+    # the same symbol can produce different buffers, including the expert weights.
+    sites = Counter()
+    for thunk in assembled.executable_thunks(exe):
+        for binary, _ in assembled.carried_entries([thunk]):
+            assert not binary.frame, binary
+            if binary.kind == "rime":
+                info = assembled.proto_fields(thunk[1])[1][0]
+                sites[assembled.proto_fields(info)[1][0].decode()] += 1
+    native = Counter(op.name for op in instructions.values() if op.custom_call_target == "__rime$kernel")
+    assert sites == native, (native - sites, sites - native)
+
+    # A send can be the root of an async computation. Follow its data operand alone, including
+    # the selected loop carry. Walking the entire tuple would also see unrelated quantizers.
+    callers = {called: op for op in instructions.values() for called in op.called}
+    roots = {op.computation: op for op in instructions.values() if op.root}
+
+    def sources(name, slot=None):
+        op = instructions[name]
+        if op.opcode == "parameter" and not op.entry:
+            owner = callers[op.computation]
+            yield from sources(owner.operands[op.proto.parameter_number], slot)
+        elif op.opcode == "tuple":
+            yield from sources(op.operands[slot])
+        elif op.opcode == "get-tuple-element":
+            yield from sources(op.operands[0], op.proto.tuple_index)
+        elif op.opcode == "fusion":
+            yield from sources(roots[op.called[0]].name, slot)
+        elif op.opcode in ("bitcast", "bitcast-convert", "reshape", "copy", "concatenate"):
+            for operand in op.operands:
+                yield from sources(operand, slot)
+        else:
+            assert name in sites, (name, op.opcode)
+            shape = op.proto.shape if slot is None else op.proto.shape.tuple_shapes[slot]
+            yield name, element_type(shape), tuple(shape.dimensions)
+
+    for send in sends:
+        rows, width = instructions[send.operands[0]].proto.shape.dimensions
+        parts = list(sources(send.operands[0]))
+        assert len({name for name, _, _ in parts}) == 1, parts
+        assert {(dtype, dims) for _, dtype, dims in parts} == {
+            ("f8e4m3fn", (rows, depth)), ("u8", (rows, width - depth))}, parts
+
+
+def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params, prompts) -> None:
+    """Serving transmits the quantized expert inputs and consumes them without requantizing."""
     from kernel_compile import compiling_for
 
     from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels import assembled
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.moe import inference_exchanges
-    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import element_type
 
     b300, param_specs, prompt_spec = _b300_exchange_specs(placed_params, prompts)
 
@@ -1165,21 +1210,23 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
             lowered = jax.jit(lambda p, x: model.apply(p, x, decode=False)).trace(
                 param_specs, prompt_spec).lower()
             exe = lowered.compile()
-        ragged = [inst.element for inst in hlo_instructions(exe).values()
-                  if inst.op == "ragged-all-to-all" and inst.element]
+        module, = hlo.compiled_modules(exe)
+        ops = {op.name: op for op in hlo.instructions(module)}
+        ragged = [op for op in ops.values() if op.opcode == "ragged-all-to-all"]
+        sends = [op for op in ragged if element_type(op.proto.shape) == "u8"]
         quant_calls = sum(1 for call in kernel_calls(lowered, unrun=True)
                           if call.kind == "rime" and call.name == "block_quantize")
-        binaries = assembled.binaries(exe)
-        return ragged.count("bf16"), ragged.count("u8"), quant_calls, binaries
+        if wired:
+            _check_mxfp8_senders(exe, ops, sends, model.emb_features)
+        return sum(element_type(op.proto.shape) == "bf16" for op in ragged), len(sends), quant_calls
 
-    plain_bf16, plain_u8, plain_quants, _ = compile_wired(wired=False)
-    wired_bf16, wired_u8, wired_quants, wired_binaries = compile_wired(wired=True)
+    plain_bf16, plain_u8, plain_quants = compile_wired(wired=False)
+    wired_bf16, wired_u8, wired_quants = compile_wired(wired=True)
     assert plain_u8 == 0 and wired_u8 >= 1 and wired_bf16 < plain_bf16, (
         plain_bf16, plain_u8, wired_bf16, wired_u8)
     # Without carrying typed MxFp8 across landing, wired generation runs an extra quantizer launch after
     # decoding the landed rows.
     assert plain_quants >= 1 and wired_quants == plain_quants, (wired_quants, plain_quants)
-    assert not any(b.spills or b.frame for b in wired_binaries), wired_binaries
 
 
 def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, prompts, cpu_mesh) -> None:

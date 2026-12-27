@@ -355,9 +355,13 @@ def test_processes_that_hold_the_same_rows_read_the_same_share(tmp_path, referen
 STALLED_POOL = """
 import sys, threading, time
 from pathlib import Path
-import dew.training.runtime as runtime
-runtime.EXECUTION_TIMEOUT = sys.argv[2]
-runtime.prepare_process()
+from dew.runtime_calls import handing
+from dew.training import prepare_process
+
+# This pool runs only a reduction. Keep the short execution bound on that
+# workload without timing the first use of unrelated BLAS or DNN libraries.
+with handing(lambda device: {}, ()):
+    prepare_process(xla_flags=f"--xla_gpu_execution_terminate_timeout={sys.argv[2]}")
 import jax, numpy as np
 from jax.sharding import NamedSharding, PartitionSpec
 from dew.training import MeshSpec

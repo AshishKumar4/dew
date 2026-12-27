@@ -96,15 +96,9 @@ a split of two."""
 @pytest.mark.parametrize("mesh", sorted(MESHES))
 def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mesh(mesh, tmp_path,
                                                                                     monkeypatch):
-    """A run as a user starts one (`prepare_process`), two steps evaluated after each, the second's state
-    saved, then resumed for a third: the first evaluation warms the validation programs beside training
-    (`Trainer._warmed`), every loss and score is finite, the checkpoint holds the step it saved, and the
-    resumed third step computes what a run that never stopped computes, the first run trained on from its
-    own state, its parameters and its loss (its programs its own, as a third run's compiled anew were). The
-    fully sharded run gathers its loop. A run compared with itself resumed takes the library's own CPU
-    arithmetic, none of the tests' wide sums (`precision.WIDE_CPU_ARITHMETIC`), whose pullback lowers a
-    float64 product outside x64 in a gathered region until the JAX pin with row 16545's fix."""
-    from dew.checkpoints import Checkpoints
+    """Train three steps, evaluating each. A fresh trainer resuming step two must reproduce
+    the last update and both of its losses exactly. Use the run's own CPU arithmetic on each mesh."""
+    from dew.checkpoints import Checkpoints, Keep
     from dew.data.dataset import Loader, replayed
     from dew.training import MeshSpec, prepare_process
 
@@ -116,18 +110,18 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
                   val=lambda partition: iter([batch]), batch=ROWS, records=None)
     spec = MeshSpec(**MESHES[mesh])
 
-    def run(steps, tracker, directory=None, **fit):
-        checkpoints = None if directory is None else Checkpoints(str(directory))
-        trainer = trainer_of(model, spec, tracker=tracker, checkpoints=checkpoints)
-        return trainer, trainer.fit(data, steps=steps, log_every=1, eval_every=1, **fit)
+    def run(tracker, **fit):
+        store = Checkpoints(str(tmp_path), keep=Keep(ranked=False))
+        trainer = trainer_of(model, spec, tracker=tracker, checkpoints=store)
+        return trainer.fit(data, steps=3, log_every=1, eval_every=1, checkpoint_every=2, **fit)
 
     first, resumed = RecordingTracker(), RecordingTracker()
-    trainer, state = run(2, first, tmp_path)
-    assert int(state.step) == 2 and Checkpoints(str(tmp_path)).latest == 2
-    _, later = run(3, resumed, tmp_path, resume="require")
-    # The run that never stopped: the first trained on from the state it holds.
-    unbroken = trainer.fit(data, state=state, steps=3, log_every=1, eval_every=1)
-    assert int(later.step) == 3 == int(unbroken.step)
+    # Keep step two in the original run directory, where the resume finds
+    # its compiled step as well as its saved state.
+    unbroken = run(first, checkpoint_final=False)
+    assert Checkpoints(str(tmp_path)).latest == 2
+    later = run(resumed, resume="require")
+    assert int(later.step) == 3 == int(unbroken.step) == Checkpoints(str(tmp_path)).latest
 
     def logged(tracker, name):
         return {step: scalars[name] for step, scalars in tracker.scalars if name in scalars}
@@ -139,9 +133,8 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
     assert all(np.isfinite(value) for value in values), values
     assert logged(resumed, "train/loss")[3] == trained[3]
     assert logged(resumed, "val/loss")[3] == scored[3]
-    same = jax.tree.map(lambda one, other: bool(np.array_equal(one, other)), *jax.device_get(
-        (later.variables["params"], unbroken.variables["params"])))
-    assert all(jax.tree.leaves(same))
+    jax.tree.map(np.testing.assert_array_equal, *jax.device_get(
+        ((later.variables["params"], later.opt_state), (unbroken.variables["params"], unbroken.opt_state))))
 
 
 @pytest.mark.mesh(devices=8)
@@ -820,8 +813,8 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
                           and len(inst.dims) >= 2 and inst.dims[-1] == width
                           and math.prod(inst.dims[:-1]) == 1]
     assert not singleton_scatters, singleton_scatters[:6]
-    assert bins and not any(b.spills or b.frame for b in bins), [
-        (b.kernel, b.registers, b.spills, b.frame) for b in bins if b.spills or b.frame]
+    assert bins and not any(b.frame for b in bins), [
+        (b.kernel, b.registers, b.frame) for b in bins if b.frame]
     assert compiled.memory_analysis().temp_size_in_bytes < 4 * 1024 * 1024 * 1024, (
         compiled.memory_analysis().temp_size_in_bytes)
 

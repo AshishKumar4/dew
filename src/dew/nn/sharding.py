@@ -1517,6 +1517,13 @@ def leading_row(stacked, index: tuple[int, ...]):
     indexing."""
     if not index:
         return stacked
+    from dew.nn.host_memory import fetched_at, on_host
+    from dew.nn.kernels.options import program
+
+    if isinstance(stacked, jax.Array) and on_host(stacked):
+        # A gather uses device indices. Slice just this entry before moving it out of host memory.
+        with typed_mesh(stacked):
+            return program(fetched_at, static_argnums=(2,))(stacked, index, tuple(range(len(index))))
     placed = explicit_spec(stacked) if isinstance(stacked, jax.Array) else None
     if placed is None:
         return stacked[index]
@@ -1539,8 +1546,6 @@ def leading_row(stacked, index: tuple[int, ...]):
         raw.mesh, tuple(stacked.shape[:len(index)]), lead_parts_exp, lead_spec,
         out_sharding.spec, lead_axes,
     )
-    from dew.nn.kernels.options import program
-
     with typed_mesh(stacked):
         return program(_take_stage_row, static_argnums=(2,))(stacked, normalized, plan)
 
@@ -2286,12 +2291,21 @@ def _declared_keys(path) -> tuple[int, list[Suffix]]:
     layers over before the parameter's own (`stacked_layers`): its whole path, a leaf of a tree that mirrors
     the params collection under `params`, and a frozen parameter (`dew.batch.freeze`) as the parameter its
     module made."""
+    from dew.nn.dense import collection_index
+
     names = parameter_path(path)
     layers = stacked_layers(path)
     stacked, keys = (0, (names,)) if layers is None else (layers[1], (parameter_path(layers[0][0]), names))
-    unfrozen = [("params", *key[1:]) if key[:1] == (FROZEN,) else key for key in keys]
-    return stacked, [candidate for key, made in zip(keys, unfrozen, strict=True)
-                     for candidate in (key, ("params", *key), made)]
+    candidates = []
+    for key in keys:
+        # A module named "frozen" is part of an optimizer's mirror.
+        # Try the full parameter name before substituting a collection.
+        candidates.extend((key, ("params", *key)))
+        at = collection_index(key)
+        if at is not None and key[at] in ("params", FROZEN):
+            other = "params" if key[at] == FROZEN else FROZEN
+            candidates.append((*key[:at], other, *key[at + 1:]))
+    return stacked, candidates
 
 
 def declared_dispatch(path) -> str:

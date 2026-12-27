@@ -54,7 +54,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA
 from dew._rime import facts, terms
-from dew.algebra import carry, contraction, derive, engine, linear_scan
+from dew.algebra import carry, derive, engine, linear_scan
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits
 from dew.nn.derivatives import Realization, Statement, bind
@@ -72,7 +72,7 @@ from dew.nn.precision import (
     vanishing,
 )
 from dew.nn.programs import read_by
-from dew.nn.sharding import placed_like
+from dew.nn.sharding import placed_like, varied_alike
 
 Axes = tuple[str, ...]
 
@@ -754,13 +754,17 @@ def _read(h, reader, values_read: bool, scale: float | np.floating, *, row_sum: 
     # The coupled token's ordinary read is a sum of elementwise products, not a dot.
     if row_sum:
         return jnp.sum((scale * reader)[:, None] * h, axis=0)
-    dtype = np.asarray(scale).dtype if isinstance(scale, np.floating) else None
+    from dew.nn.kernels.recurrence_algebra import portable_einsum
+
+    # As in the reference, scale the reader before the product. A NumPy scalar has a
+    # declared precision whereas a Python float takes the precision of the reader.
+    reader, *state = varied_alike((reader, *h) if isinstance(h, tuple) else (reader, h))
+    reader = (jnp.asarray(scale) if isinstance(scale, np.floating) else scale) * reader
     if isinstance(h, tuple):
-        left, right = h
-        return (contraction.scaled_contract("j,j,i->i", scale, dtype)(reader, right, left) if values_read
-                else contraction.scaled_contract("i,i,j->j", scale, dtype)(reader, left, right))
-    return (contraction.scaled_contract("j,ij->i", scale, dtype)(reader, h) if values_read
-            else contraction.scaled_contract("i,ij->j", scale, dtype)(reader, h))
+        left, right = state
+        return (portable_einsum("j,j,i->i", reader, right, left) if values_read
+                else portable_einsum("i,i,j->j", reader, left, right))
+    return portable_einsum("j,ij->i" if values_read else "i,ij->j", reader, state[0])
 
 
 class Walk(NamedTuple):
@@ -1291,24 +1295,28 @@ def _paired(left, right, between, issue: Callable | None = None, role: str = "sc
 def _ordinary_pairs(left, right, decay, after) -> jax.Array:
     """One group's pairs by a dot of its decayed factors, as a reference forms them: a decayed factor that
     flushes is the reference's flush."""
+    from dew.nn.kernels.recurrence_algebra import portable_einsum
+
     if after is None:
-        return contraction.portable_einsum("...ik,...ijk->...ij", left, right[..., None, :, :] * decay)
-    return contraction.portable_einsum("...ik,...jk->...ij", left * decay, right * after)
+        return portable_einsum("...ik,...ijk->...ij", left, right[..., None, :, :] * decay)
+    return portable_einsum("...ik,...jk->...ij", left * decay, right * after)
 
 
 def _meant_pairs(left, right, decay, after) -> jax.Array:
     """One group's pairs as the walk means them: the dot of its factors' finite parts, a crossed key's term
     zero, selected (`_crossed`), so a NaN or infinite factor beside a reset reaches no derivative, and a live
     +0 decay multiplies as it is."""
+    from dew.nn.kernels.recurrence_algebra import portable_einsum
+
     def finite(x):
         return jnp.where(jnp.isfinite(x), x, 0.0)
 
     if after is None:
         decayed = jnp.where(_crossed(decay), 0.0, finite(right)[..., None, :, :] * decay)
-        return contraction.portable_einsum("...ik,...ijk->...ij", finite(left), decayed)
+        return portable_einsum("...ik,...ijk->...ij", finite(left), decayed)
     first, second = (jnp.where(_crossed(scale), 0.0, finite(factor) * scale)
                      for factor, scale in ((left, decay), (right, after)))
-    return contraction.portable_einsum("...ik,...jk->...ij", first, second)
+    return portable_einsum("...ik,...jk->...ij", first, second)
 
 
 def _row_power(x: jax.Array) -> jax.Array:
@@ -1428,7 +1436,8 @@ def _factored(left, right, between, joined, issue: Callable, role: str, *, back:
                                            for group in groups))
         off = off[0] if earlier else []
     else:
-        diagonal = contraction.portable_einsum("...ik,...ijk->...ij", own_left, diag_right[:, None] * decay)
+        diagonal = recurrence_algebra.portable_einsum(
+            "...ik,...ijk->...ij", own_left, diag_right[:, None] * decay)
         off = [issue(role, rows[place] * before[place], (keys[place] * after[place]).T)
                for rows, keys, before, after in groups[1:] if after is not None
                for place in range(len(earlier))]

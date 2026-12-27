@@ -36,7 +36,7 @@ from dew.inference.serving_rows import (
 )
 from dew.inference.tasks import shape_bucket
 from dew.nn.protocols import WorksBySlot
-from dew.sampling.strategies import opening_acceptance
+from dew.sampling.strategies import least_draft, opening_acceptance
 
 LEAST_PIECE = 64
 """The narrowest width an admission's pieces are padded to, the least of `shape_bucket`'s a server takes."""
@@ -97,10 +97,10 @@ class Padding:
     """What each step last ran for, a few times of it."""
     spent: dict[Step, float] = dataclasses.field(default_factory=lambda: collections.defaultdict(float))
     """The seconds each smaller step would have saved at most of those that ran in its place."""
-    served: collections.deque[tuple[int, int]] = dataclasses.field(
-        default_factory=lambda: collections.deque(maxlen=64))
-    """Of the last requests that ended, the tokens of its prompt that steps read (`Row.read`) and the
-    iterations it drew at."""
+    served: dict[int, collections.deque[tuple[int, int, int]]] = dataclasses.field(default_factory=dict)
+    """The last roomful of requests to end: prompt tokens read, iterations drawn and the last iteration."""
+    iteration: int = 0
+    occupied: dict[int, int] = dataclasses.field(default_factory=dict)
     last: tuple[Step, float] | None = None
     """The step whose draws this process read last, and the most seconds it ran for as this process saw it."""
     ended: float = 0.0
@@ -161,23 +161,44 @@ class Padding:
             least[tokens] = min(past, least.get(tokens, past))
         return Reading(drawing, fed, tuple(sorted(least.items())))
 
-    def _coming(self, seated: int, groups: int) -> tuple[float, float]:
-        """The prompts that come to each of `groups` an iteration, and the tokens of one, where each of the
-        `seated` rows is followed as it ends by a request like the last that did (`served`)."""
-        if not self.served:
-            return 0.0, 0.0
-        tokens, drew = map(sum, zip(*self.served, strict=True))
-        return seated / groups * len(self.served) / drew, tokens / len(self.served)
+    def completed(self, iteration: int, slots: int, requests: Iterable[tuple[int, int, int, int]],
+                  occupied: dict[int, int]) -> None:
+        """Count iterations where all rows keep drawing as well as those where a request ends."""
+        self.iteration, self.occupied = iteration, occupied
+        for group, tokens, draws, end in requests:
+            if group not in self.served:
+                self.served[group] = collections.deque(maxlen=slots)
+            self.served[group].append((tokens, draws, end))
 
-    def lost_in_lanes(self, ends: Sequence[Sequence[int]], beside: int, width: int, iterations: int, *,
-                      groups: int) -> Callable[[int, int], float]:
+    def _coming(self) -> Callable[[int], float]:
+        """The most pieces arriving per iteration at any group with work waiting, by piece width.
+        A group cannot use another's lanes. Rows that finish first can be much shorter than the rest,
+        so bound their replacement rate by what actually finished, counting quiet iterations too."""
+        rates = []
+        for group, seated in self.occupied.items():
+            if not (done := self.served.get(group)):
+                continue
+            drew = sum(draws for _, draws, _ in done)
+            elapsed = self.iteration - done[0][2] + 1
+            rate = min(seated / drew, 1 / elapsed)
+            rates.append((rate, [read for read, _, _ in done]))
+
+        @functools.cache
+        def pieces(width: int) -> float:
+            return max((rate * sum(-(-read // width) for read in reads)
+                        for rate, reads in rates), default=0.0)
+
+        return pieces
+
+    def lost_in_lanes(self, ends: Sequence[Sequence[int]], beside: int, width: int, iterations: int
+                      ) -> Callable[[int, int], float]:
         """What prompts laid in lanes (`StepSizes.lane`) and the `beside` rows that draw lose (`_lost`) where
         a step reads a count of lanes a group, each of a width: called with both. `ends` counts the lanes of
         each group with any, of the server's `groups`, up to each of its prompts' last, the oldest first.
         Steps of that count read them, and one of the least power of two that holds what they leave."""
         reading, last = self.reading(width, iterations), [end for group in ends for end in group]
         past, drawing, waiting = functools.cache(reading.past), reading.drawing, max(last)
-        coming, each = self._coming(len(last) + beside, groups)
+        coming = self._coming()
 
         def lost(lanes: int, padded: int) -> float:
             whole = max(1, waiting // lanes)
@@ -185,14 +206,14 @@ class Padding:
             rest = past((1 << (left - 1).bit_length()) * padded) if left else 0.0
             steps = [(end - 1) // lanes for end in last]
             behind = sum(at * step if at < whole else (at - 1) * step + drawing + rest for at in steps)
-            share = 0.0 if 2 * lanes >= waiting else coming * each / (lanes * padded)
+            share = 0.0 if 2 * lanes >= waiting else coming(padded) / lanes
             return _lost(len(last), beside, step, behind + sum(steps) * drawing,
                          whole * (step - drawing) + rest, share)
 
         return lost
 
-    def lost_in_rows(self, left: Sequence[Sequence[int]], beside: int, width: int, iterations: int, *,
-                     groups: int) -> Callable[[int, int], float]:
+    def lost_in_rows(self, left: Sequence[Sequence[int]], beside: int, width: int, iterations: int
+                     ) -> Callable[[int, int], float]:
         """What prompts padded a row each and the `beside` rows that draw lose (`_lost`) where a step reads a
         count of rows a group, each padded to a width or cut to it, what is left of its prompt the next
         steps': called with both. `left` holds the tokens left of the prompts of each group with any, of the
@@ -204,7 +225,7 @@ class Padding:
         ends every one is alike, so it plays out those alone, however long the prompts are."""
         reading, prompts = self.reading(width, iterations), sum(map(len, left))
         past, drawing, most = functools.cache(reading.past), reading.drawing, max(map(sum, left))
-        coming, each = self._coming(prompts + beside, groups)
+        coming = self._coming()
 
         @functools.cache
         def pieces(padded: int) -> list[list[tuple[int, int]]]:
@@ -243,7 +264,7 @@ class Padding:
                 behind, before = behind + ending * (clock + at * drawing), at + 1
             assert opening is not None, "prompts that wait"
             first = past(rows * padded)
-            share = 0.0 if 2 * rows * padded >= most else coming * max(1.0, each / padded) / rows
+            share = 0.0 if 2 * rows * padded >= most else coming(padded) / rows
             return _lost(prompts, beside, drawing + first, behind - prompts * (drawing + opening),
                          spent + first - opening, share)
 
@@ -305,6 +326,8 @@ class StepSizes:
     """The tokens of each piece a step lays its prompts in end to end, the oldest prompt first, as many
     pieces of one as it takes and the rest the next step's (`Server._laned`), so its rows are pieces, none
     padded but a prompt's last; None where a row is a prompt, each padded to the longest one's width."""
+    recurrent: bool = False
+    """A prompt spanning lanes passes recurrent state between them. Prefer whole rows on equal work."""
 
     @property
     def whole(self) -> Held:
@@ -407,7 +430,7 @@ class StepSizes:
     def _widths(self, rows: int, least: int, iterations: int) -> list[int]:
         """Block widths a step of `rows` slots per group and at least `least` seated requests can run.
         Empty slots may be anywhere. A price can narrow a scheduled block to a power of two, starting at
-        the width of one token plus one more for each later iteration (`needed`)."""
+        the least profitable draft plus one more for each later iteration (`needed`)."""
         plan = self.rows.placement.plan
         if plan is None or self.whole.tokens == 1 or not iterations:
             return [self.whole.tokens]
@@ -415,7 +438,8 @@ class StepSizes:
         widths = {plan.scheduled(least), *(block for count, block in plan.schedule if least < count <= most)}
         if self.opening is not None:
             limit = max(widths)
-            widths.update(width for width in padded_counts(limit, limit) if width >= iterations)
+            minimum = least_draft(plan) + iterations - 1
+            widths.update(width for width in padded_counts(limit, limit) if width >= minimum)
         return sorted(widths)
 
     def _least(self, needed: Held, compiled: Iterable[Iterable[Sequence[int]]]) -> Held:
@@ -478,8 +502,6 @@ class StepSizes:
         """What sizes the step that prefills each of `spans`, a prompt's tokens `(start, end)` a row and the
         most a piece of it holds (0 for no bound), which it is padded to where that is short of its bucket;
         and pieces that go on from those, up to the token `through`, where one is given."""
-        if self.lane is not None:
-            return Piece(self.lane if spans else 0)
         width = max((min(shape_bucket(end - start, LEAST_PIECE), self.capacity,
                          most if end - start <= most else self.capacity) for start, end, most in spans),
                     default=0)
@@ -498,12 +520,14 @@ class StepSizes:
     def laned(self, lanes: int, *, counted: bool) -> AdmittedSize:
         """The admission of `lanes` lanes a group."""
         width = self.lane if lanes and self.lane is not None else 0
-        return AdmittedSize(lanes, Piece(width), (), counted=counted, alone=False)
+        return AdmittedSize(lanes, Piece(width), counted=counted, laned=True)
 
-    def waiting(self, pieces: Sequence[NextPiece], lost: Callable[[int, int], float] | None) -> Waiting:
+    def waiting(self, pieces: Sequence[NextPiece], lost: Callable[[int, int], float] | None, *,
+                laned: bool) -> Waiting:
         """What a program takes to prefill `pieces`, the next of their prompts, and what they lose at each
         count and width, where that is told (`stand_in`): any that takes a lane, where they lie in lanes."""
-        if self.lane is not None:
+        if laned:
+            assert self.lane is not None, "an admission laid in lanes"
             return Waiting(self.lane, self.lane, Piece(self.lane), ending=True, lost=lost)
         spans = [(piece.start, piece.end, piece.most) for piece in pieces]
         return Waiting(max(piece.end - piece.start for piece in pieces),
@@ -515,6 +539,14 @@ class StepSizes:
         """The slots of each row a prefill on a mesh of its own runs over whose pieces end by `end`; 0 where
         the prompts prefill beside the rows."""
         return 0 if not self.apart else min(shape_bucket(end, LEAST_PIECE), self.capacity)
+
+    def replay_extent(self, prompt: int) -> int:
+        """How far a prompt can grow when replayed with its draws. Only a pool that cannot hold
+        all rows at capacity can preempt one, and a row must fit its group's pages on its own."""
+        rows = self.rows
+        if isinstance(rows, PagedRows) and self.group > 1 and rows.count < self.group * rows.width:
+            return min(self.capacity, rows.count * rows.pages[0].size)
+        return prompt
 
     def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, int]]]
                  ) -> dict[AdmittedSize, Iterable[Held]]:
@@ -528,12 +560,14 @@ class StepSizes:
         earliest: dict[AdmittedSize, int] = {}
         for row, held in rows:
             fields, owns = {tuple(sorted(row.groups)), every}, {row.passes is not None, any_counted}
+            splits = self.rows.chunk is not None or (isinstance(self.rows, PagedRows) and self.rows.stateful)
+            last = self.replay_extent(len(row.prompt)) if splits else len(row.prompt)
             # A piece beside a row's that goes on goes on with it, on a mesh of their own over as many slots.
             beside = ((piece._replace(slots=self.apart_slots(max(piece.slots, slots)), continues=True), end)
                       for piece, end in held.items() for slots in continuing)
             for (piece, end), count, carried, own in itertools.product(
                     itertools.chain(held.items(), beside), counts, fields, owns):
-                for lone in {False, self.iterates and end < len(row.prompt)}:
+                for lone in {False, self.iterates and end < last}:
                     size = AdmittedSize(count, piece, carried, own, lone)
                     earliest[size] = min(earliest.get(size, end), end)
         # Only the steps that fit need their widths and reaches. Programs.admitting_calls adds the

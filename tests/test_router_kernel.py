@@ -112,18 +112,20 @@ def test_a_router_of_each_form_takes_rimes_launch_as_its_xla_route_routes(form):
 
 @RIME_LAUNCHES
 @COMPILES_ON_CPU
-def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device():
-    """FSDP training geometry. Only the 2 local sequences enter each device's launches."""
+def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device(monkeypatch):
+    """The gate is planned once with two local sequences and the entire bias, then launched on those rows."""
+    import rime
     from flax import linen as nn
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
     from sharded import collectives
 
+    from dew._rime.composites import common
     from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.qsa import QSA, QSAIndexer
 
-    router = Router(num_experts=256, in_features=2048, top_k=8, normalize_weights=True)
+    router = Router(num_experts=256, in_features=2048, top_k=8, normalize_weights=True, expert_bias=True)
     indexer = QSAIndexer(QSA(4, 128, 2048, 4), dtype=jnp.bfloat16)
 
     def heads(module, x):
@@ -137,14 +139,29 @@ def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device():
 
     x = jax.ShapeDtypeStruct((16, 1536, 2048), jnp.bfloat16)
     key = jax.random.key(0)
-    gate = jax.eval_shape(router.init, key, x)
+    gate = jax.eval_shape(lambda x: nn.unbox(router.init(key, x)), x)
     params = jax.eval_shape(lambda x: indexer.init(key, x, method=heads), x)
     placement = Expected((("fsdp", 8),), (PartitionSpec("fsdp"), None, None), frozenset())
+    native = rime.codegen_plan_xla_composite
+    planned = []
+
+    def plan(sm, name, operands, *args, **kwargs):
+        if name == "rime.router":
+            planned.append(tuple(operand.shape for operand in operands))
+        return native(sm, name, operands, *args, **kwargs)
+
+    # Start both admission and native planning cold, even after another
+    # test has lowered the same expert geometry.
+    common._VERDICTS.clear()
+    common._plan_of.cache_clear()
+    monkeypatch.setattr(rime, "codegen_plan_xla_composite", plan)
     with nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes:
         lowered = lowered_for(layer, (x, gate, params), "sm103", placement)
     assert not collectives(lowered.compile())
     calls = kernel_calls(lowered)
-    assert any(call.name == "router" and (3072, 256) in call.operands for call in calls), routes
+    [router_call] = [call for call in calls if call.name == "router"]
+    assert router_call.operands == ((3072, 256), (256,)), routes
+    assert planned == [router_call.operands]
 
 
 @RIME_LAUNCHES

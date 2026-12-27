@@ -82,18 +82,19 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
     variables, model, rest = placed(server.variables), server.model, step_rest(server)
     shapes = placed(serving_kernel.joined(server._resident, server._carried))
     with compiling_for(target, mesh):
-        formats, *_ = serving_kernel.resident_formats(
+        formats, chosen, _ = serving_kernel.resident_formats(
             model, variables, server.pad_id, server.rows.placement, 1, shapes,
             serving_kernel.state_shardings(
                 mesh, shapes, offloaded=any(map(on_host, jax.tree.leaves(shapes)))), None, *rest)
-        programs = serving_kernel.decode_programs(formats, None, options.compiler_options())
         size, held = serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)), server.sizes.whole
         (call,) = (server.programs.admitting_calls({size: [held]}) if admitting
                    else [server.programs.decoding_call(held)])
-        compiled, _ = serving_kernel.settled_executable(programs[admitting].executable, (
+        if chosen is not None and not admitting and call.placement == server.rows.placement:
+            return chosen.compiled
+        programs = serving_kernel.decode_programs(formats, None, options.compiler_options())
+        return serving_kernel.Dispatched(programs[admitting]).prepared(
             model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
-            placed(call.admission), *rest))
-    return compiled
+            placed(call.admission), *rest)
 
 
 def _merged_partials(read, launches, instructions) -> bool:
@@ -465,43 +466,18 @@ def test_a_prefill_states_the_rows_it_leaves_with_no_trace_of_its_own():
     its function is traced once. Each size of an admission traced the model again for them."""
     traced = []
 
-    def prefill(weights, rows, settled=False):
-        traced.append(settled)
+    def prefill(weights, rows):
+        traced.append(rows.shape)
         return {"rows": rows @ weights, "first": rows[:, 0]}
 
     shapes = jax.ShapeDtypeStruct((4, 8), jnp.float32), jax.ShapeDtypeStruct((2, 4), jnp.float32)
-    program = serving_kernel.Dispatched(options.answering(prefill, static_argnums=(2,)), varying=(1,))
+    program = serving_kernel.Dispatched(options.answering(prefill), varying=(1,))
     with options.compiled_together():
         beside = program.left(*shapes)
     program.prepared(*shapes)
     for left in (beside, program.left(*shapes)):
         assert {name: leaf.shape for name, leaf in left.items()} == {"rows": (2, 8), "first": (2,)}
-    assert traced == [True]
-
-
-class Unread:
-    """A compile that holds no executable, a compile-only client's, so none of its settled reads is known."""
-
-    def runtime_executable(self) -> None:
-        return None
-
-
-@pytest.mark.parametrize(("learns", "stated"), [(True, [True, False, False]),
-                                                (False, [True, False, True, False])], ids=["alone", "pooled"])
-def test_a_step_refused_its_settled_reads_has_the_next_of_its_kind_compile_once(learns, stated):
-    """Two steps of a server's kind whose compile stating their weights settled is refused: the second
-    compiles once, stating none, but on a server over several processes, whose compiles must not hang on
-    which ended first."""
-    refused, tried = Unread(), []
-
-    def compiled(settled: bool) -> Unread:
-        tried.append(settled)
-        return refused
-
-    settling = serving_kernel.Settling(learns=learns)
-    for _ in range(2):
-        assert serving_kernel.settled_executable(compiled, (), settling=settling) == (refused, False)
-    assert tried == stated
+    assert traced == [shapes[1].shape]
 
 
 def carried(compiled) -> set[tuple[str, str | None]]:
@@ -549,12 +525,11 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
     from test_tuning import _shapes, loss
 
     mesh, _, placed = on_gpus("sm80")
-    program = options.program(lambda x, dt, a, b, c, d, h0, settled: jax.grad(
-        loss, argnums=(0, 1, 2, 3, 4, 5, 6))(x, dt, a, b, c, d, h0), static_argnums=(7,))
+    program = options.program(jax.grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6)))
 
     def compiled(**tuned) -> set[tuple[str, str | None]]:
         dispatched = serving_kernel.Dispatched(program, varying=(), **tuned)
-        return carried(dispatched.prepared(*placed(_shapes(64)))[0])
+        return carried(dispatched.prepared(*placed(_shapes(64))))
 
     with compiling_for("sm80", mesh):
         with tuning.seen() as found:

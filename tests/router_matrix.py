@@ -135,7 +135,6 @@ def supported(case: dict[str, str]) -> bool:
     return _taken(tuple(case.items()))
 
 
-# None where this jaxlib lowers no Rime composite, the launch under test (an aarch64 host's).
 CASES = (
     ('sm90', '60', '2', 'normalized'),
     ('sm80', '60', '8', 'scored'),

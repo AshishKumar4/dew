@@ -179,7 +179,6 @@ def supported(case: dict[str, str]) -> bool:
     return {route.kernel for route in routes if route.choice == case["op"]} == {KERNEL}
 
 
-# No case where this jaxlib lowers no Rime composite (an aarch64 host's).
 CASES = (
     ('sm90', 'rms_norm', 'plain', 'bfloat16', 'narrow'),
     ('sm90', 'swiglu', 'apart', 'float16', 'ragged'),

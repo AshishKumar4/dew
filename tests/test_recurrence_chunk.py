@@ -522,9 +522,10 @@ def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
     assert kernels == {"rime"}, found
 
 
-def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_reference():
-    """GDN-2's and Comba's untied erase (`UNTIED`) named onto Rime's chunked launches at an H100's facts, its
-    tokens and erase vectors 16-bit and its values 16 wide: on par from float64 with its two tokens a token
+@pytest.mark.parametrize("widths", [(16, 16), (11, 9)], ids=["whole", "partial"])
+def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_reference(widths):
+    """GDN-2's and Comba's untied erase (`UNTIED`) on Rime with whole or partial key and value tiles.
+    Its tokens and erase vectors are 16-bit, on par from float64 with its two tokens a token
     (the erase, keys `a` read along `b` under its decay and gate, then the write, no decay or read, its
     query on the second) chunked as the upstream's kernels round them (`sixteen_bit_chunked`, an
     implementation of its own), the truth its recurrence a token at a time (check 1): its output, final
@@ -535,7 +536,7 @@ def test_an_untied_erase_on_rimes_launches_is_as_exact_as_a_16_bit_chunked_refer
     sixteen = functools.partial(jnp.asarray, dtype=jnp.bfloat16)
 
     def drawn(seed):
-        (operands,) = draw(UNTIED, packed=False, seed=seed, value_width=16)
+        (operands,) = draw(UNTIED, packed=False, seed=seed, key_width=widths[0], value_width=widths[1])
         laid = transitioned(UNTIED, operands, seed)
         laid = dataclasses.replace(laid, **{name: sixteen(getattr(laid, name))
                                             for name in ('query', 'key', 'value', 'erase_key', 'erase_read')})
@@ -794,17 +795,17 @@ DOCUMENTS = ((0, 23, 40), (0, 9, 48))
 
 
 def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH,
-                 value_width: int | None = None):
+                 value_width: int | None = None, *, leaves: bool = False):
     """`draw`'s packed operands of `length` tokens (values `value_width` wide where given) over a table of
     `GIVEN` memories a row, with `entries` an entry write a document (`Chunk.entry_key`: two terms a document,
-    a weight a value head), and cotangents of the output and the row's last memory."""
+    a weight a value head), and cotangents of the output and the row's last memory or all its stores."""
     (operands,) = draw(hooks, packed=True, seed=seed, length=length, value_width=value_width)
     keys = jax.random.split(jax.random.fold_in(jax.random.key(seed), 9), 6)
     given = 0.3 * jax.random.normal(keys[0], (ROWS, GIVEN, *operands.state.shape[1:]))
     out = jax.random.normal(keys[1], operands.value.shape)
-    final = jax.random.normal(keys[2], operands.state.shape)
+    final = jax.random.normal(keys[2], (ROWS, HELD, *given.shape[2:]) if leaves else operands.state.shape)
     # The documents' bounds and slots are the call's structure, which the arms close over: no gradient.
-    drawn = dataclasses.replace(operands, state=given, starts=None)
+    drawn = dataclasses.replace(operands, state=given, starts=None, leaves=leaves)
     if entries:
         documents = len(DOCUMENTS[0])
         drawn = dataclasses.replace(
@@ -881,18 +882,20 @@ def document_by_document(hooks, operands, run=None, documents=DOCUMENTS, added: 
         if entry is not None:
             initial = initial + entry
         piece = dataclasses.replace(operands, **fields, state=initial, starts=None, loads=None, stores=None,
-                                    adds=None, held=0, entry_key=None, entry_value=None, entry_weight=None)
+                                    adds=None, held=0, leaves=False, entry_key=None, entry_value=None,
+                                    entry_weight=None)
         out, final = run(hooks, piece)
         dest = jnp.where(store > 0, given + store, table.shape[1] - 1)
         return table.at[rows, dest].set(final), (out, final)
 
     inputs = (fields, load_slots, store_slots, add_slots, _entry_writes(operands))
-    _, (outputs, finals) = jax.lax.scan(step, table, inputs)
+    table, (outputs, finals) = jax.lax.scan(step, table, inputs)
 
     def flat(x):
         return jnp.swapaxes(x, 0, 1).reshape(len(spans), *x.shape[2:])
 
-    return joined_documents(flat(outputs), flat(finals), spans, len(documents))
+    outputs, last = joined_documents(flat(outputs), flat(finals), spans, len(documents))
+    return outputs, table[:, given + 1:-1] if operands.leaves else last
 
 
 def test_a_decoder_of_equal_gated_delta_net_layers_traces_the_portable_walk_once():
@@ -1031,6 +1034,62 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks, 
                     "alone", seeds=8, truth_fn=truth)
 
 
+@pytest.mark.parametrize('kernel', ['xla', 'rime'])
+def test_a_call_in_lanes_leaves_what_each_of_its_documents_does_alone(kernel):
+    """Documents that each begin at a multiple of a chunk's tokens (`Chunk.lane`, a server's prompts in
+    lanes, the last lane's padding before its tokens), one of a lane and a half beside two of a lane and less,
+    and one of a whole row: the output, and the memory each leaves in the slot it stores it in
+    (`Chunk.leaves`), zero at a slot none does, on par from float64 with each document alone from the memory
+    it enters (check 1)."""
+    from generation_support import interprets
+
+    hooks, lane, lanes = HOOKS[4], recurrence.CHUNK_SIZE, 4
+    # Each row's documents, by the lane each begins at and its tokens.
+    documents = [(0, 0, 100), (0, 2, 30), (0, 3, 64), (1, 0, 4 * 64)]
+
+    def places(first: int, tokens: int) -> np.ndarray:
+        """A document's tokens' places in its row: its lanes' in turn, the last's at its end."""
+        whole = (tokens - 1) // lane * lane
+        return first * lane + np.r_[:whole, whole + lane - (tokens - whole):whole + lane]
+
+    def given(seed: int) -> tuple[Chunk]:
+        (operands,) = draw(hooks, packed=False, seed=seed, length=lanes * lane, value_width=16)
+        entering = 0.3 * np.random.default_rng([seed, 2]).standard_normal(
+            (ROWS, lanes, *operands.state.shape[1:]))
+        narrow = {name: getattr(operands, name).astype(jnp.bfloat16 if kernel == 'rime' else jnp.float32)
+                  for name in ('query', 'key', 'value')}
+        return (dataclasses.replace(operands, state=jnp.asarray(entering, jnp.float32), **narrow),)
+
+    def in_lanes(operands: Chunk):
+        loads, stores = np.zeros((2, ROWS, lanes), np.int32)
+        starts, valid = np.zeros((2, ROWS, lanes * lane), bool)
+        for row, first, tokens in documents:
+            at = np.count_nonzero(loads[row])
+            loads[row, at], stores[row, at] = first + 1, first + math.ceil(tokens / lane)
+            starts[row, first * lane], valid[row, places(first, tokens)] = True, True
+        out, left = chunk_on(kernel, hooks, dataclasses.replace(
+            operands, starts=jnp.asarray(starts), valid=jnp.asarray(valid), loads=jnp.asarray(loads),
+            stores=jnp.asarray(stores), held=lanes, leaves=True, lane=lane, independent=True),
+            chunk_size=lane)
+        return jnp.where(valid[..., None, None], out, 0).astype(jnp.float32), left
+
+    def alone(kernel: str, operands: Chunk):
+        out, left = jnp.zeros_like(operands.value), jnp.zeros_like(operands.state)
+        for row, first, tokens in documents:
+            at = places(first, tokens)
+            own, final = chunk_on(kernel, hooks, dataclasses.replace(operands, state=operands.state[
+                row:row + 1, first], **{name: getattr(operands, name)[row:row + 1, at] for name in (
+                    'query', 'key', 'value', 'log_decay', 'beta')}), chunk_size=lane)
+            out = out.at[row, at].set(own[0].astype(out.dtype))
+            left = left.at[row, first + math.ceil(tokens / lane) - 1].set(final[0].astype(left.dtype))
+        return out.astype(jnp.promote_types(out.dtype, jnp.float32)), left
+
+    with generation.assumed("sm90" if kernel == 'rime' and interprets() else None):
+        assert_as_exact(jax.jit(in_lanes), jax.jit(functools.partial(alone, kernel)), given,
+                        f"{kernel} documents in lanes against each alone", seeds=8,
+                        truth_fn=jax.jit(functools.partial(alone, 'xla')))
+
+
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('entries, by_firsts', [(False, False), (True, False), (False, True)],
                          ids=["slots alone", "entry writes", "by firsts alone"])
@@ -1084,12 +1143,14 @@ def narrowed_draw(hooks, seed: int, entries: bool = False, value_width: int | No
     return _bf16(operands, 'beta'), seeded
 
 
-def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone():
+@pytest.mark.parametrize("leaves", [False, True], ids=["last", "stored"])
+def test_a_turned_forked_call_adding_a_slot_is_as_exact_as_each_alone(leaves):
     """A turned forked call whose documents add a second table slot (`Chunk.adds` under `Hooks.turns`, row
-    8284): its output, final memory and every gradient (including the storing document's turns) on par with
-    each document alone (`assert_forked_on_par`, check 1)."""
-    assert_forked_on_par('xla', TURNED, functools.partial(entered_draw, TURNED, entries=True),
-                         f"xla {TURNED} a forked call's documents adding a slot", seeds=32, added=True)
+    8284): its output, returned memories and every gradient (including the storing document's turns) on par
+    with each document alone. A returned store takes its own gradient and those of both its readers."""
+    assert_forked_on_par('xla', TURNED, functools.partial(entered_draw, TURNED, entries=True, leaves=leaves),
+                         f"xla {TURNED} forked documents adding a slot, leaves={leaves}",
+                         seeds=32, added=True)
 
 
 def _gradient_arms(hooks, starts, **shape):
@@ -1127,21 +1188,20 @@ def documents_alone(hooks, run, documents):
     return laid_alone
 
 
-@pytest.mark.parametrize("layout", ["one sequence", "packed"])
-def test_rwkv6_on_rime_is_as_exact_as_fla(layout):
-    """RWKV6's output, final memory and pullback including the current-write weight. One compiled
-    call per layout on Rime's fast bf16 route, judged against fla-core's chunk_rwkv6 and the
-    independent float64 token recurrence at every recorded seed."""
-    from fla_sites import RECORDED, ruled, sites
+@pytest.mark.parametrize("name", ["rwkv6/bf16/one sequence", "rwkv6/bf16/packed", "lightning"])
+def test_the_linear_walk_on_rime_is_as_exact_as_fla(name):
+    """Lightning attention and RWKV6 on Rime's fast bf16 route. Compare the output, final memory
+    and every gradient with recorded fla-core and the independent float64 token recurrence."""
+    from fla_sites import RECORDED, SIMPLE_RECORDED, ruled, simple_gla, sites
     from generation_support import interprets
     from reference_error import as_given, declared_seeds, indexed_recording, recording
 
-    name = f"rwkv6/bf16/{layout}"
     site = sites()[name]
-    seeds = declared_seeds(RECORDED)[name]
+    source = SIMPLE_RECORDED if simple_gla(site.hooks) else RECORDED
+    seeds = declared_seeds(source)[name]
     exact = functools.partial(token_by_token, site.hooks)
     inputs, reference, truth = indexed_recording(
-        recording(RECORDED), name, seeds, inputs_of=site.arrays, leaves=site.leaves,
+        recording(source), name, seeds, inputs_of=site.arrays, leaves=site.leaves,
         truth_fn=jax.jit(lambda arrays: ruled(exact, arrays, site.leaves)))
     walk = functools.partial(chunk_on, "rime", site.hooks)
 

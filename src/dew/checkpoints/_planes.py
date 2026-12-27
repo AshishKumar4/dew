@@ -33,6 +33,7 @@ from orbax.checkpoint._src.serialization import limits
 from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, CompressionSpec
 
 from dew._records import scoped
+from dew.distributed.regions import bounds
 
 if TYPE_CHECKING:
     from jaxlib._jax import Device
@@ -349,18 +350,12 @@ async def _reserved_bytes(limiter, needed: int, fallback_bytes: int | None = Non
         await limiter.release_bytes(charge)
 
 
-def _slice_bounds(index: tuple[slice, ...], global_shape: tuple[int, ...]
-                  ) -> tuple[tuple[int, int], ...]:
-    return tuple((s.indices(dim)[0], s.indices(dim)[1])
-                 for s, dim in zip(index, global_shape, strict=True))
-
-
 def _slice_chunks(
     global_index: tuple[slice, ...], global_shape: tuple[int, ...], itemsize: int, max_raw_bytes: int,
 ) -> list[tuple[tuple[slice, ...], tuple[slice, ...], int]]:
     """Split a shard slice into contiguous sub-chunks whose raw size fits within `max_raw_bytes`."""
-    bounds = _slice_bounds(global_index, global_shape)
-    shape = tuple(stop - start for start, stop in bounds)
+    region = bounds(global_index, global_shape)
+    shape = tuple(stop - start for start, stop in region)
     total_bytes = math.prod(shape) * itemsize
     full_local = tuple(slice(0, dim) for dim in shape)
     if max_raw_bytes <= 0 or total_bytes <= max_raw_bytes or not shape or total_bytes == 0:
@@ -374,7 +369,7 @@ def _slice_chunks(
         split_axis = max(range(len(shape)), key=lambda ax: shape[ax])
     unit_bytes = max(1, total_bytes // max(1, shape[split_axis]))
     step = max(1, max_raw_bytes // unit_bytes)
-    start0, _ = bounds[split_axis]
+    start0, _ = region[split_axis]
     out: list[tuple[tuple[slice, ...], tuple[slice, ...], int]] = []
     for offset in range(0, shape[split_axis], step):
         width = min(step, shape[split_axis] - offset)
@@ -694,7 +689,7 @@ async def read_plane_slice(
     ceiling holds it, else one per chunk, so concurrent shards never deadlock (row 19134)."""
     read = await _opened_read(param, desc, target_dtype, concurrent_bytes, opened)
     asked = [tuple(slice(0, dim) for dim in read.shape)] if slices is None else list(slices)
-    shapes = [tuple(stop - start for start, stop in _slice_bounds(index, read.shape)) for index in asked]
+    shapes = [tuple(stop - start for start, stop in bounds(index, read.shape)) for index in asked]
     total = sum(math.prod(shape) for shape in shapes) * read.dtype.itemsize
     if read.whole(total):
         async with read.reserved(total):
@@ -727,7 +722,7 @@ async def place_plane_slice(
     from jax.sharding import make_single_device_sharding
 
     read = await _opened_read(param, desc, target_dtype, concurrent_bytes, opened)
-    shard_shape = tuple(stop - start for start, stop in _slice_bounds(shard_slices, read.shape))
+    shard_shape = tuple(stop - start for start, stop in bounds(shard_slices, read.shape))
     shardings = {dev: make_single_device_sharding(dev, memory_kind=memory_kind) for dev in devices}
 
     async def put_ready(piece: np.ndarray) -> dict[Device, jax.Array]:

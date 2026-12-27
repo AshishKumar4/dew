@@ -521,11 +521,13 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
             command, {**environment, **capture.variables}, deadline, grace, pid, spy)
     finally:
         stacks = capture.stacks()
-    root, evidence = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS), capture.evidence()
-    if expired:
+    root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
+    signalled = returncode is not None and returncode < 0
+    evidence = capture.evidence((ci.read_text(pid) or "") if signalled else None)
+    if "natives" in evidence:
+        name, record = f"signalled-{name}", f"{dump}\n== native stacks\n{stacks}"
+    elif expired:
         record = dump
-    elif returncode and (returncode < 0 or capture.signalled or capture.recorded):
-        name, record = f"signalled-{name}", f"== native stacks\n{stacks}"
     else:
         return returncode, output, expired, dump, opened, wrote, evidence
     kept = ci.stalls.kept(root, name, record, time.time() - (time.monotonic() - began), streamed=output)
@@ -646,6 +648,7 @@ class Processes:
     segments: int
     first_selected: list[str]
     first_elig: dict[str, Any] = dataclasses.field(default_factory=dict)
+    import_skips: set[tuple[str, str]] = dataclasses.field(default_factory=set)
 
 
 RECORDS = "DEW_RECORDS"
@@ -693,6 +696,8 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
     last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict] | None = None
     first_selected: list[str] = []
     first_elig: dict[str, Any] = {}
+    import_skips: set[tuple[str, str]] = set()
+    captures = []
     recycles = 0
     opens: list[set[str] | None] = []
     writes: set[str] = set()
@@ -717,10 +722,19 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
         returncode, output, expired = last[0], last[1], last[2]
         opens.append(last[4])
         writes |= last[5]
+        captures.append(last[6])
+        provenance = (ci.read_json(collection) or {}).get("import_skips")
         if not recycles:
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
             first_elig = (ci.read_json(elig_file) or {}).get("by_file", {})
         done, _ = ci.reported_cases(report)
+        if isinstance(provenance, list):
+            import_skips.update((node, reason) for node, reason in provenance)
+        else:
+            for case in done:
+                if case.find("skipped") is not None:
+                    node = ci.grading.node_of(case) if case.get("classname") else ci.grading.file_of(case)
+                    import_skips.add((node, "skipped without a collection record"))
         stopped = recycled.read_text() if recycled.is_file() else None
         if (expired or stopped is None or returncode != ci.INTERRUPTED
                 or stopped not in {ci.grading.node_of(case) for case in done}):
@@ -731,37 +745,17 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
         ci.restored(last[5], before, out)
         aside.write_text(json.dumps(sorted({ci.grading.node_of(case) for case in earlier})))
     # Its last's result, its output and what it opened and wrote every process's.
-    returncode, output, expired, dump, _, _, evidence = last
+    returncode, output, expired, dump, _, _, _ = last
+    evidence = ci.natives.combined(captures)
     opened = None if None in opens else {path for each in opens for path in each or ()}
     last = (returncode, "\n".join([*outputs, output]), expired, dump, opened, writes, evidence)
-    return ci.Processes(last, earlier, outputs, recycles + 1, first_selected, first_elig)
-
-
-def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element],
-                  processes: Processes) -> tuple[list[str], list, list[ET.Element]]:
-    """Row `name`'s grade (`red`, `failed`) by its last process's own cases (`own`), joined by its earlier
-    processes' (`ran_in_processes`, run past a recycle): red unless every test its first process selected
-    (recycle.py's `SELECTED`) was reported by one of them, whatever a later collection found (a test a later
-    import no longer defines, or one a later collection dropped unreported, never ran); each earlier one's
-    failures its too, and their cases its tests, timings and cells beside the last's."""
-    file = ci.grading.owning(name)
-    before = [case for case in processes.earlier if ci.grading.of(case, name)]
-    chosen = {node for node in processes.first_selected if ci.grading.owning(node) == file}
-    never_ran = sorted(chosen - {ci.grading.node_of(case) for case in [*before, *own]})
-    if not chosen or never_ran:
-        red = [*red, "its processes, run past a recycle, reported not every test its first selected: "
-               + (", ".join(never_ran[:6]) if chosen else "its first process's selection unread")]
-    if not before:
-        return red, failed, own
-    red_before, failed_before, _ = ci.grading.graded(
-        name, before, processes.earlier, {}, reported=True, returncode=0, expired=None, running=None)
-    return red_before + red, failed_before + failed, before + own
+    return ci.Processes(last, earlier, outputs, recycles + 1, first_selected, first_elig, import_skips)
 
 
 def row_tests(name: str, own: list[ET.Element],
               collection_info: Mapping[str, Any] = MappingProxyType({})) -> dict:
     """Row `name`'s tests, each by its node with its seconds (`tests`): its cases `own`, a run past a
-    recycle's earlier ones among them (`graded_across`); those of them pytest skipped (`skipped`); that they
+    recycle's earlier ones among them (`ran_in_processes`); those pytest skipped (`skipped`); that they
     are the whole attempt's (`attempt_scope`), as trainci's timings read it; and the post-deselection
     `cpu_eligible`/`device_only` node IDs recorded during collection so fresh and cached rows alike carry
     skip eligibility without re-collecting (rows 14313, 18996)."""
@@ -850,13 +844,14 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     # A row named by a test node (`file::test`) is graded by its own cases (`grading.of`), its file's
     # collection and visits its own: a GPU lane runs each such row in a task of its own (`lane_units`).
     for name in tests:
-        own = [case for case in terminal if ci.grading.of(case, name)]
+        own = [case for case in cases if ci.grading.of(case, name)]
         owner = ci.grading.owning(name)
         red, failed, cause = ci.grading.graded(name, own, terminal, counts.get(owner, {}),
                                                reported, returncode, deadline if expired else None,
-                                               running, pid.is_file(), running)
-        if processes.segments > 1:
-            red, failed, own = ci.graded_across(name, red, failed, own, processes)
+                                               running, pid.is_file(), running,
+                                               processes.first_selected if processes.segments > 1 else None,
+                                               [(node, reason) for node, reason in processes.import_skips
+                                                if node == owner or ci.grading.holds(name, node)])
         unobserved, seconds = name not in shares, shares.get(name, 0.0)
         ran.append({"name": ci.row(python, name, group), "exitCode": 1 if red else 0, "seconds": seconds,
                     "output": "\n".join(red + ([dump[:12000]] if dump else [])

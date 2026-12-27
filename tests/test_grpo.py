@@ -497,9 +497,9 @@ def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_poli
     from dew.nn.multimodal import MultimodalTransformer
     from dew.nn.vision import GemmaProjector, SiglipVision
 
-    loop = Loop(3, layers=(1, 3), step_norm=False)
+    loop = Loop(4, layers=(1, 3), exits=(0, 2), step_norm=False)
     decoder = CausalTransformer(vocab_size=16, emb_features=8, num_layers=4, num_heads=2, mlp_features=16,
-                                max_seq_len=16, loop=loop, mixture=Mixture(experts=4, top_k=2))
+                                max_seq_len=16, loop=loop, mixture=Mixture(experts=5, top_k=2))
     model = decoder if not wrapped else MultimodalTransformer(
         decoder, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, image_size=8,
                               patch_size=4),
@@ -520,27 +520,25 @@ def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_poli
     seen = {record.tobytes() for record in records}
     assert seen == {np.asarray(each, records.dtype).tobytes() for each in (stack[0, physical], fresh[0])}
 
-    # A two-pass draw from an engine whose six-pass allocation has
-    # fourteen slots. Inactive slots must not supply expert decisions.
-    wide = np.zeros((forwarded, 14, 2), np.int32)
-    wide[:, :4] = stack
-    wide[:, 4:6] = 3
+    # The six-pass engine leaves ten repeated block entries before the coda entries.
+    # A two-pass draw needs the first of those codas, past eight unused visits.
+    pairs = np.array([(a, b) for a in range(5) for b in range(5) if a != b], np.int32)
+    wide = np.broadcast_to(pairs[:19], (forwarded, 19, 2))
     scheduler = RolloutScheduler(Synchronous(Routed(wide, wide)), groups=2, scorer=objective)
     scheduler.draws_passes(lambda _: 2)
     packed = scheduler(state, {"task_id": np.asarray([31], np.int32)}, jax.random.key(9), objective=objective)
     records = np.asarray(packed[ROUTED_EXPERTS_KEY])[np.asarray(packed[ROUTED_KEY]) != 0]
-    expected = np.concatenate((wide[0, :6], stack[0, 1:3]))
+    expected = wide[0, [0, 1, 2, 3, 4, 5, 1, 2, 1, 2, 14, 3, 3]]
+    assert len(records)
     np.testing.assert_array_equal(records, np.broadcast_to(expected, records.shape))
 
-    # An exit coda that the short phase drops still occupies capacity
-    # in the serving model's record.
+    # A static phase drops its only exit, but the recording engine kept that coda's slots.
     from dew.objectives.rl.sessions import per_entry_routing
 
-    full = decoder.clone(loop=Loop(4, layers=(1, 3), exits=(2,), step_norm=False))
-    short = full.with_passes(2)
+    full = decoder.clone(loop=dataclasses.replace(loop, exits=(2,)))
     call = Call((1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0, routed_experts=wide[:, :13])
     session = Session("31", "31", 0, 0, (call,), Status.COMPLETED, 1.0)
-    replayed = per_entry_routing(session, short, None, capacity=full)
+    replayed = per_entry_routing(session, full.with_passes(2), None, capacity=full)
     np.testing.assert_array_equal(replayed.calls[0].routed_experts, wide[:, :6])
 
 
@@ -810,6 +808,19 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
         error, _ = checked(jnp.asarray(at))
         assert (error.get() is None) == (at == 4)
 
+    # A fixed-width external teacher can be just as empty as a zero-width one. A dummy row's
+    # columns are immaterial, as are the columns after the last committed teacher update.
+    external = trainer_of(distilling, mesh=MeshSpec().build(jax.devices()[:1]))
+    initial = external.place()[0]
+    step = external.compile(initial, distilled)
+    for name, empty in ((DISTILLED_SUPPORT_KEY, -1), (TEACHER_LOG_PROBS_KEY, -np.inf)):
+        corrupt = {**distilled, name: distilled[name].copy()}
+        corrupt[name][0, 4] = empty
+        with pytest.raises(ValueError):
+            step(initial, corrupt)
+        assert bool(distilling.admit_at({**corrupt, VALID_ROWS: np.array([False, True, True])}, 3))
+        assert float(grpo_loss(distilling, params, None, corrupt, updates=4)) == float(alone)
+
     # A rejected sequence contributes no policy gradient. Even if they
     # all fail the band, missing active-teacher columns are still invalid.
     filtered = GRPOObjective(TinyHead(vocab_size=16), 11, oprd_lambda=0.5, oprd_decay_steps=4,
@@ -819,14 +830,35 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
     assert any(not np.isfinite(leaf).all() for leaf in jax.tree.leaves(gradient(params, jnp.asarray(3))))
     assert all(np.all(leaf == 0) for leaf in jax.tree.leaves(gradient(params, jnp.asarray(4))))
 
-    # The source columns are valid. Only the compiled transform removes
-    # them, after host admission, on each part of a split step.
+    # A compiled transform drops all support, including the score columns.
     _, state, step = stepping(distilled, change="teacher removed", objective=scheduled, split=3)
     for at in (0, 4):
         state = dataclasses.replace(state, updates=jnp.asarray(at, state.updates.dtype))
         state, _, _, _, accepted, committed = step(state, distilled)
         assert bool(committed.admitted) == bool(accepted) == (at == 4)
         assert int(state.updates) == at + int(at == 4)
+
+
+def test_a_multimodal_policy_admits_only_the_ids_its_head_scores():
+    """The image token and padding rows have input embeddings but no logits to train."""
+    from dew.nn.multimodal import MultimodalTransformer
+    from dew.nn.vision import GemmaProjector, SiglipVision
+
+    model = MultimodalTransformer(
+        CausalTransformer(vocab_size=32, output_vocab=16, emb_features=8, num_layers=1, num_heads=2,
+                          mlp_features=16, max_seq_len=16),
+        SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, image_size=8,
+                     patch_size=4),
+        GemmaProjector(text_width=8, patches_per_side=2, tokens_per_side=1), family="gemma3",
+        image_token_id=31)
+    distilling = GRPOObjective(model, 11, oprd_lambda=0.5)
+    centered = GRPOObjective(model, 11, score_centering=True)
+    for batch, key, admit in ((_distilled_batch(0), DISTILLED_SUPPORT_KEY,
+                              functools.partial(distilling.admit_at, updates=0)),
+                             (_centered_batch(0), HEAD_IDS_KEY, centered.admit_device)):
+        assert bool(admit(batch))
+        batch[key][0, 4, 0] = 16
+        assert not bool(admit(batch))
 
 
 # --- a head's selected columns, its table split over devices --------------------
@@ -1237,14 +1269,15 @@ def assembled(batch):
             HEAD_LOG_PROBS_KEY: jnp.broadcast_to(jnp.asarray([-0.25, -1.5, -jnp.inf], jnp.float32), shape)}
 
 
-def flagged(batch):
+def flagged(batch, column=HEAD_IDS_KEY, value=16):
     batch = dict(batch)
     bad = batch.pop("flag")[:, None, None] != 0
-    return {**batch, HEAD_IDS_KEY: jnp.where(bad, 16, batch[HEAD_IDS_KEY])}
+    return {**batch, column: jnp.where(bad, value, batch[column])}
 
 
 CHANGES = {
     "heads assembled": assembled,
+    "sentinels": functools.partial(flagged, column=DISTILLED_SUPPORT_KEY, value=-1),
     "teacher removed": lambda batch: {**batch, **{key: batch[key][..., :0]
                                                  for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)}},
     "an id past the head": lambda batch: {**batch, HEAD_IDS_KEY: batch[HEAD_IDS_KEY].at[..., 0].set(16)},
@@ -1335,21 +1368,42 @@ def test_a_step_refusing_its_batch_leaves_the_state_as_it_found_it(settings, spl
     window's fill, whether the step reads it whole, in parts, over a host's variables or commits a window
     apart (rows 18804, 18945: two splits of one objective took one another's preparation), and the good batch
     after it goes on from there, the host reading no count of its window (row 18940)."""
-    good = {**headed(4), "flag": np.zeros(4, np.int32)}
-    bad = {**good, "flag": np.asarray([0, 0, 0, 1], np.int32)}
+    assert_refusal(headed(4), CENTERING, "flagged rows", settings, splits)
+
+
+@pytest.mark.parametrize("layout", [ONE_SHARD, Layout(min_shard=1, host=("variables",))],
+                         ids=["device", "host"])
+def test_a_last_parts_empty_teacher_rejects_the_whole_step_until_decay(layout):
+    """Only the last part loses its teacher. Earlier parts must leave no partial gradient behind."""
+    old = np.zeros((3, 12), np.float32)
+    batch = {**_distilled_batch(0), OLD_LOG_PROBS_KEY: old, BEHAVIOR_LOG_PROBS_KEY: old}
+    objective = GRPOObjective(TinyHead(vocab_size=16), 11, oprd_lambda=0.5, oprd_decay_steps=2)
+    # A single host forward runs inline. Its cached verdict must not replace a split step's.
+    if layout.host:
+        for parts in (1, 3):
+            _, state, step = stepping(batch, change=None, objective=objective, split=parts, layout=layout)
+            assert int(step(state, batch)[0].updates) == 1
+    assert_refusal(batch, objective, "sentinels", {"layout": layout}, (3,), expired=True)
+
+
+def assert_refusal(batch, objective, change, settings, splits, *, expired=False):
+    rows = len(batch[IDS_KEY])
+    good = {**batch, "flag": np.zeros(rows, np.int32)}
+    bad = {**good, "flag": (np.arange(rows) == rows - 1).astype(np.int32)}
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(WindowCount, "read", lambda *_: pytest.fail("the host read its window's count"))
         for split in splits:
-            _, state, step = stepping(good, split=split, **settings)
+            _, state, step = stepping(good, change=change, objective=objective, split=split, **settings)
             window = split * settings.get("accumulation", 1)
-            for at, batch in enumerate((good, bad, good), 1):
+            for at, batch in enumerate((good, bad, good, bad) if expired else (good, bad, good), 1):
                 before = jax.tree.map(np.array, state.variables["params"])
                 clocks = int(state.step), int(state.microstep), filled(state), int(state.updates)
                 state, _, _, _, accepted, committed = step(state, batch)
-                assert (bool(committed.admitted), bool(accepted)) == (batch is good,) * 2, at
+                expected = batch is good or (expired and clocks[3] >= objective.oprd_decay_steps)
+                assert (bool(committed.admitted), bool(accepted)) == (expected,) * 2, at
                 same = jax.tree.leaves(jax.tree.map(lambda held, now: np.array_equal(held, now), before,
                                                     state.variables["params"]))
-                if batch is bad:
+                if not expected:
                     assert all(same) and clocks == (int(state.step), int(state.microstep), filled(state),
                                                     int(state.updates))
                     continue

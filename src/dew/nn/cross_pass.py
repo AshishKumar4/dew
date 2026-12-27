@@ -363,13 +363,12 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
     normalized once for them all and every site's depth query scored in one product (`depth_read`, row
     12923), each site's controller its own (`_merged`). Each merge's parameters are its own as
     `CrossPassMerge` declares them, so a saved decoder loads as it is."""
-    first = merges[0]
-    if any(merge.spec != first.spec or merge.norm_eps != first.norm_eps for merge in merges):
+    spec, eps = merges[0].spec, merges[0].norm_eps
+    if any(merge.spec != spec or merge.norm_eps != eps for merge in merges):
         raise ValueError("merges read one bank together only under one message spec and norm epsilon")
     reads = read if isinstance(read, tuple) else (read,) * len(merges)
     if len(reads) != len(merges):
         raise ValueError(f"{len(reads)} reads for {len(merges)} sites' merges")
-    spec, eps, depth = first.spec, first.norm_eps, first.depth
     if any(watched_or_owned(merge) or watched_or_owned(merge.depth) for merge in merges):
         # A merge a quantization may own or a caller watches runs through its module, each apart: its call
         # captured, intercepted and quantized as any module's (`CrossPassMerge.__call__`).
@@ -386,8 +385,8 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
         wide = at_least_fp32(reads[0].dtype)
         queries = jnp.stack([scale.astype(wide) * kernel[:, 0].astype(wide)
                              for scale, kernel, *_ in parameters], axis=1)
-        mixed = depth_read(bank.astype(reads[0].dtype), queries, norm_eps=depth.norm_eps,
-                           normalize_values=depth.normalize_values, scaled=depth.scaled)
+        mixed = depth_read(bank.astype(reads[0].dtype), queries, norm_eps=eps,
+                           normalize_values=spec.normalize_values, scaled=spec.scaled)
         return tuple(_merged(each, mixed[:, :, site], controller, spec, eps, _timed(at, clock))
                      for site, (each, (_, _, clock, *controller))
                      in enumerate(zip(reads, parameters, strict=True)))

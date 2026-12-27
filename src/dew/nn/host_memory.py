@@ -374,8 +374,8 @@ def fetched_row(tree):
                         if bank_row(leaf) else fetched(leaf), tree, is_leaf=bank_row)
 
 
-def placed_like(leaf: jax.Array, value: jax.Array) -> jax.Array:
-    """`value`, computed in device memory, where `leaf` lies: in host memory for a host leaf."""
+def placed_like(leaf, value: jax.Array) -> jax.Array:
+    """Place the result in host memory where the parameter or any of its planes lies there."""
     return jax.device_put(value, jax.memory.Space.Host) if on_host(leaf) else value
 
 

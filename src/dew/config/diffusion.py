@@ -334,10 +334,9 @@ class DiffusionRunConfig(RunConfig):
         # stay under `params` to train, beside their own `constants`. The
         # adapted denoiser takes the drawn one's place (`substitute`), and the
         # towers, the autoencoder and any frozen teacher stay as built.
-        key = jax.random.key(self.trainer.key)
-        drawn = objective.init(key)
-        adapter = self.lora.apply(objective.model, objective.model_variables(drawn),
-                                  key=jax.random.fold_in(key, 1))
+        drawn, key = self.trainer.adapter_draw(
+            lambda initialize, draw: initialize(draw), objective.initializer)
+        adapter = self.lora.apply(objective.model, objective.model_variables(drawn), key=key)
         heads = {collection: {name: tree for name, tree in drawn[collection].items() if name in LOSS_HEADS}
                  for collection in ("params", "constants") if collection in drawn}
         objective.substitute((adapter.model, *(entry.module for entry in objective.program_key()[1:])))

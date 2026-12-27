@@ -430,12 +430,11 @@ def _prepared(tokens: ModelInputs | jax.Array, coordinates: Coordinates | None =
 
 def prompt_batch(prompt: Sequence[int] | Sequence[Sequence[int]]) -> ModelInputs:
     """One prompt's ids, or several prompts of any lengths, as one left-padded
-    request (`pad_token_rows`): its rows, and an attention mask where they differ, the host's arrays put on
-    the device as they are, which compiles nothing (a run compiled ahead compiles no program of its own)."""
+    request (`pad_token_rows`). Keep its rows and any padding mask on the host until the sampler places
+    the request on its mesh, so gathering its programs ahead transfers no tokens."""
     rows = ([np.asarray(prompt).tolist()] if np.ndim(prompt[0]) == 0
             else [np.asarray(row).tolist() for row in prompt])
-    tokens, fields = pad_token_rows(rows)
-    return ModelInputs(jax.device_put(tokens), jax.device_put(fields))
+    return ModelInputs(*jax.tree.map(np.asarray, pad_token_rows(rows)))
 
 
 @dataclass(frozen=True)
@@ -680,7 +679,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
     untraced: ClassVar[Mapping[str, str]] = {
         "samples": "its preview's budget and sampling (`preview`, `task_settings`), which its loss, draw and "
                    "optimizer do not read",
-        "_prompt": "its preview's prompt (`preview`), which its loss, draw and optimizer do not read"}
+        "_prompt": "the preview's token rows and padding, which the loss, draw and optimizer do not read"}
 
     saved_task = TextGeneration
     settings = TextSettings

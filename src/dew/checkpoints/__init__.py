@@ -80,7 +80,7 @@ from dew.checkpoints._handlers import (
     _handler,
     _local_types,
 )
-from dew.checkpoints._integrity import _digest
+from dew.checkpoints._integrity import _digest, digest_paths
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
 from dew.checkpoints._legacy import (
     Migration,
@@ -92,7 +92,14 @@ from dew.checkpoints._legacy import (
     migrated_fields,
     migration,
 )
-from dew.checkpoints._packed import _stored, _stored_template, _unstored, check_packed, typed_tree
+from dew.checkpoints._packed import (
+    _stored,
+    _stored_template,
+    _unstored,
+    check_packed,
+    digest_records,
+    typed_tree,
+)
 from dew.checkpoints._payloads import (
     _NEEDS,
     MODEL,
@@ -699,15 +706,14 @@ def _from_table_record(recorded: JSON) -> dict[str, np.ndarray]:
 
 
 class _RankedSteps(preservation.PreservationPolicy):
-    """Orbax's retention of a run's steps: each step its rules give a reason to keep, the readers of its
-    items (`roles`), which `Checkpoints._project` cuts it to once the save that changed them has landed."""
+    """Plan the readers of each save. Orbax retains the steps and `_project` keeps the items they read."""
 
     def __init__(self, checkpoints):
         self.checkpoints = checkpoints
 
     def should_preserve(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo], *,
                         context: preservation.PreservationContext) -> Sequence[bool]:
-        held = self.roles(checkpoints, context)
+        held = self.plan(checkpoints, context)
         deleting = self.checkpoints._deleting
         # Orbax deletes a step no reader keeps once this save lands (its `_finalize`): one the last cut's
         # deletion is still in waits for it to end first, any other leaves it running. Orbax asks after
@@ -715,14 +721,12 @@ class _RankedSteps(preservation.PreservationPolicy):
         if deleting is not None and any(not held[checkpoint.step] and checkpoint.step in deleting[2]
                                         for checkpoint in checkpoints):
             deleting[0].join()
-        newest = max((checkpoint.step for checkpoint in checkpoints), default=None)
-        self.checkpoints._plan = None if newest is None else (newest, held)
         self.checkpoints._planned = checkpoints, context
         return [bool(held[checkpoint.step]) for checkpoint in checkpoints]
 
-    def roles(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
-              context: preservation.PreservationContext) -> dict[int, frozenset[str]]:
-        """Union all reasons to keep each step. Rankings and predicates see the same published scores."""
+    def plan(self, checkpoints: Sequence[preservation.PolicyCheckpointInfo],
+             context: preservation.PreservationContext) -> dict[int, frozenset[str]]:
+        """Plan each step's items using the same scores for rankings and predicates."""
         owner, keep = self.checkpoints, self.checkpoints.keep
         records = published_records(owner, [checkpoint.step for checkpoint in checkpoints])
 
@@ -740,12 +744,10 @@ class _RankedSteps(preservation.PreservationPolicy):
                     roles[checkpoint.step].add(role)
 
         kept_whole = MODEL if keep.weights_only else RESUME
-        # Orbax's selectors over the steps in order: the latest among those a resume reads, and among those
-        # a model's reader reads, a weights-only snapshot's or average's (`Decide.save`), their models;
-        # and every `every`-th step.
-        for role in (RESUME, MODEL):
-            held_by = [checkpoint for checkpoint in ordered if role in owner._roles_held(checkpoint.step)]
-            if keep.latest:
+        available = {step: owner._roles_held(step) for step in roles}
+        if keep.latest:
+            for role in (RESUME, MODEL):
+                held_by = [checkpoint for checkpoint in ordered if role in available[checkpoint.step]]
                 chosen(held_by, preservation.LatestN(n=keep.latest), role)
         if keep.every:
             chosen(ordered, preservation.EveryNSteps(interval_steps=keep.every), kept_whole)
@@ -787,8 +789,10 @@ class _RankedSteps(preservation.PreservationPolicy):
                 roles[checkpoint.step].add(PROFILES)
             if checkpoint.step == owner._provisional:
                 roles[checkpoint.step].add(RESUME)
-        return {step: frozenset().union(*(_NEEDS[role] for role in held)) & owner._roles_held(step)
-                for step, held in roles.items()}
+        needed = {step: frozenset().union(*(_NEEDS[role] for role in held)) & available[step]
+                  for step, held in roles.items()}
+        owner._plan = (ordered[-1].step, needed) if ordered else None
+        return needed
 
 
 def _rmtrees(paths: Sequence[epath.Path], failures: list[OSError]) -> None:
@@ -1400,15 +1404,16 @@ class Checkpoints:
         landed(self)
         self._project()
         if isinstance(state, Mapping):
-            profiles, state_tree, frozen, deltas, profile_deltas = None, snapshot.tree, {}, {}, {}
+            profiles, state_tree, frozen, paths, deltas, profile_deltas = None, snapshot.tree, {}, {}, {}, {}
             payloads = {ONE_ITEM: state_tree}
         else:
             self._identify_run()
             # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
             self._hold(artifact, tokenizer)
             profiles = None if weights_only else _profiles_at(snapshot.tree)
-            held, frozen = self._frozen(snapshot.tree, _laid.held_apart, frozen_ema=_laid.frozen_ema,
-                                        rows=NO_TABLES if _laid.staging is None else _laid.staging.tables)
+            held, frozen, paths = self._frozen(
+                snapshot.tree, _laid.held_apart, frozen_ema=_laid.frozen_ema,
+                rows=NO_TABLES if _laid.staging is None else _laid.staging.tables)
             state_tree, deltas, profile_deltas = (
                 _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded)
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
@@ -1426,7 +1431,8 @@ class Checkpoints:
                                 full_tree=snapshot.tree),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
-                  "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping)}
+                  "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
+                  **({"frozen_paths": paths} if paths else {})}
         # The retention policy reads this step's record without waiting for its metadata to commit;
         # a save Orbax refuses leaves the step's committed record as it was, and one it takes replaces it.
         self._staged[step] = _Save(scores, copy.deepcopy(custom),
@@ -1498,10 +1504,8 @@ class Checkpoints:
         return rules
 
     def _project(self) -> None:
-        """Cut each committed step to the items its readers read, as the retention that ran with the newest
-        save decided (`_RankedSteps.roles`, row 4311), once that save has landed: as Orbax deletes a step no
-        reader keeps only once the save that dropped it commits (its `_finalize`), so a save that fails leaves
-        every step as it was. Process 0 records a step's kept items beside them (`PROJECTED`), then deletes
+        """Cut retained steps to their readers' items once the newest save commits. A failed save leaves
+        every step as it was. Process 0 records each step's kept items (`PROJECTED`), then deletes
         the rest, and hands every process the steps it cut; a step whose deletion was cut short reads as cut,
         and its leftovers go at the first projection of a later process. It runs where every process of the
         pool does, in `save`, `wait` and `close`, before the store's collection reads the steps' references
@@ -1526,8 +1530,10 @@ class Checkpoints:
             steps = set(persistent.all_steps())
             swept(self, steps)
             for step, needed in roles.items():
+                if not needed or step not in steps or not self._complete(step):
+                    continue
                 payloads = self._payloads(step)
-                if not needed or step not in steps or ONE_ITEM in payloads or not self._complete(step):
+                if ONE_ITEM in payloads:
                     continue
                 root = epath.Path(self.path(step))
                 kept = [name for name in ROLES if name in needed and name in payloads]
@@ -1566,7 +1572,7 @@ class Checkpoints:
 
     def _frozen(self, state_tree: dict[str, StateLeaf], held_apart: bool = False, *,
                 frozen_ema: bool = False, rows: HeldRows = NO_TABLES
-                ) -> tuple[Mapping[str, object], dict[str, dict[str, str]]]:
+                ) -> tuple[Mapping[str, object], dict[str, dict[str, str]], dict]:
         """Deduplicate frozen collections (and `ema['params']` when `frozen_ema`) into `FROZEN_STORE`, each
         by its digest, a host table's at its own rows (`rows`)."""
         trees = _variable_trees(state_tree)
@@ -1574,12 +1580,15 @@ class Checkpoints:
                                if (name != 'params' or (frozen_ema and path[-1] == 'ema'))
                                and jax.tree.leaves(value)}
                 for path, collections in trees.items()}
-        digests = {}
+        digests, paths = {}, {}
         for path in trees:
             tree = _named(path)
-            digests[tree] = {
-                name: _planes.frozen_store_key(_digest(value, rows.under((*path, name))), value, self.codec)
-                for name, value in held[tree].items()}
+            digests[tree] = {}
+            for name, value in held[tree].items():
+                digest = _digest(value, rows.under((*path, name)))
+                key = _planes.frozen_store_key(digest, value, self.codec)
+                digests[tree][name] = key
+                paths[key] = digest_paths(value)
         root = epath.Path(self.directory) / FROZEN_STORE
         recorded = {digest for values in digests.values() for digest in values.values()}
         if jax.process_index() == 0 and root.exists():
@@ -1606,7 +1615,7 @@ class Checkpoints:
             remaining = {name: value for name, value in collections.items() if name not in values}
             kept_tree = ({name: value for name, value in kept_tree.items() if name != path[0]}
                          if not remaining and len(path) == 1 else _with(kept_tree, path, remaining))
-        return kept_tree, digests
+        return kept_tree, digests, paths
 
     def _store(self, path: epath.Path, value: Variables, held_apart: bool) -> None:
         """One collection held apart written into the frozen store at `path` (`_frozen`)."""
@@ -1664,19 +1673,19 @@ class Checkpoints:
                 # content against the digest the step recorded.
                 # By its leaves' paths: Orbax's metadata holds a tuple's elements in a list
                 # (`orbax.checkpoint.tree.serialize_tree`), the same leaves at the same paths.
-                whole = template is None or _paths(template) == _paths(stored)
-                if template is not None and not whole:
-                    from dew.inference.banks import narrowed
-                    kept = narrowed(template, stored)
-                    _refuse_lacking(_paths(template) - _paths(kept), f"{path} ({name})")
-                    stored, template = narrowed(stored, template), kept
+                whole = True
+                written = stored
                 if template is not None:
+                    requested, source = ocp.tree.to_flat_dict(template), ocp.tree.to_flat_dict(stored)
+                    _refuse_lacking({"/".join(key) for key in requested.keys() - source.keys()},
+                                     f"{path} ({name})")
+                    whole = requested.keys() == source.keys()
                     check_packed(template, custom, root=(*owner, name))
                     with HeldRows.read().under((name,)).reading():
                         _refuse_reshaped(template, stored, f"{path} ({name})")
                     # Read into the template's containers: a sown collection's tuples (Flax's `sow`), which
                     # the metadata lists.
-                    stored = ocp.tree.from_flat_dict(ocp.tree.to_flat_dict(stored), target=template)
+                    stored = ocp.tree.from_flat_dict({key: source[key] for key in requested}, target=template)
                 restore_args = (
                     jax.tree.map(lambda meta: _read(None, meta.dtype), stored) if template is None or on_host
                     else jax.tree.map(lambda meta, want: _read(want, meta.dtype), stored, template))
@@ -1684,8 +1693,11 @@ class Checkpoints:
                     item=stored, restore_args=restore_args, partial_restore=not whole))
                 if whole:
                     tables = HeldRows.read().under((name,))
-                    found = _digest(tree, tables.source if (template is None or on_host or not tables.entries)
-                                    and tables.source is not None else tables)
+                    paths = custom.get("frozen_paths", {}).get(digest)
+                    before = tree if paths is not None or template is None else digest_records(tree, written)
+                    direct = template is None or on_host or not tables.entries
+                    recorded = tables.source if direct and tables.source is not None else tables
+                    found = _digest(before, recorded, paths=paths)
                     if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")
@@ -2244,6 +2256,8 @@ class Checkpoints:
         # The extra leading axis of a byte-plane stack belongs to the encoding.
         # Compare model rows before replacing the requests with their storage form.
         check_packed(state_tree, snapshot.custom_metadata or {})
+        if (recorded := HeldRows.read().source) is not None and recorded.entries:
+            logical = typed_tree(logical, snapshot.custom_metadata or {}, records=True)
         _refuse_reshaped(state_tree, logical, where)
         state_tree, targets, p_plan = _plane_templates(
             state_tree, deltas, p_path, p_deltas, p_node)
@@ -2437,6 +2451,7 @@ class Checkpoints:
 
         def detached():
             self._manager, self._local_manager, self._pending, self._unlanded = None, None, None, None
+            self._planned = self._plan = None
             self._metadata = self._recovery = None
             self._committed.clear()
             self._staged.clear()

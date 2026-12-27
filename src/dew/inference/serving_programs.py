@@ -45,9 +45,9 @@ from dew.inference.serving_kernel import (
     Dispatched,
     Formats,
     Held,
+    Piece,
     Placement,
     PoolPrograms,
-    Settling,
     Shortage,
     Slots,
     admitted_types,
@@ -114,6 +114,7 @@ from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling import decoding
 from dew.sampling.decoding import Finishing, LogitsTransform
 from dew.sampling.guided import Grammar
+from dew.sampling.text import rebuild_position
 from dew.telemetry.compiles import making
 from dew.telemetry.records import traceback_text
 from dew.telemetry.room import stated
@@ -173,8 +174,6 @@ class Programs:
         """The programs that step the rows over the server's cache (`open`)."""
         self.bindings: Bindings = {}
         """The steps bound to the weights served now, which a server drops as it gives those up."""
-        self._settling = Settling(learns=not self.pooled), Settling(learns=not self.pooled)
-        """Whether its decoding steps and its admitting ones compile stating their weights settled."""
         self.movers: dict[str, Callable] = {}
         """The programs that move the pool's pages and tables and its rows' states, by name."""
         self.behind: tuple[Step, Future[float | None]] | None = None
@@ -194,8 +193,8 @@ class Programs:
         self.calls: dict[tuple[Placement, AdmittedSize | None], Call] = {}
         """Each kind of call the steps have made, its admission as shapes."""
         with self.context():
-            self.types = admitted_types(model, variables, pad_id, self.blank(sizes.share, 1, ()),
-                                        self.rows.placement, progress)
+            blank = self.blank(AdmittedSize(sizes.share, Piece(1)))
+            self.types = admitted_types(model, variables, pad_id, blank, self.rows.placement, progress)
             """The recurrent state leaves a row carries between prefill and decode."""
 
     @contextlib.contextmanager
@@ -264,17 +263,15 @@ class Programs:
         return jax.make_array_from_single_device_arrays(whole, self._admitted, [
             jax.device_put(made[self.local.index(group)], device) for device, group in groups.items()])
 
-    def carries(self, width: int, grouped: Sequence[str]) -> dict[str, RowField]:
-        """What each row of an admission of pieces of `width` tokens that carry the `grouped` fields holds, by
-        name (`row_fields`)."""
-        return self._fields(width, grouped, laned=self.sizes.lane is not None)
+    def carries(self, size: AdmittedSize) -> dict[str, RowField]:
+        """Fields of the rows given to an admitting step of this size (`row_fields`)."""
+        return self._fields(size.piece.width, size.fields, laned=size.laned)
 
-    def blank(self, rows: int, width: int, grouped: Sequence[str]) -> Admission:
-        """The shapes of an admission of `rows` rows a group whose pieces, padded to `width` tokens, carry
-        the `grouped` fields, placed as a step's: no array of it is made."""
+    def blank(self, size: AdmittedSize) -> Admission:
+        """Shapes of this admission, placed as a step's. No array is made."""
         def made() -> Admission:
-            return admission_of({name: jnp.zeros((rows * self.groups, *held.shape), held.dtype)
-                                    for name, held in self.carries(width, grouped).items()}, grouped)
+            return admission_of({name: jnp.zeros((size.rows * self.groups, *held.shape), held.dtype)
+                                 for name, held in self.carries(size).items()}, size.fields)
 
         def shaped(leaf: jax.ShapeDtypeStruct, placed: jax.sharding.Sharding | None) -> jax.ShapeDtypeStruct:
             return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed)
@@ -299,7 +296,7 @@ class Programs:
     def admitting_calls(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> list[Call]:
         """The admitting steps of `sizes`: of each the `StepSizes.whole` one, then those that read and run
         what `sizes` gives it."""
-        shapes = {size: self.blank(size.rows, size.piece.width, size.fields) for size in sizes}
+        shapes = {size: self.blank(size) for size in sizes}
         whole = self.sizes.whole
         return [Call(self.sizes.admitting(size, held), shapes[size], size)
                 for size, fewer in sizes.items() for held in (whole, *sorted({*fewer} - {whole}))]
@@ -307,8 +304,7 @@ class Programs:
     def _call(self, size: AdmittedSize | None, held: Held) -> Call:
         """The admitting step of `size`, or the decoding one where None, that reads and runs `held`."""
         return (self.decoding_call(held) if size is None else
-                Call(self.sizes.admitting(size, held), self.blank(size.rows, size.piece.width, size.fields),
-                     size))
+                Call(self.sizes.admitting(size, held), self.blank(size), size))
 
     def decoding_call(self, held: Held) -> Call:
         """The decoding step that reads and runs `held` (`StepSizes.read_to`), as a call."""
@@ -362,11 +358,10 @@ class Programs:
             model, weights, self.pad_id, self.rows.placement, self.sizes.decode_steps, shapes,
             lies, self._admitted, self.transforms,
             self.stopping, self.grammar, self.progress, self.head, pooled=self.pooled,
-            bindings=self.bindings, settling=self._settling[0])
+            bindings=self.bindings)
         step, admitting = (Dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled,
-                                      bindings=self.bindings, settling=settling)
-                           for program, settling in zip(decode_programs(
-                               formats, self._admitted, compiler_options()), self._settling, strict=True))
+                                      bindings=self.bindings)
+                           for program in decode_programs(formats, self._admitted, compiler_options()))
         # The compile that chose the layout is the decoding step: compiling it again at the
         # formats would repeat the server's largest compile (`resident_formats`).
         state = state_shapes(shapes, formats)
@@ -395,20 +390,24 @@ class Programs:
         self.movers = {name: Fetched(program)
                        for name, program in self._mover_programs(self.over.formats).items()}
 
-    def _arguments(self, call: Call, held: tuple[Variables, Slots, Slots] | None = None) -> tuple:
+    def _arguments(self, call: Call, held: tuple[Variables, Slots, Slots] | None = None, *,
+                   timed: int | None = None) -> tuple:
         """What the step of `call` takes: the weights and the state as `held`, or as shapes."""
         weights, *state = held or (self.over.weights, *self.over.state)
-        return (self.over.model, weights, self.pad_id, call.placement, self.sizes.iterations(call.size),
-                *state, self._seating(call), self.transforms, self.stopping, self.grammar, self.progress,
-                self.head)
+        steps = self.sizes.iterations(call.size) if timed is None else timed
+        stopping = self.stopping if timed is None else Finishing.of(())
+        return (self.over.model, weights, self.pad_id, call.placement, steps, *state, self._seating(call),
+                self.transforms, stopping, self.grammar, self.progress, self.head)
 
-    def run(self, call: Call, variables: Variables, resident: Slots, carried: Slots) -> tuple:
+    def run(self, call: Call, variables: Variables, resident: Slots, carried: Slots, *,
+            timed: int | None = None) -> tuple:
         """Run `call`'s step over the weights and the state, its kind remembered (`calls`)."""
         placement, admission, size = call
         if (placement, size) not in self.calls:
             self.calls[placement, size] = call._replace(admission=shapes_of(admission))
-        return self.over.taken(placement, admission)(
-            *self._arguments(call, (variables, resident, carried)))
+        # The layout-choosing executable was compiled for the requests' own criteria.
+        step = self.over.taken(placement, admission) if timed is None else self.over.decoding
+        return step(*self._arguments(call, (variables, resident, carried), timed=timed))
 
     def next_call(self, said: Sequence[Mapping], sized: AdmittedSize, admission: Admission | None,
                   resident: Slots, carried: Slots) -> Call:
@@ -433,9 +432,8 @@ class Programs:
         what is only read here (`telemetry.compiles.making`); and first, with `movers`, the programs that
         change its state between them (`_moving`). Each is lowered in turn and all compile at once, as many
         as the host's cores compile well (`options.compiled_together`), a prefill mesh's own programs among
-        them: one after another, a server prepared for one prompt waited out every step's compile. Where
-        one's compile writes a weight ahead of a read (`Settling`), the rest of its kind compile again at
-        once, stating none. The movers, a few small programs, compile apart from the steps, whose failures
+        them: one after another, a server prepared for one prompt waited out every step's compile.
+        The movers, a few small programs, compile apart from the steps, whose failures
         are none of theirs. Where one of several is refused for the devices' memory each compiles in turn,
         which says which (`_compiled_in_turn`), as every step of a pool of processes does: one refused on a
         process alone is known to the rest before the next. What else compiles here does within an agreement
@@ -444,13 +442,11 @@ class Programs:
             calls, rows = [call for call in calls if call.size not in self.over.refused], set[int]()
             if movers:
                 self.agreed("a server's movers", self._compile_movers, int)
-            stated = self._lowered_together(calls)
+            self._lowered_together(calls)
             for call in calls:
                 if call.size in self.over.refused:
                     continue
                 self._compiled_in_turn(call)
-                if stated != tuple(kind.stated for kind in self._settling):
-                    stated = self._lowered_together(calls)
                 if call.admission is not None:
                     rows.add(call.admission.slots.shape[0] // self.groups * len(self.local))
 
@@ -462,11 +458,10 @@ class Programs:
 
             return max(self.agreed("a server's row keys", keyed, float)[1])
 
-    def _lowered_together(self, calls: Sequence[Call]) -> tuple[bool, ...]:
+    def _lowered_together(self, calls: Sequence[Call]) -> None:
         """Compile at once each step of `calls` not compiled yet, beside the prefills on a mesh of their own
-        of those that admit; whether each kind then states its weights settled (`Settling`). A pool's
-        processes compile in turn; so does a server where one of several is refused for the devices'
-        memory."""
+        of those that admit. A pool's processes compile in turn. So does a server where one of several
+        is refused for the devices' memory."""
         from dew.nn.kernels.compiling import OutOfDeviceMemory
 
         try:
@@ -479,7 +474,6 @@ class Programs:
                         step.lowered(*self._arguments(call))
         except OutOfDeviceMemory as refused:
             _log.info("a server's steps compile one at a time: %s", str(refused))
-        return tuple(kind.stated for kind in self._settling)
 
     def _compile_movers(self) -> int:
         """Compile the programs that change the state between the steps (`_moving`), all at once: how many."""
@@ -566,7 +560,7 @@ class Programs:
         step = self.over.taken(placement, admission)
         if not isinstance(step, Dispatched):
             return None
-        executable, _ = step.prepared(*self._arguments(call))
+        executable = step.prepared(*self._arguments(call))
         held = self._held(placement)
         if held.rows < self.sizes.group:
             self._compile_moved()
@@ -858,11 +852,11 @@ class Programs:
     def _known(self, candidates: Iterable[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
         """What room the devices have now for the admissions compiled, or refused as they compiled, of the
         fields of one of `candidates` (`_fits`)."""
-        alike, over = {(size.fields, size.counted) for size in candidates}, self.over
+        alike, over = {(size.fields, size.counted, size.laned) for size in candidates}, self.over
         # The thread that compiles behind the steps adds to both as they are read.
         compiled = (size for size, held in list(over.admits.items()) if self.sizes.whole in held)
         return self._fits({size for size in (*over.placed, *list(over.refused), *compiled)
-                           if (size.fields, size.counted) in alike})
+                           if (size.fields, size.counted, size.laned) in alike})
 
     def _fits(self, sizes: Collection[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
         """What room the devices have now for each admission of `sizes` that every process has compiled, on
@@ -887,6 +881,21 @@ class Programs:
             return None
         return agreed_fits(sizes, [fits for _, fits in every])
 
+    def price_window(self) -> tuple[int, int, int]:
+        """Width, iterations and initial cursor for timing complete blocks. Leave room for the
+        pending draw and stay on one side of a cache rebuild, preferring the fuller cache."""
+        capacity = self.sizes.capacity
+        switch = rebuild_position(self.over.model)
+        spans = [(0, capacity)] if switch is None else [(0, min(switch, capacity)), (switch + 1, capacity)]
+        room = min(capacity - 1, max(end - start for start, end in spans))
+        width = min(self.sizes.block, room)
+        if width < 2:
+            raise ValueError("pricing requires a speculative block with room to verify a candidate "
+                             "and draw the token after it without a cache rebuild")
+        steps = min(self.sizes.decode_steps, room // width)
+        start = max(end - steps * width for low, end in spans if end - low >= steps * width)
+        return width, steps, start
+
     def seconds(self, held: Held, variables: Variables, resident: Slots, carried: Slots
                 ) -> tuple[float, Slots, Slots, checkify.Error]:
         """The seconds the decoding step that reads and runs `held` takes with every row drawing over a full
@@ -897,11 +906,12 @@ class Programs:
         call = self.decoding_call(held)
         # The two timings set the draft width themselves. A live row-count schedule would clip
         # the wide verify's mask even on a free plan, pricing tokens the model never fed.
-        if (plan := call.placement.plan) is not None and plan.schedule:
+        width, iterations, slots = self.price_window()
+        if (plan := call.placement.plan) is not None and (plan.schedule or plan.block != width):
             call = call._replace(placement=dataclasses.replace(
-                call.placement, plan=dataclasses.replace(plan, schedule=())))
+                call.placement, plan=dataclasses.replace(plan, block=width, schedule=())))
         filled = filling_program(
-            self.over.formats, self.sizes.capacity - self.sizes.decode_steps * self.sizes.block, self.groups,
+            self.over.formats, slots, self.groups,
             self.rows.count if isinstance(self.rows, PagedRows) else 0, held.tokens)
 
         def timed() -> tuple[float, Slots, Slots, checkify.Error]:
@@ -910,7 +920,7 @@ class Programs:
                 for _ in range(6):
                     state, rows = jax.block_until_ready(filled(state, rows))
                     began = time.perf_counter()
-                    error, (state, rows, _) = self.run(call, variables, state, rows)
+                    error, (state, rows, _) = self.run(call, variables, state, rows, timed=iterations)
                     jax.block_until_ready((state, rows))
                     took.append(time.perf_counter() - began)
                     error = jax.tree.map(held_here, error)

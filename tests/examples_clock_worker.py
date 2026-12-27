@@ -131,9 +131,18 @@ def examples_clock(args) -> dict:
         # A branch from the step before the first share's stream ends to the step the last one's does.
         at, length = min(batches) - 1, max(batches) - min(batches) + 1
         options.update(validation=held, cooldowns=Cooldowns(at=(at,), length=length))
-    if args.pause:
-        trainer.fit(chain, stop=Pause(args.pause), **options)
-    state = trainer.fit(chain, **options)
+    if checkpoints is not None:
+        paused = trainer.fit(chain, stop=Pause(args.pause), **options)
+        checkpoints.wait()
+        step, consumed = int(paused.step), Count.host(paused.consumed)
+        assert 0 < step == checkpoints.latest and args.examples * args.pause <= consumed < args.examples
+        restored, _, position = trainer.place()
+        assert int(restored.step) == step and Count.host(restored.consumed) == consumed
+        assert position is not None
+        state = trainer.fit(chain, resume="require", **options)
+        assert int(state.step) > step
+    else:
+        state = trainer.fit(chain, **options)
     dump_params(args.out.with_suffix(".npz"), state.variables)
     trained = [scalars for scalars in tracker.scalars if "train/loss" in scalars]
     counts = {record: sum(scalars[f"train/id_{record}"] for scalars in trained)

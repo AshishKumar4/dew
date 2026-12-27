@@ -1867,9 +1867,8 @@ class _Passes:
         # reads) a saved run's exact resume draws its masks by (row 15682).
         dropped = model.drops_masks or adapter_dropout()
         # A step whose quantized products round their gradients stochastically draws Qwix's stream in
-        # every pass (`QuantizedTrace.rounds_stochastically`), which neither one program's call nor the
-        # scan carries: where it drops no masks of its own its passes are traced apart, each drawing every
-        # stream it reads, as before they were called (`once`), and an initialization's alike.
+        # every pass (`QuantizedTrace.rounds_stochastically`). Where it drops no masks, keep the original
+        # per-pass draws: a scan would split a key over the passes instead.
         trace = _cache.QUANTIZED_TRACE.value
         rounds = trace is not None and trace.rounds_stochastically
         apart = self.train and not dropped and (model.is_initializing() or rounds)
@@ -2291,11 +2290,11 @@ class _Passes:
         check_constancy = (
             self.model.is_initializing()
             or (scope is not None and not is_filter_empty(intersect_filters(scope.mutable, broadcast))))
-        split_rngs: dict[PRNGSequenceFilter, bool]
-        if self.pass_rngs is not None and scope is not None:
-            split_rngs = dict.fromkeys(scope.rngs, False)
-        else:
-            split_rngs = {'params': False, 'dropout': True}
+        # Flax shares a child's counters with later calls at the same path. An exit
+        # must see every stream the final coda can split, including rounding. Keys
+        # already assigned by logical pass (`pass_rng`) need no second split.
+        split_rngs: dict[PRNGSequenceFilter, bool] = {
+            "params": False, DenyList("params"): self.pass_rngs is None}
         scan = nn.scan(later, variable_axes={stacked: 0}, variable_carry='cache' if shared else False,
                        variable_broadcast=broadcast, split_rngs=split_rngs,
                        length=len(steps), metadata_params={nn.PARTITION_NAME: None},

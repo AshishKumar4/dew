@@ -3,8 +3,9 @@ collection, its exit, and the task's deadline, what makes the row red and what t
 `red_as`), each case by its node id (`node_of`) and its file (`file_of`). Loaded by ci.py by its path."""
 
 import json
+import traceback
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 
 STALE = "stale"
 """The kind of a row with no verdict of its tests: one its plan kept on a green record its task did not find
@@ -52,12 +53,30 @@ def of(case: ET.Element, name: str) -> bool:
     return holds(name, node_of(case))
 
 
+def import_skip(call) -> str | None:
+    """A skip raised by pytest's import helper, including one with a caller-supplied reason."""
+    if call.excinfo is None:
+        return None
+    import pytest
+    error = call.excinfo.value
+    if (isinstance(error, pytest.skip.Exception)
+            and any(frame.f_code is pytest.importorskip.__code__
+                    for frame, _ in traceback.walk_tb(error.__traceback__))):
+        return f"{call.when}: {error}"
+    return None
+
+
 def red_as(kind: str, nodes: list[str]) -> dict:
     """What turned a red row red, for grading it again (`land.sh`, `suspect.sh`): `kind` "nodes", its
     `failed` tests alone, by node id; "collect", its file's collection; "deadline", its task's; or
     "whole", its file otherwise (a test that did not collect, a missing import, pytest's own exit); or
     `STALE`, a kept row its task did not run (ci.py's `stale_row`)."""
     return {"kind": kind, "failed": nodes}
+
+
+def import_causes(skips: Iterable[tuple[str, str]]) -> list[dict]:
+    """The precise collector or test responsible for each dependency skip."""
+    return [{"node": node, "kind": "import", "message": reason} for node, reason in skips]
 
 
 def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], deselected: bool,
@@ -81,10 +100,14 @@ def exit_red(code: int | None, cases: list[ET.Element], own: list[ET.Element], d
 
 
 def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: Mapping[str, int],
-           reported: bool, returncode: int | None, expired: float | None, running: str | None, started: bool = True,
-           reached: str | None = None) -> tuple[list[str], list[tuple[ET.Element, str, ET.Element]], dict]:
+           reported: bool, returncode: int | None, expired: float | None, running: str | None,
+           started: bool = True, reached: str | None = None, first_selected: Sequence[str] | None = None,
+           import_skips: Sequence[tuple[str, str]] = ()
+           ) -> tuple[list[str], list[tuple[ET.Element, str, ET.Element]], dict]:
     """Test file `name`'s grade in its task (ci.py's `tested`): what makes its row red, its failed cases, and
-    what turned it red (`red_as`). `own` its cases of the task's JUnit `cases`, `counted` its collection,
+    what turned it red (`red_as`). `own` contains the file's cases across all processes. Only the last
+    process's `cases` can explain its exit. After a recycle, `first_selected` names the required tests.
+    `counted` is the last collection,
     `reported` whether pytest wrote its report, `returncode` pytest's exit; `expired` the task's deadline
     where it ran out of time, `running` the file its time was spent in (its executed log's last visit).
     `started` whether pytest began (executed.py wrote its pid as pytest loaded it): a task whose pytest never
@@ -94,13 +117,10 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     and ended with no report is a red of its file whole, the file it `reached` last and its exit, a signal's
     named, kept for whoever it routes to (a write the runner could not make filed 43 GPU
     tier parts' files as reds)."""
-    failed = [(case, kind, node) for case in own for kind in ("failure", "error")
-              if (node := case.find(kind)) is not None]
+    failed = [(case, node.tag, node) for case in own for node in case if node.tag in ("failure", "error")]
     red = [f"{kind.upper()} {case.get('classname')}::{case.get('name')}: {node.get('message')}"
            for case, kind, node in failed]
-    skipped = [f"SKIPPED on a missing import {case.get('classname')}::{case.get('name')}: "
-               f"{node.get('message')}" for case in own for node in case.iter("skipped")
-               if "could not import" in f"{node.get('message')} {node.text}"]
+    skipped = import_causes(import_skips)
     deselected = bool(counted) and counted["collected"] == counted["deselected"]
     # The executed log's visits name files: a test node's row is spent where its file's test was running.
     spent = expired is not None and (owning(name) == running or running is None)
@@ -109,19 +129,28 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
     # where it fell in another file's test, its own count of reported tests must reach the tests its
     # collection selected (the selection's set-aside ones among the deselected), or it ran in part
     # (row 12179).
-    reported_tests = len({node_of(case) for case in own if case.get("classname")})
+    observed = {node_of(case) for case in own if case.get("classname")}
+    reported_tests = len(observed)
     selected = counted["collected"] - counted["deselected"] if counted else None
+    missing = []
+    if first_selected is not None:
+        chosen = {node for node in first_selected if holds(name, node)}
+        selected = len(chosen)
+        missing = sorted(chosen - observed) if first_selected else ["unreadable initial selection"]
     # A file whose cases say it is red whole already (a failed case, a skip on a missing import) keeps it.
     partial = (expired is not None and not spent and bool(own) and not failed and not skipped
                and (selected is None or reported_tests < selected))
-    unstarted = expired is None and not started and not reported and returncode != 0
+    unstarted = (expired is None and not started and not reported and returncode != 0
+                 and not (failed or skipped))
     exited = [] if (expired is not None and not spent) or unstarted else \
         exit_red(returncode, cases, own, deselected, name, reached)
     unaccounted = ([] if exited or unreached or unstarted or (reported and (own or deselected))
                    else [f"no evidence {name} ran: " + ("pytest wrote no report" if not reported
                                                         else "pytest reported none of its tests, and its "
                                                              "collection shows them not all deselected")])
-    red += skipped + exited + unaccounted
+    red += [f"{item['node']}: {item['message']}" for item in skipped] + exited + unaccounted
+    if missing:
+        red.append("unreported tests after recycling: " + ", ".join(missing))
     if spent:
         red.append(f"{INTERRUPTED} of {expired:.0f} s and was interrupted")
     if unreached:
@@ -135,12 +164,19 @@ def graded(name: str, own: list[ET.Element], cases: list[ET.Element], counted: M
         red.append(f"not graded: pytest never began (its runner exited {returncode} before pytest loaded its "
                    "plugins: the environment, the launch or an install before it); it runs again")
     # A failed case with no class path is a file that did not collect, no test of it.
-    nodes = sorted({node_of(case) for case, _, _ in failed if case.get("classname")})
-    whole = skipped or exited or unaccounted or not nodes or any(not case.get("classname")
-                                                                  for case, _, _ in failed)
+    causes = [{"node": node_of(case), "kind": kind, "message": node.get("message") or ""}
+              for case, kind, node in failed if case.get("classname")] + skipped
+    nodes = sorted({item["node"] for item in causes})
+    whole = missing or exited or unaccounted or not nodes or any(not case.get("classname")
+                                                                 for case, _, _ in failed)
     cause = ({} if not red else red_as(STALE, []) if unreached or unstarted or partial
              else red_as("deadline", []) if spent
-             else red_as("whole", []) if whole else red_as("nodes", nodes))
+             else red_as("whole", []) if whole else red_as("group" if skipped else "nodes", nodes))
+    if nodes:
+        # A failing call and a fixture error can be two JUnit cases with the same node id.
+        cause["failure_causes"] = causes
+        if not cause["failed"]:
+            cause["failed_cases"] = nodes
     return red, failed, cause
 
 

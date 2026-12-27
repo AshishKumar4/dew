@@ -13,7 +13,7 @@ from typing import Protocol
 import jax
 import jax.numpy as jnp
 import numpy as np
-from arm_arithmetic import on_float64_device, on_float64_host, shared, unrewritten
+from arm_arithmetic import IDENTITIES, on_float64_device, on_float64_host, shared, unrewritten
 from jax.extend.core import primitives
 from jax.interpreters import partial_eval as pe
 from store_wire import COMPILED as STORE, running
@@ -36,10 +36,9 @@ transpose, which the kernel's gradient runs, is one too."""
 
 CARRIES = frozenset({jax.lax.add_p, primitives.add_jaxvals_p, jax.lax.sub_p, jax.lax.neg_p,
     jax.lax.convert_element_type_p, jax.lax.reshape_p, jax.lax.transpose_p, jax.lax.broadcast_in_dim_p,
-    jax.lax.squeeze_p, jax.lax.copy_p, jax.lax.reduce_precision_p, jax.lax.slice_p, jax.lax.dynamic_slice_p,
+    jax.lax.squeeze_p, jax.lax.reduce_precision_p, jax.lax.slice_p, jax.lax.dynamic_slice_p,
     jax.lax.concatenate_p, jax.lax.stack_p, jax.lax.unstack_p, jax.lax.pad_p, jax.lax.select_n_p,
-    jax.lax.optimization_barrier_p,
-    primitives.name_p, jax.lax.psum_p, primitives.psum_invariant_p, primitives.reduce_scatter_p,
+    *IDENTITIES, jax.lax.psum_p, primitives.psum_invariant_p, primitives.reduce_scatter_p,
     jax.lax.all_gather_p, primitives.all_gather_invariant_p, jax.lax.all_to_all_p, jax.lax.ppermute_p,
     primitives.pvary_p})
 """The operations that carry the terms of sums into a leaf without making
@@ -624,7 +623,7 @@ def _carried(equation) -> list[int]:
     if not all(_real(var) or not jnp.issubdtype(var.aval.dtype, jnp.inexact) for var in equation.outvars):
         return []
     floats = [index for index, var in enumerate(operands) if _real(var)]
-    if (primitive in CARRIES or _body(equation) is not None or programs.control_flow(primitive)
+    if (primitive in CARRIES or arithmetic_body(equation) is not None or programs.control_flow(primitive)
             or primitive is primitives.shard_map_p):
         return floats
     if _moved(equation) or primitive in SCALING:
@@ -640,13 +639,16 @@ def _moved(equation) -> bool:
         equation.invars[0].aval.shape[axis] == 1 for axis in equation.params["axes"])
 
 
-def _body(equation):
-    """The jaxpr and constants a call runs (`dew.nn.programs.called`: a jit, a remat, a custom rule's primal,
-    a marked span, each evaluated op by op as the computation's own), or None. A shard_map's per-device
-    program is evaluated too, on each device's blocks (`_mapped`); a body that runs elsewhere, a Pallas
-    kernel, is one operation, its outputs their own size."""
+def arithmetic_body(equation):
+    """A numerical check follows a forced XLA call into its arithmetic. Opening that same
+    call in an executable rewrite would lose its explicit placement on XLA."""
     body = programs.called(equation)
-    return None if body is None else (body, body.consts)
+    if body is None and "call_jaxpr" in equation.params:
+        from dew._rime.composites.common import _xla_passthrough_primitive
+
+        if equation.primitive is _xla_passthrough_primitive():
+            return equation.params["call_jaxpr"]
+    return body
 
 
 def _sized(value):
@@ -666,10 +668,9 @@ def _applied(equation, inputs, given, wanted: bool, compiling: bool = False, rul
     primitive, params = equation.primitive, equation.params
     if primitive is primitives.platform_index_p:
         return [_platform(equation)], [None]
-    body = _body(equation)
     walked = wanted or rule is not None
-    if walked and body is not None:
-        return evaluated(*body, inputs, given, compiling, rule, used)
+    if walked and (body := arithmetic_body(equation)) is not None:
+        return evaluated(body, body.consts, inputs, given, compiling, rule, used)
     # A branch picks by its selector alone: one known (a platform's, `_platform` or `branches_platforms`)
     # walks its branch beside traced operands, never every dead one (a platform's other branches, primitives
     # no rule evaluates).

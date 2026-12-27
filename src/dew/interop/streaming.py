@@ -158,8 +158,8 @@ def materialize(tree: LazyTree) -> LazyTree:
 def cast_as_read(values: Variables, dtype: DTypeLike | None) -> Variables:
     """An export's tree at the requested storage precision (`Storage`), cast where it lies only as
     it is read, so no device holds a second copy of the model (`StoredRow`, of a leaf its whole; `Deferred`),
-    and not at all where an encoder reads it (`as_held`). A packed leaf decodes as it does, exactly, which its
-    source's format encodes back (`dew.quantization.deferred_packed`)."""
+    and not at all where an encoder reads it (`as_held`). A packed leaf decodes exactly, then rounds
+    only where the export sends the decoded weights themselves."""
     from dew.quantization import PackedDecode
 
     from .weights import Storage
@@ -169,13 +169,13 @@ def cast_as_read(values: Variables, dtype: DTypeLike | None) -> Variables:
         return values
 
     def cast(path, leaf):
-        packed = isinstance(leaf.bank if isinstance(leaf, StoredRow) else leaf, PackedDecode)
-        if packed or not jnp.issubdtype(leaf.dtype, jnp.floating):
+        if not jnp.issubdtype(leaf.dtype, jnp.floating):
             return leaf
         target = storage.leaf(path, np.dtype(leaf.dtype))
         if leaf.dtype == target:
             return leaf
-        return (StoredRow(leaf, ()) if isinstance(leaf, jax.Array | np.ndarray) else leaf).sent_as(target)
+        row = StoredRow(leaf, ()) if isinstance(leaf, jax.Array | np.ndarray | PackedDecode) else leaf
+        return row.sent_as(target)
     return jax.tree_util.tree_map_with_path(cast, values)
 
 
@@ -327,13 +327,17 @@ class WeightLayout:
         value = value.reshape(self.shape)
         return value if self.dtype is None else value.astype(self.dtype)
 
+    def check_shape(self, tensor: np.ndarray) -> None:
+        """Check a stored tensor's geometry without reading its data."""
+        if tensor.shape != self.shape:
+            raise ValueError(f"{self.name} stores {self.shape}, not {tensor.shape}")
+
     def restored(self, tensor: np.ndarray, shapes: Sequence[tuple[int, ...]]) -> list[np.ndarray]:
         """The leaves of `shapes`, each of `paths` in order (an expert's slice of each, past its expert
         axis, where `expert_index` is set), whose export is `tensor`: `export`'s inverse, its padding
         dropped, its transpose undone and its concatenation split, each leaf's share of every chunk its
         own where it interleaves them (`chunks`)."""
-        if tensor.shape != self.shape:
-            raise ValueError(f"{self.name} stores {self.shape}, not {tensor.shape}")
+        self.check_shape(tensor)
         if len(shapes) != len(self.paths):
             raise ValueError(f"{self.name} is built of {len(self.paths)} leaves, not {len(shapes)}")
         axis = 0 if self.concatenate is None else self.concatenate % len(shapes[0])

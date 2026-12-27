@@ -35,6 +35,7 @@ def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from test_serving_engine import Named, weights
 
+    from dew.inference import engine
     from dew.inference.scoring import ScoringServer
     from dew.nn.backbones.layer_names import Stacked, StoredRow
 
@@ -42,37 +43,111 @@ def reloaded(*, pooled: bool, ranks: tuple[int, int] = (0, 1)) -> bool:
     mesh = Mesh(np.array(_target(ranks)).reshape(2, -1), ("rank", "device"))
     rows = np.arange(16, dtype=np.float32).reshape(4, 4)
 
-    def distributed(axis):
-        return jax.make_array_from_callback(rows.shape, NamedSharding(mesh, P(axis)), lambda i: rows[i])
+    def distributed(axis, grid=mesh, dtype=np.float32):
+        return jax.make_array_from_callback(rows.shape, NamedSharding(grid, P(axis)),
+                                            lambda i: rows[i].astype(dtype))
 
-    def update(weight, axis):
-        parts = Stacked([distributed(axis), rows + 1], (2,))
-        return {**jax.device_put(weights(weight), second), "table": distributed(axis), "stack": parts,
-                "local": distributed(axis), "joined": Stacked([distributed(axis), distributed(axis)], (2,)),
-                "selected": StoredRow(distributed(axis), (1,))}
+    shared = distributed("rank" if pooled else "device")
+
+    def update(weight, source, other=None):
+        # The first participant holds both operands together, the last on two devices.
+        local_rows = [jax.device_put(rows + i, first if not i or jax.process_index() == ranks[0] else second)
+                      for i in range(2)]
+        return {**jax.device_put(weights(weight), second), "table": source, "local": source,
+                "separate": Stacked(local_rows, (2,)),
+                "stack": Stacked([source, rows + 1], (2,)),
+                "joined": Stacked([source, source if other is None else other], (2,)),
+                "bank": Stacked([StoredRow(shared, (i,)) for i in range(4)], (4,)),
+                "selected": StoredRow(source, ())[-1]}
 
     old = {**weights(1.0), "table": rows, "stack": np.stack((rows, rows)), "joined": np.stack((rows, rows))}
     served = jax.device_put(old, first)
+    served["bank"] = jax.device_put(np.zeros_like(rows), first)
     served["selected"] = jax.device_put(rows[0], first)
     local = NamedSharding(Mesh(np.array([second]), ("device",)), P())
     served["local"] = jax.device_put(np.zeros_like(rows), local)
     if pooled:
         served["table"] = distributed("rank")
+    stack = np.stack((rows, rows + 1))
+    served["separate"] = (jax.make_array_from_callback(stack.shape, NamedSharding(mesh, P("rank")),
+                                                        lambda i: stack[i]) if pooled
+                           else jax.device_put(stack, first))
     server = ScoringServer(Named("before"), served)
-    server.reload(Named("after"), update(2.0, "rank" if pooled else "device"))
-    if not pooled:
+    other = None
+    if len(ranks) < jax.process_count():
+        # This server occupies one replica of the source. Its two ranks cover the leading dimension
+        # together. A source split over all four ranks leaves half its rows out of reach.
+        devices = [next(d for d in jax.devices() if d.process_index == rank)
+                   for rank in range(jax.process_count())]
+        training = Mesh(np.array(devices).reshape(-1, len(ranks)), ("data", "fsdp"))
+        source = distributed("fsdp", training, np.float16)
+        incomplete = distributed(("data", "fsdp"), training)
+        if jax.process_index() == ranks[-1]:
+            other = distributed("fsdp", training, np.float16)
+    else:
+        source = distributed("rank" if pooled else "device")
+        incomplete = None if pooled else distributed("rank")
+    transfers, copy = [], engine._local_copy
+
+    def copied(leaf, *args):
+        if leaf is shared:
+            transfers.append(leaf)
+        return copy(leaf, *args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(engine, "_local_copy", copied)
+        server.reload(Named("after"), update(2.0, source, other))
+    assert len(transfers) == 1
+    np.testing.assert_array_equal(server.variables["bank"], rows)
+    for shard in server.variables["separate"].addressable_shards:
+        np.testing.assert_array_equal(shard.data, stack[shard.index])
+    if pooled:
+        different = {**update(3.0, source), "selected": StoredRow(source, (jax.process_index(),))}
         with pytest.raises(ValueError):
-            server.reload(Named("incomplete"), update(3.0, "rank"))
+            server.reload(Named("different"), different)
+        # A partial row and an unsliced operand can share one distributed program.
+        together = {**update(2.0, source), "separate": Stacked([
+            StoredRow(served["separate"], (1,)), shared], (2,))}
+        server.reload(Named("after"), together)
+        for shard in server.variables["separate"].addressable_shards:
+            np.testing.assert_array_equal(shard.data, stack[::-1][shard.index])
+    if incomplete is not None:
+        with pytest.raises(ValueError):
+            server.reload(Named("incomplete"), update(3.0, incomplete))
+        _partial(server, update(2.0, source), incomplete, rows, pooled=pooled)
+        server.reload(Named("after"), update(2.0, source, other))
     np.testing.assert_array_equal(server.variables["stack"], np.stack((rows, rows + 1)))
     np.testing.assert_array_equal(server.variables["joined"], np.stack((rows, rows)))
     np.testing.assert_array_equal(server.variables["local"], rows)
     assert server.variables["local"].sharding == local
-    np.testing.assert_array_equal(server.variables["selected"], rows[1])
+    np.testing.assert_array_equal(server.variables["selected"], rows[-1])
     for shard in server.variables["table"].addressable_shards:
         np.testing.assert_array_equal(shard.data, rows[shard.index])
     reply = server.submit("score")
     server.run()
     return reply.result() == ("after", "after", "score", 2.0) and server.variables["w"].devices() == {first}
+
+
+def _partial(server, chosen, incomplete, rows, *, pooled):
+    """A row or a run may be complete even though the bank holding it is not."""
+    import numpy as np
+    import pytest
+    from test_serving_engine import Named
+
+    from dew.nn.backbones.layer_names import Stacked, StoredRow
+
+    chosen["selected"] = StoredRow(incomplete, (-1 if pooled else 0,))
+    if pooled:
+        # Ranks 2 and 3 own the last two rows. Repeat and reorder them in the target bank.
+        order = [-1, -2, -1, -2, -2, -1, -2, -1]
+        chosen["joined"] = Stacked([StoredRow(incomplete, (i,)) for i in order], (2, 4))
+        server.reload(Named("after"), chosen)
+        np.testing.assert_array_equal(server.variables["joined"], rows[order].reshape(2, 4, 4))
+        with pytest.raises(ValueError):
+            server.reload(Named("missing"), {**chosen, "selected": StoredRow(incomplete, (1,))})
+    else:
+        server.reload(Named("after"), chosen)
+    np.testing.assert_array_equal(server.variables["selected"], rows[-1 if pooled else 0])
 
 
 def _target(ranks=(0, 1)):

@@ -41,7 +41,7 @@ from jax.sharding import (
 )
 
 from dew import _cache, _environment, _facts, _records, _stated, communicators
-from dew._devices import RIME_PLATFORMS, deviceless, run_flag, xla_flag
+from dew._devices import deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._rime import facts as _rime_facts
 from dew._stated import Unestablished
@@ -372,8 +372,8 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     # JAX lowers a program for Rime's PJRT plugin as for XLA's CUDA backend, and both number their devices
     # from 0, so the compiler is the executable's: XLA's, as every fingerprint before Rime's, states none.
     devices = compiling.devices_of(lowered)
-    if devices is not None and next(iter(devices)).platform in RIME_PLATFORMS:
-        compiler_opts.append(("compiler", "rime"))
+    if devices is not None and (build := _cache.rime_build(next(iter(devices)))) is not None:
+        compiler_opts.append(("rime_pjrt", build))
     const_digests = _constant_fingerprints(lowered) if constants(lowered) else ()
     return _rime.derive_program_binding_key(
         text_digest(lowered),

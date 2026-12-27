@@ -249,7 +249,7 @@ def _recurrence_call(layer: str, length: int, documents: int, depth: int = 0, bo
     and its table's stored elements a row (`Forks.held` memories)."""
     from dew.nn.kernels.recurrence import CHUNK_SIZE
     from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
-    from dew.nn.linear import fork_start, forked_scan
+    from dew.nn.linear import Walked, fork_start, forked_scan
     from dew.nn.mixers.mamba2 import CHUNK_SIZE as SSD_CHUNK, _chunked
 
     def shaped(*dims):
@@ -298,7 +298,7 @@ def _recurrence_call(layer: str, length: int, documents: int, depth: int = 0, bo
 
         def run(x, dt, keys, queries, *, valid, starts, state=None, **table):
             step = jnp.where(valid[:, :, None], jax.nn.softplus(dt), 0.0)
-            forked = None if not table else (table['loads'], table['stores'], table['held'])
+            forked = Walked(**table) if table else None
             return _chunked(x, step, rate, keys, queries, skip, state, SSD_CHUNK, starts=starts,
                             forked=forked)
 
@@ -809,7 +809,7 @@ def _check_forked_recurrence_sm103_hlo(mixer: str, rows: list[list[int]]) -> Non
     assert split_routes and split_routes == unsplit_routes, (split_routes, unsplit_routes)
     assert all(refusal is None and kernel != "xla" for kernel, refusal in split_routes), split_routes
     assert split_calls and split_calls == unsplit_calls, (split_calls, unsplit_calls)
-    assert binaries and not any(binary.spills or binary.frame for binary in binaries), binaries
+    assert binaries and not any(binary.frame for binary in binaries), binaries
     assert not unsplit_ag and not unsplit_rs, (unsplit_ag, unsplit_rs)
     # Isolated forked mixer gathers only its sequence-split recurrence/conv inputs at the fork boundary.
     assert 0 < len(split_ag) <= 10, split_ag

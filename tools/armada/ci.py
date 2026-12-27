@@ -92,7 +92,7 @@ marked to run on a GPU (`gpu-tier --evidence` reports it); `gpu-tier` names the
 files marked to run on a GPU, a day's and a batch's alike: the behavioural flows
 (tests/test_gpu_*.py; no unit test runs on a GPU, ledger 2452), and after them,
 on a line of JSON, the GPUs each file's marked tests need (pins.py's `gpus`),
-with the independent prepares there (empty for a file that needs none): a
+with their node IDs, independent setup count and need for preparation. A
 run under one's name (`TIER_GPU`) runs the tests that need it alone. A GPU
 node runs them with `gpu-lane`, each as a task of a CUDA lane, whose rows are
 recorded and reused on the GPU's class as a CPU task's are on the CPU's. With `--prepare`, a lane's files
@@ -451,7 +451,7 @@ planning = _sibling("planning")
 running = _sibling("running")
 (targeted, task, told, TOLD_LINES, split_site, site_child, site_environment, asked, later_file, stopped,
  stages_file, reused_rows, SIDECARS, task_files, ran_pytest, evidence_name, watched_pytest, unrun, unstarted,
- epochs_first, Processes, RECORDS, PLAIN_RECYCLE_AT, ran_in_processes, graded_across, row_tests, tested,
+ epochs_first, Processes, RECORDS, PLAIN_RECYCLE_AT, ran_in_processes, row_tests, tested,
  kept_records, INTERRUPTED, task_environment, reported_cases, read_json, read_text, untracked, restored,
  stopped_at_deadline, PID_ARTIFACT, marked_pid) = (
     running.targeted, running.task, running.told, running.TOLD_LINES, running.split_site, running.site_child,
@@ -459,7 +459,7 @@ running = _sibling("running")
     running.asked, running.later_file, running.stopped, running.stages_file, running.reused_rows,
     running.SIDECARS, running.task_files, running.ran_pytest, running.evidence_name,
     running.watched_pytest, running.unrun, running.unstarted, running.epochs_first, running.Processes,
-    running.RECORDS, running.PLAIN_RECYCLE_AT, running.ran_in_processes, running.graded_across,
+    running.RECORDS, running.PLAIN_RECYCLE_AT, running.ran_in_processes,
     running.row_tests, running.tested, running.kept_records, running.INTERRUPTED,
     running.task_environment, running.reported_cases, running.read_json, running.read_text,
     running.untracked, running.restored, running.stopped_at_deadline,

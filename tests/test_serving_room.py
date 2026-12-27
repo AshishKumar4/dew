@@ -130,6 +130,23 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, kind
         {"taken": True, "meanwhile": True, "refused": True}, {"heard": True}]
 
 
+def kept_programs(tmp_path):
+    return {"JAX_COMPILATION_CACHE_DIR": str(tmp_path / "kept"),
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
+            "JAX_RAISE_PERSISTENT_CACHE_ERRORS": "true",
+            "JAX_AGREE_CACHE_READS_BETWEEN_HOSTS": "true"}
+
+
+@pytest.mark.distributed
+def test_a_restarted_submesh_reuses_programs_without_process_zero(tmp_path):
+    first, again = (run_pool("submesh", tmp_path / name, 3, script=WORKER, devices=1,
+                             environment=kept_programs(tmp_path))[1:] for name in ("first", "again"))
+    assert [r["traced"] for r in again] == [0, 0]
+    for cold, warm in zip(first, again, strict=True):
+        assert cold["traced"]
+        assert cold["tokens"] and warm["tokens"] == cold["tokens"]
+
+
 @pytest.mark.distributed
 def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     """A server over two processes started again over the cache its first run left: neither process traces one
@@ -139,12 +156,7 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     one that measures its launches, both trace each program they share, and draw the same. Where one's read
     fails, of kept shapes or of a program, and JAX is asked to raise it, both raise, neither waiting for the
     other's vote (row 19840), but where it starts a server of its own, which raises there (row 19880)."""
-    kept = {"JAX_COMPILATION_CACHE_DIR": str(tmp_path / "kept"),
-            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
-            # In every run, as a program is kept by JAX's configuration too.
-            "JAX_RAISE_PERSISTENT_CACHE_ERRORS": "true",
-            # As a task loaded in a pool has it (`dew._cache.agree_cache_reads`).
-            "JAX_AGREE_CACHE_READS_BETWEEN_HOSTS": "true"}
+    kept = kept_programs(tmp_path)
     first, again, measured = (
         run_pool(mode, tmp_path / f"run{turn}", 2, timeout=300, script=WORKER, devices=2, fsdp_size=4,
                  interleaved=True, environment=kept)
@@ -263,6 +275,30 @@ def test_a_prepared_chunk_can_part_from_a_prefix_at_an_intermediate_page(crossov
         answers = [served(server, [request], first=key)[0] for key, request in enumerate(requests)]
     assert not compiled, compiled
     assert_drawn_alone(answers, lone, requests)
+
+
+def test_prepared_prompts_replayed_with_their_draws_need_no_wider_compile():
+    """Two rows fill the pool. When the second starts again it holds its 64 tokens and draws."""
+    lone = task(GREEDY, capacity=128)
+    server = Server.from_task(lone, slots=2, capacity=128, repeatable=True,
+                              cache=PagedKV(page_size=8, pages=18, prefix_cache=False))
+    requests = [("1" * 64, 32), ("2" * 64, 32)]
+    server.prepare([64])
+    with compiled_while(Server, "step") as compiled:
+        answers = served(server, requests)
+    assert server.preempted and not compiled, compiled
+    assert_drawn_alone(answers, lone, requests)
+    # Reload also returns drawing rows to the queue, including whole rows without a page pool.
+    dense = Server.from_task(lone, slots=1, capacity=128, cache=DenseKV(), repeatable=True)
+    dense.prepare([64])
+    answers = submitted(dense, requests[:1])
+    dense.step()
+    dense.step()
+    dense.reload(lone.variables)
+    with compiled_while(Server, "step") as compiled:
+        dense.run()
+    assert not compiled, compiled
+    assert_drawn_alone(answers, lone, requests[:1])
 
 
 # --- the pool's size, and what compiles behind the steps ----------------------------------------------------
@@ -405,9 +441,9 @@ def test_a_server_pages_long_rows_itself_and_a_repeatable_ones_batches_run_alike
     server.prepare({length for lengths in rounds for length in lengths})
     steps, drew, ran = [], [], server.programs.run
 
-    def watched(call, variables, resident, carried):
+    def watched(call, variables, resident, carried, **options):
         steps[-1].append((call.placement, call.size))
-        return ran(call, variables, resident, carried)
+        return ran(call, variables, resident, carried, **options)
 
     server.programs.run = watched
     with compiled_while(Server, "step") as compiled:
@@ -620,8 +656,7 @@ def test_a_step_is_looked_for_as_its_compile_lowers_it(read_picks):
     for kept in (False, True):
         options.release()
         # A library's function, as nothing is kept of a caller's own code.
-        step = Dispatched(options.answering(optax.huber_loss, static_argnums=(1,)), varying=(0,),
-                          read_picks=read_picks)
+        step = Dispatched(options.answering(optax.huber_loss), varying=(0,), read_picks=read_picks)
         assert step.is_kept(ones) == kept
         step.prepared(ones)
 
@@ -728,7 +763,7 @@ def lost_by(steps: Iterable[tuple[float, int]], drawing: float, beside: int) -> 
 
 def doubled(count: int) -> int:
     """The least power of two that holds `count`."""
-    return next(1 << power for power in range(20) if 1 << power >= count)
+    return 1 << (max(1, count) - 1).bit_length()
 
 
 def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_least():
@@ -754,8 +789,7 @@ def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_lea
         return AdmittedSize(lanes, Piece(lane)), whole
 
     def told(ledger: Padding, groups: list[list[int]], rows: int) -> Callable[[int], float]:
-        lost = ledger.lost_in_lanes([list(itertools.accumulate(prompts)) for prompts in groups], rows, 256, 1,
-                                    groups=len(groups))
+        lost = ledger.lost_in_lanes([list(itertools.accumulate(prompts)) for prompts in groups], rows, 256, 1)
         return lambda lanes: lost(lanes, lane)
 
     def played(groups: list[list[int]], lanes: int) -> Iterator[tuple[float, int]]:
@@ -795,8 +829,42 @@ def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_lea
     # Rows that end are followed: prompts of 32 lanes, one an iteration to every 160 its row draws, fill two
     # lanes a step no slower than those are read, so as many go as keep every row drawing.
     assert min((32, 16, 8, 4, 2, 1), key=told(timed, [[32]], 63)) == 2
-    timed.served.extend([(32 * lane, 160)] * 8)
+    timed.completed(160, 64, [(0, 32 * lane, 160, 160)] * 8, {0: 64})
     assert min((32, 16, 8, 4, 2, 1), key=told(timed, [[32]], 63)) > 63 * 32 / 160
+
+    # A call draws eight times but the short request stops on its first iteration. Another
+    # such call can already be in flight when the host sees the finish.
+    server = Server.from_task(task(GREEDY, capacity=128), slots=8, capacity=128, decode_steps=8)
+    tickets = submitted(server, [("1234", 48)] * 7 + [("5678", 2)])
+    while not tickets[-1].done():
+        server.step()
+    server.step()
+    assert [(read, drew) for read, drew, _ in server.programs.padding.served[0]] == [(64, 2)]
+    server.run()
+
+
+def test_a_group_that_cannot_keep_up_uses_its_own_refill_rate():
+    """Eight requests in four iterations fill four lanes a group if shared evenly. When only one
+    group receives them, four lanes leave its queue growing even though the other group has room."""
+    lane, whole = serving_sizes.LEAST_PIECE, Held(1024, 1, 64)
+    small, large = (AdmittedSize(count, Piece(lane)) for count in (4, 64))
+    for sources, expected in (((0, 1), small), ((0, 0), large)):
+        ledger = Padding(took={(None, whole): 9.0, (small, whole): 20.0, (large, whole): 108.0})
+        ledger.completed(4, 64, [(group, 4 * lane, 1, at) for at in range(1, 5) for group in sources],
+                         {0: 64, 1: 64})
+        lost = ledger.lost_in_lanes([list(range(4, 33, 4))], 120, 4 * lane, 1)
+        waiting = Waiting(lane, lane, Piece(lane), ending=True, lost=lost)
+        assert stand_in(AdmittedSize(32, Piece(lane)), waiting, (small, large)) == expected
+
+    # Equal total tokens and request rate. A padded row cannot reuse the end of a short
+    # prompt's piece for the next long one, so only the uniform stream fits one row a step.
+    small, large = (AdmittedSize(count, Piece(256)) for count in (1, 16))
+    for lengths, expected in (((256, 256), small), ((64, 448), large)):
+        ledger = Padding(took={(None, whole): 9.0, (small, whole): 20.0, (large, whole): 108.0})
+        ledger.completed(8, 64, [(0, read, 1, at) for at, read in enumerate(lengths * 4, 1)], {0: 64})
+        lost = ledger.lost_in_rows([[256] * 8], 56, 256, 1)
+        waiting = Waiting(256, 256, Piece(256), ending=True, lost=lost)
+        assert stand_in(AdmittedSize(8, Piece(256)), waiting, (small, large)) == expected
 
 
 def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
@@ -833,7 +901,7 @@ def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
         (AdmittedSize(1, Piece(1 << power)), whole): floored(1 << power) for power in range(6, 13)}})
     for groups, beside in ((1, 0), (1, 63), (2, 5)):
         prompts = [rng.integers(1, 600, rng.integers(1, 12)).tolist() for _ in range(groups)]
-        lost = timed.lost_in_rows(prompts, beside, 512, 1, groups=groups)
+        lost = timed.lost_in_rows(prompts, beside, 512, 1)
         for rows, width in itertools.product((1, 2, 4, 8), (64, 128, 256, 512)):
             steps = played(prompts, rows, width, floored)
             assert round(lost(rows, width)) == round(lost_by(steps, 300.0, beside)), (prompts, rows, width)
@@ -851,7 +919,7 @@ def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
         return min(counts(waiting), key=lambda count: loses(count, waiting, drawing, prompt, start))
 
     def taken(ledger: Padding, waiting: int, iterations: int = 1) -> int:
-        lost = ledger.lost_in_rows([[256] * waiting], 0, 256, iterations, groups=1)
+        lost = ledger.lost_in_rows([[256] * waiting], 0, 256, iterations)
         return min(counts(waiting), key=lambda rows: lost(rows, 256))
 
     for waiting in (1, 2, 3, 4, 15, 24, 64, 256):
@@ -885,7 +953,7 @@ def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
                                             (16, (1, 16), 8, {1: 33, 16: 291}, 16)):
         lost = Padding(took={(None, whole): drawing, **{
             (AdmittedSize(count, Piece(256)), whole): seconds for count, seconds in took.items()}}
-                       ).lost_in_rows([[256] * left], 0, 256, 1, groups=1)
+                       ).lost_in_rows([[256] * left], 0, 256, 1)
         stands = stand_in(AdmittedSize(2, Piece(256)), Waiting(256, 1, Piece(256), ending=True, lost=lost),
                           [AdmittedSize(count, Piece(256)) for count in held])
         assert stands is not None and stands.rows == rows, (left, took)
@@ -940,12 +1008,26 @@ def test_a_server_reads_its_prompts_as_loses_them_the_least():
     while not all(ticket.tokens for ticket in tickets):
         cuts.step()
     tickets += submitted(cuts, requests[7:], first=7)
+    while not tickets[-1].done():
+        stepped(cuts)
+    # The short request was the only one to finish. The other seven keep drawing: its four
+    # draws are not the lifetime of all eight. A second such prompt should take five lanes in
+    # five calls, not pay for sixteen at once while its own program compiles.
+    for _ in range(8):
+        stepped(cuts)
+    ledger, lane, held = cuts.programs.padding, serving_sizes.LEAST_PIECE, cuts.sizes.whole
+    small, large = (AdmittedSize(rows, Piece(lane)) for rows in (1, 16))
+    ledger.took.update({(None, held): 1.0, (small, held): 2.0, (large, held): 17.0})
+    ledger.occupied = {0: cuts.slots}
+    lost = ledger.lost_in_lanes([[5]], 7, 320, 1)
+    waiting = Waiting(lane, lane, Piece(lane), ending=True, lost=lost)
+    assert stand_in(AdmittedSize(8, Piece(lane)), waiting, (small, large)) == small
     while cuts.busy:
         stepped(cuts)
     # Both its pieces in one step's program, so it waited for one compile.
     assert {size.piece for size in sizes_run(cuts)} == {Piece(64), Piece(256, continues=True)}
     # What the next prompts' share of a step is told by: the tokens read of the one that ended, and its draws.
-    assert (320, 4) in cuts.programs.padding.served
+    assert (320, 4) in [(read, draws) for read, draws, _ in ledger.served[0]]
     assert_drawn_alone(tickets, lone, requests)
 
 
@@ -1515,6 +1597,28 @@ def test_a_reload_that_cannot_place_its_weights_leaves_the_server_on_those_it_ha
     assert_drawn_alone(served(server, requests[1:2], first=1), new, requests[1:2], first=1)
 
 
+def timed_depths(server, *, kept=False) -> dict[int, list]:
+    """The tokens each row drafts in every block of the steps `server` times, by the steps' width."""
+    from dew.inference.serving_kernel import joined
+    ran, depths = server.programs.run, {}
+
+    def watched(call, variables, resident, carried, **options):
+        first = np.array(joined(resident, carried).decoder.acceptance)[None] if not kept else None
+        failed, (*state, told) = ran(call, variables, resident, carried, **options)
+        _, drawn = told.read(np.asarray(told.words))
+        counts = (drawn.drawn.sum(axis=-1) if kept else
+                  np.concatenate([first, drawn.acceptance[:-1]])[..., 2])
+        depths.setdefault(call.placement.width or server.sizes.block, []).append(counts.tolist())
+        return failed, (*state, told)
+
+    server.programs.run = watched
+    server.draft_price()
+    server.programs.run = ran
+    for runs in depths.values():
+        assert all(run == runs[0] for run in runs)
+    return {width: runs[0] for width, runs in depths.items()}
+
+
 def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
     """A server prices a further drafted token at its share of a step's time: it times its steps over a full
     cache, every row drafting as many tokens as the step is wide in every block of it (row 19706), writes none
@@ -1525,6 +1629,7 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
     from jax.experimental import checkify
 
     from dew.inference.serving_kernel import joined
+    from dew.sampling.decoding import MaxNewTokens
     from dew.sampling.strategies import draft_depth
 
     plan = Speculative(block=5, price=0.3)
@@ -1547,24 +1652,6 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
         served(server, [(prompt, 2)])
     left, hits = [(prompts[1], 16)], server.prefix_hits
 
-    def timed_depths(server, *, kept=False) -> dict[int, list]:
-        """The tokens each row drafts in every block of the steps `server` times, by the steps' width."""
-        ran, depths = server.programs.run, {}
-
-        def watched(call, variables, resident, carried):
-            first = np.array(joined(resident, carried).decoder.acceptance)[None]
-            failed, (*state, told) = ran(call, variables, resident, carried)
-            _, drawn = told.read(np.asarray(told.words))
-            blocks = np.concatenate([first, drawn.acceptance[:-1]])
-            counts = drawn.drawn.sum(axis=-1) if kept else blocks[..., 2]
-            depths[call.placement.width or 3] = counts.tolist()
-            return failed, (*state, told)
-
-        server.programs.run = watched
-        server.draft_price()
-        server.programs.run = ran
-        return depths
-
     assert timed_depths(server) == {1: [[1, 1]], 3: [[3, 3]]}
     cache = joined(server._resident, server._carried).decoder.cache
     # Each row's furthest: a prediction depth's cache holds a token fewer.
@@ -1576,15 +1663,41 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
     # No candidate is worth drafting at this price. Timing still feeds every slot of both blocks,
     # even where the two-row schedule allows none. Identical logits make every offered candidate stick.
     dear = pricing(1.2, schedule=((2, 1),))
+    dear = dataclasses.replace(dear, sampling=dataclasses.replace(dear.sampling, stopping=(MaxNewTokens(2),)))
     dear = dear.bind(jax.tree.map(np.zeros_like, dear.variables))
-    costly = Server.from_task(dear, slots=2, capacity=64, decode_steps=2, repeatable=True)
+    costly = Server.from_task(dear, slots=2, capacity=64, decode_steps=22, repeatable=True)
     requests = [((1, 2, 3), 7)]
     costly.prepare([3])
-    assert_drawn_alone(served(costly, requests), dear, requests)
+    answers = served(costly, requests)
+    assert len(answers[0].tokens) == 2
+    assert_drawn_alone(answers, dear, requests)
     assert {call.placement.width for call in costly.programs.calls.values()} == {1}
     pool = costly.programs.over
     assert {held.tokens for held in pool.decodes.union(*pool.admits.values())} == {1}
-    assert timed_depths(costly, kept=True) == {1: [[1, 1], [1, 1]], 3: [[3, 3], [3, 3]]}
+    # The cache holds 21 complete blocks of three and the pending draw.
+    assert timed_depths(costly, kept=True) == {width: [[width, width]] * 21 for width in (1, 3)}
+    # Even rejecting every offer forever leaves the first candidate worth drafting at this price.
+    cheap = pricing(0.05)
+    eager = Server.from_task(cheap, slots=1, capacity=64, repeatable=True)
+    eager.prepare([3])
+    assert_drawn_alone(served(eager, requests), cheap, requests)
+    compiled = eager.programs.over
+    assert min(h.tokens for h in compiled.decodes.union(*compiled.admits.values())) >= 2
+    # With no schedule the timed and live one-token steps have the same placement, but only
+    # the live step has a stopping pytree. Both must still run after preparation.
+    short = dataclasses.replace(lone, sampling=dataclasses.replace(
+        lone.sampling, stopping=(MaxNewTokens(2),)))
+    prepared = Server.from_task(short, slots=1, capacity=64, repeatable=True)
+    prepared.prepare([3])
+    assert timed_depths(prepared) == {1: [[1]], 3: [[3]]}
+    assert_drawn_alone(served(prepared, requests), short, requests)
+    from test_speculative import longrope_predictor
+
+    model = longrope_predictor()
+    same = jax.tree.map(jnp.zeros_like, initialized(model, jnp.ones((1, 4), jnp.int32)))
+    crossing = TextGeneration(model, same, sampling=Sampling(temperature=0, strategy=Speculative(block=4)))
+    rope = Server.from_task(crossing, slots=1, capacity=16, cache=DenseKV())
+    assert timed_depths(rope, kept=True) == {1: [[1]], 4: [[4]]}
     timed, took = server.programs.seconds, {1: 1.0, server.sizes.block: 1.5}
     server.programs.seconds = lambda held, variables, resident, carried: (
         took[held.tokens], resident, carried, checkify.checkify(int)()[0])

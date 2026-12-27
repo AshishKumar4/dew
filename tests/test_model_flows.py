@@ -94,7 +94,16 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
     what each took reported. The dense fp32 decoder's flow, the cheapest to prepare. Each of
     the flow's programs is a prepare of its own (`model_flows.prepare`: a decode loop's once went
     unchecked), its needs filed after the one before it."""
+    from collections import Counter
+
+    from truths_ahead import SITE
+
+    from dew.telemetry.instrumentation import CompiledMemory
+    from dew.telemetry.room import admission
     from dew.training.ahead import AheadPrograms
+
+    def accounting(programs):
+        return Counter((p["label"], p["resident"], p["beside"], p["temporaries"]) for p in programs)
 
     topology = node_topology(store / "topology.bin")
     monkeypatch.setenv(model_flows.TOPOLOGY, str(topology))
@@ -107,7 +116,7 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
         preparing.setenv(tier_wire.PREPARE, "1")
         took = model_flows.prepared_apart(model_flows.prepare_named(flow.name))
     assert not tier_wire.preparing()
-    assert list(took) == [f"{flow.name} ({kind})" for kind in flow.kinds], took
+    assert set(took) == {f"{flow.name} ({kind})" for kind in flow.kinds}
     # Its programs' needs in the allocator's admission terms (`dew.training.memory.admitted`), filed under
     # the unit the tier sizes a worker for, each kind's after the one before it.
     [needs] = (store / "tier" / "needs").iterdir()
@@ -121,17 +130,22 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
         assert (kept.parent / model_flows.PARAMS).is_file()
         assert len(list((kept / "truths").iterdir())) == 1
         programs = json.loads((kept / model_flows.NEED).read_text())["programs"]
-        # Each of its own programs filed under its flow's and its own name (`train dew`), each truth under
-        # its site's (row 13580): its arms first (`admitted_needs`), then its truths, whose site labels
-        # carry the flow's name too.
-        named = {f"{flow.name}: {name}" for arm in ("dew", "reference")
-                 for name, program in AheadPrograms.load(kept / f"{arm}.programs").programs.items()
-                 if program.memory is not None}
-        labels = [program["label"] for program in programs]
-        assert named and set(labels[:len(named)]) == named, labels
-        assert all(": truth " in label or ": terms " in label for label in labels[len(named):]), labels
-        stated += programs
-    assert filed["programs"] == stated
+        # Rebuild the allocator inputs from the saved executables and
+        # truth records, preserving duplicate programs without imposing an order.
+        arms = [(f"{flow.name}: {name}", program.memory)
+                for arm in ("dew", "reference")
+                for name, program in AheadPrograms.load(kept / f"{arm}.programs").programs.items()
+                if program.memory is not None]
+        held = max(memory.argument for _, memory in arms)
+        expected = Counter((label, *admission(memory)) for label, memory in arms)
+        [site] = (kept / "truths").glob(f"*/{SITE}")
+        truth = json.loads(site.read_text())
+        assert truth["memory"]
+        expected.update((f"{truth['label']}: {name}", *admission(CompiledMemory(**memory), held))
+                        for name, memory in truth["memory"].items())
+        assert accounting(programs) == expected
+        stated.extend(programs)
+    assert accounting(filed["programs"]) == accounting(stated)
 
 
 def _site(salt: int = 5461):

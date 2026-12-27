@@ -38,7 +38,7 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 
 from .. import programs
-from ..precision import exact_float32
+from ..precision import declares_fp32_products, exact_float32
 from ..sharding import (
     automatic_axes,
     excess_axes,
@@ -997,8 +997,12 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
         # The matrix's and the rates' cotangents, sums over the features in fp32: each lane's cotangent
         # against every lane, and against the total less its mixed lanes, subtracted before the sum (a
         # difference of the two sums cancels).
-        wide = functools.partial(jnp.einsum, precision=exact_float32(None),
-                                 preferred_element_type=jnp.float32)
+        precision = exact_float32(None)
+        wide = functools.partial(jnp.einsum, precision=precision, preferred_element_type=jnp.float32)
+        # The mixing gradient contracts two narrow operands. An fp32 result alone still lets
+        # a GPU sum a bf16 dot in tensor-core order when the run requests fp32 products.
+        if declares_fp32_products(precision):
+            flat, flat_lanes = flat.astype(jnp.float32), flat_lanes.astype(jnp.float32)
         matrices = flat_mixing.reshape(-1, size, size).astype(jnp.float32)
         dmixing = (1 - flat_rate.astype(jnp.float32))[..., None] * wide('itd,jtd->tij', flat, flat_lanes)
         mixed = wide('tij,jtd->itd', matrices, flat_lanes)

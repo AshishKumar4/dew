@@ -505,7 +505,7 @@ def _first_split(whole: jax.Array, splits: int, axis: int, empty: float = 0.0) -
 
 @functools.lru_cache(maxsize=1)
 def rime_composites_supported() -> bool:
-    """Whether this JAX build supports `lax.composite` across `vmap` and `checkify` (post34+ Linux x86_64)."""
+    """Whether this JAX build supports `lax.composite` across `vmap` and `checkify`."""
     from jax._src import checkify
     from jax._src.interpreters import batching
     from jax._src.lax.lax import composite_p

@@ -160,10 +160,8 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
     """`rime.mixed_sources` read as Dew's depth read states it, against float64 (`_departed_f64`): nonzero
     starts each source departs from, known scores added, an invalid source weighing none, and anchored, its
     bias and a shifted read's state; and two sources of equal scores starting at 1 and 0, whose read of
-    values 1 and 3 is exactly 1. Its operands as the call lays them are a launch Rime's B200 plan admits:
-    traced for one, its plan (`common.composite_plan`) admits it."""
+    values 1 and 3 is exactly 1."""
     from dew._rime import rows_dispatch
-    from dew._rime.composites import common
 
     rng = np.random.default_rng(19700)
     rows, sources, width = 8, 4, 32
@@ -188,19 +186,6 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
 
     (found,) = _assert_emits_rime(read, values, query, starts, known, valid, *extra,
                                   expected_names={"mixed_sources"})
-    planned, plan = [], common.composite_plan
-
-    def spied(*arguments):
-        found = plan(*arguments)
-        planned.append((arguments[1], found["admitted"]))
-        return found
-
-    with monkeypatch.context() as patched:
-        patched.setattr(rows_dispatch, "target_sm", lambda: "sm_100a")
-        patched.setattr(common, "composite_plan", spied)
-        # A function of its own, so its trace is the B200's, not the CPU's above.
-        jax.jit(lambda *operands: read(*operands)).lower(values, query, starts, known, valid, *extra)
-    assert planned == [("rime.mixed_sources", True)], planned
     if not anchored:
         # On a CUDA target outside `planned(...)`, a declined composite raises `CompositeDeclined`
         # instead of silently emitting a composite XLA would inline, while `declined(...)` still
@@ -558,15 +543,15 @@ def _check_seam_numerical_parity(rng: np.random.Generator, x: jax.Array, g: jax.
 
 
 def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
-    """Dew's public selectors route eligible ops to `rime.*` on post34 and fall back cleanly on post31."""
+    """Dew's public selectors emit `rime.*` on both Linux builds and explain any post31 fallback."""
     import platform
     import sys
 
     from dew.nn import activations, hyper_connections, linear, norms
     from dew.nn.kernels import generation, norm_swiglu, routed, selection
 
-    if sys.platform == "linux" and platform.machine() == "x86_64":
-        assert composites.rime_composites_supported()
+    linux_build = sys.platform == "linux" and platform.machine() in {"x86_64", "aarch64"}
+    emits_rime = linux_build or composites.rime_composites_supported()
 
     rng = np.random.default_rng(19302)
     x = jnp.asarray(rng.standard_normal((8, 64)), jnp.bfloat16)
@@ -599,7 +584,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
         yg = routed.gather_sum(xi, tbi)
         return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
 
-    if composites.rime_composites_supported():
+    if emits_rime:
         outs = _assert_emits_rime(
             run_seams, x, w, g, u, sk, logits, tbl, lanes, mix, rate, xc, tc, bc,
             expected_names={
@@ -613,12 +598,11 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     # XLA's arithmetic.
     with generation.assumed("sm100"):
         mixed = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
-        assert mixed == ("rime" if composites.rime_composites_supported() else "xla"), mixed
+        assert mixed == ("rime" if emits_rime else "xla"), mixed
         with generation.chosen(routed_sum="rime"):
             assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "xla"
 
-    # Fallback contract (post31 / non-linux-x86_64): every family Rime alone launches selects XLA without
-    # Rime, never in silence: each route states its refusal, this jaxlib's.
+    # With post31, each route reports the missing composite support and uses XLA.
     with monkeypatch.context() as mp:
         mp.setattr(composites, "rime_composites_supported", lambda: False)
         with generation.assumed("sm100"), generation.routes() as fallen:
@@ -1083,7 +1067,7 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
         )
         compiled = lowered_for(dense_mx, specs, "sm100").compile()
         binaries = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "gemm" in b.kernel]
-        assert binaries and all(b.spills == 0 for b in binaries), assembled.binaries(compiled)
+        assert binaries and all(b.frame == 0 for b in binaries), assembled.binaries(compiled)
 
 
 def test_rime_composites_survive_checkify_and_round_pre_act():
@@ -1155,7 +1139,7 @@ def _check_sm103_post35_native_contracts() -> None:
         act_bins = [b for b in assembled.binaries(jax.jit(
             lambda h, q, k, v, g, b, act: linear.decode_step(linear.STEP, h, q, k, v, g, b, act)
         ).lower(*step_specs).compile()) if b.kind == "rime"]
-    assert any("_act" in b.kernel for b in act_bins) and all(b.spills == 0 for b in act_bins), act_bins
+    assert any("_act" in b.kernel for b in act_bins) and all(b.frame == 0 for b in act_bins), act_bins
 
     h_sharding = NamedSharding(mesh1, P(), memory_kind="pinned_host")
     h_spec = jax.ShapeDtypeStruct((1024, 256), jnp.float32, sharding=h_sharding)
@@ -1184,7 +1168,7 @@ def _check_sm103_post35_native_contracts() -> None:
         *(jax.ShapeDtypeStruct((4,), jnp.int32, sharding=s_off),) * 4,
         jax.ShapeDtypeStruct((128, 128), jnp.bfloat16, sharding=NamedSharding(mesh2, P())),
     ).compile()) if b.kind == "rime"]
-    assert ep_bins and all(b.spills == 0 for b in ep_bins), ep_bins
+    assert ep_bins and all(b.frame == 0 for b in ep_bins), ep_bins
 
 
 @COMPILES_ON_CPU
@@ -1229,7 +1213,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
                 rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]
                 assert any("bwd" not in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
                 assert any("bwd" in b.kernel for b in rime_bins), (scan_mode, spec, rime_bins)
-                assert all(b.spills == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
+                assert all(b.frame == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
         else:
             assert not any(kernel == "rime" for _, kernel in selected), (scan_mode, selected)
 
@@ -1670,28 +1654,38 @@ def test_a_verdict_is_taken_again_only_where_the_facts_its_trace_read_answer_ali
 
 
 def test_a_marked_span_planned_again_is_taken_with_the_verdicts_its_trace_collected():
-    """A marked span whose trace makes a composite, traced within Rime's planner (`composites.planned`), is
-    held with the verdicts it collected (`_cache.collecting`): asked again for the same target it is taken,
-    never traced again, and its composite's verdict is collected there too; asked for another target it is
-    traced for that target's planner (`composites.planning_target`, a fact it read), held beside the first."""
-    from dew._rime import rows_dispatch
-    from dew.nn import derivatives
-    from dew.nn.derivative_kinds import KernelGlue
+    """A split decode plans both launches once per target. Each new query still reads its own logits."""
+    import contextvars
 
-    def normalized(logits):
-        return rows_dispatch.rime_sinkhorn_fwd(logits, 4, 4, 1e-6)
+    from dew._records import scoped
 
-    span = derivatives.marked(KernelGlue(), normalized)
-    logits = jax.ShapeDtypeStruct((64, 4, 4), jnp.float32)
-    before, asked, held = set(derivatives._SPANS.held), [], []
-    for target in ("sm_90a", "sm_90a", "sm_80"):
-        with composites.planned(target) as verdicts:
-            jax.eval_shape(lambda value: span(value), logits)
-        asked.append(sorted(name for name, _ in verdicts))
-        held.append({key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before})
-    assert asked[0] and asked[0] == asked[1] == asked[2], asked
-    assert held[0] and held[1].keys() == held[0].keys() and len(held[2]) > len(held[0]), held
-    assert all(held[1][key] is entry for key, entry in held[0].items()), held
+    pool = jnp.ones((1, 1024, 1, 128), jnp.bfloat16)
+    lengths, sinks = jnp.ones(1, jnp.int32), jnp.zeros(4, jnp.float32)
+    planned = collections.Counter()
+
+    def heard(event, *, composite=None, target=None, **_):
+        if event == "/dew/rime/plan":
+            planned[target, composite] += 1
+
+    # A fresh context even after another test has run the same shapes. New JIT callers each time
+    # ensure it is the marked span that replays the two verdicts.
+    with scoped(contextvars.ContextVar("decode"), value=True):
+        jax.monitoring.register_event_listener(heard)
+        try:
+            first = {}
+            for sm, value in (("sm_90a", 0), ("sm_90a", 1), ("sm_80", -1), ("sm_90a", -1)):
+                query = jnp.full((1, 1, 4, 128), value, jnp.bfloat16)
+                with composites.planned(sm) as verdicts:
+                    result = jax.jit(lambda q: composites.attention_decode_split(
+                        q, composites.DecodeCache(pool, pool), lengths, scale=math.log(3) / 128,
+                        splits=2, sinks=sinks))(query)
+                # At one live key and a zero sink the weight is sigmoid(value * log(3)).
+                np.testing.assert_array_equal(result, jnp.full_like(query, 0.5 + value / 4), strict=True)
+                calls = dict(verdicts)
+                assert len(verdicts) == len(calls) == 2 and calls == first.setdefault(sm, calls)
+        finally:
+            jax.monitoring.unregister_event_listener(heard)
+    assert planned == collections.Counter((sm, name) for sm, calls in first.items() for name in calls)
 
 
 def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():

@@ -98,7 +98,7 @@ from dew.nn.fake_quant import (
     mxfp8_on_host,
 )
 from dew.nn.host_memory import fetched
-from dew.nn.kernels.formats import CodedRows
+from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window, CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
@@ -396,7 +396,7 @@ class LinearProducts(nn.Module):
         interceptor that changes that answers for itself: `dew.lora`'s adds its factors' update, and a
         frozen FP8 site's is its codes decoded. `get_variable` hands back the box the kernel was drawn in
         (`nn.with_logical_partitioning`)."""
-        from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window, TernaryWeights
+        from dew.nn.kernels.formats import TernaryWeights
 
         module = getattr(self, name)
         kernel = packed_matrix(module, "kernel", lambda: module.get_variable("params", "kernel"))
@@ -726,7 +726,6 @@ def _window(kernel: jax.Array | np.ndarray, site: str):
     does not (a mesh of one process's devices, which that process windows alone)."""
     from jax.sharding import NamedSharding
 
-    from dew.nn.kernels.formats import Bf16Window
     from dew.nn.sharding import sums_taken
 
     if isinstance(kernel, jax.Array):
@@ -753,7 +752,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
     from jax.sharding import NamedSharding, make_single_device_sharding
 
     from dew._coordination import agreed
-    from dew.nn.kernels.formats import WINDOW, Bf16Window, column_axes, window_planes
+    from dew.nn.kernels.formats import WINDOW, column_axes, window_planes
     from dew.nn.sharding import spec_partitions, sums_taken, with_partitions
 
     kernel = sums_taken(kernel)
@@ -819,7 +818,6 @@ def expert_leaf_axes(
     """The logical axes of each leaf of an expert bank's `matrix` (`dew.nn.dense.packed_matrix`), its own
     `[experts, in, out]` being `axes`: one leaf, the matrix; a packed bank's as its format lays them out
     (`formats.PACKED_BANKS`' `leaf_axes`)."""
-    from dew.nn.kernels.formats import PACKED_BANKS
 
     return list(matrix.leaf_axes(axes).values()) if isinstance(matrix, PACKED_BANKS) else [tuple(axes)]
 
@@ -879,6 +877,11 @@ def decoded_packed(variables: Variables) -> Variables:
                         deferred_packed(variables), is_leaf=lambda leaf: isinstance(leaf, PackedDecode))
 
 
+LINEAR_FORMATS = (*PACKED_BANKS, Bf16Window, CodedRows)
+"""Stored matrices that can be replaced by their weights. A ternary product also quantizes its
+input per token, so it stays in the quantization collection even when averaging checkpoints."""
+
+
 def deferred_packed(variables: Variables) -> Variables:
     """`variables` with each packed leaf of `QUANTIZATION` its parameter again in `params`, under its name,
     the leaf gone from the collection (and the collection where it held nothing else), each decoded as it
@@ -892,11 +895,8 @@ def deferred_packed(variables: Variables) -> Variables:
     this host, `programs.on_host`; an MXFP8 one's `fake_quant.mxfp8_on_host`); a lossless bfloat16 window
     (`bf16_windows`) its kernel bitwise the one it stored, once its format admits it (`Bf16Window.admitted`,
     as every reader of it asks)."""
-    from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window
-
     memo: list = []
-    return _decoded_matrices(variables, (*PACKED_BANKS, Bf16Window, CodedRows),
-                             lambda _path, leaf: PackedDecode(leaf, memo))
+    return _decoded_matrices(variables, LINEAR_FORMATS, lambda _path, leaf: PackedDecode(leaf, memo))
 
 
 def _decoded_matrices(variables: Variables, formats: tuple[type, ...], decode) -> Variables:
@@ -932,8 +932,6 @@ class PackedDecode:
     export holds one row's decode at a time, and none once its tree is released."""
 
     def __init__(self, leaf, memo: list, index: tuple = ()):
-        from dew.nn.kernels.formats import Bf16Window
-
         self.leaf, self.memo, self.index = leaf, memo, index
         whole = tuple(leaf.shape)
         self.dtype = np.dtype(jnp.bfloat16 if isinstance(leaf, Bf16Window) else np.float32)
@@ -2217,8 +2215,11 @@ def _serving_parameters(parameters: Variables, shaped: Variables, saved: Variabl
         # A row read as it is read (`layer_names.StoredRow`) is where its bank is.
         host = isinstance(parameter.bank if isinstance(parameter, StoredRow) else parameter, np.ndarray)
         placed = parameter.sharding if isinstance(parameter, jax.Array | StoredRow) and not host else None
-        weight = (parameter if held is None else held[path] if placed is None
-                  else jax.device_put(held[path], placed))
+        weight = parameter
+        if held is not None:
+            weight = np.asarray(held[path])
+            if placed is not None:
+                weight = jax.device_put(weight, placed)
         converted = qwix.quantize_params(
             {"weight": weight if isinstance(weight, jax.Array) else jnp.asarray(weight)},
             {"weight": shapes[path]})["weight"]

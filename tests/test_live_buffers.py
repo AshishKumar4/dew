@@ -68,11 +68,10 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
 def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serialization_does(monkeypatch):
     """A compiled module is read through XLA's bindings an instruction at a time (`hlo.walk`), never
     serialized whole, which a large program's module passes the 2 GiB one protobuf holds (rows 16549,
-    16947): a module no reader may serialize whole states its live set, instructions and settled reads as
-    before; and its computations, roots, entry, schedule and the parameters its outputs alias read as its
+    16947): a module no reader may serialize whole still states its live set and instructions.
+    Its computations, roots, entry, schedule and the parameters its outputs alias read as its
     whole serialization states them, each instruction after its operands and each computation after those
     it calls."""
-    from dew.nn.kernels import compiling
     from dew.runtime_calls import libraries
     from dew.telemetry.instrumentation import hlo_instructions
 
@@ -109,7 +108,6 @@ def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serializat
     monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", lambda self: Executable(runtime(self)))
     assert live and peak_live(compiled) == live
     assert hlo_instructions(compiled) == described
-    compiling.settled_reads(compiled)
     assert not libraries(compiled).at_run
     monkeypatch.undo()
 

@@ -161,13 +161,15 @@ class Chunk(recurrence.Gated):
     stores[d]`-th), which only a later document of the row enters. A document storing holds a token. One
     walk over the row in order computes every document from the memory it enters, its parent's final among
     them: the forks' depth costs nothing (kernel-templates.md section 3). The final memory is the row's
-    last, `[B, Hv, Dk, Dv]`. `entry_key` `[B, D, R, Hk, Dk]`, `entry_value` `[B, D, R, Hv, Dv]` and
-    `entry_weight` `[B, D, Hv]`, where given, add `entry_weight sum_r entry_key_r entry_value_r^T` to the
-    memory a document enters (Mamba-3's trapezoid: a document's first token writes its parent's last token
+    last, `[B, Hv, Dk, Dv]`, or where `leaves` the `held` its documents stored, `[B, held, Hv, Dk, Dv]`, zero
+    at a slot none did: a server's prompts, each leaving its row's memory. Where `lane` is given every
+    document's first slot is a multiple of it. `entry_key` `[B, D, R, Hk, Dk]`, `entry_value` `[B, D, R, Hv,
+    Dv]` and `entry_weight` `[B, D, Hv]`, where given, add `entry_weight sum_r entry_key_r entry_value_r^T` to
+    the memory a document enters (Mamba-3's trapezoid: a document's first token writes its parent's last token
     again at its own weight, `dew.nn.mixers.mamba3.entered_mamba3`). `adds` `[B, D]`, where given, a second
-    one-based table slot (zero, none) each document adds to the memory it enters, stored before it as a
-    load's is: a looped pass's document enters its fork parent's final and its own final of the pass before
-    (row 7662)."""
+    one-based table slot (zero, none) each document adds to the memory it enters, stored before it as a load's
+    is: a looped pass's document enters its fork parent's final and its own final of the pass before (row
+    7662)."""
     query: jax.Array
     key: jax.Array
     value: jax.Array
@@ -186,6 +188,11 @@ class Chunk(recurrence.Gated):
     it came; a hook whose transition has more (an erase of its own, turns, substeps, a coupled momentum)
     refuses it."""
     held: int = dataclasses.field(default=0, metadata={'static': True})
+    leaves: bool = dataclasses.field(default=False, metadata={'static': True})
+    lane: int = dataclasses.field(default=0, metadata={'static': True})
+    independent: bool = dataclasses.field(default=False, metadata={'static': True})
+    """Each prompt enters a given memory and stores into the slot of its last lane. No prompt
+    in the call reads another's result (`linear._laned_scan`)."""
 
 
 def _erases_laid(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict, starts, firsts):
@@ -641,6 +648,9 @@ class PortCase:
     wide: bool = False
     erase: str = 'tied'
     slots: tuple[int, int, int, bool] | None = None
+    leaves: bool = False
+    lane: int = 0
+    independent: bool = False
     state_read: tuple[str, int] = ('after', 1)
     own: bool = False
     """A shard's rows and tokens (`tokens`), its packed rows' documents bound (`segments`; None, its rows'
@@ -648,10 +658,10 @@ class PortCase:
     (`erase`, `Hooks.erase`: a read's and an untied one's laid tokens correct their keys' writes along reads
     of their own, `_erases_laid`), a forked call's table of memories where each document enters one slot
     of it (`slots`: its given memories, the held its documents leave, its documents and whether each adds its
-    entry write; None unforked, or where a document enters more, an added slot or a turn), the state each
-    query reads (`state_read`, `_read_state`'s) and whether it weighs its token's own write (`own`,
-    `Hooks.own_weight`, Rime's output launch's diagonal): what Rime's launches take and plan at
-    (`RIME_DELTA`)."""
+    entry write; None unforked, or where a document enters more, an added slot or a turn), whether it returns
+    the memories its documents leave (`leaves`, `Chunk.leaves`), what their first slots are multiples of
+    (`lane`, `Chunk.lane`), the readout (`state_read`) and its token's own weight (`own`): what Rime's
+    launches take and plan at (`RIME_DELTA`)."""
 
     @property
     def cell(self) -> tuple[str | None, tuple]:
@@ -782,8 +792,13 @@ def _unrated(case: PortCase) -> bool:
     return not case.delta and case.decayed and not case.per_key
 
 
+LEAVES = Requirement[PortCase](
+    'leaves', lambda case: not case.leaves,
+    "a call that returns the memory each of its documents leaves (a server's prompts in lanes): Rime's state "
+    "launch returns its table of them, and the portable math", row=INHERENT, kind='handoff')
+
 TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
-    TRANSITION,
+    TRANSITION, LEAVES,
     Requirement('reads', lambda case: not case.reads, READS_HANDOFF, row=INHERENT, kind='handoff'),
     Requirement('unrated_scan', _unrated,
                 "the TPU Pallas scan takes a scalar-decay recurrence without the delta rule (Mamba-3 and "
@@ -853,13 +868,14 @@ the call's operands (`_rime_delta_declined`), its output fp32 where its caller r
 def _delta_launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores, entries, own,
                     turns, *,
                     key_width: int, held: int, delta: bool, state_read: tuple[str, int], training: bool,
-                    wide: bool = False):
+                    leaves: bool, lane: int, independent: bool, wide: bool):
     """The chunked rule's launches as its dispatch makes them on a shard (`rime_delta.local_rule`): the
     forward's, and the backward's where it trains."""
     def ruled(query, key, value, g, beta, state, reads, entries, own):
         return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, firsts, loads, stores,
                                      entries, own, turns, scale=key_width ** -0.5, held=held, delta=delta,
-                                     readout=state_read, wide=wide)
+                                     readout=state_read, leaves=leaves, lane=lane, wide=wide,
+                                     independent=independent)
 
     operands = (query, key, value, g, beta, state, reads, entries, own)
     if not training:
@@ -871,12 +887,14 @@ def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tu
                   segments: int | None, *, per_key: bool | None, reads: bool, training: bool,
                   slots: tuple[int, int, int, bool] | None, delta: bool, turns: int = 0,
                   state_read: tuple[str, int] = ('after', 1), own: bool = False,
+                  leaves: bool = False, lane: int = 0, independent: bool = False,
                   wide: bool = False) -> _rime_composites.Launch:
     """The chunked rule's launches of a shard's call as Rime's planner is asked of them (`_delta_launches`):
     its queries and keys of `heads`' key heads, its values of their value heads and widths, over `tokens`,
     a decay a head's or a key's each (`per_key`, None for none), a forked call's table of memories its
-    `slots`, the delta rule's or the linear rule's (`delta`), each query reading the state `state_read`
-    names, its token's own write weighed where `own`, its output fp32 where its caller reads it `wide`."""
+    `slots`, returning what its documents leave where it `leaves` that, each from a multiple of `lane`, the
+    delta rule's or the linear rule's (`delta`), each query reading the state `state_read` names.
+    The token weighs its current write where `own`, with fp32 output where `wide`."""
     (key_heads, value_heads, value_width), (batch, length) = heads, tokens
     keys = jax.ShapeDtypeStruct((batch, length, key_heads, key_width), dtype)
     values = jax.ShapeDtypeStruct((batch, length, value_heads, value_width), dtype)
@@ -897,7 +915,7 @@ def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tu
     return _rime_composites.launch(
         _delta_launches, keys, keys, values, g, scalars, state, starts, keys if reads else None, forks, forks,
         forks, entries, weights, frames, key_width=key_width, held=held, delta=delta, state_read=state_read,
-        training=training, wide=wide)
+        training=training, leaves=leaves, lane=lane, independent=independent, wide=wide)
 
 
 def _rime_delta_declined(case: PortCase, sm: str) -> str | None:
@@ -908,8 +926,8 @@ def _rime_delta_declined(case: PortCase, sm: str) -> str | None:
                          per_key=case.per_key if case.decayed else None,
                          reads=case.delta and case.erase in ('read', 'untied'),
                          training=case.product == 'training', slots=case.slots, delta=case.delta,
-                         turns=case.turns,
-                         state_read=case.state_read, own=case.own, wide=case.wide).declined(sm)
+                         turns=case.turns, state_read=case.state_read, own=case.own, wide=case.wide,
+                         leaves=case.leaves, lane=case.lane, independent=case.independent).declined(sm)
 
 
 RIME_DELTA = rime_kernel(RIME_SUPPORTS, _rime_delta_declined, "chunked delta rule")
@@ -919,7 +937,10 @@ GATED_DELTA: Op[PortCase] = Op(
     (RIME_DELTA, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True, portable=True)),
     declared={
         ('sm90', ('NVIDIA H100 80GB HBM3', tokens, heads, 128, per_key, jnp.dtype(jnp.bfloat16),
-                  bound, False, 'training')): (FLA_PORT, "FLA 0.5.2 on NVIDIA H100 80GB HBM3")
+                  bound, False, 'training')): (FLA_PORT, Refusal(
+                      "reference", "Dew's port follows upstream FLA 0.5.2, which measured faster than Rime "
+                      f"on H100 for {tokens} tokens and {heads} heads",
+                      "reference: upstream FLA 0.5.2 on NVIDIA H100 80GB HBM3", kind="measured"))
         for tokens, heads, per_key, bound in (
             ((2, 1024), (16, 16, 128), False, None),
             ((2, 1024), (16, 16, 128), False, 7),
@@ -927,7 +948,7 @@ GATED_DELTA: Op[PortCase] = Op(
             ((1, 4096), (32, 32, 128), True, None),
         )
     })
-"""The delta rule's selector: the measured winner on the calls above, otherwise Rime's chunked
+"""The delta rule's selector: the upstream reference's port on the calls above, otherwise Rime's chunked
 launches where its planner takes the call on the target, else the port on any
 GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned
 calls on TPU, row 7940), else the plain-JAX mainloop (`xla_mainloop`), the forms derived from the token
@@ -972,7 +993,9 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
                     apart=apart, turns=turns, transition=transition, reads=reads is not None,
                     tpu_device=generation.backend() == 'tpu', tpu_geometry=tpu_geom, chunk_size=chunk_size,
                     tokens=tuple(shard_value.shape[:2]), segments=segments, wide=wide, erase=erase,
-                    slots=_slots_entered(forked, state), state_read=state_read, own=own)
+                    slots=_slots_entered(forked, state), state_read=state_read, own=own,
+                    leaves=forked is not None and forked.leaves, lane=0 if forked is None else forked.lane,
+                    independent=forked is not None and forked.independent)
 
 
 def _documents_bound(starts, forked: Forked | None, max_segments: int | None, length: int) -> int | None:
@@ -1154,11 +1177,43 @@ def transferred(query, key, value, g, beta, starts=None, *,
     return transfer
 
 
-def kernel_routed(query, key, value, g, beta) -> bool:
-    """Whether the delta rule's selector gives a call over these operands a kernel, its forward's
-    (`port_kernel`, unreported: the call reports its own): what a layer rounds its operands for, the
-    projections' dtype for a kernel, as fla's layer hands them over, the wide one for the portable math."""
-    return port_kernel(query, key, value, g, beta, report=False) != 'xla'
+def _layer_case(query, key, value, g, beta, *, groups: int | None = None) -> PortCase:
+    """The delta rule's forward as the layer runs it. Given `groups`, the operands
+    are a server's pieces `[A, W, ...]` in lanes (`dew.nn.lanes`), and the call the one that walks them: a
+    group's in its one row, as many documents as lanes, each entering a memory of a table and leaving its own
+    (`Chunk.leaves`)."""
+    varying = not isinstance(value, jax.ShapeDtypeStruct) and bool(jax.typeof(value).mat.varying)
+    if groups is None:
+        return port_case(query, key, value, g, beta, varying=varying)
+    count, width = value.shape[0] // groups, value.shape[1]
+    operands = (jax.ShapeDtypeStruct((groups, count * width, *x.shape[2:]), x.dtype)
+                for x in (query, key, value, g, beta))
+    memories = (groups, count, value.shape[2], key.shape[-1], value.shape[-1])
+    state = jax.ShapeDtypeStruct(memories, at_least_fp32(value.dtype))
+    slots = jax.ShapeDtypeStruct((groups, count), jnp.int32)
+    forked = jax.eval_shape(
+        lambda s: Forked(s, s, s, None, count, leaves=True, lane=width, independent=True), slots)
+    return port_case(*operands, state=state, forked=forked, varying=varying)
+
+
+def kernel_routed(query, key, value, g, beta, *, groups: int | None = None) -> bool:
+    """Whether the delta rule's selector gives a layer's call over these operands a kernel (`_layer_case`),
+    unreported: the call reports its own. What a layer rounds its operands for, the projections' dtype for a
+    kernel, as fla's layer hands them over, the wide one for the portable math."""
+    return selected(GATED_DELTA, _layer_case(query, key, value, g, beta, groups=groups)).name != 'xla'
+
+
+def lanes_walked(dtype: jnp.dtype, keys: tuple[int, int], values: tuple[int, int], *, per_key: bool) -> bool:
+    """Whether the kernel that runs a server's pieces a row each, for a layer computing in `dtype`, of `keys`
+    and `values` (their heads and a head's width) under a decay a key dimension (`per_key`) or a head, runs
+    them in lanes too: Rime's launches and the portable math do, and a kernel the caller names or the run's
+    forms select that does not (`LEAVES`, `PORT_FORKED`) keeps each piece a row of its own."""
+    pieces = (2, recurrence.CHUNK_SIZE)
+    query, value = (jax.ShapeDtypeStruct((*pieces, *heads), dtype) for heads in (keys, values))
+    gate = jax.ShapeDtypeStruct((*pieces, values[0]), at_least_fp32(dtype))
+    decay = jax.ShapeDtypeStruct((*pieces, *keys), gate.dtype) if per_key else gate
+    apart, laned = (_layer_case(query, query, value, decay, gate, groups=groups) for groups in (None, 1))
+    return selected(GATED_DELTA, apart).refused(laned) is None
 
 
 def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segments: int | None = None,
@@ -1257,9 +1312,9 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: flo
     token begins a document of its own; a forked call's (`forked`, its documents' slots a row's) each from its
     slot of `state`'s given memories `[B, S', Hv, Dk, Dv]` or of those its documents leave, plus its entry
     write where it gives them (`Forked.entry`, `_entry_writes`), its chunks laid from its documents' firsts
-    whether it gives starts or its firsts alone (`rime_delta.document_tables`); the linear rule's where not
-    `delta`; each query reading the state `state_read` names (`_read_state`), its token's own write weighed
-    by `own` `[Hv, Dk]` where given (`Hooks.own_weight`), split by the value heads; the output in fp32 where
+    whether it gives starts or its firsts alone (`rime_delta.document_tables`), the final memory the ones they
+    leave where it returns those (`Forked.leaves`); the linear rule's where not `delta`; each query reading
+    the state `state_read` names. Where given, `own` weighs its current write. The output is fp32 where
     its caller reads it `wide`."""
     dtype = jnp.result_type(query, key, value)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
@@ -1281,10 +1336,13 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: flo
              weights, table)
     absent = tuple(at for at, x in enumerate(operands) if x is None)
     local = functools.partial(_without, functools.partial(
-        rime_delta.local_rule, scale=scale, held=0 if forked is None else forked.held, delta=delta,
-        readout=state_read, wide=wide), absent)
+        rime_delta.local_rule, scale=scale, delta=delta, readout=state_read, wide=wide,
+        **({} if forked is None else {'held': forked.held, 'leaves': forked.leaves,
+                                     'lane': forked.lane, 'independent': forked.independent})),
+        absent)
     present = [at for at, x in enumerate(operands) if x is not None]
-    return manual_map(local, tuple(specs[at] for at in present), (four, memory))(
+    left = table if forked is not None and forked.leaves else memory
+    return manual_map(local, tuple(specs[at] for at in present), (four, left))(
         *(operands[at] for at in present))
 
 

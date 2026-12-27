@@ -203,7 +203,7 @@ def test_a_program_keeps_both_uniquified_triton_cubins(tag):
     assert {(b.kernel, b.launch) for b in binaries} == {("probe", tag)}
     assert not kc.resource_failures(binaries, kc.gpu_target("sm80").shared_limit)
     certified, _, _ = report._assembled_launch(lowered, kc.compile_only_gpus("sm80")[0])
-    assert {binary.index for _, binary in certified.values()} == {None, "1"}
+    assert len(certified) == 2 and {binary.index for binary in certified} == {None, "1"}
     assert len(_cloned(lowered)) == 2
 
 

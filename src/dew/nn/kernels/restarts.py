@@ -681,8 +681,8 @@ class Restart:
               types: Sequence[_records.JSON] = (), took: Sequence[float] = ()) -> None:
         """Keep what a trace of the call's that `reads` under `refused` made: its results' `tree` and the
         program `written`, with what making it `took`, or their `types` alone."""
-        # JAX's cache is written by the first process of a pool alone, and read by all.
-        if self.kept is None or jax.process_index() != 0:
+        # The first process doing this work writes it. The pool's coordinator may own no device here.
+        if self.kept is None or jax.process_index() != self.together[0]:
             return
         launches = sorted(_parts(question)[0][0] for name, question, _ in _asked(reads) if name == _REFUSALS)
         try:

@@ -463,7 +463,7 @@ def test_a_pool_reads_its_own_shards_of_a_host_resident_bank(tmp_path):
         # The layer axis is whole in front of the spec the rules gave the
         # leaf, and the shard is smaller than the bank on at least one of the
         # parameter axes.
-        assert all(value["spec"].startswith("P(None") for value in banks.values())
+        assert all(value["axes"][:1] == [None] for value in banks.values())
         assert any(value["shard"] != value["shape"] for value in banks.values())
 
 
@@ -745,18 +745,22 @@ def fit_three_steps(objective, layout: Layout, checkpoints: Checkpoints | None =
     return trainer.fit(data, steps=options.pop("steps", start + 3), log_every=3, **options)
 
 
-def frozen_engram_run():
+def frozen_engram_run(*, coded=False):
     """A LoRA run over `looked_up_model`'s engram decoder, its n-gram table of 168 rows frozen, and the
     layout that keeps that table in host memory, by its path."""
     from dew.batch import FROZEN
     from dew.lora import LoRA
+    from dew.nn.dense import QUANTIZATION
     from dew.objectives.lm import LMObjective
+    from dew.quantization import coded_tables
 
     model, variables, _, tables = looked_up_model("engram")
     adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
-    table = (FROZEN, *tables[0])
+    held = (coded_tables(adapter.variables, sites=("/".join(tables[0][:-1]),)) if coded
+            else adapter.variables)
+    table = (QUANTIZATION if coded else FROZEN, *tables[0])
     layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
-    return LMObjective(adapter.model, 7, variables=adapter.variables, ema_decay=None), layout, table
+    return LMObjective(adapter.model, 7, variables=held, ema_decay=None), layout, table
 
 
 def held_split(tree, table, rows: int, own: np.ndarray):
@@ -813,16 +817,19 @@ def test_a_host_table_its_devices_do_not_divide_is_held_split_and_restored_onto_
 
 
 @pytest.mark.mesh(devices=5)
-def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_elsewhere(tmp_path):
-    from flax.traverse_util import flatten_dict, unflatten_dict
+@pytest.mark.parametrize("coded", [False, True], ids=["dense", "coded"])
+def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_elsewhere(tmp_path, coded):
+    from dew.batch import at_path, placed_at
 
-    objective, layout, table = frozen_engram_run()
+    objective, layout, table = frozen_engram_run(coded=coded)
     checkpoints = Checkpoints(str(tmp_path / "frozen"))
     train = functools.partial(fit_three_steps, objective, layout, checkpoints, rows=40, checkpoint_every=3)
     first = train(devices=4)
     second = train(devices=5, steps=6, resume="require")
     restored, _ = checkpoints.restore(second, 6)
-    held_split(restored.variables, table, 170, np.asarray(flatten_dict(first.variables)[table]))
+    own = at_path(first.variables, table)
+    if not coded:
+        held_split(restored.variables, table, 170, np.asarray(own))
     assert identical(restored.variables, second.variables)
     # The same step as written before physical extents were recorded.
     path = tmp_path / "frozen" / "6" / "_CHECKPOINT_METADATA"
@@ -832,12 +839,50 @@ def test_a_direct_restore_uses_the_saved_steps_rows_when_its_frozen_store_lies_e
     path.write_text(json.dumps(record))
     legacy = Checkpoints(str(tmp_path / "frozen"))
     assert identical(legacy.restore(second, 6)[0].variables, second.variables)
-    leaves = flatten_dict(second.variables)
-    active = leaves[table]
-    assert isinstance(active, jax.Array)
-    leaves[table] = jax.ShapeDtypeStruct((175, *active.shape[1:]), active.dtype, sharding=active.sharding)
+    mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+    if coded:
+        for hosted, resident in (("codes", "scales"), ("scales", "codes")):
+            mixed = dataclasses.replace(layout, host_parameters=("/".join((*table, hosted)),))
+            placed = Trainer(objective, optax.sgd(0.1), key=3, advanced=TrainerAdvanced(layout=mixed),
+                             mesh=mesh, checkpoints=legacy).place()[0]
+            read = legacy.restore(placed, 6)[0]
+            assert identical(read.variables, second.variables)
+            planes = at_path(read.variables, table)
+            held_split({hosted: getattr(planes, hosted)}, (hosted,), 170, np.asarray(getattr(own, hosted)))
+            assert getattr(planes, resident).sharding.memory_kind == "device"
+            # A mapping requesting the same paths reads the same two planes even
+            # though their container differs from the checkpoint's CodedRows.
+            fields = {key: getattr(planes, key) for key in (resident, hosted)}
+            mapped, _ = legacy.restore({"variables": placed_at(placed.variables, table, fields)}, 6)
+            for key, value in fields.items():
+                plane = at_path(mapped["variables"], (*table, key))
+                assert isinstance(plane, jax.Array) and plane.sharding == value.sharding
+                np.testing.assert_array_equal(plane, value)
+            partial, _ = legacy.restore({"variables": placed_at({}, table, {resident: fields[resident]})}, 6)
+            selected = at_path(partial["variables"], (*table, resident))
+            assert isinstance(selected, jax.Array) and selected.sharding == fields[resident].sharding
+            np.testing.assert_array_equal(selected, fields[resident])
+            changed = dataclasses.replace(planes, **{resident: getattr(own, resident)})
+            wrong = placed_at(placed.variables, table, changed)
+            with pytest.raises(ValueError):
+                legacy.restore(dataclasses.replace(placed, variables=wrong), 6)
+            fields[resident] = getattr(own, resident)
+            with pytest.raises(ValueError):
+                legacy.restore({"variables": placed_at({}, table, fields)}, 6)
+        return
+    # A layout can replicate a frozen table after sizing it for this mesh's
+    # vocabulary rule. The legacy step did not record that physical extent.
+    whole = dataclasses.replace(layout, frozen_whole=True)
+    trainer = Trainer(objective, optax.sgd(0.1), key=3, advanced=TrainerAdvanced(layout=whole),
+                      mesh=mesh, checkpoints=legacy)
+    replicated = trainer.place()[0]
+    assert identical(legacy.restore(replicated, 6)[0].variables, second.variables)
+    active = at_path(replicated.variables, table)
+    assert isinstance(active, jax.Array) and active.sharding.is_fully_replicated
+    larger = jax.ShapeDtypeStruct((175, *active.shape[1:]), active.dtype, sharding=active.sharding)
     with pytest.raises(ValueError):
-        legacy.restore(dataclasses.replace(second, variables=unflatten_dict(leaves)), 6)
+        legacy.restore(dataclasses.replace(replicated, variables=placed_at(replicated.variables, table,
+                                                                          larger)), 6)
 
 
 def test_a_prefix_stores_name_of_a_host_table_is_that_of_its_own_rows_however_many_devices_pad_it():
@@ -954,6 +999,17 @@ def test_a_server_of_a_runs_host_table_its_devices_do_not_divide_draws_and_reloa
     tail = jax.tree.map(np.asarray, scaled(resident.variables, 1.0))
     (path,) = [path for path in flatten_dict(tail) if path[-4:] == table[-4:]]
     own = np.asarray(flatten_dict(tail)[path])
+    from dew.nn.backbones.layer_names import StoredRow
+
+    # Only the row handed to the server is a parameter of this model. The same bank
+    # also holds a table with values where this one's padding lies.
+    clean = np.pad(own, ((0, 2), *((0, 0),) * (own.ndim - 1)))
+    bank = np.stack((clean, clean.copy()))
+    bank[1, -1] = 1
+    servers[170].reload(unflatten_dict({**flatten_dict(tail), path: StoredRow(bank, (0,))}))
+    np.testing.assert_array_equal(table_of(servers[170].variables), clean)
+    with pytest.raises(ValueError):
+        servers[170].reload(unflatten_dict({**flatten_dict(tail), path: StoredRow(bank, (-1,))}))
     # Refused as the only reload of a tree its shapes take is refused: by the values past the table's rows,
     # handed at the served rows too (row 19596: a table of the served shape went unread there).
     for rows in (170, 176):
@@ -1033,25 +1089,52 @@ def test_a_grouped_host_table_meets_and_moves_its_vocabulary_beside_the_replica_
 def test_host_vocabulary_profiles_follow_their_weights_across_layouts(tmp_path, grouped):
     from flax.traverse_util import flatten_dict
 
+    from dew.averaging import coefficients, exponent
     from dew.objectives.lm import LMObjective
     from dew.optim import power_profiles
     from dew.training import DiLoCo
+    from dew.training.observe import Observe
 
     task, layout, table = trained_engram_run()
     task = LMObjective(task.model, 7, variables=task.held_variables(), ema_decay=0.75)
     checkpoints = Checkpoints(str(tmp_path / "averages"))
+    stds = tuple(float(np.float32(std)) for std in (0.05, 0.1))
     run = functools.partial(fit_three_steps, task, rows=40, checkpoints=checkpoints,
-                            optimizer=power_profiles(optax.adamw(0.01), (0.05, 0.1)),
+                            optimizer=power_profiles(optax.adamw(0.01), stds),
                             diloco=DiLoCo(1) if grouped else None, checkpoint_every=3)
     first = run(DEVICE, devices=5)
     resumed = run(layout, devices=5, resume="require")
     held_split(resumed.ema, table, 170, np.asarray(flatten_dict(first.ema)[table]))
     later = run(layout, devices=5, resume="require", steps=6)
     assert int(later.step) == 6
-    for average in checkpoints.restore_profiles(6):
-        assert np.shape(flatten_dict(average)[table[1:]]) == ((1, 168, 4) if grouped else (168, 4))
-    combined = np.asarray(flatten_dict(checkpoints.posthoc_ema(0.08))[table[1:]])
-    assert combined.shape == (168, 4) and np.isfinite(combined).all()
+    # The uninterrupted optimizer keeps no profiles. At a DiLoCo meeting the outer
+    # step replaces the inner weights, but the group's ordinary EMA still saw exactly
+    # the inner update: undo that one blend to recover the pre-meeting weights.
+    def observed(state):
+        current = state.inner.ema if grouped else state.variables
+        return flatten_dict(current)[table]
+
+    steps = Observe(1, observed)
+    run(DEVICE, devices=5, steps=6, optimizer=optax.adamw(0.01), checkpoints=None,
+        checkpoint_every=None, observe=steps)
+    values = np.stack([value for _, value in steps.values]).astype(np.float64)
+    if grouped:
+        initial = np.asarray(flatten_dict(task.held_variables())[table])[None, None]
+        values = 4 * values - 3 * np.concatenate((initial, values[:-1]))
+    assert values.shape == ((6, 1, 168, 4) if grouped else (6, 168, 4))
+    profiles = []
+    for at in (3, 6):
+        for std, snapshot in zip(stds, checkpoints.restore_profiles(at), strict=True):
+            # Integrated mass of the power function over each of the update intervals.
+            weights = np.diff((np.arange(at + 1) / at) ** (exponent(std) + 1))
+            profiles.append(np.tensordot(weights, values[:at], axes=1))
+            assert_rows_near(flatten_dict(snapshot)[table[1:]], profiles[-1], "restored vocabulary",
+                             scaled=8 * np.finfo(np.float32).eps)
+    blend = coefficients([(at, std) for at in (3, 6) for std in stds], 6, 0.08)
+    expected = np.tensordot(blend, np.stack(profiles), axes=1)
+    combined = flatten_dict(checkpoints.posthoc_ema(0.08))[table[1:]]
+    assert_rows_near(combined, expected.mean(axis=0) if grouped else expected, "post-hoc vocabulary",
+                     scaled=8 * np.finfo(np.float32).eps)
 
 
 @pytest.mark.mesh
@@ -1323,20 +1406,8 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
     over the frozen collection, `Layout.hosted`; row 19339: a fit's placement read no pattern, and a layer
     fetched a frozen base's table whole): it trains the factors the run with every weight on the device
     trains, exactly, and its table stays in host memory through it."""
-    from dew.batch import FROZEN
-    from dew.lora import LoRA
-    from dew.nn.dense import QUANTIZATION
-    from dew.objectives.lm import LMObjective
-    from dew.quantization import coded_tables
-
-    model, variables, _, tables = looked_up_model("engram")
-    adapter = LoRA(rank=2, modules=("q_proj",)).apply(model, variables, key=0)
-    held = (coded_tables(adapter.variables, sites=("/".join(tables[0][:-1]),)) if coded
-            else adapter.variables)
-    objective = LMObjective(adapter.model, 7, variables=held, ema_decay=None)
-    table = (QUANTIZATION if coded else FROZEN, *tables[0])
+    objective, layout, table = frozen_engram_run(coded=coded)
     resident = fit_three_steps(objective, DEVICE, devices=5)
-    layout = dataclasses.replace(DEVICE, host_parameters=("/".join(table),))
     hosted = fit_three_steps(objective, layout, devices=5)
     assert identical(hosted.variables["params"], resident.variables["params"])
     kinds = {tuple(jax.tree_util.keystr((key,), simple=True) for key in path): leaf.sharding.memory_kind
@@ -1347,13 +1418,43 @@ def test_a_lora_runs_frozen_lookup_table_kept_on_the_host_trains_as_on_the_devic
         from flax.traverse_util import flatten_dict
 
         from dew.interop.drawn import held_tables
+        from dew.lora import unadapted
 
-        codes = flatten_dict(held)[table]
-        trimmed = flatten_dict(held_tables(model, hosted.variables).trimmed(hosted.variables))[table]
+        codes = flatten_dict(objective.held_variables())[table]
+        tables = held_tables(unadapted(objective.model), hosted.variables)
+        trimmed = flatten_dict(tables.trimmed(hosted.variables))[table]
         for plane in ("codes", "scales"):
             held_split({plane: getattr(flatten_dict(hosted.variables)[table], plane)}, (plane,), 170,
                        np.asarray(getattr(codes, plane)))
             np.testing.assert_array_equal(getattr(trimmed, plane), getattr(codes, plane))
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_adam_moment_follows_the_axes_of_a_module_named_frozen():
+    from dew.nn.sharding import boxed, boxed_axes
+
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    layout = Layout(min_shard=1, frozen_whole=True, rules=(("columns", "fsdp"),))
+    matrix = nn.with_logical_partitioning(jnp.ones, (None, "columns"))((8, 4))
+    other = nn.with_logical_partitioning(jnp.ones, ("columns", None))((8, 4))
+    variables = {"params": {"kernel": other, "frozen": {"kernel": matrix},
+                            "block": {"frozen": {"kernel": matrix}}}}
+    adam = optax.adam(0.01).init(nn.unbox(variables["params"]))
+    with boxed(boxed_axes(variables)):
+        weights = layout.shardings(mesh, nn.unbox(variables))["params"]
+        assert weights["frozen"]["kernel"].shard_shape(matrix.value.shape) == (8, 2)
+        assert weights["kernel"].shard_shape(other.value.shape) == (4, 4)
+        for state in (adam, adam[0], {"frozen": adam}):
+            placed = layout.shardings(mesh, state)
+            moments = [shard for path, shard in jax.tree_util.tree_leaves_with_path(placed)
+                       if path[-1] == jax.tree_util.DictKey("kernel")]
+            assert moments == jax.tree.leaves(weights) * 2
+
+    bank = {"frozen": {"bank": [matrix.value]}}
+    hosted = dataclasses.replace(layout, host_parameters=("frozen/bank",))
+    table = hosted.offloaded(mesh, bank)["frozen"]["bank"][0]
+    assert table.memory_kind == "pinned_host"
+    assert table.shard_shape(matrix.value.shape) == matrix.value.shape
 
 
 @pytest.mark.mesh(devices=5)
@@ -1381,6 +1482,25 @@ def test_a_fresh_run_recovers_a_dense_lookups_own_rows_from_another_mesh(frozen)
 
     donor = placed(variables, 4)
     held_split(placed(donor, 5), table, 130, np.asarray(value(variables)))
+    if frozen:
+        from dew.objectives import DistillationObjective
+
+        objective = DistillationObjective(LMObjective(model, 7), LMObjective(model, 7, variables=donor))
+        nested = dataclasses.replace(layout, host_parameters=("/".join(("teacher", *table)),))
+        mesh = MeshSpec(fsdp=5).build(jax.devices()[:5])
+        trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
+                          advanced=TrainerAdvanced(layout=nested))
+        placed_tree = trainer.place()[0].variables
+        held_split(placed_tree["teacher"], table, 130, np.asarray(value(variables)))
+        student_table = objective.student_variables(placed_tree)["params"]["embed_tokens"]["embedding"]
+        assert student_table.shape[0] == 129
+
+        whole = dataclasses.replace(nested, frozen_whole=True)
+        trainer = Trainer(objective, optax.sgd(0.01), key=1, mesh=mesh,
+                          advanced=TrainerAdvanced(layout=whole))
+        replicated = value(trainer.place()[0].variables["teacher"])
+        assert replicated.shape[0] == 130 and replicated.sharding.is_fully_replicated
+        np.testing.assert_array_equal(np.asarray(replicated)[:129], value(variables))
     bad = jax.tree.map(lambda x: np.array(x, copy=True), donor)
     value(bad)[-1] = 1
     with pytest.raises(ValueError):

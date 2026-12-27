@@ -582,19 +582,20 @@ class Router(nn.Module):
         rows = projections.rows_split(logits)
         form = self.form
         bias = self.bias.value if self.expert_bias else None
-        operands = (logits, *(() if bias is None else (bias,)))
+        side = () if bias is None else (bias,)
         counted = counting and (rows is None or _all_rows(rows))
-        launched = composites.launch(routed, *operands, form=form, counted=counted)
+        local_logits = logits if rows is None else projections.device_rows(logits, rows)
+        launched = composites.launch(routed, local_logits, *side, form=form, counted=counted)
         case = RouterCase(whole=rows is not None or not automatic_axes(),
                           own=self._chooses_by_scores(tokens, media, routes, blocks),
                           dtype=jnp.dtype(logits.dtype), launch=launched)
         if select(ROUTER, case).kernel == 'rime':
             local = functools.partial(routed, **dict(launched.attrs))
             if rows is None:
-                choices = local(*operands)
+                choices = local(logits, *side)
             else:
                 outputs = (rows, rows, rows, P()) if counted else rows
-                choices = on_shards(local, rows, operands, whole=(1,), out_specs=outputs)
+                choices = on_shards(local, rows, (logits, *side), whole=(1,), out_specs=outputs)
             weights, indices, scores, *counts = choices
             # Selection captures and the auxiliary loss both read the assembled scores.
             if captures_any_method(self):

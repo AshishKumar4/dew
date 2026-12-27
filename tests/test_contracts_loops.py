@@ -242,16 +242,18 @@ CHUNKED = dataclasses.replace(REMAT_POLICIES["minimal_with_context"], spanned_lo
 """A rung under which a span's reverse recomputes its sub-blocks, two at once."""
 
 
-def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="float32", blocks=2, **fields):
-    """A decoder of experts looping its middle sub-blocks six passes, its gradient cut to the last four, its
-    passes recomputed under `CHUNKED` where `remat`, else keeping what they save."""
+def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="float32", blocks=2,
+            outer=1, **fields):
+    """A decoder of experts looping its sub-blocks six passes, its gradient cut to the last four, its
+    passes recomputed under `CHUNKED` where `remat`, else keeping what they save. The window has `outer`
+    layers on either side."""
     from test_loop import tiny
 
-    end = 1 + blocks * WINDOW_READS.block_size
-    loop = Loop(6, layers=(1, end), step_norm=False, remat=remat, backprop_steps=4, sampler="exp",
+    end = outer + blocks * WINDOW_READS.block_size
+    loop = Loop(6, layers=(outer, end), step_norm=False, remat=remat, backprop_steps=4, sampler="exp",
                 exits=exits, gathered=gathered, rule=WINDOW_READS)
-    return tiny(**{"num_layers": end + 1, "dtype": dtype, "loop": loop, "remat": CHUNKED if remat else None,
-                   "mixture": Mixture(experts=4, top_k=2), **fields})
+    return tiny(**{"num_layers": end + outer, "dtype": dtype, "loop": loop,
+                   "remat": CHUNKED if remat else None, "mixture": Mixture(experts=4, top_k=2), **fields})
 
 
 @pytest.mark.parametrize("blocks", [2, 4], ids=["one run", "two runs"])
@@ -259,7 +261,10 @@ def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does(blo
     """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts
     (`loop_window._dedup_window_passes`) computes what the window keeping its residuals does, at counts of 2,
     4 and 6 passes: its loss, logits, routers' scores and gradients, and its derivative forward."""
-    recomputed, kept = (_window(remat=remat, blocks=blocks, bank_layers=6) for remat in (True, False))
+    # The first case crosses both boundaries of the window. The second
+    # crosses the bank boundary inside it, with two full banks of experts.
+    recomputed, kept = (_window(remat=remat, blocks=blocks, bank_layers=6, outer=int(blocks == 2))
+                        for remat in (True, False))
     assert_as_exact(_each(_step(recomputed, forward=True)), dew_path(_each(_step(kept))),
                     _windows(_draws(kept), lambda place: (2, 4, 6)[place % 3]),
                     "a window's one history of endpoints",
@@ -377,25 +382,34 @@ def _on_a_b300(model, tokens: tuple[int, int], *, scan: str = "scanned", **kerne
         return jax.jit(_step(model, scan=scan)).lower(*given).compile()
 
 
-def test_an_offloading_rungs_spans_and_windows_offload_on_a_b300():
+B300_OFFLOADS = {"a span's own, saving": ("saving", False, False),
+                 "a span's own, offloading": ("offloading", False, False),
+                 "a cut window's endpoints, saving": ("saving", True, False),
+                 "a cut window's endpoints, offloading": ("offloading", True, False),
+                 "a cut window's banks a pass, offloading": ("offloading", True, True)}
+"""The B300 compiles of `test_an_offloading_rungs_spans_and_windows_offload_on_a_b300`, a case each (each
+compile a cold train's minutes): a rung saving or offloading a residual, its passes recomputed by none or a
+cut window's, its reads gated a step apart."""
+
+
+@pytest.mark.parametrize("case", list(B300_OFFLOADS))
+def test_an_offloading_rungs_spans_and_windows_offload_on_a_b300(case):
     """A looped step's compile for a B300, its whole stack its loop's block, holds host memory only under a
     rung that offloads a residual (`RematPolicy.offload`): a span's own, where its passes are recomputed by
     none, and the endpoints of a cut window's recomputed passes, whether it keeps one history of them or, its
     reads gated a step apart (`ResidualReads.step_gate`), a bank a pass."""
     from test_loop import tiny
 
+    named, recomputed, gated = B300_OFFLOADS[case]
     kept = (Residual.K_PROJ, Residual.V_PROJ)
-    saving = RematPolicy(save=(Residual.Q_PROJ, *kept), spanned_local=True)
-    offloading = RematPolicy(save=kept, offload=(Residual.Q_PROJ,), spanned_local=True)
-    recomputed, unrecomputed = {"steps": 3, "remat": True, "backprop_steps": 2}, {"steps": 2, "remat": False}
-    for rung, loop, gated in ((saving, unrecomputed, False), (offloading, unrecomputed, False),
-                              (saving, recomputed, False), (offloading, recomputed, False),
-                              (offloading, recomputed, True)):
-        rule = dataclasses.replace(WINDOW_READS, block_size=2, step_gate=gated)
-        model = tiny(num_layers=4, dtype="float32", remat=rung,
-                     loop=Loop(**loop, layers=(0, 4), step_norm=False, sampler="exp", rule=rule))
-        used = _on_a_b300(model, (4, 12), attention="xla").memory_analysis().host_temp_size_in_bytes
-        assert (used > 0) is (rung is offloading), (rung, loop, gated, used)
+    rung = {"saving": RematPolicy(save=(Residual.Q_PROJ, *kept), spanned_local=True),
+            "offloading": RematPolicy(save=kept, offload=(Residual.Q_PROJ,), spanned_local=True)}[named]
+    loop = {"steps": 3, "remat": True, "backprop_steps": 2} if recomputed else {"steps": 2, "remat": False}
+    rule = dataclasses.replace(WINDOW_READS, block_size=2, step_gate=gated)
+    model = tiny(num_layers=4, dtype="float32", remat=rung,
+                 loop=Loop(**loop, layers=(0, 4), step_norm=False, sampler="exp", rule=rule))
+    used = _on_a_b300(model, (4, 12), attention="xla").memory_analysis().host_temp_size_in_bytes
+    assert (used > 0) is (named == "offloading"), (case, used)
 
 
 def test_a_layers_taps_add_to_it_whichever_mapping_holds_it():
@@ -792,34 +806,39 @@ def test_distillations_columns_score_beside_the_proximal_policy_under_the_record
     # three passes. Compare to two independent full vocabulary scores.
     from rl_split_support import nudged_tree
 
-    from dew.objectives.rl.sessions import IDS_KEY, packed_coordinates
-
     short = objective.substituted((model.with_passes(1),))
     frozen = nudged_tree(variables, 5)
     plain = {name: value for name, value in packed.items()
              if name not in (LOOP_PASSES, ROUTED_EXPERTS_KEY, ROUTED_KEY)}
-    inputs = jnp.asarray(plain[IDS_KEY], jnp.int32)
-    layout = packed_coordinates(plain)
-
-    def logits(actor, params):
-        return actor.token_scores(params, inputs, coordinates=layout, logits=True).logits
-
-    _, expected = jax.lax.top_k(logits(short, variables), 4)
-    live = trained[:, 1:]
     # A shorter teacher is an explicit choice, independent of the student phase.
     same = GRPOObjective(model, 7, oprd_lambda=0.1, oprd_top_k=4, oprd_teacher_passes=1,
                          variables=variables).substituted((short.model,))
     for student, teacher in ((short, objective), (same, short)):
-        _, ids, log_probs = scored_rows_with_oprd(student, variables, frozen, plain, updates)
-        np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
-        selected = jnp.take_along_axis(logits(teacher, frozen), expected, axis=-1)
-        assert_rows_near(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
-                         "teacher log-probabilities on the shorter student's support", scaled=2e-5)
+        assert_distilled_logits(student, teacher, variables, frozen, plain, updates)
     rounded = Session("t0", "g0", 0, 0, first.calls, Status.COMPLETED, 1.0 + 1e-8)
     assert not varies([first, rounded]) and varies([first, second])
     with pytest.raises(ValueError):
         GRPOObjective(model, seq_len=7, oprd_lambda=0.1, oprd_top_k=4, oprd_teacher_passes=4,
                       variables=variables)
+
+
+def assert_distilled_logits(student, teacher, variables, frozen, batch, progress):
+    """Top IDs from the full student head and the full teacher head normalized over those IDs."""
+    from dew.objectives.rl.scheduler import scored_rows_with_oprd
+    from dew.objectives.rl.sessions import IDS_KEY, RESPONSE_MASK_KEY, packed_coordinates
+
+    inputs, layout = jnp.asarray(batch[IDS_KEY], jnp.int32), packed_coordinates(batch)
+
+    def logits(actor, params):
+        return actor.token_scores(params, inputs, coordinates=layout, logits=True).logits
+
+    _, expected = jax.lax.top_k(logits(student, variables), student.oprd_top_k)
+    live = batch[RESPONSE_MASK_KEY][:, 1:] != 0
+    _, ids, log_probs = scored_rows_with_oprd(student, variables, frozen, batch, progress)
+    np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
+    selected = jnp.take_along_axis(logits(teacher, frozen), expected, axis=-1)
+    assert_rows_near(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
+                     "teacher log-probabilities on the student's support", scaled=2e-5)
 
 
 def test_distillations_columns_scored_a_chunk_at_a_time_score_as_the_whole_batch():

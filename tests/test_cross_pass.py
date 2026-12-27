@@ -471,12 +471,17 @@ def test_a_bf16_merge_contracts_in_bf16_under_the_runs_precision():
     """A merge whose sublayer computes in bf16 takes every product of its depth read and its controller in
     bf16, at the precision the run gives bf16 operands (`dew.nn.precision.operand_precision`: a bf16 run's
     Tensor Cores), not widened to float32 at a precision of its own (row 12918)."""
+    from dew.telemetry import derivations
+
     merge = CrossPassMerge(MESSAGES, 16, 1e-6)
     read = jnp.ones((2, 5, 16), jnp.bfloat16)
     bank = jnp.ones((2, 5, 3, 16), jnp.bfloat16)
     variables = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
                              nn.unbox(merge.init(jax.random.key(0), read, bank)))
-    dots = products(jax.make_jaxpr(merge.apply)(variables, read, bank))
+    # A bound depth module in the launch's closure forced every pass to trace it afresh.
+    with derivations.scope():
+        dots = products(jax.make_jaxpr(merge.apply)(variables, read, bank))
+        assert not derivations.spans(), derivations.spans()
     assert dots
     assert {str(var.aval.dtype) for eqn in dots for var in eqn.invars} == {"bfloat16"}
 

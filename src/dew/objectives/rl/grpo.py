@@ -88,6 +88,7 @@ from .sessions import (
     centered_heads,
     centered_heads_schema,
     centered_heads_valid,
+    invalid_support,
     packed_coordinates,
     routing_of,
 )
@@ -622,16 +623,16 @@ class GRPOObjective(TokenScorer):
             stated = Ratio(weight, jnp.ones_like(weight))
             metrics["oprd/lambda"] = stated
             if self._distilled(batch):
-                distilled, distillation = self.reverse_distillation(variables, batch, terms, effective, keep,
-                                                                    importance)
+                distilled, distillation = self.reverse_distillation(
+                    variables, batch, terms, effective, keep, importance, active=weight > 0)
                 metrics.update({"oprd": Ratio(distilled, mass), **distillation})
                 objective = Ratio(objective.total + weight * distilled, mass)
-            elif (valid := self.admit_at(batch, step.updates)) is not None:
+            if (valid := self.admit_at(batch, step.updates)) is not None:
                 from jax.core import Tracer
                 from jax.experimental import checkify
 
                 check = checkify.debug_check if isinstance(valid, Tracer) else checkify.check
-                check(valid, "empty teacher support before its decay")
+                check(valid, "missing or invalid teacher support before its decay")
 
                 # A plain jit drops diagnostics. Even when every sequence
                 # was rejected, propagate invalidity through the unmasked
@@ -669,17 +670,22 @@ class GRPOObjective(TokenScorer):
         return (self.oprd_lambda > 0 and self.oprd_top_k > 0
                 and (self.oprd_decay_steps is None or updates < self.oprd_decay_steps))
 
-    def admit_at(self, batch: Batch, updates: jax.Array, prior: jax.Array | None = None) -> jax.Array | None:
-        """A zero-width support marks an expired teacher. The committed
-        clock decides whether this call may use such a batch, including
-        calls reusing a step compiled at a different update.
-        """
-        if not self.oprd_lambda or self._distilled(batch):
-            return prior
-        if self.oprd_decay_steps is None:
-            raise ValueError("an active teacher needs nonempty support")
-        valid = updates >= self.oprd_decay_steps
-        return valid if prior is None else prior & valid
+    @property
+    def clocked_admission(self):
+        return self._teacher_valid if self.oprd_lambda else None
+
+    def _teacher_valid(self, batch: Batch, updates: jax.Array) -> jax.Array:
+        """Only real response tokens need a teacher, and only while the committed clock gives it
+        positive weight. The same verdict applies before and after a compiled transform."""
+        self._teacher_columns(batch)
+        mask = jnp.asarray(batch[RESPONSE_MASK_KEY]) != 0
+        trained = self.real_rows(batch, mask.shape[0])[:, None] & mask
+        invalid = invalid_support(jnp, batch[DISTILLED_SUPPORT_KEY], batch[TEACHER_LOG_PROBS_KEY],
+                                  self._scored_vocab(), allow_zero=False)
+        valid = ~jnp.any(trained & invalid)
+        if self.oprd_decay_steps is not None:
+            valid |= updates >= self.oprd_decay_steps
+        return valid
 
     def _distilled(self, batch) -> bool:
         """A scheduler packs an empty support pair once the teacher has decayed.
@@ -759,26 +765,30 @@ class GRPOObjective(TokenScorer):
 
         return joined(top_ids), joined(log_probs)
 
-    def reverse_distillation(self, variables: Variables, batch, terms: _Terms, effective: jax.Array,
-                             keep: jax.Array, importance=None) -> tuple[jax.Array, dict[str, jax.Array]]:
-        """On-policy reverse distillation's projected surrogate summed over the trained tokens and its
-        stats (`chunked.oprd_surrogate_loss`, over the full logits of a head no matrix gives): each token's
-        ascent the policy term's (`policy_ratio`'s total's) negative derivative in its log-probability,
-        so each moves as its method, aggregation, masks and importance weigh it."""
+    @staticmethod
+    def _teacher_columns(batch: Batch) -> None:
+        """Check shapes before reduction so a teacher score cannot broadcast over different ids."""
         missing = [key for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY) if key not in batch]
         if missing:
             raise ValueError(f"oprd_lambda distills within each token's student top-K support toward its "
                              f"teacher, which the batch's {missing} columns carry")
-        ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
+        expected = jnp.shape(batch[IDS_KEY])
         shapes = {key: jnp.shape(batch[key]) for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)}
-        # One teacher log-probability an entry: a column of another K would broadcast against the support.
-        if len(set(shapes.values())) != 1 or any(len(shape) != 3 or shape[:2] != ids.shape
+        if len(set(shapes.values())) != 1 or any(len(shape) != 3 or shape[:2] != expected
                                                  for shape in shapes.values()):
-            raise ValueError(f"the support columns are each [rows, width, K] beside {IDS_KEY}, {ids.shape}, "
+            raise ValueError(f"the support columns are each [rows, width, K] beside {IDS_KEY}, {expected}, "
                              f"one teacher log-probability an id; got {shapes}")
+        if not jnp.issubdtype(batch[DISTILLED_SUPPORT_KEY].dtype, jnp.integer):
+            raise ValueError("teacher support ids must be integers")
 
+    def reverse_distillation(self, variables: Variables, batch, terms: _Terms, effective: jax.Array,
+                             keep: jax.Array, importance=None, *, active: jax.Array
+                             ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        """Project each trained token's policy ascent toward the teacher, over its named support."""
+        self._teacher_columns(batch)
         ascent, targets = self._ascent(batch, terms, effective, keep, importance)
-        support = slice_sequence(jnp.asarray(batch[DISTILLED_SUPPORT_KEY], jnp.int32), 1)
+        ids = jnp.asarray(batch[DISTILLED_SUPPORT_KEY], jnp.int32)
+        support = slice_sequence(jnp.where(active & (terms.mask != 0)[..., None], ids, -1), 1)
         teacher = slice_sequence(jnp.asarray(batch[TEACHER_LOG_PROBS_KEY]), 1)
         return self._over_head(variables, terms, oprd_surrogate_loss, logits_oprd_surrogate_loss, targets,
                                support, teacher, ascent)
@@ -800,6 +810,8 @@ class GRPOObjective(TokenScorer):
         super().admit_shapes(batch)
         if self.score_centering:
             centered_heads_schema(batch)
+        if self.oprd_lambda:
+            self._teacher_columns(batch)
 
     def admit_device(self, batch: Batch) -> jax.Array | None:
         """Validate post-`DeviceStep` centered-head values inside the compiled step (rows 18750, 18751)."""

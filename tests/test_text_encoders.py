@@ -149,13 +149,21 @@ def hidden(encoder, ids, mask) -> np.ndarray:
 def test_tiny_checkpoint_text_projection_matches_the_reference():
     """`get_text_features` is the pooled row through `text_projection`, which
     the metrics score with; the head is loaded out of the same file."""
+    from dew._records import scoped
+    from dew.config.trainer import SOURCE_SHAPES
+
     model = CLIPModel.from_pretrained(str(TINY))
+    tower = CLIPText.from_pretrained(str(TINY))
+    with scoped(SOURCE_SHAPES, value=True), jax.transfer_guard_host_to_device("disallow_explicit"):
+        planned = CLIPText.from_pretrained(str(TINY))
+    assert planned.params == jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
+                                          tower.params)
 
     def projected(inputs):
         return {"text_embeds": model.get_text_features(inputs["input_ids"], inputs["attention_mask"])}
 
     assert_as_exact_as_transformers(projected, ("text_embeds",), TINY,
-                                    text_draw(CLIPText.from_pretrained(str(TINY))), "tiny text projection")
+                                    text_draw(tower), "tiny text projection")
 
 
 @pytest.mark.network

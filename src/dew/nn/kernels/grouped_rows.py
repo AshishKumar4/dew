@@ -143,13 +143,9 @@ def as_groups(matrix: jax.Array) -> jax.Array:
     one axis. Formed inside a launch's derivative, never before it: what the derivative keeps of a weight
     is the weight as its caller holds it, which a scan over a model's layers forwards from its stacked
     weights, where it stacked a grouped copy of each layer's weight every step (row 14192: a large share of a
-    cold Qwen3.5-4B start's peak on a GH200). A settled matrix's one group remains settled:
-    an engine's dense weights read ahead of a launch's wait as a bank's are."""
+    cold Qwen3.5-4B start's peak on a GH200)."""
     if matrix.ndim == 2:
-        # Imported where it is read: a dense layer's import loads no launch body (Mosaic GPU's among them).
-        from dew.nn import derivatives
-
-        return derivatives.settled_view(matrix[None], matrix)
+        return matrix[None]
     return matrix if matrix.ndim == 3 else matrix.reshape(grouped_shape(matrix.shape))
 
 

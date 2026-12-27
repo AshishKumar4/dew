@@ -213,8 +213,8 @@ def _uncertified_since(uncertified: dict) -> list[str]:
 def _certifications_read(certifications) -> list[dict]:
     """Each launch's op, config and kernel resources, including the verdict for a declined case."""
     return [{"op": found.op, "config": repr(found.config),
-             "kernels": {name: [binary.registers, binary.spills, binary.refused]
-                         for name, (_, binary) in found.kernels.items()}}
+             "kernels": {f"{b.kind}:{index}:{b.entry}": [b.registers, b.frame, b.refused]
+                         for index, b in enumerate(found.kernels)}}
             for found in certifications]
 
 

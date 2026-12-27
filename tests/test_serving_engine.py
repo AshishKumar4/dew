@@ -907,7 +907,7 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(
     from serving_support import assert_same_draws
 
     from dew.inference import Server, TextGeneration
-    from dew.nn.backbones.layer_names import stacked_by_stage, stacked_rows
+    from dew.nn.backbones.layer_names import scanned_store, stacked_by_stage, stacked_rows
     from dew.nn.kernels import generation
     from dew.nn.projections import projection_groups
     from dew.sampling import Sampling
@@ -979,6 +979,12 @@ def test_a_reload_of_a_trainers_wider_weights_forms_no_copy_of_them_first(
 
     handed_over(scoring, Modelled("scores", model=model), changed)
     jax.tree.map(np.testing.assert_array_equal, scoring.variables, rounded(params))
+    if stages is None:
+        with generation.chosen(layer_scan="scanned"):
+            scanned = scanned_store(model, params)
+        assert stacked_by_stage(scanned)
+        handed_over(scoring, Modelled("scores", model=model), scanned)
+        jax.tree.map(np.testing.assert_array_equal, scoring.variables, rounded(params))
 
 
 @pytest.mark.mesh(devices=2)

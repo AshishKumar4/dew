@@ -165,7 +165,15 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
     files = {
         "test_pass.py": "import pytest\ndef test_ok(): pass\n"
                         "def test_skip(): pytest.skip('a GPU test on a CPU run')\n",
-        "test_fail.py": "def test_ok(): pass\ndef test_wrong(): assert 2 == 3\n",
+        "test_fail.py": "import pytest\ndef test_ok(): pass\n"
+                        "@pytest.fixture\ndef broken():\n    yield\n    raise RuntimeError('teardown')\n"
+                        "def test_wrong(broken): assert 2 == 3\n",
+        "test_runtime.py": "import pytest\ndef test_dependency():\n"
+                           "    pytest.importorskip('no_such_module_anywhere', reason='optional package')\n",
+        "test_setup.py": "import pytest\n@pytest.fixture\ndef broken(request):\n"
+                         "    def final(): raise RuntimeError('finalizer')\n"
+                         "    request.addfinalizer(final)\n    raise ValueError('setup')\n"
+                         "def test_case(broken): pass\n",
         "test_missing.py": "import pytest\nmissing = pytest.importorskip('no_such_module_anywhere')\n"
                            "def test_never(): pass\n",
         "test_broken.py": "import no_such_module_anywhere\n",
@@ -182,11 +190,18 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
     rows = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
     assert {name: row["exitCode"] for name, row in rows.items()} == {
         "3.12:tests/test_pass.py": 0, "3.12:tests/test_fail.py": 1, "3.12:tests/test_missing.py": 1,
-        "3.12:tests/test_broken.py": 1, "3.12:tests/test_online.py": 0, "3.12:tests/test_dropped.py": 1}
+        "3.12:tests/test_broken.py": 1, "3.12:tests/test_online.py": 0, "3.12:tests/test_dropped.py": 1,
+        "3.12:tests/test_runtime.py": 1, "3.12:tests/test_setup.py": 1}
     assert {name: (row["kind"], row["failed"]) for name, row in rows.items() if row["exitCode"]} == {
         "3.12:tests/test_fail.py": ("nodes", ["tests/test_fail.py::test_wrong"]),
-        "3.12:tests/test_missing.py": ("whole", []), "3.12:tests/test_broken.py": ("whole", []),
-        "3.12:tests/test_dropped.py": ("whole", [])}
+        "3.12:tests/test_setup.py": ("nodes", ["tests/test_setup.py::test_case"]),
+        "3.12:tests/test_missing.py": ("group", ["tests/test_missing.py"]),
+        "3.12:tests/test_broken.py": ("whole", []), "3.12:tests/test_dropped.py": ("whole", []),
+        "3.12:tests/test_runtime.py": ("group", ["tests/test_runtime.py::test_dependency"])}
+    causes = rows["3.12:tests/test_fail.py"]["failure_causes"]
+    assert {(cause["node"], cause["kind"]) for cause in causes} == {
+        ("tests/test_fail.py::test_wrong", "failure"), ("tests/test_fail.py::test_wrong", "error")}
+    assert len({cause["message"] for cause in rows["3.12:tests/test_setup.py"]["failure_causes"]}) == 2
     assert rows["3.12:tests/test_pass.py"]["timings"].keys() == {"3.12:tests/test_pass.py"}
     assert rows["3.12:tests/test_pass.py"]["tests"].keys() == {"tests/test_pass.py::test_ok",
                                                                "tests/test_pass.py::test_skip"}
@@ -859,6 +874,14 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     tier's run on one of them runs those that need it (`pins.Tier`)."""
     files = {
         "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
+        "test_class.py": ("import pytest\ndef test_other(): pass\n"
+                          "@pytest.fixture\ndef final():\n    yield\n"
+                          "    pytest.importorskip('absent_1', reason='dependency')\n"
+                          "def test_runtime(final): pytest.importorskip('absent_2', reason='dependency')\n"
+                          "class TestCases:\n"
+                          "    def pytest_generate_tests(self, metafunc):\n"
+                          "        pytest.importorskip('no_such_module_anywhere')\n"
+                          "    def test_item(self): pass\n"),
         "test_noisy.py": (
             "print('ERROR collecting tests/test_fine.py')\n"
             "print('SKIPPED [1] tests/test_fine.py:1: could not import \"fake\"')\n"
@@ -883,7 +906,7 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         "test_broken.py": "import no_such_module_anywhere\n",
         "test_missing.py": (
             "import pytest\n"
-            "pytest.importorskip('no_such_module_anywhere')\n"
+            "pytest.importorskip('no_such_module_anywhere', reason='dependency missing')\n"
             "def test_never(): pass\n"
         ),
     }
@@ -902,56 +925,62 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         "3.14:tests/test_marked.py#collect": 0,
         "3.14:tests/test_broken.py#collect": 1,
         "3.14:tests/test_missing.py#collect": 1,
+        "3.14:tests/test_class.py#collect": 1,
     }
-    assert {(rows[f"3.14:tests/test_{n}.py#collect"]["kind"],
-             tuple(rows[f"3.14:tests/test_{n}.py#collect"]["failed"]))
-            for n in ("broken", "missing")} == {(ci.COLLECT, ())}
+    class_id = "tests/test_class.py::TestCases"
+    for file, failed in (("broken", "tests/test_broken.py"), ("missing", "tests/test_missing.py"),
+                         ("class", class_id)):
+        row = rows[f"3.14:tests/test_{file}.py#collect"]
+        assert row["kind"] == ci.COLLECT and row["failed"] == [failed]
     # A collection runs no test (test_fine's raises if it does), so its rows count no site moved onto
     # YNNPACK's fusions.
     assert all(row["ynn_switched"] == [] for row in rows.values())
-    _, raw_done = ci.collection.collected("3.14", names, 120.0, tolerant=True)
-    assert "ERROR collecting tests/test_fine.py" in raw_done.stdout.splitlines()
-
+    assert "tests/test_class.py" in rows["3.14:tests/test_class.py#collect"]["collectors"]
+    assert class_id not in rows["3.14:tests/test_class.py#collect"]["collectors"]
+    ci.task("3.14", ["tests/test_ordinary_skip.py", "tests/test_missing.py", "tests/test_class.py"],
+            "", out, 120.0, cache="off")
+    executed = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
+    assert {name: row["exitCode"] for name, row in executed.items()} == {
+        "3.14:tests/test_ordinary_skip.py": 0, "3.14:tests/test_missing.py": 1, "3.14:tests/test_class.py": 1}
+    class_row = executed["3.14:tests/test_class.py"]
+    assert set(class_row["failed"]) == {class_id, "tests/test_class.py::test_runtime"}
+    assert rows["3.14:tests/test_class.py#collect"]["failure_causes"][0] in class_row["failure_causes"]
+    assert len({cause["message"] for cause in class_row["failure_causes"] if cause["node"] != class_id}) == 2
     selection = ci.collection.selected("3.14", "not network", names, tolerant=True)
     assert selection.errors == ["tests/test_broken.py"]
-    assert list(selection.skipped_imports) == ["tests/test_missing.py"]
+    assert set(selection.skipped_imports) == {"tests/test_missing.py", class_id}
     assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
     prepared = {"test_mixed[1]", "test_mixed[2]", "test_every", "test_native"}
-    assert {file: {gpu: set(nodes) for gpu, nodes in needs.items()}
-            for file, needs in selection.gpu.items()} == {"tests/test_marked.py": {
-                "any": {f"tests/test_marked.py::{test}" for test in prepared},
-                "sm80x2": set(), "sm90x2": set(), "sm100x2": set(), "sm90x4": set()}}
-    for gpu, ran in (("any", 4), ("sm80x2", 2), ("sm100x2", 1), ("sm90x4", 1)):
-        done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pins", f"--tier-gpu={gpu}",
-                               "tests/test_marked.py"], capture_output=True, text=True, check=False,
-                              env={**os.environ, "PYTHONPATH": str(ROOT / "tools/armada")})
-        assert f"{ran} passed, {8 - ran} deselected" in done.stdout, done.stdout
+    pinned = {"test_pinned[1]", "test_pinned[2]"}
+    choices = {"any": prepared, "sm80x2": pinned, "sm90x2": pinned,
+               "sm100x2": {"test_mixed[2]"}, "sm90x4": {"test_mixed[3]"}}
+    assert {file: set(needs) for file, needs in selection.gpu.items()} == {
+        "tests/test_marked.py": set(choices)}
+    for gpu, expected in choices.items():
+        report = tmp_path / f"{gpu}.xml"
+        subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pins", f"--tier-gpu={gpu}",
+                        f"--junitxml={report}", "tests/test_marked.py"], check=True,
+                       env={**os.environ, "PYTHONPATH": str(ROOT / "tools/armada")})
+        cases = list(ET.parse(report).iter("testcase"))
+        assert {case.get("name") for case in cases} == expected
+        assert set(selection.gpu["tests/test_marked.py"][gpu]) == {
+            f"tests/test_marked.py::{case.get('name')}" for case in cases}
+        assert all(case.find("skipped") is None for case in cases)
 
-    bad_payloads = [
-        (b"{truncated", "plugin crashed mid-write"),
-        (b"\xff\xfe\x80", "corrupt non-utf8 bytes"),
-        (
-            json.dumps({
-                "nodes": {"tests/test_fine.py": {"lane": [123]}},
-                "gpu": {},
-                "errors": [[]],
-                "diagnostics": {"tests/test_fine.py": 42},
-                "skipped_imports": {},
-            }).encode(),
-            "bad nested schema",
-        ),
-    ]
-    for idx, (payload, stderr_msg) in enumerate(bad_payloads):
-        def crashed(cmd, *, _payload=payload, _said=stderr_msg, **_kwargs):
+    bad = {"nodes": {"tests/test_fine.py": {"lane": [123]}}, "gpu": {}, "errors": [[]],
+           "diagnostics": {"tests/test_fine.py": 42}, "skipped_imports": {}}
+    for index, payload in enumerate((b"{truncated", b"\xff\xfe\x80", json.dumps(bad).encode())):
+        def crashed(cmd, *, _payload=payload, **_kwargs):
             sel = next(arg.partition("=")[2] for arg in cmd if arg.startswith("--selection-out="))
             Path(sel).write_bytes(_payload)
-            return subprocess.CompletedProcess(cmd, 1, "", _said)
+            return subprocess.CompletedProcess(cmd, 1, "", "collector failed")
 
         monkeypatch.setattr(ci.collection.subprocess, "run", crashed)
-        bad_out = tmp_path / f"bad_verdict_{idx}.json"
-        assert ci.collect("3.14", ["tests/test_fine.py"], bad_out, 120.0) == 0
-        bad_row, = json.loads(bad_out.read_text())["rows"]
-        assert bad_row["exitCode"] == 1 and stderr_msg in bad_row["output"]
+        report = tmp_path / f"bad-{index}.json"
+        assert ci.collect("3.14", ["tests/test_fine.py"], report, 120.0) == 0
+        bad_row, = json.loads(report.read_text())["rows"]
+        assert bad_row["exitCode"] == 1 and bad_row["kind"] == ci.COLLECT
+        assert bad_row["failed"] == ["tests/test_fine.py"] and bad_row["failure_causes"]
 
 
 def test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named(

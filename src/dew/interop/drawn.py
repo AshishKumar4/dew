@@ -24,20 +24,42 @@ def held_tables(model: nn.Module, variables: Variables) -> HeldRows:
     return HeldRows.placed(variables, lambda: boxed(model))
 
 
-def extension_drawn(model: nn.Module, selected: Callable[[tuple[str, ...]], bool], key: int | jax.Array, *,
-                     shaped: bool = False) -> Variables:
+def export_rows(model: nn.Module, variables: Variables) -> Variables:
+    """The model's own vocabulary rows, before a writer binds its shapes or decodes a lookup.
+    Validate each host's padding together. A table stays on its shards until the writer reads it."""
+    from dew.collective import agreed_reading
+    from dew.nn.backbones.layer_names import StoredRow
+
+    tables = HeldRows.placed(variables, lambda: boxed(model), hosted_only=False)
+    if not any(rows != held for _, _, rows, held in tables.entries):
+        return variables
+    agreed_reading(lambda: tables.check_padding(variables))
+
+    def logical(path, leaf):
+        shape = tables.own_shape(tables.names(path), leaf.shape)
+        if shape == tuple(leaf.shape):
+            return leaf
+        return StoredRow(leaf, (), extent=shape)
+
+    return jax.tree_util.tree_map_with_path(logical, variables)
+
+
+def extension_drawn(model: nn.Module, source: Variables, selected: Callable[[tuple[str, ...]], bool],
+                     key: int | jax.Array, *, fold_in: int | None = None) -> Variables:
     """The variables an extension adds to a source (cross-attention's blocks, DEX's projections and
     constants): `model`, the source with the extension, drawn from `key` (`request_key`) over a token more
     than the prediction depths it carries, which each read one further on, and the leaves whose path
     `selected` takes kept, plain. Only those leave the program, so the source's own draws are dead code to
-    XLA; with `shaped`, a source loaded without its weights, their shapes alone."""
+    XLA. For a source loaded without weights, trace the whole draw including its key derivation."""
     from dew.batch import select, thaw
     from dew.nn.inputs import request_key, seed_of
 
     def drawn(draw: jax.Array) -> Variables:
+        if fold_in is not None:
+            draw = jax.random.fold_in(draw, fold_in)
         return select(thaw(initialized(model, draw)), selected)
 
-    if not shaped:
+    if not any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(source)):
         return owned_program(drawn)(request_key(key))
     if seed_of(key) is not None:
         return abstract_draw(drawn)

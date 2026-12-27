@@ -507,6 +507,12 @@ class Forked:
     held: int = dataclasses.field(metadata={'static': True})
     adds: jax.Array | None = None
     turning: tuple | None = None
+    leaves: bool = dataclasses.field(default=False, metadata={'static': True})
+    """Whether the call returns the memories its documents leave (`recurrence_chunk.Chunk.leaves`)."""
+    lane: int = dataclasses.field(default=0, metadata={'static': True})
+    """The tokens each document's first slot is a multiple of (`recurrence_chunk.Chunk.lane`), 0 where it may
+    be any."""
+    independent: bool = dataclasses.field(default=False, metadata={'static': True})
 
     @classmethod
     def of(cls, operands, starts, firsts, work) -> "Forked":
@@ -523,7 +529,8 @@ class Forked:
             entry = tuple(jnp.asarray(t, work) for t in
                           (operands.entry_key, operands.entry_value, operands.entry_weight))
         adds = None if operands.adds is None else jnp.asarray(operands.adds, jnp.int32)
-        return cls(begins, loads, jnp.asarray(operands.stores, jnp.int32), entry, operands.held, adds)
+        return cls(begins, loads, jnp.asarray(operands.stores, jnp.int32), entry, operands.held, adds,
+                   leaves=operands.leaves, lane=operands.lane, independent=operands.independent)
 
     @property
     def walked(self) -> tuple:
@@ -627,7 +634,8 @@ class AlignedDocuments:
     document's tokens moved past the tokens before it to the next multiple of the chunk, the slots between
     tokens zero (leaving the memory as it was), so a walk takes up each document's memory at its first
     chunk's edge and leaves its final at its last chunk's. At most `chunk - 1` slots a document, against a
-    row of the call's length were each document laid out apart."""
+    row of the call's length were each document laid out apart, and none where every document begins at a
+    chunk's edge (`Forked.lane`): the call's own chunks."""
 
     start: jax.Array
     """Each chunk's first token on the original row, zero for unused chunks."""
@@ -657,11 +665,16 @@ class AlignedDocuments:
         firsts = jnp.asarray(forked.firsts, jnp.int32)
         ends = jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1)
         sizes = jnp.clip(jnp.minimum(ends, length) - jnp.minimum(firsts, length), 0)
-        # Each document's aligned first slot: the chunks every document before it fills, whole.
-        chunks = -(-sizes // chunk)
-        chunk_ends = jnp.cumsum(chunks, axis=1)
-        chunk_starts = chunk_ends - chunks
-        total = -(-length // chunk) + firsts.shape[1]
+        total = -(-length // chunk)
+        if forked.lane and forked.lane % chunk == 0:
+            chunk_starts = firsts // chunk
+            chunk_ends = -(-jnp.minimum(ends, length) // chunk)
+        else:
+            # Each document starts after the whole chunks of its predecessors.
+            chunks = -(-sizes // chunk)
+            chunk_ends = jnp.cumsum(chunks, axis=1)
+            chunk_starts = chunk_ends - chunks
+            total += firsts.shape[1]
         chunk_idx = jnp.arange(total, dtype=jnp.int32)
         chunk_doc, alive = _chunk_documents(chunk_ends, chunk_idx)
 

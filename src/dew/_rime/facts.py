@@ -26,7 +26,6 @@ CUDA_EXPONENTIALS: float = _rime.CUDA_EXPONENTIALS
 INTEGER_PER_CLOCK: float = _rime.INTEGER_PER_CLOCK
 SHARED_BUDGET: int = _rime.SHARED_BUDGET
 SETMAXNREG: _rime.RegisterRaises = _rime.SETMAXNREG
-ISSUED_UNITS: tuple[str, ...] = tuple(_rime.ISSUED_UNITS)
 RESIDUAL_FEATURE_NAMES: tuple[str, ...] = tuple(_rime.RESIDUAL_FEATURE_NAMES)
 
 RegisterRaises = _rime.RegisterRaises
@@ -77,19 +76,15 @@ multiplied = _rime.facts_multiplied
 issued = _rime.facts_issued
 nvfp4_product = _rime.facts_nvfp4_product
 units = _rime.facts_units
-latency_bound = _rime.facts_latency_bound
 spanned = _rime.facts_spanned
 step_latency = _rime.facts_step_latency
 path = _rime.facts_path
 chained = _rime.facts_chained
-core_computed = _rime.facts_core_computed
-copy_exposed = _rime.facts_copy_exposed
 grouped = _rime.facts_grouped
 overlapped = _rime.facts_overlapped
 walked = _rime.facts_walked
 seconds = _rime.facts_seconds
 wave = _rime.facts_wave
-waved_spans = _rime.facts_waved_spans
 sharing = _rime.facts_sharing
 streamed = _rime.facts_streamed
 launch_seconds = _rime.facts_launch_seconds
@@ -429,21 +424,10 @@ def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> Nati
     return NativeQuote(total, tuple(launch_inputs), tuple(per_kernel))
 
 
-def price_emitted(launches: Sequence[EmittedLaunch], target: TargetLike, family: str) -> float:
-    """What `launches` of `family` on `target` are quoted at: their `quote_emitted`, calibrated."""
-    return quote_emitted(launches, target).calibrated(target, family)
-
-
 @functools.cache
 def rates(target: TargetLike, *, device: bool) -> Rates:
     """Cached per-second unit rates for `target` (per-SM or whole-device), computed in Rust."""
     return _rime.facts_rates(target, device=device)
-
-
-@functools.cache
-def core_rates(target: TargetLike) -> Rates:
-    """Cached single-program rates on `target` (including TPU core HBM share), computed in Rust."""
-    return _rime.facts_core_rates(target)
 
 
 def spread[Count: (int, "np.ndarray")](programs: Count, over: int) -> Count:

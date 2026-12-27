@@ -398,10 +398,10 @@ def test_only_immutable_mask_defaults_can_share_a_splash_trace():
     assert not tuning.holdable(mask(MappingProxyType({0: 1})))
 
 
-def _certified(spilled: int) -> dict:
-    """A certification verdict of one Mosaic GPU kernel spilling `spilled` bytes: accepting its config
-    where none, refusing it otherwise (`Binary.refused`)."""
-    return {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=spilled))}
+def _certified(frame: int) -> tuple[assembled.Binary, ...]:
+    """Two entries of one launch. Only the second may require a stack frame."""
+    first = assembled.Binary("kernel", "launch", 168, 0, "triton")
+    return first, dataclasses.replace(first, index="1", frame=frame)
 
 
 @pytest.mark.parametrize("first", ["accepted", "refused"])
@@ -437,7 +437,7 @@ def test_a_stale_verdict_cannot_accept_a_spilling_launch(tmp_path):
     with verdict_store.verdicts_kept_in(str(tmp_path)):
         directory = verdict_store._records_dir("sm90")
         verdict_store._write_record(directory, verdict_store.REFUSED, "key", "certified", "verdict",
-                                    tuning.encoded({}))
+                                    tuning.encoded(_certified(0)))
         assert verdict_store.stored_verdict("sm90", "key") is None
         assert verdict_store.store_verdict("sm90", "key", _certified(64)) == _certified(64)
 

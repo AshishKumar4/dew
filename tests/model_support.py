@@ -156,7 +156,9 @@ def with_logit_cotangent(draw, vocab: int, salt: int):
     def drawn(seed):
         variables, ids = draw(seed)
         cotangent = np.random.default_rng([salt, seed]).normal(size=(*ids.shape, vocab))
-        return variables, ids, cotangent.astype(np.float32)
+        # A JAX array, as the arms' other inputs are: a NumPy leaf would have the gate trace every arm
+        # once more to refuse a NumPy reference (`arm_forms._refuse_numpy_arms`), which these arms are not.
+        return variables, ids, jnp.asarray(cotangent.astype(np.float32))
     return drawn
 
 

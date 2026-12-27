@@ -129,7 +129,18 @@ from dew.nn.qsa import (
 )
 from dew.nn.residuals import QKV_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate, rotation_prologue
-from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, auto_part, constrain, declared, explicit_spec
+from dew.nn.scatter import gather_positions
+from dew.nn.sharding import (
+    HEADS,
+    KV_HEADS,
+    LogicalAxes,
+    auto_part,
+    concatenated,
+    constrain,
+    declared,
+    explicit_spec,
+    placed_alike,
+)
 from dew.nn.short_conv_site import ShortConvs, ShortConvSite
 from dew.nn.value_experts import RoutedValues
 from dew.nn.visibility import windowed
@@ -273,9 +284,9 @@ def cached_documents(positions, kept, held) -> CrossDocuments:
     sequences' kernel reads them (`CrossDocuments`), whether or not the call names its documents (row 17325:
     an unnamed call's keys of earlier documents read as padding before its own), a row's documents bounded
     by the call's (`cached_segments`, which FlashAttention's packed sequences need)."""
-    held = jnp.asarray(held, bool)
+    kept, held = placed_alike((kept, jnp.asarray(held, bool)))
     slots = jnp.asarray(positions, jnp.int32).reshape(kept.shape[0], -1)
-    own = jnp.where(slots >= 0, jnp.take_along_axis(kept, jnp.maximum(slots, 0), axis=1), 0)
+    own = jnp.where(slots >= 0, gather_positions(kept, jnp.maximum(slots, 0), like=slots), 0)
     # The call's documents numbered from 2 and every earlier one of its row 1: no query reads an earlier
     # document, so its keys stay one document of their own, before the call's (ascending, padding last),
     # and the call's row holds its own documents and one more (`cached_segments`).
@@ -1418,11 +1429,11 @@ class CausalSelfAttention(nn.Module):
         canvas_valid = (jnp.ones((B, S), bool)
                         if attention_metadata is None or attention_metadata.valid is None
                         else attention_metadata.valid)
-        key_places = (jnp.concatenate([store.read_places(), jnp.broadcast_to(places, (B, S))], axis=-1)
+        key_places = (concatenated([store.read_places(), jnp.broadcast_to(places, (B, S))], axis=-1)
                       if self._reads_places else jnp.arange(alloc + S))
-        return (query, jnp.concatenate([cached_key.astype(key.dtype), key], axis=-3),
-                jnp.concatenate([cached_value.astype(value.dtype), value], axis=-3),
-                jnp.concatenate([valid_prefix, canvas_valid], axis=-1), key_places)
+        return (query, concatenated([cached_key.astype(key.dtype), key], axis=-3),
+                concatenated([cached_value.astype(value.dtype), value], axis=-3),
+                concatenated([valid_prefix, canvas_valid], axis=-1), key_places)
 
     def _masking(self, query, key, value, positions, places, held, rotary_positions, append, prefix,
                  kv_store, segment_ids, attention_metadata: AttentionMetadata | None,
@@ -1627,8 +1638,7 @@ class CausalSelfAttention(nn.Module):
         traced = self._norm_traced
         starts = None
         if store is None:
-            turn = self._window_turn(lambda first: jnp.take_along_axis(
-                key_places, first.reshape(*first.shape, *(1,) * (key_places.ndim - 2)), axis=1), reach)
+            turn = self._window_turn(lambda first: gather_positions(key_places, first, like=first), reach)
         else:
             turn = self._window_turn(functools.partial(store.entries, INDEX_PLACES), reach)
             if INDEX_WINDOWS in dict(store.slot_leaves):
@@ -1750,7 +1760,7 @@ class CausalSelfAttention(nn.Module):
         first key, or its rows' `[B, 1]`), None where the layer takes no LongRoPE."""
         def turn(blocks, first):
             reached = (None if reach is None else jnp.broadcast_to(reach, first.shape) if reach.shape[1] == 1
-                       else jnp.take_along_axis(reach, jnp.clip(first, 0, reach.shape[1] - 1), axis=1))
+                       else gather_positions(reach, jnp.clip(first, 0, reach.shape[1] - 1), like=first))
             cos, sin = self._rotary_angles(places(first), blocks, reach=reached)
             return rotate(blocks, cos, sin)
         return turn
@@ -1824,7 +1834,7 @@ class CausalSelfAttention(nn.Module):
         places = append.positions
         # Each slot's document's first slot (`_starts_written`), each query's its own.
         firsts = self._starts_read(store)
-        own = jnp.take_along_axis(firsts, jnp.maximum(places, 0), axis=1)
+        own = gather_positions(firsts, jnp.maximum(places, 0), like=places)
         if masking.mask is not None:
             # A decode step's one query: the keys its mask shows it (`_hides_keys`), within the slots its call
             # reaches (`kv_cache.reaching`), where its raw keys lie.
@@ -2287,7 +2297,7 @@ class CausalSelfAttention(nn.Module):
         if DOCUMENTS in history and self.ctx.kv_cache.documents:
             held = history[DOCUMENTS]
             slot = jnp.maximum(jnp.asarray(positions, jnp.int32).reshape(rows, -1)[:, :1], 0)
-            same = held == jnp.take_along_axis(held, slot, axis=1)
+            same = held == gather_positions(held, slot, like=slot)
             valid = same if valid is None else jnp.asarray(valid, bool) & same
             own_start = jnp.argmax(same, axis=-1).astype(jnp.int32)
         window = self.ctx.sliding_window
@@ -2387,6 +2397,9 @@ class AttentionMixer(MixerBase):
 
     mixed_step = True
     packed_cache = True
+
+    def lane_states(self, ctx: MixerContext, dtype: jnp.dtype) -> frozenset[str]:
+        return frozenset()
 
     def fork_refusal(self) -> str | None:
         """Its short convolutions read each document's own inputs (`ShortConvSite`), where a fork's first

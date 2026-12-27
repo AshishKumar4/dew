@@ -130,7 +130,7 @@ from check1_judge import (
     stages_log,
 )
 from check1_wire import QUALIFY
-from float64_terms import PRODUCTS, evaluated_on, float64_terms, lowered, scan_groups
+from float64_terms import PRODUCTS, arithmetic_body, evaluated_on, float64_terms, lowered, scan_groups
 from map_judge import drawing, host_class, judging, record_units
 from store_wire import COMPILED, judged, reading, running
 from truth_sketch import SKETCH_DEVIATIONS, sketch_rounding, truth_sketch
@@ -548,9 +548,13 @@ def assert_rows_near(actual, expected, label: str, *, scaled: float) -> None:
     max(1, its source row's magnitude), within `scaled`, so a small row is held to its own magnitude."""
     actual, expected = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
     assert actual.shape == expected.shape, (label, actual.shape, expected.shape)
-    gap = max(float(np.abs(row - held).max() / max(1.0, float(np.abs(held).max())))
-              for row, held in zip(actual, expected, strict=True))
-    assert within(gap, scaled), (label, gap, scaled)
+    assert actual.size > 0, (label, actual.shape)
+    columns = tuple(range(1, actual.ndim))
+    finite = np.all(np.isfinite(actual) & np.isfinite(expected), axis=columns)
+    assert np.all(finite), (label, "nonfinite rows", np.flatnonzero(~finite))
+    sizes = np.maximum(1.0, np.max(np.abs(expected), axis=columns))
+    gaps = np.max(np.abs(actual - expected), axis=columns) / sizes
+    assert within(gaps, scaled), (label, "worst row", np.argmax(gaps), np.max(gaps), scaled)
 
 
 class UnpairedDraw(AssertionError):
@@ -756,7 +760,7 @@ def _within(equation, outs: list[bool], lowering: str, found: dict) -> list[bool
     if primitive is jax.lax.while_p:
         _, body = programs.loop_programs(equation)
         return [False] * params["cond_nconsts"] + carried(body, outs, params["body_nconsts"], len(outs))
-    body = programs.called(equation)
+    body = arithmetic_body(equation)
     if body is not None:
         return read(body, outs)
     within = programs.bodies(equation)
