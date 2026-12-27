@@ -59,17 +59,20 @@ def pytest_run(python: str, report: Path, *measured: str) -> list[str]:
             "--tb=short", "--continue-on-collection-errors", "-p", "no:cacheprovider", f"--junitxml={report}"]
 
 
-def pytest_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """What CI's pytest runs under: this process's environment but what pytest reads as its own arguments
-    (`UNKEYED`), `environ` over it, the Hub closed, and tools/armada on the path, where the plugins a task
-    loads (split.py, executed.py) import from: what a run selects and loads is its command's alone, which
-    every row's key holds (row 2558: an inherited PYTEST_ADDOPTS could reuse a green row its run would not
-    give). No plugin an installed package offers
-    pytest is loaded: the suite uses none (Hypothesis draws without its own), and loading them took a
-    CPU-second of every process."""
+def pytest_environment(environ: Mapping[str, str], *, network: bool = False) -> dict[str, str]:
+    """The task's environment for both collection and execution. Only the network lane
+    opens the Hub. Pytest loads the task's plugins from tools/armada. Ignore inherited
+    options and plugins because they can change selection without changing the row's key.
+    """
     path = os.pathsep.join(filter(None, [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH")]))
     inherited = {name: value for name, value in os.environ.items() if name not in UNKEYED}
-    return {**inherited, **environ, **CLOSED_HUB, "PYTHONPATH": path, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    environment = {**inherited, **environ, "PYTHONPATH": path, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    if network:
+        for key in CLOSED_HUB:
+            environment.pop(key, None)
+    else:
+        environment.update(CLOSED_HUB)
+    return environment
 
 
 UNKEYED = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
