@@ -66,7 +66,8 @@ class Selected:
         self.path = path
         self.errors: set[str] = set()
         self.diagnostics: dict[str, list[str]] = {}
-        self.skipped_imports: dict[str, list[str]] = {}
+        self.skipped_imports: dict[str, str] = {}
+        self.collectors: set[str] = set()
 
     @pytest.hookimpl(wrapper=True)
     def pytest_make_collect_report(self, collector):
@@ -78,7 +79,9 @@ class Selected:
             if text := report.longreprtext:
                 self.diagnostics.setdefault(owner, []).append(text)
         elif report.skipped and (reason := grading.import_skip(report.call)):
-            self.skipped_imports.setdefault(owner, []).append(reason)
+            self.skipped_imports[report.nodeid] = reason
+        elif report.passed and owner.endswith(".py"):
+            self.collectors.add(report.nodeid)
         return report
 
     def pytest_collection_finish(self, session):
@@ -112,9 +115,8 @@ class Selected:
             "diagnostics": {
                 n: "\n".join(parts)[-4000:] for n, parts in sorted(self.diagnostics.items())
             },
-            "skipped_imports": {
-                n: "\n".join(parts)[-4000:] for n, parts in sorted(self.skipped_imports.items())
-            },
+            "skipped_imports": self.skipped_imports,
+            "collectors": sorted(self.collectors),
         })
         part = self.path.with_suffix(f".{os.getpid()}.tmp")
         part.write_text(payload)

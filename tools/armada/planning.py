@@ -1620,27 +1620,37 @@ def collect(python: str, tests: list[str], out: Path, deadline: float) -> int:
     found, done = ci.collection.collected(python, tests, deadline, tolerant=True)
     output = done.stdout + done.stderr
     errors: dict[str, str] = {}
+    skipped: dict[str, dict[str, str]] = {}
+    collectors: dict[str, list[str]] = {}
     if isinstance(found, ci.collection.Selection):
+        for node in found.collectors:
+            collectors.setdefault(ci.grading.owning(node), []).append(node)
         for name in found.errors:
             if name in tests:
                 errors[name] = found.diagnostics.get(name, "")
-        for name, reason in found.skipped_imports.items():
-            if name in tests:
-                errors.setdefault(name, reason)
+        for node, reason in found.skipped_imports.items():
+            if (owner := ci.grading.owning(node)) in tests:
+                skipped.setdefault(owner, {})[node] = reason
     if (not isinstance(found, ci.collection.Selection) or done.returncode not in (0, 1, 5)
             or (found.errors and not set(found.errors).issubset(tests))):
         why = f" ({found})" if isinstance(found, str) else ""
         fallback = f"pytest --collect-only exited {done.returncode}{why}\n{output[-4000:]}"
         for name in tests:
             errors.setdefault(name, fallback)
-    elif done.returncode == 1 and not errors:
+    elif done.returncode == 1 and not (errors or skipped):
         errors = dict.fromkeys(tests, f"pytest --collect-only exited {done.returncode}\n{output[-4000:]}")
     seconds = (time.monotonic() - began) / len(tests)
     # A collection runs no test, so it moved no site onto YNNPACK's fusions: counted, not unknown.
-    rows = [{"name": ci.row(python, name, ci.COLLECT), "exitCode": 1 if name in errors else 0,
-             "seconds": seconds,
-             "output": errors.get(name, ""), "ynn_switched": [], "cells": {},
-             **(ci.grading.red_as(ci.COLLECT, []) if name in errors else {})}
-            for name in tests]
+    rows = []
+    for name in tests:
+        causes = ci.grading.import_causes(skipped.get(name, {}).items())
+        if name in errors:
+            causes.append({"node": name, "kind": "collect", "message": errors[name]})
+        nodes = sorted({item["node"] for item in causes})
+        rows.append({"name": ci.row(python, name, ci.COLLECT), "exitCode": int(bool(causes)),
+                     "seconds": seconds, "output": "\n".join(item["message"] for item in causes),
+                     "collectors": collectors.get(name, []),
+                     "ynn_switched": [], "cells": {},
+                     **({**ci.grading.red_as(ci.COLLECT, nodes), "failure_causes": causes} if causes else {})})
     ci.running.write_verdict(out, rows)
     return 0
