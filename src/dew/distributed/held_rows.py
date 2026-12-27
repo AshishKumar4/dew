@@ -52,9 +52,17 @@ def table_groups(tree):
 
     for path, node in jax.tree_util.tree_leaves_with_path(tree, is_leaf=lambda x: isinstance(x, CodedRows)):
         if isinstance(node, CodedRows):
-            yield tuple((path + key, value) for key, value in jax.tree_util.tree_leaves_with_path(node))
+            group = tuple((path + key, value) for key, value in jax.tree_util.tree_leaves_with_path(node))
+            check_planes(group)
+            yield group
         else:
             yield ((path, node),)
+
+
+def check_planes(group) -> None:
+    """Codes and their scales can differ only on the feature axis."""
+    if len(group) > 1 and len({leaf.shape[:-1] for _, leaf in group}) != 1:
+        raise ValueError(f"the planes of {jax.tree_util.keystr(group[0][0][:-1])} have different row counts")
 
 
 def declared_shapes(drawn, held) -> dict[Names, tuple[int, ...]]:
@@ -79,8 +87,6 @@ def declared_shapes(drawn, held) -> dict[Names, tuple[int, ...]]:
                         size >= want if axis == "vocab" else size == want
                         for size, want, axis in zip(shape, dense, axes, strict=True)):
                     for key, plane in group:
-                        if tuple(plane.shape[:-1]) != shape[:-1]:
-                            raise ValueError(f"the planes of {name} have different row counts")
                         tables[tuple(parameter_path(key))] = (*dense[:-1], plane.shape[-1])
                     continue
         if expected is not None and shape != expected:
@@ -247,15 +253,26 @@ class HeldRows:
         """Whether the optimizer needs a logical view of any trained leaf."""
         return any(names[0] == "params" and rows != held for names, _, rows, held in self.entries)
 
-    def held_shape(self, names: Names, shape: Sequence[int], *, template=None) -> tuple[int, ...]:
+    def held_shape(self, names: Names, shape: Sequence[int], *,
+                   legacy: Mapping[int, int] | None = None) -> tuple[int, ...]:
         """`shape`, of the leaf at `names`, with each table axis holding its own rows or more (another
-        placement's padding) at its held rows. An earlier step recorded only its logical extent. A shared
-        frozen store can predate its placement, so recover the padding from the template's mesh."""
+        placement's padding) at its held rows. An earlier step recorded only its logical extent
+        (`legacy_extents`)."""
         held = list(shape)
         for axis, rows, kept in self.axes(names, len(shape)):
             if held[axis] >= rows:
-                held[axis] = _legacy_extent(template, axis, rows) if kept is None else kept
+                if kept is None and legacy is not None:
+                    kept = legacy.get(axis)
+                held[axis] = rows if kept is None else kept
         return tuple(held)
+
+    def legacy_extents(self, group, *, partial: bool) -> dict[int, int]:
+        """An old step can reuse a frozen store from before this placement. All planes of one
+        table share the extent chosen by its hosted planes. A partial read of a coded
+        table may request only the device plane and omit its hosted sibling."""
+        path, leaf = group[0]
+        return {axis: _legacy_extent(group, axis, rows, partial=partial)
+                for axis, rows, held in self.axes(self.names(path), len(leaf.shape)) if held is None}
 
     def own_size(self, tree) -> int:
         """The elements `tree`'s leaves hold of their own, a table's rows past its own not counted: what a
@@ -346,21 +363,23 @@ and no trace does (`_cache.untraced`), so a program traced within a read keeps i
 lowerings."""
 
 
-def _legacy_extent(template, axis: int, rows: int) -> int:
+def _legacy_extent(group, axis: int, rows: int, *, partial: bool) -> int:
     """An old step saved neither the padding nor the vocabulary rule. That rule rounds up to a
     product of parameter axes before `frozen_whole` or `min_shard` can replicate the table. Accept
     only an actual next multiple on this mesh, never another whole shard of extra rows."""
     from dew.distributed.placement import parameter_axes
     from dew.nn.host_memory import on_host
 
-    sharding = getattr(template, "sharding", None)
-    if not isinstance(sharding, NamedSharding) or not on_host(template):
-        return rows
-    mesh, size = sharding.mesh, template.shape[axis]
-    widths = {1}
-    for name in parameter_axes(mesh.axis_names):
-        widths |= {count * mesh.shape[name] for count in widths}
-    return size if any(0 <= size - rows < count and size % count == 0 for count in widths) else rows
+    for _, plane in group:
+        sharding = getattr(plane, "sharding", None)
+        if isinstance(sharding, NamedSharding) and (partial or on_host(plane)):
+            mesh, size = sharding.mesh, plane.shape[axis]
+            widths = {1}
+            for name in parameter_axes(mesh.axis_names):
+                widths |= {count * mesh.shape[name] for count in widths}
+            if any(0 <= size - rows < count and size % count == 0 for count in widths):
+                return size
+    return rows
 
 
 def _whole_along(leaf, shape: tuple[int, ...]):

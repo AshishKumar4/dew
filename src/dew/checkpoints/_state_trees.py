@@ -24,7 +24,7 @@ from dew import _records
 from dew._devices import deviceless
 from dew._records import JSON, record
 from dew.batch import Variables, under_roots
-from dew.distributed.held_rows import NO_TABLES, HeldRows
+from dew.distributed.held_rows import NO_TABLES, HeldRows, check_planes, table_groups
 from dew.nn.kernels import options
 from dew.nn.kernels.options import program
 from dew.nn.kernels.selection import Unlowerable
@@ -282,20 +282,28 @@ def _refuse_reshaped(template, stored, where: str) -> None:
     held = ocp.tree.to_flat_dict(stored)
     # A direct restore can pass the exact physical state it saved. Only a
     # model-declared destination can assign a different logical size to it.
-    def fits(path, want):
-        saved = tuple(held[path].shape)
+    def fits(names, want, legacy):
+        saved = tuple(held[names].shape)
         shape = tuple(want.shape)
         if len(saved) != len(shape):
             return False
-        names = tuple(map(str, path))
-        if not rows.entries and (shape == saved or shape == written.held_shape(names, saved, template=want)):
+        if not rows.entries and (shape == saved or shape == written.held_shape(names, saved, legacy=legacy)):
             return True
         return written.own_shape(names, saved) == rows.own_shape(names, shape)
 
-    wrong = [f"{'/'.join(name)} {tuple(held[name].shape)} for {tuple(want.shape)}"
-             for name, want in ocp.tree.to_flat_dict(template).items()
-             if name in held and not jnp.issubdtype(want.dtype, jax.dtypes.prng_key)
-             and not fits(name, want)]
+    wrong = []
+    infer = not rows.entries and any(kept is None for _, _, _, kept in written.entries)
+    requested = ocp.tree.to_flat_dict(template)
+    for saved in table_groups(stored):
+        group = [(path, requested[names]) for path, _ in saved if (names := rows.names(path)) in requested]
+        if not group:
+            continue
+        check_planes(group)
+        legacy = written.legacy_extents(group, partial=len(group) < len(saved)) if infer else None
+        for path, want in group:
+            name = rows.names(path)
+            if not jnp.issubdtype(want.dtype, jax.dtypes.prng_key) and not fits(name, want, legacy):
+                wrong.append(f"{'/'.join(name)} {tuple(held[name].shape)} for {tuple(want.shape)}")
     if wrong:
         raise ValueError(f"The checkpoint at {where} holds {', '.join(wrong[:6])}"
                          f"{f' and {len(wrong) - 6} more' if len(wrong) > 6 else ''}: restore it into "

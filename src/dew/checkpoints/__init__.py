@@ -1664,19 +1664,19 @@ class Checkpoints:
                 # content against the digest the step recorded.
                 # By its leaves' paths: Orbax's metadata holds a tuple's elements in a list
                 # (`orbax.checkpoint.tree.serialize_tree`), the same leaves at the same paths.
-                whole = template is None or _paths(template) == _paths(stored)
-                if template is not None and not whole:
-                    from dew.inference.banks import narrowed
-                    kept = narrowed(template, stored)
-                    _refuse_lacking(_paths(template) - _paths(kept), f"{path} ({name})")
-                    stored, template = narrowed(stored, template), kept
+                whole = True
+                written = stored
                 if template is not None:
+                    requested, source = ocp.tree.to_flat_dict(template), ocp.tree.to_flat_dict(stored)
+                    _refuse_lacking({"/".join(key) for key in requested.keys() - source.keys()},
+                                     f"{path} ({name})")
+                    whole = requested.keys() == source.keys()
                     check_packed(template, custom, root=(*owner, name))
                     with HeldRows.read().under((name,)).reading():
                         _refuse_reshaped(template, stored, f"{path} ({name})")
                     # Read into the template's containers: a sown collection's tuples (Flax's `sow`), which
                     # the metadata lists.
-                    stored = ocp.tree.from_flat_dict(ocp.tree.to_flat_dict(stored), target=template)
+                    stored = ocp.tree.from_flat_dict({key: source[key] for key in requested}, target=template)
                 restore_args = (
                     jax.tree.map(lambda meta: _read(None, meta.dtype), stored) if template is None or on_host
                     else jax.tree.map(lambda meta, want: _read(want, meta.dtype), stored, template))
@@ -1684,8 +1684,12 @@ class Checkpoints:
                     item=stored, restore_args=restore_args, partial_restore=not whole))
                 if whole:
                     tables = HeldRows.read().under((name,))
-                    found = _digest(tree, tables.source if (template is None or on_host or not tables.entries)
-                                    and tables.source is not None else tables)
+                    # A caller may name a record's fields in a mapping. Its digest uses the
+                    # stored containers' paths and field order, independent of the request.
+                    original = ocp.tree.from_flat_dict(ocp.tree.to_flat_dict(tree), target=written)
+                    direct = template is None or on_host or not tables.entries
+                    recorded = tables.source if direct and tables.source is not None else tables
+                    found = _digest(original, recorded)
                     if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")
@@ -2244,6 +2248,8 @@ class Checkpoints:
         # The extra leading axis of a byte-plane stack belongs to the encoding.
         # Compare model rows before replacing the requests with their storage form.
         check_packed(state_tree, snapshot.custom_metadata or {})
+        if (recorded := HeldRows.read().source) is not None and recorded.entries:
+            logical = typed_tree(logical, snapshot.custom_metadata or {}, records=True)
         _refuse_reshaped(state_tree, logical, where)
         state_tree, targets, p_plan = _plane_templates(
             state_tree, deltas, p_path, p_deltas, p_node)
