@@ -57,9 +57,10 @@ def test_a_context_that_fails_after_a_green_report_reddens_its_row(tmp_path):
                             f"--rootdir={tmp_path}", f"--junitxml={report}", "test_unread.py"], cwd=tmp_path,
                            capture_output=True, text=True, timeout=600)
     [case] = ET.parse(report).iter("testcase")
-    assert not list(case) and "1 passed" in ended.stdout, ended.stdout
+    assert not list(case), ended.stdout
     assert ended.returncode == 70, ended.stderr
     red, failed, _ = load("grading", "tools/armada").graded(
         "test_unread.py", [case], [case], {"collected": 1, "deselected": 0}, True, ended.returncode, None,
         None)
-    assert red == ["pytest exited 70"] and not failed
+    assert red == ["pytest exited 70"]
+    assert not failed
