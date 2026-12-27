@@ -521,8 +521,10 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
             command, {**environment, **capture.variables}, deadline, grace, pid, spy)
     finally:
         stacks = capture.stacks()
-    root, evidence = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS), capture.evidence()
-    if capture.signalled or capture.recorded or (returncode is not None and returncode < 0):
+    root = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS)
+    signalled = returncode is not None and returncode < 0
+    evidence = capture.evidence((ci.read_text(pid) or "") if signalled else None)
+    if "natives" in evidence:
         name, record = f"signalled-{name}", f"{dump}\n== native stacks\n{stacks}"
     elif expired:
         record = dump

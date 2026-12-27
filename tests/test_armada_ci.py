@@ -192,7 +192,8 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
         "3.12:tests/test_fail.py": ("nodes", ["tests/test_fail.py::test_wrong"]),
         "3.12:tests/test_missing.py": ("whole", []), "3.12:tests/test_broken.py": ("whole", []),
         "3.12:tests/test_dropped.py": ("whole", []), "3.12:tests/test_runtime.py": ("whole", [])}
-    assert {(cause["node"], cause["kind"]) for cause in rows["3.12:tests/test_fail.py"]["failure_causes"]} == {
+    causes = rows["3.12:tests/test_fail.py"]["failure_causes"]
+    assert {(cause["node"], cause["kind"]) for cause in causes} == {
         ("tests/test_fail.py::test_wrong", "failure"), ("tests/test_fail.py::test_wrong", "error")}
     assert rows["3.12:tests/test_pass.py"]["timings"].keys() == {"3.12:tests/test_pass.py"}
     assert rows["3.12:tests/test_pass.py"]["tests"].keys() == {"tests/test_pass.py::test_ok",
