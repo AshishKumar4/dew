@@ -60,7 +60,7 @@ def test_a_context_that_fails_after_a_green_report_reddens_its_row(tmp_path):
     assert not list(case), ended.stdout
     assert ended.returncode == 70, ended.stderr
     red, failed, _ = load("grading", "tools/armada").graded(
-        "test_unread.py", [case], [case], {"collected": 1, "deselected": 0}, True, ended.returncode, None,
-        None)
+        "test_unread.py", [case], [case], {"collected": 1, "deselected": 0}, reported=True,
+        returncode=ended.returncode, expired=None, running=None)
     assert red == ["pytest exited 70"]
     assert not failed
