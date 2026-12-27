@@ -306,7 +306,6 @@ def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions
         for name, shape in shapes.items():
             assert actual[name]["kernel"].shape == shape
 
-
     # A doubled four-head projection fits the very same stage as an
     # ordinary eight-head one. A zero tail even makes their bytes equal.
     from dew.checkpoints._packed import _unstored
@@ -319,7 +318,9 @@ def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions
         template = {QUANTIZATION: {"self_attn": kernels}}
         raw = ocp.tree.serialize_tree(_stored(template))
         restored = typed_tree(raw, {}, root=("variables", "teacher"))
-        bound = _unstored(restored, template)
+        headers = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), restored)
+        planes = _unstored(restored, headers)
+        bound = _unstored(planes, template)
         assert jax.tree.structure(bound) == jax.tree.structure(template)
         raw["params"] = {"self_attn": {"o_proj": {"lora_A": jnp.ones((depth, 4))}}}
         adapted = typed_tree(raw, {}, root=("variables", "teacher"))
@@ -327,6 +328,7 @@ def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions
 
 
 @attending("reference")
+@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("native", [True, False], ids=["native", "hf"])
 def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, native):
     """A native release keeps the codes and projection depths. A Hugging Face
@@ -368,6 +370,17 @@ def test_a_checkpoint_with_coded_embeddings_releases_its_logits(tmp_path, native
         shapes = Pretrained.load(export, dtype=model.dtype, weights=False)
         assert jax.tree.structure(shapes.variables) == jax.tree.structure(coded)
         jax.tree.map(np.testing.assert_array_equal, released.variables, coded)
+        from dew.distributed.placement import Layout, MeshSpec
+        from dew.inference.models import ReleasedRun
+
+        mesh, layout = MeshSpec(tensor=2), Layout(min_shard=1)
+        placed = Pretrained.load(export, dtype=model.dtype, mesh=mesh, layout=layout)
+        saved = ReleasedRun.of(export)
+        host = saved.variables(ema=None, on_host=True)
+        deferred = saved.placement(mesh=mesh, layout=layout).place(host)
+        for tree in (placed.variables, deferred):
+            for plane in jax.tree.leaves(tree[QUANTIZATION]["embed_tokens"]["embedding"]):
+                assert plane.sharding.shard_shape(plane.shape) == (48, plane.shape[1])
     else:
         table = coded[QUANTIZATION]["embed_tokens"]["embedding"]
         np.testing.assert_array_equal(read_weights(export)["model.embed_tokens.weight"], table.decoded())
