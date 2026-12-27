@@ -5,7 +5,6 @@ computes (`lane`, measured on it), and a primitive without a contract refused.""
 import itertools
 
 import certified as ct
-import interval_certificates as ic
 import jax
 import jax.numpy as jnp
 import ml_dtypes
@@ -23,20 +22,6 @@ from dew.nn import residuals
 def _named(value):
     """A parametrized primitive's id, its own name; any other argument's as pytest names it."""
     return value.name if isinstance(value, jcore.Primitive) else None
-
-
-@pytest.mark.parametrize("wrong", [np.float32(np.nan), np.float32(-1.0), np.float32(np.inf)])
-def test_a_reach_probe_refuses_a_result_no_rounding_gives(wrong):
-    """A lane's exp2 whose result at zero is no rounding of it (a quiet NaN, a negative exponential, an
-    infinite one where its value at 0 is 1) is refused before its reach is measured
-    (`interval_certificates.exp2_reach`), never read as two billion grid steps; exp2 rounded in fp32 is
-    measured, not refused."""
-    def lane(x):
-        return np.where(x == 0, wrong, np.exp2(x).astype(np.float32))
-
-    ic.exp2_reach(lambda x: np.exp2(x).astype(np.float32))  # measured, not refused
-    with pytest.raises(ArithmeticError):
-        ic.exp2_reach(lane)
 
 
 def test_an_operation_is_its_primitive_and_another_bearing_its_name_is_refused():

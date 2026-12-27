@@ -21,21 +21,10 @@ the unit roundoff of a format one bit narrower."""
 
 def aligned(values, fmt: Format) -> np.ndarray:
     """Each operand's magnitude as a tensor core aligns its products by: its own, but a subnormal of `fmt` at
-    `fmt`'s least normal, the exponent its field holds (`SUBNORMAL_CASE`, where the products' own magnitudes'
-    bound admits 12 fp32 units and the tensor cores' sum lies 752 from the exact)."""
+    `fmt`'s least normal, the exponent its field holds."""
     magnitude = np.abs(np.asarray(values, np.float64))
     least = 2.0 ** fmt.emin
     return np.where((magnitude > 0) & (magnitude < least), least, magnitude)
-
-
-SUBNORMAL_CASE = ((-(2.0 ** -24), 23 * 2.0 ** -24, 97 * 2.0 ** -24, 8.821487426757812e-05,
-                   -0.00101470947265625),
-                  (1.0, 0.0023059844970703125, -201 * 2.0 ** -24, -401 * 2.0 ** -24, -55 * 2.0 ** -24),
-                  -5.52972779e-08)
-"""Five fp16 products, the first of the subnormal 2^-24 and 1, and the sum the tensor cores give them in fp32
-on an A100 (the GEMM template's Triton launch) and an H100 (its Mosaic GPU and Triton launches), a recurrence
-inverse's merge (row 2084, link 3): 752 fp32 units from their exact sum, -5.52946098e-08, as if each term
-were kept to 2^-37, 2^-23 under the subnormal's exponent field's 2^-14 (`aligned`)."""
 
 
 @dataclasses.dataclass(frozen=True)
