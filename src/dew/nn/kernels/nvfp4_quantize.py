@@ -12,7 +12,7 @@ launch where the products it feeds run block-scaled (`mx_quantize.takes_launch`)
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels import bits, generation, setting
+from dew.nn.kernels import bits, generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.mx_quantize import QuantizeCase, e4m3, launched, rime_quantized, supports, takes_launch
 from dew.nn.kernels.product import NVFP4
@@ -57,7 +57,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, live: jax.Array 
     block in `(codes, scales)`."""
     codes, scales = rime_quantized(
         x, format="nvfp4", transpose=transpose, tiled_scales=tiled, live=live,
-        tensor_scale_buf=tensor, slices=slices, accurate=setting.accurate())
+        tensor_scale_buf=tensor, slices=slices, accurate=generation.numerics().accurate)
     return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
 
 

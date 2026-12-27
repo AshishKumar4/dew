@@ -497,7 +497,7 @@ def test_wide_logits_reach_the_reference_attention_and_are_refused_elsewhere():
     rng = np.random.default_rng(21)
     q, k, v = (jnp.asarray(rng.normal(scale=4.0, size=(2, 16, 2, 32)), jnp.bfloat16) for _ in range(3))
     # The reference route's products at the numerics' forms: fp32's own in the accurate form.
-    precision = jax.lax.Precision.HIGHEST if generation.numerics().forms == "accurate" else None
+    precision = jax.lax.Precision.HIGHEST if generation.numerics().accurate else None
 
     def through(*, wide):
         return np.asarray(scaled_dot_product_attention(q, k, v, implementation="reference", wide_logits=wide))

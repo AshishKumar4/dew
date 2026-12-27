@@ -77,7 +77,14 @@ from dew.nn.protocols import ProjectionGroup
 
 from .flops import projection_flops
 from .norms import Injected, RMSNorm
-from .precision import at_least_fp32, float32_dot_general, float32_einsum, float32_matmul, rms_statistics
+from .precision import (
+    at_least_fp32,
+    float32_dot_general,
+    float32_einsum,
+    float32_matmul,
+    rms_statistics,
+    widened,
+)
 from .sharding import RESIDUAL, sums_first
 
 __all__ = ["HyperConnections"]
@@ -344,7 +351,7 @@ def collapse_by(pre, streams):
     """`sum_h pre[h] streams[h]` in fp32 (`at_least_fp32`), back in the streams' dtype: the streams
     `[..., H, D]` summed over their own axis, the second to last, whatever their leading rank (a decoder's
     `[B, S]` or rows flattened)."""
-    return jnp.sum(pre[..., None] * streams.astype(at_least_fp32(streams.dtype)), axis=-2).astype(
+    return jnp.sum(pre[..., None] * widened(streams), axis=-2).astype(
         streams.dtype
     )
 

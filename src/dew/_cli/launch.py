@@ -20,11 +20,11 @@ from __future__ import annotations
 import collections
 import dataclasses
 import functools
-import importlib.metadata
 import ipaddress
 import json
 import os
 import re
+import secrets
 import shlex
 import signal
 import socket
@@ -33,7 +33,7 @@ import sys
 import threading
 import time
 import types
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Annotated, TextIO
 
@@ -47,6 +47,7 @@ from dew._cli.tpu import reach
 from dew._pool import (
     ANSWERS,
     PREEMPTED_EXIT,
+    STALLS,
     GpuListing,
     answered,
     listed_gpus,
@@ -108,6 +109,9 @@ class Process:
     this machine's shell (`_shell`), a host's ssh (`_over_ssh`) or a TPU worker's gcloud ssh
     (`_over_gcloud`), never by its name for the log, which names no destination (row 15600: a TPU rank's,
     asked over plain ssh, was never asked for its stacks)."""
+    stall: str = dataclasses.field(kw_only=True)
+    """The socket on this machine the launcher reads the rank's stall records on (`_watch_stalls`), which
+    the rank's `STALLS` names, or on another host the one its ssh forwards here (`_forwarding`)."""
 
     @property
     def local(self) -> bool:
@@ -128,6 +132,21 @@ def _over_gcloud(tpu: Tpu, worker: int, script: str, options: tuple[str, ...]) -
     """The argv that runs the shell command `script` on worker `worker` of `tpu` over gcloud's ssh, with
     ssh's own `options`."""
     return tuple(tpu.ssh_argv(str(worker), script, options))
+
+
+def _forwarding(there: str, here: str) -> tuple[str, ...]:
+    """ssh's options that forward the socket `there` on its host to `here` on this machine: the rank's stall
+    channel (`Process.stall`), apart from its terminal's output, its name the launch's own (`_stalls`), so
+    no earlier socket holds it. A host that forwards none ends the rank's ssh before it starts
+    (`ExitOnForwardFailure`)."""
+    return ("-R", f"{there}:{here}", "-o", "ExitOnForwardFailure=yes")
+
+
+def _stalls(token: str, rank: int) -> tuple[str, str]:
+    """Where a rank's stall records land (`Process.stall`), by the launch's `token` and the rank, and the
+    socket a rank on another host connects to there, which its ssh forwards here: both in /tmp, whatever
+    TMPDIR names, as a socket's path holds at most 107 bytes."""
+    return f"/tmp/dew-stall-{token}-{rank}.sock", f"/tmp/dew-rank-{token}-{rank}.sock"
 
 
 def _reached(host: str) -> Callable[[str, tuple[str, ...]], tuple[str, ...]]:
@@ -156,7 +175,8 @@ class Launch:
     command: Positional[tuple[str, ...]]
     """The program and its arguments; put `--` before it."""
     hosts: Names = ()
-    """Machines to run on over ssh, process 0's first, separated by commas or spaces."""
+    """Machines to run on over ssh, process 0's first, separated by commas or spaces. Each one's sshd forwards
+    a socket (OpenSSH's default, `AllowStreamLocalForwarding`): every rank's stalls come back over its own."""
     hostfile: File = None
     """A file of machines to run on, one per line."""
     tpu: Names = ()
@@ -393,7 +413,7 @@ class Launch:
             holds = "each with every local device" if per_host > 1 else "with every local device"
         emit(f"pool: {count} process{'es' if count > 1 else ''} on {', '.join(hosts)}, "
              f"{holds}, coordinator {address}")
-        processes = []
+        processes, token = [], secrets.token_hex(6)
         for rank in range(count):
             host = hosts[rank // per_host]
             first = (rank % per_host) * (devices or 0)
@@ -402,11 +422,13 @@ class Launch:
             # (JAX_PLATFORMS=cpu, its GPUs hidden) takes its devices by their places, its GPUs as they were.
             mine = None if devices is None else self.pinned(host, first, devices)
             taken = None if devices is None else range(devices) if mine else range(first, first + devices)
-            env = {**shared, **Launched.environ_of(address, count, rank, taken)}
+            here, there = _stalls(token, rank)
+            env = {**shared, **Launched.environ_of(address, count, rank, taken),
+                   STALLS: here if host in LOCAL_HOSTS else there}
             if mine:
                 env["CUDA_VISIBLE_DEVICES"] = ",".join(mine)
-            processes.append(Process(rank, host, self.remote_argv(host, env), env,
-                                     env.get("CUDA_VISIBLE_DEVICES", ""), reach=_reached(host)))
+            processes.append(Process(rank, host, self.remote_argv(host, env, here), env,
+                                     env.get("CUDA_VISIBLE_DEVICES", ""), reach=_reached(host), stall=here))
         return processes
 
     def host_env(self, host: str) -> dict[str, str]:
@@ -442,16 +464,17 @@ class Launch:
                              f"--processes-per-host or --devices-per-process")
         return listed[first:first + devices]
 
-    def remote_argv(self, host: str, env: dict[str, str]) -> tuple[str, ...]:
+    def remote_argv(self, host: str, env: dict[str, str], stall: str) -> tuple[str, ...]:
         """The argv that starts the command on `host`: the command itself
         here, and anywhere else the user's shell over ssh, which is not a
         login shell, so profile setup such as a virtualenv does not run and
-        the command's interpreter is best given as an absolute path."""
+        the command's interpreter is best given as an absolute path; its
+        ssh forwards the rank's stall channel to `stall` here."""
         if host in LOCAL_HOSTS:
             return self.command
         script = remote_script(self.command, env, self.cwd or os.getcwd())
         # -tt gives the remote shell a terminal, whose signals stop the command (`remote_script`).
-        return _over_ssh(host, script, ("-tt",))
+        return _over_ssh(host, script, ("-tt", *_forwarding(env[STALLS], stall)))
 
     def tpu_pool(self) -> list[Process]:
         """One process per worker of every named TPU, each started over
@@ -459,7 +482,7 @@ class Launch:
         wrote. jax reads each worker's rank from the TPU metadata; several
         slices also get the MEGASCALE variables that join them."""
         slices = [reach(name, self.zone, self.dry_run) for name in split_names(self.tpu)]
-        processes = []
+        processes, token = [], secrets.token_hex(6)
         for slice_id, (tpu, addresses) in enumerate(slices):
             env = self.extra_env()
             if len(slices) > 1:
@@ -467,11 +490,14 @@ class Launch:
                         "MEGASCALE_PORT": MEGASCALE_PORT,
                         "MEGASCALE_NUM_SLICES": str(len(slices)),
                         "MEGASCALE_SLICE_ID": str(slice_id)}
-            script = tpu_setup.wrap(remote_script(self.command, env, self.cwd))
             for worker in range(len(addresses)):
+                here, there = _stalls(token, len(processes))
+                worker_env = {**env, STALLS: there}
+                script = tpu_setup.wrap(remote_script(self.command, worker_env, self.cwd))
                 reached = functools.partial(_over_gcloud, tpu, worker)
                 processes.append(Process(len(processes), f"{tpu.name} worker {worker}",
-                                         reached(script, ("-tt",)), env, reach=reached))
+                                         reached(script, ("-tt", *_forwarding(there, here))), worker_env,
+                                         reach=reached, stall=here))
         emit(f"pool: {len(processes)} process{'es' if len(processes) > 1 else ''} on "
              f"{', '.join(tpu.name for tpu, _ in slices)}, one per worker")
         return processes
@@ -516,6 +542,8 @@ def remote_script(command: Sequence[str], env: dict[str, str], cwd: str | None) 
     connection on a host the launcher no longer reaches."""
     assignments = tuple(f"{name}={value}" for name, value in env.items())
     run = shlex.join(("env", *assignments, *command) if env else command)
+    # The socket its ssh forwarded the rank's stall channel at, unlinked as the rank's shell ends.
+    forwarded = env.get(STALLS)
     lines = [f"cd {shlex.quote(cwd)} || exit 1"] if cwd else []
     return "; ".join([
         *lines, f"setsid {run} </dev/null & rank=$!",
@@ -524,7 +552,8 @@ def remote_script(command: Sequence[str], env: dict[str, str], cwd: str | None) 
         "kill -TERM -$rank 2>/dev/null", "waited=0",
         f"while kill -0 -$rank 2>/dev/null && [ $waited -lt {FAILURE_GRACE:.0f} ]; "
         "do sleep 1; waited=$((waited + 1)); done",
-        "kill -KILL -$rank 2>/dev/null", "exit $code"])
+        "kill -KILL -$rank 2>/dev/null", *([f"rm -f {shlex.quote(forwarded)}"] if forwarded else ()),
+        "exit $code"])
 
 
 @functools.cache
@@ -603,13 +632,6 @@ def free_port(host: str) -> int:
     return int(found.stdout)
 
 
-STUCK = re.compile(r"rendezvous\.cc:\d+\] (?:\[id=\d+\] )?This thread has been waiting for `([^`]*)` "
-                   r"for \d+ seconds and may be stuck")
-"""What XLA's rendezvous logs of a device thread it has waited for past its warning (20 s by default, before
-it aborts the process at its termination timeout, 40 s), the rendezvous it waits at named: `StackWatch` asks
-every rank for its stacks on it, once a rendezvous; an application's line saying the words is not it
-(row 19440)."""
-
 ANSWERED = re.compile(re.escape(ANSWERS) + r" \d+ reader (\d+)")
 """A rank's reader of its stacks saying its pid (`dew._faults.answers_stacks`), wherever it lands in a line
 of the rank's output: the rank's own writes share the stream, and a print of the rank's split around the
@@ -622,16 +644,16 @@ ASK_SECONDS = 30.0
 
 
 class StackWatch:
-    """Every rank's stacks read once, as the pool may be stuck: local ranks notify the launcher on a
-    structured non-blocking `XLA_RENDEZVOUS_STALL_FD` channel (`stall`, immune to application log text),
-    and remote SSH ranks fall back to XLA's `STUCK` log warning. Either triggers asking each rank's reader
-    of its stacks (`dew._faults.answers_stacks`, its pid said) for them, on its host, over ssh where that
-    is another: the reader has its rank write its Python stacks, every thread's, and reads its native
-    stacks, every OS thread's, into the rank's output, before XLA aborts the ranks."""
+    """Every rank's stacks read once a rendezvous, as the pool may be stuck: a rank's runtime that has
+    waited on a device thread past its warning (XLA's, 20 s by default, before it aborts the process at its
+    termination timeout, 40 s) says so on the rank's stall channel (`stall`, `_watch_stalls`), its own,
+    local or forwarded over its ssh, which no line of the rank's output reaches (row 19440); each rank's
+    reader of its stacks (`dew._faults.answers_stacks`, its pid said) is then asked for them, on its host,
+    over ssh where that is another: the reader has its rank write its Python stacks, every thread's, and
+    reads its native stacks, every OS thread's, into the rank's output, before XLA aborts the ranks."""
 
-    def __init__(self, processes: Sequence[Process], *, structured_ranks: Iterable[int] = ()):
+    def __init__(self, processes: Sequence[Process]):
         self.processes = processes
-        self.structured_ranks = frozenset(structured_ranks)
         self.readers: dict[int, int] = {}
         self.stuck: set[str] = set()
         """The rendezvous a rank reported the pool may be stuck at, its readers asked: under `lock` with
@@ -655,8 +677,7 @@ class StackWatch:
             threading.Thread(target=self.ask, args=(self.processes[each], reader), daemon=True).start()
 
     def line(self, rank: int, text: str) -> None:
-        """Note what `rank`'s line `text` says of its stacks' reader (`ANSWERED`) and, for ranks without a
-        structured stall channel, of XLA's `STUCK` warning, each wherever the line says it."""
+        """Note what `rank`'s line `text` says of its stacks' reader (`ANSWERED`), wherever it says it."""
         if (said := ANSWERED.search(text)) is not None:
             reader = int(said.group(1))
             with self.lock:
@@ -666,8 +687,6 @@ class StackWatch:
             # asked as it says so.
             if late:
                 threading.Thread(target=self.ask, args=(self.processes[rank], reader), daemon=True).start()
-        if rank not in self.structured_ranks and (stall := STUCK.search(text)) is not None:
-            self.stall(rank, stall.group(1))
 
     def ask(self, process: Process, reader: int) -> None:
         """Ask `process`'s reader of its stacks (pid `reader`) for them, where it runs (`Process.reach`)."""
@@ -689,27 +708,36 @@ def _relay(rank: int, stream: TextIO, tail: collections.deque[str], watch: Stack
         watch.line(rank, text)
 
 
-def _structured_stall_supported() -> bool:
-    """Whether this machine's JAX/XLA runtime emits structured rendezvous stalls on `XLA_RENDEZVOUS_STALL_FD`.
-
-    Non-x86_64 builds stay on `post31` until rebuilt, so keep XLA's `STUCK` log warning active there.
-    """
-    if not hasattr(socket, "AF_UNIX"):
-        return False
-    try:
-        from packaging.version import Version
-
-        return Version(importlib.metadata.version("jaxlib")) >= Version("0.12.2.post35")
-    except (importlib.metadata.PackageNotFoundError, ValueError):
-        return False
+def _listening(path: str) -> socket.socket:
+    """A socket listening at `path` for one rank's stall channels (`Process.stall`), connectable by its
+    user alone: made so before it listens, whatever the launcher's umask, as sshd makes a forwarded one."""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(path)
+    os.chmod(path, 0o600)
+    listener.listen()
+    return listener
 
 
-def _watch_stalls(rank: int, sock: socket.socket, watch: StackWatch) -> None:
-    """Read structured JSON rendezvous-stall notifications emitted on `XLA_RENDEZVOUS_STALL_FD`.
+def _watch_stalls(rank: int, listener: socket.socket, watch: StackWatch, ended: threading.Event) -> None:
+    """Take every connection `rank`'s `listener` is offered while the launch runs, each the stall channel of
+    one Dew process of the rank's command (a command of several in turn, a process one starts) or its ssh's
+    forward of one, and read each on a thread of its own (`_read_stalls`). The launch's end (`ended`) shuts
+    the listener, which ends its accept; any other failure of it is raised."""
+    while True:
+        try:
+            sock, _ = listener.accept()
+        except OSError:
+            if ended.is_set():
+                return
+            raise
+        threading.Thread(target=_read_stalls, args=(rank, sock, watch), daemon=True).start()
 
-    XLA's `id` is a per-participant ordinal, so deduplicate across participants and transports by
-    the shared rendezvous `name`.
-    """
+
+def _read_stalls(rank: int, sock: socket.socket, watch: StackWatch) -> None:
+    """Read one stall channel of `rank`'s, its rendezvous stall records a line of JSON each, as its runtime
+    writes them on `XLA_RENDEZVOUS_STALL_FD` (`dew._faults.reports_stalls`), to its end. XLA's `id` is a
+    per-participant ordinal, so its stalls are told apart by the rendezvous `name` all participants share
+    (`StackWatch.stall`)."""
     with sock, sock.makefile("r", encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
@@ -725,44 +753,21 @@ def _watch_stalls(rank: int, sock: socket.socket, watch: StackWatch) -> None:
                 watch.stall(rank, name)
 
 
-def _start_rank(process: Process, cwd: str | None,
-                *, structured_fd: bool) -> tuple[subprocess.Popen, socket.socket | None]:
-    """Start one rank process, wiring its non-blocking `XLA_RENDEZVOUS_STALL_FD` channel when local and
-    supported, and returning `(child, read_sock)` so the caller registers `child` before starting threads."""
-    read_sock: socket.socket | None = None
-    write_sock: socket.socket | None = None
-    pass_fds: tuple[int, ...] = ()
-    env: dict[str, str] | None = None
-    if process.local:
-        env = {"PYTHONUNBUFFERED": "1", **os.environ, **process.env}
-        if structured_fd:
-            read_sock, write_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-            write_sock.settimeout(0.0)
-            pass_fds = (write_sock.fileno(),)
-            env["XLA_RENDEZVOUS_STALL_FD"] = str(write_sock.fileno())
-    try:
-        # Started with a lifeline (`dew._cleanup.start`), which ends the rank's group when this
-        # launcher goes however it goes: one killed outright runs no `_stop`, and its ranks,
-        # silent in a collective, kept their accelerators with no one left to stop them.
-        child = start(
-            process.argv, cwd=cwd if process.local else None,
-            # Unbuffered, so a local Python rank's prints reach the relay when they happen and in
-            # order with its warnings; a remote rank writes to the terminal ssh -tt gives it,
-            # which Python line-buffers already.
-            env=env,
-            pass_fds=pass_fds,
-            # A rank over ssh is stopped through its terminal, which its ssh's input feeds.
-            stdin=subprocess.DEVNULL if process.local else subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace")
-    except BaseException:
-        if read_sock is not None:
-            read_sock.close()
-        raise
-    finally:
-        if write_sock is not None:
-            write_sock.close()
-    return child, read_sock
+def _start_rank(process: Process, cwd: str | None) -> subprocess.Popen:
+    """Start one rank process, its output a pipe the launcher relays."""
+    # Started with a lifeline (`dew._cleanup.start`), which ends the rank's group when this
+    # launcher goes however it goes: one killed outright runs no `_stop`, and its ranks,
+    # silent in a collective, kept their accelerators with no one left to stop them.
+    return start(
+        process.argv, cwd=cwd if process.local else None,
+        # Unbuffered, so a local Python rank's prints reach the relay when they happen and in
+        # order with its warnings; a remote rank writes to the terminal ssh -tt gives it,
+        # which Python line-buffers already.
+        env={"PYTHONUNBUFFERED": "1", **os.environ, **process.env} if process.local else None,
+        # A rank over ssh is stopped through its terminal, which its ssh's input feeds.
+        stdin=subprocess.DEVNULL if process.local else subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace")
 
 
 def _interrupted(child: subprocess.Popen) -> bool:
@@ -857,12 +862,10 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
     """
     running: list[subprocess.Popen] = []
     relays: list[threading.Thread] = []
+    listeners: list[tuple[str, socket.socket]] = []
+    ended = threading.Event()
     tails = [collections.deque[str](maxlen=TAIL_LINES) for _ in processes]
-    has_structured_fd = _structured_stall_supported()
-    watch = StackWatch(
-        processes,
-        structured_ranks=(process.rank for process in processes if process.local and has_structured_fd),
-    )
+    watch = StackWatch(processes)
     handlers = {signum: signal.signal(signum, _raise_stopped) for signum in STOP_SIGNALS}
     forced = threading.Event()
     # The OOM kills the launcher's cgroup counted before its ranks, so a rank killed by the kernel is said.
@@ -870,17 +873,13 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
     kills_before = cgroups.oom_kills(group)
     try:
         for process in processes:
-            child, read_sock = _start_rank(process, cwd, structured_fd=has_structured_fd)
+            # Listening before the rank starts, whose processes connect as they start
+            # (`dew._faults.reports_stalls`), until the launch ends.
+            listeners.append((process.stall, _listening(process.stall)))
+            threading.Thread(target=_watch_stalls, args=(process.rank, listeners[-1][1], watch, ended),
+                             daemon=True).start()
+            child = _start_rank(process, cwd)
             running.append(child)
-            if read_sock is not None:
-                try:
-                    stall_thread = threading.Thread(
-                        target=_watch_stalls, args=(process.rank, read_sock, watch), daemon=True)
-                    stall_thread.start()
-                except BaseException:
-                    read_sock.close()
-                    raise
-                relays.append(stall_thread)
             stdout = child.stdout
             if stdout is None:
                 raise RuntimeError(f"{process.argv[0]} opened without the pipe it was asked for")
@@ -940,3 +939,10 @@ def supervise(processes: Sequence[Process], cwd: str | None) -> int:
             signal.signal(signum, previous)
         for relay in relays:
             relay.join(timeout=5)
+        ended.set()
+        for path, listener in listeners:
+            # Shut, which ends a blocked accept as closing alone does not, and its name removed, which /tmp's
+            # own cleanup may have removed first.
+            listener.shutdown(socket.SHUT_RDWR)
+            listener.close()
+            Path(path).unlink(missing_ok=True)

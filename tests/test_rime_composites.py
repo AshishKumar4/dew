@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
+from jax.core import ShapedArray
 from reference_error import assert_rows_near
 
 from dew._rime import composites
@@ -1691,7 +1692,8 @@ def test_a_marked_span_planned_again_is_taken_with_the_verdicts_its_trace_collec
 def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
     """A launch a call builds anew, a closure over its statics (a GEMM's, an attention call's), is keyed by
     what it computes, its code and what it closes over (`composites.verdict_key`): a second call alike takes
-    the first's verdict, its launch traced once, and a call closing over another static asks afresh."""
+    the first's verdict, its launch traced once, its operand stated as a struct or as a tracer's aval, and a
+    call closing over another static asks afresh."""
     from dew._rime import rows_dispatch
     from dew.nn import kv_cache, sharding
     from dew.nn.kernels import generation
@@ -1707,13 +1709,15 @@ def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
         return launch
 
     logits = jax.ShapeDtypeStruct((64, 4, 4), jnp.float32)
+    aval = ShapedArray(logits.shape, logits.dtype)
     with generation.assumed("sm90"):
         first = launch_of(4)
         verdicts = [composites.verdict("sm_90a", first, first, logits)]
         with sharding.scanned_run(("layers",), 0), kv_cache.reaching(64), kv_cache.staged(stages=True):
-            verdicts.extend(composites.verdict("sm_90a", launch, launch, logits)
-                            for launch in (launch_of(4), launch_of(8)))
-    assert verdicts == [None] * 3 and log.traced == [4, 8], (verdicts, log.traced)
+            verdicts.extend(composites.verdict("sm_90a", launch, launch, operand)
+                            for launch, operand in ((launch_of(4), logits), (launch_of(4), aval),
+                                                    (launch_of(8), logits)))
+    assert verdicts == [None] * 4 and log.traced == [4, 8], (verdicts, log.traced)
 
 
 @NATIVE_RIME

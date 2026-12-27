@@ -648,6 +648,110 @@ def a_run_prepared_on_a_gpu_keeps_its_picks_where_the_policy_puts_them(tmp_path)
     assert not (cache / "xla_gpu_per_fusion_autotune_cache_dir").exists()
 
 
+LOOPED = """
+HloModule m
+
+body {
+  p = (s32[], f32[8,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = f32[8,8] get-tuple-element(p), index=1
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  y = f32[8,8] dot(x, x), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT t = (s32[], f32[8,8]) tuple(next, y)
+}
+
+cond {
+  p = (s32[], f32[8,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(5)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
+
+ENTRY e {
+  x = f32[8,8] parameter(0)
+  zero = s32[] constant(0)
+  start = (s32[], f32[8,8]) tuple(zero, x)
+  w = (s32[], f32[8,8]) while(start), condition=cond, body=body
+  ROOT r = f32[8,8] get-tuple-element(w), index=1
+}
+"""
+"""A loop whose trips no backend states (a TPU executable's), its counter counting from 0 by 1 below 5, its
+body one 8x8x8 product."""
+
+
+def test_a_loop_no_backend_counts_is_counted_by_its_counter_past_what_the_count_keeps():
+    """A count keeps of each computation only what it sizes and what calls a computation (`_counted`); a loop
+    whose trips no backend states (`known_trip_count`) is read off its counter, its condition, its body's
+    step and its start in its caller, which the count reads whole for it: its body's product five times."""
+    flops = hlo_flops(LOOPED)
+    assert flops is not None and flops.hardware == flops.model == 5 * 2 * 8 ** 3 and not flops.unsized
+
+
+@pytest.mark.mesh(devices=4)
+def test_an_expert_exchanges_rounds_count_at_the_most_its_routing_may_take():
+    """An expert exchange over four devices whose routing may overflow a round (`moe._exchange_shard`, no
+    capacity: each device's 128 slots, 32 a round, up to four rounds) runs its rounds as one loop over the
+    rounds its routing takes, a count only its data states (`expert_exchange.overflow_rounds`); its loop also
+    states the most rounds it may take, so the step's FLOP count holds them at that bound
+    (`StepFlops.bounded`), forward and back: four rounds of the projection one round's exchange (a capacity
+    of 16 slots an expert) counts once. The count read no trips off the routing's loop and gave none. A
+    layout choice ranks the step on the work it counts (`memory.device_price`): a streamed step whose link
+    runs past it stays dearer than a device plan recomputing its forward's rounds, where priced at the bound
+    the link hid under rounds the routing may never take and the run streamed (row 20752)."""
+    from dew.nn.expert_exchange import exchange_share, rounds_taken
+    from dew.nn.kernels import generation
+    from dew.nn.moe import _exchange_shard
+    from dew.training.memory import dense_rate, device_price, streamed_price
+    from dew.training.streaming import chosen
+
+    count, top_k, width = 16, 8, 64
+    mesh = jax.make_mesh((4,), ("expert",), axis_types=(jax.sharding.AxisType.Explicit,),
+                         devices=jax.devices()[:4])
+
+    def project(rows, sizes, ids, weight):
+        return rows @ weight, ()
+
+    def compiled(capacity: int | None, *, trained: bool) -> jax.stages.Compiled:
+        def exchanged(x, indices, weight):
+            return _exchange_shard(project, x, indices, weight, None, num_experts=top_k, axes=("expert",),
+                                   output_dtype=x.dtype, capacity=capacity)[0]
+
+        mapped = jax.shard_map(exchanged, mesh=mesh, in_specs=(P("expert"), P("expert"), P()),
+                               out_specs=P("expert"))
+
+        def loss(x, indices, weight):
+            return jnp.sum(jnp.square(mapped(x, indices, weight)))
+
+        given = (jax.device_put(jnp.ones((4 * count, width), jnp.float32), NamedSharding(mesh, P("expert"))),
+                 jax.device_put(jnp.tile(jnp.arange(top_k, dtype=jnp.int32), (4 * count, 1)),
+                                NamedSharding(mesh, P("expert"))),
+                 jax.device_put(jnp.ones((width, width), jnp.float32), NamedSharding(mesh, P())))
+        program = jax.grad(loss, argnums=(0, 2)) if trained else mapped
+        return jax.jit(program).lower(*given).compile()
+
+    slots = count * top_k
+    most = rounds_taken(slots, exchange_share(slots, 4))
+    one, every = hlo_flops(compiled(16, trained=False)), hlo_flops(compiled(None, trained=False))
+    assert one is not None and every is not None and most == 4
+    assert one.hardware == 2 * 4 * exchange_share(slots, 4) * width * width and not one.bounded
+    assert every.bounded == every.hardware == every.model == most * one.hardware
+    trained = hlo_flops(compiled(None, trained=True))
+    assert trained is not None and every.bounded < trained.bounded == trained.hardware
+
+    # The device plan at a rung that recomputes the exchange's forward once more, its link between the
+    # streamed step's rounds and that plan's, all of them at their bound.
+    target = generation.gpu_target("h100")
+    rate, link = dense_rate(target, jnp.bfloat16), target.host_link_rate
+    assert link is not None
+    recomputing = trained + every
+    parameters = int((trained.bounded + recomputing.bounded) / 2 / rate * link / 3)
+    device = device_price(recomputing, target, jnp.bfloat16)
+    stream = streamed_price(trained, target, jnp.bfloat16, parameters, 0.0)
+    assert not chosen(held=True, fits=True, device=device, stream=stream), (device, stream)
+    assert device.bounded == recomputing.bounded / rate and stream.compute < stream.link
+
+
 @RIME_LAUNCHES
 def test_a_step_counts_the_launches_xlas_rime_pass_declined():
     """A compiled module XLA's Rime pass wrote its declined launches into (`DECLINED`: each one's composite

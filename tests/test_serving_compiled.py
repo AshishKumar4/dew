@@ -113,12 +113,12 @@ def _merged_partials(read, launches, instructions) -> bool:
                for launch in launches)
 
 
-def _reads_its_table(compiled, rows_pages: tuple[int | None, int], *, codes: str | None = None,
-                    split: bool = False) -> bool:
-    """A Rime launch reads the pool's table of pages per item, beside the pool's `codes` where specified.
-    With `split`, its partials must feed another launch in the same compiled computation."""
-    rows, pages = rows_pages
+def _table_reads(compiled, pages: int, *, codes: str | None = None, split: bool = False) -> list[int]:
+    """The items of each Rime launch that reads the pool through a table of `pages` pages an item, the fewest
+    first: beside the pool's `codes` where specified, and with `split` one whose partials feed another launch
+    in the same compiled computation."""
     (module,) = hlo.compiled_modules(compiled)
+    reads = []
     for computation in hlo.computations_held(module):
         instructions = {op.id: op for op in computation.instructions}
         launches = [op for op in computation.instructions if op.custom_call_target == "__rime$kernel"]
@@ -126,27 +126,30 @@ def _reads_its_table(compiled, rows_pages: tuple[int | None, int], *, codes: str
             operands = [instructions[key].shape for key in read.operand_ids]
             if codes is not None and not any(element_type(arg) == codes for arg in operands):
                 continue
-            table = any(element_type(arg) == "s32" and len(arg.dimensions) == 2 and arg.dimensions[1] == pages
-                        and (rows is None or arg.dimensions[0] == rows) for arg in operands)
-            if table and (not split or _merged_partials(read, launches, instructions)):
-                return True
-    return False
+            tables = [arg.dimensions[0] for arg in operands if element_type(arg) == "s32"
+                      and len(arg.dimensions) == 2 and arg.dimensions[1] == pages]
+            if tables and (not split or _merged_partials(read, launches, instructions)):
+                reads.append(tables[0])
+    return sorted(reads)
 
 
 @pytest.mark.parametrize("target, width, mesh, admitting, items", [
-    ("sm90", 128, None, True, 8), ("sm100", 128, None, True, 8), ("sm103", 128, None, True, 8),
-    pytest.param("sm90", 96, "tensor", True, 6, marks=pytest.mark.mesh(devices=4)),
-    pytest.param("sm90", 96, "tensor", False, 2, marks=pytest.mark.mesh(devices=4))])
+    ("sm90", 128, None, True, [4, 4]), ("sm100", 128, None, True, [4, 4]),
+    ("sm103", 128, None, True, [4, 4]),
+    pytest.param("sm90", 96, "tensor", True, [2, 4], marks=pytest.mark.mesh(devices=4)),
+    pytest.param("sm90", 96, "tensor", False, [2], marks=pytest.mark.mesh(devices=4))])
 def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(
         target, width, mesh, admitting, items):
-    """With 16-key pages the launch reads one work item per decoding row and four for a 128-token prompt
-    (32 queries per tile). Each shard sees its two rows and, on admission, the prompt. Width 96 exercises
-    uneven slots. Only one token per slot reaches the vocabulary head, the prompt's end replacing its slot."""
+    """With 16-key pages one launch reads the decoding rows, as a step that admits none does, and another the
+    four tiles of a 128-token prompt (32 queries each): beside them each row's one query took a tile, whose
+    padding the step wrote and read. Each shard sees its two rows and, on admission, the prompt. Width 96
+    exercises uneven slots. Only one token per slot reaches the vocabulary head, the prompt's end replacing
+    its slot."""
     model = wide_decoder(vocab_size=640, emb_features=1024, head_dim=width, max_seq_len=1024)
     server = bf16_server(model, 4, mesh=mesh, capacity=1024, admission=2,
                          cache=PagedKV(page_size=16, prefix_cache=True))
     step = step_compiled(server, target, admitting=admitting)
-    assert _reads_its_table(step, (items, 1024 // 16)), target
+    assert _table_reads(step, 1024 // 16) == items, target
     if mesh is None:
         (module,) = hlo.compiled_modules(step)
         shapes = [tuple(part.dimensions) for each in hlo.instructions(module)
@@ -203,7 +206,7 @@ def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on
                               cache=PagedKV(layout=KVCache(page_size=64, quantized="float8_e4m3fn"),
                                             prefix_cache=False))
     step = step_compiled(server, "sm103", admitting=admitting)
-    assert _reads_its_table(step, (None, 1024 // 64), codes="f8e4m3fn")
+    assert _table_reads(step, 1024 // 64, codes="f8e4m3fn")
 
 
 def test_a_two_gpu_servers_decode_step_launches_rimes_split_kv():
@@ -212,7 +215,7 @@ def test_a_two_gpu_servers_decode_step_launches_rimes_split_kv():
     server = bf16_server(decoder, 4, mesh="groups", capacity=1024,
                          cache=PagedKV(page_size=64, prefix_cache=False))
     step = step_compiled(server, "sm103", admitting=False)
-    assert _reads_its_table(step, (2, 1024 // 64), split=True)
+    assert 2 in _table_reads(step, 1024 // 64, split=True)
 
 
 def launched_alike(every: list[hlo.Instruction], steps: int) -> list[str] | None:
@@ -363,26 +366,26 @@ def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100
 
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():
     """A server of 32 heads of 64 over 64-key pages, its admitting step compiled for an A100: its attention
-    compiles, Rime's launch reading the pool through its table, 1024 slots of 64 an item, one the row's and
+    compiles, Rime's launches reading the pool through its table, 1024 slots of 64 an item, one the row's and
     two the piece's (a paged server's start raised pricing a key tile deeper than a page)."""
     decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 1, capacity=1024, admission=1,
                          cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
-    assert _reads_its_table(step_compiled(server, "sm80"), (3, 1024 // 64))
+    assert _table_reads(step_compiled(server, "sm80"), 1024 // 64) == [1, 2]
 
 
-@pytest.mark.parametrize("target, items", [("sm80", 12), ("sm90", 8), ("sm100", 8)])
+@pytest.mark.parametrize("target, items", [("sm80", [4, 8]), ("sm90", [4, 4]), ("sm100", [4, 4])])
 @pytest.mark.parametrize("heads, kv_heads", [(8, 2), (16, 4)])
 def test_a_servers_admitting_step_of_narrow_heads_over_short_pages_reads_the_pool_through_its_table(
         target, items, heads, kv_heads):
     """A server of 64-wide heads, grouped over fewer key heads, over 16-key pages: its admitting step compiled
-    for `target` reads the pool through its table, Rime's launch over each row's pages, 1024 slots of 16 an
+    for `target` reads the pool through its table, Rime's launches over each row's pages, 1024 slots of 16 an
     item: four rows' and as many tiles as the piece's 128 tokens fill (a Hopper's template copy of a 64-wide
     head's 16-row page raised its tile count)."""
     decoder = wide_decoder(num_heads=heads, num_kv_heads=kv_heads, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 4, capacity=1024, admission=1,
                          cache=PagedKV(page_size=16, prefix_cache=False))
-    assert _reads_its_table(step_compiled(server, target), (items, 1024 // 16)), target
+    assert _table_reads(step_compiled(server, target), 1024 // 16) == items, target
 
 
 @pytest.mark.skipif(not composites.rime_composites_supported(),

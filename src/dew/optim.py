@@ -508,7 +508,7 @@ def _rescaled(stepped: jax.Array, columns: jax.Array) -> jax.Array:
     `gamma * (W + update)` (Megatron Core's `clip_qk`, MaxText's `_clip_mla_weight`). A stage-local
     run's leaf takes its layers' columns stacked ahead of the last axis, each layer's on its own row."""
     columns = columns.reshape((*columns.shape[:-1], *(1,) * (stepped.ndim - columns.ndim), columns.shape[-1]))
-    return (stepped.astype(at_least_fp32(stepped.dtype)) * columns).astype(stepped.dtype)
+    return (widened(stepped) * columns).astype(stepped.dtype)
 
 
 def _qk_normed(params) -> set[tuple[str, ...]]:

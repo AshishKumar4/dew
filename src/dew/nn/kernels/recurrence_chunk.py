@@ -1674,7 +1674,7 @@ def fast_rounding(dtype) -> bool:
     (JAX's default precision for an fp32 product, and fla's) where the run's declaration lets a route round
     them (`dew.nn.precision.rounds_products`: its fast forms at no more than the default precision; a run at
     'highest' keeps an fp32 product whole)."""
-    return generation.numerics().forms == 'fast' and upstream_precision(dtype)
+    return not generation.numerics().accurate and upstream_precision(dtype)
 
 
 def simple_gla(hooks: recurrence.Hooks) -> bool:
@@ -1782,7 +1782,7 @@ def _ssd_ported(x, dt, A, B, C, D, state, chunk_size: int, starts):
     (`manual_map`): rows where the rules split them, and heads with their
     groups where the head split divides the groups, the time axis whole; off a
     CUDA GPU its kernels interpret, as the CPU suite runs them."""
-    interpret, exact = not cuda_at_least(8, 0), generation.exact_sums()
+    interpret, exact = not cuda_at_least(8, 0), generation.numerics().accurate
     seq = None if starts is None else jnp.cumsum(starts, axis=1, dtype=jnp.int32)
     rows, heads = grouped_heads(x.shape, B.shape[2])
     four, carried = P(rows, None, heads, None), P(rows, heads, None, None)

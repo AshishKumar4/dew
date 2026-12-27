@@ -70,6 +70,7 @@ from dew.nn.precision import (
     twice_scaled,
     uncontracted,
     vanishing,
+    widened,
 )
 from dew.nn.programs import read_by
 from dew.nn.sharding import placed_like, varied_alike
@@ -422,7 +423,7 @@ def _at_token(declaration: Scan, names: Sequence[str], affine, token: Mapping, *
     resets (65504); a reset token's decay `RESET_DECAY`."""
     extract = _update_token if update_only else _token
     exponent, *values = extract(affine, *token_terms(affine, tuple(token[name] for name in names)))
-    exponent = exponent.astype(at_least_fp32(exponent.dtype))
+    exponent = widened(exponent)
     if declaration.reset is not None:
         exponent = jnp.where(token[declaration.reset], RESET_DECAY, exponent)
     return exponent, *values
@@ -1244,12 +1245,12 @@ def token_terms(parts, token: tuple, states: int = 1) -> tuple[tuple[int, ...], 
         if reader is None:
             reader = readers[id(traced)] = lazily(traced, (*(zero,) * states, *token))
         value = reader(atom) if indexer is None else reader(atom)[indexer]
-        return value if source.narrow_power else value.astype(at_least_fp32(value.dtype))
+        return value if source.narrow_power else widened(value)
 
     def along(term, extent: int | None):
         """`term`'s value broadcast to `[extent]`, or as it is where `extent` is None (a scalar)."""
         value = linear_scan.value_of(term, read, shape[0], carried)
-        value = value.astype(at_least_fp32(value.dtype))
+        value = widened(value)
         if extent is None:
             return value
         return jnp.broadcast_to(jnp.reshape(value, (-1,)) if jnp.ndim(value) == 2 else value, (extent,))

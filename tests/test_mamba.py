@@ -2,7 +2,6 @@
 
 import functools
 
-import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -141,7 +140,6 @@ def test_a_step_formed_in_the_scan_is_the_step_formed_before_it():
         np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
 
-@generation_support.RIME_LAUNCHES
 def test_a_reverse_group_preserves_the_resets_and_adds_each_rows_parameter_gradients():
     """Three different rows share parameters. The device fills on one row so the reverse can reuse its
     checkpoint space. With unit decay and dyadic inputs the direct recurrence sums exactly."""

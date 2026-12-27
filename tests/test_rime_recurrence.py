@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
 from reference_error import assert_computes_the_oracle
-from test_rime_composites import NATIVE_RIME
 
 from dew._rime import composites
 from dew._rime.composites.chunked import CHUNK
@@ -211,7 +210,6 @@ write weighed (RWKV6's), apart from each pair's writes under a head's (Mamba-3's
 read before it."""
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("decay", "delta", "readout", "own"), RULE_FORMS, ids=str)
 def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta, readout, own):
@@ -259,7 +257,6 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
     assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("wide", [False, True], ids=["unsplit", "read wide"])
 def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide):
@@ -332,7 +329,6 @@ def _compiled_selective(lowered, *, forked: bool):
     assert all(each.frame == 0 for each in native), native
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
     """Mamba-1's selective scan as its layer hands it over (bf16 `x`, B and C, a bf16 step pre-activation and
@@ -366,7 +362,6 @@ def _staged(calls) -> list:
     return [call.signature for call in calls
             if call.kind == "rime" and call.name == "recurrence_step_staged"]
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_gated_delta_layer_verifies_and_commits_a_wave_through_two_staged_steps():
     """The layer offers its conv, gates and norm together. A full wave takes the convolved pieces instead
@@ -429,7 +424,6 @@ def test_a_gated_delta_layer_verifies_and_commits_a_wave_through_two_staged_step
     assert len(native) == 2 and all(binary.frame == 0 for binary in native), native
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_and_a_fold():
     """A gated delta net's fused decode token (`_fused_decode_operands`), lowered for an sm103, steps in one
@@ -509,7 +503,6 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
     assert len(launched := launches(lowered.compile())) == 1, launched
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_its_states_dtype():
     """A gated delta net's decode token between its own conv and norm (`linear.decode_step` under `STEP`),
@@ -547,7 +540,6 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
         assert native and all(each.frame == 0 for each in native), native
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("kind", ["diagonal", "selective"])
 def test_a_channel_walk_plans_its_spans_on_the_devices_own_multiprocessors(kind):
@@ -606,7 +598,6 @@ def test_a_channel_walk_plans_its_spans_on_the_devices_own_multiprocessors(kind)
     assert reverse.signature[0][len(operands)] == entering
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
     """Train a Mamba-1 scan with three documents per row, two given states and a slot for the state a
@@ -637,7 +628,6 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
     _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     """A packed RWKV4 step with bf16 keys and fp32 values. Keep three fp32 carry components per turn,
@@ -670,7 +660,6 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     assert len(binaries) == 2 and all(binary.frame == 0 for binary in binaries), binaries
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 @pytest.mark.parametrize('kind', ['wkv4', 'diagonal_scan'])
 def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
@@ -715,7 +704,6 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
     assert not [op for op in hlo_instructions(compiled).values() if collective(op.op) == 'all-gather']
 
 
-@NATIVE_RIME
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan", "selective_scan"])
 def test_channel_walks_carry_the_cache_through_a_two_token_verify(kind):

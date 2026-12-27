@@ -77,7 +77,7 @@ OUTGROWING = tuple((prompt, 12) for prompt, _ in SHORT)
 LAUNCHED = ((tuple(1 + at * 5 % 11 for at in range(40)), 2),
             *((prompt, budget) for (prompt, _), budget in zip(SHORT[1:], (3, 2, 3, 2), strict=True)))
 """Requests of a few tokens each, for a flow that runs each launch's meaning, and one whose prompt fills more
-than a tile of the launch's queries (`kv_cache.WorkList`)."""
+than a tile of the launch's queries (`kv_cache.PieceTiles`)."""
 
 
 

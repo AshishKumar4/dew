@@ -2,12 +2,16 @@
 carry does in sequence (docs/design/algebra.md §6.9, `split`).
 
 Saturates and prices carried-state splits natively in Rust (`rime_algebra`, `carrying` + `carried`
-rulesets, `PriceSchedule::Carry`) with zero Python e-graph rules or callbacks."""
+rulesets, `PriceSchedule::Carry`) with zero Python e-graph rules or callbacks: the carried split's set
+(`CARRIED`) is the one a derivation of Dew's names to Rime's e-graph, which a timing arm may leave out
+(`left_out`)."""
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -18,10 +22,21 @@ from dew._cache import ALGEBRA
 from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder, iter_subterms
 from dew._rime.terms import Term
-from dew.algebra import engine, extract, forms, rules, walks
+from dew.algebra import engine, extract, forms, walks
 from dew.algebra.forms import Refused
 from dew.nn.kernels import setting
 from dew.telemetry import derivations
+
+CARRIED = "carried"
+"""The carried split's rule set, Rust `rime-algebra`'s (`carry_rulesets`), its steps' (`split`)."""
+
+
+@contextlib.contextmanager
+def left_out() -> Iterator[None]:
+    """Within the block, every carried split without its rule set (`CARRIED`, `Passes.carried`): a timing
+    arm's "without carried"."""
+    with ALGEBRA(dataclasses.replace(ALGEBRA.value, carried=False)):
+        yield
 
 
 class Split(NamedTuple):
@@ -75,7 +90,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     leaves_payload, params_payload = cost.region_payload(region, target)
     literals_contract, carry_expected = cost.region_contract(region, roots=carry_roots)
     _, emit_expected = cost.region_contract(region, roots=emit_roots)
-    step_rulesets = [rules.CARRIED.name] if rules.admits(rules.CARRIED) else []
+    step_rulesets = [CARRIED] if ALGEBRA.value.carried else []
     extracted_multi = _rime.native_algebra_saturate_and_extract_multi(
         nodes,
         seeds,

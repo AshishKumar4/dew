@@ -21,7 +21,7 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.dense import Dense
 from dew.nn.inputs import sequence_blocks
-from dew.nn.precision import accumulated, at_least_fp32, capped_logits, float32_dot_general, softplus
+from dew.nn.precision import accumulated, at_least_fp32, capped_logits, float32_dot_general, softplus, widened
 from dew.nn.rope import sinusoid_frequencies, sinusoids
 
 from .activations import activation, logistic
@@ -303,7 +303,7 @@ def _chunked_attention(query, key, value, positional, valid, chunk: int, left: i
     distance = left + jnp.arange(chunk)[:, None] - jnp.arange(chunk + left + right)[None, :]
     allowed = _block_context(valid, chunk, left, right)[:, None, :, None, :] & window(distance)
     logits = jnp.where(allowed, logits, fill)
-    probabilities = jax.nn.softmax(logits.astype(at_least_fp32(logits.dtype)), axis=-1).astype(value.dtype)
+    probabilities = jax.nn.softmax(widened(logits), axis=-1).astype(value.dtype)
     out = accumulated(functools.partial(jnp.matmul, precision=precision),
                       probabilities, value.transpose(0, 3, 1, 2, 4))
     return out.transpose(0, 2, 3, 1, 4).reshape(batch, -1, heads * dim)[:, :length]

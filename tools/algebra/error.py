@@ -1,5 +1,5 @@
 """Error-aware extraction (docs/design/algebra.md §1.5), at dev time: a function's equal forms the e-graph
-holds under every rule set, the stable ones among them (`rules.admitted(dev=True)`), proposed as candidates
+holds under every rule set, the stable ones among them (`term_sets`), proposed as candidates
 (the form as written, the cheapest by time, the one the stable proposal prices cheapest), and each one's sums
 compensated (the error-free derivation, §6.9: `printed.source`'s), each admitted by the accuracy gate its
 caller holds (`admits`, check 1 over its draws, the one owner of the policy), and the cheapest admitted
@@ -9,6 +9,7 @@ differ in error, which depends on every operand form a candidate reads."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 from collections.abc import Callable, Hashable, Sequence
 
@@ -17,7 +18,7 @@ import rime as _rime
 
 from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder, decode_checked_dag
-from dew.algebra import engine, extract, rules, walks
+from dew.algebra import engine, extract, walks
 from dew.nn import programs
 from dew.nn.kernels import setting
 from tools.algebra import factored, printed
@@ -94,6 +95,15 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     return select(written, candidates, admits=admits, accurate=accurate, in_range=in_range, baseline=baseline)
 
 
+@functools.cache
+def term_sets() -> tuple[str, ...]:
+    """Every term rule set Rime holds (`rime.algebra_rulesets_ast`), its dev-time ones among them, which a
+    candidate's saturation runs: all but the carried split's (`dew.algebra.carry`) and the undifferentiated
+    extrema's, which no form a candidate proposes reads."""
+    return tuple(spec["name"] for spec in _rime.algebra_rulesets_ast()
+                 if spec["name"] not in ("carrying", "carried", "undifferentiated extrema"))
+
+
 def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, saturation: engine.Saturation,
              equal: Sequence[tuple[int, int]] = (), linear: Sequence[int] = (),
              laws: Sequence[tuple[str, Callable]] = (),
@@ -102,7 +112,6 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
     facts = setting.target()
-    builtin, extra = engine.split_native_rulesets(rules.admitted(accurate=False, dev=True))
     tree = jax.tree.structure(shaped)
     builder = TypedJobBuilder()
     _, roots = pricing.emit_bundle(builder, region)
@@ -111,9 +120,9 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
             builder.emit_union(made, terms.Term.leaf(len(closed.consts) + operand))
     literals, expected = cost.region_contract(region, roots=roots)
     outcome = _rime.native_algebra_saturate_and_extract(
-        *builder.build(), region.equations, region.depth, builtin, facts, "fused",
+        *builder.build(), region.equations, region.depth, list(term_sets()), facts, "fused",
         *cost.region_payload(region, facts), growth=saturation.growth, iter_depth=saturation.depth,
-        extra_rulesets=extra, root_name="main", compute_before=True, also_extract_stable=True,
+        root_name="main", compute_before=True, also_extract_stable=True,
         per_root_variants=variants, literals=literals, expected_roots=expected,
     )
     before_cost = outcome["before_cost"]

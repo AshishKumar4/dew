@@ -40,7 +40,7 @@ from ..batch import FROZEN
 from .activations import logistic
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_tangent
-from .precision import accumulated, at_least_fp32, rms_statistics
+from .precision import accumulated, at_least_fp32, rms_statistics, widened
 from .sharding import (
     REPLICAS,
     LogicalAxes,
@@ -539,7 +539,7 @@ def _rows_and_inverse(x, eps):
     """`x` in at least fp32 and each row's inverse root mean square `[..., 1]` (`rms_statistics`): a read of
     the normalized rows (`unweighted_rmsnorm`) through a product with them, the inverse multiplying the
     product's sums, so no normalized copy of the rows is formed."""
-    wide = x.astype(at_least_fp32(x.dtype))
+    wide = widened(x)
     return wide, rms_statistics(wide, eps)[1]
 
 

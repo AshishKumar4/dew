@@ -23,7 +23,7 @@ from ..dense import QUANTIZATION, captures_any_method
 from ..hyper_connections import Carried
 from ..kv_cache import STAGED
 from ..pass_rules import residual_reads
-from ..precision import at_least_fp32
+from ..precision import widened
 from ..sharding import pipeline_stages, stage_sites
 from .decoder_stack import (
     PipelineStage,
@@ -426,9 +426,9 @@ def stack(decoder: CausalTransformer, x, *, train: bool, decode: bool, per_layer
                       attention_metadata=attention_metadata, span=span, prior_bank=prior_bank,
                       kv_store=kv_store)
     if decoder.residual_in_fp32 and isinstance(x, Carried):
-        x = x._replace(streams=x.streams.astype(at_least_fp32(x.streams.dtype)))
+        x = x._replace(streams=widened(x.streams))
     elif decoder.residual_in_fp32:
-        x = x.astype(at_least_fp32(x.dtype))
+        x = widened(x)
     stages = pipeline_stages()
     first, end = (0, decoder.num_layers) if span is None else span
     store = kv_store if kv_store is not None else ({} if decoder.provides else None)
@@ -593,14 +593,15 @@ def _read_runs(decoder: CausalTransformer, loop: Loop, keys: tuple, reads: Resid
     """The runs a stage-local store holds a residual-read loop's layers in (`resident_view`): each run of
     alike sub-blocks of its block one run of their period, as a training pass reads them
     (`looping.sub_block_runs`, `SpanReads`), so the pass reads it in place rather than stacking its layers
-    each step; a sub-block alone its layers each by itself, as `loop_spans` leaves them; the layers around the
-    block planned as a scan plans them; a run `span` cuts, its layers in the span each by itself."""
-    from .looping import sub_block_runs
+    each step, where its passes group them (`looping.groups_sub_blocks`); a sub-block alone its layers each
+    by itself, as `loop_spans` leaves them; the layers around the block planned as a scan plans them; a run
+    `span` cuts, its layers in the span each by itself."""
+    from .looping import groups_sub_blocks, sub_block_runs
 
-    runs, previous = [], 0
+    runs, previous, grouped = [], 0, groups_sub_blocks(decoder)
     for start, end in loop.schedule(decoder.num_layers):
         runs += scan_plan(keys, previous, start, limit=decoder.bank_layers, periodic=True)
-        for first, stop in sub_block_runs(decoder, reads, (start, end), grouped=True, keys=keys):
+        for first, stop in sub_block_runs(decoder, reads, (start, end), grouped=grouped, keys=keys):
             runs += ([((first, stop - first), reads.block_size)] if stop - first > reads.block_size
                      else [((layer, 1), 1) for layer in range(first, stop)])
         previous = end

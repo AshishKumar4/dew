@@ -40,20 +40,20 @@ read a cell's `tokens` as its rows (a step's microbatch), `TOKENS` where it name
      "heads": [32, 128], "kind": "train"}],
      "arms": [{"name": "fused", "implementation": "rime"}, {"name": "xla", "implementation": "xla"}]}
 
-`stepped`: a perf gate step case's training step, compiled and run as a run's step is, with the
-default rule sets (`every`), one excluded (`without <set>`), or one dev-time set enabled
-(`with <set>`). A receipt compares an actual executable change against the same-session A/A.
+`stepped`: a perf gate step case's training step, compiled and run as a run's step is, with every rule set
+(`every`) or a carried split's left out (`without carried`). A receipt compares an actual executable change
+against the same-session A/A.
 
     {"builder": "tools/timing_cases.py:stepped", "cells": [{"case": "step lm-dense 4x1024"}],
      "arms": [{"name": "every", "implementation": "every"},
-              {"name": "without linear", "implementation": "without linear"}]}
+              {"name": "without carried", "implementation": "without carried"}]}
 
 A cell's `objective` trains the case's decoder by another objective (`benchmark_cases.Case`'s
 `decoder_objective`: "dpo", "grpo").
 
 `flowed`: a GPU model flow's program (tests/model_flows.py's `FLOWS`, its training step or decode loop) on
-the routes Dew takes for it on this GPU, compiled and run as Dew compiles a program, under every registered
-rule set or without one, as `stepped`'s arms. Each arm's env is the flow's variant: its XLA flags in
+the routes Dew takes for it on this GPU, compiled and run as Dew compiles a program, under every rule set
+or a carried split's left out, as `stepped`'s arms. Each arm's env is the flow's variant: its XLA flags in
 XLA_FLAGS (`lane_environment.REPEATABLE_GPU_FLAGS` for a lane's flow, `USERS_GPU_FLAGS` for a user's, which
 Dew's import joins to its own, `model_flows.flow_flags`) and its matmul precision in
 JAX_DEFAULT_MATMUL_PRECISION (`Flow.precision`: "highest" for a lane's flow, unset for a user's); a worker of
@@ -61,7 +61,7 @@ another variant is refused (`model_flows.WrongProcess`). A lane's flow:
 
     {"builder": "tools/timing_cases.py:flowed", "cells": [{"flow": "delta attention (KDA)", "kind": "train"}],
      "arms": [{"name": "every", "implementation": "every", "env": LANE},
-              {"name": "without linear", "implementation": "without linear", "env": LANE}]}
+              {"name": "without carried", "implementation": "without carried", "env": LANE}]}
 
 with LANE = {"XLA_FLAGS": f"--xla_gpu_deterministic_ops=true {TRITON} --xla_gpu_autotune_level=0",
 "JAX_DEFAULT_MATMUL_PRECISION": "highest"}, TRITON tests/lane_environment.py's DETERMINISTIC_TRITON (the
@@ -335,8 +335,8 @@ def _taken(cell: dict, function, operands: tuple, rng, choice: str, implementati
 def stepped(cell: dict, implementation: str) -> tuple:
     """`cell["case"]`'s training step (tools/perf_gate.py's `STEP_CASES`) as a run compiles and runs it
     (`benchmark_models.compiled_step`, on its first batch each call), under the algebra pass with every
-    registered rule set (`implementation` "every") or without the one it names ("without <set>",
-    `dew._cache.ALGEBRA`'s `without`): each call steps the state the last left, its loss the output.
+    rule set (`implementation` "every") or with a carried split's left out ("without carried",
+    `_algebra_arm`): each call steps the state the last left, its loss the output.
     The pass acts as the program traces, so its compile and every call hold its switch; the step's batches
     stay placed for the worker's life, the block that placed them closed at its exit."""
     from benchmark_cases import Case
@@ -362,25 +362,24 @@ def stepped(cell: dict, implementation: str) -> tuple:
     return call, lambda index: ()
 
 
-@contextlib.contextmanager
-def _algebra_arm(implementation: str):
-    """Keep the normal rule sets ("every"), leave the named one out ("without <set>"), or add the named
-    development set ("with <set>"), each named as registered (`rules.leaving_out`, `rules.enabling_dev`)."""
-    from dew.algebra.rules import enabling_dev, leaving_out
+def _algebra_arm(implementation: str) -> contextlib.AbstractContextManager:
+    """The algebra as an arm runs it: every rule set ("every"), or a carried split without its own ("without
+    carried", `dew.algebra.carry.left_out`), the one set a derivation of Dew's names to Rime; refused for
+    any other arm, which would time "every" under another name."""
+    from dew.algebra import carry
 
-    if implementation.startswith("with "):
-        with enabling_dev(implementation.removeprefix("with ")):
-            yield
-        return
-    with leaving_out(*(() if implementation == "every" else (implementation.removeprefix("without "),))):
-        yield
+    if implementation == "every":
+        return contextlib.nullcontext()
+    if implementation == f"without {carry.CARRIED}":
+        return carry.left_out()
+    raise ValueError(f"an algebra arm is 'every' or 'without {carry.CARRIED}', not {implementation!r}")
 
 
 def flowed(cell: dict, implementation: str) -> tuple:
     """`cell["flow"]`'s program of `cell["kind"]` (tests/model_flows.py: its training step or its decode
     loop, Dew's arm), on the routes Dew takes for it on this GPU, compiled on it as Dew compiles a program
-    (`dew.nn.kernels.options.program`), under the algebra pass with every registered rule set
-    (`implementation` "every") or without the one it names ("without <set>"), and its first draw of inputs
+    (`dew.nn.kernels.options.program`), under the algebra pass with every rule set (`implementation`
+    "every") or a carried split's left out ("without carried"), and its first draw of inputs
     (`Flow.draw`), in a worker of the flow's variant (its arm's env, the module's docstring), which it
     refuses otherwise (`model_flows.held_process`). The pass acts as the program traces, so every call holds
     its switch."""

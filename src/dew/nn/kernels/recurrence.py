@@ -783,7 +783,7 @@ def _values_erased(hooks: Hooks, given: dict, state, query, key, value, work):
     `(output, state')`. The gated correction `beta k - beta (v^T D S^T)`, `S D` read once as the token reads
     it: under the fast forms the gate times one difference, its read at the run's precision summed in fp32
     (`precision.computed_einsum`); under the accurate forms
-    (`generation.exact_sums`) one exact sum of its exact terms (`aligned.aligned_sum`), rounded once:
+    (`Numerics.accurate`) one exact sum of its exact terms (`aligned.aligned_sum`), rounded once:
     corrected ungated, `k - v^T D S^T` passed fp32's largest at a memory of -2^127 and a key of 2^127 under a
     gate of 1/4, whose memory and output stay -2^126; gated before its sum, `beta v` lost a value of 2^-60
     under a gate of 2^-100 to underflow; gated after it, four values of 1/2 read a memory of 2^127 as 2^128,
@@ -796,7 +796,7 @@ def _values_erased(hooks: Hooks, given: dict, state, query, key, value, work):
         decay = jnp.broadcast_to(decay[..., None] if hooks.decay == 'scalar' else decay, value.shape)
     decayed = decay[..., :, None] * jnp.swapaxes(state, -1, -2)
     gate = given['beta'].astype(work)[..., None, None]
-    if generation.exact_sums():
+    if generation.numerics().accurate:
         # The gate one factor of both terms, so its gradient is one aligned sum of theirs.
         terms = [(gate, key[..., None, :]), (gate, -value[..., :, None], decayed)]
         corrected = aligned_sum(terms, axis=-2)[..., 0, :]
@@ -1061,7 +1061,7 @@ def staged_update(hooks: Hooks, io: str, state: str, key_width: int, *,
         scale = key_width ** -0.5 if hooks.l2norm else 1.0
     return StagedStep(io, state, _rime_decay(hooks), hooks.delta, hooks.skip, active,
                       hooks.l2norm, float(scale), state == 'bf16',
-                      generation.numerics().forms == "accurate", readout=hooks.reads,
+                      generation.numerics().accurate, readout=hooks.reads,
                       has_own=hooks.own_weight, has_write_gate=hooks.gated_write and not hooks.delta,
                       last_only=last, has_output=outputs)
 
@@ -1141,7 +1141,7 @@ def _rime_staged(hooks: Hooks, call: Step, dtype, *, last: bool, outputs: bool) 
     (`step`)."""
     from dew._rime import rows_dispatch as _rime_rows
 
-    if not _rime_rows.rime_ready() or (sm := _rime_rows.target_sm()) is None:
+    if (sm := _rime_rows.target_sm()) is None:
         return None
     form, _ = _rime_staged_form(hooks, call, dtype, sm, last=last, outputs=outputs)
     return form
@@ -1264,8 +1264,7 @@ def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
     """Whether `step` maps directly onto `rime.recurrence_step` (`rime_step_declined`)."""
     from dew._rime import rows_dispatch as _rime_rows
 
-    return (operands.value is not None and _rime_rows.rime_ready()
-            and (sm := _rime_rows.target_sm()) is not None
+    return (operands.value is not None and (sm := _rime_rows.target_sm()) is not None
             and rime_step_declined(hooks, operands.state.shape, operands.state.dtype,
                                    operands.value.dtype, sm) is None)
 
@@ -1309,7 +1308,7 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     has_active = local_operands.active is not None
     if has_active:
         extra.append(jnp.asarray(local_operands.active, jnp.bool_).astype(jnp.uint8))
-    accurate = generation.numerics().forms == "accurate"
+    accurate = generation.numerics().accurate
     out, state_out = composites.recurrence_step(
         query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
         local_operands.state, *extra, meaning=_step_decomposition(hooks),
@@ -1372,7 +1371,7 @@ def cumulated(g, *, chunk: int = 64, scale: float | None = None,
     its `(hi, lo)` halves, the remainder below the rounding too ('compensated', `algebra.apart`), whose
     difference between two positions every kernel takes as a range's exponent; or the gradient's sums from
     the end ('reverse') in fp32 as fla's, compensated and each rounded once under the run's accurate forms
-    (`generation.exact_sums`). fla autotunes only `num_warps` over 1, 2, 4 and 8 here."""
+    (`Numerics.accurate`). fla autotunes only `num_warps` over 1, 2, 4 and 8 here."""
     from . import chunked_launch
 
     batch, length = g.shape[:2]

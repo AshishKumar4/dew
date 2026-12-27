@@ -32,7 +32,7 @@ def forget_prefix(forget_logits: jax.Array, segment_ids: jax.Array | None = None
     # splits, and the select between sums refused them.
     begins = None if segment_ids is None else placed_like(
         document_starts(segment_ids, jnp.ones(segment_ids.shape, bool)), gates[..., 0])
-    if generation.numerics().forms == "accurate":
+    if generation.numerics().accurate:
         restarts = None if begins is None else placed_like(jnp.broadcast_to(begins[..., None], gates.shape),
                                                            gates)
         high, low = scan.compensated(gates, axis=1, restarts=restarts)

@@ -389,7 +389,7 @@ class Mamba(nn.Module):
         # the fast forms, Mamba-2.8B's step at B8/T2048 planned 2,242 MiB of temporaries on an A100, 1,762
         # so, its outputs beside them past mamba_ssm's measured peak by a fifth (row 15339).
         wide = at_least_fp32(mixed.dtype)
-        operand = wide if generation.numerics().forms == 'accurate' else mixed.dtype
+        operand = wide if generation.numerics().accurate else mixed.dtype
         taps, bias = self.conv1d()
         if shards > 1:
             # Each shard convolves its slice reading the real tokens before it from the earlier ones

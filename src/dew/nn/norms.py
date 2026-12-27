@@ -37,6 +37,7 @@ from .precision import (
     rms_weighted,
     rounded_to,
     spread,
+    widened,
     widened_reduction,
 )
 from .sharding import (
@@ -99,7 +100,7 @@ def _rms_pre_activation(x, scale, epsilon, dtype, scale_offset: bool, scale_afte
     """RMSNorm value immediately before `activation` and the final cast to `dtype`."""
     weight = rms_gain(scale, scale_offset)
     if fp32_statistics:
-        x = x.astype(at_least_fp32(x.dtype))
+        x = widened(x)
         if inverse is None:
             inverse = rms_statistics(x, epsilon)[1]
         normalized = None
@@ -513,7 +514,7 @@ def residual_rmsnorm(x, eps: float):
 def _unweighted_rms(x, eps: float):
     """`unweighted_rmsnorm`'s arithmetic in XLA: `x`'s statistics in at least fp32, its inverse deviation
     rounded to `x`'s dtype before it multiplies."""
-    fp32 = x.astype(at_least_fp32(x.dtype))
+    fp32 = widened(x)
     inverse = rms_statistics(fp32, eps)[1]
     return x * inverse.astype(x.dtype)
 
@@ -547,7 +548,7 @@ class NormBounds:
 def _centered_spread(x: jax.Array) -> jax.Array:
     """Per row, the root mean square of `x` less its mean over the last axis, in at least fp32: what a
     layer norm's statistic reads (`BoundedNorm.spread`)."""
-    wide = x.astype(at_least_fp32(x.dtype))
+    wide = widened(x)
     return jnp.sqrt(jnp.mean(jnp.square(wide - jnp.mean(wide, axis=-1, keepdims=True)), axis=-1))
 
 
@@ -678,7 +679,7 @@ class RMSNorm(nn.Module):
     def spread(self, x: jax.Array) -> jax.Array:
         """Per row, the root mean square each of its statistics reads, the least over its groups, in at
         least fp32 (`dew.nn.protocols.BoundedNorm`)."""
-        grouped = x.astype(at_least_fp32(x.dtype)).reshape(*x.shape[:-1], self.groups, -1)
+        grouped = widened(x).reshape(*x.shape[:-1], self.groups, -1)
         return jnp.min(jnp.sqrt(jnp.mean(jnp.square(grouped), axis=-1)), axis=-1)
 
     def derivative_bounds(self, width: int, *, dtype: Dtype = jnp.float32) -> NormBounds:
@@ -889,7 +890,7 @@ def _gain_of(norm: nn.Module, *, offset: bool, dtype=None) -> jax.Array:
     if scale is None:
         return jnp.float32(1.0)
     gain = _offset_gain(scale, dtype) if offset else scale
-    return jnp.max(jnp.abs(gain.astype(at_least_fp32(gain.dtype))))
+    return jnp.max(jnp.abs(widened(gain)))
 
 
 class OffsetLayerNorm(nn.Module):

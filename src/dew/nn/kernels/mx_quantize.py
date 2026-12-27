@@ -19,7 +19,7 @@ import numpy as np
 
 from dew._rime import composites, rows_dispatch
 from dew.nn.fake_quant import E4M3_MAX
-from dew.nn.kernels import formats, generation, setting
+from dew.nn.kernels import formats, generation
 from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.product import MXFP8
 from dew.nn.kernels.selection import Kernel, Op, Requirement, analysed, select
@@ -155,7 +155,7 @@ def quantized_both(x: jax.Array, *, live: jax.Array | None = None, rounded_to=No
         return None
     codes, scales, codes_t, scales_t = rime_quantized(
         jax.lax.stop_gradient(x), format="mxfp8", dual_orientation=True, tiled_scales=tiled[0],
-        tiled_scales_col=tiled[1], live=live, rounded_to=rounded_to, accurate=setting.accurate())
+        tiled_scales_col=tiled[1], live=live, rounded_to=rounded_to, accurate=generation.numerics().accurate)
     return (codes, _scaled(scales)), (codes_t, _scaled(scales_t))
 
 
@@ -180,7 +180,8 @@ def quantize_case(x, *, transpose: bool, whole: bool | None = None,
     return QuantizeCase(
         jnp.dtype(x.dtype if source_dtype is None else source_dtype), rows, depth, transpose,
         launched_whole(x) if whole is None else whole, prologue, program_error, norm_slices,
-        setting.accurate(), tiled, None if kept_dtype is None else jnp.dtype(kept_dtype), scale_group_blocks)
+        generation.numerics().accurate, tiled, None if kept_dtype is None else jnp.dtype(kept_dtype),
+        scale_group_blocks)
 
 
 def launched(op: Op[QuantizeCase], x, *, transpose: bool, whole: bool | None = None,
@@ -234,7 +235,7 @@ def launch(x: jax.Array, *, transpose: bool, live: jax.Array | None = None, roun
     read (a wider master's compute values), none where None. `tiled`, the scales stored in their block-scale
     tiles (`formats.scales_tiled`'s shape) as the products read them."""
     codes, scales = rime_quantized(x, format="mxfp8", transpose=transpose, tiled_scales=tiled, live=live,
-                                   rounded_to=rounded_to, accurate=setting.accurate())
+                                   rounded_to=rounded_to, accurate=generation.numerics().accurate)
     return codes, _scaled(scales)
 
 
@@ -323,7 +324,7 @@ def gated_launch(joined: jax.Array, activation, *, out_dtype, tiled: bool = Fals
     codes, scales, *hidden = rime_quantized(
         joined, format="mxfp8", transpose=transpose, tiled_scales=tiled, prologue=resolved, input_parts=2,
         kept_dtype=jnp.dtype(out_dtype) if kept else None, scale_group_blocks=scale_group_blocks,
-        accurate=setting.accurate())
+        accurate=generation.numerics().accurate)
     return codes, _scaled(scales), *hidden
 
 
@@ -332,7 +333,7 @@ def decoded_launch(x: jax.Array, *, transpose: bool, dtype) -> jax.Array:
     arithmetic, each code times its block's scale) in place of its codes and scales: one launch, the
     codes never stored."""
     (made,) = rime_quantized(x, format="mxfp8", transpose=transpose, decoded_dtype=dtype,
-                             accurate=setting.accurate())
+                             accurate=generation.numerics().accurate)
     return made
 
 
