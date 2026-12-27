@@ -708,6 +708,7 @@ def test_a_joint_head_releases_its_ternary_backbone_with_the_activation_rule(tmp
     """
     import jax.numpy as jnp
 
+    from dew.batch import unboxed
     from dew.checkpoints import Checkpoints
     from dew.data.text import HFTokenizer
     from dew.decision import Choice, DecisionObjective, JointSchemaHead
@@ -723,7 +724,7 @@ def test_a_joint_head_releases_its_ternary_backbone_with_the_activation_rule(tmp
     objective = DecisionObjective(
         model, tokenizer=tokenizer, layout=SegmentLayout.joint_row(max_len=64),
         head=JointSchemaHead(256, width=16, routing_layers=1, layers=1, heads=2, feedforward=32))
-    variables = objective.init(jax.random.key(1))
+    variables = unboxed(objective.init(jax.random.key(1)))
     layer = variables["params"]["backbone"]["layers_0"]["self_attn"]
     key = TernaryWeights.of(layer.pop("k_proj")["kernel"])
     variables[QUANTIZATION] = {"backbone": {"layers_0": {"self_attn": {"k_proj": {"kernel": key}}}}}

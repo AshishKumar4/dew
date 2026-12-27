@@ -141,6 +141,7 @@ from dew.nn.protocols import (
 )
 from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, launched_whole, stored_paths
 from dew.quantization import (
+    FROZEN_FP8,
     QUANTIZATION,
     InputQuantization,
     decoded_frozen_fp8,
@@ -1959,10 +1960,9 @@ def bound_layouts(model: nn.Module, variables: Variables,
     """
     if layouts:
         return layouts
-    # A draw boxes the kernels its modules declare the axes of; their shapes are their values'.
-    derived = {".".join(module): _kernel_layout(module, kernel)
-               for module, kernel in _kernels(unboxed(variables).get("params", {}), ())
-               if kernel.ndim == 2 or (kernel.ndim == 3 and expert_kernel(("params", *module, "kernel")))}
+    derived = {".".join(module): _kernel_layout(module, shape)
+               for module, shape in _kernels(unboxed(variables))
+               if len(shape) == 2 or (len(shape) == 3 and expert_kernel(("params", *module, "kernel")))}
     if not derived:
         raise ValueError(
             f"this {type(model).__name__}'s variables hold no two-axis kernel to adapt; "
@@ -1997,26 +1997,19 @@ def layer_shapes(model: nn.Module, variables: Variables, *, banks: bool = False)
     return jax.eval_shape(functools.partial(unpacked, model), shapes)
 
 
-type _Kernel = np.ndarray | jax.Array | jax.ShapeDtypeStruct
-"""A kernel an adapter binds by: its value, or its shape alone (`layer_shapes`)."""
+def _kernels(variables: Variables) -> Iterator[tuple[Path, tuple[int, ...]]]:
+    """A plain, packed or frozen projection has the same module name.
+    Its factors bind the logical kernel, independent of its storage.
+    """
+    for collection in ("params", QUANTIZATION):
+        for path in traverse_util.flatten_dict(dict(variables.get(collection, {}))):
+            if path[-1] == "kernel" or (collection == QUANTIZATION and path[-1] == FROZEN_FP8[0]):
+                yield path[:-1], matrix_geometry(variables, ("params", *path[:-1])).shape
 
 
-def _kernels(node: Mapping, path: Path) -> Iterator[tuple[Path, _Kernel]]:
-    """Yield every `kernel` leaf under `node`, its value or its shape (`layer_shapes`), with the module path
-    that holds it."""
-    for name, child in node.items():
-        if not isinstance(child, Mapping):
-            continue
-        kernel = child.get("kernel")
-        if isinstance(kernel, (np.ndarray, jax.Array, jax.ShapeDtypeStruct)):
-            yield (*path, name), kernel
-        yield from _kernels(child, (*path, name))
-
-
-def _kernel_layout(module: Path, kernel: _Kernel) -> WeightLayout:
-    """Return one `[in, out]` kernel as the `[out, in]` weight a PEFT file names, an expert bank's
-    `[experts, in, out]` each expert's so."""
-    *experts, inner, out = kernel.shape
+def _kernel_layout(module: Path, shape: tuple[int, ...]) -> WeightLayout:
+    """The file's output axis precedes the input axis, inside any expert axis."""
+    *experts, inner, out = shape
     lead = tuple(range(len(experts)))
     return WeightLayout(f"{'.'.join(module)}.weight", (("params", *module, "kernel"),),
                         (*experts, out, inner), (*lead, len(lead) + 1, len(lead)))
