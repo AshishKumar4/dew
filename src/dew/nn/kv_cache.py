@@ -1413,11 +1413,14 @@ class KVStore:
              sinks: jax.Array | jax.ShapeDtypeStruct | None) -> int:
         """The queries of `query` `[B, T, H, D]` a tile of Rime's decode over this cache takes, under the
         layer's `softcap` and from its `sinks`, at most its `T`, which an item of a work list fills
-        (`PieceTiles`); all of them where no such launch is planned."""
+        (`PieceTiles`); all of them where no such launch is planned, or none takes its dtype
+        (`_rime_reads`)."""
         from dew.nn import attention_rime
 
         sm = rows_dispatch.target_sm()
-        return query.shape[1] if sm is None else attention_rime.decode_tile(
+        if sm is None or not _rime_reads(query.dtype, self.layout.storage(self.dtype), self.layout.quantized):
+            return query.shape[1]
+        return attention_rime.decode_tile(
             sm, query.shape[1], self.keys_read, query.shape[2], self.kv_heads, query.shape[3],
             self._value_width(), jnp.dtype(query.dtype).name, self.layout.page_size or 0,
             softcap=softcap is not None, sinks=sinks is not None)
