@@ -1151,7 +1151,7 @@ def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtyp
     active = None if operands.active is None else jnp.asarray(operands.active, bool)
     written = composites.recurrence_step_staged(
         *_staged_operands(hooks, given, active, outputs=outputs),
-        meaning=_decode_meaning(hooks, staged=True), inplace=in_place, **form.attrs())
+        meaning=_staged_decomposition(hooks), inplace=in_place, **form.attrs())
     del dtype  # The tokens' own, as its form states (`_rime_staged_form`).
     out, (states, *histories) = (written[0], written[1:]) if outputs else (None, written)
     return out, histories[0] if histories else None, states
@@ -1197,6 +1197,12 @@ def _staged_operands(hooks: Hooks, given: dict, active, *, outputs: bool) -> lis
         return given[name].astype(jnp.float32) if name in wide else given[name]
 
     return [operand(name) for name in _staged_names(hooks, active=active is not None, outputs=outputs)]
+
+
+@functools.cache
+def _staged_decomposition(hooks: Hooks):
+    """Keep the same callable for each static form across planning and emission."""
+    return functools.partial(_staged_meaning, hooks)
 
 
 def _staged_meaning(hooks: Hooks, *operands: jax.Array, has_active: bool, last_only: bool, has_output: bool,
@@ -1256,11 +1262,8 @@ def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
 
 
 @functools.cache
-def _decode_meaning(hooks: Hooks, *, staged: bool):
-    """One decomposition per immutable update. Operands and launch attributes remain per call."""
-    if staged:
-        return functools.partial(_staged_meaning, hooks)
-
+def _step_decomposition(hooks: Hooks):
+    """The plain token update for these hooks. Launch attributes remain per call."""
     # The plain step receives the prologue's results and the already formed gates.
     formed = dataclasses.replace(hooks, l2norm=False, scale=None, gates=None, rated=False)
 
@@ -1300,7 +1303,7 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     accurate = generation.numerics().forms == "accurate"
     out, state_out = composites.recurrence_step(
         query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
-        local_operands.state, *extra, meaning=_decode_meaning(hooks, staged=False),
+        local_operands.state, *extra, meaning=_step_decomposition(hooks),
         decay=_rime_decay(hooks), delta_rule=hooks.delta, has_skip=hooks.skip,
         has_active=has_active, accurate=accurate, inplace=_donated())
     return out.astype(io_dtype if dtype is None else dtype), None, state_out
