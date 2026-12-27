@@ -265,12 +265,6 @@ def _run_ranks(valid, documents, rows: int, length: int) -> tuple[jax.Array, jax
     return jnp.asarray(runs), jnp.asarray(document_ranks(real, starts))
 
 
-def _distance(leaf: jax.Array, start: jax.Array) -> jax.Array:
-    """Per row, the Frobenius norm of `leaf` `[B, ...]` less `start` `[B, ...]`, in at least fp32."""
-    moved = (leaf - start).astype(at_least_fp32(leaf.dtype))
-    return jnp.sqrt(jnp.sum(jnp.square(moved), axis=tuple(range(1, moved.ndim))))
-
-
 def _rows(tree, rows: int):
     """Each leaf of `tree` once per row."""
     return jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (rows, *leaf.shape)), tree)
