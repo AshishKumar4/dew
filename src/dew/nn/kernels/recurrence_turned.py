@@ -66,7 +66,7 @@ def plain_frames(dtype) -> bool:
     (mamba3_siso_combined.py:384-392), whose rounding, 2^-8, a plain fp32 prefix's (a chunk's turns within
     64 pi, 2^-17 of it) stays far below. An fp32 call's frames compensated, as the accurate forms' every
     call: the fp32 recurrence its oracle, mamba_ssm taking no fp32 form (test_recurrence_chunk's `TURNED`)."""
-    return generation.numerics().forms != 'accurate' and jnp.dtype(dtype).itemsize == 2
+    return not generation.numerics().accurate and jnp.dtype(dtype).itemsize == 2
 
 
 def _plain_frames(turns, starts) -> jax.Array:

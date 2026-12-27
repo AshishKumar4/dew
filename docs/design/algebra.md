@@ -933,7 +933,7 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
   what it replaces in the same change: no switch keeps a hand form beside its derived one.
 - A coupled pair's fast forms (the default) hold a chunk's values as floats (`coupled_scan._prepared`):
   running products, matrix products and one triangular solve, as fla's `chunk_momentum_delta_rule` computes
-  them. Its accurate forms (`setting.accurate`) keep them scaled, past float32's range: there the coupled
+  them. Its accurate forms (`Numerics.accurate`) keep them scaled, past float32's range: there the coupled
   walk keeps its ordinary local dot when finite, and where that dot exceeds the format, its scaled readout
   carries the score's exponent through the chunk weight and corrected value before landing.
   A static reader scale multiplies the reader before its reads, a subnormal one as a reference's does.

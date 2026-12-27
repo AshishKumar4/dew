@@ -364,7 +364,7 @@ def _entry_arm(scan):
 def test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel(request):
     """The TPU kernel over a forked call whose documents' entry writes are three levels cancelling beside
     float32's largest (`levels_documents_draw`), interpreted under the accurate forms (its sums past fp32's
-    range theirs alone, `generation.exact_sums`): its output, the row's last state and its entry
+    range theirs alone, `Numerics.accurate`): its output, the row's last state and its entry
     keys', values' and weights' gradients held by check 1 against each document scanned alone a step at a
     time in float64, rounded once (exact, so the kernel must be: a write summed in some order dropped a level
     at its tie as its negative survived, an ulp here and inf at float32's largest, row 8757; rows 8840,
@@ -445,7 +445,7 @@ def test_a_forked_call_through_the_tpu_route_holds_every_order():
 @pytest.mark.usefixtures("accurate_forms")
 def test_an_entry_write_at_fp32s_edge_enters_its_document_as_float64_does(key, value, weight, final,
                                                                          cancelled, paired):
-    """Under the accurate forms (partial products past fp32's range theirs alone, `generation.exact_sums`),
+    """Under the accurate forms (partial products past fp32's range theirs alone, `Numerics.accurate`),
     a forked call's entry write (`Chunk.entry_key`) and its adjoint in the TPU kernel, at powers of two (a
     key, a value and a weight of 2^`key`, 2^`value`, 2^`weight` on one term, the final memory's cotangent
     2^`final`, the outputs' none, unless `cancelled`): every output and gradient float64's exactly wherever

@@ -527,7 +527,7 @@ def rounds_products() -> bool:
     (`asks_default_precision`); a run at 'highest' or a dot algorithm keeps them whole whatever its forms."""
     from dew.nn.kernels.generation import numerics
 
-    return numerics().forms == "fast" and asks_default_precision(None, configured=True)
+    return not numerics().accurate and asks_default_precision(None, configured=True)
 
 
 _LN2_HI, _LN2_LO = 0.693145751953125, 1.428606765330187e-06
@@ -679,7 +679,7 @@ def logistic_and_slope(x) -> tuple[jax.Array, jax.Array]:
     from dew.nn.kernels import generation
 
     value = logistic_value(x)
-    if generation.numerics().forms == "accurate":
+    if generation.numerics().accurate:
         return value, value * logistic_value(-jnp.asarray(x))
     return value, value * (1 - value)
 
@@ -726,7 +726,7 @@ def _softplus_value(x) -> jax.Array:
     from dew.nn.kernels.generation import gpu_target, numerics
 
     given = jnp.asarray(x)
-    if numerics().forms == "accurate" and not gpu_target().accurate_exp:
+    if numerics().accurate and not gpu_target().accurate_exp:
         return softplus_series(given)
 
     def native(value: jax.Array) -> jax.Array:
@@ -753,7 +753,7 @@ def iteration_dtype() -> jnp.dtype:
 
     held = numerics()
     compute = jnp.dtype(held.dtypes.compute)
-    if held.forms != "fast":
+    if held.accurate:
         return jnp.promote_types(compute, jnp.float32)
     return jnp.dtype(jnp.bfloat16) if compute.itemsize == 2 else compute
 

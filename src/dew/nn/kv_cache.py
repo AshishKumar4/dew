@@ -1688,7 +1688,7 @@ _OWNED: Requirement[PagedCase] = Requirement('owned', lambda case: not case.owne
 """The requirement every paged kernel holds (`PagedCase.owned`): the complexity audit's A1 at a paged step."""
 
 
-FAST_FORM = Requirement[object]('form', lambda case: generation.numerics().forms == "fast",
+FAST_FORM = Requirement[object]('form', lambda case: not generation.numerics().accurate,
                                "jax's TPU paged kernel has no accurate form", row=INHERENT)
 """The TPU paged kernel's fast arithmetic alone: an accurate step reads the gathered rows."""
 
@@ -1739,7 +1739,7 @@ def _rime_declined(case: PagedCase, sm: str, *, listed: bool = False) -> str | N
         sm, case.rows, case.queries, case.keys, case.heads // case.head_shards,
         case.kv_heads // case.head_shards, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, case.page_size or 0, softcap=case.softcap is not None, sinks=case.sinks,
-        accurate=generation.numerics().forms == "accurate", spans=listed or case.windowed,
+        accurate=generation.numerics().accurate, spans=listed or case.windowed,
         sources=case.sources, quantized=case.quantized, query_sinks=case.query_sinks,
         precision=products_precision(case.dtype, None), band_width=case.band_width)
 
