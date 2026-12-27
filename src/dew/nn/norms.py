@@ -24,7 +24,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.mesh import mesh_axes
 
-from .activations import GATE_ACTIVATIONS, logistic, silu
+from .activations import GATE_ACTIVATIONS, cast_rounded, logistic, silu
 from .dense import Dense
 from .derivative_kinds import FieldHook
 from .derivatives import Realization, Statement, bind
@@ -539,19 +539,13 @@ class RowNorm(FieldHook):
 
     def __call__(self, x: jax.Array, weight: jax.Array | None = None, *, inverse=None) -> jax.Array:
         return _rms_body(x, weight, self.epsilon, self.result_dtype(x.dtype), self.scale_offset,
-                         self.scale_after_cast, fp32_statistics=True, rounding=_cast_through, inverse=inverse)
+                         self.scale_after_cast, fp32_statistics=True, rounding=cast_rounded, inverse=inverse)
 
     def whole(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
         normed = rms_normalized(x, weight, self.epsilon, self.result_dtype(x.dtype), self.scale_offset,
                                 self.scale_after_cast, fp32_statistics=True,
                                 implementation=self.implementation, axes=self.axes)
         return normed if self.axes is None else constrain(normed, self.axes)
-
-
-def _cast_through(x: jax.Array, dtype) -> jax.Array:
-    """`x` rounded to `dtype` by the cast there and back (`RowNorm`'s rounding): the one a kernel's prologue
-    lowers, which holds no optimization barrier nor reduced precision."""
-    return x.astype(dtype).astype(x.dtype)
 
 
 @dataclasses.dataclass(frozen=True)
