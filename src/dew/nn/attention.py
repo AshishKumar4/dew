@@ -29,7 +29,7 @@ from dew import _cache, _facts
 from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
-from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
+from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels import band
 from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.programs import holes, own_preset
@@ -445,7 +445,7 @@ def flash_attention(query, key, value, causal: bool, sliding_window=None, sinks=
                                        ("activation_batch", None)))
 
 
-def _triton_tile(query, resident, streamed, stages, *, backward):
+def _triton_tile(query, resident, streamed, stages, *, backward, causal=False):
     """Fit tokamax's power-of-two tiles to one block's shared memory.
 
     Both VJP sweeps hold two operand panels on each axis (K/V and Q/dO), a transposed
@@ -458,6 +458,10 @@ def _triton_tile(query, resident, streamed, stages, *, backward):
     budget = generation.shared_budget(generation.gpu_target())
     size = query.dtype.itemsize
     panel = pl.next_power_of_2(query.shape[-1]) * size
+    if causal:
+        # The masked half-tiles stop at a full tile boundary. An asymmetric tune
+        # in the other direction would skip part of dQ or repeat part of dK/dV.
+        streamed = math.gcd(resident, streamed)
     while resident > 1 or streamed > 1:
         if backward:
             panels = 2 * (resident + streamed * max(1, stages - 1))
@@ -474,17 +478,27 @@ def _triton_tile(query, resident, streamed, stages, *, backward):
     return resident, streamed
 
 
-def _triton_pullback(residuals, out, dout, query, key, value, **options):
-    """Select the backward's own config at the operands and precision tokamax passes to it."""
-    from tokamax._src.ops.attention.pallas_triton_vjp import PallasTritonFlashAttentionVjp
+def _triton_selected(op, operands, *, backward, **options):
+    """Ask the original op about the actual AD arm and batch, then fit the selected config."""
+    from tokamax._src.batching import capture_batched_args
 
-    backward = PallasTritonFlashAttentionVjp()
-    operands = residuals, out, dout, query, key, value
-    config = backward.bind(*operands, **options).default_config
-    n1, m1 = _triton_tile(query, config.block_n1, config.block_m1, config.num_stages, backward=True)
-    m2, n2 = _triton_tile(query, config.block_m2, config.block_n2, config.num_stages, backward=True)
-    tile = dataclasses.replace(config, block_m1=m1, block_n1=n1, block_m2=m2, block_n2=n2)
-    return backward.replace(config=tile)(*operands, **options)
+    @capture_batched_args
+    def selected(*values, batched_args):
+        config = op.bind(*batched_args.args, **options).default_config
+        if backward:
+            query = values[3]
+            mask = options["mask"]
+            fit = functools.partial(_triton_tile, query, stages=config.num_stages, backward=True,
+                                    causal=mask is not None and mask.is_causal)
+            n1, m1 = fit(config.block_n1, config.block_m1)
+            m2, n2 = fit(config.block_m2, config.block_n2)
+            tile = dataclasses.replace(config, block_m1=m1, block_n1=n1, block_m2=m2, block_n2=n2)
+        else:
+            q, k = _triton_tile(values[0], config.block_q, config.block_k, config.num_stages, backward=False)
+            tile = dataclasses.replace(config, block_q=q, block_k=k)
+        return op.replace(config=tile)(*values, **options)
+
+    return selected(*operands)
 
 
 def triton_attention(query, key, value, causal: bool):
@@ -502,16 +516,25 @@ def triton_attention(query, key, value, causal: bool):
     """
     from tokamax._src.ops.attention.pallas_triton import PallasTritonFlashAttention
 
-    def local(query, key, value):
-        forward = PallasTritonFlashAttention()
-        query = query * query.shape[-1] ** -0.5
-        bound = forward.bind(query, key, value, logits_scale=1., is_causal=causal, precision=None)
-        config = bound.default_config
-        q, k = _triton_tile(query, config.block_q, config.block_k, config.num_stages, backward=False)
-        run = forward.replace(config=dataclasses.replace(config, block_q=q, block_k=k), vjp=_triton_pullback)
-        return run(query, key, value, logits_scale=1., is_causal=causal, precision=None)
+    op = PallasTritonFlashAttention()
+    options = {"logits_scale": 1., "is_causal": causal, "precision": None}
 
-    return on_attention_shards(local, query, key, value)
+    def primal(q, k, v):
+        return _triton_selected(op, (q, k, v), backward=False, **options)
+
+    def forward(q, k, v):
+        out, residuals = _triton_selected(op, (q, k, v), backward=False, return_residuals=True, **options)
+        return out, (residuals, out, q, k, v)
+
+    def backward(saved, dout):
+        residuals, out, q, k, v = saved
+        bound = op.bind(q, k, v, **options)
+        grads = _triton_selected(op.vjp, (residuals, out, dout, q, k, v), backward=True, **bound.kwargs)
+        return grads["q"], grads["k"], grads["v"]
+
+    local = bind(Statement("test_a_fused_attention_kernel_holds_every_order", law=Reverse(forward, backward)),
+                 Realization(primal, kind=KernelGlue()))
+    return on_attention_shards(local, query * query.shape[-1] ** -0.5, key, value)
 
 
 def products_precision(dtype, precision) -> str:
