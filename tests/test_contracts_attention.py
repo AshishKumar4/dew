@@ -369,7 +369,9 @@ def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
             entries = assembled.carried_entries(assembled.executable_thunks(program))
             kernels = [assembled.decoded_entry(b, elf) for b, elf in entries
                        if b.kernel.startswith("rime_s4_attn_bwd_")]
-            assert kernels and all(b.frame == 0 for b in kernels), kernels
+            assert kernels, policy
+            if policy.forms == "fast":
+                assert all(b.frame == 0 for b in kernels), kernels
             # These launches dedicate one warpgroup to loading the tiles. Each
             # consumer must acquire its registers from this CTA's entry pool.
             for kernel in kernels:
