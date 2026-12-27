@@ -738,8 +738,10 @@ def test_a_looped_mixtures_routing_record_holds_an_entry_each_time_a_layer_runs(
     compact = dataclasses.replace(session.calls[0], routed_experts=moved[0, :, :model.routing_visits(2)])
     expanded = per_entry_routing(dataclasses.replace(session, calls=(compact,)), model, 2)
     np.testing.assert_array_equal(expanded.calls[0].routed_experts, moved[0])
-    scored = [model.apply(variables, ids, train=False, loop_passes=3, routed_experts=jnp.asarray(record),
-                          routed=jnp.ones((1, 6), jnp.bool_)) for record in (routes, moved)]
+    # One program both records run, where op by op each primitive compiled apart.
+    applied = jax.jit(lambda record: model.apply(variables, ids, train=False, loop_passes=3,
+                                                 routed_experts=record, routed=jnp.ones((1, 6), jnp.bool_)))
+    scored = [applied(jnp.asarray(record)) for record in (routes, moved)]
     assert not np.array_equal(*map(np.asarray, scored))
 
 
