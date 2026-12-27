@@ -20,7 +20,7 @@ import logging
 import math
 import re
 import weakref
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -282,11 +282,21 @@ class _Computation:
     element types, its root, and the value of each integer scalar constant it
     defines."""
 
-    instructions: dict[str, _Instruction] = field(default_factory=dict)
-    shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)
-    elements: dict[str, str] = field(default_factory=dict)
+    instructions: MutableMapping[str, _Instruction] = field(default_factory=dict)
+    shapes: MutableMapping[str, tuple[int, ...]] = field(default_factory=dict)
+    elements: MutableMapping[str, str] = field(default_factory=dict)
     root: str | None = None
-    constants: dict[str, int] = field(default_factory=dict)
+    constants: MutableMapping[str, int] = field(default_factory=dict)
+    counted: tuple[str, ...] | None = None
+    """The instructions a count reads (`_counted`): every one where None, a module read whole."""
+    whole: bool = True
+    """Whether it holds every instruction, which a lean read's does once a count looked past it."""
+
+    def counts(self) -> Iterable[_Instruction]:
+        """The instructions a count reads of it (`counted`)."""
+        if self.counted is None:
+            return self.instructions.values()
+        return (self.instructions[name] for name in self.counted)
 
 
 def hlo_module(source: str | Iterable[str] | jax.stages.Compiled):
@@ -300,10 +310,30 @@ def hlo_module(source: str | Iterable[str] | jax.stages.Compiled):
     return hlo.module_from_text(source if isinstance(source, str) else '\n'.join(source))
 
 
-def _walked(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled) -> hlo.Module | None:
-    """The module `source` holds, read (`hlo.walk`): a module read or serialized as it is, any other as
-    `hlo_module` reads it; None for an executable that holds no module."""
-    held = source if isinstance(source, (bytes, hlo.Module)) else hlo_module(source)
+type _Source = str | Iterable[str] | bytes | hlo.Module | hlo.NativeModule | jax.stages.Compiled
+"""A module as a count or a description reads it (`_read`): an executable's or a text's (`hlo_module`), a
+module read (`hlo.walk`), XLA's bindings' (`hlo.native_module`), or its serialization (`HloModuleProto`
+bytes, as a record keeps it)."""
+
+
+def _held_module(source: _Source) -> bytes | hlo.Module | hlo.NativeModule | None:
+    """The module `source` holds: a text's or an executable's as `hlo_module` reads it, any other as it is;
+    None for an executable that holds no module."""
+    if isinstance(source, str | jax.stages.Compiled) or (isinstance(source, Iterable)
+                                                         and not isinstance(source, bytes)):
+        return hlo_module(source)
+    return source
+
+
+def _native_held(source: _Source) -> hlo.NativeModule | None:
+    """The module `source` holds (`_held_module`) as XLA's bindings hold it (`hlo.native_module`)."""
+    held = _held_module(source)
+    return None if held is None else hlo.native_module(held)
+
+
+def _walked(source: _Source) -> hlo.Module | None:
+    """The module `source` holds (`_held_module`), read (`hlo.walk`)."""
+    held = _held_module(source)
     return None if held is None else hlo.walk(held)
 
 
@@ -313,7 +343,8 @@ partitioning (`declined_launches`): a JSON list, each launch's composite's `name
 `reason`; none where it declined none, or where the pass did not run."""
 
 
-def declined_launches(source: str | hlo.Module | jax.stages.Compiled) -> tuple[dict[str, str], ...]:
+def declined_launches(source: str | hlo.Module | hlo.NativeModule | jax.stages.Compiled
+                      ) -> tuple[dict[str, str], ...]:
     """Each launch a compiled module planned that XLA's Rime pass declined after partitioning, its composite
     inlined in its place and its decomposition run (`DECLINED`, row 20259): by its composite's name and why.
     The module records these even when XLA's inliner leaves no attribute on an instruction."""
@@ -325,7 +356,7 @@ def declined_launches(source: str | hlo.Module | jax.stages.Compiled) -> tuple[d
     if isinstance(source, jax.stages.Compiled):
         modules = hlo.compiled_modules(source)
     else:
-        modules = (source.native if isinstance(source, hlo.Module) else hlo.module_from_text(source),)
+        modules = (hlo.module_from_text(source) if isinstance(source, str) else hlo.native_module(source),)
     return tuple(launch for module in modules if (stated := module.frontend_attributes.get(DECLINED))
                  for launch in json.loads(stated))
 
@@ -354,8 +385,7 @@ def _traced(names: dict[tuple[str, str, int], Traced], metadata) -> tuple[Traced
     return (found,)
 
 
-def _read(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled, *,
-          described: bool = True) -> tuple[dict[str, _Computation], str | None]:
+def _read(source: _Source, *, described: bool = True) -> tuple[dict[str, _Computation], str | None]:
     """The module's computations, and the name of its entry computation (`hlo_module`), each instruction
     read through XLA's own schema (`dew.telemetry.hlo.instructions`), keeping the facts the counts read: of
     its metadata, which is most of a module, only its traced name. No computations for an executable that
@@ -363,8 +393,10 @@ def _read(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled
     instruction beside its work: no traced name, no result's buffers, groups or types, and a backend
     config and frontend attributes only where it reads them (a custom call's, a loop's), which a module of
     many fusions reads again for each of its instructions (row 13739: 286,407 instructions, 10 s a
-    count). A module read (`hlo.walk`), or its serialization (`HloModuleProto` bytes, as a record keeps
-    it), is read as it is."""
+    count); and of each computation it keeps only what it counts (`_counted`). A module read (`hlo.walk`),
+    or its serialization (`HloModuleProto` bytes, as a record keeps it), is read as it is."""
+    if not described:
+        return _counted(source)
     module = _walked(source)
     computations: dict[str, _Computation] = {}
     names: dict[tuple[str, str, int], Traced] = {}
@@ -373,57 +405,164 @@ def _read(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled
         return computations, entry
     moving: set[tuple[str, str]] = set()
     for read in hlo.instructions(module):
-        proto = read.proto
         computation = computations.setdefault(read.computation, _Computation())
         if read.entry:
             entry = read.computation
-        moved = described and collective(read.opcode)
-        sized = moved or read.opcode == 'custom-call'
-        # A count reads the first result array's dimensions and its element type alone (`_first_dims`), but a
-        # custom call's every array (`_arrays`: its launch's bytes, `_launched`); a description sizes a
-        # collective's too.
-        arrays = _arrays(proto.shape) if sized else ()
-        dims = arrays[0][1] if arrays else _first_dims(proto.shape)
-        element = element_type(proto.shape)
-        computation.shapes[read.name] = dims
-        computation.elements[read.name] = element
-        metadata = proto.metadata
-        traced = _traced(names, metadata) if described and metadata.op_name else ()
-        configured = described or read.opcode in ('custom-call', 'while')
-        convolution = None
-        if proto.HasField('convolution_dimension_numbers'):
-            numbers = proto.convolution_dimension_numbers
-            dimensions = proto.window.dimensions
-            convolution = _Convolution(numbers.input_feature_dimension, numbers.output_feature_dimension,
-                                       tuple(each.size for each in dimensions),
-                                       tuple(each.base_dilation or 1 for each in dimensions),
-                                       proto.feature_group_count or 1)
-        computation.instructions[read.name] = _Instruction(
-            read.opcode, dims, read.operands, read.called, read.custom_call_target or '',
-            proto.backend_config.decode('latin-1') if configured else '',
-            dict(proto.frontend_attributes.map) if configured else {},
-            tuple(proto.dot_dimension_numbers.lhs_contracting_dimensions), convolution,
-            proto.comparison_direction, proto.tuple_index, proto.parameter_number,
-            ('.remat' in read.name or '.remat' in read.computation
-             or 'rematted_computation' in metadata.op_name), traced,
-            tuple(size for _, _, size in arrays) if sized else (),
-            tuple(each for _, each, _ in arrays) if sized else (),
-            (), tuple(each for each, _, _ in arrays) if sized else ())
-        if moved:
+        if _held(computation, read, names, described=True):
             moving.add((read.computation, read.name))
-        if read.root:
-            computation.root = read.name
-        if read.opcode == 'constant' and not dims:
-            value = _integer(proto.literal, element)
-            if value is not None:
-                computation.constants[read.name] = value
     for (name, instruction), groups in hlo.collective_groups(module, moving).items():
         held = computations[name].instructions
         held[instruction] = replace(held[instruction], groups=groups)
     return computations, entry
 
 
-def _dot_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]],
+def _held(computation: _Computation, read: hlo.Instruction, names: dict[tuple[str, str, int], Traced], *,
+          described: bool) -> bool:
+    """`read` held in `computation` as the counts read it (`_read`): its `_Instruction`, its result's first
+    array's dimensions and element type, whether it is the computation's root and the value of an integer
+    scalar constant; whether a description sizes it as a collective, whose groups it reads after."""
+    proto = read.proto
+    moved = described and collective(read.opcode) is not None
+    sized = moved or read.opcode == 'custom-call'
+    # A count reads the first result array's dimensions and its element type alone (`_first_dims`), but a
+    # custom call's every array (`_arrays`: its launch's bytes, `_launched`); a description sizes a
+    # collective's too.
+    arrays = _arrays(proto.shape) if sized else ()
+    dims = arrays[0][1] if arrays else _first_dims(proto.shape)
+    element = element_type(proto.shape)
+    computation.shapes[read.name] = dims
+    computation.elements[read.name] = element
+    metadata = proto.metadata
+    traced = _traced(names, metadata) if described and metadata.op_name else ()
+    configured = described or read.opcode in ('custom-call', 'while')
+    convolution = None
+    if proto.HasField('convolution_dimension_numbers'):
+        numbers = proto.convolution_dimension_numbers
+        dimensions = proto.window.dimensions
+        convolution = _Convolution(numbers.input_feature_dimension, numbers.output_feature_dimension,
+                                   tuple(each.size for each in dimensions),
+                                   tuple(each.base_dilation or 1 for each in dimensions),
+                                   proto.feature_group_count or 1)
+    computation.instructions[read.name] = _Instruction(
+        read.opcode, dims, read.operands, read.called, read.custom_call_target or '',
+        proto.backend_config.decode('latin-1') if configured else '',
+        dict(proto.frontend_attributes.map) if configured else {},
+        tuple(proto.dot_dimension_numbers.lhs_contracting_dimensions), convolution,
+        proto.comparison_direction, proto.tuple_index, proto.parameter_number,
+        ('.remat' in read.name or '.remat' in read.computation
+         or 'rematted_computation' in metadata.op_name), traced,
+        tuple(size for _, _, size in arrays) if sized else (),
+        tuple(each for _, each, _ in arrays) if sized else (),
+        (), tuple(each for each, _, _ in arrays) if sized else ())
+    if read.root:
+        computation.root = read.name
+    if read.opcode == 'constant' and not dims:
+        value = _integer(proto.literal, element)
+        if value is not None:
+            computation.constants[read.name] = value
+    return moved
+
+
+_COUNTED_OPS = frozenset({'dot', 'convolution', 'custom-call'})
+"""The instructions whose own work a count sizes (`_instruction_flops`): every other instruction's is none
+but the computations it calls."""
+
+
+def _counted(source: _Source) -> tuple[dict[str, _Computation], str | None]:
+    """`_read`'s computations for a count alone: of each computation, its matmuls, convolutions and custom
+    calls (`_COUNTED_OPS`) and every instruction that calls a computation, each beside its operands' shapes
+    and element types, and its root, which is all a count reads of it (`_inclusive`, `_launched`; `counted`),
+    read a computation at a time and the rest of its instructions let go. A count that looks past them (a
+    loop's counter its condition compares, `_counted_trips`) reads the computation whole first
+    (`_Held`). A step's module is most of its instructions elementwise, which a count held each of, its
+    walk a sort of them and their release seconds of a cold start (12 s of a 233,000-instruction step's)."""
+    module = _native_held(source)
+    if module is None:
+        return {}, None
+    names = {computation.unique_id: computation.name for computation in module.computations()}
+    computations: dict[str, _Computation] = {}
+    for native in module.computations():
+        computation = _Computation(whole=False)
+        # Held weakly, so the computation and the mappings filling it make no cycle that keeps the module.
+        whole = functools.partial(_read_whole, weakref.ref(computation), native, names)
+        shapes, elements = _Held[tuple[int, ...]](whole), _Held[str](whole)
+        computation.instructions, computation.shapes = _Held(whole), shapes
+        computation.elements, computation.constants = elements, _Held(whole)
+        read = hlo.computation_held(native)
+        by_id = {proto.id: proto for proto in read.instructions}
+        counted = []
+        for proto in read.instructions:
+            if proto.opcode not in _COUNTED_OPS and not proto.called_computation_ids:
+                continue
+            operands = tuple(by_id[operand] for operand in proto.operand_ids)
+            _held(computation, _instruction(read, proto, tuple(each.name for each in operands), names), {},
+                  described=False)
+            # An operand's facts as an eager read holds them, where no kept instruction set them itself.
+            for each in operands:
+                if each.name not in shapes.held:
+                    shapes[each.name] = _first_dims(each.shape)
+                    elements[each.name] = element_type(each.shape)
+            counted.append(proto.name)
+        computation.root = by_id[read.root_id].name
+        computation.counted = tuple(counted)
+        computations[native.name] = computation
+    return computations, module.entry_computation().name
+
+
+def _instruction(computation: hlo.Computation, proto, operands: tuple[str, ...],
+                 names: Mapping[int, str]) -> hlo.Instruction:
+    """`proto`, an instruction of `computation` (`hlo.computation_held`) over `operands`, as
+    `hlo.instructions` reads it: the computations it calls by their `names`."""
+    return hlo.Instruction(
+        computation.name, proto.name, proto.opcode,
+        proto.custom_call_target if proto.opcode == 'custom-call' else None, operands,
+        tuple(names[called] for called in proto.called_computation_ids),
+        root=proto.id == computation.root_id, entry=False, proto=proto)
+
+
+def _read_whole(held: weakref.ref[_Computation], native: hlo.NativeComputation, names: Mapping[int, str]
+                ) -> None:
+    """Every instruction of `native` held in its computation (`_held`), once: a lean read's computation
+    (`_counted`) that a count looked past."""
+    computation = held()
+    if computation is None or computation.whole:
+        return
+    computation.whole = True
+    read = hlo.computation_held(native)
+    by_id = {proto.id: proto for proto in read.instructions}
+    for proto in read.instructions:
+        operands = tuple(by_id[operand].name for operand in proto.operand_ids)
+        _held(computation, _instruction(read, proto, operands, names), {}, described=False)
+
+
+class _Held[Value](MutableMapping[str, Value]):
+    """A lean read's mapping of its computation's instructions' facts by name (`_counted`): those it kept,
+    and on a name it did not, the computation read whole (`fill`) before it answers. The count's own reads
+    (`_Computation.counted`) never fill it."""
+
+    def __init__(self, fill: Callable[[], None]):
+        self.held: dict[str, Value] = {}
+        self.fill = fill
+
+    def __getitem__(self, name: str) -> Value:
+        if name not in self.held:
+            self.fill()
+        return self.held[name]
+
+    def __setitem__(self, name: str, value: Value) -> None:
+        self.held[name] = value
+
+    def __delitem__(self, name: str) -> None:
+        del self.held[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.held)
+
+    def __len__(self) -> int:
+        return len(self.held)
+
+
+def _dot_flops(instruction: _Instruction, shapes: Mapping[str, tuple[int, ...]],
                contracting: tuple[int, ...]) -> float | None:
     """Every output element costs one multiply-add per contracted element; None where the module states
     no shape for its first operand."""
@@ -435,7 +574,7 @@ def _dot_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]],
 
 
 def _convolution_flops(instruction: _Instruction,
-                       shapes: dict[str, tuple[int, ...]]) -> float | None:
+                       shapes: Mapping[str, tuple[int, ...]]) -> float | None:
     """Output elements times the kernel window times the input features; None where the module states
     no shape for its input.
 
@@ -453,7 +592,7 @@ def _convolution_flops(instruction: _Instruction,
 
 
 def _cudnn_convolution_flops(direction: str, instruction: _Instruction,
-                             shapes: dict[str, tuple[int, ...]]) -> float | None:
+                             shapes: Mapping[str, tuple[int, ...]]) -> float | None:
     """A cuDNN convolution call computing `direction` (`_Call.direction`), at the multiply-adds of its
     forward shape; None where the module states no shape for an operand it reads.
 
@@ -520,7 +659,7 @@ def _reached(queries: int, keys: int, window: tuple[int, int], first: int, reads
     return int((reached if reads is None else np.minimum(reached, reads)).sum())
 
 
-def _fused_attention_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]],
+def _fused_attention_flops(instruction: _Instruction, shapes: Mapping[str, tuple[int, ...]],
                            attention: Attention) -> tuple[float, float] | None:
     """A fused-attention call (cuDNN's or dew_flash_attn's) as its target states its operands
     (`Attention`), from the query, key and value it is given, the operands at its `query` and the two
@@ -745,7 +884,7 @@ def _summed(parts: Iterable[float | None]) -> float | None:
     return None if any(part is None for part in parts) else sum(part for part in parts if part is not None)
 
 
-def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]]) -> _Work | None:
+def _instruction_flops(instruction: _Instruction, shapes: Mapping[str, tuple[int, ...]]) -> _Work | None:
     """The multiply-add work of one instruction, the model's and the hardware's (a kernel's recomputed
     products the hardware's alone), zero for anything that runs no matmul, and None for one whose work the
     count cannot size (`sizes`): a custom call nothing here knows (`custom_call_kind`), a Pallas kernel that
@@ -817,7 +956,7 @@ tiles a running sum flagged, `cost.Stated.common`): XLA's scheduler reads that c
 count leaves its work unsized (`StepFlops.unsized`), never counted as exact (row 15428)."""
 
 
-def _matmul_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]]) -> float | None:
+def _matmul_flops(instruction: _Instruction, shapes: Mapping[str, tuple[int, ...]]) -> float | None:
     """A `dot`'s or a `convolution`'s multiply-add work, None where the module states too little to size
     it; zero for any other instruction but a custom call (`_instruction_flops`)."""
     if instruction.op == 'dot':
@@ -828,7 +967,7 @@ def _matmul_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]])
 
 
 def _library_flops(call: _Call, instruction: _Instruction,
-                   shapes: dict[str, tuple[int, ...]]) -> float | None:
+                   shapes: Mapping[str, tuple[int, ...]]) -> float | None:
     """A GEMM library call's multiply-add work, a cuBLAS GEMM's, a cuDNN convolution's or a grouped GEMM's;
     None for any other call, and where the module states too little to size it."""
     if call.kind == 'gemm':
@@ -870,13 +1009,13 @@ def _launched(module: hlo.NativeModule) -> tuple[float, float]:
     Rime launch's its operands and results (`_rime_launched`). Counted as that analysis counts the
     instructions beside them, so the two add: a loop's body once, whatever its trips, and a conditional's
     costliest branch."""
-    computations, entry = _read(hlo.walk(module), described=False)
+    computations, entry = _read(module, described=False)
 
     @functools.cache
     def counted(name: str) -> tuple[float, float]:
         flops = moved = 0.0
         held = computations[name]
-        for each in held.instructions.values():
+        for each in held.counts():
             if each.op == 'custom-call':
                 flops += 1.0 + (_hardware(_instruction_flops(each, held.shapes)) or 0.0)
                 kind = custom_call_kind(each.target)
@@ -1523,7 +1662,7 @@ def hlo_flops(source: str | jax.stages.Compiled) -> StepFlops | None:
     it states, the model's share of it where it declares one (`MODEL_FLOPS`),
     beside the custom calls it runs whose work neither counts
     (`StepFlops.unsized`, `sizes`) and the launches XLA's Rime pass declined (`declined_launches`)."""
-    module = _walked(source)
+    module = _native_held(source)
     if module is None:
         return None
     declines = declined_launches(module)
@@ -1550,12 +1689,12 @@ def _inclusive(name: str, computations: dict[str, _Computation], memo: dict[str,
         return memo[name]
     computation = computations[name]
     counted = [(_instruction_flops(instruction, computation.shapes), instruction.recomputed)
-               for instruction in computation.instructions.values()]
+               for instruction in computation.counts()]
     sized = [(flops, recomputed) for flops, recomputed in counted if flops is not None]
     total = StepFlops(sum(flops.model for flops, recomputed in sized if not recomputed),
                       sum(flops.hardware for flops, _ in sized), float(len(counted) - len(sized)),
                       sum(flops.hardware for flops, _ in sized if flops.bounded))
-    for instruction in computation.instructions.values():
+    for instruction in computation.counts():
         branches = _branches(instruction)
         stated = _bounded_calls(instruction, computation, computations)
         for callee, times in _call_counts(instruction, computation, computations).items():
