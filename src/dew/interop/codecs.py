@@ -528,7 +528,8 @@ class SourceQuantization:
         return out
 
     def requantize(self, tensors: Mapping[str, np.ndarray], names: Iterable[str],
-                   stored: Mapping[str, jax.ShapeDtypeStruct]) -> LazyTensors[np.ndarray]:
+                   stored: Mapping[str, jax.ShapeDtypeStruct], *,
+                   inputs: Mapping[str, np.ndarray] | None = None) -> LazyTensors[np.ndarray]:
         """Write each of `names` back in the format, for the names a source
         shipped quantized (`names`), as the tensors `stored` states it stored
         them (their headers' shapes and dtypes, `Pretrained.quantized_specs`),
@@ -567,6 +568,11 @@ class SourceQuantization:
             with as_held():
                 weight = np.asarray(tensors[name])
             written = self.encode(name, weight)
+            if inputs is not None:
+                # The weight grid is fixed, but the model may have recalibrated its inputs.
+                for part in parts[name]:
+                    if part in inputs:
+                        written[part] = inputs[part]
             if set(written) != set(parts[name]) or any(
                     (np.shape(written[part]), np.dtype(written[part].dtype))
                     != (tuple(specs[part].shape), np.dtype(specs[part].dtype)) for part in parts[name]):

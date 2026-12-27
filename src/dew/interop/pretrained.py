@@ -836,7 +836,9 @@ class Pretrained(decoders.ReleaseRecord):
                    decoder_parts.bound_tensors(self.weight_layouts, sent, self.retained_tensors))
         if quantization is not None:
             # Each weight encoded as its stored tensors are read, a group at a time, from the values held.
-            tensors = quantization.requantize(tensors, self.quantized_tensors, self.quantized_specs)
+            specs = self.quantized_specs
+            inputs = quantized_loads.exported_inputs(values, self.weight_layouts, quantization, specs)
+            tensors = quantization.requantize(tensors, self.quantized_tensors, specs, inputs=inputs)
         return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
     def _quantization(self) -> SourceQuantization | None:

@@ -111,4 +111,5 @@ def test_a_modelopt_fp8_model_with_fused_projections_quantizes_every_member_inpu
     joined = calibrated({'q_proj', 'k_proj', 'v_proj'})
     quantized.save(tmp_path / 'together', variables=joined)
     updated = Pretrained.load(tmp_path / 'together', **load)
-    np.testing.assert_array_equal(updated.model.apply(updated.variables, ids), quantized.model.apply(joined, ids))
+    np.testing.assert_array_equal(updated.model.apply(updated.variables, ids),
+                                  quantized.model.apply(joined, ids))

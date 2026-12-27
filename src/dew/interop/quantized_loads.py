@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -18,11 +19,39 @@ from jax.typing import DTypeLike
 
 from dew.interop import decoder_parts, hf_decoders, unread
 from dew.interop.codecs import PackedWeight, SourceQuantization
+from dew.interop.safetensors_io import LazyTensors
 from dew.interop.streaming import WeightLayout
 from dew.nn.kernels.formats import PackedBank
 from dew.objectives.base import Variables
 
+if TYPE_CHECKING:
+    from dew.quantization import InputKind
+
 _log = logging.getLogger(__name__)
+
+
+def _input_bindings(layouts: tuple[WeightLayout, ...], codec: SourceQuantization, names: Collection[str]
+                    ) -> dict[str, tuple[InputKind, list[tuple[str, ...]]]]:
+    """The input scale of each source tensor and every projection that reads it, in either direction."""
+    bindings: dict[str, tuple[InputKind, list[tuple[str, ...]]]] = {}
+    for layout in layouts:
+        part = layout.name.removesuffix('.weight') + codec.input_suffix
+        if part not in names:
+            continue
+        # A kernel leaf is [inputs, outputs]. Only an output split shares one input.
+        if (any(path[-1] != 'kernel' for path in layout.paths) or layout.expert_index is not None
+                or layout.concatenate not in (None, -1)):
+            raise ValueError(f"{layout.name} needs its input QDQ per expert or input part, "
+                             "which one stored input scale does not quantize")
+        kind = codec.input_kind(layout.name)
+        if kind == "none":
+            raise ValueError(f"{part} belongs to a weight-only projection")
+        _, sites = bindings.setdefault(part, (kind, []))
+        sites.extend(path[1:-1] for path in layout.paths)
+    unbound = {name for name in names if name.endswith(codec.input_suffix)} - bindings.keys()
+    if unbound:
+        raise ValueError(f"input scales {sorted(unbound)} bind no Linear")
+    return bindings
 
 
 def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[WeightLayout, ...],
@@ -43,22 +72,11 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
     if codec is None or codec.input_scale_dtype is None:
         return model, variables
     sites: dict[tuple[str, ...], tuple[InputKind, unread.Stored]] = {}
-    consumed: set[str] = set()
-    for layout in layouts:
-        part = layout.name.removesuffix('.weight') + codec.input_suffix
-        if part not in grid:
-            continue
-        # A kernel leaf is [inputs, outputs]: a split on its last axis splits the outputs.
-        if (any(path[-1] != 'kernel' for path in layout.paths) or layout.expert_index is not None
-                or layout.concatenate not in (None, -1)):
-            raise ValueError(f"{layout.name} needs its input QDQ per expert or input part, "
-                             "which one stored input scale does not quantize")
-        consumed.add(part)
+    for part, (kind, paths) in _input_bindings(layouts, codec, grid).items():
         scale = unread.held(grid[part])
         if scale.dtype != np.float32 or scale.size != 1:
             raise ValueError(f"{part} must be one float32 stored global scale, "
                              f"got {scale.dtype} {scale.shape}")
-        kind: InputKind = 'fp8' if codec.input_kind(layout.name) == 'fp8' else 'nvfp4'
         if unread.valued(scale):
             value = float(scale.reshape(()))
             quantizer = (InputQuantizer.fp8(value) if kind == 'fp8' else
@@ -68,19 +86,13 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
         else:
             # A load without its weights holds the scale's shape and dtype; its value is checked on load.
             stored = scale.reshape(())
-        for path in layout.paths:
-            site = path[1:-1]
+        for site in paths:
             # A fused tensor and an equal member stored beside it bind one Linear twice: they must
             # quantize its input alike, or one calibration would be silently dropped.
             held_kind, held_scale = sites.setdefault(site, (kind, stored))
             agrees = held_kind == kind and unread.equal(held_scale, stored)
             if not agrees:
-                raise ValueError(f"{layout.name}'s input quantizer and another stored for "
-                                 f"{'/'.join(site)} disagree; one Linear takes one")
-    unbound = {name for name in grid if name.endswith(codec.input_suffix)} - consumed
-    if unbound:
-        raise ValueError(f"input scales {sorted(unbound)} bind no Linear; an unbound scale would "
-                         "drop its QDQ")
+                raise ValueError(f"{part} and another input quantizer stored for {'/'.join(site)} disagree")
     if not sites:
         # A source storing no input scale quantizes no input (Inkling 2's banks beside a ModelOpt codec,
         # `codecs.with_expert_banks`): its model as it is.
@@ -89,6 +101,32 @@ def input_quantization(model: nn.Module, variables: Variables, layouts: tuple[We
                                tuple(sorted(('/'.join(path), kind) for path, (kind, _) in sites.items())))
     held = unflatten_dict({(*path, INPUT_SCALES[kind]): scale for path, (kind, scale) in sites.items()})
     return scheme.apply(model), {**variables, QUANTIZATION: held}
+
+
+def exported_inputs(variables: Variables, layouts: tuple[WeightLayout, ...], codec: SourceQuantization,
+                    specs: Mapping[str, jax.ShapeDtypeStruct]) -> Mapping[str, np.ndarray]:
+    """Read calibrated scales with their weight. A fused projection can state only one value."""
+    from dew.collective import read_home
+    from dew.quantization import INPUT_SCALES, QUANTIZATION
+
+    if codec.input_scale_dtype is None:
+        return {}
+    bindings = _input_bindings(layouts, codec, specs)
+    scales = {part: [(*path, INPUT_SCALES[kind]) for path in paths]
+              for part, (kind, paths) in bindings.items()}
+    held = flatten_dict(dict(variables.get(QUANTIZATION, {})))
+    active = {path for path in held if path[-1] in INPUT_SCALES.values()}
+    changed = active ^ {site for sites in scales.values() for site in sites}
+    if changed:
+        raise decoder_parts.ExportRefused(f"input quantizers differ from the source at {sorted(changed)}")
+
+    def build(part: str) -> np.ndarray:
+        values = [read_home(held[site]).reshape(specs[part].shape) for site in scales[part]]
+        if any(not np.array_equal(value, values[0]) for value in values[1:]):
+            raise decoder_parts.ExportRefused(f"{part} cannot hold different scales for {scales[part]}")
+        return values[0]
+
+    return LazyTensors({part: specs[part] for part in scales}, build)
 
 
 def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
