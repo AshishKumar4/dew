@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import TextIO
 
 from dew import _environment
-from dew._pool import ANSWERS, STACKS_SIGNAL
+from dew._pool import ANSWERS, STACKS_SIGNAL, STALLS
 from dew.clusters import PROCESS_ID
 
 _log = logging.getLogger(__name__)
@@ -88,6 +88,9 @@ writes its text and its newline apart: row 19359)."""
 
 _READER: list[subprocess.Popen] = []
 
+_STALLS: list[socket.socket] = []
+"""The channel this rank's stall records go out on (`reports_stalls`), held for the process's life."""
+
 
 def answers_stacks() -> None:
     """Where `dew launch` started this process (its rank in the environment) and it is no worker of another
@@ -103,6 +106,7 @@ def answers_stacks() -> None:
         return
     if (stream := sys.__stderr__) is None:
         return
+    reports_stalls()
     faulthandler.register(STACKS_SIGNAL, file=stream, all_threads=True, chain=False)
     reader = subprocess.Popen(
         [sys.executable, "-c", READER, str(os.getpid()), str(Path(sys.executable).parent), READERS,
@@ -111,6 +115,22 @@ def answers_stacks() -> None:
     if sys.platform.startswith("linux"):
         with contextlib.suppress(OSError, AttributeError):
             ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PTRACER, ctypes.c_ulong(reader.pid), 0, 0, 0)
+
+
+def reports_stalls() -> None:
+    """This process's runtime's rendezvous stall records, a line of JSON each, written where its rank's
+    launcher reads them (`STALLS`), as XLA writes them on `XLA_RENDEZVOUS_STALL_FD` from the thread that
+    waits: a channel of its own, connected once, non-blocking, as XLA's write to it must be, never a wait of
+    the thread it reports on; each Dew process of the rank's command connects its own, one after another or
+    one another's. Its launcher's ask for every rank's stacks reads them (`dew._cli.launch.StackWatch`),
+    none of the rank's output, so no line an application prints asks."""
+    if (path := _environment.read(STALLS)) is None:
+        return
+    channel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    channel.connect(path)
+    channel.settimeout(0.0)
+    _STALLS.append(channel)
+    os.environ["XLA_RENDEZVOUS_STALL_FD"] = str(channel.fileno())
 
 
 def owned() -> None:
