@@ -1151,7 +1151,7 @@ def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtyp
     active = None if operands.active is None else jnp.asarray(operands.active, bool)
     written = composites.recurrence_step_staged(
         *_staged_operands(hooks, given, active, outputs=outputs),
-        meaning=functools.partial(_staged_meaning, hooks), inplace=in_place, **form.attrs())
+        meaning=_decode_meaning(hooks, staged=True), inplace=in_place, **form.attrs())
     del dtype  # The tokens' own, as its form states (`_rime_staged_form`).
     out, (states, *histories) = (written[0], written[1:]) if outputs else (None, written)
     return out, histories[0] if histories else None, states
@@ -1255,15 +1255,34 @@ def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
                                    operands.value.dtype, sm) is None)
 
 
+@functools.cache
+def _decode_meaning(hooks: Hooks, *, staged: bool):
+    """One decomposition per immutable update. Operands and launch attributes remain per call."""
+    if staged:
+        return functools.partial(_staged_meaning, hooks)
+
+    # The plain step receives the prologue's results and the already formed gates.
+    formed = dataclasses.replace(hooks, l2norm=False, scale=None, gates=None, rated=False)
+
+    def meaning(query, key, value, state, *extra, has_active=False, **form):
+        del form
+        rest = iter(extra)
+        given = {'log_decay': next(rest) * math.log(2) if formed.decay != 'none' else None,
+                 'beta': next(rest) if formed.delta else None, 'skip': next(rest) if formed.skip else None,
+                 'active': next(rest).astype(jnp.bool_) if has_active else None}
+        out, _, updated = step_reference(formed, Step(state, query=query, key=key, value=value, **given))
+        return out, updated
+
+    return meaning
+
+
 def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     """Run one shard's decode step through `rime.recurrence_step`, its state in place where the program gives
     it up (`_donated`)."""
     from dew._rime import composites
 
     given = read(hooks, local_operands)
-    val_leaf = local_operands.value
-    assert val_leaf is not None
-    io_dtype = val_leaf.dtype
+    io_dtype = given['value'].dtype
     work = jnp.float32
     query, key, value, _ = _prologue(hooks, given, work)
     log_g, beta = log_gates(hooks, given, work, local_operands.active)
@@ -1279,25 +1298,10 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     if has_active:
         extra.append(jnp.asarray(local_operands.active, jnp.bool_).astype(jnp.uint8))
     accurate = generation.numerics().forms == "accurate"
-    formed = dataclasses.replace(hooks, l2norm=False, scale=None, gates=None, rated=False)
-    decays, gated = log_g is not None, hooks.delta and beta is not None
-
-    def meaning(query, key, value, state, *extra, **form):
-        # The step's own arithmetic (`step_reference`) of the formed operands: its prologue taken, its decay
-        # given (base 2 here) and its write gate formed; its attributes state `formed`'s form, as the
-        # composite hands them to its decomposition.
-        del form
-        rest = iter(extra)
-        given = {'log_decay': next(rest) * math.log(2) if decays else None,
-                 'beta': next(rest) if gated else None, 'skip': next(rest) if hooks.skip else None,
-                 'active': next(rest).astype(jnp.bool_) if has_active else None}
-        out, _, updated = step_reference(formed, Step(state, query=query, key=key, value=value, **given))
-        return out, updated
-
     out, state_out = composites.recurrence_step(
         query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
-        local_operands.state, *extra, meaning=meaning, decay=_rime_decay(hooks), delta_rule=hooks.delta,
-        has_skip=hooks.skip, has_state_in=True, has_state_out=True,
+        local_operands.state, *extra, meaning=_decode_meaning(hooks, staged=False),
+        decay=_rime_decay(hooks), delta_rule=hooks.delta, has_skip=hooks.skip,
         has_active=has_active, accurate=accurate, inplace=_donated())
     return out.astype(io_dtype if dtype is None else dtype), None, state_out
 
