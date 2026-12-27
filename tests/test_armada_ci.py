@@ -209,12 +209,22 @@ def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_t
         "tests/test_split.py::TestB::test_b"
     # Each file of a task runs in a process of its own (ci.py's `task`), so a file beside a dying one stays
     # green.
-    (tmp_path / "tests/test_dies.py").write_text("import atexit, os\natexit.register(lambda: os._exit(3))\n"
-                                                 "def test_ok(): pass\n")
-    ci.task("3.12", ["tests/test_pass.py", "tests/test_dies.py"], "", out, 600.0)
+    # A device error reported at exit may even carry pytest's own no-tests status.
+    for status in (3, 5):
+        (tmp_path / f"tests/test_dies_{status}.py").write_text(
+            f"import atexit, os\natexit.register(os._exit, {status})\ndef test_ok(): pass\n")
+    ci.task("3.12", ["tests/test_pass.py", "tests/test_dies_3.py", "tests/test_dies_5.py"], "", out, 600.0)
     assert {row["name"]: (row["exitCode"], row.get("kind"))
             for row in json.loads(out.read_text())["rows"]} == {
-        "3.12:tests/test_pass.py": (0, None), "3.12:tests/test_dies.py": (1, "whole")}
+        "3.12:tests/test_pass.py": (0, None), "3.12:tests/test_dies_3.py": (1, "whole"),
+        "3.12:tests/test_dies_5.py": (1, "whole")}
+    assert not ci.collection.selected("3.12", "network", ["tests/test_pass.py"]).nodes
+    late = ["tests/test_dies_5.py"]
+    with pytest.raises(SystemExit):
+        ci.collection.selected("3.12", "", late)
+    ci.collect("3.12", late, out, 120.0)
+    [collected] = json.loads(out.read_text())["rows"]
+    assert collected["exitCode"] == 1 and collected["kind"] == ci.COLLECT
     (tmp_path / "tests" / "conftest.py").write_text(
         "def pytest_configure(config):\n    config.option.xmlpath = None\n")
     ci.task("3.12", ["tests/test_pass.py", "tests/test_online.py"], "", out, 600.0)
