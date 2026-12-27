@@ -1379,7 +1379,9 @@ def test_an_adam_moment_follows_the_axes_of_a_module_named_frozen():
         weights = layout.shardings(mesh, nn.unbox(variables))["params"]
     assert weights["frozen"]["kernel"].shard_shape(matrix.value.shape) == (8, 2)
     assert weights["kernel"].shard_shape(other.value.shape) == (4, 4)
-    assert placed.mu == placed.nu == weights
+    moments = [shard for path, shard in jax.tree_util.tree_leaves_with_path(placed)
+               if path[-1] == jax.tree_util.DictKey("kernel")]
+    assert moments == jax.tree.leaves(weights) * 2
 
 
 @pytest.mark.mesh(devices=5)
