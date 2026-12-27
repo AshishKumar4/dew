@@ -371,10 +371,13 @@ class Server:
         program each. A request with a count of passes of its own still compiles at its first step.
         Prefills on a mesh of their own compile too, and none runs. Serialize it with `step`, as `reload` is;
         over several processes every process prepares alike."""
-        self.programs.drained()
         named = [np.zeros(prompt, np.int32) if isinstance(prompt, (int, np.integer)) else prompt
                  for prompt in prompts]
-        rows = [self._prepared(prompt, 0, 0, 0) for prompt in named]
+        self._prepare_rows([self._prepared(prompt, 0, 0, 0) for prompt in named])
+
+    def _prepare_rows(self, rows: Sequence[Row]) -> None:
+        """Prepare the admissions for these prompts, including a reload's actual replay lengths."""
+        self.programs.drained()
         paged = self.rows if isinstance(self.rows, PagedRows) else None
         # Each process has read prompts of its own: where these may part from them is `_pieces`' (`reaches`).
         kept = [() if paged is None else paged.boundaries(row) for row in rows]
@@ -528,16 +531,14 @@ class Server:
         whose device checks fail prices nothing and raises, the server released, as its cache may hold what
         that step computed: `reload` opens another. No request may wait or run while it does, on any process
         the server spans, and every process prices together. Serialize it with `step`, as `prepare` is."""
-        if self.sizes.block == 1:
-            raise ValueError("a server whose rows sample a token a step drafts none to price; build it from "
-                             "a task whose sampling's strategy is Speculative")
+        width, _, _ = self.programs.price_window()
         if self._released:
             raise ValueError("a released server holds no cache to time a step over: reload its weights first")
         if not self.idle():
             raise ValueError("a server times its steps to price a draft while it serves nothing: ask it "
                              "before its first request, or once its requests have ended")
         took = []
-        for tokens in (1, self.sizes.block):
+        for tokens in (1, width):
             seconds, self._resident, self._carried, failed = self.programs.seconds(
                 self.sizes.whole._replace(tokens=tokens), self.variables, self._resident, self._carried)
             self._stopped(list(range(self.slots)))
@@ -546,7 +547,7 @@ class Server:
             failed.throw()
             took.append(seconds)
         one, whole = took
-        return max(0.0, whole - one) / ((self.sizes.block - 1) * one)
+        return max(0.0, whole - one) / ((width - 1) * one)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -733,7 +734,11 @@ class Server:
         from each page's end there, and to each where it may part from them (`Pages.parting`); each size by
         its earliest end, which tells whether a piece may run alone (`Dense.alone`). Each is cut, where
         `fitted`, to what the devices have room for now of the step that runs it, `alone` where it may."""
-        length, rows, spans = len(row.prompt), self.rows, group_spans(row.groups)
+        length, rows, spans = self.sizes.replay_extent(len(row.prompt)), self.rows, group_spans(row.groups)
+        if length > len(row.prompt) and reaches:
+            # On replay, any later page can end a prefix or keep its state. The original prompt's
+            # last full page is no longer a fixed boundary.
+            reaches, kept = length, ()
         begins = {start}
         page = None
         if isinstance(rows, PagedRows):
@@ -761,21 +766,24 @@ class Server:
             return functools.partial(piece_end, length, begin, chunk=rows.chunk, spans=spans, kept=kept,
                                      least=rows.least(shares) if self._splits else length)
 
-        def partings(begin: int, end: int, page: int) -> None:
-            """Every piece shortened where the row parts from cached pages. At each width and prefill
-            reach only the first such boundary matters: later ones read at least as far. The next piece
-            starts on a page boundary, which `begins` already covers."""
-            boundary = (begin // page + 1) * page
+        def endings(begin: int, end: int, *, page: int | None = None) -> None:
+            """A piece may end at a shared page, or anywhere among the draws folded into a
+            preempted prompt. At each width and prefill reach only its earliest end matters."""
+            stride = page or 1
+            boundary = ((begin // stride + 1) * stride if page else max(begin + 1, len(row.prompt)))
             while boundary < end:
-                part = ends(begin, (boundary,))
-                if part() != boundary:  # A group of tokens spans this boundary.
-                    boundary += page
-                    continue
                 piece = self.sizes.piece([(begin, boundary, rows.chunk or 0)])
                 if pieces.get(piece, length) > boundary:
-                    sized(begin, part)
+                    if page:
+                        part = ends(begin, (boundary,))
+                        if part() != boundary:  # A group of tokens spans this boundary.
+                            boundary += stride
+                            continue
+                        sized(begin, part)
+                    else:
+                        pieces[piece] = boundary
                 through = min(begin + piece.width, piece.slots or end)
-                boundary = (through // page + 1) * page
+                boundary = (through // stride + 1) * stride
 
         met: set[tuple[int, bool]] = set()
         for begin in begins:
@@ -785,7 +793,9 @@ class Server:
                 met.add((begin, shares))
                 end = sized(begin, ends(begin, kept, shares=shares))
                 if page is not None:
-                    partings(begin, min(end, reaches + 1), page)
+                    endings(begin, min(end, reaches + 1), page=page)
+                if end > len(row.prompt):
+                    endings(begin, end)
                 begin, shares = end, False
         return pieces
 
@@ -1039,7 +1049,7 @@ class Server:
         (served, copied), _ = self.programs.agreed("reloaded weights", placed, lambda _: None)
         with self.programs.context():
             opening = self._store_opening(served, self.progress if progress is None else progress)
-        self._seated_again()
+        replay = self._seated_again()
         self.variables = served
         if self.programs.apart is not None and copied is not None:
             self.programs.apart.variables = copied
@@ -1052,8 +1062,22 @@ class Server:
                 self._open(opening)
         else:
             self._use_store(opening)
+        if self.sizes.repeatable:
+            if self.pooled:
+                # Prepare the same programs in every process without sharing tokens or request keys.
+                def metadata() -> JSON:
+                    return [[len(row.prompt), row.passes,
+                             {name: group.tolist() for name, group in row.groups.items()}]
+                            for row in replay]
 
-    def _seated_again(self) -> None:
+                _, shapes = self.programs.agreed("serving replay", metadata, lambda local: local)
+                replay = [Row(np.broadcast_to(np.int32(0), length), 0, 0, 0, Ticket(), passes=passes,
+                              groups={name: np.asarray(group) for name, group in fields.items()})
+                          for local in shapes for length, passes, fields in local]
+            if replay:
+                self._prepare_rows(replay)
+
+    def _seated_again(self) -> list[Row]:
         """Return every running row to the queue's head, in its seating order, to prefill its prompt and its
         draws under the weights served now (`reload`): the draws of the call in flight read first, which the
         old weights made whole; the states their finished rows left for later prompts kept no more; and the
@@ -1061,8 +1085,10 @@ class Server:
         self._settle()
         self._finished = []
         self._holding.clear()
-        for slot, row in sorted(self._rows.items(), key=lambda pair: pair[1].seat, reverse=True):
+        seating = sorted(self._rows.items(), key=lambda pair: pair[1].seat, reverse=True)
+        for slot, row in seating:
             self._preempted(slot, row, self._unseated)
+        return [row for _, row in seating if row.resumed]
 
     def submit(self, prompt: Prompt, max_new_tokens: int | None = None, *,
                key: int | jax.Array, adapter: str | None = None, loop_passes: int | None = None,

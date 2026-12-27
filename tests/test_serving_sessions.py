@@ -241,3 +241,16 @@ def test_a_session_is_refused_where_no_page_outlives_its_request():
         PagedKV(session_ttl=0.0)
     with pytest.raises(ValueError):
         Server.from_task(lone, slots=1, capacity=64, cache=PagedKV(prefix_cache=False, session_ttl=60.0))
+
+
+def test_explicit_session_and_prefix_states_keep_pages_on_short_rows():
+    """A session and a hybrid's intermediate states require pages below the automatic crossover."""
+    asked = prompt(0)
+    for kind, options in (("attention", {"session_ttl": 60.0}),
+                          ("hybrid", {"prefix_states": 8, "prefix_state_every": 1})):
+        lone = greedy(kind)
+        server = Server.from_task(lone, slots=1, capacity=64,
+                                  cache=PagedKV(shared=True, page_size=4, **options))
+        turn(server, lone, asked, NAME)
+        other = [*asked[:4], *prompt(1)[4:]]
+        assert turn(server, lone, other, NAME)[0] == 4

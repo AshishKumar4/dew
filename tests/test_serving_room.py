@@ -265,6 +265,30 @@ def test_a_prepared_chunk_can_part_from_a_prefix_at_an_intermediate_page(crossov
     assert_drawn_alone(answers, lone, requests)
 
 
+def test_prepared_prompts_replayed_with_their_draws_need_no_wider_compile():
+    """Two rows fill the pool. When the second starts again it holds its 64 tokens and draws."""
+    lone = task(GREEDY, capacity=128)
+    server = Server.from_task(lone, slots=2, capacity=128, repeatable=True,
+                              cache=PagedKV(page_size=8, pages=18, prefix_cache=False))
+    requests = [("1" * 64, 32), ("2" * 64, 32)]
+    server.prepare([64])
+    with compiled_while(Server, "step") as compiled:
+        answers = served(server, requests)
+    assert server.preempted and not compiled, compiled
+    assert_drawn_alone(answers, lone, requests)
+    # Reload also returns drawing rows to the queue, including whole rows without a page pool.
+    dense = Server.from_task(lone, slots=1, capacity=128, cache=DenseKV(), repeatable=True)
+    dense.prepare([64])
+    answers = submitted(dense, requests[:1])
+    dense.step()
+    dense.step()
+    dense.reload(lone.variables)
+    with compiled_while(Server, "step") as compiled:
+        dense.run()
+    assert not compiled, compiled
+    assert_drawn_alone(answers, lone, requests[:1])
+
+
 # --- the pool's size, and what compiles behind the steps ----------------------------------------------------
 
 @pytest.fixture
@@ -405,9 +429,9 @@ def test_a_server_pages_long_rows_itself_and_a_repeatable_ones_batches_run_alike
     server.prepare({length for lengths in rounds for length in lengths})
     steps, drew, ran = [], [], server.programs.run
 
-    def watched(call, variables, resident, carried):
+    def watched(call, variables, resident, carried, **options):
         steps[-1].append((call.placement, call.size))
-        return ran(call, variables, resident, carried)
+        return ran(call, variables, resident, carried, **options)
 
     server.programs.run = watched
     with compiled_while(Server, "step") as compiled:
@@ -1515,6 +1539,28 @@ def test_a_reload_that_cannot_place_its_weights_leaves_the_server_on_those_it_ha
     assert_drawn_alone(served(server, requests[1:2], first=1), new, requests[1:2], first=1)
 
 
+def timed_depths(server, *, kept=False) -> dict[int, list]:
+    """The tokens each row drafts in every block of the steps `server` times, by the steps' width."""
+    from dew.inference.serving_kernel import joined
+    ran, depths = server.programs.run, {}
+
+    def watched(call, variables, resident, carried, **options):
+        first = np.array(joined(resident, carried).decoder.acceptance)[None] if not kept else None
+        failed, (*state, told) = ran(call, variables, resident, carried, **options)
+        _, drawn = told.read(np.asarray(told.words))
+        counts = (drawn.drawn.sum(axis=-1) if kept else
+                  np.concatenate([first, drawn.acceptance[:-1]])[..., 2])
+        depths.setdefault(call.placement.width or server.sizes.block, []).append(counts.tolist())
+        return failed, (*state, told)
+
+    server.programs.run = watched
+    server.draft_price()
+    server.programs.run = ran
+    for runs in depths.values():
+        assert all(run == runs[0] for run in runs)
+    return {width: runs[0] for width, runs in depths.items()}
+
+
 def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
     """A server prices a further drafted token at its share of a step's time: it times its steps over a full
     cache, every row drafting as many tokens as the step is wide in every block of it (row 19706), writes none
@@ -1525,6 +1571,7 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
     from jax.experimental import checkify
 
     from dew.inference.serving_kernel import joined
+    from dew.sampling.decoding import MaxNewTokens
     from dew.sampling.strategies import draft_depth
 
     plan = Speculative(block=5, price=0.3)
@@ -1547,24 +1594,6 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
         served(server, [(prompt, 2)])
     left, hits = [(prompts[1], 16)], server.prefix_hits
 
-    def timed_depths(server, *, kept=False) -> dict[int, list]:
-        """The tokens each row drafts in every block of the steps `server` times, by the steps' width."""
-        ran, depths = server.programs.run, {}
-
-        def watched(call, variables, resident, carried):
-            first = np.array(joined(resident, carried).decoder.acceptance)[None]
-            failed, (*state, told) = ran(call, variables, resident, carried)
-            _, drawn = told.read(np.asarray(told.words))
-            blocks = np.concatenate([first, drawn.acceptance[:-1]])
-            counts = drawn.drawn.sum(axis=-1) if kept else blocks[..., 2]
-            depths[call.placement.width or 3] = counts.tolist()
-            return failed, (*state, told)
-
-        server.programs.run = watched
-        server.draft_price()
-        server.programs.run = ran
-        return depths
-
     assert timed_depths(server) == {1: [[1, 1]], 3: [[3, 3]]}
     cache = joined(server._resident, server._carried).decoder.cache
     # Each row's furthest: a prediction depth's cache holds a token fewer.
@@ -1576,15 +1605,41 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
     # No candidate is worth drafting at this price. Timing still feeds every slot of both blocks,
     # even where the two-row schedule allows none. Identical logits make every offered candidate stick.
     dear = pricing(1.2, schedule=((2, 1),))
+    dear = dataclasses.replace(dear, sampling=dataclasses.replace(dear.sampling, stopping=(MaxNewTokens(2),)))
     dear = dear.bind(jax.tree.map(np.zeros_like, dear.variables))
-    costly = Server.from_task(dear, slots=2, capacity=64, decode_steps=2, repeatable=True)
+    costly = Server.from_task(dear, slots=2, capacity=64, decode_steps=22, repeatable=True)
     requests = [((1, 2, 3), 7)]
     costly.prepare([3])
-    assert_drawn_alone(served(costly, requests), dear, requests)
+    answers = served(costly, requests)
+    assert len(answers[0].tokens) == 2
+    assert_drawn_alone(answers, dear, requests)
     assert {call.placement.width for call in costly.programs.calls.values()} == {1}
     pool = costly.programs.over
     assert {held.tokens for held in pool.decodes.union(*pool.admits.values())} == {1}
-    assert timed_depths(costly, kept=True) == {1: [[1, 1], [1, 1]], 3: [[3, 3], [3, 3]]}
+    # The cache holds 21 complete blocks of three and the pending draw.
+    assert timed_depths(costly, kept=True) == {width: [[width, width]] * 21 for width in (1, 3)}
+    # Even rejecting every offer forever leaves the first candidate worth drafting at this price.
+    cheap = pricing(0.05)
+    eager = Server.from_task(cheap, slots=1, capacity=64, repeatable=True)
+    eager.prepare([3])
+    assert_drawn_alone(served(eager, requests), cheap, requests)
+    compiled = eager.programs.over
+    assert min(h.tokens for h in compiled.decodes.union(*compiled.admits.values())) >= 2
+    # With no schedule the timed and live one-token steps have the same placement, but only
+    # the live step has a stopping pytree. Both must still run after preparation.
+    short = dataclasses.replace(lone, sampling=dataclasses.replace(
+        lone.sampling, stopping=(MaxNewTokens(2),)))
+    prepared = Server.from_task(short, slots=1, capacity=64, repeatable=True)
+    prepared.prepare([3])
+    assert timed_depths(prepared) == {1: [[1]], 3: [[3]]}
+    assert_drawn_alone(served(prepared, requests), short, requests)
+    from test_speculative import longrope_predictor
+
+    model = longrope_predictor()
+    same = jax.tree.map(jnp.zeros_like, initialized(model, jnp.ones((1, 4), jnp.int32)))
+    crossing = TextGeneration(model, same, sampling=Sampling(temperature=0, strategy=Speculative(block=4)))
+    rope = Server.from_task(crossing, slots=1, capacity=16, cache=DenseKV())
+    assert timed_depths(rope, kept=True) == {1: [[1]], 4: [[4]]}
     timed, took = server.programs.seconds, {1: 1.0, server.sizes.block: 1.5}
     server.programs.seconds = lambda held, variables, resident, carried: (
         took[held.tokens], resident, carried, checkify.checkify(int)()[0])

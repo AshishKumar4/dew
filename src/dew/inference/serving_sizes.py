@@ -36,7 +36,7 @@ from dew.inference.serving_rows import (
 )
 from dew.inference.tasks import shape_bucket
 from dew.nn.protocols import WorksBySlot
-from dew.sampling.strategies import opening_acceptance
+from dew.sampling.strategies import least_draft, opening_acceptance
 
 LEAST_PIECE = 64
 """The narrowest width an admission's pieces are padded to, the least of `shape_bucket`'s a server takes."""
@@ -407,7 +407,7 @@ class StepSizes:
     def _widths(self, rows: int, least: int, iterations: int) -> list[int]:
         """Block widths a step of `rows` slots per group and at least `least` seated requests can run.
         Empty slots may be anywhere. A price can narrow a scheduled block to a power of two, starting at
-        the width of one token plus one more for each later iteration (`needed`)."""
+        the least profitable draft plus one more for each later iteration (`needed`)."""
         plan = self.rows.placement.plan
         if plan is None or self.whole.tokens == 1 or not iterations:
             return [self.whole.tokens]
@@ -415,7 +415,8 @@ class StepSizes:
         widths = {plan.scheduled(least), *(block for count, block in plan.schedule if least < count <= most)}
         if self.opening is not None:
             limit = max(widths)
-            widths.update(width for width in padded_counts(limit, limit) if width >= iterations)
+            minimum = least_draft(plan) + iterations - 1
+            widths.update(width for width in padded_counts(limit, limit) if width >= minimum)
         return sorted(widths)
 
     def _least(self, needed: Held, compiled: Iterable[Iterable[Sequence[int]]]) -> Held:
@@ -516,6 +517,14 @@ class StepSizes:
         the prompts prefill beside the rows."""
         return 0 if not self.apart else min(shape_bucket(end, LEAST_PIECE), self.capacity)
 
+    def replay_extent(self, prompt: int) -> int:
+        """How far a prompt can grow when replayed with its draws. Only a pool that cannot hold
+        all rows at capacity can preempt one, and a row must fit its group's pages on its own."""
+        rows = self.rows
+        if isinstance(rows, PagedRows) and self.group > 1 and rows.count < self.group * rows.width:
+            return min(self.capacity, rows.count * rows.pages[0].size)
+        return prompt
+
     def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, int]]]
                  ) -> dict[AdmittedSize, Iterable[Held]]:
         """The admissions `Server.prepare` covers. A repeatable step can start at its earliest piece's
@@ -528,12 +537,14 @@ class StepSizes:
         earliest: dict[AdmittedSize, int] = {}
         for row, held in rows:
             fields, owns = {tuple(sorted(row.groups)), every}, {row.passes is not None, any_counted}
+            splits = self.rows.chunk is not None or (isinstance(self.rows, PagedRows) and self.rows.stateful)
+            last = self.replay_extent(len(row.prompt)) if splits else len(row.prompt)
             # A piece beside a row's that goes on goes on with it, on a mesh of their own over as many slots.
             beside = ((piece._replace(slots=self.apart_slots(max(piece.slots, slots)), continues=True), end)
                       for piece, end in held.items() for slots in continuing)
             for (piece, end), count, carried, own in itertools.product(
                     itertools.chain(held.items(), beside), counts, fields, owns):
-                for lone in {False, self.iterates and end < len(row.prompt)}:
+                for lone in {False, self.iterates and end < last}:
                     size = AdmittedSize(count, piece, carried, own, lone)
                     earliest[size] = min(earliest.get(size, end), end)
         # Only the steps that fit need their widths and reaches. Programs.admitting_calls adds the

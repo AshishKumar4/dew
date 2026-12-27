@@ -114,6 +114,7 @@ from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling import decoding
 from dew.sampling.decoding import Finishing, LogitsTransform
 from dew.sampling.guided import Grammar
+from dew.sampling.text import rebuild_position
 from dew.telemetry.compiles import making
 from dew.telemetry.records import traceback_text
 from dew.telemetry.room import stated
@@ -395,20 +396,24 @@ class Programs:
         self.movers = {name: Fetched(program)
                        for name, program in self._mover_programs(self.over.formats).items()}
 
-    def _arguments(self, call: Call, held: tuple[Variables, Slots, Slots] | None = None) -> tuple:
+    def _arguments(self, call: Call, held: tuple[Variables, Slots, Slots] | None = None, *,
+                   timed: int | None = None) -> tuple:
         """What the step of `call` takes: the weights and the state as `held`, or as shapes."""
         weights, *state = held or (self.over.weights, *self.over.state)
-        return (self.over.model, weights, self.pad_id, call.placement, self.sizes.iterations(call.size),
-                *state, self._seating(call), self.transforms, self.stopping, self.grammar, self.progress,
-                self.head)
+        steps = self.sizes.iterations(call.size) if timed is None else timed
+        stopping = self.stopping if timed is None else Finishing.of(())
+        return (self.over.model, weights, self.pad_id, call.placement, steps, *state, self._seating(call),
+                self.transforms, stopping, self.grammar, self.progress, self.head)
 
-    def run(self, call: Call, variables: Variables, resident: Slots, carried: Slots) -> tuple:
+    def run(self, call: Call, variables: Variables, resident: Slots, carried: Slots, *,
+            timed: int | None = None) -> tuple:
         """Run `call`'s step over the weights and the state, its kind remembered (`calls`)."""
         placement, admission, size = call
         if (placement, size) not in self.calls:
             self.calls[placement, size] = call._replace(admission=shapes_of(admission))
-        return self.over.taken(placement, admission)(
-            *self._arguments(call, (variables, resident, carried)))
+        # The layout-choosing executable was compiled for the requests' own criteria.
+        step = self.over.taken(placement, admission) if timed is None else self.over.decoding
+        return step(*self._arguments(call, (variables, resident, carried), timed=timed))
 
     def next_call(self, said: Sequence[Mapping], sized: AdmittedSize, admission: Admission | None,
                   resident: Slots, carried: Slots) -> Call:
@@ -887,6 +892,21 @@ class Programs:
             return None
         return agreed_fits(sizes, [fits for _, fits in every])
 
+    def price_window(self) -> tuple[int, int, int]:
+        """Width, iterations and initial cursor for timing complete blocks. Leave room for the
+        pending draw and stay on one side of a cache rebuild, preferring the fuller cache."""
+        capacity = self.sizes.capacity
+        switch = rebuild_position(self.over.model)
+        spans = [(0, capacity)] if switch is None else [(0, min(switch, capacity)), (switch + 1, capacity)]
+        room = min(capacity - 1, max(end - start for start, end in spans))
+        width = min(self.sizes.block, room)
+        if width < 2:
+            raise ValueError("pricing requires a speculative block with room to verify a candidate "
+                             "and draw the token after it without a cache rebuild")
+        steps = min(self.sizes.decode_steps, room // width)
+        start = max(end - steps * width for low, end in spans if end - low >= steps * width)
+        return width, steps, start
+
     def seconds(self, held: Held, variables: Variables, resident: Slots, carried: Slots
                 ) -> tuple[float, Slots, Slots, checkify.Error]:
         """The seconds the decoding step that reads and runs `held` takes with every row drawing over a full
@@ -897,11 +917,12 @@ class Programs:
         call = self.decoding_call(held)
         # The two timings set the draft width themselves. A live row-count schedule would clip
         # the wide verify's mask even on a free plan, pricing tokens the model never fed.
-        if (plan := call.placement.plan) is not None and plan.schedule:
+        width, iterations, slots = self.price_window()
+        if (plan := call.placement.plan) is not None and (plan.schedule or plan.block != width):
             call = call._replace(placement=dataclasses.replace(
-                call.placement, plan=dataclasses.replace(plan, schedule=())))
+                call.placement, plan=dataclasses.replace(plan, block=width, schedule=())))
         filled = filling_program(
-            self.over.formats, self.sizes.capacity - self.sizes.decode_steps * self.sizes.block, self.groups,
+            self.over.formats, slots, self.groups,
             self.rows.count if isinstance(self.rows, PagedRows) else 0, held.tokens)
 
         def timed() -> tuple[float, Slots, Slots, checkify.Error]:
@@ -910,7 +931,7 @@ class Programs:
                 for _ in range(6):
                     state, rows = jax.block_until_ready(filled(state, rows))
                     began = time.perf_counter()
-                    error, (state, rows, _) = self.run(call, variables, state, rows)
+                    error, (state, rows, _) = self.run(call, variables, state, rows, timed=iterations)
                     jax.block_until_ready((state, rows))
                     took.append(time.perf_counter() - began)
                     error = jax.tree.map(held_here, error)

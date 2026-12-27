@@ -1804,6 +1804,7 @@ def _filled(resident: Slots, carried: Slots, *, slots: int, groups: int, pages: 
     decoder = dataclasses.replace(
         decoder, cache=jax.tree_util.tree_map_with_path(filled, decoder.cache),
         positions=None if decoder.positions is None else jnp.full_like(decoder.positions, slots),
+        lengths=None if decoder.lengths is None else jnp.full_like(decoder.lengths, slots),
         pending=None if decoder.pending is None else jnp.zeros_like(decoder.pending),
         acceptance=None if decoder.acceptance is None else jnp.broadcast_to(
             jnp.asarray([0, HELD, tokens], decoder.acceptance.dtype),
@@ -2015,9 +2016,10 @@ class Dispatched:
     servers (`pooled=True`) settle every admission/count bucket's picks across the pool in lockstep. An
     executable compiles at its first call, or before it (`prepared`)."""
 
-    STEP: ClassVar[tuple[int, ...]] = (3, 7, 12)
+    STEP: ClassVar[tuple[int, ...]] = (3, 4, 7, 9, 12)
     """What varies of a step (`_stepped`): its placement (a decoding step's reach, `Dense.reach`; a count of
-    passes a row runs), its admission, and its head (`Sampling.head`)."""
+    passes a row runs), its iterations and stopping rules (a timing runs complete blocks without
+    request stops), its admission and its head (`Sampling.head`)."""
     APART: ClassVar[tuple[int, ...]] = (3, 4, 5)
     """What varies of a prefill on a mesh of its own (`_prefilled_apart`): its placement, which says whether
     its rows are lent any state, the slots it runs over, and its admission."""
