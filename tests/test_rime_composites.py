@@ -2035,10 +2035,13 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
             lambda a, g, u, d: jnp.sum(mx_chain_fn(a, g, u, d).astype(jnp.float32)),
             argnums=(0, 1, 2, 3),
         )).lower(x, w, w, w)
-        closed_lowered = jax.jit(
+        traced_blocks_lowered = jax.jit(
+            lambda a, b, bl: projections.nvfp4_projection(a, b, bl, out_dtype=jnp.bfloat16)
+        ).lower(x, w, blocks)
+        closed_traced = jax.jit(
             lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
-        ).lower(x, w)
-    assert kernel_calls(closed_lowered)
+        ).trace(x, w)
+    assert closed_traced is not None and kernel_calls(traced_blocks_lowered)
     mx_rime = {call.name.split("__")[0] for call in kernel_calls(mx_lowered) if call.kind == "rime"}
     nv_calls = [call for call in kernel_calls(nv_lowered)
                 if call.kind == "rime" and call.name.split("__")[0] == "gemm"]
