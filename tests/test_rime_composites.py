@@ -976,10 +976,13 @@ def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups
 @COMPILES_ON_CPU
 def test_a_named_fused_epilogue_runs_inside_rimes_gemm():
     """A product whose epilogue the call names fused (`gemm_epilogue="fused"`, the stage its launch must run)
-    on Rime's GEMMs named too: Rime's GEMM runs the epilogue in its launch, the stage credited to the plan
-    that admits it (a B300 compile-only), never refused for a launch that runs it (row 19866)."""
+    on Rime's GEMMs named too: Rime's GEMM runs the epilogue in its launch, carrying its typed epilogue
+    program inside the composite with no trailing multiply outside, and computes the doubled product."""
+    from jax.extend.mlir import ir
+
     from dew.nn.kernels import gemm, generation
     from dew.nn.kernels.hooks import Hook
+    from dew.nn.kernels.lowered import operations, reached_operations, rime_launch
 
     def project(x, w):
         return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
@@ -990,6 +993,25 @@ def test_a_named_fused_epilogue_runs_inside_rimes_gemm():
           generation.chosen(grouped_matmul="rime", gemm_epilogue="fused")):
         lowered = jax.jit(project).lower(*specs)
     assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["gemm"]
+
+    def epilogue_attr(operation):
+        if rime_launch(operation) != "rime.gemm":
+            return None
+        stated = ir.DictAttr(operation.attributes["composite_attributes"])
+        attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
+        return str(attrs["hook"]) if "hook" in attrs else ""
+
+    programs = reached_operations(lowered, epilogue_attr)
+    assert len(programs) == 1 and programs[0], programs
+    assert "stablehlo.multiply" not in operations(lowered)
+
+    rng = np.random.default_rng(19866)
+    x = jnp.asarray(rng.standard_normal((32, 64)) / 4, jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((48, 64)) / 4, jnp.bfloat16)
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime", gemm_epilogue="fused"):
+        got = np.asarray(jax.jit(project)(x, w), np.float64)
+    want = (np.asarray(x, np.float64) @ np.asarray(w, np.float64).T) * 2.0
+    assert_rows_near(got, want, "named fused epilogue doubled product", scaled=2e-2)
 
 
 @COMPILES_ON_CPU
@@ -1796,53 +1818,81 @@ def _assert_vmapped_hooks_and_forms(rng):
     sq_ep = ColumnLocal(StatedEpilogue(
         lambda g, u: ((jax.nn.silu(g) * u).astype(jnp.bfloat16), jnp.square(jax.nn.silu(g) * u)),
         (), out_forms=(None, fused_gemm.SUMMED)), rows_local=True)
-    p_x = jnp.asarray(rng.standard_normal((4, 64, 64)) / 8, jnp.bfloat16)
-    p_w1 = jnp.asarray(rng.standard_normal((64, 128)) / 8, jnp.bfloat16)
-    p_w2 = jnp.asarray(rng.standard_normal((64, 128)) / 8, jnp.bfloat16)
+    p_x = jnp.asarray(rng.standard_normal((4, 64, 64)) / 4, jnp.bfloat16)
+    p_w1 = jnp.asarray(rng.standard_normal((64, 128)) / 4, jnp.bfloat16)
+    p_w2 = jnp.asarray(rng.standard_normal((64, 128)) / 4, jnp.bfloat16)
     with generation.assumed("sm103"):
         sq_out, sq_part = jax.vmap(lambda a: gemm.gemm(
             a, p_w1, paired=p_w2, epilogue=Hook(sq_ep, ()),
             out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16, jnp.float32)))(p_x)
     assert sq_out.shape == (4, 64, 128) and sq_part.shape == (4, 4, 64)
-    assert_rows_near(np.asarray(sq_part.sum(axis=1), np.float64),
-                     np.asarray(jnp.square(sq_out.astype(jnp.float32)).sum(axis=-1), np.float64),
-                     "vmapped paired summed", scaled=2e-2)
+    g_ref = np.einsum("bmk,kn->bmn", np.asarray(p_x, np.float64), np.asarray(p_w1, np.float64))
+    u_ref = np.einsum("bmk,kn->bmn", np.asarray(p_x, np.float64), np.asarray(p_w2, np.float64))
+    act_ref = (g_ref / (1.0 + np.exp(-g_ref))) * u_ref
+    assert_rows_near(np.asarray(sq_out, np.float64).reshape(-1, 128),
+                     act_ref.reshape(-1, 128), "vmapped paired activation", scaled=2e-2)
+    block = fused_gemm.SUMMED.divisor
+    part_ref = np.square(act_ref).reshape(4, 64, 128 // block, block).sum(axis=-1).transpose(0, 2, 1)
+    assert_rows_near(np.asarray(sq_part, np.float64).reshape(-1, 64),
+                     part_ref.reshape(-1, 64), "vmapped paired summed per block", scaled=2e-2)
 
 
 def _assert_exact_tgmm_and_group_tiles(rng):
-    """Exact TGMM beside cotangents, mixed out_dtypes identity pair, tuple forms, and group_tiles."""
-    from dew.nn.kernels import formats, fused_gemm, gemm, generation, grouped_matmul
-    from dew.nn.kernels._gemm.hooks import ColumnLocal
+    """Exact TGMM beside cotangents, mixed out_dtypes paired product, tuple forms, and group_tiles."""
+    from dew.nn.kernels import formats, fused_gemm, gemm, generation
+    from dew.nn.kernels._gemm.hooks import ColumnLocal, StatedEpilogue
     from dew.nn.kernels.hooks import Hook, Side
-    from dew.nn.kernels.product import declared
 
+    x = jnp.asarray(rng.standard_normal((32, 64)) / 4, jnp.bfloat16)
+    w0 = jnp.asarray(rng.standard_normal((64, 128)) / 4, jnp.bfloat16)
+    w1 = jnp.asarray(rng.standard_normal((64, 128)) / 4, jnp.bfloat16)
+    cot0 = jnp.asarray(rng.standard_normal((32, 128)) / 4, jnp.float32)
+    cot1 = jnp.asarray(rng.standard_normal((32, 128)) / 4, jnp.float32)
+    cot_s = jnp.asarray(rng.standard_normal((4, 32)) / 4, jnp.float32)
     with generation.assumed("sm103"):
-        tg_call = grouped_matmul.tgmm_call(
-            jax.ShapeDtypeStruct((64, 64), jnp.bfloat16), jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),
-            jax.ShapeDtypeStruct((1,), jnp.int32), out_dtype=jnp.float32, interpret=False, promoted=True,
-            dense=True, beside=(jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),))
-        tg_case = grouped_matmul.grouped_case(
-            *tg_call, product=declared(jnp.bfloat16, jax.lax.Precision.HIGHEST, outputs=(jnp.float32,)),
-            whole=True)
-        assert not grouped_matmul._two_part(tg_case)
-        assert grouped_matmul._rime_unfit(tg_case) is not None
+        def _mixed_pair(a, m0, m1):
+            y0, y1 = gemm.gemm(a, m0, paired=m1, out_dtype=jnp.bfloat16,
+                               out_dtypes=(jnp.bfloat16, jnp.float32),
+                               precision=jax.lax.Precision.HIGHEST)
+            return jnp.sum(y0.astype(jnp.float32) * cot0 + y1 * cot1), (y0, y1)
 
-        id_hooks = grouped_matmul.Hooks(out_dtypes=("bfloat16", "float32"))
-        id_call = grouped_matmul.gmm_call(
-            jax.ShapeDtypeStruct((64, 64), jnp.bfloat16), jax.ShapeDtypeStruct((1, 64, 64), jnp.bfloat16),
-            jax.ShapeDtypeStruct((1,), jnp.int32),
-            paired=jax.ShapeDtypeStruct((1, 64, 64), jnp.bfloat16),
-            out_dtype=jnp.bfloat16, trans_rhs=False, hooks=id_hooks, interpret=False, dense=True)
-        id_case = grouped_matmul.grouped_case(
-            *id_call, product=declared(jnp.bfloat16, jax.lax.Precision.DEFAULT), whole=True)
-        id_prog = grouped_matmul._rime_epilogue(id_case)
-        assert id_prog is not None and "f32" in id_prog.text
+        def _mixed_ref(a, m0, m1):
+            y0 = (a.astype(jnp.float32) @ m0.astype(jnp.float32)).astype(jnp.bfloat16)
+            y1 = a.astype(jnp.float32) @ m1.astype(jnp.float32)
+            return jnp.sum(y0.astype(jnp.float32) * cot0 + y1 * cot1), (y0, y1)
 
-        tup_ep = ColumnLocal(lambda acc: (acc.astype(jnp.bfloat16), jnp.square(acc)), rows_local=True)
-        tup_hooks = grouped_matmul.Hooks(
-            epilogue=tup_ep, out_dtypes=("bfloat16", "float32"),
-            out_forms=(None, tuple(fused_gemm.SUMMED)))
-        assert grouped_matmul.epilogue_program(tup_hooks, (), jnp.bfloat16, (64, 128)) is not None
+        (_, (my0, my1)), (mdx, mdw0, mdw1) = jax.jit(
+            jax.value_and_grad(_mixed_pair, argnums=(0, 1, 2), has_aux=True))(x, w0, w1)
+        (_, (ry0, ry1)), (rdx, rdw0, rdw1) = jax.jit(
+            jax.value_and_grad(_mixed_ref, argnums=(0, 1, 2), has_aux=True))(x, w0, w1)
+        assert my0.dtype == jnp.bfloat16 and my1.dtype == jnp.float32
+        for tag, got, want in (("y0", my0, ry0), ("y1", my1, ry1), ("dx", mdx, rdx),
+                               ("dw0", mdw0, rdw0), ("dw1", mdw1, rdw1)):
+            assert_rows_near(np.asarray(got, np.float64), np.asarray(want, np.float64),
+                             f"mixed paired exact {tag}", scaled=2e-2)
+
+        tup_ep = ColumnLocal(StatedEpilogue(
+            lambda acc: (acc.astype(jnp.bfloat16), jnp.square(acc)),
+            (), out_forms=(None, tuple(fused_gemm.SUMMED))), rows_local=True)
+
+        def _tup_loss(a, m):
+            y, s = gemm.gemm(a, m, epilogue=Hook(tup_ep, ()), out_dtype=jnp.bfloat16,
+                             out_dtypes=(jnp.bfloat16, jnp.float32))
+            return jnp.sum(y.astype(jnp.float32) * cot0) + jnp.sum(s * cot_s), (y, s)
+
+        def _tup_ref(a, m):
+            acc = a.astype(jnp.float32) @ m.astype(jnp.float32)
+            y = acc.astype(jnp.bfloat16)
+            s = jnp.square(acc).reshape(32, 4, 32).sum(axis=-1).T
+            return jnp.sum(y.astype(jnp.float32) * cot0) + jnp.sum(s * cot_s), (y, s)
+
+        (_, (ty, ts)), (tdx, tdw) = jax.jit(
+            jax.value_and_grad(_tup_loss, argnums=(0, 1), has_aux=True))(x, w0)
+        (_, (rty, rts)), (rtdx, rtdw) = jax.jit(
+            jax.value_and_grad(_tup_ref, argnums=(0, 1), has_aux=True))(x, w0)
+        for tag, got, want in (("y", ty, rty), ("s", ts, rts), ("dx", tdx, rtdx), ("dw", tdw, rtdw)):
+            assert_rows_near(np.asarray(got, np.float64), np.asarray(want, np.float64),
+                             f"tuple form {tag}", scaled=2e-2)
 
         raw_a = jnp.asarray(rng.standard_normal((256, 128)), jnp.float32)
         raw_b = jnp.asarray(rng.standard_normal((256, 128)), jnp.float32)
@@ -1914,7 +1964,7 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
     tensor scales natively in fast mode, with zero device-to-host transfer under `transfer_guard`), partial
     blocks on rank-2 weights keep exact zero tail outputs/gradients, blockwise FP8 passes 128-column tiled
     step scales without repetition, and Rime decompositions match forced XLA on nonuniform scales."""
-    from dew.nn.kernels import generation, projections
+    from dew.nn.kernels import formats, generation, projections
     from dew.nn.numerics import LowPrecision, Numerics, projection_role
 
     rng = np.random.default_rng(20391)
@@ -1958,7 +2008,30 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
         closed_traced = jax.jit(
             lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
         ).trace(x, w)
-    assert closed_traced is not None and kernel_calls(traced_blocks_lowered)
+    assert closed_traced is not None
+    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+        closed_blocks_lowered = jax.jit(
+            lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
+        ).lower(x, w)
+    traced_prod = {call.name.split("__")[0]
+                   for call in kernel_calls(traced_blocks_lowered) if call.kind == "rime"}
+    closed_prod = {call.name.split("__")[0]
+                   for call in kernel_calls(closed_blocks_lowered) if call.kind == "rime"}
+    assert traced_prod & {"gemm", "grouped_gmm"}, traced_prod
+    assert closed_prod & {"gemm", "grouped_gmm"}, closed_prod
+    with generation.assumed("sm103"), generation.chosen(nvfp4_block="rime"):
+        y_arg = jax.jit(
+            lambda a, b, bl: projections.nvfp4_projection(a, b, bl, out_dtype=jnp.bfloat16)
+        )(x, w, blocks)
+        y_closed = jax.jit(
+            lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
+        )(x, w)
+    np.testing.assert_array_equal(np.asarray(y_closed), np.asarray(y_arg))
+    q_x = formats.NvFp4Block.quantized(x)
+    q_w = formats.NvFp4Block.quantized(w.T)
+    ref_nv = (q_x.decoded(jnp.float32) * q_x.scale) @ (q_w.decoded(jnp.float32) * q_w.scale).T
+    assert_rows_near(np.asarray(y_arg, np.float64), np.asarray(ref_nv, np.float64),
+                     "nvfp4 closed vs argument group blocks", scaled=2e-2)
     mx_rime = {call.name.split("__")[0] for call in kernel_calls(mx_lowered) if call.kind == "rime"}
     nv_calls = [call for call in kernel_calls(nv_lowered)
                 if call.kind == "rime" and call.name.split("__")[0] == "gemm"]
