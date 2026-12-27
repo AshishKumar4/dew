@@ -354,11 +354,33 @@ def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
                      swiglu_limit=limit, use_bias=bias, dtype=jnp.bfloat16)
     x = jax.ShapeDtypeStruct((2, 64, FEATURES), jnp.bfloat16)
     params = jax.eval_shape(layer.init, jax.random.key(0), x)
-    with (generation.assumed(generation_name),
-          jax.default_device(generation.compile_only_gpus(generation_name)[0]),
-          generation.chosen(gated_mlp="fused"),
-          generation.routes() as routes):
-        lowered = jax.jit(layer.apply).lower(params, x)
+    device = generation.compile_only_gpus(generation_name)[0]
+    with (generation.assumed(generation_name), jax.default_device(device),
+          generation.chosen(gated_mlp="fused"), generation.routes() as routes):
+        operands = params
+        if bias:
+            from flax import linen as nn
+
+            from dew.distributed.placement import Layout, placed_shapes
+            from dew.nn.protocols import COPIES
+
+            mesh = jax.sharding.Mesh(np.array([device]), ("data",))
+            layout = Layout(host_parameters=("params/gate_proj/kernel", "params/up_proj/bias",
+                                             "params/down_proj/bias"))
+            variables = nn.unbox(params)
+            copy = jax.ShapeDtypeStruct((FEATURES, HIDDEN), jnp.bfloat16)
+            variables = {**variables, COPIES: {"up_proj": {"kernel": copy}}}
+            operands = placed_shapes(variables, layout.offloaded(mesh, variables))
+        lowered = jax.jit(layer.apply).lower(operands, x)
+        if bias:
+            # The pinned leaves cross once. The resident up matrix still uses
+            # its bf16 copy, so its fp32 master is absent from the executable.
+            stats = lowered.compile().memory_analysis()
+            host_bytes = (FEATURES * HIDDEN + HIDDEN + FEATURES) * jnp.dtype(jnp.float32).itemsize
+            assert stats is not None and stats.host_argument_size_in_bytes == host_bytes, stats
+            device_bytes = sum(v.size * v.dtype.itemsize for v in jax.tree.leaves((operands, x))
+                               if v.sharding is None or v.sharding.memory_kind == "device")
+            assert stats.argument_size_in_bytes == device_bytes - FEATURES * HIDDEN * 4, stats
     assert ("gated_mlp", "fused") in {(route.choice.value, route.kernel) for route in routes}
     paired_calls = [call for call in kernel_calls(lowered)
                     if call.kind == "rime" and call.name.split("__")[0] == "gemm"
