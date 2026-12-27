@@ -208,6 +208,8 @@ class _InFlight(NamedTuple):
     ran: list[tuple[int, Row, int]]
     step: Step
     launched: float
+    start: int
+    """Iterations dispatched before the call. A row can finish at any iteration within it."""
 
 
 class Server:
@@ -476,7 +478,7 @@ class Server:
         lane = self.sizes.lane
         assert lane is not None, "prompts laid in lanes"
         lost = self.programs.padding.lost_in_lanes(ends, drawing, shape_bucket(longest, lane),
-                                                   self.sizes.iterations(None), groups=self.groups)
+                                                   self.sizes.iterations(None))
         counts = padded_counts(max(group[-1] for group in ends))
         fewest = min(counts, key=lambda count: lost(count, lane))
         return [count for count in counts if count <= fewest], lost
@@ -505,8 +507,7 @@ class Server:
         # Until steps have been timed an iteration is taken to last as long as the longest prompt's tokens,
         # however far a step cuts them.
         lost = self.programs.padding.lost_in_rows(
-            left, drawing, shape_bucket(max(map(max, left)), LEAST_PIECE), self.sizes.iterations(None),
-            groups=self.groups)
+            left, drawing, shape_bucket(max(map(max, left)), LEAST_PIECE), self.sizes.iterations(None))
         doublings = ((width - 1) // LEAST_PIECE).bit_length() if cuts else 0
         widths = [width, *(LEAST_PIECE << power for power in reversed(range(doublings)))]
         least, rows = min(itertools.product(widths, counts), key=lambda size: lost(size[1], size[0]))
@@ -693,7 +694,7 @@ class Server:
         that entry, so the capture comes first."""
         self._holding: set[int] = set()
         """The slots of finished rows whose state `_finished` keeps, seated again once it has."""
-        self._served: list[tuple[int, int]] = []
+        self._served: list[tuple[int, int, int, int]] = []
         """What the ledger of the steps' costs is still to hear of rows that ended (`Padding.served`)."""
         self._retiring: set[int] = set()
         """The slots of rows withdrawn while they ran (`_retired`), seated again once the draws a call in
@@ -1401,7 +1402,7 @@ class Server:
                 call, self.variables, self._resident, self._carried)
             # On its way home as it is made, so the step that reads it waits for no copy.
             told.words.copy_to_host_async()
-            made = _InFlight(error, told, ran, self.programs.step_of(call), launched)
+            made = _InFlight(error, told, ran, self.programs.step_of(call), launched, self.steps)
             self._capture(captures)
             self._captures = []
         if timed is not None:
@@ -1606,7 +1607,9 @@ class Server:
             self._rows[slot] = row
             if row.restore is not None:
                 self._restores.append((slot, row.restore))
-        moves = self._compacted()
+        occupied = {0: len(self._rows)} if self.groups == 1 else Counter(slot // size for slot in self._rows)
+        fullest = max(occupied.values(), default=0)
+        moves = self._compacted(fullest)
         pending: list[list[tuple[int, Row]]] = [[] for _ in range(self.groups)]
         # Each group's next pieces, oldest first, and the slots they and the drawing rows reach.
         pieces: dict[int, list[NextPiece]] = {}
@@ -1637,7 +1640,8 @@ class Server:
                          # Before what is refused: with none behind, that holds what the last one was.
                          "calls_behind": self.programs.compiles_behind, "refuses": self.programs.refuses(),
                          "took": 0.0 if (last := self.programs.padding.last) is None else last[1],
-                         "moves": moves, "rows": self._highest(), "packed": self._fullest(),
+                         "moves": moves, "rows": self._highest(), "packed": fullest,
+                         "occupied": list(occupied.items()) if pieces else [],
                          "reach": reach}
 
     def _prefilling(self) -> list[tuple[int, Row]]:
@@ -1649,14 +1653,7 @@ class Server:
         (`StepSizes.run`)."""
         return max((slot % self.sizes.group + 1 for slot in self._rows), default=0)
 
-    def _fullest(self) -> int:
-        """The most rows a group of this process's holds, whose highest takes that many slots once moved down
-        (`_compacted`)."""
-        if self.groups == 1:
-            return len(self._rows)
-        return max(Counter(slot // self.sizes.group for slot in self._rows).values(), default=0)
-
-    def _compacted(self) -> list[list[int]]:
+    def _compacted(self, fullest: int) -> list[list[int]]:
         """Move rows down to their groups' lowest free slots where the steps then run fewer (`StepSizes.run`),
         and say which, `[from, to]` each, for every process to move on its devices (`serving_kernel._moved`),
         once a step that runs fewer than they take is compiled (`Programs.narrowest`), and the move with it.
@@ -1664,7 +1661,7 @@ class Server:
         their count halves moves no more rows than ended since. A slot a call in flight or a capture still
         reads (`_retiring`, `_holding`) takes none."""
         size = self.sizes.group
-        fits = self.sizes.run(self._fullest())
+        fits = self.sizes.run(fullest)
         if max(fits, self.programs.narrowest) >= self.sizes.run(self._highest()):
             return []
         taken = {*self._rows, *self._retiring, *self._holding}
@@ -1716,7 +1713,10 @@ class Server:
         waiting = {group: [NextPiece(*piece) for piece in rows] for held in said
                    for group, rows in held["pieces"]}
         counted, drawing = any(held["counted"] for held in said), sum(held["drawing"] for held in said)
-        self.programs.padding.served.extend(tuple(each) for held in said for each in held["served"])
+        settled = self.steps if self._pending is None else self._pending.start
+        self.programs.padding.completed(
+            settled, self.sizes.group, (each for held in said for each in held["served"]),
+            {group: count for held in said for group, count in held["occupied"] if group in waiting})
         self._served.clear()
 
         def taken(groups: Iterable[int], rows: int | None = None) -> list[NextPiece]:
@@ -2084,7 +2084,7 @@ class Server:
         over them (row 19309: held grew by every call's whole block)."""
         if self._pending is None:
             return
-        error, told, ran, step, launched = self._pending
+        error, told, ran, step, launched, start = self._pending
         waited = not (isinstance(told.words, Settled) and told.words.is_ready())
         failed, draws = told.read(held_here(told.words))
         self._pending, now = None, time.perf_counter()
@@ -2117,7 +2117,7 @@ class Server:
                 if not all(took):
                     given = [list(itertools.compress(part, took)) for part in given]
                 if not row.tokens:
-                    row.began = self.steps
+                    row.began = start + step
                 row.tokens += given[0]
                 row.behavior += given[1]
                 row.raw += given[2]
@@ -2129,7 +2129,7 @@ class Server:
                 drew[slot] = row
                 if stopped[place] or len(row.tokens) >= row.budget:
                     del self._rows[slot]
-                    self._served.append((row.read, self.steps - row.began + 1))
+                    self._served.append((row.group, row.read, start + step - row.began + 1, start + step + 1))
                     self._kept_history(slot, row)
                     self.rows.release(row)
                     del drew[slot]

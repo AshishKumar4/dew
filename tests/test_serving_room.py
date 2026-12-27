@@ -763,7 +763,7 @@ def lost_by(steps: Iterable[tuple[float, int]], drawing: float, beside: int) -> 
 
 def doubled(count: int) -> int:
     """The least power of two that holds `count`."""
-    return next(1 << power for power in range(20) if 1 << power >= count)
+    return 1 << (max(1, count) - 1).bit_length()
 
 
 def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_least():
@@ -789,8 +789,7 @@ def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_lea
         return AdmittedSize(lanes, Piece(lane)), whole
 
     def told(ledger: Padding, groups: list[list[int]], rows: int) -> Callable[[int], float]:
-        lost = ledger.lost_in_lanes([list(itertools.accumulate(prompts)) for prompts in groups], rows, 256, 1,
-                                    groups=len(groups))
+        lost = ledger.lost_in_lanes([list(itertools.accumulate(prompts)) for prompts in groups], rows, 256, 1)
         return lambda lanes: lost(lanes, lane)
 
     def played(groups: list[list[int]], lanes: int) -> Iterator[tuple[float, int]]:
@@ -830,8 +829,42 @@ def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_lea
     # Rows that end are followed: prompts of 32 lanes, one an iteration to every 160 its row draws, fill two
     # lanes a step no slower than those are read, so as many go as keep every row drawing.
     assert min((32, 16, 8, 4, 2, 1), key=told(timed, [[32]], 63)) == 2
-    timed.served.extend([(32 * lane, 160)] * 8)
+    timed.completed(160, 64, [(0, 32 * lane, 160, 160)] * 8, {0: 64})
     assert min((32, 16, 8, 4, 2, 1), key=told(timed, [[32]], 63)) > 63 * 32 / 160
+
+    # A call draws eight times but the short request stops on its first iteration. Another
+    # such call can already be in flight when the host sees the finish.
+    server = Server.from_task(task(GREEDY, capacity=128), slots=8, capacity=128, decode_steps=8)
+    tickets = submitted(server, [("1234", 48)] * 7 + [("5678", 2)])
+    while not tickets[-1].done():
+        server.step()
+    server.step()
+    assert [(read, drew) for read, drew, _ in server.programs.padding.served[0]] == [(64, 2)]
+    server.run()
+
+
+def test_a_group_that_cannot_keep_up_uses_its_own_refill_rate():
+    """Eight requests in four iterations fill four lanes a group if shared evenly. When only one
+    group receives them, four lanes leave its queue growing even though the other group has room."""
+    lane, whole = serving_sizes.LEAST_PIECE, Held(1024, 1, 64)
+    small, large = (AdmittedSize(count, Piece(lane)) for count in (4, 64))
+    for sources, expected in (((0, 1), small), ((0, 0), large)):
+        ledger = Padding(took={(None, whole): 9.0, (small, whole): 20.0, (large, whole): 108.0})
+        ledger.completed(4, 64, [(group, 4 * lane, 1, at) for at in range(1, 5) for group in sources],
+                         {0: 64, 1: 64})
+        lost = ledger.lost_in_lanes([list(range(4, 33, 4))], 120, 4 * lane, 1)
+        waiting = Waiting(lane, lane, Piece(lane), ending=True, lost=lost)
+        assert stand_in(AdmittedSize(32, Piece(lane)), waiting, (small, large)) == expected
+
+    # Equal total tokens and request rate. A padded row cannot reuse the end of a short
+    # prompt's piece for the next long one, so only the uniform stream fits one row a step.
+    small, large = (AdmittedSize(count, Piece(256)) for count in (1, 16))
+    for lengths, expected in (((256, 256), small), ((64, 448), large)):
+        ledger = Padding(took={(None, whole): 9.0, (small, whole): 20.0, (large, whole): 108.0})
+        ledger.completed(8, 64, [(0, read, 1, at) for at, read in enumerate(lengths * 4, 1)], {0: 64})
+        lost = ledger.lost_in_rows([[256] * 8], 56, 256, 1)
+        waiting = Waiting(256, 256, Piece(256), ending=True, lost=lost)
+        assert stand_in(AdmittedSize(8, Piece(256)), waiting, (small, large)) == expected
 
 
 def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
@@ -868,7 +901,7 @@ def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
         (AdmittedSize(1, Piece(1 << power)), whole): floored(1 << power) for power in range(6, 13)}})
     for groups, beside in ((1, 0), (1, 63), (2, 5)):
         prompts = [rng.integers(1, 600, rng.integers(1, 12)).tolist() for _ in range(groups)]
-        lost = timed.lost_in_rows(prompts, beside, 512, 1, groups=groups)
+        lost = timed.lost_in_rows(prompts, beside, 512, 1)
         for rows, width in itertools.product((1, 2, 4, 8), (64, 128, 256, 512)):
             steps = played(prompts, rows, width, floored)
             assert round(lost(rows, width)) == round(lost_by(steps, 300.0, beside)), (prompts, rows, width)
@@ -886,7 +919,7 @@ def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
         return min(counts(waiting), key=lambda count: loses(count, waiting, drawing, prompt, start))
 
     def taken(ledger: Padding, waiting: int, iterations: int = 1) -> int:
-        lost = ledger.lost_in_rows([[256] * waiting], 0, 256, iterations, groups=1)
+        lost = ledger.lost_in_rows([[256] * waiting], 0, 256, iterations)
         return min(counts(waiting), key=lambda rows: lost(rows, 256))
 
     for waiting in (1, 2, 3, 4, 15, 24, 64, 256):
@@ -920,7 +953,7 @@ def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
                                             (16, (1, 16), 8, {1: 33, 16: 291}, 16)):
         lost = Padding(took={(None, whole): drawing, **{
             (AdmittedSize(count, Piece(256)), whole): seconds for count, seconds in took.items()}}
-                       ).lost_in_rows([[256] * left], 0, 256, 1, groups=1)
+                       ).lost_in_rows([[256] * left], 0, 256, 1)
         stands = stand_in(AdmittedSize(2, Piece(256)), Waiting(256, 1, Piece(256), ending=True, lost=lost),
                           [AdmittedSize(count, Piece(256)) for count in held])
         assert stands is not None and stands.rows == rows, (left, took)
@@ -975,12 +1008,26 @@ def test_a_server_reads_its_prompts_as_loses_them_the_least():
     while not all(ticket.tokens for ticket in tickets):
         cuts.step()
     tickets += submitted(cuts, requests[7:], first=7)
+    while not tickets[-1].done():
+        stepped(cuts)
+    # The short request was the only one to finish. The other seven keep drawing: its four
+    # draws are not the lifetime of all eight. A second such prompt should take five lanes in
+    # five calls, not pay for sixteen at once while its own program compiles.
+    for _ in range(8):
+        stepped(cuts)
+    ledger, lane, held = cuts.programs.padding, serving_sizes.LEAST_PIECE, cuts.sizes.whole
+    small, large = (AdmittedSize(rows, Piece(lane)) for rows in (1, 16))
+    ledger.took.update({(None, held): 1.0, (small, held): 2.0, (large, held): 17.0})
+    ledger.occupied = {0: cuts.slots}
+    lost = ledger.lost_in_lanes([[5]], 7, 320, 1)
+    waiting = Waiting(lane, lane, Piece(lane), ending=True, lost=lost)
+    assert stand_in(AdmittedSize(8, Piece(lane)), waiting, (small, large)) == small
     while cuts.busy:
         stepped(cuts)
     # Both its pieces in one step's program, so it waited for one compile.
     assert {size.piece for size in sizes_run(cuts)} == {Piece(64), Piece(256, continues=True)}
     # What the next prompts' share of a step is told by: the tokens read of the one that ended, and its draws.
-    assert (320, 4) in cuts.programs.padding.served
+    assert (320, 4) in [(read, draws) for read, draws, _ in ledger.served[0]]
     assert_drawn_alone(tickets, lone, requests)
 
 
