@@ -158,8 +158,8 @@ def materialize(tree: LazyTree) -> LazyTree:
 def cast_as_read(values: Variables, dtype: DTypeLike | None) -> Variables:
     """An export's tree at the requested storage precision (`Storage`), cast where it lies only as
     it is read, so no device holds a second copy of the model (`StoredRow`, of a leaf its whole; `Deferred`),
-    and not at all where an encoder reads it (`as_held`). A packed leaf decodes as it does, exactly, which its
-    source's format encodes back (`dew.quantization.deferred_packed`)."""
+    and not at all where an encoder reads it (`as_held`). A packed leaf decodes exactly, then rounds
+    only where the export sends the decoded weights themselves."""
     from dew.quantization import PackedDecode
 
     from .weights import Storage
@@ -169,13 +169,13 @@ def cast_as_read(values: Variables, dtype: DTypeLike | None) -> Variables:
         return values
 
     def cast(path, leaf):
-        packed = isinstance(leaf.bank if isinstance(leaf, StoredRow) else leaf, PackedDecode)
-        if packed or not jnp.issubdtype(leaf.dtype, jnp.floating):
+        if not jnp.issubdtype(leaf.dtype, jnp.floating):
             return leaf
         target = storage.leaf(path, np.dtype(leaf.dtype))
         if leaf.dtype == target:
             return leaf
-        return (StoredRow(leaf, ()) if isinstance(leaf, jax.Array | np.ndarray) else leaf).sent_as(target)
+        row = StoredRow(leaf, ()) if isinstance(leaf, jax.Array | np.ndarray | PackedDecode) else leaf
+        return row.sent_as(target)
     return jax.tree_util.tree_map_with_path(cast, values)
 
 

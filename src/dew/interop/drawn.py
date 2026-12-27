@@ -24,6 +24,26 @@ def held_tables(model: nn.Module, variables: Variables) -> HeldRows:
     return HeldRows.placed(variables, lambda: boxed(model))
 
 
+def export_rows(model: nn.Module, variables: Variables) -> Variables:
+    """The model's own vocabulary rows, before a writer binds its shapes or decodes a lookup.
+    Validate each host's padding together. A table stays on its shards until the writer reads it."""
+    from dew.collective import agreed_reading
+    from dew.nn.backbones.layer_names import StoredRow
+
+    tables = HeldRows.placed(variables, lambda: boxed(model), hosted_only=False)
+    if not any(rows != held for _, _, rows, held in tables.entries):
+        return variables
+    agreed_reading(lambda: tables.check_padding(variables))
+
+    def logical(path, leaf):
+        shape = tables.own_shape(tables.names(path), leaf.shape)
+        if shape == tuple(leaf.shape):
+            return leaf
+        return StoredRow(leaf, (), extent=shape)
+
+    return jax.tree_util.tree_map_with_path(logical, variables)
+
+
 def extension_drawn(model: nn.Module, source: Variables, selected: Callable[[tuple[str, ...]], bool],
                      key: int | jax.Array, *, fold_in: int | None = None) -> Variables:
     """The variables an extension adds to a source (cross-attention's blocks, DEX's projections and

@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from jaxlib._jax import Device
 
     from dew.nn.backbones.decoder_stages import Stacking
+    from dew.nn.backbones.layer_names import Deferred
 
 
 def _node(variables: Variables, collection: str, path: Sequence[str]) -> dict:
@@ -452,7 +453,7 @@ def _leading_whole(sharding: jax.sharding.Sharding, count: int) -> jax.sharding.
 
 
 def _joined(variables: Variables, groups: Sequence[ProjectionGroup],
-            join: Callable[[Sequence[_Array]], _Array | Members] = _concatenated) -> Variables:
+            join: Callable[[Sequence[_Array]], _Array | Members | Deferred] = _concatenated) -> Variables:
     """`variables` with each of `groups`, unpacked, joined into its packed projection by `join` and
     its members' input quantization moved to it: array operations alone by default, so a compiled
     call can run them (`packed_in_call`) once `pack_projections` or `pending` has checked the
@@ -478,8 +479,8 @@ def _joined(variables: Variables, groups: Sequence[ProjectionGroup],
 
 
 def _packed_leaf(leaves: Sequence[_Array | jax.ShapeDtypeStruct],
-                 join: Callable[[Sequence[_Array]], _Array | Members]
-                 ) -> _Array | Members | jax.ShapeDtypeStruct:
+                 join: Callable[[Sequence[_Array]], _Array | Members | Deferred]
+                 ) -> _Array | Members | Deferred | jax.ShapeDtypeStruct:
     """A group's members' `leaves` packed on their last axis by `join`; members held as their shapes alone (a
     load without its weights) pack to the shape of that packed leaf, in their placement, joining nothing,
     but where programs are collected (`options.collecting`: a run's evaluation warm-up placing its preview's
@@ -576,12 +577,19 @@ def packed_like(model: nn.Module, variables: Variables, like: Variables) -> Vari
     axis stays apart in both, `_placed_alike`). The copy decided which groups pack, so none is judged again
     here: members saved in dtypes of their own (a query fp32 beside its keys' bf16, alike once cast to the
     copy's storage) pack in their widest (Sol's review of row 14338's head, P0)."""
+    from dew.nn.backbones.layer_names import Deferred
+
+    def deferred(rows):
+        shape = (*rows[0].shape[:-1], sum(row.shape[-1] for row in rows))
+        dtype = np.result_type(*(row.dtype for row in rows))
+        return Deferred(shape, dtype, lambda: np.concatenate([np.asarray(row) for row in rows], axis=-1))
+
     whole = unfreeze(dict(variables))
     if not _declares(model):
         return whole
     return _joined(whole, tuple(group for group, _ in _declared_sites(model, whole)
                                 if group.packed in _node(like, "params", group.path)
-                                and group.packed not in _node(whole, "params", group.path)))
+                                and group.packed not in _node(whole, "params", group.path)), join=deferred)
 
 
 def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables | None = None,

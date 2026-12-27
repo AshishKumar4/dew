@@ -72,7 +72,7 @@ from dew.batch import (
 from dew.diffusion.block import BlockProcess, CanvasGeneration, refuse_non_denoiser
 from dew.diffusion.discrete import MDLM_STEPS, Confident, DiscreteProcess, Unmask, refuse_causal
 from dew.interop.sources import SourceReference
-from dew.interop.weights import Storage, decoding_storage, for_products
+from dew.interop.weights import Storage, decodes_products, decoding_storage, for_products
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.nn.backbones.layer_names import scanned_store, stacked_by_stage
 from dew.nn.host_memory import fetched_with_layers
@@ -1759,6 +1759,7 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False,
     from, as a model casts its parameters to its compute dtype (row 14411: cast before, every policy
     snapshot a task bound held a narrow copy of the trainer's arrays beside them); a call that runs the
     stack unrolled reads a stacked store's runs cut onto their layers (`decoder_stack.off_stages`)."""
+    variables = for_products(model, variables, Storage.decoded(model))
     if split or training_split(variables):
         return held(variables)
     stored = decoding_storage(model, variables)
@@ -1883,23 +1884,31 @@ class _Restored:
     (`_NativeTextTask._restored`): the storage it read them onto the host in (`saved`), the one its device
     copy holds them in (`served`), where it placed it (`placement`, resolved off its run as it loaded at the
     run's own paths and collections and projected with the host weights' tree, `SavedRun.placement`), and
-    how a task owns a copy (`owned`: its projections packed, its model's runs stacked as a layout says); a
+    how a task owns a copy (`_owned`: its projections packed, its model's runs stacked as a layout says); a
     copy placed again, for another model (`_Held.over`) or in another layout, reads nothing but the host
     weights and these, each leaf where the load's own was placed."""
 
     saved: Storage
     served: Storage
     placement: HostPlacement
-    owned: Callable[[nn.Module, Variables, Stacking], Variables]
+    stored: nn.Module
 
     def placed(self, model: nn.Module, host: Variables, layout: Stacking) -> Variables:
         """The device copy of the `host` weights a task over `model` holds, at the storage it serves
         (`served`), placed and owned as the load placed and owned its own, in `layout`."""
-        return self.owned(model, self.placement.place(thaw(host), dtypes=read_dtypes(self.served)), layout)
+        placed = self.placement.place(thaw(host), dtypes=read_dtypes(self.served))
+        return _owned(model, self.stored, placed, self.served, layout)
 
     def laid(self, host: Variables) -> Variables:
         """The shapes of the `host` weights as the load's device copy lies, a layer at a time."""
         return self.placement.laid(thaw(host), dtypes=read_dtypes(self.served))
+
+
+def _owned(model: nn.Module, stored: nn.Module, variables: Variables, served: Storage,
+           layout: Stacking) -> Variables:
+    """One placed copy, decoding packed products in the storage of the model that reads them."""
+    values = for_products(model, thaw(variables), served)
+    return _whole(staged_owned(model, packed_owned(stored, values), layout=layout))
 
 
 _UNHELD: Any = object()
@@ -1992,9 +2001,11 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
     @property
     def served(self) -> Variables:
         """The tree a server reloaded with this task's weights takes (`Server.reload`): a load's device copy
-        where its run's saved weights are held apart on the host (`placed`), else `variables`, which a server
-        places as it reloads them."""
-        return self.placed if self._held.restored else self.variables
+        where its run's saved weights are held apart on the host or its products are decoded
+        (`placed`), else `variables`, which a server places as it reloads them."""
+        if self._held.restored or decodes_products(self.model, self.variables):
+            return self.placed
+        return self.variables
 
     @property
     def borrowed(self) -> bool:
@@ -2045,23 +2056,18 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         served = Storage.decoded(self.model, saved.param_dtype)
         from dew.nn.backbones.decoder_stages import stacking
 
-        def owned(model: nn.Module, variables: Variables, stacks: Stacking) -> Variables:
-            # A run's tree split for training is read whole, as the task holds it.
-            values = for_products(model, thaw(variables), served)
-            return _whole(staged_owned(model, packed_owned(stored, values), layout=stacks))
-
         # Read once: onto the host at the saved storage, the device copy placed from it where the load
         # places it, read off the run with it, where the served storage narrows a parameter; else straight
         # onto the devices.
         if not _narrowed(run.stored(ema=ema), served, saved):
-            placed = owned(self.model, run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=served),
-                           stacking(self.model))
+            values = run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=served)
+            placed = _owned(self.model, stored, values, served, stacking(self.model))
             return replace(self, variables=placed,
                            _held=_Held(self.model, placed, placed={_layout(self.model, placed): placed}))
         host = _whole(run.variables(ema=ema, param_dtype=saved, on_host=True))
         # Placed by the run's own paths and collections, its frozen leaves where its frozen collection keeps
         # them (`Layout.frozen_whole`), merged with them as the host weights held whole are (`_whole`).
-        restored = _Restored(saved, served, run.placement(mesh=mesh, layout=layout).projected(thaw), owned)
+        restored = _Restored(saved, served, run.placement(mesh=mesh, layout=layout).projected(thaw), stored)
         read = stacking(self.model)
         return replace(self, variables=host, _held=_Held(
             self.model, host, placed={read: restored.placed(self.model, host, read)}, restored=restored))
@@ -2222,11 +2228,12 @@ class TextGeneration(_NativeTextTask):
         # A load holding its run's saved weights on the host apart from its device copy (`_restored`)
         # quantizes that copy's kernels from the saved ones, packed as that copy packs them
         # (`projections.packed_like`).
-        restored = self._held.restored
-        served = self.placed if restored else self.variables
+        served = self.served
         layered = stored_layers(self.model, served, lazily=True)
-        saved = (packed_like(self.model, stored_layers(self.model, self.variables), layered) if restored
-                 else None)
+        saved = None
+        if self._held.restored:
+            source = for_products(self.model, self.variables, self._held.restored.saved, deferred=True)
+            saved = packed_like(self.model, stored_layers(self.model, source, lazily=True), layered)
         model, variables = quantize_saved_for_serving(self.model, layered, saved, spec, inputs.tokens,
                                                       **inputs.kwargs())
         if layered is not served:

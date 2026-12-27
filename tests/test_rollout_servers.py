@@ -390,6 +390,71 @@ def test_a_push_rounds_each_tensor_once_and_copies_no_model_to_its_devices(held)
         np.testing.assert_array_equal(sent.view(np.uint8), want.view(np.uint8), err_msg=name)
 
 
+@pytest.mark.mesh(devices=3)
+@pytest.mark.parametrize("coded", [False, True])
+def test_a_push_publishes_the_model_rows_of_a_host_table(tmp_path, coded):
+    """The trainer shards 256 rows as three shards of 86. Neither padding nor a code plane
+    belongs to the engine's embedding, and the final rounded values agree on disk and on the wire."""
+    import optax
+
+    from dew.inference.rollouts import SafetensorsReload, _published
+    from dew.interop.safetensors_io import read_weights
+    from dew.objectives.lm import LMObjective
+    from dew.quantization import coded_tables
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training.rollout import on_devices
+
+    source = Pretrained.load(FIXTURE.with_name("qwen3-tiny"), dtype="float32", param_dtype="float32")
+    tree = coded_tables(source.variables, sites=("embed_tokens",)) if coded else source.variables
+    collection = "quantization" if coded else "params"
+    table = f"{collection}/embed_tokens/embedding"
+    layout = Layout(min_shard=1, tolerance=1.0, stage_local=False, host_parameters=(table,))
+    trainer = Trainer(LMObjective(source.model, 7, variables=tree, ema_decay=None), optax.sgd(0.1), key=3,
+                      mesh=MeshSpec(fsdp=3).build(jax.devices()[:3]), advanced=TrainerAdvanced(layout=layout))
+    state = trainer.place()[0]
+    placed = on_devices(state, state.key, trainer.device_mesh, reference=False)[0].variables
+    live = placed[collection]["embed_tokens"]["embedding"]
+    assert live.shape == (258, 64)
+    name = "model.embed_tokens.weight"
+    expected = np.asarray(source.export(tree)[name]).astype(jnp.bfloat16)
+    exported = _published(source, state.variables, jnp.dtype("bfloat16")).export()
+    SafetensorsReload(source, tmp_path / "live", (), "vllm").write(placed)
+    for wrote in (exported, read_weights(tmp_path / "live")):
+        sent = np.asarray(wrote[name])
+        assert sent.dtype == expected.dtype
+        np.testing.assert_array_equal(sent, expected)
+    # A nonzero tail could be real vocabulary data. Never publish a silently cropped model.
+    leaf = live.scales if coded else live
+    bad = np.array(leaf, copy=True)
+    bad[-1] = 1
+    changed = jax.tree.map(lambda x: jax.device_put(bad, leaf.sharding) if x is leaf else x, placed)
+    with pytest.raises(ValueError):
+        _published(source, changed, jnp.dtype("bfloat16")).export()
+
+
+@pytest.mark.mesh(devices=3)
+def test_an_engine_reads_a_single_shard_of_a_padded_coded_table():
+    """A four-part lookup spread over three devices exports exactly the part requested."""
+    from dew.inference.rollouts import _published
+    from dew.quantization import coded_tables
+    from dew.training import MeshSpec
+
+    source = Pretrained.load(FIXTURE.with_name("qwen4-exp-tiny"), dtype="float32")
+    site = "layers_1/engram/shards/embed"
+    tree = coded_tables(source.variables, sites=(site,))
+    table = tree["quantization"]["layers_1"]["engram"]["shards"]["embed"]
+    held = table["embedding"]
+    mesh = MeshSpec(fsdp=3).build(jax.devices()[:3])
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("fsdp"), memory_kind="pinned_host")
+    table["embedding"] = jax.tree.map(
+        lambda leaf: jax.device_put(np.pad(np.asarray(leaf), ((0, 2), (0, 0), (0, 0))), sharding), held)
+    sent = _published(source, tree, jnp.dtype("bfloat16")).export()
+    prefix = "model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
+    for part in (0, len(held.codes) - 1):
+        shard = np.asarray(sent[f"{prefix}{part}.weight"])
+        np.testing.assert_array_equal(shard, np.asarray(held.decoded()[part], jnp.bfloat16))
+
+
 def test_a_push_reads_its_export_a_chunk_ahead_of_what_it_sends():
     """A push's publication is a table read as it is sent (row 4370): its listing and its chunks come
     from the tensors' specs before any tensor is read, the first chunk read before the broadcast and

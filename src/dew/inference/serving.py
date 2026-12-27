@@ -1002,8 +1002,13 @@ class Server:
         # A tree laid out as the served one already, leaf for leaf (a one-stage state's next snapshot), is
         # checked whole where it lies, its banks never cut and stacked again; any other layout is cut onto
         # its layers first.
-        laid_out = staged and [path for path, _ in jax.tree_util.tree_flatten_with_path(variables)[0]] == [
-            path for path, _ in jax.tree_util.tree_flatten_with_path(self._source_shapes)[0]]
+        def paths(tree):
+            return [path for path, _ in jax.tree_util.tree_leaves_with_path(tree)]
+
+        given = paths(variables) if staged or self._weight_groups else ()
+        packed_already = bool(self._weight_groups) and given == paths(self.variables)
+        expected = self.variables if packed_already else self._source_shapes
+        laid_out = packed_already or (staged and given == paths(expected))
 
         def laid() -> Variables:
             if progress is not None and (progress.updates is None) != (self.progress.updates is None):
@@ -1012,7 +1017,7 @@ class Server:
                                  "versions")
             with self.programs.context():
                 if laid_out:
-                    incoming = checked(variables, self._source_shapes, self._held_tables)
+                    incoming = checked(variables, expected, self._held_tables)
                 else:
                     # Each row where it lies, cut from a bank only as it is read (`StoredRow`).
                     incoming = checked(stored_layers(self.model, variables, lazily=True),
@@ -1021,7 +1026,7 @@ class Server:
                         incoming = checked(restaged(sites, incoming, served, stack=Stacked),
                                            self._source_shapes, self._held_tables)
             # A host table handed at another placement's padding holds zeros past its rows (row 19475).
-            return zero_padded(incoming, self._source_shapes, self._held_tables)
+            return zero_padded(incoming, expected, self._held_tables)
 
         with within(self.programs.processes):
             incoming = admitted(laid, pooled=self.pooled)
@@ -1030,7 +1035,7 @@ class Server:
         # the served placement (`reloaded`, row 10822); a prefill mesh's copy is placed from it on its own.
         # Both lie before either is served, on every process, so a reload that fails leaves the server on the
         # weights, the rows and the cache it had (row 19428).
-        packed = pack_projections(incoming, self._weight_groups, Members)
+        packed = incoming if packed_already else pack_projections(incoming, self._weight_groups, Members)
 
         def placed() -> tuple[Variables, Variables | None]:
             held = reloaded(packed, self.variables, borrowed=borrowed, pooled=self.programs.pooled)
