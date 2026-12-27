@@ -1,6 +1,7 @@
 """A process whose emulated GPU failed does not vouch for its tests (tools/nvgpu_lean_run.sh's
 NVGPU_LEAN_EXIT_STATUS): CUDA launches return before they run, so one that faults after a test's last
-read fails the context with every test green and pytest's report written."""
+read fails the context with every test green and pytest's report written, and the wait that learns of it,
+a runtime's as it is torn down, tells nobody."""
 
 import os
 import subprocess
@@ -42,6 +43,7 @@ def test_a_launch_nothing_reads():
             cuda.cuModuleLoadData(ctypes.byref(module), PTX),
             cuda.cuModuleGetFunction(ctypes.byref(function), module, b"fault")] == [0] * 6
     cuda.cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0, None, None, None)
+    cuda.cuCtxSynchronize()
 '''
 
 
