@@ -199,11 +199,14 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     lhs, prologue, applied, refused = _packed_call(rhs, lhs, prologue, (applied, applied_name), group_sizes, (
         transpose_rhs, paired, prologue_meaning, out_dtypes, beside, selected, summed_as, gather))
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
-    rhs, layer, mx_out = _mxfp8_served(
-        lhs, rhs, group_sizes, refused, compute=compute, precision=precision, epilogue=epilogue,
-        out_dtype=out_dtype, layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
-    if mx_out is not None:
-        return mx_out
+    if isinstance(rhs, MxFp8Bank):
+        lhs, gather = _packed_rows(lhs, group_sizes, gather)
+        rhs, layer, mx_out = _mxfp8_served(
+            lhs, rhs, group_sizes, refused, compute=compute, precision=precision, epilogue=epilogue,
+            out_dtype=out_dtype, layer=layer, gather=gather, scatter=scatter,
+            interpret_on_cpu=interpret_on_cpu)
+        if mx_out is not None:
+            return mx_out
     if isinstance(rhs, WORD_PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
                             layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
@@ -559,6 +562,15 @@ def _packed_takes(refused: tuple) -> bool:
                for given in refused)
 
 
+def _packed_rows(rows, sizes, gather) -> tuple:
+    """Grouped launches gather in the kernel. A dense launch takes the selected rows directly."""
+    if gather is None:
+        return rows, None
+    if sizes is None:
+        return rows_gathered_wide(rows, gather), None
+    return rows, gather_rows(gather)
+
+
 def _packed_groups(matrix, group_sizes, layer) -> tuple:
     """One read per distinct matrix, with the physical stride of a stacked layer.
 
@@ -581,9 +593,7 @@ def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, 
     the read's (`product.declared`: bf16 products exact, fp32 sums none promoted, no algorithm
     stated, as `_window_served` asks); else `(decoded, None, None)`, the bank's call's layer decoded in
     `compute` for this product alone (`launches.tied`) for the ordinary product, its kernel and precision the
-    call's; `(rhs, layer, None)` for any other matrix."""
-    if not isinstance(rhs, MxFp8Bank):
-        return rhs, layer, None
+    call's."""
     from dew.nn.kernels import launches
 
     rhs, sizes, layer = _packed_groups(rhs, group_sizes, layer)
@@ -594,12 +604,11 @@ def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, 
             and compute_dt == jnp.dtype(jnp.bfloat16) and not asked.promoted and asked.refusal is None
             and stated_algorithm(precision) is None):
         dense = group_sizes is None
-        table = None if gather is None else gather_rows(gather)
-        case = PackedCase.of(lhs, rhs.codes, rhs.scales, sizes, table, layer, MXFP8_READ)
+        case = PackedCase.of(lhs, rhs.codes, rhs.scales, sizes, gather, layer, MXFP8_READ)
         if selection.select(MXFP8_BANK, case).kernel == 'rime':
             sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if sizes is None else jnp.asarray(sizes)
             first = None if layer is None else jnp.asarray(layer, jnp.int32) * rhs.codes.shape[1]
-            operands = (lhs, jnp.asarray(rhs.codes), jnp.asarray(rhs.scales), sizes, table, first)
+            operands = (lhs, jnp.asarray(rhs.codes), jnp.asarray(rhs.scales), sizes, gather, first)
             out = _packed(*operands, interpret_on_cpu, dense=dense, launch=case.packed[0], bank=MxFp8Bank)
             return rhs, layer, scattered(out, scatter).astype(out_dt)
     selected = rhs.layer(layer, sizes.shape[0]) if layer is not None else rhs
@@ -1111,7 +1120,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
     matrix, group_sizes, layer = _packed_groups(matrix, group_sizes, layer)
-    gather = None if gather is None else gather_rows(gather)
+    lhs, gather = _packed_rows(lhs, group_sizes, gather)
     # Packed launches multiply all stored stages. The ordinary product uses the logical depth.
     past = 8 * matrix.words.shape[-1] - lhs.shape[-1]
     case = PackedCase.of(lhs, matrix.words, matrix.scales, group_sizes, gather, layer, NVFP4_READ, past=past)
@@ -1119,8 +1128,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     bank = matrix if layer is None else matrix.layer(layer, case.groups)
     if selection.select(NVFP4, case).kernel == PACKED.name:
         words, scales = jnp.asarray(matrix.words), jnp.asarray(matrix.scales)
-        count = lhs.shape[0] if gather is None else gather.shape[0]
-        sizes = jnp.asarray([count], jnp.int32) if group_sizes is None else group_sizes
+        sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if group_sizes is None else group_sizes
         first = None if layer is None else jnp.asarray(layer, jnp.int32) * matrix.shape[1]
         product: Callable[..., jax.Array] = functools.partial(
             _packed, interpret=interpret_on_cpu, dense=dense, launch=case.packed[0])

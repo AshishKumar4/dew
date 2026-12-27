@@ -1,5 +1,5 @@
 """Which launch and route a dense or grouped product's call takes (`gemm`'s): whether its pieces run as one
-launch (`_keeps_launch`, `_prologue_launch`), the route Rime's GEMMs take it by (`_rime_route`), and its bf16
+launch (`_keeps_launch`, `_prologue_launch`), the route Rime's GEMMs take it by (`rime_route`), and its bf16
 parts' counts (`part_counts`). A launch-side module: it reads the grouped selector (`grouped_matmul`), which
 `gemm`'s callers import where a call decides, so a model's import of the product's front door loads no launch
 machinery (row 5556)."""
@@ -565,7 +565,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
 
     def together(lhs, sizes, table, *cotangents, interpret):
         # Their one launch's call made once (`grouped_matmul.grouped_case`, its operands' placement read), its
-        # route (`_rime_route`: False where Rime's GEMMs take them apart), its admission and its launch read
+        # route (`rime_route`: False where Rime's GEMMs take them apart), its admission and its launch read
         # in this context; Rime's GEMMs refusing the cotangents side by side, or another route chosen, runs
         # them apart.
         tables = None if table is None else (table, None)
