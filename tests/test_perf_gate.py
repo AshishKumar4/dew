@@ -1,5 +1,6 @@
 """The performance gate's verdict (tools/perf_gate.py), on samples written here."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -7,11 +8,12 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
 import wheels
-from tool_support import load
+from tool_support import load, run_from
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -92,13 +94,47 @@ def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(ga
         running.stdin.write("\n")
     # Read-only, another's to remove, it stays, whoever asks; writable, it goes before the next installs.
     unused.chmod(0o555)
-    load("environments").drop_unused(cache / f"{unused.name}.lock")
+    load("environments").evict([(cache / f"{unused.name}.lock", unused)])
     assert (unused / "complete").is_file()
     unused.chmod(0o755)
     install = last / "tools" / "install_environment.sh"
     install.write_text(f"test ! -e '{unused}' || exit 9\n" + install.read_text())
     kept = {shared, built, gate.environment(last, "cpu", cache)}
     assert {path.parent / "bin/python" for path in cache.glob("*/complete")} == kept
+
+
+def test_a_full_disk_loses_its_least_recently_asked_environments_until_there_is_room(tmp_path, monkeypatch):
+    """What nothing asked for in two days goes. While the disk holds less than the room asked for, so does the
+    environment least recently asked for, wherever each is kept: never one asked for in the last hour, one a
+    process holds, or one its owner made read-only."""
+    with run_from("environments", "tools") as environments:
+        pass
+    now, kept = time.time(), {}
+    for name, hours in {"unused": 50, "sealed": 60, "held": 40, "older": 9, "newer": 5, "asked": 0.5}.items():
+        # Its lock apart from it, as the CI agent keeps its own.
+        lock, folder = tmp_path / "locks" / f"{name}.lock", tmp_path / name
+        for made in folder, lock.parent:
+            made.mkdir(exist_ok=True)
+        (folder / "complete").touch()
+        lock.touch()
+        os.utime(lock, (now - hours * 3600,) * 2)
+        kept[name] = lock, folder
+    kept["sealed"][1].chmod(0o555)
+    room = {6: 1, 5: 1, 4: 3, 3: 1, 2: 1}
+    monkeypatch.setattr(environments.shutil, "disk_usage", lambda path: types.SimpleNamespace(
+        free=room[sum((folder / "complete").exists() for _, folder in kept.values())]))
+
+    def left(free: int) -> set[str]:
+        environments.evict(kept.values(), free)
+        return {name for name, (_, folder) in kept.items() if folder.exists()}
+
+    with open(tmp_path / "held.used", "w") as used:
+        fcntl.flock(used, fcntl.LOCK_SH)
+        assert left(0) == {"sealed", "held", "older", "newer", "asked"}
+        assert left(2) == {"sealed", "held", "newer", "asked"}
+        room[4] = 1
+        assert left(2) == {"sealed", "held", "asked"}
+    assert left(2) == {"sealed", "asked"}
 
 
 def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path):

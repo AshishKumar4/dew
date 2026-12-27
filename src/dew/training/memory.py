@@ -1473,19 +1473,22 @@ class StepPrice:
     the link's rate (`GpuTarget.host_link_rate`); `host`, its update's bytes over the host's memory, the
     optimizer's on the host. The overlap rule: a streamed step fetches each layer's rows while it computes
     the last, forward and backward alike, so its link costs only what it runs past the compute; the update
-    runs after the backward, beside nothing (`seconds`). Datasheet peaks, both sides alike: what ranks the
-    two plans, not what either takes."""
+    runs after the backward, beside nothing (`seconds`); `bounded`, the work its data decides, at the most it
+    may take (`device_price`), which no rank reads. Datasheet peaks, both sides alike: what ranks the two
+    plans, not what either takes."""
 
     compute: float
     link: float = 0.0
     host: float = 0.0
+    bounded: float = 0.0
 
     @property
     def seconds(self) -> float:
         return max(self.compute, self.link) + self.host
 
     def record(self) -> dict[str, JSON]:
-        return {"compute": self.compute, "link": self.link, "host": self.host, "seconds": self.seconds}
+        return {"compute": self.compute, "link": self.link, "host": self.host, "bounded": self.bounded,
+                "seconds": self.seconds}
 
 
 class Unpriced(ValueError):
@@ -1506,10 +1509,16 @@ def dense_rate(target, dtype) -> float:
 
 def device_price(flops, target, dtype) -> StepPrice:
     """A plan's step on its devices alone (`StepPrice`): its compiled program's hardware FLOPs, a rung's
-    recompute among them, over the dense rate."""
+    recompute among them, over the dense rate, but for the work its data decides, which the program states
+    at the most it may take (`StepFlops.bounded`: a grouped GEMM's, a dropless routing's every round, as many
+    as its shards where it takes one or two), its own `bounded`. Two plans running that work alike, a
+    streamed step's price less its device plan's only falls as that work grows, its link hidden under it;
+    the plan that ranks the cheaper whatever that work is, from none to its most, is the one that does with
+    none: priced at its most, a link the step runs past hid under work it never does (row 20752)."""
     if flops is None:
         raise Unpriced("the step's compile states no FLOPs (a loop of unstated length)")
-    return StepPrice(flops.hardware / dense_rate(target, dtype))
+    rate = dense_rate(target, dtype)
+    return StepPrice((flops.hardware - flops.bounded) / rate, bounded=flops.bounded / rate)
 
 
 def streamed_price(flops, target, dtype, parameters: int, update: float, *, read_once: int = 0) -> StepPrice:
