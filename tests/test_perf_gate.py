@@ -104,9 +104,9 @@ def test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source(ga
 
 
 def test_a_full_disk_loses_the_environment_least_recently_asked_for_a_call(tmp_path, monkeypatch):
-    """What nothing asked for in two days goes. While the disk holds less than the room asked for, so does the
-    environment least recently asked for, one a call: never one asked for in the last hour, one a process holds,
-    or one its owner made read-only."""
+    """What nothing asked for in two days goes. While the disk holds less than the room asked for, so does
+    the environment least recently asked for, one a call: never one asked for in the last hour, one a process
+    holds, or one its owner made read-only."""
     with run_from("environments", "tools") as environments:
         pass
     now, kept, room = time.time(), {}, [3]
