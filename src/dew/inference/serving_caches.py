@@ -20,13 +20,13 @@ from dew._files import is_uri
 from dew.batch import Variables
 from dew.inference.pages import Pages
 from dew.inference.prefix_store import PrefixStore
-from dew.inference.serving_rows import DenseRows, PagedRows, Rows, admitted_writes
+from dew.inference.serving_rows import DenseRows, PagedRows, Rows
 from dew.inference.tasks import TextGeneration, cache_sized
 from dew.lora import adapter_names
 from dew.nn.kv_cache import KVCache, is_paged, unpaged
 from dew.nn.protocols import Layered, Serving, cache_ceiling
 from dew.nn.sharding import whole
-from dew.sampling.strategies import Sample, Speculative, Strategy
+from dew.sampling.strategies import Sample, Speculative, Strategy, opening_acceptance
 from dew.sampling.text import chained_depths, empty_cache, rebuild_position
 
 
@@ -400,27 +400,28 @@ def served_rows(task: TextGeneration, cache: ServedCache | None, strategy: Strat
     model, rows = _cache_rows(cache_sized(model, rounded), layout, slots, rounded, groups, chunk,
                               prefix_cache, kept.prefix_states, kept.prefix_state_every, kept.host_pages,
                               kept.prefix_store, kept.store_bytes,
-                              ahead=admitted_writes(plan),
                               lookahead=chained_depths(model, plan))
     if isinstance(rows, PagedRows):
         rows.apart, rows.sessions.ttl = apart, kept.session_ttl
     if plan is not None:
         # A block's rejected keys lie past its row's committed cursor, in its own pages as in its own row,
         # which its next block writes again (`staged_steps.committed`).
-        rows.placement = dataclasses.replace(rows.placement, plan=plan)
+        # At depth one there is no candidate to test. The opening counts stay zero forever
+        # (`_learned`), so even the step that chooses the cache layout needs just one token.
+        opening = opening_acceptance(plan)
+        width = 1 if opening is not None and opening[2] == 1 else None
+        rows.placement = dataclasses.replace(rows.placement, plan=plan, width=width)
     return model, rows, rounded
 
 
 def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, groups: int, chunk: int | None,
                 prefix_cache: bool, states: int | None, every: int | None,
                 host: int = 0, stored: str | os.PathLike[str] | None = None, most_stored: int | None = None,
-                *, ahead: int = 0, lookahead: int = 0) -> tuple[nn.Module, Rows]:
+                *, lookahead: int = 0) -> tuple[nn.Module, Rows]:
     """The model over its cache's layout, its pages pooled for `slots` rows of `capacity` slots in `groups`
-    where it pages, and the rows' host side (`Server.from_task`'s arguments, `ahead` the slots past its
-    prompt the call seating a row writes, `admitted_writes`, `lookahead` the tokens past a page its keys
-    depend on, `Pages.lookahead`). A pool its layout names no pages of holds every row's whole capacity,
-    which it never needs past, or what the devices have room for (`Programs.fitted`); one of named pages
-    holds those."""
+    where it pages, and the rows' host side (`Server.from_task`'s arguments, `lookahead` the tokens past
+    a page its keys depend on, `Pages.lookahead`). A pool holds the pages its layout names, or every
+    row's capacity up to what the devices have room for (`Programs.fitted`)."""
     if (host or stored is not None) and not prefix_cache:
         raise ValueError(f"a {'host tier' if host else 'prefix store'} keeps a prefix cache's pages; serve "
                          "with cache=PagedKV(prefix_cache=True)")
@@ -447,5 +448,5 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
     assert isinstance(model, Layered)
     model = model.with_kv_cache(dataclasses.replace(layout, pages=pages[0].pool * groups, groups=groups))
     return model, PagedRows(pages, chunk, width,
-                            states=rows if states is None else states, every=every, ahead=ahead,
+                            states=rows if states is None else states, every=every,
                             named=layout.pages is not None)

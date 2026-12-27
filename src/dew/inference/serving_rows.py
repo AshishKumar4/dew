@@ -31,20 +31,17 @@ from dew.nn.kv_cache import is_paged, pooled_in, row_axis
 from dew.sampling.strategies import written_slots
 
 if TYPE_CHECKING:
-    from dew.sampling.strategies import DecoderState, Speculative
+    from dew.sampling.strategies import DecoderState
 
 
-def admission_counts(waiting: int, share: int) -> list[int]:
-    """The counts of rows a group's `share` of an admitting step may take of `waiting` pieces, one or more,
-    the most first: what each number of them is padded to (`admission_share`), so a step tries those
-    `prepare` compiles."""
-    return [admission_share(1 << power, share)
-            for power in reversed(range((min(waiting, share) - 1).bit_length() + 1))]
+def padded_counts(count: int, limit: int | None = None) -> list[int]:
+    """The buckets from one to `count` rows, lanes or tokens, largest first (`padded_count`)."""
+    most = padded_count(count, limit)
+    return [most, *(1 << power for power in reversed(range((most - 1).bit_length())))]
 
 
-def admission_share(waiting: int, share: int) -> int:
-    """The rows a group's share of an admitting step is padded to: the
-    smallest power of two that holds `waiting` pieces, at most `share`.
+def padded_count(count: int, limit: int | None = None) -> int:
+    """The smallest power of two holding `count` rows or tokens, capped at the step's own `limit`.
 
     The admitting program prefills every row it is given, so padding one
     arriving prompt to the whole admission prefilled eight. Each width is its
@@ -56,22 +53,21 @@ def admission_share(waiting: int, share: int) -> int:
     other shapes, so its bits can differ from the padded one's, within
     tests/reference_error.py's bound (docs/performance.md).
     """
-    return min(share, 1 << max(waiting - 1, 0).bit_length())
+    bucket = 1 << max(count - 1, 0).bit_length()
+    return bucket if limit is None else min(limit, bucket)
 
 
-def call_writes(iterations: int, plan: Speculative | None) -> int:
-    """The slots past its held ones a drawing row's call of `iterations` iterations writes at most
-    (`Row.due`): a token an iteration, or a speculative block's `block` (its first token and the candidates
-    after it)."""
-    return iterations * (1 if plan is None else plan.block)
+def block_width(placement: Placement) -> int:
+    """The most tokens this step can feed each row in one iteration."""
+    return placement.width or (1 if placement.plan is None else placement.plan.block)
 
 
-def admitted_writes(plan: Speculative | None, *, mixed: bool = False) -> int:
+def admitted_writes(placement: Placement) -> int:
     """The slots past its prompt the call that admits a row writes at most, its one iteration's: none where
     that feeds the row nothing beside its prompt, a sampled row's first draw being its prompt's and a prompt
     prefilled in the other rows' forward (`mixed`, `Dense.mixed`) drawing its first block an iteration
     later."""
-    return 0 if plan is None or mixed else call_writes(1, plan)
+    return 0 if placement.plan is None or placement.mixed else block_width(placement)
 
 
 class Ticket(Timed):
@@ -476,7 +472,7 @@ def _nbytes(leaf) -> int:
 class PagedRows:
     """The host side of a paged cache: one `Pages` ledger per group hands out its part of the pool.
 
-    A request is seated once a group's part holds its prompt and the `ahead`
+    A request is seated once a group's part holds its prompt and the
     slots the call that seats it writes past it, counting the prefix pages it
     shares; a drawing row takes its next pages as its calls reach them
     (`grow`), as vLLM's blocks are taken, so short requests hold short rows.
@@ -486,14 +482,11 @@ class PagedRows:
     """
 
     def __init__(self, pages: list[Pages], chunk: int | None, width: int, *, states: int = 0,
-                 every: int | None = None, ahead: int = 0, named: bool = True) -> None:
+                 every: int | None = None, named: bool = True) -> None:
         self.pages = pages
         self.chunk = chunk
         self.width = width
         """Pages in a row's table, capacity over the page size."""
-        self.ahead = ahead
-        """The slots past its prompt the call that seats a row writes (`admitted_writes`), which its pages
-        hold."""
         self.named = named
         """Whether the caller named the pool's pages, which it holds whatever the devices have room for
         (`Programs.fitted`)."""
@@ -668,7 +661,7 @@ class PagedRows:
                                                     self.pages[group].available), reverse=True)
             # Its prompt and what the call that admits it writes past it, to its footprint (`Row.most`); its
             # later draws' pages as it reaches them (`grow`).
-            total = min(row.most, len(row.prompt) + self.ahead)
+            total = min(row.most, len(row.prompt) + admitted_writes(self.placement))
             for group in open_groups:
                 part = self.pages[group]
                 held = len(part.shared(row.prompt, salt)) * part.size

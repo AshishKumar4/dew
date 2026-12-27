@@ -94,7 +94,14 @@ from dew.inference.serving_room import (
     placed_after,
     stand_in,
 )
-from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields, shared_fields
+from dew.inference.serving_rows import (
+    PagedRows,
+    RowField,
+    admission_of,
+    block_width,
+    row_fields,
+    shared_fields,
+)
 from dew.inference.serving_sizes import Padding, Step, StepSizes
 from dew.mesh import batch_axes
 from dew.nn.kernels import generation
@@ -177,7 +184,7 @@ class Programs:
         """The steps that did not compile behind the others."""
         self._unkept: set[Step] = set()
         """The steps looked for behind the others that no earlier process kept."""
-        self.narrowest = sizes.group
+        self.narrowest = 1 if sizes.repeatable else sizes.group
         """The fewest rows of a group that a decoding step every process has compiled runs, as the last step
         agreed: rows move down for one that is there (`Server._compacted`)."""
         self.padding = Padding()
@@ -363,7 +370,8 @@ class Programs:
         # The compile that chose the layout is the decoding step: compiling it again at the
         # formats would repeat the server's largest compile (`resident_formats`).
         state = state_shapes(shapes, formats)
-        return PoolPrograms(model, shapes_of(weights), formats, state, chosen, compile_s, step, admitting,
+        return PoolPrograms(model, shapes_of(weights), formats, state, self.rows.placement, chosen,
+                            compile_s, step, admitting,
                             {}, set(), {}, {}, {}, {},
                             None if self.apart is None else lending_program(formats),
                             compiled_for(halt_program(formats), state[1], state[1].active))
@@ -592,8 +600,8 @@ class Programs:
 
     def _held(self, placement: Placement) -> Held:
         """What the step at `placement` reads and runs."""
-        return Held(*(own or every for own, every in zip(
-            (placement.reach, placement.width, placement.rows), self.sizes.whole, strict=True)))
+        return Held(placement.reach or self.sizes.capacity, block_width(placement),
+                    placement.rows or self.sizes.group)
 
     @property
     def recalls(self) -> bool:
@@ -780,8 +788,8 @@ class Programs:
         size that did not compile behind the steps, or whose rows run at their own counts of a loop's
         passes."""
         whole = self.sizes.whole
-        ready = {size for size in list(self.over.admits) if said and whole in held_by_all(
-            held["admits"].get(repr(size), ()) for held in said)}
+        ready = {size for size in list(self.over.admits) if whole in held_by_all(
+            held["admits"].get(repr(size), ()) for held in said)} if waiting is not None else set()
         while True:
             known = self._known(candidates)
             compiled = ready if known is None else known
@@ -887,8 +895,13 @@ class Programs:
         waits for; the state it leaves, its rows still drawing; and the runs' device checks, whose failure
         leaves the seconds no step's."""
         call = self.decoding_call(held)
+        # The two timings set the draft width themselves. A live row-count schedule would clip
+        # the wide verify's mask even on a free plan, pricing tokens the model never fed.
+        if (plan := call.placement.plan) is not None and plan.schedule:
+            call = call._replace(placement=dataclasses.replace(
+                call.placement, plan=dataclasses.replace(plan, schedule=())))
         filled = filling_program(
-            self.over.formats, self.sizes.capacity - self.sizes.written, self.groups,
+            self.over.formats, self.sizes.capacity - self.sizes.decode_steps * self.sizes.block, self.groups,
             self.rows.count if isinstance(self.rows, PagedRows) else 0, held.tokens)
 
         def timed() -> tuple[float, Slots, Slots, checkify.Error]:
