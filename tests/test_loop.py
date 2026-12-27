@@ -1510,9 +1510,10 @@ def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_trac
 
     # Share the abstract tree and the float64 program. Each layout keeps its own draws and float32
     # reference: the prelude's runs affect both initialization and the rounding of its gradients.
-    model, ids = stack(), jnp.zeros((2, 8), jnp.int32)
-    tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+    model, ids = stack(), jax.ShapeDtypeStruct((2, 8), jnp.int32)
+    tree = jax.eval_shape(lambda x: model.init(jax.random.key(0), x), ids)
     truth = _logits_and_gradients(model.clone(dtype=jnp.float64))
+    move = jax.jit(moved_reads)
     for bound, expected in spans.items():
         looped = model.clone(bank_layers=bound)
         program = jax.make_jaxpr(functools.partial(looped.apply, train=True))(tree, ids)
@@ -1524,7 +1525,7 @@ def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_trac
 
         def draw(seed, given=given):
             variables, tokens, cotangent = given(seed)
-            return moved_reads(variables, seed), tokens, cotangent
+            return move(variables, seed), tokens, cotangent
 
         reference = dew_path(_logits_and_gradients(looped, train=False))
         assert_as_exact(_logits_and_gradients(looped), reference, draw,

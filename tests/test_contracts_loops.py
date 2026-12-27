@@ -102,12 +102,29 @@ def _step(model, *, scan: str | None = None, forward: bool = False):
             return jnp.sum(logits * cotangent) + 0.01 * balance, (logits, scores)
 
         with generation.chosen(**({} if scan is None else {"layer_scan": scan})):
-            gradients, (logits, scores) = jax.grad(loss, has_aux=True)(variables["params"])
-            along = (jax.jvp(lambda params: loss(params)[0], (variables["params"],), (tangent,))[1] if forward
-                     else sum(jnp.vdot(leaf, held) for leaf, held in zip(
-                         jax.tree.leaves(tangent), jax.tree.leaves(gradients), strict=True)))
+            if forward:
+                # Apply the same linear map in both directions. Its
+                # transpose is what grad constructs, without running
+                # a second primal just to take the directional derivative.
+                value, push, (logits, scores) = jax.linearize(loss, variables["params"], has_aux=True)
+                along = push(tangent)
+                gradients, = jax.linear_transpose(push, tangent)(jnp.ones_like(value))
+            else:
+                gradients, (logits, scores) = jax.grad(loss, has_aux=True)(variables["params"])
+                along = sum(jnp.vdot(leaf, held) for leaf, held in zip(
+                    jax.tree.leaves(tangent), jax.tree.leaves(gradients), strict=True))
         return along, logits, scores, gradients
     return run
+
+
+def _window_shapes(model, shape: tuple[int, int]):
+    """One step's operands for tracing or lowering. A tangent has its
+    parameters' tree and a cotangent has one row per predicted logit.
+    """
+    ids = jax.ShapeDtypeStruct(shape, jnp.int32)
+    variables = jax.eval_shape(lambda x: nn.unbox(model.init(jax.random.key(0), x, train=True)), ids)
+    scores = jax.ShapeDtypeStruct((*shape, model.vocab_size), jnp.float32)
+    return variables, ids, scores, variables["params"], jax.ShapeDtypeStruct((), jnp.int32)
 
 
 def _endpoint_rows(program, passes: int, stream: tuple[int, ...]) -> int:
@@ -255,9 +272,9 @@ def test_a_cut_residual_read_window_keeps_one_history_of_endpoints(blocks):
     `[passes, sub-blocks, ...]` history of its passes' endpoints, each pass's end the next one's start, where
     two adjacent banks a pass kept them twice: traced, never compiled."""
     recomputed = _window(remat=True, blocks=blocks, bank_layers=6)
-    variables, tokens, *rest = jax.eval_shape(lambda: _first_window(_draws(recomputed)))
-    program = jax.make_jaxpr(_step(recomputed))(variables, tokens, *rest, jnp.int32(6)).jaxpr
-    assert _endpoint_rows(program, 4, (*tokens.shape, recomputed.emb_features)) == blocks
+    shape = (2, 12)
+    program = jax.make_jaxpr(_step(recomputed))(*_window_shapes(recomputed, shape)).jaxpr
+    assert _endpoint_rows(program, 4, (*shape, recomputed.emb_features)) == blocks
 
 
 def _gathering(model, **objective):
@@ -354,9 +371,8 @@ def _on_a_b300(model, tokens: tuple[int, int], *, scan: str = "scanned", **kerne
     from jax.sharding import NamedSharding, PartitionSpec
 
     mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus("sm103", 1)), ("data",))
-    held = jax.eval_shape(lambda: (*_drawn(model, tokens)(0), jnp.int32(4)))
-    given = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
-        leaf.shape, leaf.dtype, sharding=NamedSharding(mesh, PartitionSpec())), held)
+    placement = NamedSharding(mesh, PartitionSpec())
+    given = jax.tree.map(lambda leaf: leaf.update(sharding=placement), _window_shapes(model, tokens))
     with generation.assumed("sm103"), generation.chosen(**kernels), jax.set_mesh(mesh):
         return jax.jit(_step(model, scan=scan)).lower(*given).compile()
 
