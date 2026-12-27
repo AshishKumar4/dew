@@ -750,10 +750,14 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
     np.testing.assert_array_equal(np.asarray(jax.vmap(plain)(rows)), np.full((2, 3), 2.0))
     built_true = owned_program(double, step={"xla_cpu_enable_fast_math": True})
     true_exe = built_true.compiled(rows)
-    true_digest = program_digest(built_true.lower(rows), None)
+    true_lowered = built_true.lower(rows)
+    true_digest = program_digest(true_lowered, None)
+    true_placed = options.placed(true_digest, options.lowered_devices(true_lowered))
     with compiled_with({"xla_cpu_enable_fast_math": False}):
-        false_digest = program_digest(built_true.lower(rows), None)
-        assert false_digest != true_digest
+        false_lowered = built_true.lower(rows)
+        false_digest = program_digest(false_lowered, None)
+        false_placed = options.placed(false_digest, options.lowered_devices(false_lowered))
+        assert false_digest != true_digest and false_placed != true_placed
         with taking({true_digest: lambda: true_exe}):
             assert built_true.compiled(rows) is not true_exe
             assert options.compiling(built_true, rows).attempt.result().executable is not true_exe
@@ -766,7 +770,7 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
         keeper = Keeping()
         with options.keeping(keeper.heard):
             built_true.compiled(rows)
-        assert false_digest in keeper.kept and true_digest not in keeper.kept
+        assert false_placed in keeper.kept and true_placed not in keeper.kept
 
 
 def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read():

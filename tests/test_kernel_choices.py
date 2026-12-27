@@ -631,8 +631,14 @@ with jax.set_mesh(mesh):
     lhs_rep_g0, lhs_rep_g1 = jax.jit(fled)(put(a2, mesh, "fsdp", None), put(b2, mesh))
     lp_g0, lp_g1, lp_g2 = jax.jit(fled_paired)(
         put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh))
+    lp_rev_g0, lp_rev_g1, lp_rev_g2 = jax.jit(fled_paired)(
+        put(a2, mesh, "fsdp", None), put(b2.T, mesh), put(b2, mesh, None, "fsdp"))
     lp_def_g0, lp_def_g1, lp_def_g2 = jax.jit(lambda p, q0, q1: fled_paired(p, q0, q1, False))(
         put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh))
+    lp_fwd_ir = jax.jit(fled_paired).lower(
+        put(a2, mesh, "fsdp", None), put(b2, mesh, None, "fsdp"), put(b2.T, mesh)).as_text()
+    lp_rev_ir = jax.jit(fled_paired).lower(
+        put(a2, mesh, "fsdp", None), put(b2.T, mesh), put(b2, mesh, None, "fsdp")).as_text()
 with jax.set_mesh(df_mesh):
     df_g0, df_g1, df_gd = jax.jit(lambda p, q, d: fred(p, q, d, False))(
         put(a2, df_mesh, ("data", "fsdp"), None),
@@ -652,6 +658,7 @@ print(json.dumps({
         "lhs_def0": err(lhs_def_g0, ref_g0), "lhs_def1": err(lhs_def_g1, ref_g1),
         "lhs_rep0": err(lhs_rep_g0, ref_g0), "lhs_rep1": err(lhs_rep_g1, ref_g1),
         "lp0": err(lp_g0, ref_p0), "lp1": err(lp_g1, ref_p1), "lp2": err(lp_g2, ref_p2),
+        "lp_rev0": err(lp_rev_g0, ref_p0), "lp_rev1": err(lp_rev_g1, ref_p2), "lp_rev2": err(lp_rev_g2, ref_p1),
         "lp_def0": err(lp_def_g0, ref_p0), "lp_def1": err(lp_def_g1, ref_p1), "lp_def2": err(lp_def_g2, ref_p2),
         "df0": err(df_g0, ref_g0), "df1": err(df_g1, ref_g1),
         "b_one": err(b_one, ref_bmm), "b_rev": err(b_rev, ref_bmm),
@@ -659,8 +666,9 @@ print(json.dumps({
     },
     "dead": [float(np.max(np.abs(np.asarray(red_gd, np.float32)))),
              float(np.max(np.abs(np.asarray(df_gd, np.float32))))],
+    "paired_all_reduce": [lp_fwd_ir.count("stablehlo.all_reduce"), lp_rev_ir.count("stablehlo.all_reduce")],
     "specs": [list(g.sharding.spec) for g in (ft_g0, ft_g1, red_g1, red_gd, rep_g1, df_g1,
-                                              lhs_g0, lhs_def_g0, lhs_rep_g0, lp_g0, lp_def_g0,
+                                              lhs_g0, lhs_def_g0, lhs_rep_g0, lp_g0, lp_rev_g0, lp_def_g0,
                                               free_g0, free_g1)],
 }))
 """
@@ -669,10 +677,11 @@ print(json.dumps({
                 flags="--xla_force_host_platform_device_count=4")
     assert all(v < 0.25 for v in got["errs"].values()), got
     assert got["dead"] == [0.0, 0.0], got
+    assert got["paired_all_reduce"] == [0, 0], got
     assert got["specs"] == [
         ["fsdp", "tp"], ["tp", "fsdp"], ["fsdp", None], ["fsdp", None],
         ["fsdp", None], ["fsdp", None], ["fsdp", None], ["fsdp", None],
-        ["fsdp", None], ["fsdp", None], ["fsdp", None], ["tp", None], [None, "tp"],
+        ["fsdp", None], ["fsdp", None], ["fsdp", None], ["fsdp", None], ["tp", None], [None, "tp"],
     ], got
 
 
