@@ -69,16 +69,19 @@ the site's own scope: every view of the variables (a scanned or staged
 stack, a packed group, a pipeline) carries it with the weights it scales."""
 
 
-def dense_entry[T](read: Callable[[tuple[str, ...]], T | None], path: tuple[str, ...]) -> T | None:
-    """Read a weight's original entry at the same variables root. A teacher
-    owns separate collections. A policy names a subtree within each one.
-    """
+def dense_paths(path: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
+    """A weight's dense names at the same variables root. A teacher owns
+    separate collections. A policy names a subtree within each one."""
     for at, part in enumerate(path):
         if part in (QUANTIZATION, "params", FROZEN):
             owner, weight = path[:at], path[at + 1:]
-            held = read((*owner, "params", *weight))
-            return read((*owner, FROZEN, *weight)) if held is None else held
-    return None
+            return (*owner, "params", *weight), (*owner, FROZEN, *weight)
+    return ()
+
+
+def dense_entry[T](read: Callable[[tuple[str, ...]], T | None], path: tuple[str, ...]) -> T | None:
+    """Read the original entry of a dense or packed weight."""
+    return next((value for key in dense_paths(path) if (value := read(key)) is not None), None)
 
 
 def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):

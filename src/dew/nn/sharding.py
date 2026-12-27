@@ -2286,12 +2286,19 @@ def _declared_keys(path) -> tuple[int, list[Suffix]]:
     layers over before the parameter's own (`stacked_layers`): its whole path, a leaf of a tree that mirrors
     the params collection under `params`, and a frozen parameter (`dew.batch.freeze`) as the parameter its
     module made."""
+    from dew.nn.dense import dense_paths
+
     names = parameter_path(path)
     layers = stacked_layers(path)
     stacked, keys = (0, (names,)) if layers is None else (layers[1], (parameter_path(layers[0][0]), names))
-    unfrozen = [("params", *key[1:]) if key[:1] == (FROZEN,) else key for key in keys]
-    return stacked, [candidate for key, made in zip(keys, unfrozen, strict=True)
-                     for candidate in (key, ("params", *key), made)]
+    candidates = []
+    for key in keys:
+        candidates.append(key)
+        if FROZEN in key or "params" in key:
+            candidates.extend(name for name in dense_paths(key) if name != key)
+        else:
+            candidates.append(("params", *key))
+    return stacked, candidates
 
 
 def declared_dispatch(path) -> str:
