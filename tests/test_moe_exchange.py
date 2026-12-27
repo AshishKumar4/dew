@@ -1165,21 +1165,27 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
             lowered = jax.jit(lambda p, x: model.apply(p, x, decode=False)).trace(
                 param_specs, prompt_spec).lower()
             exe = lowered.compile()
-        ragged = [inst.element for inst in hlo_instructions(exe).values()
-                  if inst.op == "ragged-all-to-all" and inst.element]
+        ops = hlo_instructions(exe).values()
+        ragged = [inst.element for inst in ops if inst.op == "ragged-all-to-all" and inst.element]
         quant_calls = sum(1 for call in kernel_calls(lowered, unrun=True)
                           if call.kind == "rime" and call.name == "block_quantize")
-        binaries = assembled.binaries(exe)
-        return ragged.count("bf16"), ragged.count("u8"), quant_calls, binaries
+        if wired:
+            # Count the surviving launches after fusion. The exchange still needs a native
+            # producer of MXFP8 codes and their byte scales, and each launch needs a cubin.
+            native = [inst for inst in ops if inst.target == "__rime$kernel"]
+            assert any({"f8e4m3fn", "u8"} <= set(inst.arrays) for inst in native), native
+            binaries = assembled.binaries(exe)
+            assert sum(b.kind == "rime" for b in binaries) == len(native), (native, binaries)
+            assert not any(b.frame for b in binaries), binaries
+        return ragged.count("bf16"), ragged.count("u8"), quant_calls
 
-    plain_bf16, plain_u8, plain_quants, _ = compile_wired(wired=False)
-    wired_bf16, wired_u8, wired_quants, wired_binaries = compile_wired(wired=True)
+    plain_bf16, plain_u8, plain_quants = compile_wired(wired=False)
+    wired_bf16, wired_u8, wired_quants = compile_wired(wired=True)
     assert plain_u8 == 0 and wired_u8 >= 1 and wired_bf16 < plain_bf16, (
         plain_bf16, plain_u8, wired_bf16, wired_u8)
     # Without carrying typed MxFp8 across landing, wired generation runs an extra quantizer launch after
     # decoding the landed rows.
     assert plain_quants >= 1 and wired_quants == plain_quants, (wired_quants, plain_quants)
-    assert not any(b.frame for b in wired_binaries), wired_binaries
 
 
 def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, prompts, cpu_mesh) -> None:
