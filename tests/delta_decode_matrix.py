@@ -21,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from kernel_matrix import AXES, matrix_cell
+from model_support import decode_through
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from test_linear_attention import fused_case, fused_layer
 
@@ -64,16 +65,6 @@ class Layer:
     groups: int
 
 
-def _prefilled(module, variables, seed: int, width: int, rows: int = 3):
-    """`module`'s cache after a 3-token prefill of `rows` rows and `DECODED` tokens after it, by seed."""
-    drawn = np.random.default_rng(seed).standard_normal((rows, 3 + DECODED, width))
-    x = jnp.asarray(drawn.astype(np.float32))
-    step = MixerCall(decode=True)
-    allocated = module.apply(variables, x[:, :1], step, mutable=["cache"])[1]
-    cache = module.apply({**variables, **allocated}, x[:, :3], step, mutable=["cache"])[1]["cache"]
-    return cache, x[:, 3:]
-
-
 def _delta_net(seed: int, held, rows: int = 3):
     """A gated delta net's draw of `rows` rows (`fused_case`, Qwen3.5's widths at four heads), its state held
     in `held`."""
@@ -95,13 +86,19 @@ def _mamba2(dtype=jnp.float32):
 
 
 def _drawn_of(make):
-    """A draw of `make()`'s variables by seed, its cache after a prefill of `rows` rows and its tokens
-    (`_prefilled`)."""
+    """A layer's weights, cache after three tokens and following decode tokens. Compile the
+    initialization and prefill together once for each shape, as for the gated delta net."""
+    @jax.jit
+    def prefilled(key, hidden):
+        module = make()
+        variables = nn.unbox(module.init(key, jnp.zeros_like(hidden[:, :1])))
+        return variables, decode_through(module, variables, hidden, prefill=hidden.shape[1])[2]
+
     def draw(seed: int, held, rows: int = 3):
         del held
-        module = make()
-        variables = nn.unbox(module.init(jax.random.key(seed), jnp.zeros((rows, 1, 64))))
-        return variables, *_prefilled(module, variables, seed, 64, rows)
+        drawn = np.random.default_rng(seed).standard_normal((rows, 3 + DECODED, 64))
+        x = jnp.asarray(drawn.astype(np.float32))
+        return *prefilled(jax.random.key(seed), x[:, :3]), x[:, 3:]
     return draw
 
 
@@ -210,10 +207,10 @@ def on_par(case: tuple[str, ...], layer: Layer | None = None) -> None:
     # Off a GPU the case's GPU assumed: Rime's launches (the fused step's, the staged one's) lower to their
     # composites' meaning there, not an interpreter's.
     with generation.assumed(named["generation"] if interprets() else None):
-        # Its routes read from one draw's tokens: a check-1 site's judge pools its map tasks' records, running
-        # none.
+        # Read the routes as they trace. The numerical comparison runs the tokens on every draw.
         found = []
-        _decoded(module, named["kernel"], layer.state, found)(*draw(0))
+        shapes = jax.eval_shape(functools.partial(draw, 0))
+        jax.eval_shape(_decoded(module, named["kernel"], layer.state, found), *shapes)
         taken = _choices(found)
         assert all(choice in CHOICES or REFERENCES.get(choice) == kernel for choice, kernel in taken), taken
         assert (DELTA_DECODE.choice, named["kernel"]) in taken

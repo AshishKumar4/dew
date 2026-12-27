@@ -410,15 +410,14 @@ def fused_layer(heads, width, dtype) -> GatedDeltaNet:
 def fused_prefill(heads, width, dtype):
     """`fused_layer`, and its weights from a key and its cache after a prefill of hidden states by one
     program, which every seed of a check's draws runs."""
-    layer, step = fused_layer(heads, width, dtype), MixerCall(decode=True)
+    layer = fused_layer(heads, width, dtype)
 
     @jax.jit
     def prefilled(key, hidden):
         variables = nn.unbox(layer.init(key, hidden[:, :1]))
         variables = {**variables, "params": {**variables["params"], "A_log": jnp.linspace(-1.0, 1.0, heads),
                                              "dt_bias": jnp.linspace(0.5, 1.5, heads)}}
-        allocated = layer.apply(variables, hidden[:, :1], step, mutable=["cache"])[1]
-        return variables, layer.apply({**variables, **allocated}, hidden, step, mutable=["cache"])[1]["cache"]
+        return variables, decode_through(layer, variables, hidden, prefill=hidden.shape[1])[2]
 
     return layer, prefilled
 

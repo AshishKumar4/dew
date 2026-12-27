@@ -429,15 +429,18 @@ def test_the_selective_scan_matrix_holds_on_this_gpu():
     run_cells(kernel_matrix.cells_on("selective_scan", "gpu"))
 
 
-@kernel_matrix.on_its_gpus("channel_walk")
-def test_the_channel_walk_matrix_holds_on_this_gpu():
-    """The channel walk's check-1 matrix (`walk_matrix`): its training step on par, every cell on its
-    own GPU."""
-    run_cells(kernel_matrix.cells_on("channel_walk", "gpu"))
+WALK_PARTS = 4
+"""Separate the four Hopper cells of each matrix. Each walk compiles a token-by-token reverse
+and each decode layer builds its own prefill and cache."""
 
 
-@kernel_matrix.on_its_gpus("delta_decode")
-def test_the_delta_decode_matrix_holds_on_this_gpu():
-    """The recurrent decode's check-1 matrix (`delta_decode_matrix`): a decode token on each decode
-    kernel on par with the portable step, every cell on its own GPU."""
-    run_cells(kernel_matrix.cells_on("delta_decode", "gpu"))
+@kernel_matrix.in_parts_on_its_gpus("channel_walk", WALK_PARTS)
+def test_the_channel_walk_matrix_holds_on_this_gpu(part):
+    """The channel walk's training step, each cell on its own GPU."""
+    run_cells(parted(kernel_matrix.cells_on("channel_walk", "gpu"), part, WALK_PARTS))
+
+
+@kernel_matrix.in_parts_on_its_gpus("delta_decode", WALK_PARTS)
+def test_the_delta_decode_matrix_holds_on_this_gpu(part):
+    """Decode tokens on each recurrent kernel on par with the portable step."""
+    run_cells(parted(kernel_matrix.cells_on("delta_decode", "gpu"), part, WALK_PARTS))
