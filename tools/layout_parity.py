@@ -1142,10 +1142,16 @@ class Judge:
         audited(loss, kinds, state.variables["params"], first, self.label, wide=False)
 
     @property
-    def flops_per_device(self) -> float | None:
-        """The one-device reference's FLOPs, read with its draws where they are kept (`References.noted`),
-        so a run of prepared draws compiles no reference."""
-        return self.references.noted("flops", self.case, lambda: self.arm.compiled["flops_per_device"])
+    def work_per_device(self) -> tuple[float, float] | None:
+        """The one-device reference's FLOPs, at their most and the share of those its data decides
+        (`compiled_record`'s), read with its draws where they are kept (`References.noted`), so a run of
+        prepared draws compiles no reference."""
+        def work() -> list[float] | None:
+            most, bounded = self.arm.compiled["flops_per_device"], self.arm.compiled["bounded_per_device"]
+            return None if not most else [most, bounded]
+
+        noted = self.references.noted("work", self.case, work)
+        return None if noted is None else (noted[0], noted[1])
 
     def reference(self, seed: int) -> Drawn:
         return self._drawn_reference(seed)
@@ -1408,19 +1414,22 @@ def flops_bound(fields: Mapping[str, int], replicated: float = 0.0) -> float:
 
 
 def count_flops(row: dict[str, Any], compiled: Mapping[str, Any], fields: Layout,
-                reference_flops: float | None) -> None:
-    """`row` takes its layout's FLOPs against one device's: its devices' together over the
-    reference's `reference_flops`, held to `flops_bound`, REDUNDANT where the row works and even the least
-    its devices compute is past it. Work its data decides, which the step states at its most
-    (`StepFlops.bounded`: a dropless routing's every round, as many as its shards where it takes one or
-    two), may be none of it: the least is the rest (`flops_least`), and the most (`flops_ratio`) proves no
+                reference: tuple[float, float] | None) -> None:
+    """`row` takes its layout's FLOPs against one device's: its devices' together over the `reference`'s
+    (`Judge.work_per_device`), held to `flops_bound`, REDUNDANT where the row works and even the least its
+    devices compute is past the least the reference does. Work its data decides, which a step states at its
+    most (`StepFlops.bounded`: a dropless routing's every round, as many as its shards where it takes one or
+    two), may be none of it, on the layout and on the reference alike: the least is the rest of each, the
+    layout's over the reference's (`flops_least`: over the reference's most, a layout whose rounds are
+    most of its work read none of the rest as redundant), and the most (`flops_ratio`) proves no
     layout REDUNDANT, as it ranks no layout's price (`dew.training.memory.device_price`, row 20752)."""
-    if not (compiled["flops_per_device"] and reference_flops):
+    if not (compiled["flops_per_device"] and reference):
         return
+    most, bounded = reference
     # Above one when devices compute what one device need not.
     devices = math.prod(compiled["mesh"].values())
-    ratio = compiled["flops_per_device"] * devices / reference_flops
-    least = (compiled["flops_per_device"] - compiled["bounded_per_device"]) * devices / reference_flops
+    ratio = compiled["flops_per_device"] * devices / most
+    least = (compiled["flops_per_device"] - compiled["bounded_per_device"]) * devices / (most - bounded)
     row.update(flops_ratio=ratio, flops_least=least,
                flops_bound=flops_bound(sizes(fields), compiled["replicated"]))
     if row["status"] == "works" and least > row["flops_bound"]:
@@ -1472,7 +1481,7 @@ def prepared(models: Sequence[str], *, dtype: str, seeds: int | Mapping[str, int
             _, reference = model_case(model, dtype, mixture, objective)
             judge = Judge(reference, references, model)
             judge.audit()
-            flops = judge.flops_per_device
+            work = judge.work_per_device
             if count == 0:
                 judge.reference(0)
             for seed in range(draws):
@@ -1481,7 +1490,7 @@ def prepared(models: Sequence[str], *, dtype: str, seeds: int | Mapping[str, int
             whole = False
             speak(f"[{model}] reference error {type(error).__name__}: {error}"[:400])
             continue
-        speak(f"[{model}] {draws or 1} draws, the reference's {flops} FLOPs a device, "
+        speak(f"[{model}] {draws or 1} draws, the reference's FLOPs a device (most, data-decided) {work}, "
               f"{time.perf_counter() - started:.0f} s")
     return whole
 
@@ -1540,7 +1549,7 @@ def run(models: Sequence[str], layouts: Sequence[str], *, dtype: str, seeds: int
                     ran(model, name, arm, judge, first) if count == 0
                     else judged(model, name, arm, judge, count, window))))
                 if arm.compiled["flops_per_device"]:
-                    count_flops(row, arm.compiled, LAYOUTS[name], judge.flops_per_device)
+                    count_flops(row, arm.compiled, LAYOUTS[name], judge.work_per_device)
             except LayoutRefused as refusal:
                 row.update(status="refused", reason=str(refusal))
             except Exception as error:  # a failing layout is a row of the matrix
