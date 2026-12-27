@@ -105,6 +105,29 @@ def test_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
         assert routes(None) == routes(7) == {("rime", None)}
 
 
+def test_a_named_handoff_does_not_force_a_tpu_scan_on_a_gpu():
+    """An fp32 linear scan at highest precision needs whole products. Only a direct request for
+    the TPU kernel may run it off a TPU. Naming Rime must not force that second kernel too."""
+    from dew.nn.kernels.recurrence import Hooks
+
+    tokens = S((2, 128, 4, 32), F32)
+    gates = S(tokens.shape[:-1], F32)
+    hooks = Hooks(decay="scalar", delta=False, write_gate=True)
+
+    def scan(q, k, v, decay, gate):
+        return recurrence_chunk.chunk(hooks, Chunk(q, k, v, log_decay=decay, beta=gate))
+
+    def chosen(device, kernel):
+        with generation.chosen(gated_delta_rule=kernel):
+            found = _measured_routes(Choice.GATED_DELTA_RULE, device, scan,
+                                     tokens, tokens, tokens, gates, gates)
+        return {name for name, _ in found}
+
+    with jax.default_matmul_precision("highest"):
+        assert chosen("sm90", "rime") == {"xla"}
+        assert chosen("sm90", "tpu") == chosen("v6e", "tpu") == {"tpu"}
+
+
 def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tensor_memory():
     """Qwen3.5-27B's bf16 gated delta net on a B200 with the port of fla's kernels named: its forward and its
     gradient both take the port, the gradient's dq/dk/dw/dg launch (`fla_gdn.ChunkBwdDqkwg`) stepping past
