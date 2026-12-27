@@ -17,6 +17,8 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.extend import core as jcore
 from jax.extend.core import primitives
 
+from dew.nn import residuals
+
 
 def _named(value):
     """A parametrized primitive's id, its own name; any other argument's as pytest names it."""
@@ -314,6 +316,7 @@ def _off_by_one_element(result):
     (jax.lax.rev_p, lambda a: jax.lax.rev(a, (0, 1)), [np.float32(np.arange(12).reshape(3, 4))]),
     (jax.lax.split_p, lambda a: jax.lax.split(a, (1, 3), axis=1), [np.float32(np.arange(12).reshape(3, 4))]),
     (primitives.name_p, lambda a: checkpoint_name(a, "held"), [np.float32([1, 2, 3])]),
+    (residuals.offered_p, lambda a: residuals.offer("held", a, held=1), [np.float32([1, -0.0, 3])]),
     (jax.lax.dynamic_slice_p, lambda a, i: jax.lax.dynamic_slice(a, (i, 1), (2, 2)),
      [np.float32(np.arange(12).reshape(4, 3)), np.int32(3)]),
     (jax.lax.sort_p, jax.lax.sort, [np.float32([2, -0.0, 0.0, np.nan, -np.inf, 1, 1, -1])]),
@@ -353,7 +356,7 @@ def _off_by_one_element(result):
     (jax.lax.dynamic_update_slice_p, lambda a, u, i: jax.lax.dynamic_update_slice(a, u, (i, 1)),
      [np.float32(np.arange(12).reshape(4, 3)), np.float32(-np.ones((2, 2))), np.int32(3)]),
 ], ids=["pad", "iota", "gather", "gather clipped", "gather filled", "gather batched", "gather clipped bf16",
-        "gather bf16", "stack", "barrier", "rev", "split", "name", "dynamic slice clamped", "sort",
+        "gather bf16", "stack", "barrier", "rev", "split", "name", "offer", "dynamic slice clamped", "sort",
         "sort keyed", "sort keyed zeros and nans", "top_k", "unstack",
         "tile", "stop_gradient", "xor", "shift", "rem", "rem float", "sign", "sign int", "round even",
         "round away", "reduce to bf16", "reduce to e4m3", "scatter", "scatter bool", "ceil", "clz",
@@ -361,8 +364,8 @@ def _off_by_one_element(result):
 def test_each_move_holds_its_own_result_and_refuses_one_element_off_it(primitive, fn, operands):
     """Every move check 2 certifies by a numpy oracle of XLA's semantics (`CONTRACTS`), padding with
     interior and negative edges, an iota, a gather in each mode and batched, a stack, an optimization
-    barrier of two operands, a reversal, a split in two, a checkpoint primitive, a dynamic slice clamped to
-    fit,
+    barrier of two operands, a reversal, a split in two, a saved or offered residual, a dynamic slice
+    clamped to fit,
     a sort in the total order (its zeros and NaNs placed) and keyed (its zeros tied and its NaNs, either
     sign, last), a top_k, an unstack, a tile, a
     stop_gradient, the integer bit operations, a remainder, a sign, a rounding to an integral value either

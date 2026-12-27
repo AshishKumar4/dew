@@ -19,6 +19,7 @@ from jax.extend.core import primitives
 from dew.nn import programs
 from dew.nn.kernels.options import RIME_REWRITER_PASS
 from dew.nn.precision import FP32_SUMS
+from dew.nn.residuals import offered_p
 
 
 def float64_host() -> jax.Device | None:
@@ -127,15 +128,19 @@ def _widened_on_device(leaves: list) -> list:
     return [leaf.astype(_wide(leaf.dtype)) for leaf in leaves]
 
 
-EXACT = frozenset({jax.lax.neg_p, jax.lax.abs_p, jax.lax.max_p, jax.lax.min_p, jax.lax.select_n_p,
-    jax.lax.copy_p, jax.lax.iota_p, jax.lax.sign_p, jax.lax.floor_p, jax.lax.ceil_p, jax.lax.round_p,
-    jax.lax.reduce_max_p, jax.lax.reduce_min_p, jax.lax.argmax_p, jax.lax.argmin_p, jax.lax.eq_p,
-    jax.lax.ne_p, jax.lax.lt_p, jax.lax.le_p, jax.lax.gt_p, jax.lax.ge_p, jax.lax.and_p, jax.lax.or_p,
-    jax.lax.not_p, jax.lax.xor_p, jax.lax.clamp_p, jax.lax.is_finite_p, jax.lax.stop_gradient_p,
-    jax.lax.optimization_barrier_p, jax.lax.cummax_p, jax.lax.cummin_p, jax.lax.sort_p, jax.lax.top_k_p,
+IDENTITIES = frozenset({jax.lax.copy_p, jax.lax.optimization_barrier_p, primitives.name_p, offered_p})
+"""A copy, a scheduling barrier and a saved or offered residual preserve every bit and every sum's terms."""
+
+
+EXACT = frozenset({*IDENTITIES, jax.lax.neg_p, jax.lax.abs_p, jax.lax.max_p, jax.lax.min_p,
+    jax.lax.select_n_p, jax.lax.iota_p, jax.lax.sign_p, jax.lax.floor_p, jax.lax.ceil_p,
+    jax.lax.round_p, jax.lax.reduce_max_p, jax.lax.reduce_min_p, jax.lax.argmax_p, jax.lax.argmin_p,
+    jax.lax.eq_p, jax.lax.ne_p, jax.lax.lt_p, jax.lax.le_p, jax.lax.gt_p, jax.lax.ge_p,
+    jax.lax.and_p, jax.lax.or_p, jax.lax.not_p, jax.lax.xor_p, jax.lax.clamp_p, jax.lax.is_finite_p,
+    jax.lax.stop_gradient_p, jax.lax.cummax_p, jax.lax.cummin_p, jax.lax.sort_p, jax.lax.top_k_p,
     jax.lax.shift_left_p,
     jax.lax.shift_right_logical_p, jax.lax.shift_right_arithmetic_p, jax.lax.population_count_p,
-    jax.lax.rem_p, primitives.name_p, jax.lax.nextafter_p, primitives.random_bits_p, primitives.random_seed_p,
+    jax.lax.rem_p, jax.lax.nextafter_p, primitives.random_bits_p, primitives.random_seed_p,
     primitives.random_wrap_p, primitives.random_unwrap_p, primitives.threefry2x32_p, jax.lax.scatter_p,
     jax.lax.stack_p, jax.lax.unstack_p, jax.lax.bitcast_convert_type_p, jax.lax.device_put_p,
     jax.lax.sharding_constraint_p, primitives.pvary_p, primitives.reshard_p, jax.lax.reduce_and_p,
