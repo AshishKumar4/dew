@@ -59,15 +59,19 @@ def _normalize_attr(value: AttrInput) -> bool | int | float | str | tuple[int, .
 @dataclasses.dataclass
 class _Planning:
     """An open planner (`planned`): the target it plans for and the verdict each composite traced within it
-    adds, `(name, None)` where the planner takes the call, else `(name, its reason)`."""
+    adds, `(name, None)` where the planner takes the call, else `(name, its reason)`; `apart` where a marked
+    span traces within it (`_planning_apart`), whose trace is taken again outside any planner, so each
+    composite in it is its decomposition's value, not a probe's placeholder."""
 
     target_sm: str
     verdicts: list[tuple[str, str | None]] = dataclasses.field(default_factory=list)
+    apart: bool = False
 
 
 def _planning_apart(planning: _Planning) -> _Planning:
-    """A fresh planner for the same target: what a trace collecting apart within one holds (`_PLANNING`)."""
-    return _Planning(planning.target_sm)
+    """A fresh planner for the same target: what a trace collecting apart within one holds (`_PLANNING`), a
+    marked span's, which `Recorded.replay` takes again as the program's own."""
+    return _Planning(planning.target_sm, apart=True)
 
 
 _PLANNING: contextvars.ContextVar[_Planning | None] = _cache.collecting(
@@ -364,6 +368,8 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         jax.monitoring.record_event("/dew/rime/plan", composite=name, target=planning.target_sm)
         plan = composite_plan(planning.target_sm, name, decomposition, clean, args)
         planning.verdicts.append((name, _verdict(plan)))
+        if planning.apart:
+            return decomposition(*args, **clean)
         # Its results as the planner's probe reads them, their types alone: the decomposition traced once
         # for every call alike (`_results_of`, as the plan's), never again for each launch a probe traces.
         tree, typed = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
