@@ -11,7 +11,7 @@ import jax
 import numpy as np
 from jax import lax, numpy as jnp
 
-from dew.nn.sharding import explicit_spec
+from dew.nn.sharding import explicit_spec, rows_taken
 
 
 @functools.partial(jax.tree_util.register_dataclass, data_fields=['table'], meta_fields=['slots', 'in_range'])
@@ -70,7 +70,7 @@ def rows_gathered_wide(x: jax.Array, rows: jax.Array | Gather) -> jax.Array:
 
     rows = gather_rows(rows)
     if jnp.dtype(at_least_fp32(x.dtype)) == jnp.dtype(x.dtype):
-        return x[rows]
+        return rows_taken(x, rows)
     return _wide_rows()(x, rows)
 
 
@@ -78,15 +78,16 @@ def rows_gathered_wide(x: jax.Array, rows: jax.Array | Gather) -> jax.Array:
 def _wide_rows():
     """`rows_gathered_wide`'s gather of narrow rows bound with its reverse (`bind`'s stated reverse): the
     rows as they are, their meaning the gather of `x` widened (exact either way), and their cotangents
-    summed into each row in at least fp32 and rounded once, JAX's own transpose of that widened gather."""
+    summed into each row in at least fp32 and rounded once, as in the grouped product."""
     from dew.nn.derivatives import Realization, Statement, bind
+    from dew.nn.kernels.routed import tokens_summed
     from dew.nn.precision import at_least_fp32
 
     def meaning(x, rows):
-        return x.astype(at_least_fp32(x.dtype))[rows].astype(x.dtype)
+        return rows_taken(x.astype(at_least_fp32(x.dtype)), rows).astype(x.dtype)
 
     def value(x, rows):
-        return x[rows]
+        return rows_taken(x, rows)
 
     def pulled(saved, operands, cotangent, live):
         del saved
@@ -96,9 +97,7 @@ def _wide_rows():
         def cotangent_of(index: int):
             if index == 1:
                 return jax.custom_derivatives.zero_from_primal(rows)
-            held = jax.ShapeDtypeStruct.like(x).update(dtype=wide)
-            (summed,) = jax.linear_transpose(lambda wide_x: wide_x[rows], held)(cotangent.astype(wide))
-            return summed.astype(x.dtype)
+            return tokens_summed(cotangent.astype(wide), x, rows, None)
 
         return tuple(cotangent_of(index) for index in live)
 

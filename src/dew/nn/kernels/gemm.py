@@ -130,7 +130,7 @@ from dew.nn.kernels.product import (
 from dew.nn.kernels.routed import tokens_summed
 from dew.nn.precision import at_least_fp32, rounded_operand, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
-from dew.nn.sharding import launched_whole, placed_zeros, varying_like
+from dew.nn.sharding import launched_whole, placed_zeros, rows_taken, varying_like
 
 if TYPE_CHECKING:
     from dew._rime.composites import Quote
@@ -200,13 +200,13 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
         transpose_rhs, paired, prologue_meaning, out_dtypes, beside, selected, summed_as, gather))
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
     if isinstance(rhs, MxFp8Bank):
-        lhs, gather = _packed_rows(lhs, group_sizes, gather)
         rhs, layer, mx_out = _mxfp8_served(
             lhs, rhs, group_sizes, refused, compute=compute, precision=precision, epilogue=epilogue,
             out_dtype=out_dtype, layer=layer, gather=gather, scatter=scatter,
             interpret_on_cpu=interpret_on_cpu)
         if mx_out is not None:
             return mx_out
+        group_sizes = _packed_sizes(group_sizes, gather)
     if isinstance(rhs, WORD_PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
                             layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
@@ -413,7 +413,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     tabled = after + len(matrices) - 1 + (first is not None) + (gather is not None)  # the scatter's leaves
     d_lhs, d_prologue, emitted, d_weights, weighed = None, (), None, None, None
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
-        pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
+        pulled_lhs = tokens if (gather is None or prologue is None) else rows_taken(tokens, rows_of)
         read_options = {**options, 'gather': read}  # the input gradient's products' call options
         if isinstance(scatter, combined.Combined):
             # The input gradient's product, wide, weighed (`combined.pulled`, the routes' weights' too).
@@ -421,7 +421,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
                                         read_options, wide_rows=True)[0]
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *hook_sides.rows(
                         prologue_arrays, prologue_axes, group_sizes, pulled_lhs.shape[0]))
-                    if callable(prologue) else tokens if gather is None else tokens[rows_of])
+                    if callable(prologue) else tokens if gather is None else rows_taken(tokens, rows_of))
             d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
             d_lhs, d_prologue = ((d_operand if gather is not None else d_operand.astype(tokens.dtype), ())
                                  if prologue is None else
@@ -562,13 +562,16 @@ def _packed_takes(refused: tuple) -> bool:
                for given in refused)
 
 
-def _packed_rows(rows, sizes, gather) -> tuple:
-    """Grouped launches gather in the kernel. A dense launch takes the selected rows directly."""
-    if gather is None:
-        return rows, None
-    if sizes is None:
-        return rows_gathered_wide(rows, gather), None
-    return rows, gather_rows(gather)
+def _packed_sizes(sizes, gather, *, rows=None):
+    """A table over one matrix routes one group. Keep the table until its FP32 pullback.
+
+    A packed kernel also takes the size of an ungathered dense call. Build that operand
+    only after selection, when the launch needs it.
+    """
+    if sizes is not None:
+        return sizes
+    walked = rows if gather is None else gather
+    return None if walked is None else jnp.asarray([walked.shape[0]], jnp.int32)
 
 
 def _packed_groups(matrix, group_sizes, layer) -> tuple:
@@ -603,13 +606,14 @@ def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, 
     if (epilogue.fn is None and _packed_takes(refused) and not isinstance(scatter, combined.Combined)
             and compute_dt == jnp.dtype(jnp.bfloat16) and not asked.promoted and asked.refusal is None
             and stated_algorithm(precision) is None):
-        dense = group_sizes is None
-        case = PackedCase.of(lhs, rhs.codes, rhs.scales, sizes, gather, layer, MXFP8_READ)
+        table = None if gather is None else gather_rows(gather)
+        case = PackedCase.of(lhs, rhs.codes, rhs.scales, sizes, table, layer, MXFP8_READ)
         if selection.select(MXFP8_BANK, case).kernel == 'rime':
-            sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if sizes is None else jnp.asarray(sizes)
+            sizes = jnp.asarray(_packed_sizes(sizes, table, rows=lhs), jnp.int32)
             first = None if layer is None else jnp.asarray(layer, jnp.int32) * rhs.codes.shape[1]
-            operands = (lhs, jnp.asarray(rhs.codes), jnp.asarray(rhs.scales), sizes, gather, first)
-            out = _packed(*operands, interpret_on_cpu, dense=dense, launch=case.packed[0], bank=MxFp8Bank)
+            operands = (lhs, jnp.asarray(rhs.codes), jnp.asarray(rhs.scales), sizes, table, first)
+            out = _packed(*operands, interpret_on_cpu, dense=case.dense, launch=case.packed[0],
+                          bank=MxFp8Bank)
             return rhs, layer, scattered(out, scatter).astype(out_dt)
     selected = rhs.layer(layer, sizes.shape[0]) if layer is not None else rhs
     return launches.tied(selected, lhs).decoded(compute_dt), None, None
@@ -1027,7 +1031,7 @@ class PackedCase:
         first = None if layer is None else jax.ShapeDtypeStruct((), jnp.int32)
         operands = _abstract(rows, grouped_spec(stored), grouped_spec(scales), sizes, gather, first)
         whole = launched_whole(lhs, stored, scales, groups, gather, layer)
-        return cls(operands, groups is None, whole, lhs.shape[1], read)
+        return cls(operands, groups is None and gather is None, whole, lhs.shape[1], read)
 
     @property
     def groups(self) -> int:
@@ -1120,18 +1124,17 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
     matrix, group_sizes, layer = _packed_groups(matrix, group_sizes, layer)
-    lhs, gather = _packed_rows(lhs, group_sizes, gather)
+    gather = None if gather is None else gather_rows(gather)
     # Packed launches multiply all stored stages. The ordinary product uses the logical depth.
     past = 8 * matrix.words.shape[-1] - lhs.shape[-1]
     case = PackedCase.of(lhs, matrix.words, matrix.scales, group_sizes, gather, layer, NVFP4_READ, past=past)
-    dense = group_sizes is None
     bank = matrix if layer is None else matrix.layer(layer, case.groups)
     if selection.select(NVFP4, case).kernel == PACKED.name:
         words, scales = jnp.asarray(matrix.words), jnp.asarray(matrix.scales)
-        sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if group_sizes is None else group_sizes
+        sizes = _packed_sizes(group_sizes, gather, rows=lhs)
         first = None if layer is None else jnp.asarray(layer, jnp.int32) * matrix.shape[1]
         product: Callable[..., jax.Array] = functools.partial(
-            _packed, interpret=interpret_on_cpu, dense=dense, launch=case.packed[0])
+            _packed, interpret=interpret_on_cpu, dense=case.dense, launch=case.packed[0])
         operands = (words, scales, sizes, gather, first)
         held = lhs if not past else jnp.pad(lhs, ((0, 0), (0, past)))
     else:
@@ -1139,7 +1142,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
         # Each product of two bfloat16 values is exact in fp32, so the default precision is the exact
         # product's, whatever precision the program defaults to (`decoded_product`, the bank decoded in it).
         product = functools.partial(decoded_product, interpret_on_cpu=interpret_on_cpu)
-        operands = (bank, group_sizes, gather)
+        operands = (bank, _packed_sizes(group_sizes, gather), gather)
     # The frozen tensor scale (a matrix's, its columns', a group's: each row its group's, in `factored`) and
     # the owed 2^8.
     scale = jax.lax.stop_gradient(jnp.asarray(bank.scale, jnp.float32))
@@ -1182,7 +1185,8 @@ def _packed_portable(rows, words, scales, sizes, gather, first, *, bank: Callabl
     exact (the default precision the exact one's), summed in fp32."""
     matrices = _layer_decoded(words, scales, sizes, first, rows, bank=bank)
     rows = rounded_operand(rows, jnp.bfloat16)
-    return xla_products.xla_ragged_dot(rows if gather is None else rows[gather], matrices, sizes,
+    selected = rows if gather is None else rows_taken(rows, gather)
+    return xla_products.xla_ragged_dot(selected, matrices, sizes,
                                        precision=jax.lax.Precision.DEFAULT,
                                        preferred_element_type=jnp.float32)
 
@@ -1226,7 +1230,7 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
         d_rows = wide_transpose(cotangent, matrices[0] if dense else matrices, None if dense else sizes,
                                 interpret_on_cpu=interpret)
         if gather is not None:
-            d_rows = jnp.zeros_like(rows, dtype=d_rows.dtype).at[gather].add(d_rows)
+            d_rows = tokens_summed(d_rows, rows, gather, None)
         leaves = (d_rows.astype(rows.dtype), zero_from_primal(words), zero_from_primal(scales),
                   zero_from_primal(sizes), *(() if gather is None else (zero_from_primal(gather),)),
                   *(() if first is None else (zero_from_primal(first),)))
@@ -1987,7 +1991,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                  beside, *, direct_bf16: bool = False):
         config = XlaConfig(transpose_rhs, precision, dense=dense, direct_bf16=direct_bf16,
                            unreduced=unreduced)
-        return xla_mainloop(config, lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
+        operand = lhs if gather is None else rows_taken(lhs, gather_rows(gather))
+        return xla_mainloop(config, operand, rhs, group_sizes,
                             prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                             epilogue_axes, dtypes, several, paired=paired, first=first, beside=beside,
                             scatter=scatter)

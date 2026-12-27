@@ -11,7 +11,7 @@ import jax.numpy as jnp
 
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import launched_whole
+from dew.nn.sharding import explicit_spec, launched_whole, rows_taken
 
 from . import generation
 from .generation import INHERENT
@@ -132,7 +132,7 @@ def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
         return gather_sum(cotangent, table, dtype=dtype)
     # At least fp32 and the cotangent's own width (an fp64 output's rows under x64), rounded after the sum.
     wide = at_least_fp32(dtype, cotangent.dtype)
-    slots = cotangent[table.ravel()].astype(wide)
+    slots = rows_taken(cotangent, table.ravel()).astype(wide)
     return jnp.sum(slots.reshape(*table.shape, cotangent.shape[-1]), axis=1).astype(dtype)
 
 
@@ -143,5 +143,7 @@ def tokens_summed(rows: jax.Array, tokens: jax.Array, gather: jax.Array,
     -255.5, each rounded first, summed 0, not 0.5): read at each token's rows where the caller states them
     (`table`, `routes_summed`), else added in."""
     if table is None:
-        return jnp.zeros(tokens.shape, rows.dtype).at[gather].add(rows).astype(tokens.dtype)
+        summed = jnp.zeros_like(tokens, dtype=rows.dtype).at[gather].add(
+            rows, out_sharding=explicit_spec(tokens))
+        return summed.astype(tokens.dtype)
     return routes_summed(rows, table, tokens.dtype)
