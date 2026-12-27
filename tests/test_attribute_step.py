@@ -265,6 +265,29 @@ def test_a_step_with_native_scaled_products_charges_each_issues_own_peak(tmp_pat
     assert report["mfu_mixed_of_device_time"] == round(sum(prices.values()) / 2e-5, 4)
 
 
+@RIME_LAUNCHES
+def test_the_row_capacity_of_a_grouped_product_is_not_its_measured_work(tmp_path):
+    """Unrouted rows contribute no work. The plan can only state an upper bound."""
+    import jax
+    import jax.numpy as jnp
+    from kernel_compile import lowered_for
+
+    from dew._rime import composites
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    rows = jax.ShapeDtypeStruct((4096, 256), jnp.bfloat16)
+    offsets = jax.ShapeDtypeStruct((5,), jnp.int32)
+    program = lowered_for(composites.grouped_tgmm, (rows, rows, offsets), "sm103").compile()
+    ops = hlo_instructions(program)
+    calls = [name for name, op in ops.items() if op.target == "__rime$kernel" and op.bounded]
+    assert calls
+    captured(tmp_path, [("15", "custom-call", name, "", "", "1", 10.0, "") for name in calls])
+    report = attributed(tmp_path, program.as_text(), entry=BENCHMARK)
+    assert report["gemm_fraction_of_peak"] is None and report["gemm_lost_ms"] is None
+    assert not report["gemms_by_lost_time"]
+    assert all(op["kind"] == "gemm" and op["gflops"] is None for op in report["top_ops"])
+
+
 def test_the_step_program_is_the_one_the_device_timeline_spent_most_on(tmp_path):
     """The step is the program whose kernels took the device's time, though XProf's table, which attributes
     a step under command buffers in part, sums more self time to a bookkeeping program (a decision trainer's,

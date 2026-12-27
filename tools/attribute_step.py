@@ -329,8 +329,8 @@ class _Attributed:
     gemms: list = field(default_factory=list)
     layouts: list = field(default_factory=list)
     everything: list = field(default_factory=list)
-    model_work: Counter[str] = field(default_factory=Counter)
-    gemm_work: Counter[str] = field(default_factory=Counter)
+    model_work: dict[str, float] = field(default_factory=lambda: defaultdict(float))
+    gemm_work: dict[str, float] = field(default_factory=lambda: defaultdict(float))
     known_work: bool = True
     known_gemms: bool = True
     # The step's ops whose work the FLOP count leaves unsized (`HloInstruction.flops` None, or no op of the
@@ -371,7 +371,8 @@ def _attributed(rows: list, step: str, steps: int, ops: dict[str, HloInstruction
         # step's FLOP count counts it, None where that count leaves it unsized. XProf's own rates are no
         # measure of it: its model rate counts a cuBLAS weight-gradient GEMM at several times its work, and
         # its normalized rate guesses each op's precision (a step's GEMMs read past the device's peak).
-        flops, calls = (None, 0.0) if known is None else (known.flops, runs * known.runs)
+        flops = None if known is None or known.bounded else known.flops
+        calls = 0.0 if known is None else runs * known.runs
         if flops is None:
             found.unsized[kind] += 1
         # A row the timeline gave counts no calls (`timeline_rows`): its rate unknown.

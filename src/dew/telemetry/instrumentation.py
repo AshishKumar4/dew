@@ -651,6 +651,8 @@ class HloInstruction:
     """Product arithmetic issued by the kernel, where its plan or typed operands establish it."""
     model_flops: float | None = None
     """Model work of one invocation, excluding recomputation. None for unsized or bounded work."""
+    bounded: bool = False
+    """The hardware FLOPs are an upper bound, as for a group of rows of data-dependent size."""
 
 
 def _issue(op: _Instruction, elements: Mapping[str, str]) -> tuple[str | None, str | None]:
@@ -705,26 +707,33 @@ def hlo_instructions(source: str | Iterable[str] | bytes | hlo.Module | jax.stag
     sets."""
     computations, entry = _read(source)
     weights = {} if entry is None else _weights(computations, entry)
-    bodies: dict[str, tuple[frozenset[str], frozenset[Traced], float | None]] = {}
+    class Body(NamedTuple):
+        ops: frozenset[str]
+        traces: frozenset[Traced]
+        flops: float | None
+        bounded: bool
 
-    def fused(name: str,
-              seen: frozenset[str] = frozenset()) -> tuple[frozenset[str], frozenset[Traced], float | None]:
+    bodies: dict[str, Body] = {}
+
+    def fused(name: str, seen: frozenset[str] = frozenset()) -> Body:
         if name in bodies:
             return bodies[name]
         computation = computations.get(name)
         if computation is None or name in seen:
-            return frozenset(), frozenset(), 0.0
+            return Body(frozenset(), frozenset(), 0.0, False)
         ops = {instruction.op for instruction in computation.instructions.values()}
         names = {each for instruction in computation.instructions.values() for each in instruction.traced}
-        flops = _summed(_hardware(_instruction_flops(instruction, computation.shapes))
-                        for instruction in computation.instructions.values())
+        work = [_instruction_flops(op, computation.shapes) for op in computation.instructions.values()]
+        flops = _summed(map(_hardware, work))
+        bounded = any(part.bounded for part in work if part is not None)
         for instruction in computation.instructions.values():
             for called in instruction.called:
-                inner_ops, inner_names, inner_flops = fused(called, seen | {name})
+                inner_ops, inner_names, inner_flops, bound = fused(called, seen | {name})
                 ops |= inner_ops
                 names |= inner_names
                 flops = _summed((flops, inner_flops))
-        bodies[name] = frozenset(ops), frozenset(names), flops
+                bounded |= bound
+        bodies[name] = Body(frozenset(ops), frozenset(names), flops, bounded)
         return bodies[name]
 
     def parameters(computation: _Computation, operand: str) -> frozenset[str]:
@@ -742,11 +751,12 @@ def hlo_instructions(source: str | Iterable[str] | bytes | hlo.Module | jax.stag
         for name, instruction in computation.instructions.items():
             calls = instruction.called if instruction.op == 'fusion' else ()
             called = [fused(each) for each in calls]
-            ops = called[0][0] if len(called) == 1 else frozenset().union(*(each for each, _, _ in called))
-            names = frozenset(instruction.traced).union(*(each for _, each, _ in called))
+            ops = called[0].ops if len(called) == 1 else frozenset().union(*(body.ops for body in called))
+            names = frozenset(instruction.traced).union(*(body.traces for body in called))
             reads = frozenset().union(*(parameters(computation, each) for each in instruction.operands))
             work = _instruction_flops(instruction, computation.shapes)
-            flops = _summed([_hardware(work), *(each for _, _, each in called)])
+            flops = _summed([_hardware(work), *(body.flops for body in called)])
+            bounded = (work is not None and work.bounded) or any(body.bounded for body in called)
             family, arithmetic = _issue(instruction, computation.elements)
             model = None if work is None or work.bounded or called else (
                 0.0 if instruction.recomputed else work.model)
@@ -754,7 +764,8 @@ def hlo_instructions(source: str | Iterable[str] | bytes | hlo.Module | jax.stag
                                          tuple(instruction.operands), ops, instruction.recomputed, names,
                                          reads, flops, weights.get(called_as, 0.0), instruction.buffers,
                                          instruction.shapes, instruction.groups, computation.elements[name],
-                                         instruction.dims, instruction.arrays, family, arithmetic, model)
+                                         instruction.dims, instruction.arrays, family, arithmetic,
+                                         model, bounded)
     computations.clear()
     return found
 
