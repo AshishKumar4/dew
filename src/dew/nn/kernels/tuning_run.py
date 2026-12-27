@@ -354,8 +354,6 @@ class _Calibration:
     def _policy_for(self, sku: str, family: str) -> _CellPolicy | None:
         """Resolve fitted calibrators, distinct-feature threshold, and local feature bounding box ONCE
         per `(sku, family)` until `measured()` adds new rows; `None` when the cell is uncalibrated."""
-        from dew._rime import facts as cost
-
         key = (sku, family)
         if key in self._policies:
             return self._policies[key]
