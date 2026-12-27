@@ -417,9 +417,10 @@ def test_an_untied_mxfp8_head_exposes_the_vocabulary_rows_its_planes_encode():
 
     model = CausalTransformer(emb_features=64, num_heads=2, num_layers=1, vocab_size=96,
                               max_seq_len=8, tie_embeddings=False, dtype="bfloat16")
-    matrix = MxFp8Bank.of(jax.random.normal(jax.random.key(0), (64, 96)))
+    weights = jax.random.normal(jax.random.key(0), (64, 96))
+    matrix = MxFp8Bank.of(weights)
     rows = mxfp8_on_host(np.asarray(matrix.codes), np.asarray(matrix.scales))
-    pinned = matrix.codes.sharding.with_memory_kind("pinned_host")
+    pinned = weights.sharding.with_memory_kind("pinned_host")
     read = jax.jit(lambda bank: model.apply({QUANTIZATION: {"lm_head": {"kernel": bank}}},
                                            method=model.vocabulary_rows))
     for bank in (matrix, jax.device_put(matrix, pinned)):
