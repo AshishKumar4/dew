@@ -54,14 +54,15 @@ from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
 from .kernels.projections import (
     bias_epilogue,
+    device_rows,
     held_whole,
     joined_columns,
     kernel_path,
     mapped_shards,
+    planned_squares,
     recipe_joins,
     recipe_takes,
     shard_placement,
-    squared_product,
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .sharding import launched_whole, on_shards
@@ -350,33 +351,43 @@ def _projection(projection: nn.Module, x: jax.Array):
     stored, = leaves.stored
     once = bias is not None and _rounds_once(layer, inputs, matrix, bias, stored)
     path = kernel_path(layer)
-    if bias is None:
+    if bias is None or stored is None:
         shards = mapped_shards(x, (matrix,), (path,), inputs.dtype, layer.precision)
     else:
         bias_path = (*path[:-1], jax.tree_util.DictKey("bias"))
         placement = shard_placement(x, (*leaves.kernels, stored), (path, bias_path))
         shards = None if placement is None else placement[:2]
-    return leaves, shards, recipe, layer.precision, once
+    return leaves, shards, recipe, layer.precision, matrix, bias, once
 
 
 def squared_dense(projection: nn.Module, x: jax.Array, name, norm):
     """Project rows with their squared block sums when that regional price wins."""
     if (plan := _projection(projection, x)) is None:
         return None
-    leaves, shards, recipe, precision, once = plan
+    from .programs import on_each_device
+
+    leaves, shards, recipe, precision, weight, bias_shape, once = plan
     if recipe or (shards is None and not launched_whole(x, leaves.kernels, leaves.stored)):
+        return None
+    rows = (device_rows(x, shards[0]) if shards is not None else
+            jax.ShapeDtypeStruct((math.prod(x.shape[:-1]), x.shape[-1]), x.dtype))
+    after = NO_HOOK
+    if bias_shape is not None:
+        after = jax.eval_shape(lambda b: bias_epilogue(b, weight.shape[-1], rows.dtype, rounded_once=once),
+                               leaves.stored[0] if once else bias_shape)
+        if after is None:
+            return None
+    with on_each_device() if shards is not None else contextlib.nullcontext():
+        store = planned_squares(rows, weight, name, norm, precision=precision, epilogue=after)
+    if store is None:
         return None
     operands = prepared(x, leaves)
     inputs, matrix = operands.inputs[0], operands.kernels[0]
     side = operands.stored[0] if once else operands.biases[0]
 
-    def local(tokens, weight, bias=None):
-        rows = tokens.reshape(-1, tokens.shape[-1])
-        after = (NO_HOOK if bias is None else
-                 bias_epilogue(bias, weight.shape[-1], rows.dtype, rounded_once=once))
-        if after is None:
-            return None
-        out = squared_product(rows, weight, name, norm, precision=precision, epilogue=after)
+    def local(tokens, matrix, bias=None):
+        sides = jax.tree.map(lambda v: bias.reshape(v.shape), after.sides)
+        out = store(tokens.reshape(-1, tokens.shape[-1]), matrix, sides)
         return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
 
     # Widen before entering the map so each shard's bias sum leaves it in fp32.
@@ -393,8 +404,8 @@ def mapped_with(projection: Dense, x: jax.Array, before: Callable[[jax.Array], j
     `concatenates`): the caller's own call then."""
     if (plan := _projection(projection, x)) is None:
         return None
-    leaves, shards, _, _, _ = plan
-    if shards is None or leaves.stored[0] is not None:
+    leaves, shards, _, _, _, bias, _ = plan
+    if shards is None or bias is not None:
         return None
     operands = prepared(x, leaves)
     inputs, kernel = operands.inputs[0], operands.kernels[0]
