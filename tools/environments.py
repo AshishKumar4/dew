@@ -87,7 +87,8 @@ def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Pa
         [packages] = venv.glob("lib/python*/site-packages")
         # A new one, or one built before any held, but none its owner sealed: a CI node's session makes its own
         # read-only and checks each file of it.
-        if os.access(packages, os.W_OK) and not (holds := packages / "environment_used.pth").is_file():
+        holds = packages / "environment_used.pth"
+        if not holds.is_file() and os.access(packages, os.W_OK):
             used = venv.parent / f"{venv.name}.used"
             used.touch()
             holds.write_text(HOLDS.format(used=str(used)))
