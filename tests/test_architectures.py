@@ -214,7 +214,7 @@ LAYOUT_SEEDS: dict[str, int] = {
     "causal_transformer+gpt_oss": 256, "causal_transformer+deepseek_v2": 64,
     "causal_transformer+glm4_moe": 128, "causal_transformer+llama4": 32,
     "causal_transformer+gemma4_moe": 64, "causal_transformer+gemma3n": 64,
-    "causal_transformer+mla": 32, "causal_transformer+qwen35": 64,
+    "causal_transformer+mla": 32, "causal_transformer+qwen35": 512,
 }
 """Each cell's declared seeds for check 1 (`assert_as_exact`), the most any layout and step count took,
 sized paired by `seeds_for` (`dew_fn`, the layout's arm) on armada: every cell's arms share their
@@ -471,7 +471,7 @@ def test_architecture_trains_on_every_layout_as_on_one_device(case, steps, layou
 
 
 @pytest.mark.parametrize(("case", "steps", "layout"), QWEN35_CELLS, ids=cell_ids(QWEN35_CELLS))
-@pytest.mark.check1_shards(seeds=64, per_task=16)
+@pytest.mark.check1_shards(seeds=512, per_task=128)
 def test_a_qwen35_decoder_trains_on_every_layout_as_on_one_device(case, steps, layout, tmp_path):
     """`test_architecture_trains_on_every_layout_as_on_one_device` over the Qwen3.5 decoder."""
     assert_trains_on_the_layout_as_on_one_device(case, steps, layout, tmp_path)
