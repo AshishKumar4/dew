@@ -1,7 +1,6 @@
 """Worker isolation, Triton lowering reuse and launch placement."""
 
 import contextlib
-import sys
 import types
 
 import jax

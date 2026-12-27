@@ -275,7 +275,7 @@ def test_a_preconditioned_write_and_its_adjoint_cross_a_chunk(per_key):
 def test_the_rule_runs_in_a_shard_map_that_checks_varying_axes():
     """The chunked rule's rows split over a checked `shard_map`'s axis, its centers replicated: its output,
     final states and every operand's gradient finite, and the centers' gradient of the unsplit rule's
-    signs, the sum of each shard's (ReviewRecurrenceBatch: a pullback returning a shard's own centers'
+    signs, the sum of each shard's (a pullback returning a shard's own centers'
     cotangent to a replicated center is refused)."""
     from jax.sharding import Mesh, PartitionSpec
 
@@ -359,7 +359,7 @@ def test_the_squash_saturated_keeps_its_second_derivative():
     """The squash's second derivative where it saturates, `r = 2^25` (`1 + |r|` rounding to `|r|`): forward
     over reverse of `(s(r) - 1)^2 / 2` nonzero and of float64's sign, about `3 2^-100`, where the squash's
     derivative rule returned its primal as a quotient, which the second derivative took through the
-    quotient rule again and cancelled to zero (ReviewRecurrenceBatch)."""
+    quotient rule again and cancelled to zero."""
     from dew.nn.kernels.preconditioned import _squash
 
     def loss(r):
