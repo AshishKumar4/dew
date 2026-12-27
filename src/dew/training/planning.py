@@ -1505,16 +1505,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if parting.estimate and self.peaks_in_update(named[0]) and (split := parted(start)) is not None:
             return split
         # Try the most promising place first. Every split left untried remains available below.
-        split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted)
+        split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted, resumed)
         if split is not None:
             return split
-        if resumed is not None:
-            # On from where the start's walk stopped: its next split, down past a fit to the one after its
-            # miss, as its walk would have gone on.
-            self.at(start)
-            if (split := walked(candidates, resumed[0], self.fits_here, after,
-                                coarsest=resumed[1] + 1)) is not None:
-                return split
         missed = self.short(named[0])
         if (split := parted(start)) is not None:
             return split
@@ -1682,7 +1675,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def jumps(self, start: Rung, narrow: bool, group: int | None,
               candidates: Sequence[int], named: list[str], ask: Ask,
-              parted: Parted) -> tuple[int | None, list[Rung]]:
+              parted: Parted, resumed: tuple[int, int] | None = None) -> tuple[int | None, list[Rung]]:
         """Price one jump from the starting miss, at the split and narrow copies it missed with, and ask it:
         its place walked past a fit (`asked_jump`), its Newton-Schulz stacks parted where its miss leaves
         them so (`parted`). On a miss, price remaining places from its schedule. A jump priced closest
@@ -1695,6 +1688,17 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # exhausted when the schedules have no common unasked candidate.
         while True:
             jump = self.jumped(source, narrow, group, candidates, named[self.asked.index(source)])
+            if jump is None and resumed is not None:
+                # The deferred walk measures the missing product at the finer split.
+                # Use that schedule before changing XLA options or climbing every rung.
+                source = self.jumping = start
+                self.at(start)
+                split = walked(candidates, resumed[0], self.fits_here,
+                               functools.partial(self.after, candidates), coarsest=resumed[1] + 1)
+                self.jumping = resumed = None
+                if split is not None:
+                    return split, jumped
+                continue
             if jump is None:
                 break
             if jump.closest:
