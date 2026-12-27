@@ -1,12 +1,10 @@
-"""What every derivation shares (`derive`, `scan`, `carry`): the forms a declaration derives (`Derived`), its
+"""What every derivation shares (`scan`, `coupled_scan`, `carry`): the forms a scan derives (`Derived`), its
 refusal (`Refused`), the reading of a declaration's jaxpr (what a value reads, an equation's evaluation, a
-value's array type), a declaration traced with Dew's products as one each (`inlined`), and the one switch the
-templates take their derived forms behind (`derived`). An extracted form's value is `dew.algebra.walks`'
-(`evaluator`)."""
+value's array type) and a declaration traced with Dew's products as one each (`inlined`). An extracted form's
+value is `dew.algebra.walks`' (`evaluator`)."""
 
 from __future__ import annotations
 
-import dataclasses
 import inspect
 import weakref
 from collections.abc import Callable, Mapping, Sequence
@@ -18,75 +16,26 @@ from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew import _cache
-from dew._rime import terms
 from dew.nn import programs
-from dew.nn.derivative_kinds import Protected, marked_call_p, stated_operation
+from dew.nn.derivative_kinds import stated_operation
 
 PLACEMENTS = (jcore.primitives.reshard_p, jax.lax.sharding_constraint_p)
 """Placement operations preserve the operand values a walk evaluates."""
 
 
-class Accumulated(NamedTuple):
-    """A reduction's step a mainloop's accumulator takes (`Derived.step`'s `stepped`): its state rescaled by
-    the row `factor` (None for a sum that takes no rescale) plus the tile's product of `weights` and
-    `values`, under the declaration's own dimension numbers (`a @ b`, or `aᵀ @ b` for a sum over the
-    weights' rows), each value as the step evaluates it."""
-
-    factor: jax.Array | None
-    weights: jax.Array
-    values: jax.Array
-
-
-class Added(NamedTuple):
-    """A reduction's step a mainloop's own addition takes (`Derived.step`'s `stepped`): its state rescaled by
-    the row `factor` plus the tile's `sum` of its `terms`."""
-
-    factor: jax.Array
-    sum: jax.Array
-    terms: jax.Array
-
-
-class Merged(NamedTuple):
-    """A rescaled sum's merge a mainloop's own merge takes (`Derived.merge`'s `merged`): the factors the first
-    state and the second take to their joined anchor, as the merge evaluates them."""
-
-    first: jax.Array
-    second: jax.Array
-
-
 class Derived(NamedTuple):
-    """A declaration's forms (`walks.derive`): `init(shapes)` the empty state for operands of `shapes` (by
-    name, their walked axis a tile's), `step(state, tiles)` the state after one tile of each walked operand
-    (and the whole of each other), `merge(a, b, operands)` two states of disjoint walks joined (its unwalked
-    operands whole beside them), `finish(state, operands)` the declaration's outputs that the walk reduces,
-    `mapped(tiles)` its outputs along the walked axis, a tile's own (each reads no walked reduction: a
-    backward's dQ, walking queries), each form None in the other's outputs' places; `report` what the
-    derivation decoupled and its rounding class; `prepare(tiles)` a tile's values that read no state, which a
-    walk computes for every tile at once (a reduction's tiles as they are). A scan's (`scan.derive_scan`,
-    `coupled_scan.derive_coupled`) `step(state, prepared)` returns `(state, kept)`, the state after the
-    chunk and what it solved that its outputs read again (a coupled pair's inputs; a single state's None),
-    and `mapped(prepared, state, kept)` the chunk's outputs from the state entering it and that `kept`: each
-    reads a chunk's prepared values and the state alone, and a walk solves each chunk once; its
-    `backward(tiles, state, d_state, d_outputs)` is a chunk's adjoint: the cotangent of the state entering it
-    and of each of its operands, from the state entering it and the cotangents of the state leaving it and of
-    its outputs (a reduction's
-    backward is a declaration of its own, None here), the derivative of its `replay(tiles, h)`, the chunk
-    walked token by token from the state `h` entering it: its outputs and the state leaving it, which forward
-    mode differentiates too. A reduction's `slots(shapes)` names each carried state's
-    role (`max`, `sum`, `contraction`: the reduction that made it) and shape in the state's order, so a
-    template holds each where its mainloop holds that value; its `step(state, tiles, product=, stepped=,
-    outputs=)` takes a mainloop's own matrix product (`evaluator`) and its own step (`stepped(states,
-    parts, advanced)`). The callback receives each carried state's parts in slot order: `Accumulated`
-    for `state * factor + weights @ values`, `Added` for `state * factor + sum(terms)`, and None for
-    a slot already advanced by the forms. `advanced` holds those computed slots (e.g. a running max)
-    and None for any slot with parts. The callback returns each new state it takes, None for one it
-    leaves to the forms. With `outputs` (places), it also returns the named outputs along the walked
-    axis beside the state, by the same evaluation. Its `merge(a, b, operands=None, shapes=, merged=)`
-    can take the mainloop's own merge (`merged(firsts, seconds, parts)`, called once with each state's
-    `Merged` factors or None, as `stepped`). The merge and `finish(state, operands=None, shapes=)`
-    read the state and any unwalked operands by the forms
-    of the walk whose tiles were of `shapes` (`init`'s), named, as a state's values alone name no walk (a
-    bfloat16 walk's float32 sums are a float32 walk's too)."""
+    """A scan's forms (`scan.derive_scan`, `coupled_scan.derive_coupled`): `init(shapes)` the empty state for
+    operands of `shapes` (by name, their walked axis a chunk's), `prepare(tiles)` a chunk's values that read
+    no state, which a walk computes for every chunk at once, `step(state, prepared)` `(state, kept)`, the
+    state after the chunk and what it solved that its outputs read again (a coupled pair's inputs; a single
+    state's None), `merge(a, b, operands)` two states of disjoint walks joined, `finish(state, operands)` the
+    outputs the walk reduces, `mapped(prepared, state, kept)` the chunk's outputs from the state entering it
+    and that `kept`, each form None in the other's outputs' places, and `report` what the derivation
+    decoupled and its rounding class. A walk solves each chunk once. `backward(tiles, state, d_state,
+    d_outputs)` is a chunk's adjoint: the cotangent of the state entering it and of each of its operands, from
+    the state entering it and the cotangents of the state leaving it and of its outputs, the derivative of its
+    `replay(tiles, h)`, the chunk walked token by token from the state `h` entering it: its outputs and the
+    state leaving it, which forward mode differentiates too."""
 
     init: Callable
     step: Callable
@@ -96,7 +45,6 @@ class Derived(NamedTuple):
     report: Mapping
     backward: Callable | None = None
     prepare: Callable = lambda tiles: tiles
-    slots: Callable | None = None
     replay: Callable | None = None
 
 
@@ -154,43 +102,17 @@ def aval(atom) -> ShapedArray:
     return atom.aval
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class WalkLaw(Protected):
-    """A protected floating implementation whose walk uses a law under a proved weight domain.
-
-    Only monoid derivation may substitute it, and only when the weight operand cannot be subnormal.
-    It does not assert bit equivalence for ordinary rewrite or canonical recognition.
-    """
-    law: Callable
-    weight: int
-
-
-def _walk_law(equation) -> WalkLaw | None:
-    if equation.primitive is marked_call_p and isinstance(kind := equation.params["kind"], WalkLaw):
-        return kind
-    return None
-
-
-def inlined(
-    function: Callable, *, ranges: Mapping[int, float | tuple[float, float]] | None = None,
-) -> Callable:
+def inlined(function: Callable) -> Callable:
     """`function` with each choice by the platform a program lowers for (`lax.platform_dependent`, a `cond` on
     a `platform_index`: Dew's products under a wide arithmetic) traced as its default branch, each call of a
     jitted function traced inline (Dew's product under a wide CPU arithmetic is a jitted choice), so its
     product enters the e-graph as one whatever the platform, and each placement on a mesh as its operand
     (a sharding constraint in a declaration traced under a mesh: a tile is placed already); a form
-    evaluates products as Dew's (`evaluated`). Only a monoid walk may request a named `WalkLaw`."""
+    evaluates products as Dew's (`evaluated`)."""
     def run(*values):
         with _cache.INLINE_DEFAULT(new_value=True):
             closed = jax.make_jaxpr(function)(*values)
-        given = None
-        if ranges is not None and any(_walk_law(eq) is not None for eq in programs.equations(closed.jaxpr)):
-            given = {}
-            for index, value in ranges.items():
-                var = closed.jaxpr.invars[index]
-                if isinstance(aval := var.aval, ShapedArray):
-                    given[var] = terms.input_proof(value, aval.dtype)
-        outputs = evaluated_inline(closed.jaxpr, closed.consts, values, given=given)
+        outputs = evaluated_inline(closed.jaxpr, closed.consts, values)
         return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
     return run
@@ -280,44 +202,21 @@ _LAYOUTS = (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p, jax.lax.squeeze_p)
 """The layouts between `jax.nn.softmax`'s maximum and the shift it subtracts (`softmax_stopped`)."""
 
 
-def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
+def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values) -> list:
     """`jaxpr`'s outputs over `values`, each platform choice its default branch's (`inlined`) and each
     placement its operand (`PLACEMENTS`)."""
-    proofs = None
-
-    def proof(atom):
-        nonlocal proofs
-        if isinstance(atom, jcore.Literal):
-            return terms.literal_proof(atom)
-        if proofs is None:
-            proofs = terms.proven(jaxpr, consts=dict(zip(jaxpr.constvars, consts, strict=True)), given=given,
-                                  deep=True)
-        return proofs[0].get(atom), proofs[1].get(atom, terms.NOWHERE)
-
-    def call(body, inputs, operands):
-        passed = (None if given is None else
-                  dict(zip(body.jaxpr.invars, map(proof, inputs), strict=True))
-                  if any(_walk_law(eq) is not None for eq in programs.equations(body.jaxpr)) else {})
-        return evaluated_inline(body.jaxpr, body.consts, operands, given=passed)
-
     producers = {out: equation for equation in jaxpr.eqns for out in equation.outvars}
 
     def inline(equation: jcore.JaxprEqn, operands: list) -> Sequence:
         if (default := _platform_default(equation, producers)) is not None:
-            return call(default, equation.invars[1:], operands[1:])
-        if given is not None and (kind := _walk_law(equation)) is not None:
-            weight = equation.invars[kind.weight]
-            if (not isinstance(aval := weight.aval, ShapedArray)
-                    or not terms.normal_or_zero(aval.dtype, *proof(weight))):
-                raise Refused("weighted moment walk requires weights proved zero or normal")
-            return kind.law(*operands)
+            return evaluated_inline(default.jaxpr, default.consts, operands[1:])
         if stated_operation(equation) is not None:
             # A span stating the operation it computes, bound as itself: its values Dew's arithmetic.
             return programs.bound(equation, operands)
         if (called := softmax_stopped(equation) or programs.called(equation)) is not None:
             # A call's program (`dew.nn.programs.called`), its constants with it; JAX's softmax's as JAX
             # computed it before its custom derivative (`softmax_stopped`).
-            return call(called, equation.invars, operands)
+            return evaluated_inline(called.jaxpr, called.consts, operands)
         if equation.primitive in PLACEMENTS:
             # Its values its operands': a tile a walk reads is placed already.
             return operands

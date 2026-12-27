@@ -199,9 +199,8 @@ def keys_are_sized() -> bool:
 def unsized() -> Iterator[None]:
     """Within the block, a structural key (`parameter_key`, `jaxpr_digest`, every program they reach) states a
     mesh by its axes' names and types alone, no axis's size and no device: what a derivation reads of its
-    placement (`unplaced_equation`, a tangent sum's add: whether an axis is explicit or manual), so a stored
-    derivation's key (`dew.algebra.stored.key`) is one on a mesh of one device and of eight, beside how its
-    region interns its parameters (`dew.algebra.stored._interned`). Each program's digest once within it."""
+    placement (`unplaced_equation`, a tangent sum's add: whether an axis is explicit or manual), so its key is
+    one on a mesh of one device and of eight. Each program's digest once within it."""
     with _records.scoped(_SIZED, value=False), _records.scoped(_UNSIZED_DIGESTS, {}):
         yield
 
@@ -247,8 +246,8 @@ class Unstated(Exception):
 class StatedFunctions(abc.ABC):
     """A primitive object's class stating the functions it holds by every binding of each (a linear map's,
     `generation.linear_map`): its code and every value it reads, equal in every process that holds one
-    computing alike, as a key of the object reads it (`parameter_key`). Its class states them, so a
-    derivation's code reads no statement's (`dew._code`'s closure of `dew.algebra.derive`)."""
+    computing alike, as a key of the object reads it (`parameter_key`). Its class states them, so the code
+    reading the object reads no statement's."""
 
     @staticmethod
     @abc.abstractmethod

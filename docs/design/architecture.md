@@ -114,11 +114,10 @@ Each template is a `Template`, Dew's launch protocol: its `derived(call, target)
 
 ## Derived forms
 
-A template's algebra is derived from a declaration of what the operation computes, by Dew's e-graph engine, which prices its candidates in one cost vocabulary. The e-graph is Rime's (`rime-algebra`, in the `rime` wheel that `pyproject.toml` pins): Dew writes each region's terms and facts out once, and the saturation, the pricing and the extraction all run in Rust. The declarations, the derivation, what is bound and what is still written by hand, and the cost model are [algebra.md](algebra.md)'s (§6.9 Derived template forms; §1.6 and §6.5, cost).
+A recurrence's chunk algebra is derived from its token update by Dew's e-graph engine, which prices its candidates in one cost vocabulary. The e-graph is Rime's (`rime-algebra`, in the `rime` wheel that `pyproject.toml` pins): Dew writes each region's terms and facts out once, and the saturation, the pricing and the extraction all run in Rust. The declarations, the derivation, what is bound and what is still written by hand, and the cost model are [algebra.md](algebra.md)'s (§6.9 Derived scan forms; §1.6 and §6.5, cost).
 
-*Where it lives: `dew.algebra.derive` (`Reduction`, `derive`), `dew.algebra.scan` (`Scan`, `derive_scan`),
-`dew.algebra.carry`, `dew.algebra.forms` (`Derived`, `derived`), `dew._rime.cost` (`work`, `fused`,
-`walk`), `dew._rime.facts` (`Work`, `walked`),
+*Where it lives: `dew.algebra.scan` (`Scan`, `derive_scan`), `dew.algebra.linear_scan`, `dew.algebra.carry`,
+`dew.algebra.forms` (`Derived`), `dew._rime.cost` (`work`, `fused`), `dew._rime.facts` (`Work`),
 `recurrence_mainloop.xla_mainloop`.*
 
 ## Lowering to machine code

@@ -1008,19 +1008,3 @@ def build_region_contract(
             dt_opt = _rime_proofs.dtype_name_and_bytes(dt)[0] if dt is not None else None
             expected_out.append((shape_opt, dt_opt))
     return literals_out, expected_out
-
-
-def build_region_states(
-    region: _PriceableRegion,
-    reductions: Sequence[Term],
-) -> list[tuple[list[int], str]]:
-    """Freezes ordered `(shape, dtype)` contracts for `TermState(slot, side)` entries before
-    derivation saturation runs."""
-    extents = region.extents
-    dtypes = region.dtypes
-    states_out: list[tuple[list[int], str]] = []
-    for term in reductions:
-        ext = extents[term]
-        dt_name, _ = _rime_proofs.dtype_name_and_bytes(dtypes[term])
-        states_out.append(([int(d) for d in ext], dt_name))
-    return states_out

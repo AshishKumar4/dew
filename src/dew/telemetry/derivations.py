@@ -1,12 +1,8 @@
-"""What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a
-derivation's, a scan's token or chunk programs'), each stored derivation's lookup by its outcome
-(`dew.algebra.stored`), each exact extraction's solve by
-its verdict's (`dew.algebra.extract`, `verdicts`, which a session's receipt reads) and each marked
-span that falls short of being shared (`dew.nn.derivatives`, `spans`). The kernel report
-reads them beside the kernels' misses (`dew.telemetry.derivations.rewrites`, `stored`) and
-holds them apart in its scopes (`scope`, `recording`, `proposing`): recorded here, where the derivations' code
-reads none of the report's, so a change to the kernels' report keys no derivation afresh
-(`dew.algebra.stored.key`)."""
+"""What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a scan's
+token or chunk programs', its carry split's), each exact extraction's solve by its verdict's
+(`dew.algebra.extract`, `verdicts`, which a session's receipt reads) and each marked span that falls short of
+being shared (`dew.nn.derivatives`, `spans`). The kernel report reads them beside the kernels' misses
+(`rewrites`) and holds them apart in its scopes (`scope`, `recording`, `proposing`)."""
 
 from __future__ import annotations
 
@@ -27,11 +23,6 @@ RECORDS_HELD = 4096
 """The rewrites a registry keeps (`Records`), the latest, as the kernel report keeps its
 misses; a reader of one search's own takes them in a `recording` scope."""
 
-StoredOutcome = Literal["hit", "miss", "unstorable"]
-"""A stored derivation's lookup (`dew.algebra.stored`): read from the store, derived afresh and written,
-derived afresh past an entry that failed to read, or derived afresh and not written (a program or a value
-its key or codec does not state)."""
-
 SpanOutcome = Literal["unkeyed", "unheld", "identified", "undeclared"]
 """A marked span that falls short of being shared (`dew.nn.derivatives`): traced at each call, no statement
 holding its function (`_span_key`) or its program one no later call may take (`_holdable`); a
@@ -49,22 +40,20 @@ validly while persisting the verdict into the writable store failed."""
 @dataclasses.dataclass
 class Records:
     """A registry's records (the process's, a `scope`'s): its rewrites, the latest `RECORDS_HELD`, and its
-    stored derivations' lookups by outcome."""
+    verdicts' and spans' counts by outcome."""
 
     rewritten: collections.deque[AlgebraReport] = dataclasses.field(
         default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
-    stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
     verdicts: collections.Counter[VerdictOutcome] = dataclasses.field(default_factory=collections.Counter)
     spans: collections.Counter[SpanOutcome] = dataclasses.field(default_factory=collections.Counter)
 
 
 @dataclasses.dataclass
 class Recorded:
-    """The rewrites and stored lookups made within a `recording` scope, every one: one search's own, which its
-    plan reports."""
+    """The rewrites, verdicts and spans recorded within a `recording` scope, every one: one search's own, which
+    its plan reports."""
 
     rewritten: list[AlgebraReport] = dataclasses.field(default_factory=list)
-    stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
     verdicts: collections.Counter[VerdictOutcome] = dataclasses.field(default_factory=collections.Counter)
     spans: collections.Counter[SpanOutcome] = dataclasses.field(default_factory=collections.Counter)
 
@@ -72,7 +61,7 @@ class Recorded:
 _PROCESS = Records()
 """The process's records, every thread's."""
 _TOTAL = Records()
-"""Every stored lookup and verdict the process made, a `scope`'s among them (`stored(process=True)`): what a
+"""Every verdict and span the process counted, a `scope`'s among them (`verdicts(process=True)`): what a
 process's cold or warm work is graded by, whichever scope recorded it."""
 _SCOPE: contextvars.ContextVar[Records | None] = _cache.untraced(
     contextvars.ContextVar("algebra_records", default=None))
@@ -80,11 +69,10 @@ _SCOPE: contextvars.ContextVar[Records | None] = _cache.untraced(
 _RECORDING: contextvars.ContextVar[tuple[Recorded, ...]] = _cache.untraced(
     contextvars.ContextVar("algebra_recording", default=()))
 """The `recording` scopes open in this context, innermost last."""
-_STORED_RECORDING: contextvars.ContextVar[tuple[Recorded, ...]] = _cache.untraced(
-    contextvars.ContextVar("algebra_stored_recording", default=()))
-"""The `recording` scopes a stored derivation's outcome reaches (`record_stored`): `_RECORDING`'s, but for a
-proposal's (`proposing`), whose stored outcomes, the store's work done whether or not the replacement is
-kept, are the scopes' it was proposed in."""
+_COUNTING: contextvars.ContextVar[tuple[Recorded, ...]] = _cache.untraced(
+    contextvars.ContextVar("algebra_counting", default=()))
+"""The `recording` scopes a count reaches (`_count`): `_RECORDING`'s, but for a proposal's (`proposing`),
+whose counts, the work done whether or not the replacement is kept, are the scopes' it was proposed in."""
 _GUARD = threading.RLock()
 """Serializes the records' reads and updates between threads."""
 
@@ -106,31 +94,25 @@ def record_rewrite(made: AlgebraReport) -> None:
     _add((made,))
 
 
-def record_stored(outcome: StoredOutcome) -> None:
-    """Record one stored derivation's lookup by its `outcome`: the store's reading or writing, done whether or
-    not a replacement it was made for is kept, recorded as the kept program's at once (`proposing`)."""
-    _count(outcome, StoredOutcome, lambda held: held.stored)
-
-
 def record_verdict(outcome: VerdictOutcome) -> None:
     """Record one exact extraction's solve by its `outcome` (`VerdictOutcome`), the store's work done whether
-    or not a replacement it was made for is kept, as `record_stored` records a derivation's."""
+    or not a replacement it was made for is kept, recorded as the kept program's at once (`proposing`)."""
     _count(outcome, VerdictOutcome, lambda held: held.verdicts)
 
 
 def record_span(outcome: SpanOutcome) -> None:
     """Record one marked span that falls short of being shared by its `outcome` (`SpanOutcome`), as
-    `record_stored` records a derivation's lookup."""
+    `record_verdict` records a solve."""
     _count(outcome, SpanOutcome, lambda held: held.spans)
 
 
 def _count(outcome: str, outcomes, counter: Callable[[Records | Recorded], collections.Counter]) -> None:
     """One `outcome` (one of the `outcomes` literal's) counted in this context's records and every `recording`
-    a stored outcome reaches (`_STORED_RECORDING`), in the `counter` each holds."""
+    a count reaches (`_COUNTING`), in the `counter` each holds."""
     if outcome not in get_args(outcomes):
         raise ValueError(f"no outcome {outcome!r} among {get_args(outcomes)}")
     with _GUARD:
-        for held in (_current(), _TOTAL, *_STORED_RECORDING.get()):
+        for held in (_current(), _TOTAL, *_COUNTING.get()):
             counter(held)[outcome] += 1
 
 
@@ -139,13 +121,6 @@ def rewrites() -> tuple[AlgebraReport, ...]:
     a `scope`'s own within it."""
     with _GUARD:
         return tuple(_current().rewritten)
-
-
-def stored(*, process: bool = False) -> Mapping[StoredOutcome, int]:
-    """Each stored derivation's lookup by its outcome (`record_stored`): a `scope`'s own within it; with
-    `process`, every lookup the process made, each scope's too."""
-    with _GUARD:
-        return dict((_TOTAL if process else _current()).stored)
 
 
 def verdicts(*, process: bool = False) -> Mapping[VerdictOutcome, int]:
@@ -164,15 +139,15 @@ def spans(*, process: bool = False) -> Mapping[SpanOutcome, int]:
 
 @contextlib.contextmanager
 def recording[Into: Recorded](recorded: Into) -> Iterator[Into]:
-    """Within the block, every rewrite and stored lookup this context records, in `recorded` (a `Recorded`,
+    """Within the block, every rewrite and count this context records, in `recorded` (a `Recorded`,
     the kernel report's with its misses beside them) as well as its records': a search's own, whatever the
     records hold besides. A proposal's rewrites are recorded once it is kept (`commit`)."""
     token = _RECORDING.set((*_RECORDING.get(), recorded))
-    stored_token = _STORED_RECORDING.set((*_STORED_RECORDING.get(), recorded))
+    counting = _COUNTING.set((*_COUNTING.get(), recorded))
     try:
         yield recorded
     finally:
-        _STORED_RECORDING.reset(stored_token)
+        _COUNTING.reset(counting)
         _RECORDING.reset(token)
 
 
@@ -191,10 +166,10 @@ def scope() -> Iterator[None]:
 def proposing[Into: Recorded](proposal: Into) -> Iterator[Into]:
     """Within the block, a replacement's proposal (the kernel report's `_proposing`): its rewrites
     `proposal`'s alone until it is kept (`commit`), none reaching the records or a `recording` before; its
-    stored lookups and verdicts, the store's work done either way, counted in the records' count and every
-    `recording` open at once."""
+    verdicts and spans, the work done either way, counted in the records' count and every `recording` open at
+    once."""
     held_by = _current()
-    token = _SCOPE.set(Records(stored=held_by.stored, verdicts=held_by.verdicts, spans=held_by.spans))
+    token = _SCOPE.set(Records(verdicts=held_by.verdicts, spans=held_by.spans))
     held = _RECORDING.set((proposal,))
     try:
         yield proposal

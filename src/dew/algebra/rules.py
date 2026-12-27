@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import itertools
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from typing import Literal
 
 import jax
@@ -18,7 +18,7 @@ import numpy as np
 import rime as _rime
 from jax.typing import DTypeLike
 
-from dew._cache import ALGEBRA, Same
+from dew._cache import ALGEBRA
 
 CONTRACTED = {"mul": "fmul", "add": "fadd", "sub": "fsub"}
 """Fused multiply-add operation tags priced as one FMA instruction."""
@@ -524,11 +524,6 @@ def admits(sets: Rules) -> bool:
     return sets.name not in ALGEBRA.value.without
 
 
-def admitted_key(accurate: bool) -> tuple[str | Same, ...]:
-    sets = admitted(accurate)
-    return tuple(group.name for group in sets) if sourced(sets) else tuple(map(Same, sets))
-
-
 def instances() -> Mapping[str, Instance]:
     """Every qualified rule written as JAX, keyed by `'<ruleset>: <family>'`."""
     return {
@@ -541,8 +536,3 @@ def instances() -> Mapping[str, Instance]:
 def qualified() -> Mapping[str, Rules]:
     """Every sourced rule set (`RULES` + `UNDIFFERENTIATED`)."""
     return _SOURCED
-
-
-def sourced(admitted_sets: Sequence[Rules]) -> bool:
-    """Whether every set in `admitted_sets` is a sourced Rust ruleset."""
-    return all(_SOURCED.get(group.name) is group for group in admitted_sets)

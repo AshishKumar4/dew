@@ -39,7 +39,7 @@ jobs:
             "${ssh[@]}" asset "$name" > "$name"
             want=$(jq -r --arg n "$name" '.[$n].sha' manifest.json);echo "$want  $name" | sha256sum -c -
           done
-          jq -e --arg sha "$SHA" '.sha==$sha and .package=="pass" and (.generations|length>0) and (.files|length==2)' fleet-receipt.json >/dev/null
+          jq -e --arg sha "$SHA" '.sha==$sha and .package=="pass" and (.files|length==2)' fleet-receipt.json >/dev/null
           tarball=$(jq -r '.files[]|select(.name|endswith(".tar.gz"))|.name' fleet-receipt.json)
           wheel=$(jq -r '.files[]|select(.name|endswith(".whl"))|.name' fleet-receipt.json)
           test -f "$tarball" && test -f "$wheel"

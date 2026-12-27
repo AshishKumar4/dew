@@ -68,7 +68,7 @@ def search_policy() -> tuple:
     target = generation.assumption()
     mode = None if target is None else (target.generation, target.interpreted, target.portable)
     return (numerics_record(), _cache.KERNEL_CHOICES.value, _cache.KERNEL_PINS.value,
-            rules, _cache.DERIVED.value, sorted(compiler_options().items()), mode)
+            rules, sorted(compiler_options().items()), mode)
 
 
 def _leaf_identity(leaf, *, device_independent: bool) -> list:

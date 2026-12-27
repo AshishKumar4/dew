@@ -15,8 +15,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew import _cache
 from dew.algebra import scan
-from dew.algebra.derive import FORMS_HELD
-from dew.algebra.scan import Reads
+from dew.algebra.scan import FORMS_HELD, Reads
 from dew.mesh import mesh_axes
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import recurrence_coupled, setting

@@ -21,7 +21,7 @@ from dew import algebra
 from dew._cache import ALGEBRA
 from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
-from dew.algebra import derive, engine, extract, linear_scan, rules, stored
+from dew.algebra import engine, extract, linear_scan, rules
 from dew.nn import activations
 from dew.nn.kernels import setting
 
@@ -36,47 +36,6 @@ def _negated(operand: dict, params: dict) -> dict:
 
 def _rewrite(left: dict, right: dict) -> dict:
     return {"kind": "rewrite", "lhs": left, "rhs": right, "when": []}
-
-
-def test_a_stored_derivation_reads_back_under_its_own_name_alone(tmp_path, monkeypatch):
-    """The catalogue owns verified derivations and its manifest entries. Foreign files block publication."""
-    import hashlib
-    from pathlib import Path
-
-    from tool_support import run_from
-
-    from dew import _files
-
-    name, record = "a" * 40, {"format": stored.FORMAT, "ok": True}
-    directory = tmp_path / "derived"
-    monkeypatch.setenv("DEW_DERIVED_DIR", str(directory))
-    current, old = Path(f"{name}.json"), Path("b" * 40 + ".json")
-    stored.written(name, record)
-    framed = (directory / current).read_bytes()
-    assert stored._record(name, framed) == record
-    for held, raw in (("b" * 40, framed), (name, framed[:-1] + bytes([framed[-1] ^ 1]))):
-        with pytest.raises(stored.Torn):
-            stored._record(held, raw)
-
-    body = json.dumps({"format": 1, "forms": []})
-    digest = hashlib.blake2b(f"{old.stem}\n{body}".encode(), digest_size=20).hexdigest()
-    (directory / old).write_text(f"{digest}\n{body}")
-    with run_from("derived_catalogue", "tools") as catalogue:
-        held = {current: "file", old: "file"}
-        assert not catalogue._foreign({}, held, directory)
-        (directory / old).write_bytes(framed)
-        assert catalogue._foreign({}, held, directory) == {old}
-        manifest = Path(catalogue.CATALOGUE_MANIFEST)
-        (directory / manifest).write_text(json.dumps(
-            {"owner": catalogue.CATALOGUE_OWNER, "format": 1, "entries": [old.name]}))
-        held[manifest] = "file"
-        assert not catalogue._foreign({}, held, directory)
-        notes = Path("notes.txt")
-        (directory / notes).write_text("user file")
-        assert catalogue._foreign({}, {**held, notes: "file"}, directory) == {notes}
-        with pytest.raises(FileExistsError), _files.swapped(directory, catalogue._foreign):
-            pass
-        assert (directory / notes).read_text() == "user file"
 
 
 def _job(region, target, admitted, *, schedule="fused"):
@@ -107,7 +66,7 @@ def _exact_sum():
 
 def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_same(tmp_path, monkeypatch):
     """A verdict replays across hash seeds, including after repair. Changing the oracle or store requires
-    a solve, and a writable path naming the shipped directory never writes to it."""
+    a solve."""
     from process_support import fresh
 
     def in_process(seed):
@@ -128,14 +87,6 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
     with monkeypatch.context() as other:
         other.setenv("DEW_DERIVED_DIR", str(tmp_path / "elsewhere"))
         assert _exact_sum() == [form, price, cold]
-        readonly = tmp_path / "shipped"
-        readonly.mkdir()
-        other.setenv("DEW_DERIVED_DIR", str(readonly))
-        other.setenv("DEW_DERIVATIONS", str(readonly))
-        assert _exact_sum() == [form, price, cold]
-        assert not (readonly / "verdicts").exists()
-        other.setenv("DEW_DERIVATIONS", str(store))
-        assert _exact_sum() == replay
 
     for record in records:
         record.write_bytes(b"torn")
@@ -369,17 +320,6 @@ def test_typed_prng_key_and_float0_cotangent_boundaries():
     out_aval = closed_vjp.jaxpr.outvars[1].aval
     assert isinstance(out_aval, ShapedArray) and out_aval.dtype == jax.dtypes.float0
     assert terms.analyze(closed_vjp) is not None
-
-
-def test_a_lag_term_deeper_than_pythons_recursion_is_read_whole():
-    """A region whose output is a chain of terms past Python's recursion limit crosses to the engine whole."""
-    region = terms.region(jax.make_jaxpr(lambda x: jnp.sum(x, axis=-1))(
-        jax.ShapeDtypeStruct((4,), jnp.float32)))
-    deep: Term = Term.leaf(0)
-    for _ in range(sys.getrecursionlimit() + 200):
-        deep = deep.unary("neg", 0)
-    region.outputs = [deep]
-    assert derive._lag_cancels(region, (), 1.0) is True
 
 
 def test_gelu_exact_tangent_stays_finite_at_float32_extremes():

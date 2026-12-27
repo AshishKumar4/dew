@@ -22,8 +22,9 @@ if TYPE_CHECKING:
 
 @dataclasses.dataclass(frozen=True)
 class Saturation:
-    """The limits a region's saturation stops at, from its size (`limits`): nodes at `growth` per equation,
-    iterations at `depth` per level of its longest chain of the language's equations, each at least one."""
+    """The limits a region's saturation stops at, from its size (Rime's saturation reads them): nodes at
+    `growth` per equation, iterations at `depth` per level of its longest chain of the language's equations,
+    each at least one."""
 
     growth: int
     depth: int
@@ -32,15 +33,6 @@ class Saturation:
         if self.growth < 1 or self.depth < 1:
             raise ValueError(f"a saturation's limits are each at least one, not growth {self.growth} and "
                              f"depth {self.depth}: none would stop a region before its first iteration")
-
-    def limits(self, region: terms.Region) -> tuple[int, int]:
-        """The nodes and iterations `region` may take."""
-        return self.sized(region.equations, region.depth)
-
-    def sized(self, equations: int, depth: int) -> tuple[int, int]:
-        """The nodes and iterations an input of `equations` equations whose longest chain is `depth` may
-        take."""
-        return self.growth * max(1, equations), self.depth * max(1, depth)
 
 
 SATURATION = Saturation(growth=64, depth=4)
@@ -51,7 +43,7 @@ SATURATION = Saturation(growth=64, depth=4)
 class AlgebraReport:
     """What one region's rewrite did: the equations it read, the sets admitted and the matches each fired,
     its limits, its iterations and nodes, whether a limit stopped it, the price of the forms taken in seconds
-    (`after`), the seconds this took, and whether the forms were read from the store (`reused`)."""
+    (`after`) and the seconds this took."""
 
     equations: int
     admitted: tuple[str, ...]
@@ -62,7 +54,6 @@ class AlgebraReport:
     limited: bool
     after: float | None
     seconds: float
-    reused: bool = False
 
 
 def split_native_rulesets(

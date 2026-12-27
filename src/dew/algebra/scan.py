@@ -54,7 +54,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._cache import ALGEBRA
 from dew._rime import facts, terms
-from dew.algebra import carry, derive, engine, linear_scan
+from dew.algebra import carry, engine, linear_scan
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits
 from dew.nn.derivatives import Realization, Statement, bind
@@ -87,6 +87,10 @@ so a span's sum takes its token as zero (`vanished`)."""
 
 State = tuple[tuple[int, ...], jnp.dtype]
 """A state's shape and dtype (`Scan.state`)."""
+
+FORMS_HELD = 64
+"""The derived forms one declaration keeps, its least recently traced dropped past them: a process's distinct
+meshes, targets, numerics and chunk shapes, each a saturation's seconds to derive again."""
 
 Reads = Literal["after", "before", "apart"]
 """Where a scan's readout reads its state (`Scan.reads`): after its token's update, as it enters, or after its
@@ -162,7 +166,7 @@ def _decomposed(declaration: Scan, names: tuple[str, ...], saturation: engine.Sa
                 update, readout = trace(declaration.update), trace(declaration.readout)
             return extract(update, readout, saturation, tokens)
 
-        return _cache.holding(decomposed, (tokens, setting.context()), made, derive.FORMS_HELD)
+        return _cache.holding(decomposed, (tokens, setting.context()), made, FORMS_HELD)
 
     return parts
 
@@ -185,10 +189,10 @@ def _token_types(declaration: Scan, names: Sequence[str], chunk: Mapping) -> tup
 
 
 def derive_scan(declaration: Scan, *, saturation: engine.Saturation,
-                splits_held: int = derive.FORMS_HELD) -> Derived:
+                splits_held: int = FORMS_HELD) -> Derived:
     """`declaration`'s chunk forms (the module's account), split into what every chunk computes at once and
     what its carry computes in sequence (`carry.split`, under `saturation`'s limits, the latest `splits_held`
-    contexts' and shapes' splits kept: the bound `derive.FORMS_HELD` sets a declaration's forms, given apart
+    contexts' and shapes' splits kept: the bound `FORMS_HELD` sets a declaration's forms, given apart
     only so a test reaches eviction without 65 derivations, never a knob to tune): `init(shapes)` a zero state
     and no decay, `prepare(chunk)` a chunk's values that read no state (`Prepared`), `step(state, prepared)`
     the state after the chunk, `mapped(prepared, state)` the chunk's outputs from the state entering it,

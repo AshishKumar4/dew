@@ -866,3 +866,17 @@ def test_a_timing_arm_leaves_out_a_default_rule_set_by_name_and_refuses_any_othe
         with pytest.raises(ValueError), rules.leaving_out(refused):
             pass
 
+
+def test_the_oracle_proves_an_extremum_one_argument_of_which_dominates_another():
+    """`max(exp(x), 0)` is `exp(x)` over the reals though an order of its arguments no real value takes leaves
+    a residue (SymPy drops the dominated `0`); `max(x, 0)` against `x` is refuted."""
+    from sympy.core.symbol import Symbol
+    from sympy.functions.elementary.exponential import exp
+    from sympy.functions.elementary.miscellaneous import Max
+
+    x = Symbol("x", real=True)
+    laws._equal("a dominated argument", np.asarray(laws._extremum(Max, exp(x), 0), object),
+                np.asarray(exp(x), object))
+    with pytest.raises(laws.Unlawful):
+        laws._equal("an undominated argument", np.asarray(laws._extremum(Max, x, 0), object),
+                    np.asarray(x, object))

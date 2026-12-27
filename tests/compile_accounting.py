@@ -144,15 +144,6 @@ def _strongly(kept):
     return kept
 
 
-def stored() -> dict[str, int]:
-    """This process's stored-derivation lookups by outcome, every scope's
-    (`dew.telemetry.derivations.stored`'s `process`: a `refusals` scope's own view keeps its lookups from the
-    registry's); none where it never imported the algebra's records, which are not initialized here just to
-    report zero lookups."""
-    records = sys.modules.get("dew.telemetry.derivations")
-    return dict(records.stored(process=True)) if records is not None else {}
-
-
 class CompileAccounting:
     def __init__(self, directory: Path):
         directory.mkdir(parents=True, exist_ok=True)
@@ -176,12 +167,11 @@ class CompileAccounting:
         monitoring.register_scalar_listener(self.begin)
         monitoring.register_event_duration_secs_listener(self.end)
 
-    def sample(self) -> tuple[int, int]:
-        """This pytest process's misses so far, completed or in flight, not other workers' cache writes: its
-        eligible native compile-cache misses, and the stored derivations it derived afresh (`stored`). A case
-        whose run raises either missed a shared store (tests/conftest.py)."""
+    def sample(self) -> int:
+        """This pytest process's eligible native compile-cache misses so far, completed or in flight, not other
+        workers' cache writes. A case whose run raises it missed the shared cache (tests/conftest.py)."""
         requests, hits, _ = self.cache.counts()
-        return requests - hits, stored().get("miss", 0)
+        return requests - hits
 
     def cache_event(self, event, **_):
         if os.getpid() == self.pid:
@@ -242,10 +232,6 @@ class CompileAccounting:
                       "cpu_during_miss_s": self.miss_cpu / 1e9,
                       "cpu_during_unattributed_s": (self.unknown_cpu + end_cpu) / 1e9,
                       "cpu_during_compile_or_load_s": (self.cpu_ns + end_cpu) / 1e9}
-        found = stored()
-        hits, misses, unstorable = (found.get(k, 0) for k in ("hit", "miss", "unstorable"))
-        result.update(derivation_hits=hits, derivation_misses=misses, derivation_unstorable=unstorable)
-        print(f"derivation store: {hits} hits, {misses} misses, {unstorable} unstorable", flush=True)
         # The exact extractions' solves by their verdicts' outcome (`dew.telemetry.derivations.verdicts`): a
         # warm store's reuse apart from a cold solve, a refused verdict's and an unkeyable one's.
         algebra_records = sys.modules.get("dew.telemetry.derivations")

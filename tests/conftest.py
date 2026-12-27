@@ -96,19 +96,17 @@ def pytest_runtestloop(session):
         gc.freeze()
 
 
-_COMPILE_MARK = pytest.StashKey[tuple[int, int]]()
+_COMPILE_MARK = pytest.StashKey[int]()
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_teardown(item, nextitem):
-    """Mark this case cold only for misses this pytest process observed within it
-    (`CompileAccounting.sample`): native compile-cache misses (`compiled`) and stored derivations
-    derived afresh (`derived`)."""
+    """Mark this case cold only for the native compile-cache misses this pytest process observed within it
+    (`CompileAccounting.sample`, `compiled`)."""
     yield
     if _accounting is not None and (mark := item.stash.get(_COMPILE_MARK, None)) is not None:
-        for name, before, after in zip(("compiled", "derived"), mark, _accounting.sample(), strict=True):
-            if after > before:
-                item.user_properties.append((name, after - before))
+        if (after := _accounting.sample()) > mark:
+            item.user_properties.append(("compiled", after - mark))
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -422,11 +420,10 @@ def compiled_ahead(request):
 
 @pytest.fixture(autouse=True)
 def exact_oracle(request):
-    """Each template derivation's greedy extraction held to the exact optimum (`dew._cache.Passes.checked`):
-    a declaration greedy prices dearer is refused (`rime.GreedyDearerError`) until it is extracted
-    exactly (`dew.algebra.derive.Reduction.exact`). A test marked `greedy_extraction` extracts greedily, as
-    a run does: one of fitting or memory, whose derivations are the templates' own, which their tests and
-    tests/test_algebra_laws.py hold exact, and solved again took a cold case's seconds."""
+    """Each scan derivation's greedy extraction held to the exact optimum (`dew._cache.Passes.checked`): a
+    chunk greedy prices dearer is refused (`rime.GreedyDearerError`). A test marked `greedy_extraction`
+    extracts greedily, as a run does: one of fitting or memory, whose derivations their own tests hold exact,
+    and solved again took a cold case's seconds."""
     from dew._cache import ALGEBRA
 
     checked = request.node.get_closest_marker("greedy_extraction") is None

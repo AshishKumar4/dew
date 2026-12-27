@@ -1,19 +1,20 @@
 """Extraction (docs/design/algebra.md §6.5): thin Python view over Rime's native Rust greedy
 DAG extractor, branch-and-bound exact extractor, in-process HiGHS MILP solver, and BLAKE3
-`RIMEMLP1` verdict store (`rime_algebra::egraph::driver` + `rime_highs`)."""
+`RIMEMLP1` verdict store (`rime_algebra::egraph::driver` + `rime_highs`), kept in `directory`."""
 
 from __future__ import annotations
 
 import functools
+import os
 from typing import TYPE_CHECKING, TypedDict
 
 import rime as _rime
 
-from dew._cache import ALGEBRA
+from dew._builds import dew_cache_dir
+from dew._cache import ALGEBRA, kept_beside
 from dew._rime import algebra as _rime_algebra
 from dew._rime.algebra import ArenaValue, Chunk
 from dew._rime.facts import Work
-from dew.algebra import stored
 from dew.telemetry import derivations
 
 if TYPE_CHECKING:
@@ -25,12 +26,6 @@ def oracle() -> tuple:
     the options the solves set (`Passes.oracle`) and HiGHS's effective defaults for the rest,
     the slack a level keeps (Rime's `FEASIBLE_SLACK`), and Rime's checker version."""
     return _oracle(ALGEBRA.value.oracle)
-
-
-def solver(*, exact: bool) -> tuple | None:
-    """The identity of the HiGHS solves an extraction makes (`oracle`), wherever it makes them: under the
-    oracle (`Passes.checked`) or an exact extraction (`derive.Reduction.exact`); None where it solves none."""
-    return oracle() if exact or ALGEBRA.value.checked else None
 
 
 @functools.cache
@@ -47,12 +42,19 @@ class OracleInputs(TypedDict):
     verdict_fallback_dirs: tuple[str, ...]
 
 
+def directory() -> str:
+    """Where the extractions' verdicts are kept: `DEW_DERIVED_DIR` where it is set (a store many processes and
+    machines share, each verdict written whole), else beside the compilation cache as every sidecar is
+    (`_cache.kept_beside`, `dew-derived`), so one configured location keeps a node's programs and its verdicts
+    alike; Dew's own cache's where that cache is a bucket's, which keeps no sidecar."""
+    kept = kept_beside("dew-derived", variable="DEW_DERIVED_DIR")
+    return str(kept) if kept is not None else os.path.join(dew_cache_dir(), "algebra", "derived")
+
+
 def oracle_inputs() -> OracleInputs:
-    """All runtime solves use the run's options and stores. A cache naming the shipped store is read-only."""
-    cache, shipped = stored.directory(), stored.shipped()
-    return OracleInputs(oracle_options=ALGEBRA.value.oracle,
-                        verdict_writable_dir=None if stored._one_directory(cache, shipped) else cache,
-                        verdict_fallback_dirs=(shipped,))
+    """All runtime solves use the run's options and its verdict store (`directory`)."""
+    return OracleInputs(oracle_options=ALGEBRA.value.oracle, verdict_writable_dir=directory(),
+                        verdict_fallback_dirs=())
 
 
 def record_verdict_telemetry(telemetry: VerdictTelemetryDict) -> None:
