@@ -759,6 +759,35 @@ def test_a_program_ending_waits_for_what_it_compiles_behind():
     assert fresh(ENDS) == "compiled"
 
 
+def test_a_tests_end_waits_for_the_work_dew_runs_behind():
+    """`work_finished`, the suite's release's first step (tests/conftest.py), returns once every thread the
+    program's end would wait for (`finish_at_exit`) has ended, one begun meanwhile among them, as a compile
+    behind schedules the next: one still tracing as `jax.clear_caches` walks JAX's caches raised "dictionary
+    changed size during iteration"."""
+    from dew import _coordination
+
+    go, ended = threading.Event(), []
+
+    def begun(depth: int) -> None:
+        def work() -> None:
+            try:
+                go.wait()
+                if depth:
+                    begun(depth - 1)
+                ended.append(depth)
+            finally:
+                withdraw()
+
+        thread = threading.Thread(target=work, daemon=True)
+        withdraw = _coordination.finish_at_exit(thread, lambda: None)
+        thread.start()
+
+    begun(1)
+    threading.Timer(0.1, go.set).start()
+    _coordination.work_finished()
+    assert sorted(ended) == [0, 1] and not _coordination._WORKING, (ended, _coordination._WORKING)
+
+
 SERVES = """
 import json, threading
 from dew.inference import Engine, ScoringServer

@@ -807,9 +807,9 @@ def stop_at_exit(thread: threading.Thread, stop: Callable[[], None], *,
     return lambda: atexit.unregister(finish)
 
 
-_WORKING: dict[Callable[[], None], None] = {}
-"""What waits for each thread whose work the program's end waits for (`finish_at_exit`), in the order
-asked."""
+_WORKING: dict[Callable[[], None], threading.Thread] = {}
+"""What waits for each thread whose work the program's end waits for (`finish_at_exit`), beside the thread, in
+the order asked."""
 if hasattr(os, "register_at_fork"):  # processes fork on POSIX alone; a child has none of its parent's threads
     os.register_at_fork(after_in_child=_WORKING.clear)
 
@@ -848,8 +848,17 @@ def finish_at_exit(thread: threading.Thread, waiting: Callable[[], None]) -> Cal
         finally:
             thread.join()
 
-    _WORKING[finish] = None
+    _WORKING[finish] = thread
     return lambda: _WORKING.pop(finish, None)
+
+
+def work_finished() -> None:
+    """Wait for every thread the program's end would (`finish_at_exit`), the last asked first, those begun
+    meanwhile among them, without the notice each gives there: a test file's end, before it releases what
+    JAX holds (`jax.clear_caches`), which such work still compiling adds to as it walks it."""
+    while _WORKING:
+        _, thread = _WORKING.popitem()
+        thread.join()
 
 
 def end_pool_on_failure(grace: float | None = None) -> None:
