@@ -707,6 +707,7 @@ def hlo_instructions(source: str | Iterable[str] | bytes | hlo.Module | jax.stag
     sets."""
     computations, entry = _read(source)
     weights = {} if entry is None else _weights(computations, entry)
+
     class Body(NamedTuple):
         ops: frozenset[str]
         traces: frozenset[Traced]
@@ -720,7 +721,7 @@ def hlo_instructions(source: str | Iterable[str] | bytes | hlo.Module | jax.stag
             return bodies[name]
         computation = computations.get(name)
         if computation is None or name in seen:
-            return Body(frozenset(), frozenset(), 0.0, False)
+            return Body(frozenset(), frozenset(), 0.0, bounded=False)
         ops = {instruction.op for instruction in computation.instructions.values()}
         names = {each for instruction in computation.instructions.values() for each in instruction.traced}
         work = [_instruction_flops(op, computation.shapes) for op in computation.instructions.values()]
