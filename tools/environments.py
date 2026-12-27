@@ -85,10 +85,9 @@ def built(venv: Path, python: str, install: Callable[[Path], list[str]], cwd: Pa
             subprocess.run(install(executable), cwd=cwd, check=True)
             (venv / "complete").touch()
         [packages] = venv.glob("lib/python*/site-packages")
-        # A new one, or one built before any held, but none its owner sealed: a CI node's session makes its own
-        # read-only and checks each file of it.
+        # A new one, or one built before any held, but none its owner sealed.
         holds = packages / "environment_used.pth"
-        if not holds.is_file() and os.access(packages, os.W_OK):
+        if not holds.is_file() and not sealed(packages):
             used = venv.parent / f"{venv.name}.used"
             used.touch()
             holds.write_text(HOLDS.format(used=str(used)))
@@ -103,6 +102,12 @@ HOLDS = ("import fcntl, sys; sys.environment_used = open({used!r}); "
 locked shared for the process's life, which holds in another process namespace too (a CI task's)."""
 
 
+def sealed(folder: Path) -> bool:
+    """Whether `folder` of an environment is read-only by its mode, as a session of the CI's or a wave's makes its
+    own and checks each file of it after: its owner's to change. By the mode, which root's access passes over."""
+    return not folder.stat().st_mode & 0o222
+
+
 def drop_unused(lock: Path) -> None:
     """The environment beside `lock` deleted if nothing asked for it in `UNUSED_SECONDS`: each ask opens the
     lock for writing, which dates it (`built`). One being built or run in is left, its lock or its `.used`
@@ -112,7 +117,8 @@ def drop_unused(lock: Path) -> None:
           contextlib.suppress(BlockingIOError)):
         for each in asked, used:
             fcntl.flock(each, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if os.access(unused, os.W_OK) and os.fstat(asked.fileno()).st_mtime < time.time() - UNUSED_SECONDS:
+        stale = os.fstat(asked.fileno()).st_mtime < time.time() - UNUSED_SECONDS
+        if stale and unused.exists() and not sealed(unused):
             # Its mark first: one half deleted as this is stopped is built again when asked for.
             (unused / "complete").unlink(missing_ok=True)
             shutil.rmtree(unused)
