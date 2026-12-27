@@ -362,20 +362,22 @@ def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
         from dew.nn.kernels import assembled
         from dew.nn.kernels.axes import whole
 
-        program = lowered_for(packed, args, target).compile()
-        entries = assembled.carried_entries(assembled.executable_thunks(program))
-        kernels = [assembled.decoded_entry(b, elf) for b, elf in entries
-                   if b.kernel.startswith("rime_s4_attn_bwd_")]
-        assert kernels and all(b.frame == 0 for b in kernels), kernels
-        # These backward launches dedicate one warpgroup to loading the tiles.
-        # Each consumer must acquire its registers from this CTA's entry pool.
         sm_facts = generation.gpu_target(target).multiprocessor
-        for kernel in kernels:
-            assert kernel.threads and kernel.decreased and kernel.raised, kernel
-            groups, extra = divmod(kernel.threads, 4 * sm_facts.warp_threads)
-            assert not extra and groups > 1, kernel
-            pool = groups * whole(kernel.registers, sm_facts.register_step)
-            assert kernel.decreased + (groups - 1) * kernel.raised <= pool, kernel
+        for policy in (Numerics(), Numerics(forms="accurate")):
+            with generation.run_precision(policy):
+                program = lowered_for(packed, args, target).compile()
+            entries = assembled.carried_entries(assembled.executable_thunks(program))
+            kernels = [assembled.decoded_entry(b, elf) for b, elf in entries
+                       if b.kernel.startswith("rime_s4_attn_bwd_")]
+            assert kernels and all(b.frame == 0 for b in kernels), kernels
+            # These launches dedicate one warpgroup to loading the tiles. Each
+            # consumer must acquire its registers from this CTA's entry pool.
+            for kernel in kernels:
+                assert kernel.threads and kernel.decreased and kernel.raised, kernel
+                groups, extra = divmod(kernel.threads, 4 * sm_facts.warp_threads)
+                assert not extra and groups > 1, kernel
+                pool = groups * whole(kernel.registers, sm_facts.register_step)
+                assert kernel.decreased + (groups - 1) * kernel.raised <= pool, kernel
 
 
 def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_call_is_routed():
