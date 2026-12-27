@@ -373,14 +373,22 @@ def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
             operands = placed_shapes(variables, layout.offloaded(mesh, variables))
         lowered = jax.jit(layer.apply).lower(operands, x)
         if bias:
-            # The pinned leaves cross once. The resident up matrix still uses
-            # its bf16 copy, so its fp32 master is absent from the executable.
-            stats = lowered.compile().memory_analysis()
+            from dew.telemetry import hlo
+            from dew.telemetry.instrumentation import element_type
+
+            compiled = lowered.compile()
+            stats = compiled.memory_analysis()
             host_bytes = (FEATURES * HIDDEN + HIDDEN + FEATURES) * jnp.dtype(jnp.float32).itemsize
             assert stats is not None and stats.host_argument_size_in_bytes == host_bytes, stats
-            device_bytes = sum(v.size * v.dtype.itemsize for v in jax.tree.leaves((operands, x))
-                               if v.sharding is None or v.sharding.memory_kind == "device")
-            assert stats.argument_size_in_bytes == device_bytes - FEATURES * HIDDEN * 4, stats
+            # The derivative keeps the master argument, but the forward product
+            # reads the resident up projection's narrow copy, never its master.
+            module, = hlo.compiled_modules(compiled)
+            entry = [op for op in hlo.instructions(module) if op.entry]
+            read = {name for op in entry for name in op.operands}
+            up = {element_type(op.proto.shape) for op in entry
+                  if op.opcode == "parameter" and op.name in read and not op.proto.shape.layout.memory_space
+                  and tuple(op.proto.shape.dimensions) == (FEATURES, HIDDEN)}
+            assert up == {"bf16"}, up
     assert ("gated_mlp", "fused") in {(route.choice.value, route.kernel) for route in routes}
     paired_calls = [call for call in kernel_calls(lowered)
                     if call.kind == "rime" and call.name.split("__")[0] == "gemm"
