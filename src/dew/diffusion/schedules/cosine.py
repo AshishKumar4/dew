@@ -6,9 +6,9 @@ import math
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn.precision import correctly_rounded_divide
+from dew.nn.precision import correctly_rounded_divide, widened
 
-from .common import ContinuousNoiseScheduler, GeneralizedNoiseScheduler, times
+from .common import ContinuousNoiseScheduler, GeneralizedNoiseScheduler
 from .discrete import BetaTable
 
 
@@ -49,10 +49,10 @@ class CosineContinuousNoiseScheduler(ContinuousNoiseScheduler):
     """FlaxDiff's continuous cosine schedule, variance preserving: alpha = cos(pi t / 2) and
     sigma = sin(pi t / 2), each step weighted 1 / (1 + SNR), which is sigma^2. The arithmetic is
     FlaxDiff's `CosineContinuousNoiseScheduler` (flaxdiff/schedulers/cosine.py at 15c55b001),
-    operation for operation, in float32 or a float64 run's float64 (`times`)."""
+    operation for operation, in float32 or a float64 run's float64 (`widened`)."""
 
     def rates(self, t):
-        t = times(t)
+        t = widened(t)
         return jnp.cos((jnp.pi * t) / 2), jnp.sin((jnp.pi * t) / 2)
 
     def weight(self, t):
@@ -74,7 +74,7 @@ class CosineGeneralNoiseScheduler(GeneralizedNoiseScheduler):
     operation, each step weighted 1 + sigma^2 / sigma_max^2, its nominal sigma_max (`weight`), the
     model conditioned on the step's progress in whole thousandths (`model_time`), and sigma_data 1,
     not the EDM family's weight, log-sigma conditioning and 0.5. In float32, or a float64 run's
-    float64 (`times`). The weight is FlaxDiff's function written without its cancellation: FlaxDiff
+    float64 (`widened`). The weight is FlaxDiff's function written without its cancellation: FlaxDiff
     forms sigma^2 as 1 / (1 + (1 - sigma^2) / sigma^2), whose sum cancels as sigma grows, so its
     float32 weight is 4e-4 off at the default grid's top and 2% off at a sigma of 640.
 
@@ -99,10 +99,10 @@ class CosineGeneralNoiseScheduler(GeneralizedNoiseScheduler):
         return math.tan(self.theta_min) / self.kappa, math.tan(self.theta_max) / self.kappa
 
     def sigmas(self, t):
-        return jnp.tan(self.theta_min + times(t) * (self.theta_max - self.theta_min)) / self.kappa
+        return jnp.tan(self.theta_min + widened(t) * (self.theta_max - self.theta_min)) / self.kappa
 
     def t_of_sigma(self, sigma):
-        tangent, bottom = times(sigma) * self.kappa, math.tan(self.theta_min)
+        tangent, bottom = widened(sigma) * self.kappa, math.tan(self.theta_min)
         angle = jnp.arctan(correctly_rounded_divide(tangent - bottom, 1 + tangent * bottom))
         return correctly_rounded_divide(angle, self.theta_max - self.theta_min)
 
@@ -111,4 +111,4 @@ class CosineGeneralNoiseScheduler(GeneralizedNoiseScheduler):
 
     def model_time(self, t):
         # FlaxDiff's `transform_inputs`: the progress in whole thousandths, truncated as its int32 cast is.
-        return jnp.trunc(times(t) * 1000)
+        return jnp.trunc(widened(t) * 1000)

@@ -120,7 +120,14 @@ from .kernels.router import ROUTER, WEIGHT_SUM_EPSILON, RouterCase, RouterForm, 
 from .kernels.selection import select
 from .numerics import projection_role, recipe_role
 from .pass_rules import RowWeights, weighed_rows
-from .precision import at_least_fp32, capped_logits, exact_float32, float32_dot_general, rounded_operand
+from .precision import (
+    at_least_fp32,
+    capped_logits,
+    exact_float32,
+    float32_dot_general,
+    rounded_operand,
+    widened,
+)
 from .protocols import ProjectionGroup, Routes, declared_groups
 from .sharding import (
     automatic_axes,
@@ -323,7 +330,7 @@ class RouterMoments:
 
 def global_router_loss(stats: RouterMoments, alpha: float) -> jax.Array:
     """DeepSeek V2 auxiliary loss for each pool of routed positions."""
-    scores = stats.scores.astype(at_least_fp32(stats.scores.dtype))
+    scores = widened(stats.scores)
     positions = jax.lax.stop_gradient(stats.positions.astype(scores.dtype))
     counts = jax.lax.stop_gradient(stats.counts.astype(scores.dtype))
     denominator = jnp.where(positions > 0, positions, 1) ** 2 * stats.top_k
@@ -337,7 +344,7 @@ def sequence_router_moments(scores: jax.Array, indices: jax.Array, valid: jax.Ar
     from dew.nn.scatter import sum_sequence
 
     rows, length, experts = scores.shape
-    scores = scores.astype(at_least_fp32(scores.dtype))
+    scores = widened(scores)
     segments = (1 if documents is None else length) if max_segments is None else max_segments
     documents = jnp.ones((rows, length), jnp.int32) if documents is None else documents
 
@@ -670,7 +677,7 @@ class Router(nn.Module):
         (`exact_float32`): a top-k choice flips between experts whose logits TF32's rounding moves
         past each other, where the references' float32 routers multiply in IEEE float32. A
         `logit_softcap` caps them (`capped_logits`)."""
-        wide, precision = x.astype(at_least_fp32(x.dtype)), exact_float32(self.precision)
+        wide, precision = widened(x), exact_float32(self.precision)
         weights = pass_weights() if self.pass_rows else None
         kernel = self.kernel
         if weights is not None and weights.ndim == 1:
@@ -2143,12 +2150,9 @@ class ExpertMLP(nn.Module):
         held = [layer for layer in self._projections() if layer.history is not None]
         for layer, amax in zip(held, observed, strict=True):
             noted_amax(layer, 'amax_history', amax)
-        if not self.scale_inputs:
-            # The dispatch weighed and summed each token's slots (`expert_dispatch`'s `combined`).
-            summed = slots
-        else:
-            # Llama 4's slots, their inputs weighed, summed unweighted.
-            summed = jnp.sum(slots.astype(at_least_fp32(slots.dtype)), axis=-2).astype(slots.dtype)
+        # The dispatch weighed and summed each token's slots (`expert_dispatch`'s `combined`); Llama 4's
+        # slots, their inputs weighed, are summed unweighted.
+        summed = jnp.sum(widened(slots), axis=-2).astype(slots.dtype) if self.scale_inputs else slots
         return summed if initial is None or joined is not None else summed + initial
 
 

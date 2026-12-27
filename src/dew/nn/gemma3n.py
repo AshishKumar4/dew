@@ -27,7 +27,7 @@ from dew.nn.dense import Dense
 from dew.nn.derivatives import straight_through
 from dew.nn.flops import projection_flops
 from dew.nn.norms import RMSNorm
-from dew.nn.precision import accumulated, at_least_fp32, float32_dot_general, float32_einsum, sqrt_or_zero
+from dew.nn.precision import accumulated, float32_dot_general, float32_einsum, sqrt_or_zero, widened
 from dew.nn.sharding import declared
 
 # The reference floors the magnitude a projected copy is rescaled by
@@ -218,7 +218,7 @@ class AltUpLayer(nn.Module):
     def modalities(self, x):
         routed = self.modality_router(
             self.router_norm(x) * jnp.asarray(1.0 / self.emb_features, x.dtype))
-        return jnp.tanh(routed.astype(at_least_fp32(routed.dtype))).astype(x.dtype)
+        return jnp.tanh(widened(routed)).astype(x.dtype)
 
     def predict(self, stream, train: bool = False):
         n = self.spec.num_inputs
@@ -241,7 +241,7 @@ class AltUpLayer(nn.Module):
         return (corrected + predictions).astype(activated.dtype)
 
     def scale_corrected_output(self, corrected):
-        return (corrected.astype(at_least_fp32(corrected.dtype))
+        return (widened(corrected)
                 * self.correct_output_scale).astype(corrected.dtype)
 
 

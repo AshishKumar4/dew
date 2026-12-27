@@ -22,7 +22,7 @@ from dew.nn.dense import Dense
 from dew.nn.flops import MissingFlopsCount, counted_flops, forked_flops, projection_flops
 from dew.nn.inputs import ModelInputs, local_rows, mesh_of
 from dew.nn.inspection import component, in_parts
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened
 from dew.nn.progress import END, Progress, ReadsProgress, progressed
 from dew.nn.protocols import (
     BankedStacks,
@@ -441,7 +441,7 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         # branch packed before it.
         before = _target_predecessors(packed_coordinates(batch))
         values = values if before is None else _predicted(values, before)
-        return onto_ids(batch, values.astype(at_least_fp32(values.dtype))), sown
+        return onto_ids(batch, widened(values)), sown
 
     def loss(self, variables: Variables, batch, step: Step) -> tuple[PPOStatistics, Aux[Variables]]:
         """Return independent statistics for the actor and the clipped value error.

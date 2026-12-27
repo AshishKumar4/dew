@@ -9,8 +9,9 @@ import jax.numpy as jnp
 from dew.nn.activations import logistic
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.precision import widened
 
-from .common import ContinuousNoiseScheduler, times
+from .common import ContinuousNoiseScheduler
 
 Density = Literal["logit_normal", "mode", "cosmap", "uniform"]
 """The training time densities of Esser et al. 2024 ("Scaling Rectified Flow
@@ -119,15 +120,15 @@ class FlowMatchingScheduler(ContinuousNoiseScheduler, RectifiedFlow):
         return u
 
     def rates(self, t):
-        t = self.shift_timesteps(times(t))
+        t = self.shift_timesteps(widened(t))
         return 1 - t, t
 
     def weight(self, t):
-        return jnp.ones_like(times(t))
+        return jnp.ones_like(widened(t))
 
     def model_time(self, t):
         # Trained flow checkpoints are conditioned on the shifted time times
         # 1000. The factor is part of the training convention, not of the
         # embedder: SimpleDiT's Fourier embedding takes an input of order one
         # either way.
-        return self.shift_timesteps(times(t)) * 1000
+        return self.shift_timesteps(widened(t)) * 1000

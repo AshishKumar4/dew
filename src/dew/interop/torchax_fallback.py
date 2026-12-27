@@ -79,7 +79,14 @@ from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.inputs import document_reach
 from dew.nn.kernels import generation
 from dew.nn.kv_cache import CURSOR, cache_positions, cursor, filled_slots, put_opened
-from dew.nn.precision import at_least_fp32, broadcast_summed, configured_precision, exact_float32, scaled
+from dew.nn.precision import (
+    at_least_fp32,
+    broadcast_summed,
+    configured_precision,
+    exact_float32,
+    scaled,
+    widened,
+)
 from dew.nn.programs import purely_called
 from dew.nn.protocols import ExitPasses, Lacks, OutputTable
 from dew.nn.sharding import parameter_path
@@ -1964,7 +1971,7 @@ class TorchCausalLM(nn.Module):
                                      jnp.broadcast_to(furthest, places.shape))
         for layer, variable in cache.items():
             variable.value = written[layer]
-        return logits.astype(at_least_fp32(logits.dtype))
+        return widened(logits)
 
     def _step(self, variables, tokens, held, slots, filled, places, reach=None):
         params, buffers, compute = self._operands(variables)
@@ -1979,7 +1986,7 @@ class TorchCausalLM(nn.Module):
         (`at_least_fp32`), so a float64 model's are float64, as its output table's are; under
         `loop_passes`, its loop's passes at or past that count skipped (`_Seam.replayed`)."""
         logits, _ = self._run(tokens, train, self._laid(packing), passes=loop_passes)
-        return logits.astype(at_least_fp32(logits.dtype))
+        return widened(logits)
 
     def hidden_states(self, tokens, train: bool = False, *, conditioning: Mapping[str, object] | None = None,
                       attention_pairwise_mask=None, attention_key_runs=None, attention_key_positions=None,
@@ -2016,7 +2023,7 @@ class TorchCausalLM(nn.Module):
         head included (a logit scale, a softcap), in at least float32 as `logits` returns them."""
         tokens = jnp.zeros(jnp.shape(hidden)[:2], jnp.int32)
         logits, _ = self._run(tokens, train=False, head_input=hidden)
-        return logits.astype(at_least_fp32(logits.dtype))
+        return widened(logits)
 
     def _refuse_cache(self) -> None:
         """Refuse a decode cache to a model on transformers' own attention, which keeps none Dew's

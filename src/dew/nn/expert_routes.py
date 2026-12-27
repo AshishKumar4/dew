@@ -23,7 +23,7 @@ from .derivatives import Realization, Statement, bind
 from .kernels import formats
 from .kernels.combined import Combined, weighted
 from .kernels.routed import gather_dot, gather_sum, routed_kernel, routes_summed
-from .precision import at_least_fp32
+from .precision import at_least_fp32, widened
 from .sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
 
 
@@ -185,7 +185,7 @@ def _routes_value(tokens: jax.Array, rows: jax.Array, table: jax.Array) -> jax.A
 def _routes_meaning(tokens: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:
     """`_routes`' meaning: the gather of the rows widened (exact either way), whose transpose sums each
     token's routes wide (`gemm.rows_gathered_wide`'s)."""
-    return _routes_value(tokens.astype(at_least_fp32(tokens.dtype)), rows, table).astype(tokens.dtype)
+    return _routes_value(widened(tokens), rows, table).astype(tokens.dtype)
 
 
 def _routes_pulled(saved, operands, cotangent, live) -> tuple:

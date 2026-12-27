@@ -11,6 +11,7 @@ import jax
 import numpy as np
 from jax import lax, numpy as jnp
 
+from dew.nn.precision import widened
 from dew.nn.sharding import explicit_spec
 
 
@@ -83,7 +84,7 @@ def _wide_rows():
     from dew.nn.precision import at_least_fp32
 
     def meaning(x, rows):
-        return x.astype(at_least_fp32(x.dtype))[rows].astype(x.dtype)
+        return widened(x)[rows].astype(x.dtype)
 
     def value(x, rows):
         return x[rows]
