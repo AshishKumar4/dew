@@ -142,6 +142,16 @@ def decoded_whole(table: CodedRows) -> jax.Array:
                      ).decoded()
 
 
+def row_indices(ids: jax.Array, rows: int) -> jax.Array:
+    """Count from the logical end before locating a shard. Row counts and offsets
+    need an index dtype even when the tokens themselves fit in a byte."""
+    if ids.dtype.itemsize < np.dtype(np.int32).itemsize:
+        ids = ids.astype(jnp.int32)
+    if jnp.issubdtype(ids.dtype, jnp.unsignedinteger):
+        return ids
+    return jnp.where(ids < 0, ids + rows, ids)
+
+
 def rows_at(table: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
     """`table[ids]` in device memory, `table` `[..., D]` read as the rows its leading axes count in order: a
     table in device memory by a gather there; one in host memory by the host's own gather of those rows
@@ -151,14 +161,14 @@ def rows_at(table: jax.Array | CodedRows, ids: jax.Array) -> jax.Array:
     the device's memory. A coded table (`formats.CodedRows`) reads its rows' codes and scales so, decoded in
     float32 where they land, an id past it NaN through its scale (row 19339)."""
     count = math.prod(table.shape[:-1])
-    places = jnp.where(ids < 0, ids + count, ids)
+    places = row_indices(ids, count)
     real = (places >= 0) & (places < count)
     held = jnp.where(real, places, 0)
     if isinstance(table, CodedRows):
         codes, scales = (_held_rows_of(part, held) for part in (table.codes, table.scales))
         return codes.astype(jnp.float32) * jnp.where(real[..., None], scales.astype(jnp.float32), jnp.nan)
     if not on_host(table):
-        return jnp.take(table.reshape(-1, table.shape[-1]), ids, axis=0)
+        return jnp.take(table.reshape(-1, table.shape[-1]), jnp.where(real, places, count), axis=0)
     return jnp.where(real[..., None], _held_rows_of(table, held), jnp.nan)
 
 
