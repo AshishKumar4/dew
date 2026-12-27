@@ -36,7 +36,6 @@ from dew.nn.sharding import (
     boxed_axes,
     current_boxes,
     declared_axes,
-    dense_entry,
     looked_up,
     parameter_path,
     spec_partitions,
@@ -78,7 +77,7 @@ class HeldRows:
     @classmethod
     def placed(cls, held: Variables, draw: Callable[[], Variables]) -> HeldRows:
         """A served tree's host tables by their complete paths. Device-only trees need no draw."""
-        from dew.nn.dense import QUANTIZATION
+        from dew.nn.dense import QUANTIZATION, dense_entry
         from dew.nn.host_memory import on_host
         from dew.quantization import bank_axes
 

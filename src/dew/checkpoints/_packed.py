@@ -95,44 +95,55 @@ def check_packed(template, stored, custom: Mapping, *, root: tuple[str, ...] = (
             raise ValueError(f"{name} was saved as {found}, but the restore requests {requested}")
 
 
-def _inputs_of(names: tuple[str, ...]):
-    """Outputs supplying a legacy decoder matrix's input dimension.
-    The path is relative to the owning collection. GPT-OSS stores
-    gate and up interleaved at the expert scope, without a kernel key.
+def _paired_depth(tree, root, owner, names, width, padded) -> int | None:
+    """Recover a projection's input width from the unpadded outputs of
+    its partners in the same decoder. The gate and up outputs can be
+    interleaved at the expert scope, without a kernel key.
     """
-    module = names[:-1] if names[-1:] == ("kernel",) else names
-    if not module:
-        return
-    prefix, projection, suffix = module[:-1], module[-1], names[len(module):]
-    if projection == "lm_head":
-        yield (*prefix, "embed_tokens", "embedding"), 1
-        return
-    partners = {
-        "down_proj": (("up_proj", 1), ("gate_proj", 1), ("gate_up_proj", 2)),
-        "gate_proj": (("down_proj", 1),),
-        "up_proj": (("down_proj", 1),),
-        "gate_up_proj": (("down_proj", 1),),
-        "q_proj": (("o_proj", 1),),
-        "k_proj": (("o_proj", 1),),
-        "v_proj": (("o_proj", 1),),
-        "o_proj": (("q_proj", 1),),
-    }
-    for name, parts in partners.get(projection, ()):
-        yield (*prefix, name, *suffix), parts
-
-
-def _paired_depth(tree, root, owner, names, width) -> int | None:
-    """A projection's unpadded width, using only its own model's arrays."""
     from dew.batch import FROZEN
     from dew.checkpoints._state_trees import _at
     from dew.nn.dense import QUANTIZATION
+    from dew.nn.kernels.formats import NVFP4_STAGE
 
-    for relative, parts in _inputs_of(names):
+    module = names[:-1] if names[-1:] == ("kernel",) else names
+    if not module:
+        return None
+
+    def output(name, leaf=names[len(module):]):
         for collection in (QUANTIZATION, "params", FROZEN):
-            peer = (*owner, collection, *relative)
+            peer = (*owner, collection, *module[:-1], name, *leaf)
             if peer[:len(root)] == root and (matrix := _at(tree, peer[len(root):])) is not None:
-                return width(matrix) // parts
-    return None
+                return width(matrix)
+        return None
+
+    match module[-1]:
+        case "lm_head":
+            return output("embed_tokens", ("embedding",))
+        case "down_proj":
+            if (fused := output("gate_up_proj")) is not None:
+                return fused // 2
+            return output("up_proj") or output("gate_proj")
+        case "up_proj" | "gate_up_proj":
+            return output("down_proj")
+        case "gate_proj":
+            return output("down_proj") or output("o_proj")
+        case "q_proj" | "k_proj" | "v_proj":
+            return output("o_proj")
+        case "o_proj":
+            query = output("q_proj")
+            if query is None:
+                return None
+            key, value = output("k_proj"), output("v_proj")
+            # Separate head widths rule out an output gate. Otherwise a
+            # gated Q may contain two outputs per query. Only take the
+            # half-width when the whole projection cannot fit the stage.
+            if key and value and key != value:
+                return query * value // key
+            if query > padded and padded - NVFP4_STAGE < query // 2 <= padded:
+                return query // 2
+            return query
+        case _:
+            return None
 
 
 def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bool = False):
@@ -181,7 +192,7 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
             node = CodedRows(**node) if name == CodedRows.__name__ else matrix(kinds[name], node)
         return node.shape[-1]
 
-    def legacy_depth(path: tuple[str, ...]) -> int | None:
+    def legacy_depth(path: tuple[str, ...], padded: int) -> int | None:
         from dew.state import VARIABLE_FIELDS
 
         at = path.index(QUANTIZATION)
@@ -194,7 +205,7 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
                           for name in names if name != "stages")
             if (depth := declared_depths().get(dense)) is not None:
                 return depth
-        return _paired_depth(tree, root, owner, names, width)
+        return _paired_depth(tree, root, owner, names, width, padded)
 
     def visit(node, fields, path):
         if isinstance(fields, list):
@@ -222,7 +233,7 @@ def typed_tree(tree, custom: Mapping, *, root: tuple[str, ...] = (), records: bo
         fields = node if isinstance(node, Mapping) else vars(node)
         bank = matrix(kind, fields, **static)
         if legacy and isinstance(bank, NvFp4) and not static:
-            depth = legacy_depth(path)
+            depth = legacy_depth(path, bank.shape[-2])
             if depth is not None and depth != bank.shape[-2]:
                 bank = dataclasses.replace(bank, depth=depth)
         record = record_of(bank, fields["form"]) if isinstance(node, Mapping) else node

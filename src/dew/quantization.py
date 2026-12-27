@@ -83,6 +83,7 @@ from dew.nn.dense import (
     STORED_COLUMNS,
     _contractions,
     _linear_site,
+    dense_entry,
     packed_matrix,
     packed_ternary,
 )
@@ -102,7 +103,7 @@ from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
-from dew.nn.sharding import abstract, dense_entry, leading_row
+from dew.nn.sharding import abstract, leading_row
 
 if TYPE_CHECKING:
     from qwix import QArray, QtProvider, QuantizationProvider

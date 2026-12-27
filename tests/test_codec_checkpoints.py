@@ -281,16 +281,30 @@ def test_a_legacy_teachers_packed_projections_restore_their_own_input_dimensions
     import orbax.checkpoint as ocp
 
     from dew.checkpoints._packed import _stored, typed_tree
-    from dew.quantization import decoded_packed
+    from dew.nn.kernels.formats import NvFp4
+    from dew.quantization import QUANTIZATION, decoded_packed
 
     source = _w4a16_qwen3(tmp_path / "teacher", attention=True, untied=0.01, width=160, heads=6)
     teacher = Pretrained.load(source, dtype="bfloat16", packed_weights=True)
     nested = {"teacher": teacher.variables}
     tree = ocp.tree.serialize_tree(_stored(nested))
+    expected = decoded_packed(teacher.variables)["params"]
     for root, supplied in (((), tree), (("variables", "teacher"), tree["teacher"])):
         read = typed_tree(supplied, {}, root=root)
         decoded = decoded_packed(read if root else read["teacher"])
-        jax.tree.map(np.testing.assert_array_equal, decoded["params"], decoded_packed(teacher.variables)["params"])
+        jax.tree.map(np.testing.assert_array_equal, decoded["params"], expected)
+
+    # A six-head read with the output gate packed beside Q, and a
+    # three-to-one grouped read with 64-wide keys and 32-wide values.
+    for query, value, depth in ((768, 128, 384), (384, 64, 192)):
+        shapes = {"q_proj": (160, query), "k_proj": (160, 128), "v_proj": (160, value),
+                  "o_proj": (depth, 160)}
+        attention = {name: {"kernel": NvFp4.quantized(jnp.ones(shape))} for name, shape in shapes.items()}
+        raw = ocp.tree.serialize_tree(_stored({QUANTIZATION: {"self_attn": attention}}))
+        found = typed_tree(raw, {}, root=("variables", "teacher"))
+        actual = decoded_packed(found)["params"]["self_attn"]
+        for name, shape in shapes.items():
+            assert actual[name]["kernel"].shape == shape
 
 
 def _decoded_truth(model, dense):

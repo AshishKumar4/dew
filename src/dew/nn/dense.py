@@ -38,6 +38,7 @@ from flax.linen.module import InterceptorContext
 from flax.typing import Array
 
 from dew._cache import INTERCEPTED
+from dew.batch import FROZEN
 from dew.mesh import vocabulary_held
 
 from .copies import read_narrow
@@ -57,6 +58,18 @@ QUANTIZATION = "quantization"
 """The collection that holds a projection site's checkpoint quantization, at
 the site's own scope: every view of the variables (a scanned or staged
 stack, a packed group, a pipeline) carries it with the weights it scales."""
+
+
+def dense_entry[T](read: Callable[[tuple[str, ...]], T | None], path: tuple[str, ...]) -> T | None:
+    """Read a weight's original entry at the same variables root. A teacher
+    owns separate collections. A policy names a subtree within each one.
+    """
+    for at, part in enumerate(path):
+        if part in (QUANTIZATION, "params", FROZEN):
+            owner, weight = path[:at], path[at + 1:]
+            held = read((*owner, "params", *weight))
+            return read((*owner, FROZEN, *weight)) if held is None else held
+    return None
 
 
 def packed_matrix(module: nn.Module, name: str, make: Callable[[], jax.Array]):
