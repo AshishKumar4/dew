@@ -32,6 +32,29 @@ def stand_in(directory, printed: str, status: int = 0):
     return f"{directory}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
+def test_the_installer_touches_only_environments_with_native_wheels(tmp_path):
+    """A CPU install still needs the native compiler. Reject an unsupported machine before bootstrapping."""
+    script = os.path.join(ROOT, "site", "public", "install.sh")
+    invoked = tmp_path / "invoked"
+    target = tmp_path / "venv"
+    (target / "bin").mkdir(parents=True)
+    for path, source in (
+        (tmp_path / "uname", 'case "$1" in -s) echo "$SYSTEM" ;; -m) echo "$MACHINE" ;; esac'),
+        (target / "bin/python", 'echo "$@" >> "$INVOKED"'),
+    ):
+        path.write_text(f"#!/bin/sh\n{source}\n")
+        path.chmod(0o755)
+    env = {**os.environ, "PATH": stand_in(tmp_path, ""), "INVOKED": str(invoked)}
+    for system, machine, supported in (
+        ("Linux", "x86_64", True), ("Linux", "aarch64", True), ("Linux", "ppc64le", False),
+        ("Darwin", "arm64", False), ("MINGW64_NT", "x86_64", False),
+    ):
+        invoked.unlink(missing_ok=True)
+        result = subprocess.run(["sh", script, "-y", "--cpu", "--pip", "--venv", target],
+                                env={**env, "SYSTEM": system, "MACHINE": machine}, capture_output=True)
+        assert (result.returncode == 0, invoked.exists()) == (supported, supported), result.stderr
+
+
 def stand_in_driver(directory, version: int) -> str:
     """The loader's path to a user-mode CUDA driver library, libcuda.so.1, whose `cuDriverGetVersion`
     reports `version` (13.0 as 13000), built in `directory` by the host's C compiler."""
