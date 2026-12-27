@@ -743,16 +743,14 @@ launches refused when it traced (`refusals.refusal_snapshot`) and the facts its 
 (`_facts.recording`)."""
 
 def _carried_context() -> Callable[[], contextlib.AbstractContextManager[None]]:
-    """Capture JAX/Flax traced states (`_cache.carried`) together with active `compiled_with`
-    options so `compiled_together`/`compiled_passes` compile, relower, and fingerprint each staged
-    call under the pass exclusions active when it was staged."""
-    carried, scoped = _cache.carried(), _COMPILED_WITH.get()
-    if not scoped:
-        return carried
+    """Compile, relower and fingerprint each staged call under its own links and compiler options."""
+    from dew.nn.sharding import LINKS, measured_links
+
+    carried, scoped, links = _cache.carried(), _COMPILED_WITH.get(), LINKS.get()
 
     @contextlib.contextmanager
     def enter() -> Iterator[None]:
-        with carried(), _records.scoped(_COMPILED_WITH, scoped):
+        with carried(), _records.scoped(_COMPILED_WITH, scoped), measured_links(links):
             yield
 
     return enter
@@ -1260,6 +1258,9 @@ class OuterProgram:
     def _held_call(self, mode: Hashable, made: Callable[[], jax.stages.Wrapped], args: tuple, kwargs: dict):
         """Bind the exact nested trace whose facts held. Looking up the jit again could bind a
         concurrent trace of another signature, or a stale program after a refusal."""
+        from dew.nn.sharding import link_context
+
+        mode = mode, link_context()
         with self._compiling:
             held = self._nested_jits.get(mode)
             if held is None:
@@ -1900,15 +1901,17 @@ class OuterProgram:
                 self.execution_context(), jax.sharding.get_mesh()), dynamic, named
 
     def execution_context(self) -> tuple:
-        """JAX keys its effort levels on a jit, but leaves them out of its trace context, and ambient
-        `compiled_with` options / forced-XLA pass exclusions live in Python ContextVars. Keep the
-        default (no active ambient overrides) canonicalized to the 2-tuple so default keys stay
-        unchanged."""
+        """A dispatch checks this before lowering. Include measured links and ambient compiler
+        options, which JAX's trace context omits."""
+        from dew.nn.sharding import link_context
+
         policy = compiler_policy(self.options)
         ambient = effective_compiler_options(gpu=True)
-        if not ambient:
+        links = link_context()
+        if not ambient and not links:
             return jax_config.trace_context(), policy
-        return jax_config.trace_context(), policy, tuple(sorted((k, repr(v)) for k, v in ambient.items()))
+        scoped = tuple(sorted((k, repr(v)) for k, v in ambient.items()))
+        return jax_config.trace_context(), policy, scoped, links
 
 
 def _given_tuple(given) -> tuple:

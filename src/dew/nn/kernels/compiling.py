@@ -6,6 +6,7 @@ process's CPU quota holds (`CompileSlots`, `compile_threads`), each attempt's ou
 
 import contextlib
 import contextvars
+import copy
 import dataclasses
 import functools
 import importlib
@@ -22,6 +23,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 from jax._src import util as jax_util
+from jax._src.interpreters import pxla
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import sdy, stablehlo
 
@@ -331,12 +333,15 @@ def at_run_time(lowered: jax.stages.Lowered) -> bool:
     return _requirements(lowered).convolution
 
 
+def _mesh_computation(lowered: jax.stages.Lowered) -> pxla.MeshComputation | None:
+    computation = lowered._lowering
+    return computation if isinstance(computation, pxla.MeshComputation) else None
+
+
 def devices_of(lowered: jax.stages.Lowered) -> Sequence | None:
     """The ordered devices of the lowering, on any backend."""
-    from jax._src.interpreters import pxla
-
-    lowering = lowered._lowering
-    return lowering._device_list if isinstance(lowering, pxla.MeshComputation) else None
+    computation = _mesh_computation(lowered)
+    return None if computation is None else computation._device_list
 
 
 def target_devices(lowered: jax.stages.Lowered) -> Sequence | None:
@@ -389,12 +394,10 @@ def overrides(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
     (last-value-wins per `pxla.MeshComputation.compile`), with any active ambient scope
     (`options.effective_compiler_options`) overriding embedded non-explicit keys and unioning
     `DISABLED_PASSES` / `BACKEND_OPTIONS`. A lowered module alone omits all three."""
-    from jax._src.interpreters import pxla
-
     from dew.nn.kernels import options as kernel_options
 
-    lowering = lowered._lowering
-    embedded = dict(lowering._compiler_options_kvs) if isinstance(lowering, pxla.MeshComputation) else {}
+    computation = _mesh_computation(lowered)
+    embedded = {} if computation is None else dict(computation._compiler_options_kvs)
     explicit = options or {}
     values = {**embedded, **explicit}
     ambient = kernel_options.effective_compiler_options(gpu=target_devices(lowered) is not None)
@@ -409,6 +412,11 @@ def option_key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions 
     effort, settings = compiler_policy(values)
     values.update(effort)
     fields = sorted((name, repr(value)) for name, value in values.items())
+    # Rime takes these options on its module, not in XLA's option map. They still decide
+    # the executable in memory, in a plan and in a saved program.
+    if linked := stated_links(lowered):
+        _, rates = linked
+        fields.append((RIME_LINKS, repr(rates)))
     if settings:
         return json.dumps((fields, settings))
     return json.dumps(fields) if fields else ""
@@ -556,19 +564,12 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     # written only where the log is read.
     _log.debug("a compile's options: %s", Said(lowered, compiled_with))
 
-    if (devices := devices_of(lowered)) and next(iter(devices)).platform in RIME_PLATFORMS:
-        from dew.nn.sharding import link_rates
-
-        module = lowered.compiler_ir("stablehlo")
-        assert module is not None, "a lowered program states its StableHLO module"
-        stated_links(module, link_rates())
-
     def compile() -> jax.stages.Compiled:
         waits = len({device.process_index for device in devices_of(lowered) or ()}) > 1
         slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held()
         try:
             with refusals_told(devices_of(lowered) or ()), slot, _IN_FLIGHT.compiling(lowered, compiled_with):
-                compiled = lowered.compile(_applied(lowered, compiled_with))
+                compiled = _for_links(lowered).compile(_applied(lowered, compiled_with))
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, error.payloads):
                 raise Untuned(str(error), lowered) from error
@@ -584,24 +585,54 @@ RIME_LINKS = "rime.links"
 dictionary of the module's mesh axes, each the one-way bytes a second one device receives over it."""
 
 
-def stated_links(module: ir.Module, rates: Mapping[str, float]) -> None:
-    """`module`, which Rime's PJRT plugin compiles, stating the link `rates` holds of each of its mesh's axes
-    (`RIME_LINKS`: the run's measured figures, `sharding.link_rates`), by which the plugin prices an exchange
-    along them; an axis unmeasured, or one its mesh holds not, is left to the plugin's own figure, which
-    refuses an attribute naming no axis of its mesh. XLA reads it not, and it keys the compile: a module
-    another platform compiles states none (`xla_compiled`). The module is the one its lowering keeps
-    (`jax.stages.Lowered.compiler_ir`), compiled again under the figures in context then: each statement
-    replaces the last, and one of no figure its mesh holds removes it (row 20244)."""
+type Rates = tuple[tuple[str, float], ...]
+
+
+def stated_links(lowered: jax.stages.Lowered) -> tuple[pxla.MeshComputation, Rates] | None:
+    """The plugin's computation and the rates it can use. Only axes of its own mesh are legal."""
+    computation = _mesh_computation(lowered)
+    if (computation is None or not (devices := computation._device_list)
+            or devices[0].platform not in RIME_PLATFORMS):
+        return None
+    from dew.nn.sharding import link_context
+
+    if not (links := link_context()):
+        return None
+    module = computation.stablehlo()
     axes = {sdy.MeshAxisAttr(axis).name for op in module.body.operations if op.operation.name == "sdy.mesh"
             for axis in sdy.MeshAttr(op.operation.attributes["mesh"]).axes}
-    held = {axis: rate for axis, rate in sorted(rates.items()) if axis in axes}
-    attributes = module.operation.attributes
-    if held:
-        with module.context, ir.Location.unknown():
-            attributes[RIME_LINKS] = ir.DictAttr.get(
-                {axis: ir.FloatAttr.get(ir.F64Type.get(), rate) for axis, rate in held.items()})
-    elif RIME_LINKS in attributes:
-        del attributes[RIME_LINKS]
+    measured = tuple((axis, float(rate)) for axis, rate, _ in links if rate is not None and axis in axes)
+    return (computation, measured) if measured else None
+
+
+@jax_util.weakref_lru_cache(trace_context_in_key=False)
+def _linked_module(module: ir.Module, rates: Rates) -> ir.Module:
+    """JAX caches a compile by module identity. Give each pricing its own module, shared across
+    repeated compiles, without changing the lowering another worker or a later run can use."""
+    with module.context, module.operation.location:
+        # A clone is a ModuleOp. JAX needs an owning ir.Module. Move the cloned body as a
+        # whole to keep internal references and avoid a round trip through serialized IR.
+        clone = module.operation.clone(ip=False)
+        linked = ir.Module.create()
+        for name in clone.attributes:
+            linked.operation.attributes[name] = clone.attributes[name]
+        for op in list(clone.regions[0].blocks[0].operations):
+            linked.body.append(op)
+        linked.operation.attributes[RIME_LINKS] = ir.DictAttr.get(
+            {axis: ir.FloatAttr.get(ir.F64Type.get(), rate) for axis, rate in rates})
+        return linked
+
+
+def _for_links(lowered: jax.stages.Lowered) -> jax.stages.Lowered:
+    """Keep the argument trees, constants, layouts and effects of the same MeshComputation."""
+    if not (statement := stated_links(lowered)):
+        return lowered
+    original, rates = statement
+    computation = copy.copy(original)
+    computation._hlo = _linked_module(original.stablehlo(), rates)
+    linked = copy.copy(lowered)
+    linked._lowering = computation
+    return linked
 
 
 class CompiledOnce:
@@ -1044,7 +1075,9 @@ def _program_identity(lowered: jax.stages.Lowered) -> str:
     from jax._src import compiler
 
     devices = devices_of(lowered)
-    return "" if devices is None else compiler.program_identity(lowered._lowering.stablehlo(), devices)
+    if devices is None:
+        return ""
+    return compiler.program_identity(_for_links(lowered)._lowering.stablehlo(), devices)
 
 
 def triton_names(lowered: jax.stages.Lowered) -> frozenset[str]:

@@ -304,7 +304,7 @@ class Link:
     spread: bool = False
 
 
-_LINKS: contextvars.ContextVar[Mapping[str, Link]] = contextvars.ContextVar(
+LINKS: contextvars.ContextVar[Mapping[str, Link]] = contextvars.ContextVar(
     'links', default=types.MappingProxyType({}))
 
 
@@ -336,7 +336,7 @@ def layered_parts(value: jax.Array, count: int) -> jax.Array:
 def measured_links(links: Mapping[str, Link]) -> Iterator[Mapping[str, Link]]:
     """Trace with `links`, each mesh axis's measured interconnect by axis name, for the projections that
     decide from them; each link yielded says, once the step traced, whether a projection spread over it."""
-    with _records.scoped(_LINKS, links):
+    with _records.scoped(LINKS, links):
         yield links
 
 
@@ -401,23 +401,22 @@ def placed_layout() -> ParameterLayout | None:
     return _cache.PLACING.value
 
 
-def link_rates() -> dict[str, float]:
-    """The one-way bytes a second one device receives over each mesh axis whose link the run measured, as
-    traced under (`measured_links`, `dew.training.distributed.link_bandwidth`): what Rime's PJRT plugin
-    prices an exchange along that axis by (`compiling.stated_links`)."""
-    return {axis: link.bytes_per_second for axis, link in _LINKS.get().items()
-            if link.bytes_per_second is not None}
+def link_context() -> tuple[tuple[str, float | None, float | None], ...]:
+    """What a trace reads of the links. A projection's `spread` reports its decision afterwards."""
+    links = LINKS.get()
+    return tuple(sorted((axis, link.bytes_per_second, link.flops_per_second)
+                        for axis, link in links.items())) if links else ()
 
 
 def spread_axes() -> tuple[str, ...]:
     """The axes of the links traced under (`measured_links`) that a projection spread over so far."""
-    return tuple(sorted(axis for axis, link in _LINKS.get().items() if link.spread))
+    return tuple(sorted(axis for axis, link in LINKS.get().items() if link.spread))
 
 
 def spread_over(axes: Iterable[str]) -> None:
     """Mark the links traced under as spread over `axes`, as a trace that read them would have
     (`_spreads`): a step kept from an earlier trace, read again under links of the same figures."""
-    links = _LINKS.get()
+    links = LINKS.get()
     for axis in axes:
         if axis in links:
             links[axis].spread = True
@@ -432,9 +431,7 @@ def trace_context() -> tuple:
     (`dew.nn.kernels.options.trace_context`), which holds this statement and the declared axes' table
     (`current_boxes`) in their place."""
     schedule = _SCHEDULE.get()
-    links = tuple(sorted((axis, link.bytes_per_second, link.flops_per_second)
-                         for axis, link in _LINKS.get().items()))
-    return (None if schedule is None else schedule.count, axis_rules(), links, _cache.PLACING.value)
+    return (None if schedule is None else schedule.count, axis_rules(), link_context(), _cache.PLACING.value)
 
 
 def _spreads(axis: str, x: jax.Array, latent: int, tokens: float, *, padding: float = 0.0) -> bool:
@@ -449,7 +446,7 @@ def _spreads(axis: str, x: jax.Array, latent: int, tokens: float, *, padding: fl
     device's peak takes for the saved FLOPs. The weight gradient is a microbatch's, so it weighs more at
     fewer tokens. Without a measured or stated link, the projection runs on every token, on every platform
     alike."""
-    link = _LINKS.get().get(axis)
+    link = LINKS.get().get(axis)
     if link is None:
         return False
     shards = jax.sharding.get_abstract_mesh().shape[axis]
@@ -2171,7 +2168,7 @@ def ruled_boxes(table: Mapping[Suffix, LogicalAxes], rules: LogicalAxisRules) ->
             if named.intersection(names) or all(name is None for name in names)}
 
 
-STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, _LINKS, _BOXED, _STAGE_SITES})
+STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, LINKS, _BOXED, _STAGE_SITES})
 """The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`, the
 declared axes' table frozen, `current_boxes`, and the stage-local sites, `stage_sites`)."""
 
