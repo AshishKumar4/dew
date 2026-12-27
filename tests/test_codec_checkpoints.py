@@ -426,6 +426,26 @@ def test_an_untied_mxfp8_head_exposes_the_vocabulary_rows_its_planes_encode():
     for bank in (matrix, jax.device_put(matrix, pinned)):
         np.testing.assert_array_equal(read(bank), rows)
 
+    from dew.interop.drawn import initialized
+    from dew.lora import LoRA
+
+    variables = initialized(model, jax.random.key(1))
+    del variables["params"]["lm_head"]
+    variables[QUANTIZATION] = {"lm_head": {"kernel": matrix}}
+    adapted = LoRA(rank=2, modules=("lm_head",)).apply(model, variables, key=2)
+    factors = adapted.variables["params"]["lm_head"]
+    factors["lora_B"] = jnp.full_like(factors["lora_B"], 0.1)
+
+    @jax.jit
+    def projected(tree):
+        table = adapted.model.apply(tree, method=adapted.model.vocabulary_rows)
+        return table, adapted.model.apply(tree, jnp.asarray([[1, 2]], jnp.int32))
+
+    resident = projected(adapted.variables)
+    assert not np.array_equal(resident[0], rows)
+    factors["lora_A"] = jax.device_put(factors["lora_A"], pinned)
+    jax.tree.map(np.testing.assert_array_equal, projected(adapted.variables), resident)
+
 
 def _decoded_truth(model, dense):
     """`model`'s float64 twin over the `dense` variables (a packed load's banks decoded), widened: the truth a
