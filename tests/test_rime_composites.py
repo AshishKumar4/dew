@@ -1875,11 +1875,11 @@ def _assert_vmapped_hooks_and_forms(rng):
     b_dy = jnp.asarray(rng.standard_normal((3, 16, 128)) / 8, jnp.bfloat16)
     with generation.assumed("sm103"):
         got_dw = jax.vmap(lambda a, dy, sc: gemm.gemm_t(
-            a, dy, prologue=Hook(pro_hook, (Side(sc, ("depth",)),)), out_dtype=jnp.float32))(
+            a, dy, None, prologue=Hook(pro_hook, (Side(sc, ("depth",)),)), out_dtype=jnp.float32))(
                 b_x, b_dy, pro_s)
     want_dw = jnp.einsum("bmk,bk,bmn->bkn", b_x.astype(jnp.float32), pro_s, b_dy.astype(jnp.float32))
-    assert got_dw.shape == (3, 64, 128)
-    assert_rows_near(np.asarray(got_dw, np.float64).reshape(-1, 128),
+    assert got_dw.shape == (3, 1, 64, 128)
+    assert_rows_near(np.asarray(got_dw[:, 0], np.float64).reshape(-1, 128),
                      np.asarray(want_dw, np.float64).reshape(-1, 128), "vmapped gemm_t prologue", scaled=2e-2)
 
     sq_ep = ColumnLocal(StatedEpilogue(
@@ -1902,6 +1902,7 @@ def _assert_exact_tgmm_and_group_tiles(rng):
     """Exact TGMM beside cotangents, mixed out_dtypes identity pair, tuple forms, and group_tiles."""
     from dew.nn.kernels import formats, fused_gemm, gemm, generation, grouped_matmul
     from dew.nn.kernels.hooks import Hook, Side
+    from dew.nn.kernels.product import declared
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
     with generation.assumed("sm103"):
@@ -1910,7 +1911,7 @@ def _assert_exact_tgmm_and_group_tiles(rng):
             jax.ShapeDtypeStruct((1,), jnp.int32), out_dtype=jnp.float32, interpret=False, promoted=True,
             dense=True, beside=(jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),))
         tg_case = grouped_matmul.grouped_case(
-            *tg_call, product=grouped_matmul.Product(jnp.bfloat16, jax.lax.Precision.HIGHEST, promoted=True),
+            *tg_call, product=declared(jnp.bfloat16, jax.lax.Precision.HIGHEST, outputs=(jnp.float32,)),
             whole=True)
         assert not grouped_matmul._two_part(tg_case)
         assert grouped_matmul._rime_unfit(tg_case) is not None
@@ -1922,7 +1923,7 @@ def _assert_exact_tgmm_and_group_tiles(rng):
             paired=jax.ShapeDtypeStruct((1, 64, 64), jnp.bfloat16),
             out_dtype=jnp.bfloat16, trans_rhs=False, hooks=id_hooks, interpret=False, dense=True)
         id_case = grouped_matmul.grouped_case(
-            *id_call, product=grouped_matmul.Product(jnp.bfloat16, jax.lax.Precision.DEFAULT), whole=True)
+            *id_call, product=declared(jnp.bfloat16, jax.lax.Precision.DEFAULT), whole=True)
         id_prog = grouped_matmul._rime_epilogue(id_case)
         assert id_prog is not None and "f32" in id_prog.text
 
