@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import json
 import operator
 import threading
 import weakref
@@ -64,7 +65,7 @@ from dew.training.ahead import stepping_whole, whole_steps
 from dew.training.candidate import Candidate
 from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
-from dew.training.memory import at_effort, layer_gathers, resident_on, step_options, unlimited
+from dew.training.memory import at_effort, layer_gathers, resident_on, rung_record, step_options, unlimited
 from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
 from dew.training.narrow import (
     HandedCopies,
@@ -275,6 +276,10 @@ class _Held(NamedTuple):
     traced: _Traced | None
 
 
+type PlanTraces = dict[Hashable, tuple[Candidate, _Traced]]
+"""Detached step traces for the compiler options of a single fit search."""
+
+
 _CANDIDATES: collections.OrderedDict[Hashable, _Held] = collections.OrderedDict()
 _BY_PROGRAM: dict[Hashable, set[Hashable]] = {}
 """The keys of the kept steps (`_CANDIDATES`) by their program (`program_key`), read as each is kept, so a
@@ -339,8 +344,7 @@ def _dropped(key: Hashable, *, lowerable: bool = False) -> None:
         _BY_PROGRAM.pop(program, None)
     _BY_LOWERING.pop(id(candidate.lowered), None)
     if lowerable and traced is not None and not owning(key):
-        _LOWERABLE[key] = (dataclasses.replace(candidate, program=None),
-                           traced._replace(traced=_detached(traced.traced)))
+        _LOWERABLE[key] = _replay(candidate, traced)
         while len(_LOWERABLE) > KEPT_CANDIDATES:
             _LOWERABLE.popitem(last=False)
 
@@ -369,6 +373,11 @@ def keeping_last[T](make: Callable[[], T], kept: Callable[[T], jax.stages.Lowere
                     _dropped(key, lowerable=True)
                 elif (outer := _MADE.get()) is not None:
                     outer.append((key, published))
+
+
+def _replay(candidate: Candidate, traced: _Traced) -> tuple[Candidate, _Traced]:
+    """The program's trace without its lowering or any executable the lowering keeps."""
+    return dataclasses.replace(candidate, program=None), traced._replace(traced=_detached(traced.traced))
 
 
 def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
@@ -457,8 +466,14 @@ def step_weights(executable: jax.stages.Compiled) -> Origins:
     return entry_weights(executable, leaves)
 
 
+def objective_rung(objective) -> str:
+    """The head and rematerialization a search put the objective at, independent of compile options."""
+    return json.dumps(rung_record(objective, xla_defaults=False, narrow=True), sort_keys=True)
+
+
 def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
                                    schedule: Schedule, placement, replicated, split: int, narrow: bool, *,
+                                   plan: PlanTraces | None = None,
                                    mesh: Mesh | AbstractMesh | None = None,
                                    platforms: tuple[str, ...] | None = None) -> Candidate:
     """Reuse an equal trainer's lowering over the same shapes, schedule and mesh when the step has a key."""
@@ -474,39 +489,43 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
                                                             placed_shapes(batch, placement))
     # What the step traces from beside its arguments and the trainer's settings: the compiles' refusals
     # its kernels' derivation reads (a relowering after a spill reads its proposal's), and the context.
-    key = None if stated is None else (
-        stated, _shaped(shaped), _shaped(rows), _shaped(placement), replicated, split, narrow,
-        stepping.settings.ns_group, stepping.settings.gathered, stepping.settings.loop_gathered, mesh,
-        whole_steps(),
-        platforms, stepping.shape.rows,
-        stepping.shape.split, stepping.shape.prefetch, stepping.shape.examples, held_context())
-    candidate = None
-    if key is not None:
+    variant = (split, narrow, stepping.settings.ns_group, stepping.settings.gathered,
+               stepping.settings.loop_gathered, whole_steps(), held_context())
+    candidate = lowerable = key = None
+    if stated is not None:
+        key = (stated, _shaped(shaped), _shaped(rows), _shaped(placement), replicated, variant, mesh,
+               platforms, stepping.shape.rows, stepping.shape.split, stepping.shape.prefetch,
+               stepping.shape.examples)
         with _KEEPING:
             held = _CANDIDATES.get(key)
             if held is not None:
                 _CANDIDATES.move_to_end(key)
                 candidate = held.candidate
             lowerable = None if held is not None else _LOWERABLE.pop(key, None)
-        if lowerable is not None:
+    elif plan is not None:
+        # Even an unkeyed user step has fixed inputs within one search. Its effort
+        # and XLA option changes lower the same trace. Never share it between fits.
+        key = (objective_rung(stepping.settings.objective), variant)
+        lowerable = plan.pop(key, None)
+    if candidate is not None:
+        spread_over(candidate.spread)
+    else:
+        if lowerable is None:
+            candidate, traced = _candidate(stepping, shaped, rows, schedule, placement, replicated, split,
+                                           narrow, mesh=mesh, platforms=platforms)
+            saved = dataclasses.replace(candidate, micro=_shapes(candidate.micro), spread=spread_axes())
+        else:
             previous, traced = lowerable
             lowered = traced.traced.lower(lowering_platforms=platforms)
-            candidate = dataclasses.replace(previous, program=lowered,
-                                            kernels=kernel_report(traced.routes, lowered))
+            saved = candidate = dataclasses.replace(previous, program=lowered,
+                                                     kernels=kernel_report(traced.routes, lowered))
+            spread_over(candidate.spread)
+        if stated is not None:
             with _KEEPING:
                 held_until_release(_KEPT)
-                _kept(key, candidate, traced)
-    if candidate is None:
-        candidate, traced = _candidate(stepping, shaped, rows, schedule, placement, replicated, split, narrow,
-                                       mesh=mesh, platforms=platforms)
-        if key is not None:
-            # Publish only shapes. Every reader supplies its own companions and resident allocations.
-            with _KEEPING:
-                held_until_release(_KEPT)
-                _kept(key, dataclasses.replace(candidate, micro=_shapes(candidate.micro),
-                                               spread=spread_axes()), traced)
-    else:
-        spread_over(candidate.spread)
+                _kept(key, saved, traced)
+        elif plan is not None and traced is not None and _bufferless(traced):
+            plan[key] = _replay(saved, traced)
 
     # Bind both companion lowerings to this reader's trainer. Cached candidates carry neither
     # callbacks nor device arrays, and a companion must not retain its parent lowering.

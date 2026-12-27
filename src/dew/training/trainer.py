@@ -33,6 +33,7 @@ from typing_extensions import TypeVar as DefaultTypeVar
 from dew import _cache, _coordination, _faults, _position
 from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
+from dew._process import pooled, ready_process
 from dew._records import JSON
 from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
 from dew.checkpoints import Checkpoints, Resume
@@ -186,7 +187,7 @@ from dew.training.restoring import (
     resuming,
 )
 from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metrics, passes_drawn
-from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
+from dew.training.runtime import Preempted, PreemptionNotice, signal_wake
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal, ema_fields
 from dew.training.startup import Startup, resumed_step, run_data
@@ -498,13 +499,7 @@ class Trainer(Generic[Loss, Effects]):
             raise ValueError(
                 f"the objective's tree has no params collection, only {sorted(params)}; "
                 "the optimizer moves params and treats every other collection as state")
-        # The optimizer reads the axes the tree boxes (`optim.declaring`), Muon's grouping among them, each
-        # rule a stage-local run's leaves as its layers (`StageLocal.held`).
-        with self._staging.held():
-            tables = self._staging.tables
-            weights = params["params"]
-            opt_state = self.optimizer.init(tables.under(("params",)).trimmed(weights)
-                                            if tables.pads_parameters else weights)
+        opt_state = self._staging.init_optimizer(self.optimizer, params["params"])
         if NVFP4_HISTORY in params and holds_back(opt_state):
             # What the calls an optimizer applies no update in record waits for the one that does (row 12994).
             params = {**params, NVFP4_PENDING: pending_amax(params[NVFP4_HISTORY])}
@@ -588,6 +583,8 @@ class Trainer(Generic[Loss, Effects]):
     @functools.cached_property
     def device_mesh(self) -> Mesh:
         """The device mesh (`device_mesh`), built on first use."""
+        if isinstance(self.mesh, MeshSpec):
+            pooled(joins=False)
         return device_mesh(self.mesh)
 
     @property
@@ -778,9 +775,10 @@ class Trainer(Generic[Loss, Effects]):
         Raises what `fit` raises before placing the state: `LayoutRefused` for a state over a device's memory
         or a layout that replicates too much of the model, and ValueError for rules that name an axis the
         mesh lacks."""
-        self._horizon(None if steps is None else steps // self.accumulation)
-        key = self._given_key if self.seed is None else jax.eval_shape(lambda: jax.random.key(0))
-        state = jax.eval_shape(self._staged_start, self.objective.initializer, key)
+        with refusals.targeting(self.device_mesh):
+            self._horizon(None if steps is None else steps // self.accumulation)
+            key = self._given_key if self.seed is None else jax.eval_shape(lambda: jax.random.key(0))
+            state = jax.eval_shape(self._staged_start, self.objective.initializer, key)
         if batch is None:
             return self._validated(state)[1]
         return self._fitting(state, placed_abstract(
@@ -1649,10 +1647,9 @@ class Trainer(Generic[Loss, Effects]):
             handed = initial
             initial = owned_dicts(self._staging.received(self.objective, dataclasses.replace(
                 initial, variables=dict(initial.variables))))
-            with self._declared():
-                initial = self._configured(afresh(initial, schedule_states(self.optimizer,
-                                                                       initial.variables["params"]),
-                                              self._shape.examples))
+            init = functools.partial(self._staging.init_optimizer, self.optimizer)
+            schedules = schedule_states(init, initial.variables["params"])
+            initial = self._configured(afresh(initial, schedules, self._shape.examples))
             # Placed once the first batch's whole state, its accumulation among it, is checked against the
             # devices (`_fitting`), as a fresh or resumed one is.
             return (int(initial.step), None,
