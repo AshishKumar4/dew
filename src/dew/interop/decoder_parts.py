@@ -2472,7 +2472,7 @@ def decoder_axes(model) -> dict[tuple[str, ...], tuple[str | None, ...]]:
     """The axes a decoder or its media wrapper draws each parameter in, read off its init traced for
     shapes alone over one row of token ids (`boxed_axes`): the table a loaded tree of it is placed by,
     as a run's objective holds its own (`Objective.parameter_axes`)."""
-    return drawn_axes(model.init, np.zeros((1, 2 + prediction_depths(model)), np.int32))
+    return drawn_axes(model.init, jax.ShapeDtypeStruct((1, 2 + prediction_depths(model)), np.int32))
 
 
 def _at_path(node: Mapping[str, object] | None, path: Sequence[str]) -> Mapping[str, object] | None:

@@ -1285,10 +1285,7 @@ class _Options:
 
     @property
     def check_powers(self) -> bool:
-        """Resolve value-dependent banks for every fresh shapes read.
-        A resumed load uses the banks its selected checkpoint holds.
-        A full bfloat16 load decides when it reads the tensors themselves.
-        """
+        """Resolve fresh shapes by their scales. A resume takes the selected step's banks."""
         if isinstance(self.packed_weights, PackedLayout):
             return self.packed_weights.variables is None
         return self.packed_weights and (not self.weights or self.dtype != "bfloat16")

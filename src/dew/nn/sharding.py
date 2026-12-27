@@ -2188,7 +2188,8 @@ def drawn_axes(init: Callable[..., Mapping], *inputs) -> dict[Suffix, LogicalAxe
     the one table a plain tree of it is placed and stepped by, whether a run's objective holds it
     (`Objective.parameter_axes`), a load places by it (`dew.interop.Pretrained`) or a tower carries its
     own (`dew.interop.components.bind_component`)."""
-    return boxed_axes(abstract_draw(init, jax.random.key(0), *inputs))
+    key = jax.eval_shape(lambda: jax.random.key(0))
+    return boxed_axes(abstract_draw(init, key, *inputs))
 
 
 def ruled_boxes(table: Mapping[Suffix, LogicalAxes], rules: LogicalAxisRules) -> dict[Suffix, LogicalAxes]:

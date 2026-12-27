@@ -305,7 +305,7 @@ def _unstored(tree, template):
     from dew.nn.kernels.formats import restored
 
     flat = jax.tree_util.tree_flatten_with_path
-    typed = {path: node for path, node in flat(template, is_leaf=_packed)[0] if _packed(node)}
+    typed = {path: node for path, node in flat(template, is_leaf=_held_apart)[0] if _held_apart(node)}
     read = [(path, node) for path, node in flat(tree, is_leaf=_held_apart)[0] if _held_apart(node)]
     if not read and jax.process_count() == 1:
         # A pool's every process agrees though it holds none: another's template may hold one (a partial
@@ -316,7 +316,13 @@ def _unstored(tree, template):
         matrices = {}
         for path, node in read:
             try:
-                matrices[path] = restored(typed[path], node) if _record(node) else node.checked()
+                if _record(node):
+                    # An unresolved legacy header asks for its planes as
+                    # stored. A model template supplies a concrete matrix.
+                    wanted = typed[path]
+                    matrices[path] = node if _record(wanted) else restored(wanted, node)
+                else:
+                    matrices[path] = node.checked()
             except ValueError as error:
                 raise ValueError(f"{jax.tree_util.keystr(path)}: {error}") from error
         return matrices
