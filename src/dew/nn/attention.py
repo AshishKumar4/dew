@@ -1555,7 +1555,12 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
             return reference_attention(query, key, value, mask=visible[0] if visible else None,
                                        scale_logits=True)
 
-        out = forward_differentiable(folded, folded_reference, query, key, value, *held, primal_alone=True)
+        from dew._rime.composites.common import xla_passthrough
+
+        out = xla_passthrough(
+            lambda q, k, v, *vis: forward_differentiable(
+                folded, folded_reference, q, k, v, *vis, primal_alone=True),
+            query, key, value, *held)
     elif implementation == 'xla':
         # Its softmax takes the textbook derivative y (g - sum(y g)) (`jax.softmax_custom_jvp`, which jax
         # ships off), exactly zero for a query that reads one key, as torch's and the reference path's.
@@ -1563,9 +1568,14 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
         # key's e is exactly 1, and XLA:CPU contracts the scaled logit and the subtraction of the max
         # into one FMA, which leaves e at 1 +- a rounding of the logit, so a rounding's worth of query
         # and key gradient there. The values are the same bits either way.
-        with jax.softmax_custom_jvp(new_val=True):
-            out = _jax_nn(query, key, value, bias, mask, key_value_seq_lengths, causal=causal,
-                          sliding_window=sliding_window, implementation='xla')
+        def _xla_attn(q, k, v, b, m, kvl):
+            with jax.softmax_custom_jvp(new_val=True):
+                return _jax_nn(q, k, v, b, m, kvl, causal=causal,
+                               sliding_window=sliding_window, implementation='xla')
+
+        from dew._rime.composites.common import xla_passthrough
+
+        out = xla_passthrough(_xla_attn, query, key, value, bias, mask, key_value_seq_lengths)
     elif implementation == 'rime':
         out = rime_attention(query, key, value, causal, sliding_window, sinks=sinks, softcap=softcap,
                                  segment_ids=segment_ids, lengths=key_value_seq_lengths,
