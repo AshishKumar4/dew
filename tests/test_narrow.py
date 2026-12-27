@@ -631,7 +631,7 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
         # still moves the cotangent in the original dtype.
         moved = narrowly(jnp.transpose, params["moved"], jnp.bfloat16, copied=True)
         return jnp.sum(x @ read(params["once"]) + tied + stacked + looped + repeated + branch + mixed
-                       + passed + moved)
+                       + passed) + jnp.sum(moved)
 
     square = jax.ShapeDtypeStruct((8, 8), jnp.float32)
     stack = jax.ShapeDtypeStruct((2, 8, 8), jnp.float32)
