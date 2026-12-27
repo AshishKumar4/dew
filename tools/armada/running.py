@@ -61,7 +61,7 @@ PID_ARTIFACT = "pytest.pid"
 """Where among a targeted run's artifacts its pytest's process id is written, whole, as it starts
 (`stopped_at_deadline`): the one process whose stacks are read from outside it (py-spy, `stalls.dumped`), by
 the run past its deadline or by armada's agent before it kills the task. A task's own run writes its pytest's
-beside its verdict (executed.py), and its map tasks' artifacts are its judge's inputs, so it writes none here."""
+beside its verdict (executed.py). Its map tasks' artifacts feed the judge, so it writes none here."""
 
 
 def marked_pid(pid: int) -> Path:
@@ -432,8 +432,7 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
     root, evidence = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS), capture.evidence()
     if expired:
         record = dump
-    elif returncode not in (None, 0) and (returncode is not None and returncode < 0
-                                          or capture.signalled or capture.recorded):
+    elif returncode and (returncode < 0 or capture.signalled or capture.recorded):
         name, record = f"signalled-{name}", f"== native stacks\n{stacks}"
     else:
         return returncode, output, expired, dump, opened, wrote, evidence
@@ -454,7 +453,7 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     # A check-1 site's judge or map task reuses no row of its own: its draws are judged afresh beside
     # them. Only a judge row its plan kept whole (`kept`: found green at its key, every draw's inputs
     # among them) is read here.
-    rows = ([] if cache == "off" or site is not None and not site["inline"] and not kept
+    rows = ([] if cache == "off" or (site is not None and not site["inline"] and not kept)
             else ci.reused_rows(python, tests, group, common, network, kept, named, reading,
                                 inline=bool(site and site["inline"]),
                                 held_class=held_class, until=publish_by))
@@ -667,7 +666,8 @@ def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element]
                + (", ".join(never_ran[:6]) if chosen else "its first process's selection unread")]
     if not before:
         return red, failed, own
-    red_before, failed_before, _ = ci.grading.graded(name, before, processes.earlier, {}, True, 0, None, None)
+    red_before, failed_before, _ = ci.grading.graded(
+        name, before, processes.earlier, {}, reported=True, returncode=0, expired=None, running=None)
     return red_before + red, failed_before + failed, before + own
 
 
