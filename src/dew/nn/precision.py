@@ -1173,13 +1173,12 @@ def _path(token) -> tuple | None:
 
 def _answered(op: str, token, path: tuple | None):
     """Qwix's rule for `op` within `token`'s providers at the module `path` names: a declared call's held
-    one where it answers (`_held`), else the providers' own, read only (`qwix.pallas.get_rule_at`: whichever
-    module is current), at the calling module's path (`_path`) for a question asked with none (outside every
-    provider: a replay where one now intercepts reads its rule), None where none intercepts."""
+    one where it answers (`_held`), else the providers' own, read only (`qwix.pallas.get_rule_at`), None
+    where none intercepts."""
     held = _held(token)
     if held is not None:
         return next(rule for name, rule in held if name == op)
-    if path is None and (path := _path(token)) is None:
+    if path is None:
         return None
     from qwix import pallas as qwix_pallas
 
@@ -1196,29 +1195,26 @@ def held_rules() -> tuple:
 
 
 def _scope() -> tuple:
-    """The scope Qwix's rule answers in: this thread's providers (`interception_token`) and the rules a
-    declared call held where they answer (`_held`)."""
+    """The scope Qwix's rule answers in: this thread's providers (`interception_token`), the rules a
+    declared call held where they answer (`_held`), and the calling module's path where the providers'
+    own answer (`_path`). Those fix every answer within it (a provider's rules at a path are its own), so a
+    recording opened at one module holds on its own reads alone, asked again wherever it is replayed."""
     token = interception_token()
-    return token, _held(token)
+    return token, _held(token), _path(token)
 
 
 @_facts.scoped_fact(_scope)
-def _rule_at(op: str, path: tuple | None):
-    """Qwix's rule for `op` at the module `path` names, as it answers here (`_answered`)."""
-    return _answered(op, interception_token(), path)
-
-
 def qwix_rule(op: str = "dot_general"):
     """Qwix's rule for `op` at the calling module where Qwix intercepts this thread's products, or as a
     declared derivative's call held it for its reverse (`held_rules`), None elsewhere and where none matches:
     every quantized site's one read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s
     layers, `_quantized`), alike under Dew's quantization and a model Qwix quantizes directly, unmatched and
-    unintercepted as matched. A fact of the module path it asks at (`_rule_at`), so a recording that
-    revalidates it asks of that module, whichever is current; its answers hold within the scope they are
-    read in (`_scope`): two providers' entries two scopes; a value made outside Qwix's interception holds on
-    its None, asked again where one opens; a trace around a quantized model's call (a `dew.jit` step) holds
-    on what it reads itself, never on the rules the call's provider answers."""
-    return _rule_at(op, _path(interception_token()))
+    unintercepted as matched. Its answers hold within the scope they are read in (`_scope`): two providers'
+    entries, or two modules of one, two scopes; a value made outside Qwix's interception holds on its None,
+    asked again where one opens; a trace around a quantized model's call (a `dew.jit` step) holds on what
+    it reads itself, never on the rules the call's provider answers."""
+    token = interception_token()
+    return _answered(op, token, _path(token))
 
 
 def _quantized(function: Callable) -> bool:
