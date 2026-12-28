@@ -284,21 +284,23 @@ def _place_transposed(orig_lhs, orig_rhs, left, right, group_sizes, prologue_arr
 
     explicit = set(mesh.explicit_axes)
 
-    def _formed_occupied(operand):
+    def _formed_axes(operand):
         current = explicit_placement(jax.typeof(operand))
         if current is None:
             return None, frozenset(), frozenset()
         dim0 = frozenset(
             a for a in mesh_axes(spec_partitions(current.spec, operand.ndim)[0]) if a in explicit
         )
-        return current, dim0, dim0 | frozenset(current.spec.unreduced) | frozenset(current.spec.reduced)
+        return current, dim0, frozenset(current.spec.unreduced) | frozenset(current.spec.reduced)
 
-    l_cur, l_dim0, l_occ = _formed_occupied(left)
-    r_cur, r_dim0, r_occ = _formed_occupied(right)
+    l_cur, l_dim0, l_aux = _formed_axes(left)
+    r_cur, r_dim0, r_aux = _formed_axes(right)
+    # Only both-sided contracted axes remain contracted across devices; a one-sided dim-0 axis is
+    # gathered off dim 0 before contraction anyway, so free dimensions may claim it directly.
     found = gradient_cell_splits(
         operands, prologue_axes, 3 + len(prologue_arrays), epilogue_axes,
         reserved=l_dim0 & r_dim0,
-        dim_reserved={'rows': l_occ, 'columns': r_occ},
+        dim_reserved={'rows': l_aux, 'columns': r_aux},
         mesh=mesh,
     )
     assert found is not None
@@ -309,14 +311,21 @@ def _place_transposed(orig_lhs, orig_rhs, left, right, group_sizes, prologue_arr
             shards = math.prod(mesh.shape[axis] for axis in mesh_axes(split))
             if operand.shape[1] % shards != 0:
                 split = None
-        entries = (list(spec_partitions(current.spec, operand.ndim))
-                   if current is not None else [None] * operand.ndim)
+        orig_entries = (tuple(spec_partitions(current.spec, operand.ndim))
+                        if current is not None else (None,) * operand.ndim)
+        entries = list(orig_entries)
+        split_axes = mesh_axes(split)
+        split_set = set(split_axes)
+        if split_set and (set(mesh_axes(entries[0])) & split_set):
+            kept_dim0 = tuple(a for a in mesh_axes(entries[0]) if a not in split_set)
+            entries[0] = None if not kept_dim0 else kept_dim0[0] if len(kept_dim0) == 1 else kept_dim0
         cur_exp = tuple(a for a in mesh_axes(entries[1]) if a in explicit)
-        if cur_exp == mesh_axes(split):
+        if cur_exp != split_axes:
+            kept_non_exp = tuple(a for a in mesh_axes(entries[1]) if a not in explicit)
+            merged = (*kept_non_exp, *split_axes)
+            entries[1] = None if not merged else merged[0] if len(merged) == 1 else merged
+        if tuple(entries) == orig_entries:
             return operand, split
-        kept_non_exp = tuple(a for a in mesh_axes(entries[1]) if a not in explicit)
-        merged = (*kept_non_exp, *mesh_axes(split))
-        entries[1] = None if not merged else merged[0] if len(merged) == 1 else merged
         spec = (with_partitions(current.spec, tuple(entries))
                 if current is not None else jax.sharding.PartitionSpec(*entries))
         return jax.sharding.reshard(operand, jax.sharding.NamedSharding(mesh, spec)), split

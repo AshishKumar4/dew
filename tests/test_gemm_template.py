@@ -637,47 +637,68 @@ def _assert_explicit_row_sharded_xla_and_bcast_gemm_t(mesh, lhs, rhs, row_gain, 
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
     from reference_error import assert_rows_near
 
-    from dew.telemetry import hlo
+    from dew.telemetry import hlo, instrumentation
 
     repl = NamedSharding(mesh, PartitionSpec())
     row_sh = NamedSharding(mesh, PartitionSpec("tensor"))
     col_sh = NamedSharding(mesh, PartitionSpec(None, "tensor"))
-    with jax.set_mesh(mesh), generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
-        a_s = jax.device_put(lhs, repl)
-        b_s = jax.device_put(rhs, col_sh)
-        rg_s = jax.device_put(row_gain, row_sh)
-        m_s = jax.device_put(mom, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
-        got_xla, _ = jax.jit(functools.partial(_vjp_with_ones, run_fn))(a_s, b_s, rg_s, m_s)
-    assert got_xla.sharding.spec == PartitionSpec(None, None, "tensor"), got_xla.sharding.spec
-    assert_rows_near(np.asarray(got_xla).reshape(-1, 192), np.asarray(want_out).reshape(-1, 192),
-                     "row_pro_xla_col", scaled=1e-5)
 
     gpu_devices = generation.compile_only_gpus("sm103", count=2)
     gpu_mesh = Mesh(np.asarray(gpu_devices), ("tensor",), axis_types=(AxisType.Explicit,))
-    with jax.set_mesh(gpu_mesh), generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
-        a_g = jax.ShapeDtypeStruct(lhs.shape, jnp.float32, sharding=NamedSharding(gpu_mesh, PartitionSpec()))
-        b_g = jax.ShapeDtypeStruct(rhs.shape, jnp.float32,
-                                   sharding=NamedSharding(gpu_mesh, PartitionSpec(None, "tensor")))
-        rg_g = jax.ShapeDtypeStruct(row_gain.shape, jnp.float32,
-                                    sharding=NamedSharding(gpu_mesh, PartitionSpec("tensor")))
-        m_g = jax.ShapeDtypeStruct(mom.shape, jnp.float32,
-                                   sharding=NamedSharding(gpu_mesh, PartitionSpec(None, None, "tensor")))
-        compiled_xla = jax.jit(lambda a, b, rg, m: gemm.gemm_t(
+    allowed_gather_bytes = {lhs.size * 4, row_gain.size * 4}
+
+    def gpu_run(a, b, rg, m):
+        return gemm.gemm_t(
             a, b, None, out_dtype=jnp.float32,
             prologue=Hook(lambda x_, g: (x_ * g[:, None]).astype(x_.dtype), (Side(rg, ("rows",)),)),
             epilogue=Hook(lambda dw, side: (dw + side).astype(jnp.float32),
                           (Side(m, ("groups", "rows", "columns")),)),
-        )).lower(a_g, b_g, rg_g, m_g).compile()
-        (xla_mod,) = hlo.compiled_modules(compiled_xla)
-        gathers = [
-            tuple(op.proto.shape.dimensions)
-            for op in hlo.instructions(xla_mod)
-            if op.opcode == "all-gather"
-        ]
-        assert all(dims == (256, 128) for dims in gathers), gathers
-        assert compiled_xla.output_shardings.spec == PartitionSpec(None, None, "tensor"), (
-            compiled_xla.output_shardings
         )
+
+    for tag, rhs_spec, mom_spec in (
+        ("xla_col_mom", PartitionSpec(None, "tensor"), PartitionSpec(None, None, "tensor")),
+        ("xla_row_mom", PartitionSpec(), PartitionSpec(None, "tensor", None)),
+    ):
+        with jax.set_mesh(mesh), generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+            got_xla, got_xla_grads = jax.jit(functools.partial(_vjp_with_ones, run_fn))(
+                jax.device_put(lhs, repl),
+                jax.device_put(rhs, NamedSharding(mesh, rhs_spec)),
+                jax.device_put(row_gain, row_sh),
+                jax.device_put(mom, NamedSharding(mesh, mom_spec)),
+            )
+        assert got_xla.sharding.spec == mom_spec, (tag, got_xla.sharding.spec, mom_spec)
+        assert got_xla_grads[3].sharding.spec == mom_spec, (tag, got_xla_grads[3].sharding.spec, mom_spec)
+        assert_rows_near(np.asarray(got_xla).reshape(-1, 192), np.asarray(want_out).reshape(-1, 192),
+                         f"row_pro_{tag}", scaled=1e-5)
+
+        with jax.set_mesh(gpu_mesh), generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+            a_g = jax.ShapeDtypeStruct(lhs.shape, jnp.float32,
+                                       sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+            b_g = jax.ShapeDtypeStruct(rhs.shape, jnp.float32, sharding=NamedSharding(gpu_mesh, rhs_spec))
+            rg_g = jax.ShapeDtypeStruct(row_gain.shape, jnp.float32,
+                                        sharding=NamedSharding(gpu_mesh, PartitionSpec("tensor")))
+            m_g = jax.ShapeDtypeStruct(mom.shape, jnp.float32, sharding=NamedSharding(gpu_mesh, mom_spec))
+            compiled_xla = jax.jit(functools.partial(_vjp_with_ones, gpu_run)).lower(
+                a_g, b_g, rg_g, m_g).compile()
+            (xla_mod,) = hlo.compiled_modules(compiled_xla)
+            assert hlo.scheduled(xla_mod), (tag, xla_mod.name)
+            gathers = [c for c in instrumentation.collective_overlap(compiled_xla)
+                       if c.kind == "all-gather"]
+            described = instrumentation.hlo_instructions(compiled_xla)
+            mod_ops = list(hlo.instructions(xla_mod))
+            roots = {op.computation: op.name for op in mod_ops if op.root}
+            wrapped = {op.name: roots[body] for op in mod_ops if op.opcode == "async-start"
+                       for body in op.called}
+            done_for = {op: n for n, d in described.items()
+                        if d.op.endswith("-done") for op in d.operands}
+            for c in gathers:
+                inst = described[wrapped.get(c.name, done_for.get(c.name, c.name))]
+                assert sum(inst.buffers) == c.bytes, (tag, c, inst.buffers, inst.shapes)
+                assert all(buf in allowed_gather_bytes for buf in inst.buffers), (
+                    tag, c, inst.buffers, inst.shapes)
+            out_sh, grad_shs = compiled_xla.output_shardings
+            assert out_sh.spec == mom_spec, (tag, out_sh)
+            assert grad_shs[3].spec == mom_spec, (tag, grad_shs[3])
 
     def bcast_ref(a, b, rg):
         formed = jnp.broadcast_to(rg[:, None], a.shape).astype(a.dtype)
@@ -703,7 +724,7 @@ def _assert_explicit_row_sharded_prologue_epilogue_gemm_t(mesh):
     `'tensor'`) while an epilogue side (`P(None, 'tensor', None)` or `P(None, None, 'tensor')`) or the
     original `lhs` (`P(None, 'tensor')` under a row-only prologue) claims `'tensor'` for a free axis must
     resolve both against the formed operands without forming duplicate `PartitionSpec('tensor', 'tensor')`
-    while preserving legal non-conflicting free splits (e.g. right column sharding)."""
+    while preserving legal non-conflicting free splits (both row and column sharding)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     rng = np.random.default_rng(137)
@@ -732,13 +753,17 @@ def _assert_explicit_row_sharded_prologue_epilogue_gemm_t(mesh):
             )
 
         want_out, want_grads = _vjp_with_ones(ref_fn, lhs, rhs, row_gain, mom)
-        for m_tag, m_spec, want_spec in (
-            ("row_mom", PartitionSpec(None, "tensor", None), PartitionSpec(None, None, None)),
-            ("col_mom", PartitionSpec(None, None, "tensor"), PartitionSpec(None, None, "tensor")),
+        for m_tag, rhs_spec, m_spec, want_spec in (
+            ("row_mom", PartitionSpec(), PartitionSpec(None, "tensor", None),
+             PartitionSpec(None, "tensor", None)),
+            ("col_mom", PartitionSpec(), PartitionSpec(None, None, "tensor"),
+             PartitionSpec(None, None, "tensor")),
+            ("both_contracted", PartitionSpec("tensor", None), PartitionSpec(None, "tensor", None),
+             PartitionSpec(None, None, None)),
         ):
             with jax.set_mesh(mesh), generation.assumed("sm103"):
                 a_s = jax.device_put(lhs, repl)
-                b_s = jax.device_put(rhs, repl)
+                b_s = jax.device_put(rhs, NamedSharding(mesh, rhs_spec))
                 rg_s = jax.device_put(row_gain, row_sh)
                 m_s = jax.device_put(mom, NamedSharding(mesh, m_spec))
                 got_out, got_grads = jax.jit(functools.partial(_vjp_with_ones, run_fn))(a_s, b_s, rg_s, m_s)
