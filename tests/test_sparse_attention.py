@@ -1077,7 +1077,9 @@ def _check_sm103_chunked_qsa_compile():
     assert all(out_shape[-1] == 2048 for c in score_calls for out_shape, _ in c.signature[1]), score_calls
     v_calls = kernel_calls(lowered_p, unrun=True)
     v_scores = [c for c in v_calls if c.name.startswith("indexer_scores")]
-    assert v_scores and all(out_shape[-1] == 1024 for c in v_scores for out_shape, _ in c.signature[1])
+    # A chunk as wide as the keys' bytes hold its scores (`qsa._windows_winners`): 4096 windows of 32 bf16
+    # columns hold 2048 windows' fp32 scores of 32 queries, two passes, never the Mosaic mask's 1024.
+    assert v_scores and all(out_shape[-1] == 2048 for c in v_scores for out_shape, _ in c.signature[1])
     v_pack = [c for c in v_calls if c.kind == "rime" and c.name == "packed_slot_bits"]
     assert v_pack, [c.name for c in v_calls]
     expected_words = key_words(16384)

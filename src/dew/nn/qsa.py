@@ -84,12 +84,9 @@ from .sparse_selection import (
     top_k_keys,
 )
 
-RANK_TILE = 128
-"""The fewest windows a chunk of a query's ranking scores: a scores launch's tile of keys."""
-
-RANK_CHUNK = 1024
-"""The most windows one pass of a query's chunked ranking scores (`_windows_winners`): the width the
-Mosaic top-k mask held in its registers, where the chunks were measured (rows 19335, 19417)."""
+RANK_TILE = 64
+"""The windows a chunk of a query's ranking scores lays its width in: the least tile of keys Rime's scores
+launch plans (`rime.indexer_scores`, 64 or 128 keys a tile), so a chunk ends where a launch's tile does."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -668,8 +665,13 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
     stored = blocks.pool if isinstance(blocks, PagedEntries) else blocks
     # A score a query and window, or, where its heads' agreements are written, one of each.
     tables = queries * (query.shape[2] if observing or not sums_in_launch(query, blocks) else 1)
-    few = tables * at_least_fp32(query.dtype).itemsize <= stored.shape[-1] * stored.dtype.itemsize
-    chunk = total if few else min(total, max(RANK_TILE, min(RANK_CHUNK, 2 * pl.next_power_of_2(kept))))
+    # A chunk's scores take no more room than the keys they rank: as many windows as the keys' bytes hold
+    # their scores, every window where they hold all (a decode step's few queries, one pass); at least twice
+    # the kept windows (each pass merges its winners into the running ones), in whole tiles of the scores'
+    # launch (`RANK_TILE`), never past the row's windows.
+    held = total * stored.shape[-1] * stored.dtype.itemsize // (tables * at_least_fp32(query.dtype).itemsize)
+    least = max(RANK_TILE, 2 * pl.next_power_of_2(kept))
+    chunk = total if held >= total else min(total, max(least, held // RANK_TILE * RANK_TILE))
     local = functools.partial(_rank_local_windows, spec, indexer=indexer, total=total, chunk=chunk,
                               observing=observing)
 
