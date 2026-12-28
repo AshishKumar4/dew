@@ -514,6 +514,70 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
         assert any(op.custom_call_target == "__rime$kernel" for op in native_insts)
         assert not any(op.opcode == "all-gather" for op in native_insts)
 
+    _assert_explicit_sharded_hook_stop_gradient(mesh, x, dy, sizes, gains)
+
+
+def _assert_explicit_sharded_hook_stop_gradient(mesh, x, dy, sizes, gains):
+    """`stop_gradient` inside translated epilogue and prologue hooks is preserved on Explicit-sharded
+    `gemm.gemm_t` pullbacks (never erased by `LogicalProgram` lowering)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    pos_x = jnp.abs(x) + 0.5
+    pos_dy = jnp.abs(dy) + 0.5
+    pos_g = jnp.abs(gains) + 0.5
+    pro_s = jnp.linspace(0.5, 1.5, DEPTH, dtype=jnp.float32)
+
+    def stop_grad_epilogue(dw, g):
+        return (dw * jax.lax.stop_gradient(g[:, None])).astype(jnp.float32)
+
+    def stop_grad_prologue(x_, s):
+        return (x_ * jax.lax.stop_gradient(s[None, :])).astype(x_.dtype)
+
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        px_s = jax.device_put(pos_x, NamedSharding(mesh, PartitionSpec()))
+        pdy_s = jax.device_put(pos_dy, NamedSharding(mesh, PartitionSpec(None, "tensor")))
+        pg_s = jax.device_put(pos_g, NamedSharding(mesh, PartitionSpec()))
+        ep_grads = jax.jit(jax.grad(
+            lambda x_, dy_, g_: jnp.sum(gemm.gemm_t(
+                x_, dy_, sizes, out_dtype=jnp.float32,
+                epilogue=Hook(stop_grad_epilogue, (Side(g_, ("groups",)),)),
+                interpret_on_cpu=True,
+            )),
+            argnums=(0, 1, 2),
+        ))(px_s, pdy_s, pg_s)
+        assert np.all(np.asarray(ep_grads[2]) == 0.0), f"epilogue stop_gradient erased: {ep_grads[2]}"
+        assert float(jnp.sum(jnp.abs(ep_grads[0]))) > 0.0 and float(jnp.sum(jnp.abs(ep_grads[1]))) > 0.0
+
+        px_row = jax.device_put(pos_x, NamedSharding(mesh, PartitionSpec(None, "tensor")))
+        pdy_rep = jax.device_put(pos_dy, NamedSharding(mesh, PartitionSpec()))
+        ps_row = jax.device_put(pro_s, NamedSharding(mesh, PartitionSpec("tensor")))
+        pro_grads = jax.jit(jax.grad(
+            lambda x_, dy_, s_: jnp.sum(gemm.gemm_t(
+                x_, dy_, sizes, out_dtype=jnp.float32,
+                prologue=Hook(stop_grad_prologue, (Side(s_, ("depth",)),)),
+                interpret_on_cpu=True,
+            )),
+            argnums=(0, 1, 2),
+        ))(px_row, pdy_rep, ps_row)
+        assert np.all(np.asarray(pro_grads[2]) == 0.0), f"prologue stop_gradient erased: {pro_grads[2]}"
+        assert float(jnp.sum(jnp.abs(pro_grads[0]))) > 0.0 and float(jnp.sum(jnp.abs(pro_grads[1]))) > 0.0
+
+        dense_s = jax.device_put(jnp.linspace(0.5, 1.5, 128, dtype=jnp.float32),
+                                 NamedSharding(mesh, PartitionSpec("tensor")))
+        dense_grads = jax.jit(jax.grad(
+            lambda x_, dy_, s_: jnp.sum(gemm.gemm_t(
+                x_, dy_, None, out_dtype=jnp.float32,
+                epilogue=Hook(lambda dw, s: (dw * jax.lax.stop_gradient(s[None, :])).astype(jnp.float32),
+                              (Side(s_, ("columns",)),)),
+                interpret_on_cpu=True,
+            )),
+            argnums=(0, 1, 2),
+        ))(px_s, pdy_s, dense_s)
+        assert np.all(np.asarray(dense_grads[2]) == 0.0), (
+            f"dense epilogue stop_gradient erased: {dense_grads[2]}"
+        )
+        assert float(jnp.sum(jnp.abs(dense_grads[0]))) > 0.0 and float(jnp.sum(jnp.abs(dense_grads[1]))) > 0.0
+
 
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("dense", [False, True], ids=["grouped", "dense"])

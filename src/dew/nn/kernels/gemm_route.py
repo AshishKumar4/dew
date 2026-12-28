@@ -78,7 +78,8 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
 
 
 def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
-                 epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype) -> jax.Array | None:
+                 epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype,
+                 meaning: Callable | None = None) -> jax.Array | None:
     """`gradient` (a kernel gradient's `gemm._gemm_t`, its other arguments bound) of `lhs`'s rows transposed
     times `rhs`'s through `epilogue`, mapped over each device's cells of the gradient (`sharding.manual_map`)
     where a mesh splits its rows (`lhs`'s columns: a feature split of the rows, an FSDP axis's), its columns
@@ -113,7 +114,8 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     kept, splits, splitting = found
     with typed_mesh(splitting):
         return _cells_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
-                             (tables, structure), epilogue, epilogue_sides, kept, splits, out_dtype=out_dtype)
+                             (tables, structure), epilogue, epilogue_sides, kept, splits,
+                             out_dtype=out_dtype, meaning=meaning, gather_orig=gather)
 
 
 def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes: tuple) -> tuple | None:
@@ -172,7 +174,8 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
 
 
 def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: tuple, epilogue,
-                  epilogue_sides, kept: dict, splits: dict, *, out_dtype) -> jax.Array | None:
+                  epilogue_sides, kept: dict, splits: dict, *, out_dtype,
+                  meaning: Callable | None = None, gather_orig=None) -> jax.Array | None:
     """`cells_mapped`'s map over its `splits`' devices' cells on the mesh in context, each operand split along
     its `kept` dimensions: None where their axes are not the mesh's or held manual already, or no cell
     computes the translated logical hook, or a device's shard holds no whole cells of it."""
@@ -249,8 +252,21 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
 
     specs = tuple(None if operand is None else placed(place, operand)
                   for place, operand in enumerate(operands))
-    return manual_map(local, specs, jax.sharding.PartitionSpec(None, splits['rows'], splits['columns']))(
-        *operands)
+    out_spec = jax.sharding.PartitionSpec(None, splits['rows'], splits['columns'])
+    if meaning is not None and (formed is not prologue or bound is not epilogue):
+        # Primal runs per-shard with translated `LogicalProgram` (zero all-gather, whole-domain
+        # constants baked in); derivatives differentiate the original whole-domain `meaning` so
+        # `stop_gradient` and higher-order hook derivatives are preserved intact.
+        def mapped_primal(l_arg, r_arg, g_arg, pro_arg, tbl_arg, ep_arg):
+            flat_tbls, _ = jax.tree.flatten(tbl_arg)
+            return manual_map(local, specs, out_spec)(l_arg, r_arg, g_arg, *pro_arg, *flat_tbls, *ep_arg)
+
+        bound_call = bind(
+            Statement("test_a_grouped_gemm_holds_every_order", meaning=meaning),
+            Realization(mapped_primal, launch=True, pulled=_pulled_by(meaning)),
+        )
+        return bound_call(lhs, rhs, group_sizes, prologue_arrays, gather_orig, epilogue_arrays)
+    return manual_map(local, specs, out_spec)(*operands)
 
 
 def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple, epilogue,

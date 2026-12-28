@@ -206,11 +206,14 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     """`gemm.gemm_t`'s value in XLA at `call`: each group's rows of `prologue(lhs)` (at its gather `tables`'
     entries) transposed times its rows of `rhs`, through the epilogue beside `epilogue_arrays`; a primal-only
     call's dense product a direct bf16 dot where its target takes one (`direct_bf16`, `direct_dtype`)."""
-    lhs, rhs = gathered((lhs, rhs), tables)
+    lhs, rhs = gathered((lhs, rhs), (None, None) if tables is None else tables)
+    sizes = None if group_sizes is None else group_sizes.astype(jnp.int32)
     if call.prologue is not None:
-        read = sides.rows(prologue_arrays, call.prologue_axes, group_sizes, lhs.shape[0])
+        read = sides.rows(prologue_arrays, call.prologue_axes, sizes, lhs.shape[0])
         lhs = call.prologue(lhs, *read).astype(lhs.dtype)
     if not call.dense:
+        assert sizes is not None
+        group_sizes = sizes
         # A row past the routed ones multiplies nothing. A dense call routes every row, and its mask
         # was a select XLA kept, the rows read and written again before the product.
         from ..contracted import select_placed
