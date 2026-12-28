@@ -2066,6 +2066,28 @@ def test_masked_task_preserves_pool_rows_and_coordinates_invalid_requests(tmp_pa
 
 
 @pytest.mark.distributed
+def test_a_pools_release_whose_write_reads_home_ends_together_wherever_an_interrupt_lands(tmp_path):
+    """A release two ranks publish together, its write reading home an array spanning both ranks' devices
+    (`collective.read_home`), an interrupt landing on rank 1 at each point of the call, the read's preflight,
+    its plan's vote, its gather and their agreements among them: each landing ends the call on both ranks
+    together, rank 1 on its interrupt and rank 0 on the peer's failure, the release unpublished; or lets
+    both publish it, rank 1 raising its interrupt past the publication (the review of row 20985's head: a
+    landing in the read's vote or past it left rank 0 waiting in the vote or the gather)."""
+    first, second = run_pool("swept_release", tmp_path / "pool", 2, devices=1, timeout=900,
+                             script=INTERRUPTED)
+    swept = list(zip(first["swept"], second["swept"], strict=True))
+    assert len(swept) > 2, (first, second)
+    # Rank 0 hears rank 1's interrupt as the peer's failure of the round it lands in (`PeerFailure`), or of
+    # the outcome its read agrees (`PeerCancelled`).
+    stopped = (("PeerFailure", "KeyboardInterrupt"), ("PeerCancelled", "KeyboardInterrupt"))
+    together = (("published", "published"), ("published", "KeyboardInterrupt"), *stopped)
+    for landing, ended in enumerate(swept):
+        assert ended in together, (landing, swept)
+        assert first["held"][landing] == (ended[0] == "published"), (landing, first)
+    assert set(stopped) & set(swept) and swept[-1] == ("published", "published"), swept
+
+
+@pytest.mark.distributed
 def test_an_interrupt_at_each_point_of_one_ranks_part_of_a_pools_read_leaves_no_peer_waiting(tmp_path):
     """An interrupt landing on one rank at each point of a read two ranks make together past each one's own
     part (`_coordination.admitting`) ends the call on both: wherever it lands, either both join the read, the

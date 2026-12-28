@@ -19,11 +19,14 @@ from jax.sharding import NamedSharding, PartitionSpec
 
 from dew._coordination import (
     _heard,
+    _innermost_hold,
     _unheard,
     agree_process_phase,
     agreed,
     agreed_same,
     byte_groups,
+    interrupts_held,
+    interrupts_let,
     publish_failure,
     spans_part_of_pool,
 )
@@ -172,27 +175,34 @@ def collective_host[T](value: T, *, phase: str, held_by: Literal["every", "first
         jax.block_until_ready(leaves)
         return plan
 
-    agreed_same(f"{phase} global array gather plan", preflight)
-    for group in gather_groups([leaves[index] for index in global_indices]):
-        indices = [global_indices[position] for position in group]
+    # The rank's own preflight alone lets interrupts in, its outcome the plan's agreement; past the vote the
+    # gathers, their programs' compiles and their agreements run firmly held (`_Hold.firm`), so one landing
+    # there lands once every rank has read what it agreed to, never stranding the others in a gather, its
+    # compile or a vote (the review of row 20985's head).
+    with interrupts_held():
+        agreed_same(f"{phase} global array gather plan", lambda: interrupts_let(preflight))
+        if (hold := _innermost_hold()) is not None:
+            hold.firm = True
+        for group in gather_groups([leaves[index] for index in global_indices]):
+            indices = [global_indices[position] for position in group]
+            error = None
+            try:
+                gathered = _gathered([leaves[index] for index in indices], held)
+                if gathered is not None:
+                    for index, whole in zip(indices, gathered, strict=True):
+                        leaves[index] = whole
+            except BaseException as failure:
+                error = _unheard(failure)
+            agree_process_phase(error, phase=f"{phase} transfer leaves {indices[0]}-{indices[-1]}")
         error = None
+        materialized = value
         try:
-            gathered = _gathered([leaves[index] for index in indices], held)
-            if gathered is not None:
-                for index, whole in zip(indices, gathered, strict=True):
-                    leaves[index] = whole
+            assert tree is not None
+            if held:
+                materialized = jax.tree.unflatten(tree, leaves)
         except BaseException as failure:
             error = _unheard(failure)
-        agree_process_phase(error, phase=f"{phase} transfer leaves {indices[0]}-{indices[-1]}")
-    error = None
-    materialized = value
-    try:
-        assert tree is not None
-        if held:
-            materialized = jax.tree.unflatten(tree, leaves)
-    except BaseException as failure:
-        error = _unheard(failure)
-    agree_process_phase(error, phase=f"{phase} tree reconstruction")
+        agree_process_phase(error, phase=f"{phase} tree reconstruction")
     return materialized if held else None
 
 

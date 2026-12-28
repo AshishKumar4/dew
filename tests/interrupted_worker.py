@@ -121,7 +121,47 @@ def mode_lowering_export(args) -> dict:
             "programs": sorted(path.name for path in (root / "agreed").iterdir()), "swept": swept}
 
 
-MODES = {"admitted_read": mode_admitted_read, "lowering_export": mode_lowering_export}
+def mode_swept_release(args) -> dict:
+    """A release two ranks publish together (`releases.published_release` inside `reading_home`, the first
+    publishing it), its write reading home an array spanning both ranks' devices (`collective.read_home`:
+    the gather's plan agreed past each rank's preflight, its gathers and their votes), an interrupt landing
+    on rank 1 at each point of the call: each landing's outcome on this rank, and whether its release then
+    holds what the write read (the review of row 20985's head: a landing inside the read's preflight vote
+    or past it left the other rank in the vote or the gather)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew import _coordination, _files, collective
+    from dew.interop import releases
+
+    root = Path(args.out).parent / "swept"
+    root.mkdir(parents=True, exist_ok=True)
+    mesh = Mesh(np.array(jax.devices()), ("ranks",))
+    spread = jax.make_array_from_process_local_data(NamedSharding(mesh, PartitionSpec("ranks")),
+                                                    np.full((1,), args.process_id + 1, np.float32))
+
+    def write(target: Path) -> None:
+        home = collective.read_home(spread)
+        if collective.writes_weights():
+            (target / "weights.npy").write_bytes(np.asarray(home, np.float32).tobytes())
+
+    def call(landing: int) -> str:
+        try:
+            with collective.reading_home("a release", writes=args.process_id == 0):
+                releases.published_release(root / str(landing), write)
+        except BaseException as raised:  # each landing's outcome is the report
+            return type(raised).__name__
+        return "published"
+
+    frames = (inspect.unwrap(releases.published_release), _files.swapped, _files._Swap.written,
+              inspect.unwrap(collective.collective_host), _coordination.agreed_same, _coordination._agree,
+              _coordination.agree_process_phase)
+    swept = interrupt_sweep(args, call, *frames)
+    return {"swept": swept, "held": [(root / str(landing) / "weights.npy").is_file()
+                                     for landing in range(len(swept))]}
+
+
+MODES = {"admitted_read": mode_admitted_read, "lowering_export": mode_lowering_export,
+         "swept_release": mode_swept_release}
 
 
 def main(argv=None) -> None:

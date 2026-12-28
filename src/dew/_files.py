@@ -2,8 +2,8 @@
 
 A run's record, a sweep's ledger, a rung, exported weights and their index
 are all read by other processes or a later run, some while the writer is
-still running. `replacing` hands out a temporary path beside the target,
-unique to this write, and renames it over the target once the block ends with
+still running. `replaced` hands its write a temporary path beside the target,
+unique to this write, and renames it over the target once the write returns with
 its bytes flushed to disk, so a crash at any point leaves either file whole.
 `write_atomically` is that for data in memory, and `staged` is it for a
 directory, which a cache publishes once. A location with a scheme (`gs://`,
@@ -112,45 +112,59 @@ def stat_identity(path: str | os.PathLike) -> tuple[str, int, int]:
     return str(Path(path).resolve()), status.st_size, status.st_mtime_ns
 
 
-@contextlib.contextmanager
-def replacing(path: str | os.PathLike, *, durable: bool = True) -> Iterator[epath.Path]:
-    """A path to write the new contents of `path` at, published over it when
-    the block ends and removed if the block raises.
+def replaced[T](path: str | os.PathLike, write: Callable[[epath.Path], T], *, durable: bool = True) -> T:
+    """`write(temporary)`, given a path to write the new contents of `path` at, published over it as
+    `write` returns and removed if it raises; what `write` returns.
 
     The temporary sits in `path`'s directory, so the rename never crosses a
     filesystem, and is created for this write alone, so concurrent writers of
     one target (threads, processes) never share it. The file published has
     the mode a plain write gives: the target's own, or a new file's under the
-    umask. A location with a scheme yields `path` itself. `durable` flushes the
+    umask. A location with a scheme is given `path` itself. `durable` flushes the
     contents to the disk before they are published; a cache whose every entry verifies
     itself as it is read (a digest the reader checks) publishes without it, a write a
     crash tears read as a miss.
+
+    The temporary is made, published and removed with interrupts held, and `write` and its flush alone let
+    them in (`interrupts_let`), so no interrupt lands between its descriptor's opening and closing, or
+    between its making and its removal's beginning, where it would leak the one or leave the other beside
+    `path` (row 20986).
     """
+    from dew._coordination import interrupts_held, interrupts_let
+
     if is_uri(str(path)):
-        yield epath.Path(path)
-        return
+        return write(epath.Path(path))
     target = Path(path)
     temporary = epath.Path(_beside(target, ".tmp"))
-    os.close(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
-    try:
-        yield temporary
-        if durable:
-            with open(temporary, "rb+") as written:
-                os.fsync(written.fileno())
-        with contextlib.suppress(FileNotFoundError):
-            os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with interrupts_held():
+        os.close(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+        try:
+            written = interrupts_let(lambda: write(temporary))
+            if durable:
+                interrupts_let(lambda: _flushed(temporary))
+            with contextlib.suppress(FileNotFoundError):
+                os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
+            os.replace(temporary, target)
+            return written
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _flushed(path: epath.Path) -> None:
+    """`path`'s contents flushed to the disk."""
+    with open(path, "rb+") as written:
+        os.fsync(written.fileno())
 
 
 def write_atomically(path: str | os.PathLike, contents: str | bytes, *, durable: bool = True) -> None:
-    """Write `contents`, text or bytes, as the whole of `path` (`replacing`, its `durable`)."""
-    with replacing(path, durable=durable) as temporary:
+    """Write `contents`, text or bytes, as the whole of `path` (`replaced`, its `durable`)."""
+    def write(temporary: epath.Path) -> None:
         if isinstance(contents, str):
             temporary.write_text(contents)
         else:
             temporary.write_bytes(contents)
+
+    replaced(path, write, durable=durable)
 
 
 def written_once(path: str | os.PathLike, contents: str | bytes) -> bool:
@@ -196,12 +210,13 @@ def staged[T](directory: Path, write: Callable[[Path], T], *, rounds: Rounds = _
     is private (mode 0700) while it is written, so no other user reads a
     file of it before its publication, and takes the mode a folder made
     beside it takes under the umask when it is published (`_made_mode`).
-    Its making and its publication are each one of `rounds` in turn (a
-    pool's agreement of each, `dew.interop.releases.pooled_destination`; one
-    call by default). It is made, published and removed with interrupts held,
-    and `write` alone lets them in (`interrupts_let`), so no interrupt lands
-    between its making and its removal's beginning, where it would leave it
-    beside the directory (row 20874).
+    Its making, its write and its publication are each one of `rounds` in
+    turn (a pool's agreement of each, `dew.interop.releases.pooled_destination`;
+    one call by default). It is made, published and removed with interrupts
+    held, and `write` alone lets them in (`interrupts_let`), inside its round,
+    so no interrupt lands between its making and its removal's beginning,
+    where it would leave it beside the directory (row 20874), and one pending
+    as the write begins is heard in its round by every process (row 20985).
     """
     from dew._coordination import interrupts_held, interrupts_let
 
@@ -221,7 +236,7 @@ def staged[T](directory: Path, write: Callable[[Path], T], *, rounds: Rounds = _
     with interrupts_held():
         try:
             rounds(prepared)
-            written = interrupts_let(lambda: write(made[0]))
+            written = rounds(lambda: interrupts_let(lambda: write(made[0])))
             rounds(committed)
             return written
         finally:
@@ -350,13 +365,14 @@ def swapped[T](directory: Path, foreign: Callable[[Entries, Entries, Path], set[
     (`exchange_directories`, Linux's `renameat2`), a filesystem's own, which a test of a filesystem that
     has none passes in.
 
-    Its setup and its replacement are each one of `rounds` in turn (a pool's agreement of each,
-    `dew.interop.releases.published_release`; one call by default), the write between them its caller's.
-    Its lock's descriptor and its staging are made, recorded and given back with interrupts held (`_Swap`),
-    and the write alone lets them in (`interrupts_let`), so no interrupt lands between a descriptor's
+    Its setup, its write and its replacement are each one of `rounds` in turn (a pool's agreement of each,
+    `dew.interop.releases.published_release`; one call by default). Its lock's descriptor and its staging
+    are made, recorded and given back with interrupts held (`_Swap`), and the write alone lets them in
+    (`interrupts_let`), inside its round (`_Swap.written`), so no interrupt lands between a descriptor's
     opening, or a folder's making, and its giving back's beginning, where it would leak it or leave it
-    beside the tree (row 20874)."""
-    from dew._coordination import interrupts_held, interrupts_let
+    beside the tree (row 20874), and one pending as the write begins is heard in its round, by every
+    process the rounds agree (row 20985)."""
+    from dew._coordination import interrupts_held
 
     swap = _Swap(_located(Path(directory)), foreign, exchange, replaces)
     with interrupts_held():
@@ -365,8 +381,7 @@ def swapped[T](directory: Path, foreign: Callable[[Entries, Entries, Path], set[
             # The staging named as the destination's while it is written, set and reset held, the write alone
             # let in: one landing as the context was set, before its reset was armed, left a later caller's
             # counterpart the inner export's (`published_counterpart`).
-            with scoped(_STAGED, (Path(os.path.abspath(swap.folders[0])), swap.directory)):
-                written = interrupts_let(lambda: write(swap.folders[0]))
+            written = rounds(lambda: swap.written(write))
             rounds(swap.committed)
             return written
         finally:
@@ -464,6 +479,17 @@ class _Swap:
                 os.rename(staging, directory)
         finally:
             unlocked(lock)
+
+    def written[T](self, write: Callable[[Path], T]) -> T:
+        """`write(staging)`, the publication's write, one of its rounds (`swapped`): the staging named as the
+        destination's while it is written, set and reset held, the write alone let in, inside the round, so an
+        interrupt pending as it begins is heard there by every process the rounds agree (row 20985: let in
+        before its round, a pending one raised on one process alone while the others entered the write's
+        agreement)."""
+        from dew._coordination import interrupts_let
+
+        with scoped(_STAGED, (Path(os.path.abspath(self.folders[0])), self.directory)):
+            return interrupts_let(lambda: write(self.folders[0]))
 
     def given_back(self) -> None:
         """The staging (or the earlier tree an exchange put in its place) removed, the lock closed."""
