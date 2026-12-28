@@ -20,8 +20,8 @@ KERNELS = {"sparse_attention": frozenset({"rime"}), "top_k": frozenset({"rime"})
 """The non-generic kernels run under test: `sparse_attention`'s Rime decode by the cells; `top_k`'s Rime
 launch by tests/test_sparse_attention.py's top-k mask checks, bit for bit its sorted selection's mask, its
 meaning traced for an H100 and, by the attention kernels' GPU flow, launched on a GPU, and compiled for one
-as a single launch without a spill; `indexer_scores`' Rime launch by the cells (`an_indexers_scores_are_on_
-par`: dense keys and a paged cache's live windows, launched on each GPU), by its meaning's parity with the
+as a single launch without a spill; `indexer_scores`' Rime launch by the cells (`_indexer_scores_on_par`:
+dense keys and a paged cache's live windows, launched on each GPU), by its meaning's parity with the
 written scores, dense and paged, and its one launch compiled on every GPU at any count of heads; and
 `selected_bits`' Rime launch by its meaning's bits, its own launch on a B300 and its placement on an
 Explicit mesh."""
@@ -71,7 +71,8 @@ def _draw(dtype, seed: int):
 
 @matrix_cell("sparse_attention", CASES)
 def a_sparse_attention_step_is_on_par(case: tuple[str, ...]) -> None:
-    """`sparse_selection.rime_context` on `case`'s GPU on par with `blocked_context` (check 1)."""
+    """`sparse_selection.rime_context` on `case`'s GPU on par with `blocked_context` (check 1), and the
+    indexer's scores that select its keys on par with the scores written out (`_indexer_scores_on_par`)."""
     combination = dict(zip(AXES["sparse_attention"], case, strict=True))
     dtype = _dtype(combination["dtype"])
     ours_fn = sparse_selection.rime_context(SCALE, None, LENGTH)
@@ -84,6 +85,7 @@ def a_sparse_attention_step_is_on_par(case: tuple[str, ...]) -> None:
     with generation.assumed(combination["generation"]):
         assert_as_exact(jax.jit(run), jax.jit(ref_fn), functools.partial(_draw, dtype),
                         f"sparse_attention {'-'.join(case)}", seeds=SEEDS)
+    _indexer_scores_on_par(case)
 
 
 WINDOWS, PER, SIZE = 64, 4, 64
@@ -120,8 +122,7 @@ def _written_scores(query, *keys_and_live, paged: bool):
     return jnp.where(jnp.arange(WINDOWS) < live[:, None, None], scores, 0)
 
 
-@matrix_cell("sparse_attention", CASES)
-def an_indexers_scores_are_on_par(case: tuple[str, ...]) -> None:
+def _indexer_scores_on_par(case: tuple[str, ...]) -> None:
     """`sparse_selection.summed_agreements` on `case`'s GPU, its selector's route Rime's launch
     (`INDEXER_SCORES`), over dense keys and a paged cache's live windows, on par with the scores written
     out on their own (`_written_scores`, check 1)."""
