@@ -815,18 +815,23 @@ os.register_at_fork(after_in_child=_WORKING.clear)  # A child has none of its pa
 
 
 def _wait_for_work() -> None:
-    """Wait for each thread of `_WORKING`, the last asked first, the rest where one's wait raises too."""
-    # As they are now, read while no work begins (`_BEGINNING`, taken with interrupts held), and waited for
-    # past it: a thread that ends meanwhile withdraws its own.
-    with interrupts_held(), _BEGINNING:
-        if not (waits := list(_WORKING)):
-            return
-        finish = waits[-1]
-        _WORKING.pop(finish, None)
-    try:
-        finish()
-    finally:
-        _wait_for_work()
+    """Wait for each thread of `_WORKING`, the last asked first, every one even where a wait raises (an
+    interrupt as it joins), the first such failure raised once none is left: each thread withdraws its own
+    as it ends, so one whose wait ended early is waited for again, never let go into the process's end."""
+    failed: BaseException | None = None
+    while True:
+        try:
+            # As they are now, read while no work begins (`_BEGINNING`, taken with interrupts held), and
+            # waited for past it.
+            with interrupts_held(), _BEGINNING:
+                waits = list(_WORKING)
+            if not waits:
+                break
+            waits[-1]()
+        except BaseException as error:
+            failed = failed or error
+    if failed is not None:
+        raise failed
 
 
 # Python calls these hooks as its main thread ends, the last registered first, before it waits for the threads

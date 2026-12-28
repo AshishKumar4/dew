@@ -548,6 +548,44 @@ def test_an_interrupt_at_each_call_of_a_wait_for_work_leaves_later_work_free_to_
     assert landing > 1
 
 
+def test_an_interrupt_at_each_call_of_the_programs_end_wait_leaves_no_work_running_past_it(monkeypatch):
+    """An interrupt landing at each call the program's end makes as it waits for the work begun behind
+    (`_coordination._wait_for_work`, as Python ends its main thread), a FLOP count running there, leaves no
+    count running past it: the wait waits for every thread, then raises (row 20812's review: the wait let a
+    thread go before joining it, so one interrupt as it did let a compile run on into the process's
+    teardown)."""
+    from dew import _coordination
+    from dew.telemetry.instrumentation import counting
+
+    executable = jax.stages.Compiled.runtime_executable
+    released = threading.Event()
+
+    def held_back(program: jax.stages.Compiled):
+        if threading.current_thread().name == "dew-step-flops":
+            released.wait(60)
+        return executable(program)
+
+    monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", held_back)
+    landing = 0
+    while True:
+        released.clear()
+        count = counting(jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile())
+        threading.Timer(0.5, released.set).start()
+        with _an_interrupt_at(landing, _coordination._wait_for_work) as calls:
+            try:
+                _coordination._wait_for_work()
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        assert count.done(), f"an interrupt at the wait's call {landing} let a count run past it"
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
 def test_a_counts_reader_asking_for_it_again_as_it_ends_takes_it(monkeypatch):
     """A reader of a FLOP count called back as the count ends (`Future.add_done_callback`, registered while
     it runs) may ask for that count again, and takes it, the count ending its future past the lock its asks
