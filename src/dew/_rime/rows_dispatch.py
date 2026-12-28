@@ -584,8 +584,7 @@ def rime_rms_fwd(x: jax.Array, branch: jax.Array | None, scale: jax.Array | None
         x_2d, weight=weight, branch=_flat_opt(branch),
         inject=None if inject is None else inject.reshape(-1).astype(jnp.float32), gate=_flat_opt(gate),
         total=None if total is None else total.reshape(-1).astype(jnp.float32), out_dtype=norm.dtype,
-        eps=norm.epsilon, accurate=generation.numerics().accurate,
-        **desc.forward_attrs())
+        eps=norm.epsilon, **desc.forward_attrs())
     if desc.residual == "none":
         y, msq = out
         return (x, y.reshape(x.shape)), msq
@@ -604,8 +603,7 @@ def rime_rms_bwd(stream: jax.Array, scale: jax.Array | None, gate: jax.Array | N
     bwd_out = composites.row_norm_bwd(
         stream.reshape(-1, stream.shape[-1]), dy.reshape(-1, dy.shape[-1]).astype(norm.dtype),
         mean_square.astype(jnp.float32), weight=weight, gate=_flat_opt(gate), d_stream=_flat_opt(ds),
-        branch=_flat_opt(branch), accurate=generation.numerics().accurate,
-        **desc.backward_attrs())
+        branch=_flat_opt(branch), **desc.backward_attrs())
     cursor = 0
     dx = bwd_out[cursor].reshape(stream.shape)
     cursor += 1
@@ -636,9 +634,8 @@ def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
     """Run collapsed hyper-connection read + RMSNorm forward via `rime.mhc_collapsed_norm`."""
     shape, _, _, x_2d, pre_2d, w_io, desc = _collapsed_inputs(streams, pre, scale, norm)
     extra = () if w_io is None else (w_io,)
-    accurate = generation.numerics().accurate
     y, read, msq = composites.mhc_collapsed_norm(
-        x_2d, pre_2d, *extra, backward=False, out_dtype=norm.dtype, eps=norm.epsilon, accurate=accurate,
+        x_2d, pre_2d, *extra, backward=False, out_dtype=norm.dtype, eps=norm.epsilon,
         **desc.collapsed_attrs(backward=False))
     return (read.reshape(shape), y.reshape(shape)), msq
 
@@ -653,10 +650,9 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
         extra.append(w_io)
     if dread is not None:
         extra.append(dread.reshape(rows, width))
-    accurate = generation.numerics().accurate
     bwd_out = composites.mhc_collapsed_norm(
         x_2d, pre_2d, *extra, backward=True, has_read_cotangent=dread is not None,
-        eps=norm.epsilon, accurate=accurate, **desc.collapsed_attrs(backward=True))
+        eps=norm.epsilon, **desc.collapsed_attrs(backward=True))
     dstreams = bwd_out[0].reshape(streams.shape)
     dpre = bwd_out[1].reshape(pre.shape)
     dscale = None if scale is None else jnp.sum(bwd_out[2].reshape(-1, *scale.shape), axis=0)
@@ -665,11 +661,10 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
 
 def rime_swiglu_fwd(gate: jax.Array, up: jax.Array | None = None) -> jax.Array:
     """Run SwiGLU forward (apart or packed) via `rime.swiglu`."""
-    accurate = generation.numerics().accurate
     if up is None:
-        y = composites.swiglu(gate, layout="packed", backward=False, accurate=accurate)
+        y = composites.swiglu(gate, layout="packed", backward=False)
     else:
-        y = composites.swiglu(gate, up, layout="apart", backward=False, accurate=accurate)
+        y = composites.swiglu(gate, up, layout="apart", backward=False)
     assert isinstance(y, jax.Array)
     return y
 
@@ -677,20 +672,16 @@ def rime_swiglu_fwd(gate: jax.Array, up: jax.Array | None = None) -> jax.Array:
 def rime_swiglu_bwd(gate: jax.Array, up: jax.Array | None,
                     dy: jax.Array) -> composites.CompositeOut:
     """Run SwiGLU backward (apart or packed) via `rime.swiglu`."""
-    accurate = generation.numerics().accurate
     if up is None:
-        return composites.swiglu(gate, dy.astype(gate.dtype), layout="packed", backward=True,
-                                 accurate=accurate)
-    return composites.swiglu(gate, up, dy, layout="apart", backward=True, accurate=accurate)
+        return composites.swiglu(gate, dy.astype(gate.dtype), layout="packed", backward=True)
+    return composites.swiglu(gate, up, dy, layout="apart", backward=True)
 
 
 def rime_sinkhorn_fwd(logits: jax.Array, size: int, iters: int, eps: float) -> jax.Array:
     """Run softmax + Sinkhorn forward via `rime.sinkhorn`."""
     rows = math.prod(logits.shape[:-2])
-    accurate = generation.numerics().accurate
     out = composites.sinkhorn(
-        logits.reshape(rows, size * size), dim=size, iters=iters, backward=False,
-        eps=eps, accurate=accurate)
+        logits.reshape(rows, size * size), dim=size, iters=iters, backward=False, eps=eps)
     return out.reshape(logits.shape)
 
 
@@ -698,10 +689,9 @@ def rime_sinkhorn_bwd(logits: jax.Array, cotangent: jax.Array, size: int, iters:
                       eps: float) -> jax.Array:
     """Run softmax + Sinkhorn backward via `rime.sinkhorn`."""
     rows = math.prod(logits.shape[:-2])
-    accurate = generation.numerics().accurate
     pulled = composites.sinkhorn(
         logits.reshape(rows, size * size), cotangent.astype(logits.dtype).reshape(rows, size * size),
-        dim=size, iters=iters, backward=True, eps=eps, accurate=accurate)
+        dim=size, iters=iters, backward=True, eps=eps)
     return pulled.reshape(logits.shape)
 
 

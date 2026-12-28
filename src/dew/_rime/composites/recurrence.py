@@ -14,7 +14,7 @@ from .common import AttrInput, CompositeOut, _emit, _take_optional
 def recurrence_step(q: jax.Array, k: jax.Array, v: jax.Array, *extra: jax.Array,
                     meaning: Callable[..., tuple[jax.Array, jax.Array]], decay: str = "per_head",
                     delta_rule: bool = True, has_skip: bool = False, has_state_in: bool = True,
-                    has_state_out: bool = True, has_active: bool = False, accurate: bool = False,
+                    has_state_out: bool = True, has_active: bool = False, accurate: bool | None = None,
                     uses_pdl: bool = False, inplace: bool = False) -> CompositeOut:
     """Emit `rime.recurrence_step`, a decode token's update of its formed queries, keys and values `[B, H,
     D]`, the state `[B, H, Dk, Dv]`, the base-2 log decay, the write gate, the skip's `D` and the rows'
@@ -22,7 +22,7 @@ def recurrence_step(q: jax.Array, k: jax.Array, v: jax.Array, *extra: jax.Array,
     is its caller's `meaning`, the decode step's own arithmetic
     (`dew.nn.kernels.recurrence.step_reference`); `inplace`, its caller giving up the state it reads, the next
     state written over it."""
-    attrs: dict[str, bool | str] = {
+    attrs: dict[str, bool | str | None] = {
         "decay": decay,
         "delta_rule": delta_rule,
         "has_skip": has_skip,
@@ -127,7 +127,7 @@ def depthwise_conv1d_fwd(x: jax.Array, weight: jax.Array, *, bias: jax.Array | N
                          state_in: jax.Array | None = None, valid: jax.Array | None = None,
                          documents: jax.Array | None = None, pieces: ConvPieces | None = None,
                          has_silu: bool = False, has_state_out: bool = False, norm_eps: float = 1e-6,
-                         accurate: bool = False, uses_pdl: bool = False) -> CompositeOut:
+                         accurate: bool | None = None, uses_pdl: bool = False) -> CompositeOut:
     """Emit `rime.depthwise_conv1d_fwd` over `[B, T, C]` with `[C, W]` taps and a `[C]` bias as they are held
     (fp32 or 16-bit, widened in the launch): each piece's output (one plain piece of every channel where
     `pieces` names none; `ConvPieces`), then `state_out` where asked; `valid` and `documents` `[B, T]`
@@ -180,7 +180,7 @@ def depthwise_conv1d_bwd(x: jax.Array, weight: jax.Array, dy: jax.Array | Sequen
                          bias: jax.Array | None = None, state_in: jax.Array | None = None,
                          d_state_out: jax.Array | None = None, valid: jax.Array | None = None,
                          documents: jax.Array | None = None, pieces: ConvPieces | None = None,
-                         has_silu: bool = False, norm_eps: float = 1e-6, accurate: bool = False,
+                         has_silu: bool = False, norm_eps: float = 1e-6, accurate: bool | None = None,
                          uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.depthwise_conv1d_bwd` returning `(dx, dw, [db], [dstate_in])`, `dx` and `dstate_in` in
     `x`'s dtype and `dw` and `db` in the taps' and bias's own, each summed in float32 and rounded once, from

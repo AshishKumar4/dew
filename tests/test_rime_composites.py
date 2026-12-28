@@ -2288,16 +2288,18 @@ def test_tgmm_ragged_decomp_and_sharded_logical_locality():
     _assert_sharded_gemm_t_logical_locality(rng)
 
 
-def _composite_accurate_flags(lowered) -> list[tuple[str, bool]]:
-    """Return `(composite_name, accurate)` for every GEMM-family or linear-CE Rime composite in `lowered`."""
+GEMM_FAMILY = frozenset({
+    "rime.gemm", "rime.grouped_gmm", "rime.grouped_tgmm", "rime.batched_gemm",
+    "rime.splitk_gemv", "rime.linear_ce", "rime.linear_ce_merge",
+})
+
+
+def _composite_accurate_flags(lowered, family: frozenset[str] = GEMM_FAMILY) -> list[tuple[str, bool]]:
+    """Return `(composite_name, accurate)` for every Rime composite of `family` in `lowered`, one stating no
+    `accurate` Rime's default, False."""
     from jax._src.lib.mlir import ir
 
     from dew.nn.kernels.lowered import reached_operations, rime_launch
-
-    family = {
-        "rime.gemm", "rime.grouped_gmm", "rime.grouped_tgmm", "rime.batched_gemm",
-        "rime.splitk_gemv", "rime.linear_ce", "rime.linear_ce_merge",
-    }
 
     def read(op):
         name = rime_launch(op)
@@ -2387,4 +2389,75 @@ def test_gemm_family_and_linear_ce_carry_accurate_policy_and_overrides():
         for label, low, expected in _lower_family(forms, want_acc):
             assert _composite_accurate_flags(low) == expected, (
                 forms, label, _composite_accurate_flags(low))
+
+
+CHUNK_LAUNCHES = frozenset(f"rime.recurrence_chunk_{stage}"
+                           for stage in ("wu", "h", "o", "wu_bwd", "bwd_dq_dh", "bwd_wy_key"))
+
+
+@COMPILES_ON_CPU
+def test_every_rime_family_takes_the_runs_forms_unless_its_call_states_its_own():
+    """A launch whose Rime schema states `accurate` takes the run's forms where its emitter states none: under
+    `Numerics(forms="accurate")` a Qwix int8 model's softcapped attention on Rime's quantized launch,
+    planned for an sm103 (`attention_quantized`), the chunked delta rule's six launches forward and backward
+    (`rime_delta.local_rule`) and the rows family's SwiGLU and Sinkhorn each way (`rows_dispatch`) state
+    `accurate=True`, under the fast forms False; an `accurate` its call states wins under either."""
+    from flax import linen as nn
+    from kernel_compile import lowered_for
+
+    from dew._rime import rows_dispatch
+    from dew.nn import attention
+    from dew.nn.kernels import generation, rime_delta
+    from dew.nn.numerics import Numerics
+    from dew.quantization import Quantization
+
+    class Attending(nn.Module):
+        @nn.compact
+        def __call__(self, query, key, value):
+            return attention.scaled_dot_product_attention(query, key, value, implementation="rime",
+                                                          causal=True, softcap=30.0)
+
+    model = Quantization().apply(Attending())
+    tokens = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    variables = jax.eval_shape(model.init, jax.random.key(0), tokens, tokens, tokens)
+
+    length, heads, width = 128, 2, 64
+    keys = jax.ShapeDtypeStruct((1, length, 1, width), jnp.bfloat16)
+    values = jax.ShapeDtypeStruct((1, length, heads, width), jnp.bfloat16)
+    gates = jax.ShapeDtypeStruct((1, length, heads), jnp.float32)
+    state = jax.ShapeDtypeStruct((1, heads, width, width), jnp.float32)
+
+    def trained(query, key, value, decay, beta, memory):
+        rule = functools.partial(rime_delta.local_rule, scale=width ** -0.5)
+        outputs, pulled = jax.vjp(rule, query, key, value, decay, beta, memory)
+        return pulled(outputs)
+
+    rows = jax.ShapeDtypeStruct((8, 64), jnp.bfloat16)
+    logits = jax.ShapeDtypeStruct((2, 4, 4), jnp.float32)
+
+    def rowwise(gate, up, cotangent, scores, pulled):
+        return (rows_dispatch.rime_swiglu_fwd(gate, up), rows_dispatch.rime_swiglu_bwd(gate, up, cotangent),
+                rows_dispatch.rime_sinkhorn_fwd(scores, 4, 4, 1e-6),
+                rows_dispatch.rime_sinkhorn_bwd(scores, pulled, 4, 4, 1e-6))
+
+    def stated(gate, up, query, want):
+        return (composites.swiglu(gate, up, accurate=not want),
+                composites.attention_surface(query, query, query, scale=0.125, accurate=not want)[0])
+
+    for forms, want in (("fast", False), ("accurate", True)):
+        with generation.run_precision(Numerics(forms=forms)):
+            lowered = (
+                ("quantized attention", lowered_for(lambda held, q, k, v: model.apply(held, q, k, v),
+                                                   (variables, tokens, tokens, tokens), "sm103"),
+                 {("rime.attention", want)}),
+                ("chunked delta rule", jax.jit(trained).lower(keys, keys, values, gates, gates, state),
+                 {(name, want) for name in CHUNK_LAUNCHES}),
+                ("rows", jax.jit(rowwise).lower(rows, rows, rows, logits, logits),
+                 {("rime.swiglu", want), ("rime.sinkhorn", want)}),
+                ("stated", jax.jit(functools.partial(stated, want=want)).lower(rows, rows, tokens),
+                 {("rime.swiglu", not want), ("rime.attention", not want)}),
+            )
+        for label, program, expected in lowered:
+            found = _composite_accurate_flags(program, frozenset(name for name, _ in expected))
+            assert set(found) == expected, (forms, label, found)
 
