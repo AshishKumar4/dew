@@ -470,13 +470,14 @@ def test_a_step_whose_reverse_reads_its_calls_choice_is_taken_again_with_no_trac
 
 def test_a_value_made_under_a_restored_context_keys_on_the_device_a_block_names():
     """A value made where a rule's restored context answers the certifying device as its own (an assumed
-    sm90's trace on a host whose own device certifies nothing for it, `_cache.Carried.restored`) keeps the
+    sm90's trace on the host's CPU, which certifies nothing for it, `_cache.Carried.restored`) keeps the
     device a block names to certify on (`refusals.certifying`), read apart (`report.named_certifying_kind`):
     held where no block names one, made again where one does."""
     from dew import _cache
     from dew.nn.kernels import generation, refusals, report
 
-    with generation.assumed("sm90"):
+    # Captured on the host's CPU under an assumed sm90, which certifies on no device of its own wherever it runs.
+    with generation.assumed("sm90"), jax.default_device(jax.devices("cpu")[0]):
         carried = _cache.carried()
     found = []
 
