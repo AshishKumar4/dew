@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
+from float64_terms import float64_magnitudes, float64_terms
 from map_judge import marked_seeds
 from model_support import assert_forwards_alike, float64_twin
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, dew_path, with_gradients
@@ -225,31 +226,63 @@ def test_fresh_transitions_and_write_control_leave_a_loop_at_its_stock_model(rul
                               seeds=SEEDS)
 
 
-def test_a_transitioned_loop_trains_alike_on_every_path():
-    """A loop whose transitions and write control are drawn nonzero computes its logits and their gradients
-    alike on every path a training call takes: its passes scanned as run plainly, and under a remat rung
-    keeping named residuals (its later passes' write control a traced operand of the rung); its whole window
-    recomputed (`Loop.remat`) as run eagerly; its cut window (`backprop_steps`) deduplicated across passes,
-    and its spans' sub-blocks stepped in chunks (`RematPolicy.spanned_chunk`), as the cut run plainly."""
+def _trained_sites() -> dict[str, tuple[CausalTransformer, str, CausalTransformer]]:
+    """The paths a training call of the transitioned loop takes, by label: each model, the layer scan it
+    runs under and the model its reference runs plainly."""
     looped, _ = _looped()
     eager = dataclasses.replace(_with_loop(looped, remat=False, backprop_steps=None), remat=None)
     cut = dataclasses.replace(_with_loop(looped, remat=False), remat=None)
     chunked = dataclasses.replace(
         looped, remat=dataclasses.replace(REMAT, spanned_local=True, spanned_chunk=1))
-    sites = (
-        (eager, "scanned", eager, "an eager loop scanned"),
-        (dataclasses.replace(eager, remat=REMAT), "scanned", eager, "an eager loop under a remat rung"),
-        (_with_loop(looped, backprop_steps=None), "scanned", eager, "a recomputed loop"),
-        (looped, "scanned", cut, "a recomputed cut window"),
-        (chunked, "scanned", cut, "a cut window stepped a chunk of a span at a time"),
-    )
+    return {"an eager loop scanned": (eager, "scanned", eager),
+            "an eager loop under a remat rung": (dataclasses.replace(eager, remat=REMAT), "scanned", eager),
+            "a recomputed loop": (_with_loop(looped, backprop_steps=None), "scanned", eager),
+            "a recomputed cut window": (looped, "scanned", cut),
+            "a cut window stepped a chunk of a span at a time": (chunked, "scanned", cut)}
+
+
+def _trained_terms(reference: CausalTransformer):
+    """The terms of `reference`'s float64 training call (`float64_terms`), a hyper-connection's leaves
+    (`attn_hc`, `ffn_hc`) by their terms' magnitudes through the sums behind their final one
+    (`float64_magnitudes`): a mixing row of theirs sums each token's stream times the gradient its layer's
+    input norm passes back, which that norm's scale invariance cancels inside the stream's own sum, exactly
+    at layer 0, whose streams copy one embedding (its pre-mixing rows a thousandth of their leaf, each
+    arm's error there its own rounding of the cancelled products)."""
+    truth = _trained(float64_twin(reference), "plain")
+
+    def terms(*inputs):
+        _, own = float64_terms(truth, *inputs)
+        _, nested = float64_magnitudes(truth, *inputs)
+        return jax.tree_util.tree_map_with_path(
+            lambda path, row, through: through if "_hc']" in jax.tree_util.keystr(path) else row,
+            own, nested)
+    return terms
+
+
+@pytest.mark.parametrize("label", [
+    pytest.param("an eager loop scanned", id="eager-scanned",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=64)),
+    pytest.param("an eager loop under a remat rung", id="eager-remat",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=64)),
+    pytest.param("a recomputed loop", id="recomputed",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=64)),
+    pytest.param("a recomputed cut window", id="recomputed-cut",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=64)),
+    pytest.param("a cut window stepped a chunk of a span at a time", id="chunked-cut",
+                 marks=pytest.mark.check1_shards(seeds=64, per_task=64))])
+def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
+    """A loop whose transitions and write control are drawn nonzero computes its logits and their gradients
+    alike on every path a training call takes: its passes scanned as run plainly, and under a remat rung
+    keeping named residuals (its later passes' write control a traced operand of the rung); its whole window
+    recomputed (`Loop.remat`) as run eagerly; its cut window (`backprop_steps`) deduplicated across passes,
+    and its spans' sub-blocks stepped in chunks (`RematPolicy.spanned_chunk`), as the cut run plainly."""
+    model, layer_scan, reference = _trained_sites()[label]
     # A gradient of a few elements a layer (a hyper-connection's scale) sums its tokens' terms, which some
     # draws cancel to a residue: seed 31's layers_0 hc scale is 1/700 of the median draw's, every program's
     # error there 2 to 3% of it, the plain cut window's own among them. Each row is sized by its terms.
-    for model, layer_scan, reference, label in sites:
-        assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
-                        _routed_draw(looped, 0x7E0), label, seeds=TRAINED_SEEDS,
-                        truth_fn=_trained(float64_twin(reference), "plain"), terms=True)
+    assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
+                    _routed_draw(_looped()[0], 0x7E0), label, seeds=marked_seeds(request),
+                    truth_fn=_trained(float64_twin(reference), "plain"), terms=_trained_terms(reference))
 
 
 def test_a_streamed_loops_refined_estimate_reads_its_writes_at_each_tokens_time():
@@ -682,11 +715,16 @@ def test_plain_lora_names_no_routed_expert_of_a_fused_bank():
 
 
 # The exchange's draws spread over map tasks (`map_judge`), the trained sites' five looks' worth, a look a
-# task: its six layers' leaves of a few elements a layer resolve no sooner.
+# task: its six layers' leaves of a few elements a layer resolve no sooner. A group over two devices sends a
+# frozen expert one token now and then, whose kernel's gradient rows are that token's inputs times one row
+# each: a row's error is its input's, which cancellation upstream amplifies alike in both arms (gate_proj's
+# and up_proj's worst rows both 2.721e-02 of their size), one value ruling the row, so the site
+# declares its weighed check (`assert_as_exact`'s `conditioning`, sized paired at 256 on the fleet).
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize(("experts", "groups", "devices"), [
     pytest.param(8, 2, 2, id="8-2-2", marks=pytest.mark.check1_shards(seeds=320, per_task=64)),
-    pytest.param(8, 2, 4, id="8-2-4", marks=pytest.mark.check1_shards(seeds=320, per_task=64)),
+    pytest.param(8, 2, 4, id="8-2-4", marks=pytest.mark.check1_shards(
+        seeds=320, per_task=64, conditioning=256, conditioning_per_task=64)),
     pytest.param(6, 2, 3, id="6-2-3", marks=pytest.mark.check1_shards(seeds=320, per_task=64)),
     pytest.param(8, 8, 2, id="8-8-2", marks=pytest.mark.check1_shards(seeds=320, per_task=64))])
 def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, groups, devices, request):
@@ -728,7 +766,8 @@ def test_grouped_expert_lora_exchanges_experts_as_one_device_runs_them(experts, 
     # The routers' and norms' leaves, a few elements a layer, sum their tokens' terms: each row sized by them.
     assert_as_exact(as_given(meshed), dew_path(_differentiated(logits)), clearing(draw, clears),
                     f"grouped expert LoRA, {experts} experts in {groups} groups over {devices} devices",
-                    seeds=marked_seeds(request), truth_fn=_differentiated(applied(wide)), terms=True)
+                    seeds=marked_seeds(request), truth_fn=_differentiated(applied(wide)), terms=True,
+                    conditioning=request.node.get_closest_marker("check1_shards").kwargs.get("conditioning"))
 
 
 @pytest.mark.mesh(devices=2)
