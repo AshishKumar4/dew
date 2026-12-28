@@ -295,32 +295,27 @@ class _ShiftTileConfig:
     weighed: bool
 
 
-def _source_bias(pos: int, w_c: jax.Array, bias_w: jax.Array | None, beta_group: jax.Array | None, *,
-                 cfg: _ShiftTileConfig) -> jax.Array | None:
-    """Source `pos`'s bias at each of a tile's rows: its group's row where the rows share their weights
-    (`beta_group`), else each row's mix of the bias's table (`w_c` over `bias_w`'s rows); None without one.
-    Formed where each reader reads it, no `[tile, D]` buffer held between them."""
-    if bias_w is None:
-        return None
-    if beta_group is not None:
-        return beta_group[pos][None, :]
-    return jnp.einsum("tr,rd->td", w_c, bias_w[:, pos, :], preferred_element_type=cfg.wide)
-
-
 def _shift_epilogue_tile(
     vals: list[jax.Array], d_out_w: jax.Array, shares_c: jax.Array, starts_row: jax.Array, *,
     w_c: jax.Array, bias_w: jax.Array | None, beta_group: jax.Array | None,
     w_part: jax.Array | None, grouped: bool, cfg: _ShiftTileConfig,
-) -> tuple[jax.Array, list[jax.Array], list[jax.Array], jax.Array | None]:
-    """Per-tile epilogue cotangents `(d_shares_c, st_parts, b_parts, w_part)`: each source's share's one row
-    reduction (`starts + bias` weighing its product with the output's cotangent), and its start's sum
-    (`st_parts`) where the starts take a cotangent (`need_starts`) alone."""
+) -> tuple[jax.Array, list[jax.Array], list[jax.Array], list[jax.Array | None], jax.Array | None]:
+    """Per-tile epilogue cotangents `(d_shares_c, st_parts, b_parts, betas, w_part)`: each source's share's
+    one row reduction (`starts + bias` weighing its product with the output's cotangent), its start's sum
+    (`st_parts`) where the starts take a cotangent (`need_starts`) alone, and each source's bias at the
+    tile's rows (`betas`: its group's `[1, D]` row where the rows share their weights, each row's mix of the
+    bias's table where they do not, None without a bias), formed once here, which the sources' cotangents
+    read where they weigh the output's (`_shift_tile_pullback`)."""
     d_shares_list: list[jax.Array] = []
     st_parts: list[jax.Array] = []
     b_parts: list[jax.Array] = []
+    betas: list[jax.Array | None] = []
     for pos, v_c in enumerate(vals):
         ov = d_out_w * v_c
-        beta_s = _source_bias(pos, w_c, bias_w, beta_group, cfg=cfg)
+        beta_s = None if bias_w is None else (
+            beta_group[pos][None, :] if grouped else
+            jnp.einsum("tr,rd->td", w_c, bias_w[:, pos, :], preferred_element_type=cfg.wide))
+        betas.append(beta_s)
         if beta_s is not None:
             if grouped:
                 if cfg.need_bias or cfg.weighed:
@@ -340,7 +335,7 @@ def _shift_epilogue_tile(
             d_shares_list.append(dot_ov)
             if cfg.need_starts:
                 st_parts.append(-jnp.sum(dot_ov))
-    return jnp.stack(d_shares_list, axis=-1), st_parts, b_parts, w_part
+    return jnp.stack(d_shares_list, axis=-1), st_parts, b_parts, betas, w_part
 
 
 def _shift_tile_pullback(
@@ -380,7 +375,7 @@ def _shift_tile_pullback(
         a_part = d_stream_c = None
         w_part = jnp.zeros_like(w_c) if cfg.weighed else None
 
-    d_shares_c, st_parts, b_parts, w_part = _shift_epilogue_tile(
+    d_shares_c, st_parts, b_parts, betas, w_part = _shift_epilogue_tile(
         vals, d_out_w, shares_c, starts_row, w_c=w_c, bias_w=bias_w, beta_group=beta_group,
         w_part=w_part, grouped=grouped, cfg=cfg)
     d_scores_c = mixed_sources._scores_cotangent(
@@ -408,8 +403,7 @@ def _shift_tile_pullback(
 
     out_sources = []
     for pos, (src, v_c) in enumerate(zip(sources, vals, strict=True)):
-        beta_s = _source_bias(pos, w_c, bias_w, beta_group, cfg=cfg)
-        share = shares_c[:, pos:pos + 1]
+        beta_s, share = betas[pos], shares_c[:, pos:pos + 1]
         dv = (share - starts_row[0, pos] if beta_s is None
               else share * (starts_row[0, pos] + beta_s) - starts_row[0, pos]) * d_out_w
         if d_stream_c is not None:

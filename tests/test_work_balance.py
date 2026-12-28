@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import itertools
 import json
+from typing import ClassVar
 
 import grain.experimental as gx
 import grain.python as pygrain
@@ -63,10 +64,17 @@ def laid(held: dict) -> dict:
             "text_coordinates": jax.tree.map(lambda leaf: leaf[0], built)}
 
 
-def windowed(held: dict) -> dict:
-    """`held` as a window its own step laid out holds it (`dew.data.pipeline.LaysOutWindows`, a grouped
-    decision window): its documents under `LAID_DOCUMENTS`, no token field's segment ids."""
-    return {"index": held["index"], "text": held["text"], LAID_DOCUMENTS: held["text_segment_ids"]}
+@dataclasses.dataclass(frozen=True)
+class Laid(pygrain.MapTransform):
+    """A step laying each window out itself (`dew.data.pipeline.LaysOutWindows`), as a grouped decision
+    window's (`dew.decision.rows.PackedRows`): its documents under `LAID_DOCUMENTS`, no token field's segment
+    ids."""
+
+    lays_out_windows: ClassVar[bool] = True
+
+    def map(self, element: dict) -> dict:
+        return {"index": element["index"], "text": element["text"],
+                LAID_DOCUMENTS: element["text_segment_ids"]}
 
 
 def made(record: dict) -> dict:
@@ -195,10 +203,11 @@ def test_a_balanced_read_resumes_from_any_step_into_the_batches_it_would_have_gi
         assert set(itertools.chain(*given)) == set(range(40))
         return
     flat, coordinated, windows = (
-        resumed_pass(compile(Memory(held).batch(4, balance=WorkBalance(steps=3)), read=read, loading=READ),
+        resumed_pass(compile(chain.batch(4, balance=WorkBalance(steps=3)), read=read, loading=READ),
                      9, range(1, 8), ids)
-        for held in (rows(lengths), [laid(each) for each in rows(lengths)],
-                     [windowed(each) for each in rows(lengths)]))
+        for chain in (Pipeline(Memory(rows(lengths))),
+                      Pipeline(Memory([laid(each) for each in rows(lengths)])),
+                      Pipeline(Memory(rows(lengths))).map(Laid())))
     assert flat == coordinated == windows and sorted(itertools.chain(*flat)) == list(range(36))
 
 
@@ -822,6 +831,10 @@ def bounded(chain: Pipeline):
 
 
 NAMED = {
+    "a laid window's work, unstated": (
+        lambda: compile(Pipeline(Memory(rows(drawn(40, 2)))).map(Laid()).batch(
+            4, balance=WorkBalance(steps=3)), read="streamed", loading=READ).train, "rules", "balance_work",
+        None),
     "a balance's dealing, unstated": (
         lambda: compile(Memory(rows(drawn(40, 2))).batch(4, balance=WorkBalance(steps=3)), read="streamed",
                         loading=READ).train, "rules", "balance", None),

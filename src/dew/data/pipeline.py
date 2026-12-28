@@ -971,7 +971,14 @@ class WorkBalance:
     DEALING: ClassVar[str] = "contiguous-shard-strata"
     """How a balance deals a window's rows (docs/design/data.md, the rules): each step one contiguous block
     of `batch` like-ranked rows cut into contiguous strata of like rows across the row shards. Recorded in
-    the plan of a balanced read; a saved position naming another, or none, is refused."""
+    of a balanced read; a saved position naming another, or none, is refused."""
+
+    LAID: ClassVar[str] = "laid-documents"
+    """How a balance reads the work of windows a step lays out itself (`LaysOutWindows`): by the documents
+    the step laid them out in (`LAID_DOCUMENTS`), a grouped decision window's rows among them, where an
+    earlier Dew read such a window as one document. Recorded in the plan of such a balanced read (its
+    `balance_work` rule); a saved position naming none, which dealt its windows by the earlier work, is
+    refused, as its rows would come next by another order."""
 
     def __post_init__(self) -> None:
         if self.steps < 1:

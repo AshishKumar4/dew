@@ -348,8 +348,9 @@ class Server:
             self._derive: Callable[[Variables], Variables] | None = (None if derive is None
                                                                       else jax.jit(derive))
             """What the served model derives of its weights alone (`DerivesServedTables`), compiled once."""
-            self._derived: Variables = {} if self._derive is None else self._derive(variables)
-            """The tables it derived of the weights served now, handed every call beside them (`_served`)."""
+            self._derived: Variables = self._agreed_tables(variables)
+            """The tables it derived of the weights served now, handed every call beside them (`_served`),
+            held before the cache is opened beside them."""
             held = {leaf_name(path) for path, _ in
                     jax.tree_util.tree_leaves_with_path(shapes.decoder.cache)}
             self.group_fields = frozenset(name for name, leaf in GROUPS.items() if leaf in held)
@@ -376,6 +377,19 @@ class Server:
             self.programs.open(model, shapes, self._served)
             self._open()
             self.programs.open_movers(self._state_shapes)
+
+    def _agreed_tables(self, variables: Variables) -> Variables:
+        """The tables the served model derives of `variables` (`_made`), within one agreement: a process
+        that fails to make them stops every process there, none entering a later collective alone."""
+        return self.programs.agreed("served tables", lambda: self._made(variables), lambda _: None)[0]
+
+    def _made(self, variables: Variables) -> Variables:
+        """The tables the served model derives of `variables` (`_derive`), made and held before they are
+        returned, so a failure to make them is this call's; none where the model derives none."""
+        if self._derive is None:
+            return {}
+        with self.programs.context():
+            return jax.block_until_ready(self._derive(variables))
 
     @property
     def _served(self) -> Variables:
@@ -1124,8 +1138,7 @@ class Server:
             held = reloaded(packed, self.variables, borrowed=borrowed, pooled=self.programs.pooled)
             # The tables of the weights, derived where they are placed: a reload that fails deriving them
             # leaves every process on the weights and tables it served.
-            with self.programs.context():
-                derived = {} if self._derive is None else jax.block_until_ready(self._derive(held))
+            derived = self._made(held)
             return held, derived, None if self.programs.apart is None else self.programs.apart.copied(held)
 
         (served, derived, copied), _ = self.programs.agreed("reloaded weights", placed, lambda _: None)

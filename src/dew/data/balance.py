@@ -36,6 +36,8 @@ from dew.data.pipeline import (
     CONSUMED,
     LAID_DOCUMENTS,
     TOKEN_FIELDS,
+    LaysOutWindows,
+    Map,
     Pack,
     PackedLayout,
     Pipeline,
@@ -49,12 +51,23 @@ if TYPE_CHECKING:
     from dew.data.lowering import _Build
 
 
+def laid_out(pipeline: Pipeline) -> bool:
+    """Whether a step before the chain's batch lays its windows out itself (`LaysOutWindows`: a decision's
+    rows, `dew.decision.rows.PackedRows`), holding their documents under `LAID_DOCUMENTS`; a memory read's
+    steps among those it ran as it held its rows (`_written`)."""
+    return any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows)
+               for stage in _written(pipeline.source, pipeline.stages[:pipeline.batch_at]))
+
+
 def work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
     """The field a balanced batch reads its rows' work along (`WorkBalance.field`): the one it names, else
-    the first token field of the last pack before the batch (a memory read's held one among them), or of the
-    packed source's, else the default."""
+    the documents of windows a step lays out itself (`laid_out`, `LAID_DOCUMENTS`), else the first token
+    field of the last pack before the batch (a memory read's held one among them), or of the packed
+    source's, else the default."""
     if balance.field is not None:
         return balance.field
+    if laid_out(pipeline):
+        return LAID_DOCUMENTS
     # A memory read's packs among the stages it ran as it held its rows (`_written`).
     packs = [stage for stage in _written(pipeline.source, pipeline.stages[:pipeline.batch_at])
              if isinstance(stage, Pack)]
@@ -68,12 +81,12 @@ def work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
 def row_work(row: Batch, field: str) -> int:
     """`row`'s attention work: the sum of its documents' squared lengths in real tokens along `field`, read
     through its token layout as the decoder reads it (`dew.layout.token_layout`: the row's `Coordinates`, a
-    laid row's, else its flat validity and segment ids), else the documents a window its own step laid out
-    holds (`LAID_DOCUMENTS`: a grouped decision window's rows), segment 0 and invalid slots no document's;
-    its real tokens squared where it names no documents, every slot real where nothing marks one invalid."""
-    valid, segments = token_layout(token_fields(row, field), xp=np)
-    if segments is None and LAID_DOCUMENTS in row:
-        segments = np.asarray(row[LAID_DOCUMENTS])
+    laid row's, else its flat validity and segment ids), or, where `field` is a laid window's documents
+    (`LAID_DOCUMENTS`, `work_field`), those as they lie (a grouped decision window's rows), segment 0 and
+    invalid slots no document's; its real tokens squared where it names no documents, every slot real where
+    nothing marks one invalid."""
+    valid, segments = ((None, np.asarray(row[field])) if field == LAID_DOCUMENTS
+                       else token_layout(token_fields(row, field), xp=np))
     if segments is None:
         real = np.size(row[field]) if valid is None else int(np.count_nonzero(valid))
         return int(real) ** 2

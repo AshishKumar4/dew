@@ -1622,8 +1622,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         default effort, that fits and updates faster than the fit (`cheaper`, its gathers no longer hidden):
         the lightest first, whose miss measures the default effort's schedule no quote at XLA's effort read,
         then the lightest its live set reads as fitting (`by_shortfall`, none lighter than it asked), each
-        miss's own read naming the next, while each is faster; None, the search put back at the fit, where a
-        miss reads none of the rest as fitting or none is faster."""
+        miss's own read naming the next, in the ladder's order where a miss states no live set on some
+        process, while each is faster; None, the search put back at the fit, where a miss's live set, read
+        on every process, reads none of the rest as fitting, or none is faster."""
         fit, rungs = self.rung_now(), list(lighter)
         while rungs:
             place = rungs.pop(0)
@@ -1635,10 +1636,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 named.append(self.rung())
             if self.fits_here(split):
                 return split
-            _, read = self.by_shortfall(rungs, self.short(self.rung()))
-            if read is None:
+            missed = self.short(self.rung())
+            _, read = self.by_shortfall(rungs, missed)
+            if read is not None:
+                rungs = rungs[rungs.index(read):]
+            elif all(self.gather(missed is not None)):
                 break
-            rungs = rungs[rungs.index(read):]
         self.at(fit)
         return None
 

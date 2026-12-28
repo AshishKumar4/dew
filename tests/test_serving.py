@@ -610,6 +610,36 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
         assert drawn[kept:] == drew(new(on, budget, key=0), budget)[0][:budget - kept]
 
 
+def test_a_block_drafters_server_folds_its_readout_once_a_snapshot_its_reload_folds_again():
+    """A server of a Markov block drafter over a linear head derives the readout's head scores once a snapshot
+    of its weights (`DerivesServedTables`), at its start and within each reload: the drafts its steps trace
+    read the tables it holds (`MARKOV_FOLDED`), no readout matrix scored again a call, and once reloaded to
+    other weights it draws what a server started on them draws, sampled, so each draft's logits decide the
+    draws (row 20922)."""
+    from serving_support import assert_same_draws
+
+    from dew.nn.block_draft import MARKOV_FOLDED
+
+    old = flow_task("ring drafter")
+    new = old.bind(moved(old.variables, jax.random.key(3), 0.3))
+    requests = [((*SHARED, 4, 5), 10), ((5, 6), 10)]
+    held = []
+
+    def watched(call, args, kwargs, context):
+        if context.method_name == "folded":
+            held.append(context.module.has_variable(MARKOV_FOLDED, "spread"))
+        return call(*args, **kwargs)
+
+    with nn.intercept_methods(watched):
+        server = Server.from_task(old, slots=2, capacity=64)
+        served(server, requests)
+    assert True in held, held
+    server.reload(new.variables)
+    for again, fresh in zip(served(server, requests), served(Server.from_task(new, slots=2, capacity=64),
+                                                             requests), strict=True):
+        assert_same_draws(again.result(), fresh.result())
+
+
 def test_a_multimodal_model_serves_over_its_language_models_cache():
     """A wrapper that conditions its language model on images holds its cache in that language model, whose
     layout a server replaces through the wrapper (`Layered.with_kv_cache`): every served row of a text prompt
