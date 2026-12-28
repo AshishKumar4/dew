@@ -757,7 +757,7 @@ def test_a_call_of_wider_values_than_its_queries_compiles_on_a_route_keeping_the
     """bf16 queries and keys over fp32 values planned for an sm90: Rime's planner, asked of the launches at
     the values' own dtype, declines them, its prefill and its decode step alike (`AttentionCase.declined`,
     `attention_rime.decode_declined`), and the call compiles on a route that keeps its values' dtype; one
-    whose scores would not fit the device (its memory stated, the call lowered and never run) takes Rime's
+    whose scores would not fit the device (an sm90 of that memory assumed, the call traced alone) takes Rime's
     meaning blockwise, a draft decode step's as a prefill's (`attention_kernels.DECODE`), one naming xla
     among them (xla hands it off)."""
     from kernel_compile import lowered_for
@@ -773,9 +773,12 @@ def test_a_call_of_wider_values_than_its_queries_compiles_on_a_route_keeping_the
                                                       implementation=implementation)
 
     with generation.routes() as routes:
-        lowered = lowered_for(call, (query, key, value, lengths), "sm90", memory=memory)
         if memory is None:
-            lowered.compile()
+            lowered_for(call, (query, key, value, lengths), "sm90").compile()
+        else:
+            # Planned for an sm90 holding `memory` bytes, its route asked of the trace alone.
+            with generation.assumed(generation.gpu_target("sm90").replace(memory=memory)):
+                jax.jit(call).trace(query, key, value, lengths)
     chosen = generation.Choice.DECODE if decoding else generation.Choice.ATTENTION
     taken = [each.kernel for each in routes if each.choice == chosen]
     assert taken and "rime" not in taken, routes
