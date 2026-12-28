@@ -1022,6 +1022,37 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
         assert runs.sharding.is_equivalent_to(split, runs.ndim)
 
 
+def test_an_observed_qsa_piece_ranks_past_its_budget_in_chunks():
+    """A long-budget QSA piece (one row of 64 queries, 4 indexer heads of 32, kept 512 of 4096 windows) whose
+    caller opens its selections (`SELECTIONS`): its heads' agreements take more room a window than its keys
+    hold, so its chunk (256 windows, `qsa._chunk_width`) is narrower than its kept windows, and its program
+    forms its agreements a chunk at a time, never the 512 windows wide its kept-windows shortcut would."""
+    from dew.nn import programs
+    from dew.nn.mla import SELECTIONS
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.qsa import QSA, QSAIndexer, piece_bits
+
+    spec = QSA(4, 32, 2048, 4)
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+    variables = jax.eval_shape(
+        lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 32), jnp.bfloat16),
+                             method=lambda m, x: m.pooled(m(x)[1])))
+    table = jax.ShapeDtypeStruct((1, 256), jnp.int32)
+    held = (jax.ShapeDtypeStruct((1, 64, 4, 32), jnp.bfloat16),
+            PagedEntries(jax.ShapeDtypeStruct((300, 16, 32), jnp.bfloat16), table, 4, 64),
+            PagedEntries(jax.ShapeDtypeStruct((300, 16), jnp.int32), table, 4, 64),
+            jax.ShapeDtypeStruct((1, 64), jnp.int32), jax.ShapeDtypeStruct((1, 16384), jnp.int32),
+            jax.ShapeDtypeStruct((1, 16384), jnp.bool_))
+
+    def observed(v, *operands):
+        return indexer.apply(v, *operands, method=lambda m, *a: piece_bits(spec, *a, m), mutable=[SELECTIONS])
+
+    program = jax.make_jaxpr(observed)(variables, *held)
+    widths = {var.aval.shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
+              if getattr(var.aval, "shape", ())[:3] == (1, 64, 4)}
+    assert 256 in widths and not any(width >= 512 for width in widths), widths
+
+
 def _check_sm103_chunked_qsa_compile():
     """Verify `sm103` `decode_slots` ranks a decode step's few queries in one pass, no loop or branch whose
     predicate the host would read (row 19031), long-budget `B=1, Q=32, budget=2048, T=16384` `piece_bits`
