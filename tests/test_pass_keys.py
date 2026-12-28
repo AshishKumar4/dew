@@ -390,33 +390,66 @@ def test_a_later_pass_reads_its_first_passs_keys_at_the_first_passs_angles():
                                              ((("fsdp", 2), ("tensor", 2), ("sequence", 2)), 6)],
                          ids=["all-to-all", "gather"])
 def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_exchange(axes, heads):
-    """A packed, gated call over two sources compiled for an sm103 mesh splitting its sequence (either
-    exchange): each shard runs a Rime launch for each source, as many keys as the source holds, each gating
-    its own output in the launch (`attention_rime.attend_apart`), and no other attention."""
+    """A packed, gated call over two sources and its pullback compiled for an sm103 mesh splitting its
+    sequence (either exchange): each source runs on Rime launches of its own, each gating its own output
+    (`attention_rime.attend_apart`), and after partitioning no native call of the step reads both sources'
+    keys or values joined."""
     from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels.hooks import Hook, Kind, Side
     from dew.nn.mixers.attention import _gate_of
+    from dew.telemetry import hlo
 
     rows = dict(axes).get("fsdp", 1)
-    query, key, value, runs, documents, _ = _sourced(0, rows=rows, heads=heads)
+    query, key, value, runs, documents, cotangent = _sourced(0, rows=rows, heads=heads)
     gate = jnp.ones(query.shape[:-1] + (32,))
 
-    def call(query, key, value, runs, documents, gate):
-        return attention.scaled_dot_product_attention(
-            query, key, value, key_runs=runs, segment_ids=documents, implementation="rime",
-            key_sources=LENGTH, output_hook=Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),)))
+    def pulled(query, key, value, runs, documents, gate, cotangent):
+        hook = Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),))
+        return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
+            q, k, v, key_runs=runs, segment_ids=documents, implementation="rime", key_sources=LENGTH,
+            output_hook=hook))(query, key, value, cotangent)
 
     def abstract(leaf):
         return jax.ShapeDtypeStruct(leaf.shape, jnp.bfloat16 if leaf.dtype == jnp.float32 else leaf.dtype)
 
-    arguments = tuple(jax.tree.map(abstract, each) for each in (query, key, value, runs, documents, gate))
+    arguments = tuple(jax.tree.map(abstract, each)
+                      for each in (query, key, value, runs, documents, gate, cotangent))
     kept: list = []
-    lowered = lowered_for(call, arguments, "sm103", Expected(axes, (None,) * 6, frozenset()), kept=kept)
-    launches = [each for each in equations(kept[0].jaxpr.jaxpr)
-                if each.primitive.name == "composite" and each.params["name"] == "rime.attention"]
-    reads = {aval.shape[1] for each in launches if isinstance(aval := each.invars[1].aval, ShapedArray)}
+    lowered = lowered_for(pulled, arguments, "sm103", Expected(axes, (None,) * 7, frozenset()), kept=kept)
+    forward = [each for each in equations(kept[0].jaxpr.jaxpr)
+               if each.primitive.name == "composite" and each.params["name"] == "rime.attention"
+               and dict((name, leaves[0]) for name, leaves, _ in each.params["attributes"]).get(
+                   "direction") == "forward"]
     gates = {dict((name, leaves[0]) for name, leaves, _ in each.params["attributes"]).get("gate")
-             for each in launches}
-    assert launches and reads == {LENGTH} and gates == {"sigmoid"}, (reads, gates)
-    lowered.compile()
+             for each in forward}
+    assert len(forward) == 2 and gates == {"sigmoid"}, gates
+    (module,) = hlo.compiled_modules(lowered.compile())
+    found = list(hlo.instructions(module))
+    shapes = {(op.computation, op.name): tuple(op.proto.shape.dimensions) for op in found}
+    kernels = [op for op in found if op.custom_call_target == "__rime$kernel"]
+    read = [shapes[op.computation, name] for op in kernels for name in op.operands]
+    assert kernels and not any(len(dims) == 4 and dims[1] == 2 * LENGTH for dims in read), read
+
+
+@pytest.mark.parametrize("masked", ["first", "later"])
+def test_a_later_pass_reads_its_first_passs_keys_however_either_pass_rotated_them(masked):
+    """A windowed layer's passes routed apart, the pass a caller's pairwise mask takes on the general route
+    (its keys rotated in the launch) and the other on the local route (its keys rotated before it): each
+    source's keys take their own prologue (`pass_keys.passed`), so the later pass computes and
+    differentiates as the dense oracle whichever pass rotated its keys where."""
+    layer = _layer(2, sliding_window=2 * LENGTH)
+    variables = layer.init(jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
+    tokens = coordinates(segments=jnp.asarray(SEGMENTS), positions=jnp.asarray(_places(SEGMENTS)))
+    plain, mask = AttentionMetadata(coordinates=tokens), AttentionMetadata(
+        coordinates=tokens, pairwise_mask=jnp.asarray(_visible(None)))
+    metadata = (mask, plain) if masked == "first" else (plain, mask)
+
+    def passes(variables, first, later):
+        store = {}
+        layer.apply(variables, first, MixerCall(metadata=metadata[0], kv_store=store))
+        return layer.apply(variables, later, MixerCall(metadata=metadata[1], kv_store=store))
+
+    assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(_joined(layer))),
+                    _drawn(variables), f"a later pass whose {masked} pass a mask routes apart",
+                    seeds=FEWEST_SEEDS)

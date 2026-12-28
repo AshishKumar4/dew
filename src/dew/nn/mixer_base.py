@@ -32,25 +32,25 @@ from dew.nn.value_experts import ValueExperts
 
 if TYPE_CHECKING:
     from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels.hooks import Hook
     from dew.nn.protocols import IndexedMixer
 
 class PassKV(NamedTuple):
     """What a looped block's first pass publishes of an attention layer for its later passes to read
     (`MixerContext.pass_kv`: the Loop-Pass Transformer's shared causal keys, arXiv 2610.02383): the keys and
     values its kernel read, `[B, S, Hkv, D]` and `[B, S, Hkv, Dv]`, after its rotary, norms, value scale and
-    `k_eq_v`, but for a norm and rotation the layer leaves to its launch (its key prologue, which a later
-    pass's applies over both passes' keys); each key's place `[B, S]`, what causality and a window count; and
-    each key's document
-    `[B, S]`, None where the call packs none. Arrays alone, so a loop's scan carries it, a remat keeps it and
+    `k_eq_v`, but for a norm and rotation the call leaves to its launch (`prologue`); each key's place
+    `[B, S]`, what causality and a window count; and each key's document `[B, S]`, None where the call
+    packs none. Arrays and a hook's static function alone, so a loop's scan carries it, a remat keeps it and
     a mesh splits it as it splits a call's keys."""
 
     keys: jax.Array
     values: jax.Array
     key_places: jax.Array
     documents: jax.Array | None
-    angles: tuple[jax.Array, jax.Array] | None = None
-    """The key prologue's angle tables `(cos, sin)` `[B or 1, S, 1, P]` the keys are rotated at in the
-    launch, where the layer leaves that to it; None where they arrive rotated."""
+    prologue: Hook | None = None
+    """The key prologue the launch applies to the keys (their norm and rotation at their own angles), where
+    the call's route leaves it to the launch; None where they arrive as read."""
 
 
 @dataclasses.dataclass(frozen=True)

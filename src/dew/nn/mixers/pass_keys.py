@@ -15,7 +15,7 @@ import jax.numpy as jnp
 from dew.nn.attention import AttentionImpl, chosen_attention
 from dew.nn.attention_masks import KeyBits, visibility_mask
 from dew.nn.documents import CrossDocuments, document_begins
-from dew.nn.kernels.hooks import Hook
+from dew.nn.kernels.hooks import NO_HOOK, Hook, prologued
 from dew.nn.mixer_base import PassKV
 from dew.nn.visibility import window_sides
 
@@ -24,29 +24,34 @@ if TYPE_CHECKING:
 
 
 def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, documents: jax.Array | None,
-           prologues: tuple[Hook, Hook] | None) -> tuple[PassKV | None, tuple[Hook, Hook] | None]:
-    """The first pass's keys published under `name` where this call is a later pass's, and the call's
-    `prologues` over both sources' keys (its key prologue at the first pass's angles, then at its own:
-    `PassKV.angles`); else None and the prologues, this first pass's call publishing its own: its keys and
-    values as its kernel reads them, its key prologue's angles where it leaves their rotation to its launch,
-    each key's place `[B, S]` and document."""
-    deferred = prologues is not None and prologues[1].fn is not None
-    if name in kv_store:
-        shared: PassKV = kv_store[name]
-        if prologues is None or not deferred:
-            return shared, prologues
-        if shared.angles is None:
-            raise ValueError("a loop's first pass rotated its keys, which a later pass leaves to its launch")
-        query_hook, key_hook = prologues
-        *weights, cos, sin = key_hook.sides
-        angles = (dataclasses.replace(side, value=_laid_after(early, side.value))
-                  for early, side in zip(shared.angles, (cos, sin), strict=True))
-        return shared, (query_hook, Hook(key_hook.fn, (*weights, *angles)))
-    rows, length = key.shape[:2]
-    angles = (prologues[1].sides[-2].value, prologues[1].sides[-1].value) if prologues and deferred else None
-    kv_store[name] = PassKV(key, value, jnp.broadcast_to(jnp.asarray(places, jnp.int32), (rows, length)),
-                            None if documents is None else jnp.asarray(documents), angles)
-    return None, prologues
+           prologues: tuple[Hook, Hook] | None) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
+    """The first pass's keys published under `name` where this call is a later pass's, beside the call's
+    keys and prologues as both sources take them; else None, the call's keys and prologues as given, this
+    first pass's call publishing its own: its keys and values as its kernel reads them, the key prologue its
+    launch applies to them (`PassKV.prologue`), each key's place `[B, S]` and document. Where both sources'
+    keys take one prologue's arithmetic in the launch, that prologue runs over both laid one after the
+    other, each at its own angles; where they stand apart (one call's keys rotated, the other's to be, as
+    a call's route takes them), each source's keys take their own prologue before it, the queries' still
+    the launch's."""
+    own = None if prologues is None or prologues[1].fn is None else prologues[1]
+    if name not in kv_store:
+        rows, length = key.shape[:2]
+        kv_store[name] = PassKV(key, value, jnp.broadcast_to(jnp.asarray(places, jnp.int32), (rows, length)),
+                                None if documents is None else jnp.asarray(documents), own)
+        return None, key, prologues
+    shared: PassKV = kv_store[name]
+    first = shared.prologue
+    if first is None and own is None:
+        return shared, key, prologues
+    if prologues is not None and first is not None and own is not None and first.fn == own.fn:
+        *weights, cos, sin = own.sides
+        angles = (dataclasses.replace(side, value=_laid_after(early.value, side.value))
+                  for early, side in zip(first.sides[-2:], (cos, sin), strict=True))
+        return shared, key, (prologues[0], Hook(own.fn, (*weights, *angles)))
+    shared = shared._replace(prologue=None, keys=shared.keys if first is None else prologued(
+        shared.keys, first.fn, first.sides))
+    key = key if own is None else prologued(key, own.fn, own.sides)
+    return shared, key, None if prologues is None else (prologues[0], NO_HOOK)
 
 
 def _laid_after(early: jax.Array, own: jax.Array) -> jax.Array:

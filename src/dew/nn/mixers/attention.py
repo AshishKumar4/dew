@@ -1100,15 +1100,14 @@ class CausalSelfAttention(nn.Module):
         places = positions if logical_positions is None else logical_positions
         counted = places if decode or logical_positions is None else counted_places(
             segment_ids, tokens.valid, logical_positions)
-        rotary_positions = places
-        if attention_metadata is not None and attention_metadata.rotary_positions is not None:
-            rotary_positions = attention_metadata.rotary_positions
+        given = None if attention_metadata is None else attention_metadata.rotary_positions
+        rotary_positions = places if given is None else given
         own_value = value
         project = functools.partial(self._output, squares=_squares) if _squares else self._output
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
-        shared, prologues = self._pass_keys(kv_store, key, value, counted, segment_ids, prologues, decode,
-                                            append, prefix)
+        shared, key, prologues = self._pass_keys(kv_store, key, value, counted, segment_ids, prologues,
+                                                 decode, append, prefix)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
@@ -1567,13 +1566,13 @@ class CausalSelfAttention(nn.Module):
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
 
     def _pass_keys(self, kv_store: dict | None, key, value, places, documents, prologues, decode: bool,
-                   append, prefix) -> tuple[PassKV | None, tuple[Hook, Hook] | None]:
+                   append, prefix) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
         """A looped block's first pass's publication (`MixerContext.pass_kv`, `pass_keys.passed`) where this
-        call is a later pass's, read beside its own keys (`pass_keys.sourced`), and the call's prologues
-        over both; else None, a first's."""
+        call is a later pass's, read beside its own keys (`pass_keys.sourced`), with the call's keys and
+        prologues as both take them; else None, a first's."""
         name = self.ctx.pass_kv
         if name is None or kv_store is None:
-            return None, prologues
+            return None, key, prologues
         if decode or append is not None or prefix is not None or self.qsa is not None:
             raise ValueError(f"{self.name}: a later pass reads its first pass's keys (`pass_kv`) in an "
                              "uncached call of a layer choosing no keys of its own (QSA's)")
