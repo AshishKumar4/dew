@@ -314,31 +314,6 @@ def normalize_measured_to_catalog(
     return catalog_s if math.isfinite(catalog_s) and catalog_s > 0.0 else measured_seconds
 
 
-def calibrated_seconds(
-    target: TargetLike | str,
-    family: str,
-    launches: Sequence[LaunchFeatureDict],
-    physics_seconds: float,
-    *,
-    profile: NodeSiliconProfile | None = None,
-) -> float:
-    """What `launches` of `family` on `target` are quoted at: Rime's quote (`rime_facts::quote::quote`, the
-    calibration Rime ships, never under the launches' physics bound) of their analytic `physics_seconds`, on a
-    node `profile` measured, when given. Every native launch's price is this one: which SKUs and families
-    the calibration quotes, and how, is Rime's rule (a SKU without pinned facts is quoted at its analytic
-    price), the SKU the catalog names the target's device; a device it names none of is quoted at its analytic
-    price."""
-    sku = sku_for_device(_device_kind_of(target))
-    if physics_seconds <= 0 or not launches or sku is None:
-        return physics_seconds
-    seconds = _rime.facts_quote(sku, family, launches, physics_seconds)
-    if profile is None:
-        return seconds
-    estimate = ResidualEstimate.from_lognormal(seconds, math.log(seconds), 0.0)
-    features = extract_quote_features(target, launches, physics_seconds)
-    return profile.adjust_estimate(estimate, features=features, launch_count=len(launches)).mu_seconds
-
-
 class EmittedLaunch(NamedTuple):
     """The grid and per-program resources Rime prices for one native launch."""
 
