@@ -335,15 +335,15 @@ def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
         pool.released()
 
 
-def _recipe(mesh, arguments=None, states=()) -> lowering_workers.Recipe:
-    """The recipe of a launch shipped with `arguments` and the trace `states` on `mesh`
-    (`lowering_workers._recipe`)."""
+def _recipe(mesh, arguments=None, states=(), context=None) -> lowering_workers.Recipe:
+    """The recipe of a launch shipped with `arguments`, the trace `states` and the context variables of
+    `context` (none where not given) on `mesh` (`lowering_workers._recipe`)."""
     import contextvars
 
     return lowering_workers._recipe(lowering_workers._Taken(
         op=None, arguments=types.SimpleNamespace(arguments=dict(arguments or {})), config=None,
         target=None, placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
-        states=states, context=contextvars.Context(), axes=()))
+        states=states, context=contextvars.Context() if context is None else context, axes=()))
 
 
 def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_of_the_same_id():
@@ -366,6 +366,49 @@ def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_
 
     assert carried(gpu) == [lowering_workers._Placed(gpu.id)]
     assert carried(cpu) == []
+
+
+def test_a_recipe_under_a_runs_bound_tables_names_its_kernels_in_its_worker_as_its_parent_does():
+    """A launch shipped from within a run's bound tables (`sharding.boxed`, a parameter's axes and an expert
+    bank's dispatch) carries them in its recipe (`lowering_workers._recipe`, each pickled as its table,
+    `_cache.Bound`), so its worker, entering the recipe's states and variables as `_lowered` does, names its
+    kernels as its parent did (`options.kernel_context`): the axes are part of that name, the dispatch no
+    part; a table its recipe left out named each of the worker's kernels apart and lowered it twice."""
+    import contextvars
+    import pickle
+
+    from jax._src import config as jax_config
+
+    from dew import _cache
+    from dew.nn import sharding
+    from dew.nn.kernels import options
+
+    (gpu,) = generation.compile_only_gpus("sm90", 1)
+    mesh, devices = jax.sharding.Mesh(np.array([gpu]), ("data",)), {gpu.id: gpu}
+    bank = ("params", "layers_0", "moe", "wi")
+    ambient = contextvars.copy_context()
+    with sharding.boxed({bank: ("embed", "mlp")}, {bank: "exchange"}):
+        parent = options.kernel_context().key
+        recipe = _recipe(mesh, states=tuple(_cache.trace_states()), context=contextvars.copy_context())
+    assert options.kernel_context().key != parent
+
+    def unpickled(held):
+        return lowering_workers._unplaced(pickle.loads(held), devices)
+
+    def worker(states):
+        for module, attribute, held in recipe.variables:
+            lowering_workers._variable(module, attribute).set(unpickled(held))
+        entered = lowering_workers._states()
+        with contextlib.ExitStack() as stack:
+            for kind, name, held in states:
+                stack.enter_context(entered[kind, name](unpickled(held)))
+            return options.kernel_context().key
+
+    assert ambient.copy().run(worker, recipe.states) == parent
+    dews = [state for state, _ in _cache.trace_states() if not isinstance(state, jax_config.State)]
+    dispatch = ("dew", dews.index(_cache.DISPATCHED.context))
+    undispatched = [held for held in recipe.states if tuple(held[:2]) != dispatch]
+    assert ambient.copy().run(worker, undispatched) == parent
 
 
 def test_a_recipe_carries_a_launchs_host_constants_as_themselves_and_its_arrays_by_their_types():
