@@ -70,7 +70,8 @@ def sequence_parallel_attention(kernel, query, key, value, shards: int, *, causa
     """
     check_rows(query.shape[0], {**(visibility or {}), "key_value_seq_lengths": key_value_seq_lengths})
     masked = causal or sliding_window is not None or mask is not None or bool(visibility)
-    if visibility and (reason := visibility_refused(query, key, shards, visibility)):
+    slotted = causal or sliding_window is not None
+    if visibility and (reason := visibility_refused(query, key, shards, visibility, slotted=slotted)):
         raise LayoutRefused(f"{reason}, so its caller takes the visibility as a mask "
                             "(`dew.nn.attention._sequence_sharded`)")
     run = exchanged_heads_attention if exchanges_heads(query, key, shards, masked=masked) else (
@@ -90,23 +91,34 @@ ALIGNED_GATHERED = ("a cross call's documents align each query to its document's
 lengths need not belong to one sequence."""
 
 
-def visibility_refused(query, key, shards: int, visibility: dict | None = None) -> str | None:
+def visibility_refused(query, key, shards: int, visibility: dict | None = None, *,
+                       slotted: bool = True) -> str | None:
     """Why the sequence exchange takes this call's per-token `visibility` ids as a mask, or None where it
     passes them through: the one predicate both the exchange (`sequence_parallel_attention`) and its caller
     (`dew.nn.attention._sequence_sharded`) read. The all-to-all takes every call it exchanges
-    (`exchanges_heads`); the gather a call whose queries are its keys, each striped query reading the
-    key-side ids at its slot (`CROSS_GATHERED` otherwise), its documents one sequence's or slotted by the
-    call (`ALIGNED_GATHERED` otherwise)."""
+    (`exchanges_heads`). The gather takes a call whose striped queries read nothing at a slot of theirs
+    among the keys, `slotted` (its causality or window) and every id read there (`SLOTTED`) none: each
+    query's runs and documents its own, the keys' whole (a later pass's two sources,
+    `dew.nn.mixers.pass_keys`). A call slotted so takes them where its queries are its keys, each reading
+    the key-side ids at its slot (`CROSS_GATHERED` otherwise), its documents one sequence's or slotted by
+    the call (`ALIGNED_GATHERED` otherwise)."""
     from dew.nn.documents import CrossDocuments
 
     visibility = visibility or {}
     if exchanges_heads(query, key, shards, masked=True):
+        return None
+    if not slotted and SLOTTED.isdisjoint(visibility):
         return None
     if query.shape[-3] != key.shape[-3]:
         return CROSS_GATHERED
     if isinstance(visibility.get("segment_ids"), CrossDocuments) and visibility.get("query_slots") is None:
         return ALIGNED_GATHERED
     return None
+
+
+SLOTTED = frozenset({"block_groups", "image_groups", "places", "query_slots"})
+"""The visibility ids a query reads at its own slot among the keys (its block, its image, its place, the
+slot itself), which the gather's striped queries hold only where they are the keys (`visibility_refused`)."""
 
 
 BATCHED_RANKS = {"key_value_seq_lengths": 1, "key_value_seq_starts": 1, "key_runs": 4}

@@ -48,6 +48,9 @@ class PassKV(NamedTuple):
     values: jax.Array
     key_places: jax.Array
     documents: jax.Array | None
+    angles: tuple[jax.Array, jax.Array] | None = None
+    """The key prologue's angle tables `(cos, sin)` `[B or 1, S, 1, P]` the keys are rotated at in the
+    launch, where the layer leaves that to it; None where they arrive rotated."""
 
 
 @dataclasses.dataclass(frozen=True)

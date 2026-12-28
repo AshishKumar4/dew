@@ -221,13 +221,15 @@ def bias_apart(bias: composites.Bias | None, low: int, high: int) -> composites.
     return bias._replace(terms=terms, origins=None if bias.origins is None else bias.origins - low)
 
 
-def attend_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, *, bias, softcap,
+def attend_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, gate, *, bias, softcap,
                  fill: float | None, value_dim: int | None, precision: str, fused: dict) -> jax.Array:
     """A call whose keys lie in two sources, the first `first` of them (`scaled_dot_product_attention`'s
     `key_sources`), on Rime's launches without joining them: each source's launch, its output unrounded
     and its log-sum-exp, the first's with the sinks, merged as the convex mean of finished states
     (`means.merged_state`: each weighed by its mass, a source a row reads nothing of none), which
-    differentiates as the joined softmax; f32 `[B, Q, H, Dv]`, which the caller gates and rounds once. Each
+    differentiates as the joined softmax; f32 `[B, Q, H, Dv]`, which the caller rounds once. The output
+    `gate`, a factor of each output entry, is each launch's own, so it gates their mean as it would the
+    joined output. Each
     key's dropout drawn at its place among both, its `bias` each source's own (`bias_apart`), a hidden key's
     `fill` its logit in either, as the joined call's; the queries' prologue each launch's, the keys' rotation
     at each source's own angles (`fused`, `rope.rime_prologues`')."""
@@ -246,7 +248,7 @@ def attend_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks
         out, lse = attend(query, key[:, low:high], None if value is None else value[:, low:high],
                           dataclasses.replace(spans_apart(spans, low, high), excluded=True), fill=fill,
                           bias=bias_apart(bias, low, high), dropout=drops, sinks=held, softcap=softcap,
-                          value_dim=value_dim, precision=precision, **prologued)
+                          value_dim=value_dim, gate=gate, precision=precision, **prologued)
         outputs.append(out.astype(jnp.float32))
         anchors.append(jnp.moveaxis(lse, 1, 2))
     anchors = jnp.stack(anchors, axis=-1)

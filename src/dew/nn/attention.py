@@ -726,10 +726,8 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
         rounded = (gate is None or launched_gate is not None) and value.dtype == query.dtype
         if key_sources is not None and spans.bits is None and spans.lengths is None:
             out = attention_rime.attend_apart(query, key, None if keyed else value, spans, key_sources,
-                                              dropping, sinks, bias=form, softcap=softcap, fill=fill,
-                                              value_dim=width, precision=products, fused=fused)
-            # Its sources' merged output, which the gate takes and the call rounds once.
-            launched_gate = None
+                                              dropping, sinks, launched_gate, bias=form, softcap=softcap,
+                                              fill=fill, value_dim=width, precision=products, fused=fused)
         else:
             out, _ = attention_rime.attend(query, key, None if keyed else value, spans, bias=form, fill=fill,
                                            dropout=dropping, sinks=sinks, softcap=softcap, value_dim=width,
@@ -2371,7 +2369,8 @@ def _sequence_sharded(query, key, shards: int, *, causal, sliding_window, mask, 
     ids = {name: x for name, x in {"segment_ids": segment_ids, "key_value_seq_starts": starts,
                                    **spanned}.items() if x is not None}
     check_rows(query.shape[0], {**ids, "key_value_seq_lengths": lengths})
-    if ids and visibility_refused(query, key, shards, ids) is None:
+    slotted = causal or sliding_window is not None
+    if ids and visibility_refused(query, key, shards, ids, slotted=slotted) is None:
         return causal, sliding_window, mask, lengths, False, ids
     if any(x is not None for x in spanned.values()):
         mask = visibility_mask(queries, keys, causal, sliding_window, mask, segment_ids, lengths, starts,

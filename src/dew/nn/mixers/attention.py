@@ -887,15 +887,13 @@ class CausalSelfAttention(nn.Module):
         return (constrain(read(query, q_weight, inverse=of_query), HEADS),
                 constrain(kept_rows(key, k_weight, inverse=of_key), KV_HEADS))
 
-    def _prologues(self, query, key, freqs_cos, freqs_sin, tokens: int, *, sources: int = 1
+    def _prologues(self, query, key, freqs_cos, freqs_sin, tokens: int
                    ) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook]]:
-        """Build query/key rotation prologues, folding per-head RMSNorm where `RMSNorm.rows` supports it; the
-        keys' over `sources` runs of the tokens (a loop's later pass's two, `pass_keys.sourced`)."""
+        """Build query/key rotation prologues, folding per-head RMSNorm where `RMSNorm.rows` supports it."""
         width = self.ctx.head_dim
         ratio = None if self.ctx.attention_scale is None else self.ctx.attention_scale * math.sqrt(width)
         hooks = []
-        for heads, norm, axes, scale, laid in ((query, 'q_norm', HEADS, ratio, 1),
-                                               (key, 'k_norm', KV_HEADS, None, sources)):
+        for heads, norm, axes, scale in ((query, 'q_norm', HEADS, ratio), (key, 'k_norm', KV_HEADS, None)):
             rows = weight = None
             if self.ctx.qk_norm:
                 module = getattr(self, norm)
@@ -903,9 +901,8 @@ class CausalSelfAttention(nn.Module):
                 rows = module.rows(heads.dtype, weight, axes)
                 if rows is None:
                     heads, weight = constrain(module(heads, axes=axes), axes), None
-            hooks.append((heads, rotation_prologue(
-                *(jnp.concatenate([angles] * laid, axis=-2) for angles in (freqs_cos, freqs_sin)), width,
-                tokens * laid, norm=rows, weight=weight, scale=scale)))
+            hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, width, tokens, norm=rows,
+                                                   weight=weight, scale=scale)))
         (query, query_hook), (key, key_hook) = hooks
         return query, key, (query_hook, key_hook)
 
@@ -1110,7 +1107,8 @@ class CausalSelfAttention(nn.Module):
         project = functools.partial(self._output, squares=_squares) if _squares else self._output
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
-        shared = self._pass_keys(kv_store, key, value, counted, segment_ids, decode, append, prefix)
+        shared, prologues = self._pass_keys(kv_store, key, value, counted, segment_ids, prologues, decode,
+                                            append, prefix)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
@@ -1173,9 +1171,7 @@ class CausalSelfAttention(nn.Module):
         prologues = freqs_cos = freqs_sin = None
         if deferred:
             freqs_cos, freqs_sin = self._rotary_angles(rotary_positions, query, tokens, places)
-            sources = 2 if kv_store is not None and self.ctx.pass_kv in kv_store else 1
-            query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin, query.shape[1],
-                                                    sources=sources)
+            query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin, query.shape[1])
         else:
             ratio = (None if self.ctx.attention_scale is None
                      else self.ctx.attention_scale * math.sqrt(self.ctx.head_dim))
@@ -1570,17 +1566,18 @@ class CausalSelfAttention(nn.Module):
             kv_store[self.ctx.kv_store_key] = (key, value, positions, key_places, history)
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
 
-    def _pass_keys(self, kv_store: dict | None, key, value, places, documents, decode: bool, append,
-                   prefix) -> PassKV | None:
-        """A looped block's first pass's publication (`MixerContext.pass_kv`, `pass_keys.held`) where this
-        call is a later pass's, read beside its own keys (`pass_keys.sourced`); else None, a first's."""
+    def _pass_keys(self, kv_store: dict | None, key, value, places, documents, prologues, decode: bool,
+                   append, prefix) -> tuple[PassKV | None, tuple[Hook, Hook] | None]:
+        """A looped block's first pass's publication (`MixerContext.pass_kv`, `pass_keys.passed`) where this
+        call is a later pass's, read beside its own keys (`pass_keys.sourced`), and the call's prologues
+        over both; else None, a first's."""
         name = self.ctx.pass_kv
         if name is None or kv_store is None:
-            return None
+            return None, prologues
         if decode or append is not None or prefix is not None or self.qsa is not None:
             raise ValueError(f"{self.name}: a later pass reads its first pass's keys (`pass_kv`) in an "
                              "uncached call of a layer choosing no keys of its own (QSA's)")
-        return pass_keys.held(kv_store, name, key, value, places, documents)
+        return pass_keys.passed(kv_store, name, key, value, places, documents, prologues)
 
     def _pass_kept[Chosen](self, kv_store: dict | None, choose: Callable[[], Chosen]) -> Chosen:
         """The keys a QSA call's queries read (`Kept`, `_mixed_kept`): what its indexer chooses (`choose`),

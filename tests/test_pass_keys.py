@@ -227,18 +227,17 @@ def test_a_decode_step_carried_from_another_caches_keys_reads_both_as_one():
                     seeds=FEWEST_SEEDS, truth_fn=truth)
 
 
-def _sourced(seed, rows: int = 2, heads: int = 4, *, packed: bool = True):
+def _sourced(seed, rows: int = 2, heads: int = 4):
     """A draw of a later pass's call over its two sources laid one after the other (`pass_keys.sources`):
-    its queries, keys, values, runs and documents (none where not `packed`), and its output's cotangent."""
+    its queries, keys, values, runs and documents, and its output's cotangent."""
     keys = jax.random.split(jax.random.key(seed), 6)
     query = jax.random.normal(keys[0], (rows, LENGTH, heads, 32))
     first, first_values, own, own_values = (jax.random.normal(at, (rows, LENGTH, 2, 32)) for at in keys[1:5])
-    documents = jnp.asarray(np.resize(SEGMENTS, (rows, LENGTH))) if packed else None
-    places = jnp.asarray(np.resize(_places(SEGMENTS), (rows, LENGTH)) if packed else np.tile(
-        np.arange(LENGTH), (rows, 1)))
+    documents = jnp.asarray(np.resize(SEGMENTS, (rows, LENGTH)))
+    places = jnp.asarray(np.resize(_places(SEGMENTS), (rows, LENGTH)))
     laid = pass_keys.sources(PassKV(first, first_values, places, documents), own, own_values, places,
                              documents=documents, valid=None, runs=None, window=None, width=2)
-    assert laid.runs is not None and laid.sources == LENGTH
+    assert laid.runs is not None and laid.documents is not None and laid.sources == LENGTH
     return query, laid.key, laid.value, laid.runs, laid.documents, jax.random.normal(keys[5], query.shape)
 
 
@@ -320,9 +319,11 @@ def test_rimes_two_sources_of_a_causal_window_read_each_querys_own_key():
 @pytest.mark.parametrize("exchange", [pytest.param("all-to-all", marks=pytest.mark.mesh(devices=2)),
                                       pytest.param("gather", marks=pytest.mark.mesh(devices=8))])
 def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
-    """A call over two sources on a mesh splitting its sequence (either exchange): each shard's kernel
-    holds every key in its order, so it still reads each source on a launch of its own, as many keys as the
-    source holds, and computes and differentiates as the call on one device does."""
+    """A packed call over two sources on a mesh splitting its sequence (either exchange): each shard's
+    kernel holds every key in its order and its queries' own runs and documents (the gather's, whose
+    queries read nothing at a slot among the keys, `attention_parallel.visibility_refused`), so it still
+    reads each source on a launch of its own, as many keys as the source holds, and computes and
+    differentiates as the call on one device does."""
     from dew.training import MeshSpec
 
     axes, heads = ({"sequence": 2}, 4) if exchange == "all-to-all" else (
@@ -337,8 +338,7 @@ def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
             return traced(*arguments)
 
     def draw(seed):
-        # One document a row: the gather materializes another sequence's documents as a mask.
-        return _sourced(seed, rows=rows, heads=heads, packed=False)
+        return _sourced(seed, rows=rows, heads=heads)
 
     with jax.set_mesh(mesh):
         read = [aval.shape[1] for each in equations(jax.make_jaxpr(traced)(*draw(0)).jaxpr)
@@ -348,3 +348,75 @@ def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
     assert_as_exact(as_given(on_the_mesh), jax.jit(_pulled("rime", apart=True)), draw,
                     f"two sources apart through the {exchange}", seeds=FEWEST_SEEDS,
                     truth_fn=_pulled("reference", apart=False))
+
+
+def test_a_later_pass_reads_its_first_passs_keys_at_the_first_passs_angles():
+    """Passes rotated at places of their own (`AttentionMetadata.rotary_positions`, a call's each): a later
+    pass's key prologue rotates its first pass's keys at the angles that pass published (`PassKV.angles`)
+    and its own at its own, so it computes and differentiates as the dense oracle whose first half runs at
+    the first pass's places and second at the later's."""
+    layer = _layer(2)
+    variables = layer.init(jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
+    places = _places(SEGMENTS)
+    tokens = coordinates(segments=jnp.asarray(SEGMENTS), positions=jnp.asarray(places))
+
+    def passes(variables, first, later):
+        store = {}
+        for x, shift in ((first, 0), (later, 7)):
+            call = MixerCall(metadata=AttentionMetadata(coordinates=tokens,
+                                                        rotary_positions=jnp.asarray(places + shift)),
+                             kv_store=store)
+            out = layer.apply(variables, x, call)
+        return out
+
+    plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None))
+    causal, near = _visible(None), _visible(2)
+    mask = np.concatenate([np.concatenate([causal, np.zeros_like(causal)], axis=-1),
+                           np.concatenate([causal, near], axis=-1)], axis=1)
+    joined_places = np.concatenate([places] * 2, axis=1)
+    metadata = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(joined_places)),
+                                 rotary_positions=jnp.asarray(np.concatenate([places, places + 7], axis=1)),
+                                 pairwise_mask=jnp.asarray(mask))
+
+    def oracle(variables, first, later):
+        both = jnp.concatenate([first, later], axis=1)
+        return plain.apply(variables, both, MixerCall(metadata=metadata))[:, LENGTH:]
+
+    assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(oracle)), _drawn(variables),
+                    "a later pass at angles apart from its first's", seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize(("axes", "heads"), [((("sequence", 2),), 4),
+                                             ((("fsdp", 2), ("tensor", 2), ("sequence", 2)), 6)],
+                         ids=["all-to-all", "gather"])
+def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_exchange(axes, heads):
+    """A packed, gated call over two sources compiled for an sm103 mesh splitting its sequence (either
+    exchange): each shard runs a Rime launch for each source, as many keys as the source holds, each gating
+    its own output in the launch (`attention_rime.attend_apart`), and no other attention."""
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.kernels.hooks import Hook, Kind, Side
+    from dew.nn.mixers.attention import _gate_of
+
+    rows = dict(axes).get("fsdp", 1)
+    query, key, value, runs, documents, _ = _sourced(0, rows=rows, heads=heads)
+    gate = jnp.ones(query.shape[:-1] + (32,))
+
+    def call(query, key, value, runs, documents, gate):
+        return attention.scaled_dot_product_attention(
+            query, key, value, key_runs=runs, segment_ids=documents, implementation="rime",
+            key_sources=LENGTH, output_hook=Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),)))
+
+    def abstract(leaf):
+        return jax.ShapeDtypeStruct(leaf.shape, jnp.bfloat16 if leaf.dtype == jnp.float32 else leaf.dtype)
+
+    arguments = tuple(jax.tree.map(abstract, each) for each in (query, key, value, runs, documents, gate))
+    kept: list = []
+    lowered = lowered_for(call, arguments, "sm103", Expected(axes, (None,) * 6, frozenset()), kept=kept)
+    launches = [each for each in equations(kept[0].jaxpr.jaxpr)
+                if each.primitive.name == "composite" and each.params["name"] == "rime.attention"]
+    reads = {aval.shape[1] for each in launches if isinstance(aval := each.invars[1].aval, ShapedArray)}
+    gates = {dict((name, leaves[0]) for name, leaves, _ in each.params["attributes"]).get("gate")
+             for each in launches}
+    assert launches and reads == {LENGTH} and gates == {"sigmoid"}, (reads, gates)
+    lowered.compile()

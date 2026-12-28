@@ -1,10 +1,11 @@
 """A looped block's later passes reading their first pass's keys beside their own (the Loop-Pass
-Transformer's, arXiv 2610.02383): what a first pass publishes (`PassKV`, `held`) and the two sources of
+Transformer's, arXiv 2610.02383): what a first pass publishes (`PassKV`, `passed`) and the two sources of
 keys a later pass's queries attend in one softmax (`sources`, `sourced`), each its own run of keys, laid
 one after the other."""
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -14,6 +15,7 @@ import jax.numpy as jnp
 from dew.nn.attention import AttentionImpl, chosen_attention
 from dew.nn.attention_masks import KeyBits, visibility_mask
 from dew.nn.documents import CrossDocuments, document_begins
+from dew.nn.kernels.hooks import Hook
 from dew.nn.mixer_base import PassKV
 from dew.nn.visibility import window_sides
 
@@ -21,17 +23,37 @@ if TYPE_CHECKING:
     from dew.nn.mixers.attention import _Masking
 
 
-def held(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places,
-         documents: jax.Array | None) -> PassKV | None:
-    """The first pass's keys published under `name` where this call is a later pass's; else None, this
-    first pass's call publishing its own: its keys and values as its kernel reads them (before a prologue
-    its launch applies), each key's place `[B, S]` and document."""
+def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, documents: jax.Array | None,
+           prologues: tuple[Hook, Hook] | None) -> tuple[PassKV | None, tuple[Hook, Hook] | None]:
+    """The first pass's keys published under `name` where this call is a later pass's, and the call's
+    `prologues` over both sources' keys (its key prologue at the first pass's angles, then at its own:
+    `PassKV.angles`); else None and the prologues, this first pass's call publishing its own: its keys and
+    values as its kernel reads them, its key prologue's angles where it leaves their rotation to its launch,
+    each key's place `[B, S]` and document."""
+    deferred = prologues is not None and prologues[1].fn is not None
     if name in kv_store:
-        return kv_store[name]
+        shared: PassKV = kv_store[name]
+        if prologues is None or not deferred:
+            return shared, prologues
+        if shared.angles is None:
+            raise ValueError("a loop's first pass rotated its keys, which a later pass leaves to its launch")
+        query_hook, key_hook = prologues
+        *weights, cos, sin = key_hook.sides
+        angles = (dataclasses.replace(side, value=_laid_after(early, side.value))
+                  for early, side in zip(shared.angles, (cos, sin), strict=True))
+        return shared, (query_hook, Hook(key_hook.fn, (*weights, *angles)))
     rows, length = key.shape[:2]
+    angles = (prologues[1].sides[-2].value, prologues[1].sides[-1].value) if prologues and deferred else None
     kv_store[name] = PassKV(key, value, jnp.broadcast_to(jnp.asarray(places, jnp.int32), (rows, length)),
-                            None if documents is None else jnp.asarray(documents))
-    return None
+                            None if documents is None else jnp.asarray(documents), angles)
+    return None, prologues
+
+
+def _laid_after(early: jax.Array, own: jax.Array) -> jax.Array:
+    """A key prologue's angle table `[B or 1, S, 1, P]` of the first pass's keys, then of this pass's,
+    their rows broadcast alike."""
+    rows = max(early.shape[0], own.shape[0])
+    return jnp.concatenate([jnp.broadcast_to(each, (rows, *each.shape[1:])) for each in (early, own)], axis=1)
 
 
 class Sources(NamedTuple):
