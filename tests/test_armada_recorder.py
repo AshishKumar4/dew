@@ -410,7 +410,9 @@ def test_a_process_ending_1_after_its_tests_passed_is_red(ci, tmp_path, monkeypa
     rows = {row["name"]: row for row in json.loads((tmp_path / "verdict.json").read_text())["rows"]}
     # Each file's one test reported and passed, and its row red for its process alone.
     assert {name: list(row["tests"]) for name, row in rows.items()} == {
-        "3.12:tests/test_a.py": ["tests/test_a.py::test_a"], "3.12:tests/test_b.py": ["tests/test_b.py::test_b"]}
+        "3.12:tests/test_a.py": ["tests/test_a.py::test_a"],
+        "3.12:tests/test_b.py": ["tests/test_b.py::test_b"],
+    }
     for row in rows.values():
         assert row["skipped"] == [] == row["failed"], row
         assert row["exitCode"] == 1 and row["kind"] == "whole" and "first_failure" not in row, row
