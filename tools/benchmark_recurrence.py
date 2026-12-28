@@ -504,11 +504,13 @@ def jax_arms(name: str, shape: Shape, warmup: int, repeats: int, only: str) -> l
 
 
 def _jax_peak() -> float | None:
-    """The process's peak device memory so far in MB (None where the backend keeps no statistics)."""
+    """The process's peak device memory so far in MB (None where the device states none)."""
     import jax
 
-    stats = jax.devices()[0].memory_stats()
-    return None if not stats or 'peak_bytes_in_use' not in stats else stats['peak_bytes_in_use'] / 2 ** 20
+    from dew._devices import device_peak
+
+    peak = device_peak(jax.devices()[0])
+    return None if peak is None else peak / 2 ** 20
 
 
 def _failure(error: BaseException) -> str:

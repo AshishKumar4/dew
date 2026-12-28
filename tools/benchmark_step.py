@@ -426,7 +426,7 @@ def measured_row(case: Case, config: BenchmarkConfig) -> Row:
     with tempfile.TemporaryDirectory(prefix="dew-step-") as directory:
         out = os.path.join(directory, "rows.json")
         try:
-            peaks, reserved = peak_memory.high_waters(
+            peaks, in_use, reserved = peak_memory.high_waters(
                 [os.path.abspath(__file__), "--cases", cases_to_json([case]),
                  "--dtype", config.dtype, "--attention", config.attention, "--warmup",
                  str(config.warmup), "--steps", str(config.steps),
@@ -436,13 +436,14 @@ def measured_row(case: Case, config: BenchmarkConfig) -> Row:
                  *(["--profile-dir", config.profile_dir, "--profile-steps", str(config.profile_steps)]
                    if config.profile_dir else []), "--peak-run"])
         except peak_memory.CompiledWhileMeasured as missed:
-            peaks, reserved, compiled = None, None, missed.compiled
+            peaks, in_use, reserved, compiled = None, None, None, missed.compiled
         (warm,), (row,) = (json.loads(Path(f"{out}.{stage}").read_text()) for stage in ("warm", "measure"))
     return {**row, "compile_seconds": warm["compile_seconds"],
             "compile_cached": warm["compile_cache_hits"] > 0, "compiled_while_measured": compiled,
             "peak_device_bytes": peak_memory.max_peak(peaks),
             "peak_bytes_by_device": peaks,
-            # What a client holds beside the arrays it hands out (Rime's workspace), in the same run.
+            # The peak's parts in the same run, each at its own moment (`local_parts`): never its total.
+            "peak_in_use_bytes": peak_memory.max_peak(in_use),
             "peak_reserved_bytes": peak_memory.max_peak(reserved)}
 
 
@@ -796,7 +797,7 @@ def run(config: BenchmarkConfig, apart: bool) -> list[Row]:
         with sink:
             row = (measured_row(case, config) if apart
                    else {**measure(case, config), "peak_device_bytes": None, "peak_bytes_by_device": None,
-                         "peak_reserved_bytes": None})
+                         "peak_in_use_bytes": None, "peak_reserved_bytes": None})
         rows.append(row)
         if not speaker:
             continue

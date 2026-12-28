@@ -1,6 +1,6 @@
-"""A program's measured peak device memory: each device's allocator high-water over the program's run.
+"""A program's measured peak device memory: the most each device's client held at once over the program's run.
 
-JAX resets no high-water (`memory_stats`' peak_bytes_in_use only grows over a process), and a compile's
+JAX resets no high-water (`memory_stats`' only grow over a process), and a compile's
 autotuning allocates through the same allocator, so a program measured in a process of its own that
 compiled nothing reads its own peak: its state, its inputs, its temporaries and native workspaces
 (cuBLAS, cuDNN, a kernel's scratch), and no compile. `measured` runs the program twice, each in a fresh
@@ -20,14 +20,15 @@ A device whose allocator keeps no high-water (JAX's CPU devices, as this JAX bui
 which a caller may know before it runs a process (`keeps_high_water`).
 """
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
-from typing import NamedTuple
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 MEASURED = """
 import atexit, importlib.util, json, os, runpy, sys
@@ -50,7 +51,7 @@ def report():
         loaded = compilation_cache_counts().get("train/cache_hits", 0)
         with open(out, "w") as written:
             json.dump({"compiled": needed.count - int(loaded), "peaks": peak_memory.local_peaks(),
-                       "reserved": peak_memory.local_reserved()}, written)
+                       **peak_memory.local_parts()}, written)
 
 
 atexit.register(report)
@@ -72,27 +73,33 @@ class CompiledWhileMeasured(RuntimeError):
         self.compiled = compiled
 
 
-def local_peaks() -> list[int | None]:
-    """Each local device's allocator high-water (`peak_bytes_in_use`), or None where a device reports none."""
-    return _high_waters("peak_bytes_in_use")
-
-
-def local_reserved() -> list[int | None]:
-    """Each local device's high-water of what its client holds beside the arrays it hands out
-    (`peak_bytes_reserved`: Rime's PJRT plugin's workspace beside its pool, which `peak_bytes_in_use`
-    leaves out), or None where a device reports none. Beside `local_peaks`', the two summed bound the
-    device's simultaneous peak from above."""
-    return _high_waters("peak_bytes_reserved")
-
-
-def _high_waters(stat: str) -> list[int | None]:
-    """Each local device's `stat` among its memory statistics as Dew reads them (`dew._devices.device_memory`:
-    a figure its backend leaves unstated, which JAX gives as -1, is none), None where it states none."""
+def _figures() -> list[Mapping[str, int]]:
+    """Each local device's memory figures as the measured tree's Dew reads them (`dew._devices.device_memory`: one its
+    backend leaves unstated, which JAX gives as -1, is none of them)."""
     import jax
 
     from dew._devices import device_memory
 
-    return [device_memory(device).get(stat) for device in jax.local_devices()]
+    return [device_memory(device) for device in jax.local_devices()]
+
+
+def local_peaks() -> list[int | None]:
+    """The most memory each local device's client held at once, None where it does not say, by the rule of this file's own
+    tree (`dew/_peaks.py`, read by its path): a gate's base, whose Dew judged otherwise or not at all, is judged alike."""
+    spec = importlib.util.spec_from_file_location("dew_peaks", Path(__file__).resolve().parents[1] / "src/dew/_peaks.py")
+    assert spec is not None and spec.loader is not None
+    peaks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(peaks)
+    return [peaks.whole_peak(said) for said in _figures()]
+
+
+def local_parts() -> dict[str, list[int | None]]:
+    """Each local device's high-waters of a peak's parts, None where it states none: of what its pool hands out
+    (`peak_bytes_in_use`), and of what its client holds beside (`peak_bytes_reserved`: Rime's plugin's workspace). Of
+    different moments, so their sum is no peak."""
+    said = _figures()
+    return {"in_use": [each.get("peak_bytes_in_use") for each in said],
+            "reserved": [each.get("peak_bytes_reserved") for each in said]}
 
 
 def max_peak(peaks: Sequence[int | None] | None) -> int | None:
@@ -125,16 +132,17 @@ call's own, removed after it, where unset."""
 
 
 class HighWaters(NamedTuple):
-    """Each local device's high-waters over a measured run (`high_waters`): of the arrays its allocator
-    handed out (`local_peaks`), and of what its client holds beside them (`local_reserved`)."""
+    """Each local device's high-waters over a measured run (`high_waters`): the most it held at once (`local_peaks`),
+    and of its parts (`local_parts`), what its pool handed out and what its client held beside."""
 
+    peaks: list[int | None]
     in_use: list[int | None]
     reserved: list[int | None]
 
 
 def measured(argv: list[str]) -> list[int | None]:
-    """Each local device's allocator high-water over `python <argv>`'s run (`high_waters`' `in_use`)."""
-    return high_waters(argv).in_use
+    """The most each local device held at once over `python <argv>`'s run (`high_waters`' `peaks`)."""
+    return high_waters(argv).peaks
 
 
 def high_waters(argv: list[str]) -> HighWaters:
@@ -162,4 +170,4 @@ def high_waters(argv: list[str]) -> HighWaters:
     if report["compiled"]:
         raise CompiledWhileMeasured(f"{' '.join(argv)}: {report['compiled']} programs compiled in its "
                                     "measured run, which the cache did not give it", report["compiled"])
-    return HighWaters(report["peaks"], report["reserved"])
+    return HighWaters(report["peaks"], report["in_use"], report["reserved"])

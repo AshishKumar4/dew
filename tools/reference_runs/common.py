@@ -64,12 +64,16 @@ else:
 trace = loaded("dew_trace", SOURCE / "telemetry/trace.py")
 
 
-def device_memory(stats: Sequence[Mapping[str, int]]) -> dict[str, list[int | None]]:
-    """A run record's memory, of each local device's allocator `stats` (`Device.memory_stats`): its peak and
-    its limit, None where the device states none, never a 0 it did not measure (row 4597: a CPU states no
-    peak)."""
-    return {"peak_allocated_bytes": [found.get("peak_bytes_in_use") for found in stats],
-            "bytes_limit": [found.get("bytes_limit") for found in stats]}
+def device_memory() -> dict[str, list[int | None]]:
+    """A JAX run record's memory, of each local device: the most it held at once and its allocator's limit, None
+    where the device states none, never a 0 it did not measure (row 4597: a CPU states no peak)."""
+    import jax
+
+    from dew import _devices
+
+    devices = jax.local_devices()
+    return {"peak_allocated_bytes": [_devices.device_peak(device) for device in devices],
+            "bytes_limit": [_devices.device_memory(device).get("bytes_limit") for device in devices]}
 
 
 def stated_peak_gib(peaks: Sequence[int | None]) -> float | None:
@@ -262,6 +266,7 @@ class TracedWindow:
     def before(self, step: int, pending) -> None:
         import jax
 
+        from dew._devices import device_peak
         from dew.telemetry.profile import Profiler
 
         if step not in (self.warmup, self.profile_from):
@@ -273,8 +278,7 @@ class TracedWindow:
         if step == self.profile_from and self.profiled:
             self.end = now
             self.whole_peak_allocated = max(
-                (stats["peak_bytes_in_use"] for device in jax.local_devices()
-                 if (stats := device.memory_stats()) and "peak_bytes_in_use" in stats), default=None)
+                (peak for device in jax.local_devices() if (peak := device_peak(device)) is not None), default=None)
             self.capture = Profiler(self.trace_dir, reports=False).start()
 
     def close(self, pending) -> float:

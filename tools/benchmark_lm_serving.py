@@ -497,7 +497,7 @@ def main():
     parser.add_argument("--text-only", action="store_true",
                         help="Dew: load only the text backbone when benchmarking a multimodal checkpoint")
     parser.add_argument("--in-process-peak", action="store_true",
-                        help="Dew: read device peak_bytes_in_use in-process instead of spawning a separate "
+                        help="Dew: read each device's peak in-process instead of spawning a separate "
                              "peak subprocess per --slots entry")
     args = parser.parse_args()
     args.slots = [int(value) for value in args.slots.split(",")]
