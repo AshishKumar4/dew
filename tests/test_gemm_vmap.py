@@ -119,19 +119,15 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
 
         bwd_fn = jax.value_and_grad(loss_native, argnums=(0, 1, 2))
         val_sds, grad_sds = jax.eval_shape(bwd_fn, bs, xs, w_sds, cs)
-        assert val_sds.shape == (), val_sds
-        bwd_shapes = tuple(a.shape for a in grad_sds)
-        assert bwd_shapes == (bs.shape, xs.shape, w_sds.shape), bwd_shapes
+        assert val_sds.shape == () and tuple(a.shape for a in grad_sds) == (bs.shape, xs.shape, w_sds.shape)
         low_bwd = jax.jit(bwd_fn).lower(bs, xs, w_sds, cs)
         bwd_launches = reached_operations(low_bwd, rime_launch)
         bwd_hooks = reached_operations(low_bwd, hook_attrs)
         if mapped_w:
-            assert {"rime.grouped_gmm", "rime.batched_gemm", "rime.grouped_tgmm"} <= set(bwd_launches), (
-                mapped_w, mapped_bias, bwd_launches,
-            )
+            want = {"rime.grouped_gmm", "rime.batched_gemm", "rime.grouped_tgmm"}
+            assert want <= set(bwd_launches), (mapped_w, mapped_bias, bwd_launches)
         else:
-            assert bwd_launches.count("rime.gemm") >= 2, (mapped_w, mapped_bias, bwd_launches)
-            assert "rime.grouped_tgmm" in bwd_launches, (mapped_w, mapped_bias, bwd_launches)
+            assert bwd_launches.count("rime.gemm") >= 2 and "rime.grouped_tgmm" in bwd_launches, bwd_launches
         assert any("hook" in attrs for attrs in bwd_hooks), (mapped_w, mapped_bias, bwd_hooks)
         (bwd_mod,) = hlo.compiled_modules(low_bwd.compile())
         bwd_rime = sum(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(bwd_mod))
@@ -143,19 +139,9 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
                 check_xla_case(w, bias, mapped_w=mapped_w, mapped_bias=mapped_bias)
 
     gpu = generation.compile_only_gpus("sm103")[0]
-    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"),
-          jax.default_device(gpu)):
-        xs = jax.ShapeDtypeStruct(x.shape, x.dtype)
-        ws = jax.ShapeDtypeStruct(w_shared.shape, w_shared.dtype)
-        wm = jax.ShapeDtypeStruct(w_mapped.shape, w_mapped.dtype)
-        cs = jax.ShapeDtypeStruct(cot.shape, cot.dtype)
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), jax.default_device(gpu):
+        xs, ws, wm, cs = (jax.ShapeDtypeStruct(a.shape, a.dtype) for a in (x, w_shared, w_mapped, cot))
         for mapped_bias, b_arr in ((False, b_shared), (True, b_mapped)):
             bs = jax.ShapeDtypeStruct(b_arr.shape, b_arr.dtype)
-            for mapped_w, w_sds, want_op in (
-                (False, ws, "rime.gemm"),
-                (True, wm, "rime.grouped_gmm"),
-            ):
-                check_native_case(
-                    xs, w_sds, bs, cs,
-                    mapped_w=mapped_w, mapped_bias=mapped_bias, want_op=want_op,
-                )
+            for mapped_w, w_sds, want_op in ((False, ws, "rime.gemm"), (True, wm, "rime.grouped_gmm")):
+                check_native_case(xs, w_sds, bs, cs, mapped_w=mapped_w, mapped_bias=mapped_bias, want_op=want_op)
