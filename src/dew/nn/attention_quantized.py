@@ -12,7 +12,7 @@ from dew._cache import unintercepted
 from dew._rime import composites
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
-from dew.nn.precision import float32_einsum, products_quantized
+from dew.nn.precision import float32_einsum
 from dew.quantization import qwix_rule
 
 from .attention_masks import KeySpans, dense
@@ -20,10 +20,12 @@ from .attention_rime import rime_spans
 
 
 def owner():
-    """Active Qwix `dot_general` rule at the calling module, or None: Qwix's rule read through its fact
-    (`dew.quantization.qwix_rule`), the quantized trace through the context a trace keys on
-    (`dew._cache.QUANTIZED_TRACE`)."""
-    return qwix_rule() if products_quantized() else None
+    """Active Qwix `dot_general` rule at the calling module, or None: within a quantized model's method (the
+    context a trace keys on, `dew._cache.QUANTIZED_TRACE`), Qwix's rule read through its fact, a module it
+    leaves alone's None among its answers (`dew.quantization.qwix_rule`)."""
+    from dew._cache import QUANTIZED_TRACE
+
+    return None if QUANTIZED_TRACE.value is None else qwix_rule()
 
 
 def quantizing():

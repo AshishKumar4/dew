@@ -789,14 +789,11 @@ def products_quantized() -> bool:
     quantized model's method (`dew._cache.QUANTIZED_TRACE`, which jit's cache keys on), a Qwix rule matching
     `dot_general` at that module (`qwix.pallas.get_current_rule`, Qwix's query for code that runs its own
     products). A module its rules leave alone forms the plain model's products, summed as the plain model
-    sums them."""
+    sums them. The rule read through its fact (`dew.quantization.qwix_rule`), unmatched as matched."""
     from dew._cache import QUANTIZED_TRACE
+    from dew.quantization import qwix_rule
 
-    if QUANTIZED_TRACE.value is None:
-        return False
-    from qwix import pallas as qwix_pallas
-
-    return qwix_pallas.get_current_rule("dot_general") is not None
+    return QUANTIZED_TRACE.value is not None and qwix_rule() is not None
 
 
 _OWN_DERIVATIVES = (core.primitives.custom_vjp_call_p, core.primitives.custom_jvp_call_p)
@@ -1158,10 +1155,9 @@ def _quantized(function: Callable) -> bool:
     kept-in-float parts compute as the unquantized model's."""
     if (jax.lax.dot_general.__code__, jnp.einsum.__code__) == _JAX_CODE:
         return False
-    from qwix import pallas as qwix_pallas
+    from dew.quantization import qwix_rule
 
-    return any(qwix_pallas.get_current_rule(op) is not None
-               for op in _REACHED.get(function, ("dot_general",)))
+    return any(qwix_rule(op) is not None for op in _REACHED.get(function, ("dot_general",)))
 
 
 def _contraction(product: Callable, preferred_element_type) -> tuple | None:

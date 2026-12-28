@@ -257,6 +257,39 @@ def test_a_quantized_attention_step_is_taken_again_with_no_trace():
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other), strict=True)
 
 
+def test_a_quantized_attention_selected_beside_a_plain_sibling_is_its_own():
+    """Two same-shape attention siblings, one a quantized model's patterns select (`Quantization(patterns=)`)
+    and one they leave plain, traced in that order: the plain one's held trace, which read the rule its module
+    answers, None, through the rule's fact (`dew.quantization.qwix_rule`), is never the selected one's, which
+    computes as a sibling of a wholly quantized model does."""
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    class Attend(nn.Module):
+        @nn.compact
+        def __call__(self, query, key, value):
+            return attention.scaled_dot_product_attention(query, key, value, implementation="rime",
+                                                          causal=True)
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, query, key, value):
+            return Attend(name="plain")(query, key, value), Attend(name="chosen")(query, key, value)
+
+    operands = tuple(jax.random.normal(jax.random.key(seed), (1, 16, 2, 16), jnp.bfloat16)
+                     for seed in range(3))
+
+    def outputs(patterns):
+        model = Quantization(dtype="int8", patterns=patterns).apply(Model())
+        variables = model.init(jax.random.key(0), *operands)
+        return [np.asarray(out) for out in jax.jit(lambda *xs: model.apply(variables, *xs))(*operands)]
+
+    plain, chosen = outputs(("chosen",))
+    _, whole = outputs((".*",))
+    np.testing.assert_array_equal(chosen, whole, strict=True)
+    assert not np.array_equal(plain, chosen)
+
+
 def _gated_attention(implementation, cos, sin, **options):
     from dew.nn.kernels.hooks import Hook, Kind, Side
     from dew.nn.mixers.attention import _gate_of
