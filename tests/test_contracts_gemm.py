@@ -248,11 +248,6 @@ def masked_grouped_product(rows, matrices):
     return jnp.einsum("rg,rk,gkn->rn", jax.nn.one_hot(groups, 3, dtype=rows.dtype), rows, matrices)
 
 
-def rms_producer(lhs, scale):
-    """An RMS norm as a GEMM's producer writes it: the operand over its root mean square, times its scale."""
-    return lhs * jax.lax.rsqrt(jnp.mean(jnp.square(lhs), axis=-1, keepdims=True) + 1e-6) * scale
-
-
 FLOAT32_LARGEST = float(np.finfo(np.float32).max)
 EXTREME_COTANGENTS = {"balanced": ([0.0, 0.0], [2.0**127, -(2.0**127)]),
                       "three experts": ([0.0, 0.0, -16.0], [FLOAT32_LARGEST, FLOAT32_LARGEST, 3 * 2.0**126]),
@@ -992,27 +987,6 @@ def test_a_portable_grouped_projections_lone_direction_keeps_its_bf16_rounding()
     np.testing.assert_array_equal(np.asarray(found)[:, 0], np.ones(4, np.float32))
 
 
-@pytest.mark.parametrize("stated", ["meaning", "tiled"])
-def test_a_gemm_prologue_holds_every_order(stated):
-    """`gemm._prologued`: its derivatives its meaning's, the producer bound as the fused GEMM hands it
-    (`fused_gemm._whole_value`, `derivatives.bind`), on tiles as a custom-derivative producer runs it."""
-    from dew.nn.kernels import fused_gemm
-    from dew.nn.kernels.gemm import _prologued
-
-    tiles = fused_gemm.ProducerTiles((jax.ShapeDtypeStruct((6, 16), jnp.float32),
-                                      jax.ShapeDtypeStruct((16,), jnp.float32)), (("depth",),))
-    prologued = _prologued(rms_producer, rms_producer, tiles if stated == "tiled" else None)
-
-    def inputs(seed: int, scale: float) -> tuple:
-        # Each stream salted apart (`normal_draw`'s salt): one seed's cotangent is no other's input.
-        (cotangent,) = normal_draw([396, seed], (6, 16))
-        return (normal_draw([394, seed], (6, 16), (16,), scale=scale),
-                normal_draw([395, seed], (6, 16), (16,), scale=scale), cotangent)
-
-    assert_drawn_contract(prologued, inputs, 1.0, f"a GEMM prologue  by its {stated}",
-                          truth_fn=rms_producer, plain_fn=rms_producer, taking=BOUND_ORDERS)
-
-
 def _paired_draws(salt: int):
     """`assert_drawn_contract`'s inputs of a gate's and an up's `(6, 16)` rows: their draws, their tangents
     and a cotangent, each stream salted apart from `salt` on."""
@@ -1040,34 +1014,6 @@ def test_a_packed_products_formed_rows_hold_every_order():
 
     assert_drawn_contract(formed, _paired_draws(16680), 1.0, "a packed product's formed rows",
                           truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
-
-
-def test_a_fused_gemm_epilogue_holds_every_order():
-    """`fused_gemm._declared`: its consumer's arithmetic, each call read through to its body as the fuser
-    tiles it, its derivative the consumer's as written; the consumer a SwiGLU (`activations.gated_hook`)."""
-    from dew.nn import activations
-    from dew.nn.kernels import fused_gemm
-
-    hook = activations.gated_hook("swiglu")
-
-    def consumer(values, acc):
-        return hook(acc, values[0])
-
-    shape = jax.ShapeDtypeStruct((6, 16), jnp.float32)
-    treedef = jax.tree.structure((shape,))
-    rewritten = fused_gemm._rewritten_consumer(consumer, (shape,), shape)
-
-    def tiled(acc, *tiles):
-        return rewritten.inlined(jax.tree.unflatten(treedef, list(tiles)), acc)
-
-    epilogue = fused_gemm._declared(tiled, rewritten.written, treedef, jax.tree.structure(shape), shape,
-                                    (shape,), ((0, 1),))
-
-    def plain(gate, up):
-        return jax.nn.silu(gate) * up
-
-    assert_drawn_contract(epilogue, _paired_draws(397), 1.0, "a fused GEMM epilogue", truth_fn=plain,
-                          plain_fn=plain, taking=BOUND_ORDERS)
 
 
 def test_a_stored_expert_primal_holds_every_order():

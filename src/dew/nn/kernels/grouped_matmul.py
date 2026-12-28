@@ -32,7 +32,7 @@ from .grouped_rows import gather_rows, group_offsets
 
 
 def stage_choice(choice: generation.Choice) -> str | None:
-    """An explicit portable product takes its producer and consumer with it."""
+    """An explicit portable product takes its consumer with it."""
     if selection.forced(generation.Choice.GROUPED_MATMUL) == 'xla':
         return 'xla'
     return selection.forced(choice)
@@ -603,11 +603,8 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
     gradient or a forward from `gmm_call`'s, dense or grouped; and whether a GPU kernel runs on its target
     (`placed`: a CUDA GPU's from compute capability 8.0, never a CPU's, which interprets a GPU's only as the
     GPU it states, `generation.assumed`)."""
-    needed = required(stages)
     gradient = launches is _TGMMS
     if gradient:
-        if generation.Choice.GEMM_EPILOGUE in needed:
-            options = dict(options, hooks=dataclasses.replace(options['hooks'], store_required=True))
         made = Made.EXACT_KERNEL_GRADIENT if options['exact_sums'] else Made.KERNEL_GRADIENT
     else:
         made = Made.INPUT_GRADIENT if options['trans_rhs'] else Made.FORWARD
@@ -630,7 +627,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
     kind = Kind(bool(options['dense']), made, fp8=fp8, gathered=gathered, scattered=scattered,
                 promoted=options['exact_sums'] is True)
     return GroupedCase(placed, whole, product, target, kind, (rows, depth, width), paired=paired or beside,
-                       groups=arguments[2].shape[0], stated=(arguments, options), required=needed,
+                       groups=arguments[2].shape[0], stated=(arguments, options), required=required(stages),
                        derived=derived or gradient)
 
 

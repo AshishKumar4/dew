@@ -1220,7 +1220,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
 
     xla_other = {
         "layer_scan": "scanned", "attention": "xla", "rms_norm": "xla", "grouped_matmul": "xla",
-        "gemm_epilogue": "xla", "gemm_prologue": "xla", "gated_mlp": "apart", "gate_up": "apart",
+        "gemm_epilogue": "xla", "gated_mlp": "apart", "gate_up": "apart",
         "qkv": "apart",
     }
 
@@ -1836,7 +1836,7 @@ def _assert_vmapped_hooks_and_forms(rng):
 
     sq_ep = ColumnLocal(StatedEpilogue(
         lambda g, u: ((jax.nn.silu(g) * u).astype(jnp.bfloat16), jnp.square(jax.nn.silu(g) * u)),
-        (), out_forms=(None, fused_gemm.SUMMED)), rows_local=True)
+        out_forms=(None, fused_gemm.SUMMED)), rows_local=True)
     p_x = jnp.asarray(rng.standard_normal((4, 64, 64)) / 4, jnp.bfloat16)
     p_w1 = jnp.asarray(rng.standard_normal((64, 128)) / 4, jnp.bfloat16)
     p_w2 = jnp.asarray(rng.standard_normal((64, 128)) / 4, jnp.bfloat16)
@@ -1892,7 +1892,7 @@ def _assert_exact_tgmm_and_group_tiles(rng):
 
         tup_ep = ColumnLocal(StatedEpilogue(
             lambda acc: (acc.astype(jnp.bfloat16), jnp.square(acc)),
-            (), out_forms=(None, tuple(fused_gemm.SUMMED))), rows_local=True)
+            out_forms=(None, tuple(fused_gemm.SUMMED))), rows_local=True)
 
         def _tup_loss(a, m):
             y, s = gemm.gemm(a, m, epilogue=Hook(tup_ep, ()), out_dtype=jnp.bfloat16,
@@ -2090,7 +2090,7 @@ def test_explicit_row_sharded_summed_paired_and_mapped_sides():
     w_s = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16, sharding=rep_s)
     sq_ep = ColumnLocal(StatedEpilogue(
         lambda acc: (acc.astype(jnp.bfloat16), jnp.square(acc)),
-        (), out_forms=(None, fused_gemm.SUMMED)), rows_local=True)
+        out_forms=(None, fused_gemm.SUMMED)), rows_local=True)
 
     with generation.assumed("sm103"), jax.set_mesh(mesh):
         with generation.chosen(grouped_matmul="rime"):

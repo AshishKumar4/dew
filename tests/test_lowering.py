@@ -252,37 +252,40 @@ def test_every_kernel_launch_takes_its_own_devices_rows_on_a_two_device_mesh(gen
 
 
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
-def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
-    """Row 1705: a grouped product's consumers fused into its epilogue (`fuser.fuse` over
-    `fused_gemm.product` in fp32: a SiLU of the scaled product plus a residual, cast to bf16), lowered for the
-    GPU, write only their bf16 result: the one launch's result is the consumers' bf16 `[rows, N]` output, no
-    operation the program runs reads or writes an fp32 `[rows, N]` value (the product's accumulator or
-    anything the consumers compute from it), and compiled for the GPU its temporaries hold less than one
-    such value, so none is ever stored to global memory."""
+def test_an_epilogues_intermediates_never_reach_global_memory(generation):
+    """Row 1705: a grouped product's consumers in its epilogue (`gemm.gemm`'s: a SiLU of the scaled fp32
+    product plus a residual side, cast to bf16), lowered for the GPU, write only their bf16 result: the one
+    launch's result is the consumers' bf16 `[rows, N]` output, no operation the program runs reads or writes
+    an fp32 `[rows, N]` value (the product's accumulator or anything the consumers compute from it), and
+    compiled for the GPU its temporaries hold less than one such value, so none is ever stored to global
+    memory."""
     import kernel_compile
-    from jax.experimental.pallas import fuser
     from jax.sharding import AbstractMesh, AxisType
 
-    from dew.nn.kernels import fused_gemm
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.hooks import Hook, Side
     from dew.nn.kernels.lowered import kernel_calls
 
     rows, depth, width = 384, 128, 256
 
+    def consumers(acc, residual):
+        return (jax.nn.silu(acc * 2) + residual.astype(jnp.float32)).astype(jnp.bfloat16)
+
     def fused(x, w, sizes, residual):
-        product = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32)
-        return (jax.nn.silu(product * 2) + residual.astype(jnp.float32)).astype(jnp.bfloat16)
+        return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16,
+                         epilogue=Hook(consumers, (Side(residual, ("rows", "columns")),)))
 
     args = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
             jax.ShapeDtypeStruct((2, depth, width), jnp.bfloat16), jax.ShapeDtypeStruct((2,), jnp.int32),
             jax.ShapeDtypeStruct((rows, width), jnp.bfloat16))
     mesh = gpu_mesh(AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,)), generation)
     with assumed(generation), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(fuser.fuse(fused)).trace(*args).lower(lowering_platforms=("cuda",))
+        lowered = jax.jit(fused).trace(*args).lower(lowering_platforms=("cuda",))
     (launch,) = kernel_calls(lowered)
     assert launch.signature[1] == (((rows, width), "bf16"),), launch
     wide = ((rows, width), "f32")
     assert not any(wide in operands + results for _, _, operands, results in _operations(lowered))
-    memory = kernel_compile.lowered_for(fuser.fuse(fused), args, generation).compile().memory_analysis()
+    memory = kernel_compile.lowered_for(fused, args, generation).compile().memory_analysis()
     assert memory is not None and memory.temp_size_in_bytes < rows * width * 4, memory
 
 

@@ -192,22 +192,16 @@ class QuantizedRows:
     (`hooks.column_local`) where `activation` is none or declared so: its blocks whole at every read-out a
     launch takes (`pricing.read_out_columns`: tcgen05's 32 or 64 columns, a register accumulator's whole or
     64). `scale_axes`: the axes of the trailing fp32 vectors that scale the sums first
-    (`gemm.nvfp4_block_finished`'s tensor scales). `held`, where given, makes the activation's outputs the
-    call's own (a fused region's consumer ending in a stated quantize, `fused_gemm.Quantizing`): its first
-    `held` returned as they are, its next the rows quantized in their place, any after it as they are, and
-    no rounded product among them."""
+    (`gemm.nvfp4_block_finished`'s tensor scales)."""
 
     activation: Callable | None = None
     out_dtype: Any = jnp.bfloat16
     recipe: str = "blockwise_fp8"
     scale_axes: tuple[int, ...] = ()
-    held: int | None = None
 
     def __post_init__(self):
         if jnp.dtype(self.out_dtype).itemsize > 4:
             raise ValueError(f"a quantizing epilogue reads fp32 at most, not {jnp.dtype(self.out_dtype)}")
-        if self.held is not None and self.activation is None:
-            raise ValueError("a quantizing epilogue's held outputs are its activation's")
 
     @property
     def unit(self) -> int:
@@ -228,20 +222,11 @@ class QuantizedRows:
         if self.scale_axes:
             acc, sides = _scaled_sides(acc, read_sides(), self.scale_axes)
         rounded = acc.astype(self.out_dtype)
-        if self.held is None:
-            yield rounded
+        yield rounded
         if not self.scale_axes:
             sides = read_sides()
         held, scale = (sides[:-1], sides[-1:]) if self.tensor_scaled else (sides, ())
         codec = _ROWS_CODECS[self.recipe][0]
-        if self.held is not None and self.activation is not None:
-            with _rounding_as_traced():
-                outs = self.activation(*held, rounded)
-            outs = outs if isinstance(outs, tuple) else (outs,)
-            yield from outs[:self.held]
-            yield from codec(outs[self.held].astype(jnp.float32), *scale)
-            yield from outs[self.held + 1:]
-            return
         with _rounding_as_traced():
             hidden = rounded if self.activation is None else self.activation(*held, rounded)
         yield from codec(hidden.astype(self.out_dtype).astype(jnp.float32), *scale)
@@ -261,7 +246,7 @@ def rows_forms(recipe: str) -> tuple[Form | None, Form]:
     """How a launch stores a recipe's rows its codec quantizes (`_ROWS_CODECS`, `Hooks.out_forms`): its codes
     a tile, NVFP4's two a byte (`Form.packed`), then its block scales one a row each block of the codec's
     columns, transposed, as the next block-scaled product reads them. The one statement a recipe chain's
-    epilogue (`projections`) and a fused quantizing stage (`quantize_stage`) store by."""
+    epilogue (`projections`) stores by."""
     codes = Form(2, packed=True) if recipe == "nvfp4" else None
     return codes, Form(_ROWS_CODECS[recipe][1], transposed=True)
 
@@ -319,67 +304,6 @@ class Form(NamedTuple):
                         if getattr(self, name))
         first = f"divisor={self.divisor!r}, transposed={self.transposed!r}, packed={self.packed!r}"
         return f"Form({first}{later})"
-
-
-class QuantizeStage(NamedTuple):
-    """A product's quantizing epilogue stage (`quantize_stage`): its recipe ('mxfp8', 'nvfp4', a
-    `QuantizedRows`' own), its block, and its two stored outputs' forms in the stated quantize's order, the
-    codes then the scales (`Hooks.out_forms`: NVFP4's codes two a byte, the scales one a row a block stored
-    transposed, as a next block-scaled product reads them, transposed back to the quantize's layout after
-    the launch); NVFP4's supplied tensor scale, its third output, passes through, a side the stage reads."""
-
-    recipe: str
-    block: int
-    forms: tuple[Form | None, ...]
-
-    @property
-    def scaled(self) -> bool:
-        """Whether it reads a supplied tensor scale, a side one a row (`QuantizedRows.tensor_scaled`'s)."""
-        return self.recipe == "nvfp4"
-
-    def rows(self, consumer: Callable, held: int, out_dtype) -> QuantizedRows:
-        """The epilogue running `consumer(*sides, product)` (the product in `out_dtype`), its outputs the
-        call's others (`held` of them) then the values this stage quantizes, and the recipe's codec on those
-        values (`QuantizedRows`: bitwise the stated quantize's, its codes then block scales, each a byte
-        broadcast across its block, which the stage's `forms` store), at a supplied tensor scale, the last
-        side, where it reads one."""
-        return QuantizedRows(consumer, out_dtype, self.recipe, held=held)
-
-    def outputs(self, codes: jax.Array, scales: jax.Array, *scale: jax.Array) -> list[jax.Array]:
-        """The stated quantize's own outputs (`formats.MxFp8`'s or `NvFp4Block`'s leaves) from what a launch
-        stored in its `forms`: the codes' bytes as their float codes, two a byte unpacked, and the scales,
-        stored transposed, in the quantize's layout; NVFP4's supplied tensor scale its third."""
-        from dew.nn.kernels.formats import MxFp8, NvFp4Block
-
-        if self.recipe == "mxfp8":
-            stated = MxFp8(jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn),
-                           jax.lax.bitcast_convert_type(scales.T, jnp.float8_e8m0fnu))
-        else:
-            stated = NvFp4Block.packed(codes, jax.lax.bitcast_convert_type(scales.T, jnp.float8_e4m3fn),
-                                       *scale)
-        return jax.tree.leaves(stated)
-
-
-def quantize_stage(equation, shape: tuple[int, ...]) -> QuantizeStage | None:
-    """The quantizing epilogue stage a stated block-scaled quantize (`derivative_kinds.Quantized`:
-    `formats.MxFp8.quantized`, `formats.NvFp4Block.quantized`) is to a product of `shape` (`[rows, columns]`):
-    its values the product's shape, its blocks along the product's columns, no live-row bound (a codec reads
-    every row), its values unrounded and its scales in rows (a stage stores them so, not in the tiles a
-    `tiled` quantize writes), and NVFP4's tensor scale supplied (`QuantizedRows` reads it as a side; a scale
-    of the values' own reduces the whole tensor first). None for any other equation: a fused product asks
-    it of the equation after its epilogue (`fused_gemm`), the region ending there, its outputs the stage's."""
-    from dew.nn import derivative_kinds
-
-    kind = equation.params.get("kind") if equation.primitive is derivative_kinds.marked_call_p else None
-    if (not isinstance(kind, derivative_kinds.Quantized) or kind.transposed or kind.masked
-            or kind.rounded is not None or kind.tiled or kind.slices
-            or (kind.format == "nvfp4") != kind.scaled):
-        return None
-    values, *scales = (getattr(var.aval, "shape", None) for var in equation.invars)
-    if (values != tuple(shape) or len(shape) != 2 or kind.block != _ROWS_CODECS[kind.format][1]
-            or shape[1] % kind.block or scales != [()] * kind.scaled):
-        return None
-    return QuantizeStage(kind.format, kind.block, rows_forms(kind.format))
 
 
 def forms_of(out_forms: tuple | None, dtypes: tuple) -> tuple:

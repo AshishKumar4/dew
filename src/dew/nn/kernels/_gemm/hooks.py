@@ -8,10 +8,7 @@ from typing import Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax.ad_checkpoint import checkpoint_name
-
-from dew import _keys
 
 
 @dataclasses.dataclass(frozen=True)
@@ -50,9 +47,6 @@ class Hooks:
     by group its epilogue takes read at the tile's group, never spread over its rows (`axes.hook_axes`'
     `selected`, row 17738), a kernel gradient's binding's, never a caller's, so a call of no hooks keeps
     `NO_HOOKS`."""
-    store_required: bool = False
-    """The gradient launch must store the epilogue result itself. A split that only writes
-    partials and applies the hook after a separate reduction cannot implement this binding."""
     formation: tuple[int, int] | None = None
     """Parts needed by each original operand, before FP32 staging widens either of them."""
 
@@ -130,104 +124,20 @@ def launch_parts(prologue, rows, sides: tuple, axes_of: tuple) -> tuple:
 
 @dataclasses.dataclass(frozen=True)
 class StatedEpilogue:
-    """An epilogue `fn` stating the consumers it computes (`consumers`, `consumer_form`: read off the program
-    its owner holds at its own shapes, `fused_gemm`'s region), which a receipt keys a dense product's cell by
-    (`grouped_cells.Timed.epilogue`); a launch calls it as `fn`. A hook stating none matches no receipt.
-    `out_forms`, where given, how its several outputs store (`Formed`: a quantizing stage's codes and block
-    scales, `fused_gemm`'s)."""
+    """An epilogue `fn` stating how its several outputs store (`out_forms`, each a `Formed`: a summing
+    consumer's row sums, `fused_gemm.SUMMED`); a launch calls it as `fn`."""
     fn: Callable
-    consumers: tuple
     out_forms: tuple | None = None
 
     def __call__(self, *args):
         return self.fn(*args)
 
 
-@dataclasses.dataclass(frozen=True)
-class StatedPrologue:
-    """A prologue `fn` stating the program it applies to a loaded tile of rows (`form`, `prologue_form`: read
-    off the stage its owner staged, `fused_gemm`'s producer), which a receipt keys a formed product's cell
-    by (`grouped_cells.Timed.prologues`); a launch calls it as `fn`. A prologue stating none is no formed
-    cell."""
-    fn: Callable
-    form: tuple
-
-    def __call__(self, *args):
-        return self.fn(*args)
-
-
 def given_hook(hook: Callable | None) -> Callable | None:
-    """The hook a launch was given, as it takes it (a prepared hook's source, `tuning.Prepared`): what states
-    its program (`StatedPrologue`) or its consumers (`StatedEpilogue`), `fused_gemm`'s; a hook stating none (a
-    shift, an activation, a hand-written hook) is no formed cell (row 15864), and no hook is traced to read
-    it."""
+    """The hook a launch was given, as it takes it (a prepared hook's source, `tuning.Prepared`)."""
     from dew.nn.kernels.tuning import Prepared
 
     return hook.source if isinstance(hook, Prepared) else hook
-
-
-def consumer_form(jaxpr, sides: int) -> tuple:
-    """What a consumer program of `sides` side arrays then the product's accumulator computes (`jaxpr`, as
-    `fused_gemm` traces `consumer(values, acc)`): each equation's primitive, its operands (the accumulator,
-    a side by its place, dtype and which of the accumulator's extents it spans, a constant by its type, an
-    earlier equation's output by its place, a literal by its value's key), its parameters
-    (`_keys.parameters_key`) and its outputs' dtypes, in order, then the values it returns (`('outputs',
-    operands)`: a named residual, `checkpoint_name`'s fp32 product beside its rounding, is an output a launch
-    writes); equations that only lay one operand's entries out again
-    (`programs.rearranges`) passed through to it. `fused_gemm` states the program its calls run in
-    (`programs.flattened`), as the kernel's body runs it, and a receipt's declared epilogue's the same way
-    (`fused_gemm.stated_epilogue`)."""
-    *held, acc = jaxpr.invars
-    accumulated = tuple(acc.aval.shape)
-    named: dict[object, tuple] = {acc: ('acc',)}
-    for place, var in enumerate(held[:sides]):
-        shape = tuple(var.aval.shape)
-        named[var] = ('side', place, str(var.aval.dtype),
-                      tuple(extent in shape for extent in accumulated), len(shape))
-    return _program_form(jaxpr, named)
-
-
-def prologue_form(jaxpr, axes: tuple) -> tuple:
-    """What a prologue's stage computes from a loaded tile of rows (`jaxpr`: the rows, then a side array a
-    launch axis each of `axes` names, as `fused_gemm._split` stages a producer): `consumer_form`'s record,
-    the rows as `('rows',)` and each side by its place, dtype and the launch axes it follows. Shapes are no
-    part of it, so a call's form is its arithmetic's at any extents."""
-    base, *sides = jaxpr.invars
-    named: dict[object, tuple] = {base: ('rows',)}
-    for place, (var, side_axes) in enumerate(zip(sides, axes, strict=True)):
-        named[var] = ('side', place, str(var.aval.dtype), tuple(side_axes))
-    return _program_form(jaxpr, named)
-
-
-def _program_form(jaxpr, named: dict) -> tuple:
-    """`jaxpr`'s equations and outputs as `consumer_form` records them, its inputs named (`named`)."""
-    import jax.extend.core as jcore
-
-    from dew.nn import programs
-
-    form = []
-
-    def operand(var) -> tuple:
-        # A literal by its value's structural key (`_keys.parameter_key`: its dtype, shape and bits), not
-        # its display.
-        if isinstance(var, jcore.Literal):
-            return 'literal', _keys.parameter_key(np.asarray(var.val))
-        return named[var]
-
-    for var in jaxpr.constvars:
-        named[var] = ('constant', str(var.aval.dtype), tuple(var.aval.shape))
-    for eqn in jaxpr.eqns:
-        operands = tuple(map(operand, eqn.invars))
-        if programs.rearranges(eqn.primitive) and len(operands) == 1 and len(eqn.outvars) == 1:
-            named[eqn.outvars[0]] = operands[0]
-            continue
-        for at, out in enumerate(eqn.outvars):
-            named[out] = ('eqn', len(form), *((at,) if at else ()))
-        # Its parameters as a region keys an equation's (`_keys.parameters_key`): a recorded operation one
-        # parameter apart (an integer power's exponent, a reduction's axes) is another form.
-        form.append((eqn.primitive.name, operands, _keys.parameters_key(eqn.primitive, eqn.params)[1],
-                     *(str(out.aval.dtype) for out in eqn.outvars)))
-    return (*form, ('outputs', tuple(map(operand, jaxpr.outvars))))
 
 
 class LogicalTraced:
@@ -243,12 +153,12 @@ class LogicalTraced:
 
 def logical_tracer(hook: Callable) -> LogicalTraced | None:
     """Return `hook`'s `LogicalTraced` owner through Dew's typed hook wrappers (`tuning.Prepared`,
-    `StatedEpilogue`/`StatedPrologue`, `ColumnLocal`), never stripping arbitrary user callables."""
+    `StatedEpilogue`, `ColumnLocal`), never stripping arbitrary user callables."""
     cur: object = given_hook(hook)
     while True:
         if isinstance(cur, LogicalTraced):
             return cur
-        if isinstance(cur, (StatedEpilogue, StatedPrologue)):
+        if isinstance(cur, StatedEpilogue):
             cur = cur.fn
         elif isinstance(cur, ColumnLocal):
             cur = cur.hook

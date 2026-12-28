@@ -160,20 +160,13 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
 
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels import tuning
-    from dew.nn.kernels._gemm.hooks import (
-        ColumnLocal,
-        Formed,
-        Parted,
-        Residualized,
-        StatedEpilogue,
-        StatedPrologue,
-    )
+    from dew.nn.kernels._gemm.hooks import ColumnLocal, Formed, Parted, Residualized, StatedEpilogue
 
     if fn is None or isinstance(fn, Parted | Formed | Residualized | tuning.Prepared):
         return fn, arrays, axes_of
     if isinstance(fn, ColumnLocal):
         inner = fn.hook
-    elif isinstance(fn, StatedEpilogue | StatedPrologue):
+    elif isinstance(fn, StatedEpilogue):
         inner = fn.fn
     else:
         inner = fn
@@ -191,7 +184,7 @@ def lift_captured(fn: Callable | None, arrays: tuple, axes_of: tuple, hook: str,
         extra_axes.append(side_axes)
     if isinstance(fn, ColumnLocal):
         wrapped: Callable = dataclasses.replace(fn, hook=lifted.fn)
-    elif isinstance(fn, StatedEpilogue | StatedPrologue):
+    elif isinstance(fn, StatedEpilogue):
         wrapped = dataclasses.replace(fn, fn=lifted.fn)
     else:
         wrapped = lifted.fn

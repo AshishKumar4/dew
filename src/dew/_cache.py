@@ -962,10 +962,9 @@ KERNEL_TRIAL = _context(None, priced=False)
 @contextlib.contextmanager
 def trial() -> Iterator[None]:
     """A block whose traces are trials no program emits as traced (`dew.nn.kernels.report`'s
-    `certified`): a weighing of a region's forms (`fused_gemm.analysis`), a route asking whether a launch
-    keeps its tile; their launches certify nothing, a program tracing them for itself certifying each. Keyed
-    on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program never takes a trial's trace and its launches
-    uncertified; no price's or kernel's name's."""
+    `certified`): a route asking whether a launch keeps its tile; their launches certify nothing, a program
+    tracing them for itself certifying each. Keyed on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program
+    never takes a trial's trace and its launches uncertified; no price's or kernel's name's."""
     with KERNEL_TRIAL("trial"):
         yield
 

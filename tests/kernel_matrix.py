@@ -56,12 +56,6 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "hook": ("plain", "bias", "row-scale", "paired"),
         "dtype": ("bfloat16", "float16"),
     },
-    "fused_gemm": {
-        "generation": ("sm90", "sm80"),
-        "stage": ("epilogue", "prologue", "both"),
-        "consumer": ("bias-cast", "silu-residual"),
-        "dtype": ("bfloat16", "float16"),
-    },
     "blockwise_fp8": {
         "generation": ("sm90",),
         "columns": ("128", "1"),
@@ -200,10 +194,7 @@ cache's step or a paged pool's; 16 query heads over 8 key heads, or 8 over 8; no
 softcap; the operands' dtype; the head width. GEMM's: the GPU or TPU; the grouped matmul's kernel; a dense
 product or one over three groups (one of them empty); the matrix stored N-major (`[depth, width]`) or K-major
 (`transpose_rhs`, `[width, depth]`); no hook, a bias (a group's under a grouped call), a scale a row, or a
-paired gate and up product under SwiGLU; the operands' dtype. The fused GEMM's (the choices `gemm_epilogue`
-and `gemm_prologue`): the GPU; the stage a region fuses, its consumers into the epilogue, its producer (an RMS
-norm) into the prologue (its consumers after the product in XLA), or both; the consumers, a bias then a cast,
-or a SiLU of twice the product plus a residual; the operands' dtype. The joined projections' (the choices
+paired gate and up product under SwiGLU; the operands' dtype. The joined projections' (the choices
 `gate_up`, `delta_gates` and `qkv`): the GPU; a gated MLP's gate and up projections joined, a gated delta
 net's b and a, or an attention layer's query, key and value side by side; the MLP's activation, SwiGLU or
 GeGLU (`none` for the delta net and the attention layer, which have no gated product); projections with no
@@ -249,9 +240,6 @@ SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
         (5268, ("sm90", "dense", "mha-8", "plain", "float32", "64", "rime")),
         (5404, ("sm80", "dense", "gqa-16-8", "softcap", "float32", "128", "rime")),
     ),
-    "fused_gemm": (
-        (5416, ("sm90", "both", "silu-residual", "bfloat16")),
-    ),
     "low_rank": (
         (5407, ("sm80", "8", "bias", "float32")),
         (5418, ("sm90", "8", "none", "bfloat16")),
@@ -284,7 +272,6 @@ CELLS: dict[str, tuple[str, str]] = {
     "sparse_attention": ("sparse_attention_matrix", "a_sparse_attention_step_is_on_par"),
     "decode": ("decode_matrix", "a_decode_step_is_on_par"),
     "gemm": ("gemm_matrix", "a_gemm_training_step_is_on_par"),
-    "fused_gemm": ("fused_gemm_matrix", "a_fused_gemm_training_step_is_on_par"),
     "join": ("join_matrix", "a_joined_layers_training_step_is_on_par"),
     "gated_mlp": ("gated_mlp_matrix", "a_fused_mlps_training_step_is_on_par"),
     "low_rank": ("low_rank_matrix", "an_adapted_projections_training_step_is_on_par"),
@@ -344,7 +331,6 @@ FLOWS: dict[str, str] = {
     "decode": "tests/test_gpu_attention.py::test_the_decode_matrix_holds_on_this_gpu",
     "mixed_sources": "tests/test_gpu_attention.py::test_the_mixed_sources_matrix_holds_on_this_gpu",
     "gemm": "tests/test_gpu_gemm.py::test_the_gemm_matrix_holds_on_this_gpu",
-    "fused_gemm": "tests/test_gpu_gemm.py::test_the_fused_gemm_matrix_holds_on_this_gpu",
     "join": "tests/test_gpu_gemm.py::test_the_join_matrix_holds_on_this_gpu",
     "low_rank": "tests/test_gpu_gemm.py::test_the_low_rank_matrix_holds_on_this_gpu",
     "nvfp4": "tests/test_gpu_gemm.py::test_the_nvfp4_matrix_holds_on_this_gpu",
