@@ -725,7 +725,8 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                          else None)
         width, products = value.shape[-1] if keyed else None, products_precision(query.dtype, precision)
         rounded = (gate is None or launched_gate is not None) and value.dtype == query.dtype
-        if key_sources is not None and hooks is None and form is None and spans.bits is None:
+        if (key_sources is not None and hooks is None and form is None and spans.bits is None
+                and spans.lengths is None):
             out = _attended_apart(query, key, None if keyed else value, spans, key_sources, dropping, sinks,
                                   launched_gate, softcap=softcap, value_dim=width, precision=products,
                                   rounded=rounded)

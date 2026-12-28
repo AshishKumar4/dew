@@ -190,5 +190,15 @@ def test_a_decode_step_carried_from_another_caches_keys_reads_both_as_one():
                                                     sinks=sinks)
         return out, out
 
+    def truth(query, caches, sinks):
+        # Both caches' keys as one softmax beside the sinks, each key head read by its group of query heads.
+        keys, values = (jnp.repeat(jnp.concatenate([cache[side] for cache in caches], axis=1), 2, axis=2)
+                        for side in (0, 1))
+        logits = jnp.einsum("bthd,bshd->bhts", query, keys) * scale
+        sink = jnp.broadcast_to(sinks[None, :, None, None], (*logits.shape[:-1], 1))
+        weights = jax.nn.softmax(jnp.concatenate([logits, sink], axis=-1), axis=-1)[..., :-1]
+        out = jnp.einsum("bhts,bshd->bthd", weights, values)
+        return out, out
+
     assert_as_exact(jax.jit(apart), jax.jit(joined), draw, "a decode step carried across two caches",
-                    seeds=FEWEST_SEEDS)
+                    seeds=FEWEST_SEEDS, truth_fn=truth)

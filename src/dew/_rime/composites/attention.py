@@ -1201,7 +1201,9 @@ def initial_gradients(dout: jax.Array, delta: jax.Array, lse: jax.Array, lse_tai
         dsink = -delta * jnp.exp2((sink * jnp.float32(LOG2E) - lse) - tail)
         return (jnp.sum(dsink, axis=(0, 2)),) if sinks.ndim == 1 else (jnp.moveaxis(dsink, 1, 2),)
     assert carried is not None
-    weight = jnp.exp2((carried.m.astype(jnp.float32) * jnp.float32(LOG2E) - lse) - tail)  # [B, Hq, Sq]
+    # A row of no mass (no key, no carried total) holds no carried share, nor a derivative along it.
+    weight = jnp.where(jnp.isneginf(lse), 0.0, jnp.exp2(
+        (carried.m.astype(jnp.float32) * jnp.float32(LOG2E) - lse) - tail))  # [B, Hq, Sq]
     cotangent = jnp.moveaxis(dout.astype(jnp.float32), 1, 2)  # [B, Hq, Sq, Dv]
     dl0 = -delta * weight
     if carried.acc is None:
