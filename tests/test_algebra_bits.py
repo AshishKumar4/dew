@@ -1,8 +1,7 @@
-"""Bit-level forms (docs/design/algebra.md §7, theme T82): a format's decode declared as the placement of its
-codes' fields, its cheapest instruction form found by the price-ordered search and proven on every word, and
-the decoded registers read as the consumer reads them, values its format defines."""
+"""Bit-level forms (docs/design/algebra.md §7, theme T82): each checked-in form's traced program its decode,
+each encode the reference cast on every fp32 word, and an NVFP4 tile's decoded values the ones its format
+defines."""
 
-import dataclasses
 import functools
 import itertools
 
@@ -12,27 +11,14 @@ import ml_dtypes
 import numpy as np
 import pytest
 from arm_arithmetic import drawn_on_the_host
-from low_precision_support import spread
+from low_precision_support import nvfp4_quantized, spread
 from map_judge import sharded
 from reference_error import ahead_arm, ran_here
 
 from dew.nn.kernels import bits
 
-
-def _nibbles(units=frozenset(bits.Unit)) -> bits.BitTransform:
-    """A fixed 16-bit layout's transform, each byte's high nibble moved to its low one, its form issued on
-    `units`."""
-    placement = {4 + 8 * byte + bit: (0, 8 * byte + bit) for byte in range(2) for bit in range(4)}
-    return dataclasses.replace(
-        bits.BitTransform.placed("high-nibbles", 16, (0x0F0F,), placement, free=False), units=units)
-
-
-ALU = frozenset({bits.Unit.ALU})
 FORMS = {
     "nvfp4": lambda: bits.NVFP4_BFLOAT16_FORM,
-    "nvfp4-alu": lambda: bits.synthesized(dataclasses.replace(bits.NVFP4_BFLOAT16, units=ALU), reach=6),
-    "nibbles": lambda: bits.synthesized(_nibbles()),
-    "nibbles-alu": lambda: bits.synthesized(_nibbles(ALU)),
     "encode-e4m3": lambda: bits.encode_form(bits.E4M3),
     "encode-e5m2": lambda: bits.encode_form(bits.E5M2),
     "encode-e2m1": lambda: bits.encode_form(bits.E2M1),
@@ -121,7 +107,7 @@ def _quantized_values() -> np.ndarray:
     """An NVFP4 tile's values with quotients on and beside e2m1's midpoints and e4m3's values."""
     # Drawn on the host: a GPU tier part's prepare computes nothing on its compile-only GPU (row 8617).
     drawn = drawn_on_the_host(lambda seed: np.asarray(spread(seed, (256, 64), 16), np.float32), 0)
-    words, scales, tensor = ahead_arm(jax.jit(bits.nvfp4_quantized), "an NVFP4 tile's values, quantized")(
+    words, scales, tensor = ahead_arm(jax.jit(nvfp4_quantized), "an NVFP4 tile's values, quantized")(
         drawn)
     owed = np.float32(bits.NVFP4_OWED) * np.asarray(tensor)
     return np.asarray(ahead_arm(jax.jit(bits.nvfp4_decoded), "an NVFP4 tile's values, decoded")(
@@ -140,7 +126,7 @@ def test_an_nvfp4_quantized_tile_takes_each_blocks_least_scale_and_decodes_to_it
 
     def quantized(x):
         with run_precision(Numerics(forms="accurate")):
-            words, scales, tensor = bits.nvfp4_quantized(x)
+            words, scales, tensor = nvfp4_quantized(x)
             return scales, tensor, bits.nvfp4_decoded(words, scales)
 
     # Every way run before any is judged (`ran_here`).

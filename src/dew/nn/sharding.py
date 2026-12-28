@@ -429,7 +429,7 @@ def trace_context() -> tuple:
     stated by what a trace reads of them, not by the objects that hold it: here, as a rung record names it
     (`dew.training.rungs`), and in the one key of a trace kept outside the compile point
     (`dew.nn.kernels.options.trace_context`), which holds this statement and the declared axes' table
-    (`current_boxes`) in their place."""
+    (`boxes_stated`) in their place."""
     schedule = _SCHEDULE.get()
     return (None if schedule is None else schedule.count, axis_rules(), link_context(), _cache.PLACING.value)
 
@@ -2073,10 +2073,11 @@ _BOXED: contextvars.ContextVar[Mapping[Suffix, LogicalAxes]] = contextvars.Conte
     "boxed", default=types.MappingProxyType({}))
 """The axes a run's modules box their parameters in where they make them (`boxed_axes` of the objective's
 draw, `Objective.parameter_axes`), which `declared_axes` reads while `boxed` holds them."""
-_DISPATCHED: contextvars.ContextVar[Mapping[Suffix, str]] = contextvars.ContextVar(
-    "dispatched", default=types.MappingProxyType({}))
+_DISPATCHED: contextvars.ContextVar[Mapping[Suffix, str]] = _cache.read_as_fact(contextvars.ContextVar(
+    "dispatched", default=types.MappingProxyType({})))
 """The dispatch each expert bank's mixture states where it makes it (`boxed_dispatches` of the objective's
-draw, `Objective.boxes`), which `declared_dispatch` reads while `boxed` holds them."""
+draw, `Objective.boxes`), which `declared_dispatch` reads while `boxed` holds them, a bank's entry through
+a fact (`dispatched_at`): a held trace keys on the entries it reads, never the table whole."""
 
 
 class ExpertBox(nn.LogicallyPartitioned):
@@ -2170,13 +2171,20 @@ def ruled_boxes(table: Mapping[Suffix, LogicalAxes], rules: LogicalAxisRules) ->
 
 STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, LINKS, _BOXED, _STAGE_SITES})
 """The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`, the
-declared axes' table frozen, `current_boxes`, and the stage-local sites, `stage_sites`)."""
+declared axes' table frozen, `boxes_stated`, and the stage-local sites, `stage_sites`)."""
 
 
+def boxes_stated() -> tuple[tuple[Suffix, LogicalAxes], ...]:
+    """The boxed axes whole, as the key of a trace held apart from the facts it reads states them
+    (`dew.nn.kernels.options.trace_context`): the key holds them itself, so no fact records the read."""
+    return tuple(sorted(_BOXED.get().items(), key=repr))
+
+
+@_facts.traced_fact
 def current_boxes() -> Mapping[Suffix, LogicalAxes]:
-    """The boxed axes `declared_axes` reads now, whole: a table a run builds the next from (`boxed`, which
-    holds a trace binding one on this one, `_bound_under`), which a trace reads a parameter's entry of through
-    `boxed_at` alone."""
+    """The boxed axes `declared_axes` reads now, whole: a table a run builds the next from (`boxed`), a fact
+    a trace reading it reads again where it is taken, so it holds where the table is alike. A trace reads a
+    parameter's entry through `boxed_at` alone."""
     return _BOXED.get()
 
 
@@ -2190,10 +2198,18 @@ def boxed_at(key: Suffix) -> LogicalAxes | None:
 
 
 @_facts.traced_fact
-def _bound_under() -> Mapping[Suffix, LogicalAxes]:
-    """The table a block binds its own under (`boxed`), whole: a fact a trace binding one reads, which it may
-    make from this one (`current_boxes`, entry by entry or by rules), so it holds where this one is alike."""
-    return _BOXED.get()
+def current_dispatches() -> Mapping[Suffix, str]:
+    """The expert banks' dispatches `declared_dispatch` reads now, whole: a table a run builds the next from
+    (`boxed`), a fact as `current_boxes` is. A trace reads a bank's entry through `dispatched_at` alone."""
+    return _DISPATCHED.get()
+
+
+@_facts.traced_fact
+def dispatched_at(key: Suffix) -> str | None:
+    """The dispatch the run's table states for the expert bank at `key` (`boxed`), None where it states
+    none: the one read of the dispatches a trace makes, a fact its held traces read again where taken, as
+    `boxed_at` is of the axes."""
+    return _DISPATCHED.get().get(key)
 
 
 @contextlib.contextmanager
@@ -2201,21 +2217,17 @@ def boxed(table: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] 
           ) -> Iterator[None]:
     """Read `table`'s boxed axes ahead of the suffix table while the block runs, and the expert banks'
     `dispatches` (`declared_dispatch`) where given, else those bound already. The facts read within reach
-    every enclosing recording but the block's own answers, each read of the table it binds (`boxed_at`'s and
-    a block's within, `_bound_under`'s), which its table gives, not the context around it: recorded, a trace
-    reading a parameter's axes under its caller's table and again within its own block kept the block's
-    answer alone, and held where the caller's table boxed the parameter as the block did
-    (`dew.nn.kernels.generation.chosen`'s, alike). The table it is bound under is read whole, here
-    (`_bound_under`)."""
-    _bound_under()
-    with (_facts.answering(boxed_at, _bound_under), _records.scoped(_BOXED, dict(table)),
+    every enclosing recording but the block's own answers, each read of the tables it binds (`boxed_at`'s
+    and `current_boxes`', `dispatched_at`'s and `current_dispatches`' where it binds dispatches), which its
+    tables give, not the context around it: recorded, a trace reading a parameter's axes under its caller's
+    table and again within its own block kept the block's answer alone, and held where the caller's table
+    boxed the parameter as the block did (`dew.nn.kernels.generation.chosen`'s, alike). A table made from
+    the one bound (`current_boxes`, `current_dispatches`) is read where it is made."""
+    own = ((boxed_at, current_boxes) if dispatches is None
+           else (boxed_at, current_boxes, dispatched_at, current_dispatches))
+    with (_facts.answering(*own), _records.scoped(_BOXED, dict(table)),
           _records.scoped(_DISPATCHED, _DISPATCHED.get() if dispatches is None else dict(dispatches))):
         yield
-
-
-def current_dispatches() -> Mapping[Suffix, str]:
-    """The expert banks' dispatches `declared_dispatch` reads now, whole (`boxed`)."""
-    return _DISPATCHED.get()
 
 
 ADAPTER_RANK = "adapter_rank"
@@ -2304,8 +2316,8 @@ def declared_dispatch(path) -> str:
     """The dispatch the mixture of the expert bank at `path` states (`ExpertBox`), read from the run's table
     (`boxed`) as its axes are (`declared_axes`): 'auto', the mixtures' default, for a bank no box names
     one of (a held tree's, drawn by no module of the run)."""
-    table = _DISPATCHED.get()
-    return next((table[key] for key in _declared_keys(path)[1] if key in table), "auto")
+    return next((dispatch for key in _declared_keys(path)[1] if (dispatch := dispatched_at(key)) is not None),
+                "auto")
 
 
 # Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and launch.

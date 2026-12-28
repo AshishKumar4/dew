@@ -526,8 +526,9 @@ def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_ro
         if packed:
             pair = jax.device_put(jnp.stack([gate, up], axis=-2), NamedSharding(
                 mesh, PartitionSpec(None, "data", None, None)))
-            assert norm_swiglu.packed_swiglu_kernel("rime", pair) == "rime"
-            program = jax.make_jaxpr(packed_gated_product("swiglu", implementation="rime"))(pair)
+            with generation.routes() as taken:
+                program = jax.make_jaxpr(packed_gated_product("swiglu", implementation="rime"))(pair)
+            assert {r.kernel for r in taken if r.choice is generation.Choice.SWIGLU} == {"rime"}, taken
         else:
             gate, up = (jax.device_put(each, split) for each in (gate, up))
             assert norm_swiglu.swiglu_kernel("rime", gate, up) == "rime"
@@ -603,18 +604,19 @@ def test_a_swiglu_of_partial_sums_runs_on_their_sums_through_its_public_product(
 def test_a_swiglus_kernel_takes_operands_holding_sums_and_differentiates_them(form):
     """A bf16 SwiGLU's gate and up and its packed pair (`_gated_operands`), each device's partial sums or
     their sums typed `reduced`, traced for an H100 with their pullback: their kernels take them
-    (`swiglu_kernel`, `packed_swiglu_kernel`), partial sums summed first and reduced ones as they are, and
+    (`swiglu_kernel`, the packed pair's route), partial sums summed first and reduced ones as they are, and
     launch, where their admission handed both to XLA's program (row 17929's review)."""
     mesh, factors = _split_products(jnp.bfloat16, values=False)
     chosen = {}
 
     def pulled(x, w):
         pair, gate, up = _gated_operands(x, w, form)
-        chosen["packed"] = norm_swiglu.packed_swiglu_kernel("rime", pair)
         chosen["pair"] = norm_swiglu.swiglu_kernel("rime", gate, up)
 
         def loss(pair, gate, up):
-            packed = packed_gated_product("swiglu", implementation="rime")(pair)
+            with generation.routes() as taken:
+                packed = packed_gated_product("swiglu", implementation="rime")(pair)
+            chosen["packed"] = {r.kernel for r in taken if r.choice is generation.Choice.SWIGLU}
             plain = gated_product("swiglu", implementation="rime")(gate, up)
             return jnp.sum(packed.astype(jnp.float32) + plain.astype(jnp.float32))
 
@@ -622,7 +624,7 @@ def test_a_swiglus_kernel_takes_operands_holding_sums_and_differentiates_them(fo
 
     with jax.set_mesh(mesh), generation.assumed("sm90"):
         program = jax.make_jaxpr(pulled)(*factors)
-    assert chosen == {"packed": "rime", "pair": "rime"}, chosen
+    assert chosen == {"packed": {"rime"}, "pair": "rime"}, chosen
     assert rime_rows(program, "swiglu"), program
 
 

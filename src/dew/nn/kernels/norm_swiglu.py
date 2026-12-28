@@ -450,11 +450,6 @@ def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     return _selected(SWIGLU, case, implementation)
 
 
-def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
-    """Resolve packed `[..., 2, H]` SwiGLU through `SWIGLU`."""
-    return _packed_choice(implementation, gate_up, _packed_specs(axes, gate_up))
-
-
 def _packed_choice(implementation, gate_up, specs) -> str:
     dt = jnp.dtype(gate_up.dtype)
     shape_fits = gate_up.ndim >= 2 and gate_up.shape[-2] == 2 and gate_up.size > 0

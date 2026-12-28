@@ -1,6 +1,6 @@
 """A tight start's second compile at the place its whole schedule reads as fitting (`FitSearch.jumped`), on a
 compile-only H100, whose compile states the live intervals of its buffers
-(`dew.training.live_buffers.live_intervals`; a CPU's states none)."""
+(`dew.training.live_buffers.Assignment.intervals`; a CPU's states none)."""
 
 import dataclasses
 import json
