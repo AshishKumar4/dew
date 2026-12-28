@@ -518,9 +518,9 @@ class Loop:
     without it and publishes the keys and values its kernel read (`PassKV`); a later pass's query at place i
     reads the first pass's keys at places j <= i and its own pass's at [i - pass_kv_window, i], one softmax
     over both (`MixerContext.pass_kv`). Each layer's are its row of one publication (`PASS_KV`,
-    `PassPublished`), so like layers stay one scanned run, and the first pass's keys cross a backprop cut as its state does.
-    None: every pass attends its own keys alone. Not beside `shared_cache`, whose passes write one cache
-    entry. A decoder's alone: a DiT's or a U-Net's loop is refused it."""
+    `PassPublished`), so like layers stay one scanned run, and the first pass's keys cross a backprop cut
+    as its state does. None: every pass attends its own keys alone. Not beside `shared_cache`, whose passes
+    write one cache entry. A decoder's alone: a DiT's or a U-Net's loop is refused it."""
 
     @property
     def router_rows(self) -> int:
