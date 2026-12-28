@@ -267,7 +267,8 @@ def test_a_quantized_call_reads_each_query_heads_key_validity_forward_and_back()
         np.testing.assert_array_equal(d_query[:, :, head], d_alone[:, :, head], strict=True)
 
 
-@pytest.mark.parametrize("exchange", ["all-to-all", "gather"])
+@pytest.mark.parametrize("exchange", [pytest.param("all-to-all", marks=pytest.mark.mesh(devices=2)),
+                                      pytest.param("gather", marks=pytest.mark.mesh(devices=8))])
 def test_each_query_heads_key_validity_splits_with_its_queries_through_a_sequence_exchange(exchange):
     """A key validity of each query head's own (`[B, H, K]`) splits with its queries' rows and heads through
     either sequence exchange (`attention_parallel._id_entries`): the call on a sequence mesh is on par with
@@ -308,6 +309,20 @@ def test_each_query_heads_key_validity_splits_with_its_queries_through_a_sequenc
     assert_as_exact(as_given(on_the_mesh), jax.jit(pulled("rime")), draw,
                     f"each query head's key validity through the {exchange}", seeds=FEWEST_SEEDS,
                     truth_fn=pulled("reference"))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_key_validity_of_other_heads_than_the_calls_is_refused_on_a_sequence_mesh():
+    """Two heads' key validity `[B, 2, K]` beside four query heads holds no head of its own for half of
+    them: the sequence exchange refuses it (`attention_parallel.check_rows`), as it does another batch's
+    rows, rather than read the two heads' masks on every shard's heads."""
+    from dew.training import MeshSpec
+
+    query, key = jnp.zeros((1, 64, 4, 64), jnp.bfloat16), jnp.zeros((1, 64, 2, 64), jnp.bfloat16)
+    valid = jnp.ones((1, 2, 64), bool)
+    with jax.set_mesh(MeshSpec(sequence=2).build(jax.devices()[:2])), pytest.raises(ValueError):
+        jax.eval_shape(lambda: attention.scaled_dot_product_attention(
+            query, key, key, causal=True, key_valid=valid, implementation="rime"))
 
 
 def _gated_attention(implementation, cos, sin, **options):
