@@ -424,35 +424,45 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
                       summed_as=(pulled.dtype,), **options))
 
 
-def stores_consumer(rows, matrix, epilogue, after, outputs, *, precision, interpret_on_cpu,
-                    prologue, applied):
-    """Whether a dense projection stores a consumer in its launch: the projection and the same projection
-    storing it both on Rime's GEMMs, the consumer its epilogue program. An already formed operand is the
-    launch's input. Otherwise both arms load the prologue's side tiles. The epilogue sides are common to both.
-    """
-    from dew.nn.kernels import fused_gemm
-
-    stage = fused_gemm.stage_route(fused_gemm.EPILOGUE, (after,))
-    if stage.kernel != 'fused':
-        return False
+def _stored_call(rows, matrix, epilogue, *, precision, interpret_on_cpu, prologue, applied) -> tuple:
+    """A dense projection storing a consumer as `stored_launch` and `plain_on_rime` ask of it: its rows (an
+    already formed operand, the launch's input), its matrix as a bank, its epilogue sides and axes, and its
+    call's options, both arms loading the prologue's side tiles."""
     before = (prologue.fn, *hook_sides.split(prologue.sides, "prologue", None))
     if applied is not None:
         rows, before = applied, (None, (), ())
     sides, axes = hook_sides.split(epilogue.sides, "epilogue", None)
     options = {"transpose_rhs": False, "precision": precision, "interpret_on_cpu": interpret_on_cpu,
                "dense": True, "first": None, "gather": None, "before": before}
-    bank = jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype)
-    if stage.forced is not None:
-        # A named epilogue needs only the hooked launch. The unhooked
-        # projection may be a measured XLA cell with no comparable tile.
-        with _cache.trial():
-            case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options,
-                         stages=(stage.choice,))
-            return bool(rime_route(case))
-    plain = (epilogue.fn, sides, axes)
-    found = _launched(rows, bank, None, after, sides, ((rows.dtype,), outputs), (rows.dtype,), options,
-                      side_axes=axes, plain=plain)
-    return found is not None and found[0] == (grouped_matmul.RIME.name,) * 2
+    return rows, jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype), sides, axes, options
+
+
+def stored_launch(rows, matrix, epilogue, after, outputs, **call) -> selection.Refusal | None:
+    """The refusal the products' selection gives a dense projection storing its consumer `after` in its
+    launch (`fused_gemm.StoredConsumer.launch`): the stage's own requirement, raised there where the epilogue
+    is named (`grouped_matmul._chosen`), else any launch but Rime's GEMM; None where Rime's GEMM takes it."""
+    rows, bank, sides, axes, options = _stored_call(rows, matrix, epilogue, **call)
+    with _cache.trial():
+        case = _case(rows, bank, None, (after, sides, axes, outputs), (rows.dtype,), options,
+                     stages=(generation.Choice.GEMM_EPILOGUE,))
+        try:
+            route = grouped_matmul._chosen(case, selected=None)
+        except selection.KernelRefused as refused:
+            return refused.first
+    if route.kernel == grouped_matmul.RIME.name:
+        return None
+    return route.refusal or selection.Refusal(
+        'launch', f"the products' selection runs {route.kernel}, not Rime's GEMM", row=generation.INHERENT)
+
+
+def plain_on_rime(rows, matrix, epilogue, **call) -> bool:
+    """Whether the plain projection, its own epilogue alone, runs Rime's GEMM as the one storing its consumer
+    does (`fused_gemm.StoredConsumer.plain_on_rime`): the unhooked projection may be a measured XLA cell with
+    no comparable tile."""
+    rows, bank, sides, axes, options = _stored_call(rows, matrix, epilogue, **call)
+    with _cache.trial():
+        case = _case(rows, bank, None, (epilogue.fn, sides, axes, (rows.dtype,)), (rows.dtype,), options)
+        return grouped_matmul._chosen(case, selected=None).kernel == grouped_matmul.RIME.name
 
 
 def _prologue_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, out_dtype,

@@ -50,33 +50,33 @@ class Kernels:
     # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
     gated_read: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     gemm_epilogue: Literal['fused', 'xla'] | None = None
-    grouped_matmul: Literal['apart', 'rime', 'xla'] | None = None
+    grouped_matmul: Literal['apart', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     indexer_scores: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    layer_scan: Literal['plain', 'scanned'] | None = None
-    linear_ce: Literal['rime', 'xla'] | None = None
-    low_rank: Literal['fused', 'xla'] | None = None
+    layer_scan: Literal['plain', 'scanned'] | None = dataclasses.field(default=None, kw_only=True)
+    linear_ce: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    low_rank: Literal['fused', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     memory_blend: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
     mixed_sources: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     mx_quantize: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    mxfp8: Literal['rime', 'rime_sums', 'xla'] | None = None
-    narrow_copies: Literal['off', 'on'] | None = None
-    nvfp4: Literal['packed', 'xla'] | None = None
-    nvfp4_block: Literal['rime', 'rime_sums', 'xla'] | None = None
+    mxfp8: Literal['rime', 'rime_sums', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    narrow_copies: Literal['off', 'on'] | None = dataclasses.field(default=None, kw_only=True)
+    nvfp4: Literal['packed', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    nvfp4_block: Literal['rime', 'rime_sums', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     nvfp4_quantize: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    paged_decode: Literal['gathered', 'rime', 'tpu'] | None = None
+    paged_decode: Literal['gathered', 'rime', 'tpu'] | None = dataclasses.field(default=None, kw_only=True)
     prologue_pullback: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    qkv: Literal['apart', 'joined'] | None = None
-    rms_norm: Literal['rime', 'xla'] | None = None
+    qkv: Literal['apart', 'joined'] | None = dataclasses.field(default=None, kw_only=True)
+    rms_norm: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     routed_sum: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     router: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selected_bits: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    selective_scan: Literal['rime', 'xla'] | None = None
-    short_conv: Literal['rime', 'xla'] | None = None
+    selective_scan: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    short_conv: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     sinkhorn: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    sparse_attention: Literal['rime', 'xla'] | None = None
-    ssd: Literal['pallas', 'rime', 'tpu', 'xla'] | None = None
-    swiglu: Literal['rime', 'xla'] | None = None
+    sparse_attention: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    ssd: Literal['pallas', 'rime', 'tpu', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    swiglu: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     top_k: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     wkv4: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     # End of the kernel choices.

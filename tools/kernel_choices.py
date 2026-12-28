@@ -7,7 +7,8 @@ written out in the module, never computed when it imports. This tool writes that
 (`--write`), between its markers in `src/dew/kernels.py`, and otherwise says whether the module's block is
 the one it would write, exiting 1 where it is not (row 12776: a hand-kept copy of the table drifted).
 A choice new to the block is keyword-only, so a positional call of the fields before it keeps naming
-the ones it named.
+the ones it named; a choice retired from it leaves every field after its slot keyword-only, so a positional
+call reaching that slot fails rather than naming the field that moved into it.
 
     python tools/kernel_choices.py            # check
     python tools/kernel_choices.py --write    # rewrite the block
