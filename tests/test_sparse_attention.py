@@ -1294,7 +1294,7 @@ def _check_observed_live_chunks_and_explicit_slots(
         # bytes hold its scores (`qsa._chunk_width`): the table in one pass where they hold it all (a decode
         # step's few queries), past it the chunks the rows fill; 64 times the queries take several.
         def offsets(times: int, live_hi: int) -> list[int]:
-            chunk = qsa._chunk_width(_asked(q_arr, times), blocks_paged, blocks_paged.count, False)
+            chunk = qsa._chunk_width(_asked(q_arr, times), blocks_paged, blocks_paged.count, observing=False)
             return [0] if blocks_paged.count <= chunk else list(range(0, live_hi, chunk))
 
         cases = [(times, live_hi, offsets(times, live_hi))
