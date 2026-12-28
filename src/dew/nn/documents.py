@@ -9,8 +9,9 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
-from dew.layout import document_firsts, prefix_max
+from dew.layout import document_firsts, document_starts, prefix_max
 from dew.nn.precision import widened
 
 from .scatter import gather_positions
@@ -40,20 +41,24 @@ def document_ids(segment_ids) -> tuple[jax.Array, jax.Array]:
     """The query's and the key's ids of `segment_ids`, one `[B, S]` array of a
     call's own documents or a `CrossDocuments`, the two in one dtype (their
     promotion), so an id names one document on both sides however it is
-    ordered."""
+    ordered, and over the rows both share (a side of one row every row's, as
+    its other's rows read it)."""
     if isinstance(segment_ids, CrossDocuments):
         queries, keys = jnp.asarray(segment_ids.query), jnp.asarray(segment_ids.key)
         common = jnp.promote_types(queries.dtype, keys.dtype)
-        return queries.astype(common), keys.astype(common)
+        rows = np.broadcast_shapes(queries.shape[:1], keys.shape[:1])
+        return (jnp.broadcast_to(queries.astype(common), rows + queries.shape[1:]),
+                jnp.broadcast_to(keys.astype(common), rows + keys.shape[1:]))
     return jnp.asarray(segment_ids), jnp.asarray(segment_ids)
 
 
-def document_begins(segment_ids: jax.Array) -> jax.Array:
+def document_begins(segment_ids: jax.Array, real: jax.Array) -> jax.Array:
     """Each token's document's first slot `[B, S]` in rows of `segment_ids` whose documents each run
-    together, as a packed row's do: the running maximum of the slots a new id opens (`prefix_max`, kept
-    parallel on a mesh splitting the sequence)."""
+    together, as a packed row's do, its `real` tokens alone opening one (`layout.document_starts`: a padding
+    slot opens none, nor does a document's token after it): the running maximum of the slots one opens
+    (`prefix_max`, kept parallel on a mesh splitting the sequence), a row's first slot's 0."""
     ids = jnp.asarray(segment_ids)
-    opens = jnp.concatenate([jnp.ones_like(ids[:, :1], bool), ids[:, 1:] != ids[:, :-1]], axis=1)
+    opens = document_starts(ids, jnp.broadcast_to(jnp.asarray(real, bool), ids.shape))
     return jnp.asarray(prefix_max(jnp.where(opens, jnp.arange(ids.shape[1], dtype=jnp.int32), 0), axis=1))
 
 

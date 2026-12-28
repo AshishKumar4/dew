@@ -146,17 +146,22 @@ def _per_head(name: str, held) -> bool:
     return name in PER_HEAD and jnp.ndim(held) == 3
 
 
-def visibility_axes(name: str, held) -> tuple[str | None, ...]:
+def visibility_axes(name: str, held):
     """The logical axes a map over attention's rows splits visibility id `name`'s `held` on
-    (`on_attention_shards`, `query_split`): its rows where it holds a row apiece at its batched rank
-    (`_batched_rank`), a key-side id's query heads where it holds each one's own, every other axis whole,
-    and every axis of an id every row shares (a `[K]` validity, `[Q, R, 2]` runs) whole."""
-    leaf = jax.tree.leaves(held)[0]
-    rank, ndim = _batched_rank(name, held), jnp.ndim(leaf)
-    if ndim != rank:
-        return (None,) * ndim
-    heads = ("activation_heads",) if _per_head(name, leaf) else ()
-    return ("activation_batch", *heads, *(None,) * (ndim - 1 - len(heads)))
+    (`on_attention_shards`, `query_split`), a tree of `held`'s own, each leaf's as `_id_entries` reads it:
+    its rows where the leaf holds a row apiece at the id's batched rank (`_batched_rank`), a key-side id's
+    query heads where it holds each one's own, every other axis whole; and every axis of a leaf every row
+    shares whole (a `[K]` validity, `[K]` key places beside `[B, Q]` query places, `[Q, R, 2]` runs)."""
+    rank = _batched_rank(name, held)
+
+    def axes(leaf) -> tuple[str | None, ...]:
+        ndim = jnp.ndim(leaf)
+        if ndim != rank:
+            return (None,) * ndim
+        heads = ("activation_heads",) if _per_head(name, leaf) else ()
+        return ("activation_batch", *heads, *(None,) * (ndim - 1 - len(heads)))
+
+    return jax.tree.map(axes, held)
 
 
 def _row_leading(rank: int, leaf, rows: int) -> bool:
@@ -392,9 +397,10 @@ def on_attention_shards(local, query, key, value, *, coordinates: bool = False, 
             arguments["global_heads"] = heads_at + jnp.arange(query.shape[2], dtype=jnp.int32)
         return local(query, key, value, **arguments)
 
-    # An extra may be a tree of arrays (`CrossDocuments`), each leaf split on its axes.
+    # An extra may be a tree of arrays (`CrossDocuments`, query and key places), each leaf split on its own
+    # axes (`visibility_axes`).
     specs = (queries, keys, keys,
-             *(jax.tree.map(lambda leaf, axes=axes: query_split(axes, leaf, queries, query.shape), x)
+             *(jax.tree.map(lambda leaf, axes: query_split(axes, leaf, queries, query.shape), x, axes)
                for x, axes in given.values()))
     return manual_map(shard, specs, queries)(query, key, value, *(x for x, _ in given.values()))
 

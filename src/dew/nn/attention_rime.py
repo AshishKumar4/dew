@@ -193,10 +193,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     out, lse = _route(statics)(query, key, value, None if gate is None else gate.values, terms, sinks,
                                None if prologue is None else prologue.norm, parts)
     if not statics.excluded:
-        # A row of no mass reads NaN where the call hides no key, as jax.nn's softmax reads it: its value and
-        # its derivative, its zeros over a NaN.
-        massless = jnp.isneginf(jnp.moveaxis(lse, 1, 2))[..., None]
-        out = out / jnp.where(massless, jnp.nan, 1.0).astype(out.dtype)
+        out = massless_nan(out, jnp.moveaxis(lse, 1, 2))
     return out, lse
 
 
@@ -252,9 +249,21 @@ def attend_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks
         outputs.append(out.astype(jnp.float32))
         anchors.append(jnp.moveaxis(lse, 1, 2))
     anchors = jnp.stack(anchors, axis=-1)
+    if not spans.excluded:
+        # Each source neutral where it holds no mass, the call's own policy over both, as `attend`'s: a row
+        # of no mass in either NaN, its derivative reaching each source's launch as the joined launch's.
+        outputs = [massless_nan(out, jnp.max(anchors, axis=-1)) for out in outputs]
     totals = jnp.where(jnp.isneginf(anchors), 0.0, 1.0)
-    merged, _, _ = means.merged_state(jnp.stack(outputs, axis=-2), totals, anchors, means.Units(), axis=-1)
-    return merged
+    merged, _, anchor = means.merged_state(jnp.stack(outputs, axis=-2), totals, anchors, means.Units(),
+                                           axis=-1)
+    return merged if spans.excluded else massless_nan(merged, anchor)
+
+
+def massless_nan(out: jax.Array, anchor: jax.Array) -> jax.Array:
+    """A call's output `[B, Q, H, D]` whose row of no mass (its anchor `[B, Q, H]` -inf) reads NaN, as
+    jax.nn's softmax reads it where the call hides no key: its value and its derivative, a factor of 1 or NaN,
+    no divide on every output."""
+    return out * jnp.where(jnp.isneginf(anchor), jnp.nan, 1.0).astype(out.dtype)[..., None]
 
 
 def _bias(statics: Statics, terms, parts: Parts) -> composites.Bias | None:

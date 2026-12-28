@@ -620,7 +620,7 @@ Attention runs on Rime's launches: `rime.attention` (forward, backward and its `
    - A mixed serving call's prefill pieces restart at their row's cursor (#33).
 6. **jit, vmap and JVP.**
    - `jax.jit`: static forms and hooks key the compile.
-   - `vmap`: through `lax.composite`'s batching, on every JAX build that lowers Rime's composites (`rime_composites_supported`).
+   - `vmap`: through `lax.composite`'s batching on Dew's JAX fork.
    - Forward mode and higher orders: `forward_differentiable` gives the fused kernel's value (Rime's launch's among them) with the reference's JVP. Reverse mode of order ≥ 2 differentiates that JVP, as the cuDNN and TPU kernels do today (`forward_mode_attention`).
    - A flash-style JVP mainloop (for sCM/rCM) is a later rung, not a contract.
 7. **Sharding.** It runs per shard inside `shard_map`, with `tests/sharded.py`'s contract: no operand moved and no boundary copy.
