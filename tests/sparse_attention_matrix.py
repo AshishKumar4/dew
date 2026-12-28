@@ -16,12 +16,12 @@ CHOICES = frozenset({"sparse_attention", "top_k", "indexer_scores", "selected_bi
 family's: the indexer's scores, the top-k mask and the keys' bits that select a sparse layer's keys
 (`sparse_selection.INDEXER_SCORES`, `TOP_K`, `SELECTED_BITS`) beside its step."""
 KERNELS = {"sparse_attention": frozenset({"rime"}), "top_k": frozenset({"rime"}),
-           "indexer_scores": frozenset({"triton"}), "selected_bits": frozenset({"rime"})}
+           "indexer_scores": frozenset({"rime"}), "selected_bits": frozenset({"rime"})}
 """The non-generic kernels run under test: `sparse_attention`'s Rime decode by the cells; `top_k`'s Rime
 launch by tests/test_sparse_attention.py's top-k mask checks, bit for bit its sorted selection's mask, its
 meaning traced for an H100 and, by the attention kernels' GPU flow, launched on a GPU, and compiled for one
-as a single launch without a spill; `indexer_scores`'
-Pallas Triton launch by its interpreted parity with the written scores and its single query's tile; and
+as a single launch without a spill; `indexer_scores`' Rime launch by its meaning's parity with the written
+scores, dense and paged, and its one launch compiled on every GPU at any count of heads; and
 `selected_bits`' Rime launch by its meaning's bits, its own launch on a B300 and its placement on an
 Explicit mesh."""
 
