@@ -963,7 +963,12 @@ class _Calling:
         return self.primal
 
     def __call__(self, *args, **kwargs):
-        return self.rule(_Context(_cache.captured()), *resolve_kwargs(self.primal, args, kwargs))
+        from dew.nn.precision import held_rules
+
+        # Qwix's rules at the call, its reverse's past Qwix's interception (`_cache.QWIX_RULES`).
+        with _cache.QWIX_RULES(held_rules()):
+            context = _Context(_cache.captured())
+        return self.rule(context, *resolve_kwargs(self.primal, args, kwargs))
 
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)

@@ -1135,34 +1135,42 @@ _REACHED = {jnp.einsum: ("einsum", "dot_general"), jnp.dot: ("dot", "dot_general
 `dot_general` (which every other contraction calls through)."""
 
 
-def _interception() -> Hashable:
-    """The scope Qwix's rule answers in (`qwix_rule`): the code JAX's `dot_general` runs as Qwix intercepts
-    it, which Qwix makes anew as each interception opens (`_JAX_CODE`), None where none does."""
-    code = jax.lax.dot_general.__code__
-    return None if code is _JAX_CODE[0] else code
+_RULED = ("dot_general", "einsum", "dot")
+"""Every op of JAX's a quantized site reads Qwix's rule of (`qwix_rule`, `_REACHED`)."""
 
 
-@_facts.scoped_fact(_interception)
+def _rule_now(op: str):
+    """Qwix's rule for `op` as it answers here: its interception's at the calling module
+    (`qwix.pallas.get_current_rule`) where Qwix intercepts JAX's products now (`_JAX_CODE` changed), else the
+    rules a declared derivative's call held past it (`held_rules`), else none."""
+    if (jax.lax.dot_general.__code__, jnp.einsum.__code__) != _JAX_CODE:
+        from qwix import pallas as qwix_pallas
+
+        return qwix_pallas.get_current_rule(op)
+    from dew._cache import QWIX_RULES
+
+    return None if QWIX_RULES.value is None else dict(QWIX_RULES.value).get(op)
+
+
+def held_rules() -> tuple | None:
+    """Qwix's rule of each op a quantized site reads (`_RULED`), as it answers here (`_rule_now`), None where
+    none does: what a declared derivative's call carries to its reverse (`dew._cache.QWIX_RULES`), which
+    JAX may trace after Qwix's interception ended with the call, and the scope Qwix's rule answers in."""
+    rules = tuple((op, _rule_now(op)) for op in _RULED)
+    return None if all(rule is None for _, rule in rules) else rules
+
+
+@_facts.scoped_fact(held_rules)
 def qwix_rule(op: str = "dot_general"):
-    """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`) where Qwix intercepts this
-    thread's products (`_intercepting`), None elsewhere and where none matches: every quantized site's one
-    read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s layers, `_quantized`), alike under
-    Dew's quantization and a model Qwix quantizes directly, unmatched and unintercepted as matched. Its
-    answers hold within the scope they are read in (`_interception`): a value made outside Qwix's
-    interception holds on its None, asked again where one opens; a trace around a quantized model's call (a
-    `dew.jit` step) holds on what it reads itself, never on the rules the call's provider answers."""
-    if not _intercepting():
-        return None
-    from qwix import pallas as qwix_pallas
-
-    return qwix_pallas.get_current_rule(op)
-
-
-def _intercepting() -> bool:
-    """Whether Qwix intercepts this thread's products: within a quantized model's method as Dew's quantization
-    traces it (`_intercepted`), or within one Qwix quantizes directly (`qwix.quantize_model`, whose
-    interception of JAX's products changes `_JAX_CODE`)."""
-    return _intercepted() or (jax.lax.dot_general.__code__, jnp.einsum.__code__) != _JAX_CODE
+    """Qwix's rule for `op` at the calling module where Qwix intercepts this thread's products, or as a
+    declared derivative's call held it for its reverse (`_rule_now`), None elsewhere and where none matches:
+    every quantized site's one read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s
+    layers, `_quantized`), alike under Dew's quantization and a model Qwix quantizes directly, unmatched and
+    unintercepted as matched. Its answers hold within the scope they are read in, the rules answered there
+    (`held_rules`): two providers' rules two scopes; a value made outside Qwix's interception holds on its
+    None, asked again where one opens; a trace around a quantized model's call (a `dew.jit` step) holds on
+    what it reads itself, never on the rules the call's provider answers."""
+    return _rule_now(op)
 
 
 def _quantized(function: Callable) -> bool:
