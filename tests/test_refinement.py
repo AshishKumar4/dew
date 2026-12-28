@@ -58,10 +58,12 @@ from dew.objectives.passes import PassWeights, weighed
 from dew.objectives.refinement import (
     Ends,
     RefinementLoss,
+    Sums,
     document_sums,
     query_rngs,
     refinement_sums,
     refinement_terms,
+    terms_of,
     times,
     walks,
 )
@@ -122,15 +124,15 @@ def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_
     error[:, 0, 4] = (5, 5)
     estimate = last + error
     x, y, g = jnp.asarray(first), jnp.asarray(last), jnp.asarray(estimate)
-    def terms_of(g, x, y):
-        # Each document's errors over its travel: every document here travels.
+    def ratios(g, x, y):
+        # Each document's term as the loss takes it (`terms_of`): its errors over its travel.
         errors, travels = document_sums(g, x, y, jnp.asarray(owned), 3)
-        return errors / travels
+        return terms_of(Sums(errors, travels, jnp.zeros((), jnp.float32)))
 
-    np.testing.assert_array_equal(terms_of(g, x, y), np.array([2 / 20, 9 / 8, 2 / 32], np.float32))
+    np.testing.assert_array_equal(ratios(g, x, y), np.array([2 / 20, 9 / 8, 2 / 32], np.float32))
 
     def summed(x, y, g):
-        return jnp.sum(terms_of(g, x, y))
+        return jnp.sum(ratios(g, x, y))
 
     dx, dy, dg = jax.grad(summed, argnums=(0, 1, 2))(x, y, g)
     assert not np.any(np.asarray(dx)) and not np.any(np.asarray(dy)) and np.any(np.asarray(dg))
