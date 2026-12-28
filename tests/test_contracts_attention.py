@@ -329,7 +329,7 @@ def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantiz
 
 
 @pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared", "declared, Qwix directly",
-                                    "declared, within another provider"])
+                                    "declared, within another provider", "declared plain, within a provider"])
 def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(staged):
     """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`,
     or Qwix's own `quantize_model`) whose reverse runs after the model's call returned (`jax.vjp` around it,
@@ -344,7 +344,9 @@ def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(sta
 
     declared = _DeclaredOnValues() if staged.startswith("declared") else _CausalOnValues()
     rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    model = (qwix.quantize_model(declared, qwix.QtProvider([rule])) if "Qwix" in staged or "another" in staged
+    direct = "Qwix" in staged or "another" in staged
+    model = (declared if "plain" in staged
+             else qwix.quantize_model(declared, qwix.QtProvider([rule])) if direct
              else Quantization(dtype="int8").apply(declared))
     value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
 
@@ -364,6 +366,19 @@ def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(sta
         none = qwix.QtRule(module_path="^none$", weight_qtype=jnp.int8, act_qtype=jnp.int8)
         pulling = qwix.quantize_model(Pulling(), qwix.QtProvider([none]))
         taken = functools.partial(pulling.apply, {})
+    def pulled_plain(x, cotangent):
+        # A plain model's pullback, made outside any provider, taken within an int8 one's module.
+        _, pullback = jax.vjp(functools.partial(model.apply, {}), x)
+
+        class Pulled(nn.Module):
+            @nn.compact
+            def __call__(self, cotangent):
+                return pullback(cotangent)[0]
+
+        return qwix.quantize_model(Pulled(), qwix.QtProvider([rule])).apply({}, cotangent)
+
+    if "plain" in staged:
+        taken = pulled_plain
 
     def within(x, cotangent):
         return model.apply({}, x, cotangent, method=_CausalOnValues.pulled)
