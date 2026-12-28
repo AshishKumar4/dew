@@ -414,7 +414,7 @@ def test_a_process_ending_1_after_its_tests_passed_is_red(ci, tmp_path, monkeypa
         # Its one test reported and passed, and the row red for its process alone.
         assert set(row["tests"]) == {f"{file}::{Path(file).stem}"}, row
         assert row["skipped"] == [] == row["failed"], row
-        assert row["exitCode"] == 1 and "first_failure" not in row and row.get("kind") != "stale", row
+        assert row["exitCode"] == 1 and row["kind"] == "whole" and "first_failure" not in row, row
 
 
 @pytest.mark.parametrize("together", [True, False], ids=["one process", "a process a file"])

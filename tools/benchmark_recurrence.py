@@ -58,6 +58,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import peak_memory
+
 
 @dataclasses.dataclass(frozen=True)
 class Shape:
@@ -506,8 +509,6 @@ def jax_arms(name: str, shape: Shape, warmup: int, repeats: int, only: str) -> l
 def _jax_peak(part: str) -> dict[str, float | None]:
     """The process's peak device memory so far and that peak's parts (`peak_memory.Peaks.row`), of the
     largest of its devices, as `part`'s fields in MB; None each that a device does not state."""
-    import peak_memory
-
     row = peak_memory.local().row()
     return {f'{part}_{field}_mb': None if held is None else held / 2 ** 20
             for field, held in (('peak', row['peak_device_bytes']), ('peak_in_use', row['peak_in_use_bytes']),
