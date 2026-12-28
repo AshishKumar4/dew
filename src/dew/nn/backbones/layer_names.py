@@ -598,14 +598,14 @@ def held_at(model, variables: Variables) -> Callable[[tuple[str, ...]], tuple[st
     reader of its layers' paths (a projection group, `dew.nn.projections`) takes back to the store. Read off
     the parameters alone, which hold every projection group: a decode's cache, held a layer at a time under
     the plain scan, places no parameter (row 20859: it hid a periodic run's positions, so a packed group
-    served the base and bypassed its adapter). None for a store held a layer at a time or over a pipeline's
-    stages."""
+    served the base and bypassed its adapter), on one stage or over a pipeline's, whose stage-local runs the
+    parameters' keys name alike (a pipeline's layers 1 and 2 at `stages/layers_0`). None for a store held a
+    layer at a time."""
     params = {'params': variables.get('params', {})}
-    if not isinstance(model, StagedStacks) or not stacked_by_stage(params['params']) or (
-            stage_count(params) != 1):
+    if not isinstance(model, StagedStacks) or not stacked_by_stage(params['params']):
         return None
-    homes = [(site, _below(params['params'], site.namespace)) for site in model.stage_sites(params, 1)
-             if not site.root]
+    homes = [(site, _below(params['params'], site.namespace))
+             for site in model.stage_sites(params, stage_count(params)) if not site.root]
 
     def held(path: tuple[str, ...]) -> tuple[str, ...]:
         for site, node in homes:
@@ -676,6 +676,10 @@ def cut_runs(variables: Variables, cuts: Sequence[RunCut]) -> Variables:
                 return node
             run = node['stages']
             for key in cut.keys:
+                if not isinstance(run, Mapping) or key not in run:
+                    # A collection stacking other runs alone (a DEX model's constants, its later layers'):
+                    # the cut run is none of its own.
+                    return node
                 run = run[key]
             rows = {layer: jax.tree.map(lambda leaf, index=index: leaf[index], run)
                     for layer, index in cut.layers}

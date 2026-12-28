@@ -737,7 +737,7 @@ def targeted_groups(model: nn.Module, variables: Variables, targeted: Collection
     two (each keyed by its place and its packed name); its runs planned from `planned_from`
     where given (`layer_names.stored_layers`). What an adapter's call splits within it
     (`split_held_groups`)."""
-    from dew.nn.backbones.layer_names import group_layers, held_at, run_members, stacks, stored_layers
+    from dew.nn.backbones.layer_names import held_at, stored_layers
 
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), thaw(variables))
     layered = jax.eval_shape(functools.partial(stored_layers, model, planned_from=planned_from), shapes)
@@ -750,16 +750,7 @@ def targeted_groups(model: nn.Module, variables: Variables, targeted: Collection
     for group, _ in _held_sites(model, layered):
         if not any(("params", *group.path, member) in targeted for member in group.members):
             continue
-        at = next((index for index, key in enumerate(group.path)
-                   if run_members(key) is not None and not stacks(key)), None)
-        places = [group.path, *(() if home is None else (home(group.path),))]
-        member = None if at is None else run_members(group.path[at])
-        if at is not None and member is not None:
-            (prefix, (index, *_)), below = member, group.path[at + 1:]
-            staged = _held_node(params, (*group.path[:at], "stages")) or {}
-            places += [(*group.path[:at], "stages", name, *below) for name in staged
-                       if index in (group_layers(name, prefix) or ())]
-        for place in places:
+        for place in (group.path, *(() if home is None else (home(group.path),))):
             node = _held_node(params, place)
             if node is not None and isinstance(node.get(group.packed), Mapping):
                 held.setdefault((place, group.packed), dataclasses.replace(group, path=place))
