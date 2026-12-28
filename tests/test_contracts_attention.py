@@ -328,21 +328,23 @@ def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantiz
     assert direct == wrapped != plain, (direct, wrapped, plain)
 
 
-@pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared", "declared, Qwix directly"])
+@pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared", "declared, Qwix directly",
+                                    "declared, within another provider"])
 def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(staged):
     """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`,
     or Qwix's own `quantize_model`) whose reverse runs after the model's call returned (`jax.vjp` around it,
     a remat recomputing its forward there too, a declared derivative's backward pulling it back again once
     Qwix's interception ended with the call, `_DeclaredOnValues`: the rules its call held,
-    `dew._cache.QWIX_RULES`), lowered for an H100: its forward and reverse launch what its call does within
-    the provider (`pulled`), the quantized launch's forward and straight-through reverse, never a plain
+    `dew._cache.QWIX_RULES`; its pullback taken within another provider's module, whose rule quantizes
+    nothing, alike), lowered for an H100: its forward and reverse launch what its call does within the
+    provider (`pulled`), the quantized launch's forward and straight-through reverse, never a plain
     attention's that a rule asked past its provider takes."""
     qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
     declared = _DeclaredOnValues() if staged.startswith("declared") else _CausalOnValues()
     rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    model = (qwix.quantize_model(declared, qwix.QtProvider([rule])) if staged.endswith("directly")
+    model = (qwix.quantize_model(declared, qwix.QtProvider([rule])) if "Qwix" in staged or "another" in staged
              else Quantization(dtype="int8").apply(declared))
     value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
 
@@ -351,10 +353,22 @@ def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(sta
         _, pullback = jax.vjp(jax.checkpoint(called) if staged == "checkpointed" else called, x)
         return pullback(cotangent)[0]
 
+    taken = past
+    if "another" in staged:
+        class Pulling(nn.Module):
+            # Its pullback of the int8 model taken within its own provider's module.
+            @nn.compact
+            def __call__(self, x, cotangent):
+                return past(x, cotangent)
+
+        none = qwix.QtRule(module_path="^none$", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+        pulling = qwix.quantize_model(Pulling(), qwix.QtProvider([none]))
+        taken = functools.partial(pulling.apply, {})
+
     def within(x, cotangent):
         return model.apply({}, x, cotangent, method=_CausalOnValues.pulled)
 
-    assert _launched(past, value, value) == _launched(within, value, value)
+    assert _launched(taken, value, value) == _launched(within, value, value)
 
 
 def _quantized_attention(**call):
