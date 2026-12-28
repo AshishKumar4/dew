@@ -20,7 +20,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew._devices import deterministic_ops_requested
 from dew._rime import composites
 from dew._rime.composites.attention import LOG2E, stored_output_dtype
-from dew._rime.rows_dispatch import on_device, target_sm, unplaced
+from dew._rime.rows_dispatch import on_device, target_sm
 from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
 from dew.nn.kernels import generation
 from dew.nn.kv_formats import KVDtype, format_of
@@ -529,7 +529,7 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
         return _decoded(sm, query, cache, seen, sinks=sink if sinks else None, bias=bias,
                         softcap=1.0 if softcap else None, scale=None, precision=precision)
 
-    with unplaced():
+    with generation.unplaced():
         return composites.declined(sm, launch, *operands)
 
 

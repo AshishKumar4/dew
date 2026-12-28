@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Concatenate, NamedTuple, NotRequired, Protocol
 
 import jax
@@ -171,18 +170,6 @@ def target_facts(sm: str | None = None) -> tuple[int, int]:
         return 0, 0
     target = generation.gpu_target()
     return target.multiprocessors or 0, target.shared_limit or 0
-
-
-@contextlib.contextmanager
-def unplaced() -> Iterator[None]:
-    """No mesh in context (`programs.meshless`), on the GPU the call is placed on (`generation.as_target`), a
-    compile-only one a mesh alone names among them: a probe of a call's launches traced as a device runs them
-    plans them on the facts its dispatch reads (`target_facts`), not on this process's default device's."""
-    from dew.nn.programs import meshless
-
-    target = generation.gpu_target()
-    with meshless(), generation.as_target(target):
-        yield
 
 
 def on_device[**P, R](plan: Callable[Concatenate[str, tuple[int, int], P], R]

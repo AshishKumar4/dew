@@ -18,7 +18,7 @@ from dew.nn.attention import KeyColumns, resolve_implementation, scaled_dot_prod
 from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
 from dew.nn.kernels import selection
-from dew.nn.kernels.generation import assumed, chosen, compile_only_gpus, gpu_mesh, gpu_target
+from dew.nn.kernels.generation import assumed, chosen, compile_only_gpus, gpu_mesh, gpu_target, unplaced
 from dew.nn.precision import WIDE_CPU_ARITHMETIC
 
 BLOCK = 32
@@ -272,11 +272,11 @@ def test_a_split_decode_fills_the_multiprocessors_of_the_gpu_it_is_placed_on():
     """A long row's decode step takes its keys in as many splits as fill the GPU its call is placed on, a
     compile-only B300 a mesh alone names (no `assumed`, this process's CPU its default): eight of its
     multiprocessors take fewer than the whole card. Rime's plan takes the step on both, asked of its launches
-    on no mesh on that GPU's own facts (`rows_dispatch.unplaced`), as its dispatch plans them."""
+    on no mesh on that GPU's own facts (`generation.unplaced`), as its dispatch plans them."""
     from jax.sharding import Mesh
     from test_contracts_attention import _composites
 
-    from dew._rime.rows_dispatch import target_facts, target_sm, unplaced
+    from dew._rime.rows_dispatch import target_facts, target_sm
 
     lengths = jnp.asarray([1024], jnp.int32)
     query, key, value = normal_drawn(23, (1, 1, 16, 128), (1, 1024, 4, 128), (1, 1024, 4, 128),

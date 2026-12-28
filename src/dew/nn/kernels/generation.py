@@ -120,6 +120,19 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
                    portable=found is not None and found.portable, rime=found is not None and found.rime)
 
 
+@contextlib.contextmanager
+def unplaced() -> Iterator[None]:
+    """No mesh in context (`programs.meshless`), on the GPU the call is placed on (`as_target`), a
+    compile-only one a mesh alone names among them: a launch traced there as a device runs it is planned and
+    priced on the facts its call's dispatch reads (`dew._rime.rows_dispatch.target_facts`), not on this
+    process's default device's."""
+    from dew.nn import programs
+
+    target = gpu_target()
+    with programs.meshless(), as_target(target):
+        yield
+
+
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
     """tokamax's kernels lowered for an assumed GPU on any host: tokamax checks the device a kernel runs on
     against this host's (its Triton attention raised "Not supported on cpu" for a step traced for a
