@@ -130,7 +130,7 @@ from check1_judge import (
     stages_log,
 )
 from check1_wire import QUALIFY
-from float64_terms import PRODUCTS, arithmetic_body, evaluated_on, float64_terms, lowered, scan_groups
+from float64_terms import PRODUCTS, evaluated_on, float64_terms, lowered, scan_groups
 from map_judge import drawing, host_class, judging, record_units
 from store_wire import COMPILED, judged, reading, running
 from truth_sketch import SKETCH_DEVIATIONS, sketch_rounding, truth_sketch
@@ -760,7 +760,7 @@ def _within(equation, outs: list[bool], lowering: str, found: dict) -> list[bool
     if primitive is jax.lax.while_p:
         _, body = programs.loop_programs(equation)
         return [False] * params["cond_nconsts"] + carried(body, outs, params["body_nconsts"], len(outs))
-    body = arithmetic_body(equation)
+    body = programs.called(equation)
     if body is not None:
         return read(body, outs)
     within = programs.bodies(equation)

@@ -380,11 +380,12 @@ def _inner_xla_grad(a, b):
 
 
 def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt():
-    """Call-scoped `kernels.use(...="xla")` inside a traced function expires before compile; wrapping the
-    forced-XLA op in `rime.xla_passthrough` keeps it on XLA under both `options.program(...).compiled(...)`
-    and direct `jax.jit(...).lower(...).compile()` across `jax.grad`, `jax.vmap` (including closed NumPy
-    operands), and static NumPy host scales, while keeping explicit `rime.*` composites and unmarked dots
-    on Rime right beside it and emitting no `rime.xla_passthrough` under Rime PJRT (`rime_cuda`)."""
+    """Call-scoped `kernels.use(...="xla")` inside a traced function expires before compile; marking the
+    forced-XLA op `rime_no_fusion` (`xla_passthrough`) keeps it on XLA under both
+    `options.program(...).compiled(...)` and direct `jax.jit(...).lower(...).compile()` across `jax.grad`,
+    `jax.vmap` (including closed NumPy operands), and static NumPy host scales, while keeping explicit
+    `rime.*` composites and unmarked dots on Rime right beside it and emitting no composite of its own under
+    Rime PJRT (`rime_cuda`)."""
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -461,7 +462,7 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
 
     # Multi-device Explicit mesh preserves both call-scoped XLA choice and shard-local lowering
     # with zero cross-device collectives, and separates Explicit TP contraction reductions outside
-    # `rime.xla_passthrough` so `P(None, 'tp') @ P('tp', None)` stays on XLA too (row 20502).
+    # the marked local dot so `P(None, 'tp') @ P('tp', None)` stays on XLA too (row 20502).
     from jax.sharding import AxisType
     from sharded import collective_axes
 
@@ -478,9 +479,81 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     assert not collective_axes(exp_compiled, exp_mesh), collective_axes(exp_compiled, exp_mesh)
 
 
+def test_a_forced_xla_call_stays_xlas_on_a_mesh_of_auto_axes():
+    """A forced-XLA product over a mesh whose Auto axis splits its rows (`xla_passthrough`'s marker, which
+    Shardy and the SPMD partitioner place as any operation): each device's dot, forward and backward, stays
+    XLA's, marked `rime_no_fusion`, beside no Rime launch and no collective."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from sharded import collective_axes
+
+    from dew._rime.composites.common import NO_FUSION
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("data",), axis_types=(AxisType.Auto,))
+    rows = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                sharding=NamedSharding(mesh, PartitionSpec("data", None)))
+    whole = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
+    with generation.assumed("sm103"), jax.set_mesh(mesh):
+        forward = jax.jit(_inner_xla_only).lower(rows, whole).compile()
+        backward = jax.jit(jax.grad(_inner_xla_grad, argnums=0)).lower(rows, whole).compile()
+    for compiled in (forward, backward):
+        (module,) = hlo.compiled_modules(compiled)
+        found = list(hlo.instructions(module))
+        assert not any(op.custom_call_target == "__rime$kernel" for op in found)
+        products = [op for op in found if op.opcode == "dot" or (op.custom_call_target or "").startswith(
+            "__cublas$")]
+        assert products and all(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"
+                                for op in products), products
+        assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
+
+
+def test_a_rime_launch_chosen_within_a_forced_xla_call_stays_rimes():
+    """A forced-XLA norm (`xla_passthrough`'s marker) whose activation chooses Rime's GEMM itself
+    (`kernels.use(grouped_matmul="rime")`): the GEMM's launch is marked fusible and stays Rime's, the norm's
+    own arithmetic marked around it."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew._rime.composites.common import NO_FUSION
+    from dew.nn import norms
+    from dew.nn.kernels import gemm
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    rows = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
+    weight = np.eye(256, dtype=np.float32)
+
+    def projected(y):
+        # The norm's float32 row, multiplied and summed in bf16 as the GEMM takes it.
+        with kernels.use(grouped_matmul="rime"):
+            return gemm.gemm(y.astype(jnp.bfloat16), jnp.asarray(weight, jnp.bfloat16),
+                             out_dtype=jnp.bfloat16).astype(y.dtype)
+
+    def normed(x):
+        return norms.stream_rms_normalized(x, None, jnp.ones((256,), jnp.float32), 1e-6, x.dtype,
+                                           scale_offset=False, scale_after_cast=False, fp32_statistics=True,
+                                           implementation="xla", activation=projected)[1]
+
+    with compiling_for("sm103", mesh):
+        compiled = jax.jit(normed).lower(rows).compile()
+    (module,) = hlo.compiled_modules(compiled)
+    found = list(hlo.instructions(module))
+    launches = [op for op in found if op.custom_call_target == "__rime$kernel"]
+    assert launches and not any(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"
+                                for op in launches)
+    assert any(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1" for op in found
+               if op.custom_call_target != "__rime$kernel")
+
+
 def test_explicit_tp_xla_passthrough_and_gemm_t():
     """Explicit TP contractions (`P(None,'tp') @ P('tp',None)`, `gemm.gemm_t` on `P('tp',None)`, and
-    2D `P('fsdp','tp') @ P('tp','fsdp')`) keep local dots in `rime.xla_passthrough` and run
+    2D `P('fsdp','tp') @ P('tp','fsdp')`) keep local dots marked `rime_no_fusion` and run
     `jax.lax.psum` outside it (row 20502)."""
     import jax
     import jax.numpy as jnp

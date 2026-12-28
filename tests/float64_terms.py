@@ -623,7 +623,7 @@ def _carried(equation) -> list[int]:
     if not all(_real(var) or not jnp.issubdtype(var.aval.dtype, jnp.inexact) for var in equation.outvars):
         return []
     floats = [index for index, var in enumerate(operands) if _real(var)]
-    if (primitive in CARRIES or arithmetic_body(equation) is not None or programs.control_flow(primitive)
+    if (primitive in CARRIES or programs.called(equation) is not None or programs.control_flow(primitive)
             or primitive is primitives.shard_map_p):
         return floats
     if _moved(equation) or primitive in SCALING:
@@ -637,18 +637,6 @@ def _moved(equation) -> bool:
     transpose does and carries its terms as a move (`_carried`)."""
     return equation.primitive is jax.lax.reduce_sum_p and all(
         equation.invars[0].aval.shape[axis] == 1 for axis in equation.params["axes"])
-
-
-def arithmetic_body(equation):
-    """A numerical check follows a forced XLA call into its arithmetic. Opening that same
-    call in an executable rewrite would lose its explicit placement on XLA."""
-    body = programs.called(equation)
-    if body is None and "call_jaxpr" in equation.params:
-        from dew._rime.composites.common import _xla_passthrough_primitive
-
-        if equation.primitive is _xla_passthrough_primitive():
-            return equation.params["call_jaxpr"]
-    return body
 
 
 def _sized(value):
@@ -669,7 +657,7 @@ def _applied(equation, inputs, given, wanted: bool, compiling: bool = False, rul
     if primitive is primitives.platform_index_p:
         return [_platform(equation)], [None]
     walked = wanted or rule is not None
-    if walked and (body := arithmetic_body(equation)) is not None:
+    if walked and (body := programs.called(equation)) is not None:
         return evaluated(body, body.consts, inputs, given, compiling, rule, used)
     # A branch picks by its selector alone: one known (a platform's, `_platform` or `branches_platforms`)
     # walks its branch beside traced operands, never every dead one (a platform's other branches, primitives
