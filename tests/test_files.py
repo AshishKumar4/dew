@@ -5,13 +5,25 @@ import errno
 import inspect
 import os
 import secrets
+import signal
 import stat
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
-from dew._files import _lock_path, published, replacing, staged, swapped, write_atomically, written_once
+from dew._files import (
+    _lock_path,
+    locked,
+    published,
+    replacing,
+    staged,
+    swapped,
+    unlocked,
+    write_atomically,
+    written_once,
+)
 
 
 def test_a_write_that_fails_leaves_the_old_file_and_no_temporary(tmp_path):
@@ -68,21 +80,26 @@ def test_a_file_written_once_is_never_replaced_by_a_later_writer_of_its_name(tmp
 
 
 def test_a_directory_is_published_by_the_writer_that_finishes_first_and_kept_whole(tmp_path):
-    """Two writers stage one cache entry; the one whose block ends first
+    """Two writers stage one cache entry; the one whose write ends first
     publishes it, the later one's is dropped, and no staging is left."""
     target = tmp_path / "entry"
-    with staged(target) as later, staged(target) as sooner:
-        (later / "weights").write_text("later")
-        (sooner / "weights").write_text("sooner")
+    def later(staging: Path) -> None:
+        (staging / "weights").write_text("later")
+        staged(target, lambda sooner: (sooner / "weights").write_text("sooner"))
+
+    staged(target, later)
     assert (target / "weights").read_text() == "sooner"
     assert list(tmp_path.iterdir()) == [target]
 
 
 def test_a_directory_whose_block_fails_is_not_published(tmp_path):
     target = tmp_path / "entry"
-    with pytest.raises(RuntimeError), staged(target) as staging:
+    def written(staging: Path) -> None:
         (staging / "weights").write_text("half")
         raise RuntimeError("crash")
+
+    with pytest.raises(RuntimeError):
+        staged(target, written)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -93,8 +110,10 @@ def test_what_is_published_has_the_mode_a_plain_write_gives(tmp_path):
     try:
         write_atomically(tmp_path / "run.json", "{}")
         write_atomically(tmp_path / "ledger.json", "{}")
-        with staged(tmp_path / "entry") as staging:
+        def written(staging: Path) -> None:
             (staging / "weights").write_text("w")
+
+        staged(tmp_path / "entry", written)
         os.chmod(tmp_path / "run.json", 0o640)
         write_atomically(tmp_path / "run.json", "{}")
         (tmp_path / "plain").write_text("{}")
@@ -110,8 +129,10 @@ def test_a_file_whose_name_is_the_longest_the_filesystem_allows_is_published(tmp
     longest = os.pathconf(tmp_path, "PC_NAME_MAX")
     write_atomically(tmp_path / ("f" * longest), "whole")
     assert (tmp_path / ("f" * longest)).read_text() == "whole"
-    with staged(tmp_path / ("d" * longest)) as staging:
+    def written(staging: Path) -> None:
         (staging / "inside").write_text("whole")
+
+    staged(tmp_path / ("d" * longest), written)
     assert (tmp_path / ("d" * longest) / "inside").read_text() == "whole"
 
 
@@ -164,16 +185,21 @@ def test_a_relative_destination_is_swapped_into_its_real_parent(tmp_path, monkey
     its sibling made in its real parent (train 1383's review: `.` made a sibling of an empty name); the
     working directory itself, or one holding it, is refused."""
     monkeypatch.chdir(tmp_path)
-    with swapped("release", _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         (staging / "model.safetensors").write_text("its own")
+
+    swapped("release", _nothing_foreign, written)
     assert (tmp_path / "release" / "model.safetensors").read_text() == "its own"
     # The working directory itself, or one holding it, is refused before anything is written: its
     # replacement would leave the process in a folder removed (train 1399's review).
     (tmp_path / "release" / "inner").mkdir()
     for working, destination in ((tmp_path / "release", "."), (tmp_path / "release" / "inner", "..")):
         monkeypatch.chdir(working)
-        with pytest.raises(ValueError), swapped(destination, _nothing_foreign) as staging:
+        def written(staging: Path) -> None:
             (staging / "model.safetensors").write_text("new")
+
+        with pytest.raises(ValueError):
+            swapped(destination, _nothing_foreign, written)
         assert (tmp_path / "release" / "model.safetensors").read_text() == "its own"
         assert os.getcwd() == str(working)
 
@@ -185,14 +211,18 @@ def test_a_private_destination_stays_private_through_its_staging(tmp_path):
     private = tmp_path / "private"
     private.mkdir(mode=0o700)
     (private / "model.safetensors").write_text("old")
-    with swapped(private, _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         assert stat.S_IMODE(staging.stat().st_mode) == 0o700
         (staging / "model.safetensors").write_text("new")
+
+    swapped(private, _nothing_foreign, written)
     assert stat.S_IMODE(private.stat().st_mode) == 0o700
     probe = tmp_path / "probe"
     probe.mkdir()
-    with swapped(tmp_path / "fresh", _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         (staging / "model.safetensors").write_text("new")
+
+    swapped(tmp_path / "fresh", _nothing_foreign, written)
     assert stat.S_IMODE((tmp_path / "fresh").stat().st_mode) == stat.S_IMODE(probe.stat().st_mode)
 
 
@@ -205,11 +235,16 @@ def test_an_empty_destination_is_replaced_without_an_exchange(tmp_path):
 
     empty = tmp_path / "empty"
     empty.mkdir()
-    with swapped(empty, _nothing_foreign, exchange=no_exchange) as staging:
+    def written(staging: Path) -> None:
         (staging / "model.safetensors").write_text("new")
+
+    swapped(empty, _nothing_foreign, written, exchange=no_exchange)
     assert (empty / "model.safetensors").read_text() == "new"
-    with pytest.raises(OSError), swapped(empty, _nothing_foreign, exchange=no_exchange) as staging:
+    def written(staging: Path) -> None:
         (staging / "model.safetensors").write_text("newer")
+
+    with pytest.raises(OSError):
+        swapped(empty, _nothing_foreign, written, exchange=no_exchange)
     assert (empty / "model.safetensors").read_text() == "new"
 
 
@@ -240,8 +275,10 @@ def test_publishers_of_one_destination_validate_and_replace_it_in_turn(tmp_path)
         events.append(f"{threading.current_thread().name} exchanged")
 
     def publish(text):
-        with swapped(destination, validated, exchange=exchanged) as staging:
+        def written(staging: Path) -> None:
             (staging / "model.safetensors").write_text(text)
+
+        swapped(destination, validated, written, exchange=exchanged)
 
     first = threading.Thread(target=publish, args=("one",), name="first")
     second = threading.Thread(target=publish, args=("two",), name="second")
@@ -262,8 +299,10 @@ def test_a_release_whose_name_is_the_longest_the_filesystem_allows_is_swapped(tm
     """A release named as long as the filesystem allows is staged, locked and published: its publishers'
     lock is named by a digest of its name, not its name (train 1383's review)."""
     name = "r" * os.pathconf(tmp_path, "PC_NAME_MAX")
-    with swapped(tmp_path / name, _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         (staging / "model.safetensors").write_text("new")
+
+    swapped(tmp_path / name, _nothing_foreign, written)
     assert (tmp_path / name / "model.safetensors").read_text() == "new"
 
 
@@ -273,9 +312,11 @@ def test_a_staged_directory_is_private_until_its_publication(tmp_path):
     shards were readable under the staging name as they were written)."""
     probe = tmp_path / "probe"
     probe.mkdir()
-    with staged(tmp_path / "release") as staging:
+    def written(staging: Path) -> None:
         assert stat.S_IMODE(staging.stat().st_mode) == 0o700
         (staging / "model.safetensors").write_text("new")
+
+    staged(tmp_path / "release", written)
     assert stat.S_IMODE((tmp_path / "release").stat().st_mode) == stat.S_IMODE(probe.stat().st_mode)
 
 
@@ -289,9 +330,11 @@ def test_a_private_file_stays_private_through_its_replacement(tmp_path):
     (release / "model.safetensors").chmod(0o600)
     probe = tmp_path / "probe"
     probe.write_text("")
-    with swapped(release, _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         (staging / "model.safetensors").write_text("new")
         (staging / "config.json").write_text("{}")
+
+    swapped(release, _nothing_foreign, written)
     assert stat.S_IMODE((release / "model.safetensors").stat().st_mode) == 0o600
     assert stat.S_IMODE((release / "config.json").stat().st_mode) == stat.S_IMODE(probe.stat().st_mode)
 
@@ -301,8 +344,11 @@ def test_a_lock_that_is_no_regular_file_is_refused_without_waiting(tmp_path):
     for, is refused at once, the destination as it was (train 1406's review)."""
     release = tmp_path / "release"
     os.mkfifo(_lock_path(release))
-    with pytest.raises(FileExistsError), swapped(release, _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         (staging / "model.safetensors").write_text("new")
+
+    with pytest.raises(FileExistsError):
+        swapped(release, _nothing_foreign, written)
     assert not release.exists()
 
 
@@ -326,9 +372,11 @@ def test_a_read_only_folder_replaced_leaves_no_tree_behind(tmp_path):
     (release / "text_encoder").mkdir(parents=True)
     (release / "text_encoder" / "model.safetensors").write_text("old")
     (release / "text_encoder").chmod(0o555)
-    with swapped(release, _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         (staging / "text_encoder").mkdir()
         (staging / "text_encoder" / "model.safetensors").write_text("new")
+
+    swapped(release, _nothing_foreign, written)
     assert stat.S_IMODE((release / "text_encoder").stat().st_mode) == 0o555
     assert (release / "text_encoder" / "model.safetensors").read_text() == "new"
     # The release and its publication lock alone: nothing of the earlier tree or the staging.
@@ -407,8 +455,11 @@ def test_a_staging_name_another_entry_holds_is_refused_and_that_entry_kept(tmp_p
     taken = tmp_path / f".dew-{'0' * 16}.staging"
     taken.mkdir()
     (taken / "sentinel").write_text("kept")
-    with pytest.raises(FileExistsError), swapped(tmp_path / "release", _nothing_foreign):
+    def written(staging: Path) -> None:
         pass
+
+    with pytest.raises(FileExistsError):
+        swapped(tmp_path / "release", _nothing_foreign, written)
     assert (taken / "sentinel").read_text() == "kept"
 
 
@@ -440,11 +491,14 @@ def test_a_release_new_in_a_folder_of_another_group_commits_making_no_folder(tmp
 
     monkeypatch.setattr(os, "getgroups", list)
     monkeypatch.setattr(os, "geteuid", lambda: 1)
-    with swapped(destination, _nothing_foreign) as staging:
+    def written(staging: Path) -> int:
         given = staging.lstat().st_gid
         (staging / "nested").mkdir()
         (staging / "nested" / "model.safetensors").write_text("ours")
         monkeypatch.setattr(os, "mkdir", no_inode)
+        return given
+
+    given = swapped(destination, _nothing_foreign, written)
     monkeypatch.undo()
     assert (destination / "nested" / "model.safetensors").read_text() == "ours"
     assert {path.lstat().st_gid for path in (destination, *destination.rglob("*"))} == {given}
@@ -459,7 +513,7 @@ def test_a_release_takes_the_group_of_the_tree_it_replaces_as_the_lock_finds_it(
     if other is None:
         pytest.skip("this process can give no group but its own")
     destination = tmp_path / "release"
-    with swapped(destination, _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         (staging / "nested").mkdir()
         (staging / "nested" / "model.safetensors").write_text("ours")
         # Another publisher's tree, in another group its folders pass on (setgid), published while this one
@@ -468,6 +522,8 @@ def test_a_release_takes_the_group_of_the_tree_it_replaces_as_the_lock_finds_it(
         (destination / "model.safetensors").write_text("theirs")
         os.chown(destination, -1, other)
         destination.chmod(0o2755)
+
+    swapped(destination, _nothing_foreign, written)
     published = [destination, *destination.rglob("*")]
     assert {path.lstat().st_gid for path in published} == {other}
     assert destination.stat().st_mode & (destination / "nested").stat().st_mode & stat.S_ISGID
@@ -490,10 +546,12 @@ def test_a_component_in_a_group_of_its_own_keeps_it_and_its_access_when_replaced
         os.chown(path, -1, other)
     component.chmod(0o2750)
     (component / "model.safetensors").chmod(0o640)
-    with swapped(destination, _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         (staging / "text_encoder").mkdir()
         (staging / "text_encoder" / "model.safetensors").write_text("after")
         (staging / "text_encoder" / "config.json").write_text("{}")
+
+    swapped(destination, _nothing_foreign, written)
     published = [component, component / "model.safetensors", component / "config.json"]
     assert {path.lstat().st_gid for path in published} == {other}
     assert stat.S_IMODE(component.stat().st_mode) == 0o2750
@@ -511,11 +569,76 @@ def test_a_new_release_takes_the_setgid_its_parent_holds_as_the_lock_finds_it(tm
     parent = tmp_path / "shared"
     parent.mkdir()
     destination = parent / "release"
-    with swapped(destination, _nothing_foreign) as staging:
+    def written(staging: Path) -> None:
         (staging / "nested").mkdir()
         (staging / "nested" / "model.safetensors").write_text("ours")
         os.chown(parent, -1, other)
         parent.chmod(0o2775)
+
+    swapped(destination, _nothing_foreign, written)
     published = [destination, *destination.rglob("*")]
     assert {path.lstat().st_gid for path in published} == {other}
     assert destination.stat().st_mode & (destination / "nested").stat().st_mode & stat.S_ISGID
+
+
+def test_a_release_to_a_stores_location_is_refused_before_anything_is_written(tmp_path, monkeypatch):
+    """A release, and a saved run's export each process of a pool names, whose destination is a store's
+    location (a `gs://` URI), which a path's reading would write on this host as a folder `gs:`, is refused
+    before anything is written (`dew._files.local_directory`, row 14124)."""
+    from dew.interop.releases import published_release
+    from dew.interop.saved_sources import refused_stores
+
+    def written(root: Path) -> None:
+        (root / "config.json").write_text("{}")
+
+    monkeypatch.chdir(tmp_path)
+    for refused in (lambda: published_release("gs://bucket/release", written),
+                    lambda: refused_stores("gs://bucket/release")):
+        with pytest.raises(ValueError):
+            refused()
+    assert not any(tmp_path.iterdir())
+
+
+def test_an_interrupt_while_a_publication_waits_for_anothers_lock_ends_it_unpublished(tmp_path):
+    """A publication (`swapped`) waiting for the lock another publisher of its release holds, interrupted
+    there, ends at once, publishing nothing, its staging and its lock's descriptor given back, while the other
+    still holds the lock (the review of row 20874's head: the wait held interrupts, so Ctrl-C waited for the
+    other's release, and the publication went on)."""
+    import platform
+
+    destination = tmp_path / "release"
+    other = os.open(_lock_path(destination), os.O_CREAT | os.O_WRONLY, 0o666)
+    locked(other)
+    opened = set(os.listdir("/proc/self/fd"))
+    waiting = Path(f"/proc/self/task/{threading.get_native_id()}/syscall")
+    flock = {"x86_64": 73, "aarch64": 32}[platform.machine()]
+    give_up, released = threading.Event(), threading.Event()
+
+    def interrupt() -> None:
+        # Sent once the main thread waits in the lock's `flock`, as Linux states the call it is blocked in.
+        while not give_up.wait(0.01):
+            if waiting.read_text().split()[0] == str(flock):
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+                return
+
+    def release() -> None:
+        # Bounds a failure alone: a publication the interrupt does not end publishes once it is let go.
+        if not give_up.wait(30):
+            released.set()
+            unlocked(other)
+
+    helpers = [threading.Thread(target=interrupt), threading.Thread(target=release)]
+    for helper in helpers:
+        helper.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            swapped(destination, _nothing_foreign, lambda staging: (staging / "config.json").write_text("{}"))
+        assert not released.is_set(), "the publication waited for the other's release"
+    finally:
+        give_up.set()
+        for helper in helpers:
+            helper.join()
+        unlocked(other)
+        os.close(other)
+    assert sorted(path.name for path in tmp_path.iterdir()) == [_lock_path(destination).name]
+    assert set(os.listdir("/proc/self/fd")) <= opened

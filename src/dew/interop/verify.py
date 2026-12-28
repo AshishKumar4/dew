@@ -1218,8 +1218,8 @@ def _record(key: str, verified: VerifiedMapping) -> None:
     from dew._builds import dew_cache_dir
 
     directory = Path(dew_cache_dir()) / _VERIFIED / key
-    with _files.staged(directory) as staging:
-        (staging / 'mapping.json').write_text(json.dumps(record_fields(verified, VerifiedMapping)))
+    _files.staged(directory, lambda staging: (staging / 'mapping.json').write_text(
+        json.dumps(record_fields(verified, VerifiedMapping))))
 
 
 def _verified(hf_config: Mapping[str, object], source: ModelSource,
