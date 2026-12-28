@@ -815,18 +815,25 @@ os.register_at_fork(after_in_child=_WORKING.clear)  # A child has none of its pa
 
 
 def _wait_for_work() -> None:
-    """Wait for each thread of `_WORKING`, the last asked first, every one even where a wait raises (an
-    interrupt as it joins), the first such failure raised once none is left: each thread withdraws its own
-    as it ends, so one whose wait ended early is waited for again, never let go into the process's end."""
+    """Wait for each thread of `_WORKING` (`_drained`), interrupts held for the whole wait (`interrupts_held`)
+    and handed on once no work is left: the process's end has to wait for every one, and a thread it let go
+    would run on into its teardown. One landing before the hold takes hold leaves every thread registered,
+    for the next of the hooks that call this to wait for."""
+    with interrupts_held():
+        _drained()
+
+
+def _drained() -> None:
+    """Wait for each thread of `_WORKING`, the last asked first, every one even where a wait raises, the first
+    such failure raised once none is left: each thread withdraws its own as it ends."""
     failed: BaseException | None = None
     while True:
+        # As they are now, read while no work begins (`_BEGINNING`), and waited for past it.
+        with _BEGINNING:
+            waits = list(_WORKING)
+        if not waits:
+            break
         try:
-            # As they are now, read while no work begins (`_BEGINNING`, taken with interrupts held), and
-            # waited for past it.
-            with interrupts_held(), _BEGINNING:
-                waits = list(_WORKING)
-            if not waits:
-                break
             waits[-1]()
         except BaseException as error:
             failed = failed or error
