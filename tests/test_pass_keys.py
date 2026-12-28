@@ -148,7 +148,7 @@ def test_a_later_pass_takes_its_bias_over_both_sources_as_the_joined_call_does(t
                     f"a later pass's {term} over both sources", seeds=FEWEST_SEEDS)
 
 
-@pytest.mark.parametrize("case", ["its documents", "a caller's mask", "a hidden key"])
+@pytest.mark.parametrize("case", ["its documents", "a caller's mask", "a hidden key", "a caller's places"])
 def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
     """A row whose middle slot is padding (`valid` [True, False, True]), its one document running on across
     it ([1, 0, 1]), a later pass of window 1 in a layer of window 2: its last query reads its first pass's
@@ -156,14 +156,17 @@ def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
     0 among them, the padding opening no document and widening no window (`pass_keys.counted`,
     `document_begins`, `windowed`). Where the middle slot is a real token whose key the call hides
     (`key_valid` [True, False, True]), its windows count it still, its last query reading its own pass's
-    last key alone (the tokens' validity, `_Masking.real`, never the keys'). It computes, as exactly, and
-    differentiates as the dense oracle over both passes whose mask counts real tokens."""
-    hidden, pairwise = case == "a hidden key", case == "a caller's mask"
-    segments = np.array([[1, 1, 1]] if hidden else [[1, 0, 1]])
+    last key alone (the tokens' validity, `_Masking.real`, never the keys'). Where three real tokens stand at
+    a caller's places [0, 4, 5] under its mask, the windows count their tokens, never those places, as the
+    runs do. It computes, as exactly, and differentiates as the dense oracle over both passes whose mask
+    counts real tokens."""
+    hidden, placed = case == "a hidden key", case == "a caller's places"
+    pairwise = placed or case == "a caller's mask"
+    segments = np.array([[1, 1, 1]] if hidden or placed else [[1, 0, 1]])
     valid, length = segments != 0, segments.shape[1]
     shown = np.array([[True, False, True]]) if hidden else valid
     counts = np.cumsum(valid, axis=1)
-    places = np.maximum(counts - 1, 0)
+    places = np.array([[0, 4, 5]]) if placed else np.maximum(counts - 1, 0)
     layer = CausalSelfAttention(ctx=MixerContext(
         emb_features=FEATURES, num_heads=4, num_kv_heads=2, head_dim=16, max_seq_len=2 * length,
         sliding_window=2, pass_kv=NAME, pass_kv_window=1))
