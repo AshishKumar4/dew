@@ -19,7 +19,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew._devices import deterministic_ops_requested
 from dew._rime import composites
-from dew._rime.composites.attention import LOG2E
+from dew._rime.composites.attention import LOG2E, stored_output_dtype
 from dew._rime.rows_dispatch import target_facts, target_sm
 from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
 from dew.nn.kernels import generation
@@ -165,8 +165,9 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
            key_rope: tuple[str, str] = ("half", "leading"),
            precision: str = "default", rounded: bool = False) -> tuple[jax.Array, jax.Array]:
     """A call on Rime's launch over bshd `[B, S, H, D]` operands (`value` None where the values are the
-    keys' leading `value_dim` columns): its f32 output `[B, Q, H, Dv]` and its softmax's natural log-sum-exp
-    `[B, H, Q]`, each differentiable; `bias`'s terms, `sinks`, the `gate`'s values, the queries' `prologue`'s
+    keys' leading `value_dim` columns): its output `[B, Q, H, Dv]` (f32, or the queries' 16-bit dtype where
+    the launch stores it so, `stored_output_dtype`) and its softmax's natural log-sum-exp `[B, H, Q]`, each
+    differentiable; `bias`'s terms, `sinks`, the `gate`'s values, the queries' `prologue`'s
     norm weight and the operands take their gradients in their own dtypes, the rotary angles none (constants
     of their positions). `scale` defaults to the head width's inverse root. The queries enter their
     `prologue` (QK-norm, RoPE) and the output its `gate` in the launch; the keys arrive normed, are rotated at
@@ -195,7 +196,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
         # A row of no mass reads NaN where the call hides no key, as jax.nn's softmax reads it: its value and
         # its derivative, its zeros over a NaN.
         massless = jnp.isneginf(jnp.moveaxis(lse, 1, 2))[..., None]
-        out = out / jnp.where(massless, jnp.float32(jnp.nan), jnp.float32(1.0))
+        out = out / jnp.where(massless, jnp.nan, 1.0).astype(out.dtype)
     return out, lse
 
 
@@ -254,7 +255,9 @@ def _route(statics: Statics) -> Callable:
         prologued = rest.pop(0) if statics.prologue is not None else query
         lse = lse2 / jnp.float32(LOG2E)
         residuals = (query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail)
-        return (out, lse), residuals
+        # Its value in the dtype its meaning's returns (`value_of`, whose launch stores it narrow where the
+        # call is rounded), its delta reading the f32 output kept above.
+        return (out.astype(stored_output_dtype(query, rounded=statics.rounded)), lse), residuals
 
     def value_of(query, key, value, gate, terms, sinks, norm, parts):
         keys = _rotated_keys(statics, key, parts)

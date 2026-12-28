@@ -1062,6 +1062,12 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
                               uses_pdl=uses_pdl))
 
 
+def stored_output_dtype(q: jax.Array, *, rounded: bool, accurate: bool | None = None) -> jnp.dtype:
+    """The dtype `attention_surface` returns its output in: the queries' where it stores it narrow
+    (`_narrow_output`), else f32."""
+    return jnp.dtype(q.dtype if _narrow_output(q, rounded=rounded, accurate=accurate) else jnp.float32)
+
+
 def _narrow_output(q: jax.Array, *, rounded: bool, accurate: bool | None) -> str | None:
     """The dtype a forward stores its output in (`rime.attention`'s `output_dtype`): the queries' own where
     they are 16-bit, its caller rounds the output to them and nothing else reads it (`rounded`), and the
