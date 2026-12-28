@@ -357,29 +357,28 @@ def test_rimes_two_sources_leave_a_massless_row_of_an_unmasked_call_nan_as_its_j
     sources apart, each neutral where it holds no mass, take the call's own policy past their merge, so the
     row reads NaN, forward and back, where the joined call and jax.nn's softmax read it, and every other row
     computes, as exactly, as the joined call's."""
-    query, key, value, *_ = _sourced(0)
     bias = jnp.zeros((2, 4, LENGTH, 2 * LENGTH)).at[0, 1, 3, :].set(-jnp.inf)
 
-    def pulled(implementation: str, apart: bool):
+    def pulled(implementation: str, *, apart: bool):
         def run(query, key, value, cotangent):
             return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
                 q, k, v, bias=bias, implementation=implementation, key_sources=LENGTH if apart else None))(
                     query, key, value, cotangent)
         return run
 
-    def finite(implementation: str, apart: bool):
-        return lambda *drawn: jax.tree.map(jnp.nan_to_num, pulled(implementation, apart)(*drawn))
+    def finite(implementation: str, *, apart: bool):
+        return lambda *drawn: jax.tree.map(jnp.nan_to_num, pulled(implementation, apart=apart)(*drawn))
 
     def draw(seed):
         query, key, value, *_, cotangent = _sourced(seed)
         return query, key, value, cotangent
 
     held = draw(0)
-    apart, joined = (jax.tree.map(np.isnan, pulled("rime", each)(*held)) for each in (True, False))
+    apart, joined = (jax.tree.map(np.isnan, pulled("rime", apart=each)(*held)) for each in (True, False))
     assert jax.tree.all(jax.tree.map(np.array_equal, apart, joined)) and joined[0][0, 3, 1].all()
-    assert_as_exact(jax.jit(finite("rime", True)), jax.jit(finite("rime", False)), draw,
+    assert_as_exact(jax.jit(finite("rime", apart=True)), jax.jit(finite("rime", apart=False)), draw,
                     "two sources apart past a massless row", seeds=FEWEST_SEEDS,
-                    truth_fn=finite("reference", False))
+                    truth_fn=finite("reference", apart=False))
 
 
 @pytest.mark.parametrize("form", ["key", "dense"])
