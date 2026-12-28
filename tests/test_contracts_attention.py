@@ -273,7 +273,7 @@ def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wi
     query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
     value = jnp.full((1, 16, 2, 64), 1 + 2.0 ** -10, jnp.float32)
     variables = model.init(jax.random.key(0), query, key, value, None)
-    out, pull = jax.vjp(lambda value: model.apply(variables, query, key, value, None), value)
+    out, pull = jax.vjp(lambda value: jnp.asarray(model.apply(variables, query, key, value, None)), value)
     assert out.dtype == jnp.float32 and not np.any(np.asarray(out) == 1.0), out
     np.testing.assert_array_equal(pull(value)[0], value, strict=True)
 

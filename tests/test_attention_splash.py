@@ -192,9 +192,10 @@ def test_a_splash_grid_holds_the_rows_and_heads_its_mask_and_validity_broadcast_
     from dew.nn.attention_tpu import splash_grid
 
     mask, valid = jnp.ones((1, mask_heads, 128, 128), bool), jnp.ones((2, valid_heads, 128), bool)
-    planned = splash_grid(4, False, None, jax.ShapeDtypeStruct(mask.shape, bool), None,
-                          key_valid=jax.ShapeDtypeStruct(valid.shape, bool))
-    assert planned == visibility_mask(128, 128, False, None, mask, key_valid=valid).shape[:2] == (2, 4)
+    planned = splash_grid(4, causal=False, sliding_window=None, mask=jax.ShapeDtypeStruct(mask.shape, bool),
+                          segment_ids=None, key_valid=jax.ShapeDtypeStruct(valid.shape, bool))
+    ran = visibility_mask(128, 128, causal=False, sliding_window=None, mask=mask, key_valid=valid)
+    assert planned == ran.shape[:2] == (2, 4)
 
 
 def test_splash_counts_packed_windows_in_each_document():
