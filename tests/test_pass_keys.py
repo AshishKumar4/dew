@@ -217,6 +217,56 @@ def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
                     "a later pass's windows across a padding hole", seeds=FEWEST_SEEDS)
 
 
+@pytest.mark.parametrize("pairwise", [False, True], ids=["its runs", "a caller's mask"])
+def test_a_later_pass_reads_none_of_the_keys_its_first_pass_hid(pairwise):
+    """A first pass whose call hides its middle key (`key_valid` [True, False, True]) publishes that
+    validity with its keys (`PassKV.valid`): a later pass of window 0 whose call hides none reads its first
+    pass's prefix but that key, on its runs or under a caller's mask (`pass_keys.sources`, `windowed`),
+    computing, as exactly, and differentiating, the hidden key's value taking no gradient, as the dense
+    oracle over both passes whose mask hides it from the second half's queries."""
+    length = 3
+    index, places = np.arange(length), np.arange(length)[None]
+    hidden = np.array([[True, False, True]])
+    causal = np.broadcast_to(index[:, None] >= index[None, :], (1, length, length))
+    layer = CausalSelfAttention(ctx=MixerContext(
+        emb_features=FEATURES, num_heads=4, num_kv_heads=2, head_dim=16, max_seq_len=2 * length,
+        pass_kv=NAME, pass_kv_window=0))
+    held = coordinates(segments=jnp.ones((1, length), jnp.int32), positions=jnp.asarray(places))
+    first_call = AttentionMetadata(coordinates=held, key_valid=jnp.asarray(hidden))
+    later_call = (AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(places)),
+                                    pairwise_mask=jnp.asarray(causal))
+                  if pairwise else AttentionMetadata(coordinates=held))
+
+    def passes(variables, first, later):
+        store = {}
+        layer.apply(variables, first, MixerCall(metadata=first_call, kv_store=store))
+        return layer.apply(variables, later, MixerCall(metadata=later_call, kv_store=store))
+
+    plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None))
+    own = causal & (index[:, None] == index[None, :])
+    mask = np.concatenate([np.concatenate([causal, np.zeros_like(causal)], -1),
+                           np.concatenate([causal & hidden[:, None, :], own], -1)], axis=1)
+    laid = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1))),
+                             pairwise_mask=jnp.asarray(mask),
+                             rotary_positions=jnp.asarray(np.concatenate([places] * 2, 1)))
+
+    def joined(variables, first, later):
+        both = jnp.concatenate([first, later], axis=1)
+        return plain.apply(variables, both, MixerCall(metadata=laid))[:, length:]
+
+    variables = layer.init(jax.random.key(0), jnp.zeros((1, length, FEATURES)))
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        drawn = jax.tree.map(lambda leaf, at: jax.random.normal(at, leaf.shape, leaf.dtype) * 0.2,
+                             variables, _keyed(variables, keys[0]))
+        first, later = (jax.random.normal(at, (1, length, FEATURES)) for at in keys[1:3])
+        return drawn, first, later, jax.random.normal(keys[3], (1, length, FEATURES))
+
+    assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(joined)), draw,
+                    "a later pass past the keys its first pass hid", seeds=FEWEST_SEEDS)
+
+
 def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_source():
     """A later pass of a layer reading bidirectional blocks (`block_groups`, a block's tokens each seeing
     the block whole): its first pass's keys are those of its causal prefix and its own pass's those of its
