@@ -702,28 +702,64 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
     _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
-def test_the_normalized_walks_meaning_gives_each_frame_to_the_key_the_walk_gives_it():
-    """The walk's meaning (`composites.wkv4_meaning`) ages each frame from the key that won it, rounded once
-    (`fma(age, decay, key)`), as Rime's walk does: at a decay of -1, a frame two tokens from its key
-    (0.125 + 5 * 2^-26) stays its key's against a last key of -1.875, which two additions would tie and
-    hand the frame. The last frame's cotangent reaches that key and the decay by its age alone."""
-    key = np.zeros((1, 6, 1), np.float32)
-    key[0, 3:, 0] = [np.uint32(0x3E000005).view(np.float32), -2.0, -1.875]
-    state = jnp.asarray([[[0.0], [0.0], [-np.inf]]], jnp.float32)
+@pytest.mark.parametrize("kernel", ["rime", "xla"])
+def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
+    """RWKV4 from fla's empty carry (three parts) at a decay of -1, its last frame a near tie: two tokens from
+    its key (0.125 + 5 * 2^-26) the frame stays that key's against a last key of -1.875, as one rounding of
+    `fma(age, decay, key)` gives it and two would not. Split before that last key, the second call takes up
+    the first's carry (four parts) and ends as the whole walk does: its frame's key and age bit for bit, its
+    outputs and every gradient, the last frame's cotangent reaching the key that won it. On Rime's walk (its
+    composites' meaning off a GPU) and on the portable scan."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.rwkv4 import wkv4
 
-    def top(key, decay):
-        return composites.wkv4_meaning(key, jnp.zeros_like(key), decay, jnp.zeros((1,), jnp.float32), state,
-                                       None, span_tokens=1)[1][0, 2, 0]
+    channels = 128
+    keys = np.zeros((1, 6, channels), np.float32)
+    keys[0, 3:] = np.asarray([np.uint32(0x3E000005).view(np.float32), -2.0, -1.875], np.float32)[:, None]
+    values = np.linspace(-1.0, 1.0, keys.size, dtype=np.float32).reshape(keys.shape)
+    empty = jnp.asarray(np.broadcast_to(np.float32([0.0, 0.0, -np.inf])[:, None], (1, 3, channels)))
+    # A time decay of zero, the decay -1, and no bonus.
+    operands = (jnp.zeros((channels,), jnp.float32), jnp.zeros((channels,), jnp.float32), jnp.asarray(keys),
+                jnp.asarray(values))
 
-    dk, ddecay = jax.grad(top, argnums=(0, 1))(jnp.asarray(key), jnp.full((1,), -1.0, jnp.float32))
-    np.testing.assert_array_equal(dk[0, :, 0], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
-    np.testing.assert_array_equal(ddecay, [2.0])
+    def whole(time_decay, time_first, key, value):
+        with generation.assumed("sm90"), generation.chosen(wkv4=kernel):
+            return wkv4(time_decay, time_first, key, value, empty)
+
+    def split(time_decay, time_first, key, value):
+        with generation.assumed("sm90"), generation.chosen(wkv4=kernel):
+            head, carry = wkv4(time_decay, time_first, key[:, :5], value[:, :5], empty)
+            tail, final = wkv4(time_decay, time_first, key[:, 5:], value[:, 5:], carry)
+        return jnp.concatenate([head, tail], axis=1), final
+
+    def read(walk):
+        def loss(*operands):
+            out, final = walk(*operands)
+            return jnp.sum(out) + jnp.sum(final[:, :3] * jnp.arange(1.0, 4.0)[:, None])
+        return jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3)))
+
+    def frame_key(walk):
+        return jax.jit(jax.grad(lambda key: jnp.sum(walk(*operands[:2], key, operands[3])[1][:, 2])))
+
+    (out, final), (taken_up, carried) = jax.jit(whole)(*operands), jax.jit(split)(*operands)
+    np.testing.assert_array_equal(final[0, 2], keys[0, 3])
+    np.testing.assert_array_equal(composites.wkv4_ages(final), 2)
+    np.testing.assert_array_equal(np.asarray(carried[:, 2:]).view(np.uint32),
+                                  np.asarray(final[:, 2:]).view(np.uint32))
+    np.testing.assert_allclose(carried[:, :2], final[:, :2], rtol=1e-6)
+    np.testing.assert_allclose(taken_up, out, rtol=1e-6, atol=1e-7)
+    for got, want in zip(read(split)(*operands), read(whole)(*operands), strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+    # The final frame's key is the fourth token's, whole or taken up.
+    fourth = np.broadcast_to((np.arange(6) == 3)[None, :, None], keys.shape).astype(np.float32)
+    for walk in (whole, split):
+        np.testing.assert_array_equal(frame_key(walk)(operands[2]), fourth)
 
 
 @COMPILES_ON_CPU
 def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
-    """A packed RWKV4 step with bf16 keys and fp32 values. Keep three fp32 carry components per turn,
-    including the last partial turn, and train directly from those checkpoints."""
+    """A packed RWKV4 step with bf16 keys and fp32 values from a carry of four fp32 parts, which it returns,
+    checkpointed every turn, the last partial one too, and trains from those checkpoints back to its own."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import assembled
@@ -733,7 +769,7 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     channel = jax.ShapeDtypeStruct((channels,), jnp.float32)
     keys = jax.ShapeDtypeStruct((2, length, channels), jnp.bfloat16)
     values = jax.ShapeDtypeStruct(keys.shape, jnp.float32)
-    state = jax.ShapeDtypeStruct((2, 3, channels), jnp.float32)
+    state = jax.ShapeDtypeStruct((2, 4, channels), jnp.float32)
     starts = jax.ShapeDtypeStruct((2, length), jnp.bool_)
 
     def trained(*inputs):
@@ -745,9 +781,11 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     forward, = [call for call in calls if call.name == 'wkv4']
     reverse, = [call for call in calls if call.name == 'wkv4_bwd']
     (rows, turns, components, width), dtype = forward.signature[1][2]
-    # Each turn's checkpoint: its state's numerator and denominator, its frame's key and age (`wkv4_meaning`).
+    # Each turn's checkpoint a carry (`composites.wkv4_carry`), as the final one and the entering one's
+    # cotangent are.
     assert (rows, components, width, dtype) == (state.shape[0], 4, channels, 'f32')
     assert 1 < turns < length
+    assert forward.signature[1][1] == reverse.signature[1][4] == (state.shape, 'f32')
     assert reverse.signature[0][4] == forward.signature[1][2]
     binaries = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == 'rime']
     assert len(binaries) == 2 and all(binary.frame == 0 for binary in binaries), binaries
@@ -834,7 +872,7 @@ def test_channel_walks_carry_the_cache_through_a_two_token_verify(kind):
             return writes["cache"]["ssm_state"], writes[kv_cache.STAGED]["ssm_state"]
     else:
         variables = None
-        shape = (2, 3, 256) if kind == "wkv4" else (2, 256)
+        shape = (2, 4, 256) if kind == "wkv4" else (2, 256)
         partition = P(*(None,) * (len(shape) - 1), "tensor")
 
         def run(x, state, params):

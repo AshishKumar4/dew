@@ -6,15 +6,16 @@ channel's past held as a numerator and a denominator scaled by a running maximum
     eps'   = max(w + eps, k_t),  alpha' = e^{w + eps - eps'} alpha + e^{k_t - eps'} v_t,
              beta' = e^{w + eps - eps'} beta + e^{k_t - eps'}
 
-with `w = -exp(time_decay)` a channel's decay and `u` (time_first) the current token's bonus. Width one a
+with `w = -exp(time_decay)` a channel's decay and `u` (time_first) the current token's bonus. A carry holds
+eps as the key it came from and the tokens since (`eps = fma(age, w, key)`, rounded once,
+`composites.wkv4_carry`), so a call that takes up another's carry weighs each next key against the maximum
+the whole walk weighs it against, and gives the gradient to the key the whole walk gives it. Width one a
 channel holds no product. Rime walks its keys and values together and keeps the carry entering each turn.
-The portable scan composes a span's carry with the next's
-associatively (`joined`), one `associative_scan` of every token's `(e^{k} v, e^{k}, max k, 1)` over the
-sequence, segmented at packed documents' first tokens."""
+The portable scan composes a span's carry with the next's associatively (`joined`), one `associative_scan`
+of every token's `(v, 1)` at its own key over the sequence, segmented at packed documents' first tokens."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
@@ -39,40 +40,41 @@ beside it (`tau`), so no maximum is two empty ones'."""
 
 
 class SpanCarry(NamedTuple):
-    """A span of tokens' carry: its numerator and denominator scaled by `e^{-top}`, `top` their running
-    maximum (fla's alpha, beta and eps), `tokens` its tokens (each decaying what precedes it once) and
-    `fresh` whether it begins a document (what precedes it is dropped)."""
+    """A span of tokens' carry: its numerator and denominator scaled by `e^{-top}`, their running maximum
+    `top` (fla's alpha, beta and eps) held as the `key` it came from and the span's tokens since (`age`, a
+    count), `tokens` all its tokens (each decaying what precedes it once, a count) and `fresh` whether it
+    begins a document (what precedes it is dropped)."""
 
     numerator: jax.Array
     denominator: jax.Array
-    top: jax.Array
+    key: jax.Array
+    age: jax.Array
     tokens: jax.Array
     fresh: jax.Array
 
 
-def _weighed(kept, earlier, added, later):
-    """Two spans' values at their larger maximum: `kept` times the earlier's, `added` times the later's."""
-    return kept * earlier + added * later
+def _aged(key, age, decay):
+    """The running maximum `age` tokens after the key it came from, rounded once."""
+    return jax.lax.fma(age.astype(key.dtype), jnp.broadcast_to(decay, key.shape), key)
 
 
-def joined(decay, *, numerators: Callable = _weighed, denominators: Callable = _weighed):
+def joined(decay):
     """The composition of a span with the span after it (`associative_scan`'s operator): the earlier one's
     past decayed by `decay` once a token of the later one, both rescaled to their larger maximum, where the
-    later one begins no document; `numerators` and `denominators` weigh each value (`_weighed`'s, or another
-    form's)."""
+    later one begins no document. The two maxima are weighed at the token the later one's came from, as that
+    token's step weighs them (`recurrent_wkv4`), its age from the earlier one's key counted whole."""
 
     def join(before: SpanCarry, after: SpanCarry) -> SpanCarry:
-        aged = before.top + after.tokens * decay
-        # A tie the later span's, as a token's key takes it (`recurrent_wkv4`): split in halves, a scan's
-        # tree and the recurrence split three tied maxima apart.
-        top = jnp.where(after.top >= aged, after.top, aged)
-        kept, added = jnp.exp(aged - top), jnp.exp(after.top - top)
-        # The carries' own type (`SpanCarry`, or a form's holding its values otherwise), so the selection
-        # between the joined and the dropped carry meets one tree.
-        numerator = numerators(kept, before.numerator, added, after.numerator)
-        denominator = denominators(kept, before.denominator, added, after.denominator)
-        joined = after._replace(numerator=numerator, denominator=denominator, top=top,
-                                tokens=before.tokens + after.tokens, fresh=before.fresh | after.fresh)
+        aged = _aged(before.key, before.age + (after.tokens - after.age), decay)
+        # A tie the later span's, as a token's key takes it.
+        won = after.key >= aged
+        top = jnp.where(won, after.key, aged)
+        kept, added = jnp.exp(aged - top), jnp.exp(after.key - top)
+        joined = SpanCarry(kept * before.numerator + added * after.numerator,
+                           kept * before.denominator + added * after.denominator,
+                           jnp.where(won, after.key, before.key),
+                           jnp.where(won, after.age, before.age + after.tokens),
+                           before.tokens + after.tokens, before.fresh | after.fresh)
         dropped = after._replace(tokens=joined.tokens, fresh=joined.fresh)
         return jax.tree.map(lambda one, other: jnp.where(after.fresh, other, one), joined, dropped)
     return join
@@ -80,17 +82,28 @@ def joined(decay, *, numerators: Callable = _weighed, denominators: Callable = _
 
 def _parameters(time_decay, time_first, key, value, state):
     """The decay, bonus and entering carry in the working dtype, and the common output dtype.
-    With no state the past is empty, with zero numerator and denominator and maximum `EMPTY`."""
+    With no state the past is empty, with zero numerator and denominator and maximum `EMPTY` at no age."""
     dtype = jnp.result_type(key, value)
     work = at_least_fp32(dtype)
     batch, _, channels = key.shape
     if state is None:
         # An empty state enters as the call's operands vary (`varying_like`), a checked map's rows.
-        empty = (jnp.zeros((batch, channels), work), jnp.zeros((batch, channels), work),
-                 jnp.full((batch, channels), EMPTY, work))
-        state = varying_like(jnp.stack(empty, axis=1), key, value)
-    return (-jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work),
-            jnp.asarray(state, work), dtype)
+        zero = jnp.zeros((batch, channels), work)
+        state = varying_like(composites.wkv4_carry(zero, zero, jnp.full_like(zero, EMPTY), zero), key, value)
+    else:
+        state = _carried(jnp.asarray(state), work)
+    return -jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work), state, dtype
+
+
+def _carried(state, work):
+    """A given carry in `work`: fla's of three parts, its eps a key of no age, or `wkv4`'s, its age's count
+    kept whole across widths (`composites.wkv4_carry`)."""
+    if state.shape[1] == 3:
+        return jnp.concatenate([state.astype(work), jnp.zeros_like(state[:, :1], work)], axis=1)
+    if state.dtype == work:
+        return state
+    return composites.wkv4_carry(*(state[:, part].astype(work) for part in range(3)),
+                                 composites.wkv4_ages(state))
 
 
 def _operands(time_decay, time_first, key, value, state):
@@ -133,11 +146,14 @@ def _walk(key, value, decay, bonus, state, *given):
 
 def wkv4(time_decay, time_first, key, value, state=None, starts=None):
     """RWKV4's WKV over a sequence. `time_decay` and `time_first` `[C]` (the decay `w = -exp(time_decay)`,
-    the bonus `u`), `key` and `value` `[B, S, C]`; `state` `[B, 3, C]` the carry entering (fla's alpha,
-    beta and eps; an empty past where None); `starts` `[B, S]` each packed document's first token, which
-    enters an empty past. Returns `(out [B, S, C] in the inputs' dtype, state [B, 3, C] in at least fp32)`,
-    as fla's `fused_recurrent_rwkv4` (its state's last token), on Rime's normalized walk or the portable
-    scan (`scanned`). A call of no tokens returns the entering carry."""
+    the bonus `u`), `key` and `value` `[B, S, C]`; `state` `[B, 4, C]` the carry entering, an empty past where
+    None: fla's alpha and beta, then its eps as the key it came from and the tokens since (`eps = fma(age, w,
+    key)`; the count's bits in the carry's dtype, which no gradient reaches, so pass the carry on as it is),
+    so a sequence split over calls gives the outputs and gradients of one call. fla's own `[B, 3, C]` is read
+    as a key of no age. `starts` `[B, S]` is each packed document's first token, which enters an empty past.
+    Returns `(out [B, S, C] in the inputs' dtype, state [B, 4, C] in at least fp32)`, as fla's
+    `fused_recurrent_rwkv4` (its state's last token), on Rime's normalized walk or the portable scan
+    (`scanned`). A call of no tokens returns the entering carry."""
     if key.shape[1] == 0:
         *_, state, dtype = _parameters(time_decay, time_first, key, value, state)
         return jnp.zeros(key.shape, dtype), state
@@ -165,21 +181,23 @@ def scanned(time_decay, time_first, key, value, state=None, starts=None):
     batch, length, channels = key.shape
     fresh = (jnp.zeros((batch, length), bool) if starts is None else jnp.asarray(starts, bool))[..., None]
     fresh = jnp.broadcast_to(fresh, key.shape)
-    entering = SpanCarry(state[:, 0, None], state[:, 1, None], state[:, 2, None],
-                         jnp.zeros((batch, 1, channels), key.dtype), jnp.zeros((batch, 1, channels), bool))
-    tokens = SpanCarry(value, jnp.ones_like(key), key, jnp.ones_like(key), fresh)
+    age = composites.wkv4_ages(state)[:, None]
+    entering = SpanCarry(state[:, 0, None], state[:, 1, None], state[:, 2, None], age, jnp.zeros_like(age),
+                         jnp.zeros((batch, 1, channels), bool))
+    tokens = SpanCarry(value, jnp.ones_like(key), key, jnp.zeros_like(key, age.dtype),
+                       jnp.ones_like(key, age.dtype), fresh)
     spans = jax.tree.map(lambda first, rest: jnp.concatenate([first, rest], axis=1), entering, tokens)
     carried = jax.lax.associative_scan(joined(decay), spans, axis=1)
     # Each token reads the carry before it (an empty one at a document's first token) and itself at its
     # bonus.
     before = jax.tree.map(lambda x: x[:, :-1], carried)
     numerator, denominator = (jnp.where(fresh, 0.0, x) for x in (before.numerator, before.denominator))
-    top = jnp.where(fresh, EMPTY, before.top)
+    top = jnp.where(fresh, EMPTY, _aged(before.key, before.age, decay))
     own = bonus + key
     tau = jnp.maximum(own, top)
     past, present = jnp.exp(top - tau), jnp.exp(own - tau)
     out = (past * numerator + present * value) / (past * denominator + present)
-    final = jnp.stack([carried.numerator[:, -1], carried.denominator[:, -1], carried.top[:, -1]], axis=1)
+    final = composites.wkv4_carry(*(part[:, -1] for part in carried[:4]))
     return out.astype(dtype), final
 
 

@@ -96,7 +96,9 @@ from .walks import (
     selective_scan,
     selective_scan_bwd,
     wkv4,
+    wkv4_ages,
     wkv4_bwd,
+    wkv4_carry,
     wkv4_meaning,
 )
 
@@ -177,6 +179,8 @@ __all__ = [
     "top_k_mask",
     "verdict",
     "wkv4",
+    "wkv4_ages",
     "wkv4_bwd",
+    "wkv4_carry",
     "wkv4_meaning",
 ]

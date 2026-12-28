@@ -15,6 +15,7 @@ import numpy as np
 from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import assert_as_exact
 
+from dew._rime import composites
 from dew.nn.kernels import diagonal, generation, rwkv4
 from dew.nn.kernels.selection import KernelRefused
 
@@ -77,7 +78,18 @@ def token_by_token(x, g, state, starts):
     return jnp.moveaxis(out, 0, 1), final
 
 
-TRUTHS = {"diagonal_scan": token_by_token, "wkv4": rwkv4.recurrent_wkv4}
+@functools.cache
+def counted(fn):
+    """An RWKV4 walk `fn`, its final carry's age a count (`composites.wkv4_ages`): each arm holds the count's
+    bits at its carry's width, float32's or the truth's float64's, and so compares it by value."""
+    def run(*operands):
+        out, final = fn(*operands)
+        return out, final.at[:, 3].set(composites.wkv4_ages(final).astype(final.dtype))
+
+    return run
+
+
+TRUTHS = {"diagonal_scan": token_by_token, "wkv4": counted(rwkv4.recurrent_wkv4)}
 """Each op's recurrence a token at a time, its cells' truth in float64: fla's naive HGRN and its RWKV4."""
 
 
@@ -106,15 +118,16 @@ def _diagonal_draw(seed: int, length: int, dtype, packed: bool):
 
 def _wkv4_draw(seed: int, length: int, dtype, packed: bool):
     """RWKV4's operands: a channel's decay and bonus, keys spread over a few units (the running maximum's
-    range) and values in `dtype`, a carry entering whose denominator is positive and numerator its values'
-    mean's scale, fp32, the documents (`_starts`) and the cotangents last."""
+    range) and values in `dtype`, fla's carry entering (three parts, `rwkv4.wkv4` reads its eps as a key of no
+    age) whose denominator is positive and numerator its values' mean's scale, fp32, the documents
+    (`_starts`) and the cotangents last, the final carry's of four parts."""
     normal = np.random.default_rng([1455, seed, length]).standard_normal
     time_decay, time_first = normal((WIDE,)), normal((WIDE,))
     key, value = 2.0 * normal((ROWS, length, WIDE)), normal((ROWS, length, WIDE))
     beta = np.exp(normal((ROWS, WIDE)))
     state = np.stack([beta * normal((ROWS, WIDE)), beta, normal((ROWS, WIDE))], axis=1)
     starts = _starts(np.random.default_rng([1455, seed]), length, packed)
-    cotangents = (normal(key.shape).astype(dtype), normal(state.shape).astype(np.float32))
+    cotangents = (normal(key.shape).astype(dtype), normal((ROWS, 4, WIDE)).astype(np.float32))
     return (time_decay.astype(np.float32), time_first.astype(np.float32), key.astype(dtype),
             value.astype(dtype), state.astype(np.float32), starts, cotangents)
 
@@ -125,7 +138,7 @@ def _step(choice: str, kernel: str):
         with generation.chosen(**{choice: kernel}):
             if choice == "diagonal_scan":
                 return diagonal.diagonal_scan(*operands[:3], starts=operands[3])
-            return rwkv4.wkv4(*operands)
+            return counted(rwkv4.wkv4)(*operands)
 
     return differentiated(run)
 
