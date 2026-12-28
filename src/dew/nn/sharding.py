@@ -2088,8 +2088,11 @@ def _digest(boxes: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str
     return hashlib.sha256(repr(_facts.stated((dict(boxes), dict(dispatches)))).encode()).hexdigest()
 
 
+_UNBOUND = _digest({}, {})
+"""The digest of no tables bound (`_BOUND`'s outside any `boxed`)."""
+
 _BOUND: contextvars.ContextVar[str] = _cache.captured_variable(
-    contextvars.ContextVar("bound_tables", default=_digest({}, {})), keyed=True)
+    contextvars.ContextVar("bound_tables", default=_UNBOUND), keyed=True)
 """The digest of the tables `boxed` binds (`_BOXED`, `_DISPATCHED`): what a trace around a rule's call keys
 on as the call carries them to the rule's later trace (`dew._cache.captured`), a held span whose rules read
 either then traced again under other tables, taken under alike ones."""
