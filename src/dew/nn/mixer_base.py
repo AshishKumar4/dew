@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
+import jax
 import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
@@ -31,7 +32,26 @@ from dew.nn.value_experts import ValueExperts
 
 if TYPE_CHECKING:
     from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels.hooks import Hook
     from dew.nn.protocols import IndexedMixer
+
+class PassKV(NamedTuple):
+    """What a looped block's first pass publishes of an attention layer for its later passes to read
+    (`MixerContext.pass_kv`: the Loop-Pass Transformer's shared causal keys, arXiv 2610.02383): the keys and
+    values its kernel read, `[B, S, Hkv, D]` and `[B, S, Hkv, Dv]`, after its rotary, norms, value scale and
+    `k_eq_v`, but for a norm and rotation the call leaves to its launch (`prologue`); each key's place
+    `[B, S]`, what causality and a window count; and each key's document `[B, S]`, None where the call
+    packs none. Arrays and a hook's static function alone, so a loop's scan carries it, a remat keeps it and
+    a mesh splits it as it splits a call's keys."""
+
+    keys: jax.Array
+    values: jax.Array
+    key_places: jax.Array
+    documents: jax.Array | None
+    prologue: Hook | None = None
+    """The key prologue the launch applies to the keys (their norm and rotation at their own angles), where
+    the call's route leaves it to the launch; None where they arrive as read."""
+
 
 @dataclasses.dataclass(frozen=True)
 class MixerContext:
@@ -80,6 +100,14 @@ class MixerContext:
     pass_selection: str | None = None
     """The name a looped layer's first pass publishes its sparse selection under and its later ones read it
     by (`Loop.share_selection`, `dew.nn.qsa.pass_selection`); None where every call chooses its own."""
+    pass_kv: str | None = None
+    """The name a looped block's first pass publishes its keys and values under (`PassKV`, in the call's
+    `kv_store`) and its later passes read them by, a later pass's query attending one softmax over the first
+    pass's keys of its causal prefix and its own pass's keys of its window (`pass_kv_window`):
+    `Loop.pass_kv_window`, the Loop-Pass Transformer's; None where every pass attends its own keys alone."""
+    pass_kv_window: int | None = None
+    """How far back a later pass's query reads its own pass's keys beside the first pass's prefix: those at
+    places `[i - pass_kv_window, i]`, its own among them at 0; None where `pass_kv` is."""
     sliding_window: int | None = None
     bidirectional_window: bool = False
     """Whether a non-causal layer keeps `sliding_window` on both sides of a
@@ -240,6 +268,9 @@ class MixerBase:
     shares_pass_selection = False
     """Whether the mixer this kind builds reads its sparse selection from the loop's first pass where the
     context names it (`MixerContext.pass_selection`, `Loop.share_selection`): QSA's."""
+    reads_pass_kv = False
+    """Whether the mixer this kind builds publishes its keys on a loop's first pass and reads them on its
+    later ones beside its own where the context names them (`MixerContext.pass_kv`, `PassKV`): attention's."""
 
     draws_init_std = False
     """Whether the mixer this kind builds draws its projections at the context's `init_std` and

@@ -690,6 +690,7 @@ class CausalTransformer(LinearProducts):
             "attention_chunk": kind.chunk,
             "k_eq_v": self.attention_k_eq_v and kind.window is None,
             "kv_shared": kv_shared, "kv_store_key": layer_type, "pass_selection": selection,
+            "pass_kv": None, "pass_kv_window": None,
             "partial_rotary_factor": kind.partial_rotary_factor, "attention_sinks": kind.sinks,
             "qk_norm": kind.qk_norm, "init_std": self.init_stds[0], "output_init_std": self.init_stds[1],
             "precision": self.precision, "dex": dex, "dex_start": dex_start,
