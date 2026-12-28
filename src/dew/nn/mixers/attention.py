@@ -999,8 +999,9 @@ class CausalSelfAttention(nn.Module):
                  {'k_conv': self.k_conv.cache_spec(rows), 'v_conv': self.v_conv.cache_spec(rows)})
         if not self.ctx.causal or self.ctx.kv_shared:
             return convs
-        held = pass_keys.ring(self, rows) if later and self.ctx.pass_kv is not None else {
-            **self._kv_spec(rows).leaves(), **cursor(rows)}
+        window = self.ctx.pass_kv_window if later else None
+        held = (pass_keys.ring(self, rows, window) if window is not None
+                else {**self._kv_spec(rows).leaves(), **cursor(rows)})
         return {**held, **convs}
 
     @nn.nowrap

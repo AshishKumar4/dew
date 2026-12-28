@@ -46,9 +46,9 @@ from dew.nn.kv_cache import (
     compute_dtype,
     cursor,
     kept,
-    ring_places,
     unpaged,
 )
+from dew.nn.kv_rings import ring_places
 from dew.nn.norms import RMSNorm
 from dew.nn.precision import at_least_fp32, capped_logits, float32_dot_general, widened
 from dew.nn.rope import rotary_freqs, rotate

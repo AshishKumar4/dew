@@ -119,13 +119,6 @@ but one of a document a row (`KVCache.documents`): a cached call's tokens read t
 alone, however many a row holds."""
 SCALES = frozenset({"key_scale", "value_scale"})
 """A quantized pool's scale leaves (`scale_shape`)."""
-RING = ("ring_key", "ring_value")
-"""A loop's later pass's own keys and values of its window (`Loop.pass_kv_window`), each row's last places
-in a ring (`ring_spec`), read beside its first pass's whole store (`FIRST_PASS`)."""
-FIRST_PASS = "first_pass"
-"""Where a loop's later pass reads its first pass's store of its layer (`Loop.pass_kv_window`): that store,
-as the first pass keeps it, shown in the later pass's own cache under this name (`with_first`), read and
-never written there."""
 INDEX_KEYS, INDEX_PLACES, INDEX_STARTS = "qsa_index_keys", "qsa_index_places", "qsa_index_starts"
 INDEX_WINDOWS, INDEX_FIRSTS = "qsa_windows", "qsa_window_firsts"
 """A QSA layer's slot leaves (`SlotLeaf`): its indexer's raw keys and their rotary places and each slot's
@@ -192,19 +185,6 @@ def cache_of(module: nn.Module, rows: int) -> CacheSpec:
     none."""
     return module.cache_spec(rows) if isinstance(module, HoldsCache) else {}
 
-
-@runtime_checkable
-class HoldsLaterCache(Protocol):
-    """A module whose decode cache in a loop's later pass is other than its first pass's (`later_cache_of`):
-    a ring of its own keys of its window beside its first pass's store (`Loop.pass_kv_window`, `RING`)."""
-
-    def later_cache_spec(self, rows: int) -> CacheSpec: ...
-
-
-def later_cache_of(module: nn.Module, rows: int) -> CacheSpec:
-    """`module`'s decode cache for `rows` rows in a loop's later pass (`HoldsLaterCache`), else its own
-    (`cache_of`)."""
-    return module.later_cache_spec(rows) if isinstance(module, HoldsLaterCache) else cache_of(module, rows)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -355,6 +335,11 @@ def holding(rows: jax.Array | None) -> contextlib.AbstractContextManager[None]:
     its writer placed none at; row 17668: it moved an offloaded pool's every entry a token).
     `kv_retention.kept_rows` keeps the rows' leaves a store writes none of."""
     return scoped(_HELD, rows)
+
+
+def held_rows() -> jax.Array | None:
+    """The rows `holding` holds, `[rows]` bool, None where it holds none."""
+    return _HELD.get()
 
 
 def pooled_as(entering: Mapping, current: Mapping | None) -> dict:
@@ -2209,52 +2194,6 @@ def cache_positions(module: nn.Module, batch: int, length: int, valid) -> jax.Ar
     return positions
 
 
-def ring_places(count: jax.Array, size: int) -> jax.Array:
-    """Each slot's place in a ring of `size` slots after `count` `[rows]` places were written into it, each
-    at its place modulo `size`: the latest place below the count a slot holds, negative where the count
-    has reached no place of it, so the slot holds none (`ring_written`, `block_draft.ContextStore`)."""
-    slots = jnp.arange(size)[None]
-    return count[:, None] - 1 - jnp.mod(count[:, None] - 1 - slots, size)
-
-
-def ring_spec(rows: int, size: int, kv_heads: int, head_dim: int, value_dim: int, dtype) -> CacheSpec:
-    """A loop's later pass's ring of `size` slots a row (`RING`, `Loop.pass_kv_window`): its keys and values
-    as its layer computes them, in no page and no format of its cache's, whose length is the first pass's
-    store's, and its cursor, each row's count of places, which places each slot (`ring_places`)."""
-    return {RING[0]: Opened((rows, size, kv_heads, head_dim), dtype),
-            RING[1]: Opened((rows, size, kv_heads, value_dim), dtype), **cursor(rows)}
-
-
-def ring_written(module: nn.Module, spec: CacheSpec, key: jax.Array, value: jax.Array,
-                 positions: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """The keys and values `module`'s ring (`ring_spec`'s `spec`) held as the call entered it, then the
-    call's `key` and `value` `[rows, tokens, ...]`, and each one's place `[rows, size + tokens]` (the call's
-    `positions`, -1 padding, its cursor advanced past them, `cache_positions`), -1 where none is held; the
-    ring left holding each slot's latest place, a held row's (`holding`) as it entered. Under a staged call
-    (`staged`) the ring is kept after each token, so a commit keeps any prefix of the call."""
-    held = cache_variables(module, {name: spec[name] for name in RING})
-    size = held[RING[0]].value.shape[1]
-    count = module.get_variable("cache", CURSOR)
-    before = count - jnp.sum(positions >= 0, axis=1, dtype=jnp.int32)
-    places = jnp.concatenate([ring_places(before, size), positions], axis=1)
-    keys, values = (jnp.concatenate([held[name].value, incoming], axis=1)
-                    for name, incoming in zip(RING, (key, value), strict=True))
-    rows = _HELD.get()
-    written = positions if rows is None else jnp.where(rows[:, None], -1, positions)
-    # The latest place each token leaves the ring holding (its own, or the one before it past padding), the
-    # call's last alone unless a commit may keep a prefix of it.
-    reached = jax.lax.cummax(jnp.maximum(written, before[:, None] - 1), axis=1)
-    reached = reached if is_staged() else reached[:, -1:]
-    joined = jnp.concatenate([places[:, :size], written], axis=1)
-    owns = (joined >= 0)[:, None, None, :] & (joined[:, None, None, :] <= reached[:, :, None, None]) & (
-        jnp.mod(joined, size)[:, None, None, :] == jnp.arange(size)[None, None, :, None])
-    index = jnp.argmax(jnp.where(owns, joined[:, None, None, :], -1), axis=-1)
-    for name, stored in zip(RING, (keys, values), strict=True):
-        ring = jnp.moveaxis(jax.vmap(lambda each, at: each[at])(stored, index), 1, 0)
-        kept(held[name], ring if is_staged() else ring[0], name)
-    return keys, values, places
-
-
 def appended_slots(index: jax.Array, valid: jax.Array) -> jax.Array:
     """Each real token's (`valid`, `[rows, tokens]`) slot after its row's cursor `index` `[rows]`, its row's
     tokens in order, -1 for padding (`cache_positions`)."""
@@ -2508,50 +2447,6 @@ def cached_validity(module: nn.Module, length: int) -> jax.Array:
     a step on Qwen3-0.6B, 0.6% of a 32-slot serving step on an RTX 4080
     (docs/performance.md)."""
     return filled_slots(module.get_variable("cache", CURSOR), length)
-
-
-@dataclasses.dataclass(frozen=True)
-class Reading(Append):
-    """A loop's later pass's read of its first pass's store at its layer (`FIRST_PASS`): what that pass
-    wrote this call, read as that pass reads it, none of it written again."""
-
-    def __call__(self, key: jax.Array, value: jax.Array, *, cut: bool = False
-                 ) -> tuple[jax.Array, jax.Array]:
-        return self.store.read(cut=cut)
-
-    def places(self, places: jax.Array) -> jax.Array:
-        return self.store.read_places()
-
-    def documents(self, segments: jax.Array | None) -> jax.Array:
-        if not self.store.layout.documents:
-            return cached_validity(self.store.module, self.store.keys_read).astype(jnp.int32)
-        return self.store.read_slots(DOCUMENTS)
-
-    def groups(self, name: str, groups: jax.Array | None) -> jax.Array:
-        return self.store.read_groups(name)
-
-
-def with_first(own: Mapping, first: Mapping) -> dict:
-    """A later pass's cache entry `own` of a layer, its first pass's entry `first` of the layer beside it:
-    each store of `first` (a module's cache holding keys) under `FIRST_PASS` in `own`'s module at the same
-    path, which reads it there (`decoder_stack.PassView`)."""
-    if "cached_key" in first:
-        return {**own, FIRST_PASS: dict(first)}
-    return {**own, **{name: with_first(own.get(name, {}), entry) for name, entry in first.items()
-                      if isinstance(entry, Mapping) and _holds_store(entry)}}
-
-
-def _holds_store(tree: Mapping) -> bool:
-    """Whether `tree` holds a store's keys (`with_first`)."""
-    return "cached_key" in tree or any(isinstance(entry, Mapping) and _holds_store(entry)
-                                       for entry in tree.values())
-
-
-def without_first(entry):
-    """A cache entry without the first pass's stores `with_first` showed in it."""
-    if not isinstance(entry, Mapping):
-        return entry
-    return {name: without_first(held) for name, held in entry.items() if name != FIRST_PASS}
 
 
 def open_kv_cache(module: nn.Module, spec: KVSpec, key: jax.Array | jax.ShapeDtypeStruct, *,

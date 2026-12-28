@@ -46,8 +46,8 @@ from ..host_memory import Index, fetched_at, fetched_layer, fetched_row, fetched
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
-from ..kv_cache import (STAGED, cache_at_layer, cache_from_layer, pooled_as, regrouped_rows, with_first,
-                        without_first)
+from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, pooled_as, regrouped_rows
+from ..kv_rings import with_first, without_first
 from ..moe import ROUTER_COLLECTION
 from ..pass_rules import (
     SAMPLERS,
@@ -521,8 +521,8 @@ class Loop:
     over both (`MixerContext.pass_kv`). Each layer's are its row of one publication (`PASS_KV`,
     `PassPublished`), so like layers stay one scanned run, and the first pass's keys cross a backprop cut
     as its state does. Over a decode cache the first pass keeps its whole store and publishes none, and each
-    later pass reads it where it lies (`kv_cache.FIRST_PASS`) beside a ring of its own last pass_kv_window +
-    1 places (`kv_cache.ring_spec`), a speculative verify's ring kept a token at a time. None: every pass
+    later pass reads it where it lies (`kv_rings.FIRST_PASS`) beside a ring of its own last pass_kv_window +
+    1 places (`kv_rings.ring_spec`), a speculative verify's ring kept a token at a time. None: every pass
     attends its own keys alone. Not beside `shared_cache`, whose passes write one cache entry. A decoder's
     alone: a DiT's or a U-Net's loop is refused it."""
 
@@ -880,7 +880,7 @@ class PassView:
     count: int
     firsts: bool = False
     """Whether the pass reads its first pass's stores of its layers beside its own cache entries, each layer's
-    stored under its own name (`kv_cache.with_first`): a later pass of a loop whose attention reads its first
+    stored under its own name (`kv_rings.with_first`): a later pass of a loop whose attention reads its first
     pass's keys (`Loop.pass_kv_window`)."""
     held: dict = dataclasses.field(default_factory=dict)
 

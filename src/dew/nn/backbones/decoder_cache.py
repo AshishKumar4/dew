@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING
 
 from flax import linen as nn
 
-from ..kv_cache import CacheSpec, cache_of, later_cache_of, stacked_spec
+from ..kv_cache import CacheSpec, cache_of, stacked_spec
+from ..kv_rings import later_cache_of
 from ..rope import LongRopeScaling
 from ..sharding import pipeline_stages
 from . import decoder_stages
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
 
 def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
     """`model`'s trunk's decode cache for `rows` rows: its layers', its loop's passes' (a later pass's
-    layer's its own there, `kv_cache.later_cache_of`) and its own holders' (the module doc)."""
+    layer's its own there, `kv_rings.later_cache_of`) and its own holders' (the module doc)."""
     storage = model.variables
     staged = stored_by_stage(storage)
     banked = not staged and pipeline_stages() == 1 and 'params' in model.banked_collections()
@@ -43,7 +44,7 @@ def trunk_cache(model: CausalTransformer, rows: int) -> CacheSpec:
         layout = decoder_stages.resident_view(model, decode=True)
     else:
         layout = StackView.plain(0, model.num_layers)
-    of = functools.partial(_layer_caches, model, rows, layout, banked=banked, staged=staged)
+    of = functools.partial(_layer_caches, model, rows, layout, banked=banked, staged=bool(staged))
     layers = of(cache_of)
     loop = model.loop
     later = layers if loop is None or loop.pass_kv_window is None else of(later_cache_of)

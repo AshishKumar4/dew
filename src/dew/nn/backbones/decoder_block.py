@@ -68,7 +68,8 @@ from ..inputs import (
     routing_blocks,
 )
 from ..kernels.router import WEIGHT_SUM_EPSILON
-from ..kv_cache import CacheSpec, cache_of, later_cache_of
+from ..kv_cache import CacheSpec, cache_of
+from ..kv_rings import later_cache_of
 from ..mlp import GatedMLP
 from ..moe import GROUPED_MATMULS, SparseMLP
 from ..ngpt import NGPT, stepped
@@ -1409,7 +1410,7 @@ class DecoderBlock(nn.Module):
 
     @nn.nowrap
     def later_cache_spec(self, rows: int) -> CacheSpec:
-        """The layer's decode cache in a loop's later pass: its mixer's there (`kv_cache.later_cache_of`)."""
+        """The layer's decode cache in a loop's later pass: its mixer's there (`kv_rings.later_cache_of`)."""
         return self.cache_spec(rows, later=True)
 
     @nn.nowrap

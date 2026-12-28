@@ -55,7 +55,8 @@ from ..attention_residuals import LayerRows, PassRead, ReadBank, SpannedRecord
 from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
-from ..kv_cache import holding, without_first
+from ..kv_cache import holding
+from ..kv_rings import without_first
 from ..kv_retention import kept_rows
 from ..mixer_base import MixerBase
 from ..moe import passed_with
@@ -2069,8 +2070,7 @@ class _Passes:
     def own_view(self, step: int):
         first, end = self.span
         offset = pass_offset(self.loop, self.model.num_layers, step, self.block)
-        return self.shared or PassView(offset, first, end - first,
-                                       firsts=step >= 1 and self.loop.pass_kv_window is not None)
+        return self.shared or PassView(offset, first, end - first, self.loop.pass_kv_window is not None)
 
     def pass_rng(self, step, part: int) -> dict[str, jax.Array] | None:
         """Per-logical-pass RNG keys (`part=0` exit coda, `part=1` repeated block; row 17710)."""
@@ -2173,7 +2173,7 @@ class _Passes:
         layers = model.num_layers
         first, end = self.span
         views = [PassView(pass_offset(loop, layers, step, self.block), first, end - first,
-                          firsts=step >= 1 and loop.pass_kv_window is not None) for step in steps]
+                          loop.pass_kv_window is not None) for step in steps]
         if exits_after:
             # A stop's pass, its exit read after it, the coda under that exit's own entries (`_exit_state`).
             if end < layers:

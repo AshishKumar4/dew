@@ -1,6 +1,6 @@
 """A looped block's later passes reading their first pass's keys over a decode cache (`Loop.pass_kv_window`):
-the first pass's whole store read where it lies (`kv_cache.FIRST_PASS`), each later pass's own keys of its
-window in a ring (`kv_cache.ring_written`), and a speculative verify's ring kept a token at a time."""
+the first pass's whole store read where it lies (`kv_rings.FIRST_PASS`), each later pass's own keys of its
+window in a ring (`kv_rings.ring_written`), and a speculative verify's ring kept a token at a time."""
 
 import jax
 import jax.numpy as jnp

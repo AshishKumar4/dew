@@ -16,7 +16,8 @@ from flax import linen as nn
 from dew.nn.backbones.decoder_block import ReadsMixing
 from dew.nn.flops import counted_flops, parameter_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, PredictionPhase
-from dew.nn.kv_cache import CacheSpec, cache_of, later_cache_of
+from dew.nn.kv_cache import CacheSpec, cache_of
+from dew.nn.kv_rings import later_cache_of
 from dew.nn.mixer_base import MixerBase, MixerContext, joined_lane_states
 from dew.nn.precision import scaled
 from dew.nn.protocols import (
@@ -125,7 +126,7 @@ class ParallelMixers(nn.Module):
 
     @nn.nowrap
     def later_cache_spec(self, rows: int) -> CacheSpec:
-        """Each branch's decode cache in a loop's later pass (`kv_cache.later_cache_of`)."""
+        """Each branch's decode cache in a loop's later pass (`kv_rings.later_cache_of`)."""
         return self.cache_spec(rows, of=later_cache_of)
 
     def __call__(self, x, call: MixerCall = PLAIN_CALL, *, train: bool = False,

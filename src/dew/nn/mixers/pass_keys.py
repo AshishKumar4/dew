@@ -2,8 +2,8 @@
 Transformer's, arXiv 2610.02383): what a first pass publishes (`PassKV`, `passed`) and the two sources of
 keys a later pass's queries attend in one softmax (`sources`, `sourced`), each its own run of keys, laid
 one after the other. Over a cache a first pass publishes none: a later pass reads its first pass's store of
-its layer where it lies (`opened`, `kv_cache.FIRST_PASS`) and keeps its own keys of its window alone, in a
-ring (`ringed`, `kv_cache.ring_written`), which its queries read beside that store (`cached`)."""
+its layer where it lies (`opened`, `kv_rings.FIRST_PASS`) and keeps its own keys of its window alone, in a
+ring (`ringed`, `kv_rings.ring_written`), which its queries read beside that store (`cached`)."""
 
 from __future__ import annotations
 
@@ -19,8 +19,17 @@ from dew.nn.attention import AttentionImpl, chosen_attention
 from dew.nn.attention_masks import KeyBits, visibility_mask
 from dew.nn.documents import CrossDocuments, document_begins
 from dew.nn.kernels.hooks import NO_HOOK, Hook, prologued
-from dew.nn.kv_cache import (FIRST_PASS, Append, CacheSpec, KVSpec, KVStore, Reading, cache_positions,
-                             compute_dtype, open_kv_cache, ring_spec, ring_written, rotated)
+from dew.nn.kv_cache import (
+    Append,
+    CacheSpec,
+    KVSpec,
+    KVStore,
+    cache_positions,
+    compute_dtype,
+    open_kv_cache,
+    rotated,
+)
+from dew.nn.kv_rings import FIRST_PASS, Reading, ring_spec, ring_written
 from dew.nn.mixer_base import PassKV
 from dew.nn.visibility import window_sides
 
@@ -39,7 +48,7 @@ class OwnWindow(NamedTuple):
 
 
 class FirstPass(nn.Module):
-    """A later pass's reading of its first pass's store at its layer (`kv_cache.FIRST_PASS`), as `spec`
+    """A later pass's reading of its first pass's store at its layer (`kv_rings.FIRST_PASS`), as `spec`
     states it."""
 
     spec: KVSpec
@@ -49,17 +58,17 @@ class FirstPass(nn.Module):
         return KVStore.open(self, self.spec)
 
 
-def ring(module: CausalSelfAttention, rows: int) -> CacheSpec:
-    """The ring a later pass keeps of its own keys of its window (`kv_cache.ring_spec`), `pass_kv_window + 1`
+def ring(module: CausalSelfAttention, rows: int, window: int) -> CacheSpec:
+    """The ring a later pass keeps of its own keys of its `window` (`kv_rings.ring_spec`), `window + 1`
     slots a row, as `module` computes its keys and values."""
     ctx = module.ctx
-    return ring_spec(rows, ctx.pass_kv_window + 1, ctx.num_kv_heads, ctx.head_dim, module.value_dim,
+    return ring_spec(rows, window + 1, ctx.num_kv_heads, ctx.head_dim, module.value_dim,
                      compute_dtype(module, ctx.dtype))
 
 
 def opened(module: CausalSelfAttention, spec: KVSpec, key, *, valid) -> tuple[jax.Array, Append]:
     """A cached call's slots of its tokens and its store (`kv_cache.open_kv_cache`, as `spec` states it); a
-    later pass's, whose cache shows its first pass's store (`kv_cache.FIRST_PASS`), its own cursor's and
+    later pass's, whose cache shows its first pass's store (`kv_rings.FIRST_PASS`), its own cursor's and
     that store, read alone (`Reading`): its own keys it keeps in its ring (`ringed`)."""
     if module.ctx.pass_kv is None or not module.has_variable('cache', FIRST_PASS):
         return open_kv_cache(module, spec, key, valid=valid)
@@ -74,8 +83,8 @@ def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array
     take them: its first pass's publication in an uncached call (`MixerContext.pass_kv`, `passed`), its own
     keys of its window over a cache (`ringed`, beside its first pass's store, `opened`); else None, a first
     pass's, whose cached call publishes none."""
-    if isinstance(append, Reading):
-        return ringed(module, key, value, append), key, prologues
+    if isinstance(append, Reading) and (window := module.ctx.pass_kv_window) is not None:
+        return ringed(module, key, value, append, window), key, prologues
     name = module.ctx.pass_kv
     if name is None or kv_store is None or decode:
         return None, key, prologues
@@ -85,17 +94,19 @@ def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array
     return passed(kv_store, name, key, value, places, documents, prologues)
 
 
-def ringed(module: CausalSelfAttention, key: jax.Array, value: jax.Array, append: Reading) -> OwnWindow:
-    """A later pass's own keys of its window in a cached call (`kv_cache.ring_written`): its ring's as the
-    call entered it, then the call's, the ring left keeping each row's last `pass_kv_window + 1` places, its
-    keys in its first pass's store's basis. A relative bias scores its keys at their slots of one store
+def ringed(module: CausalSelfAttention, key: jax.Array, value: jax.Array, append: Reading, window: int
+           ) -> OwnWindow:
+    """A later pass's own keys of its `window` in a cached call (`kv_rings.ring_written`): its ring's as the
+    call entered it, then the call's, the ring left keeping each row's last `window + 1` places, its keys
+    in its first pass's store's basis. A relative bias scores its keys at their slots of one store
     (`_logit_bias`), and QSA chooses keys of its own: neither reads both sources, each refused by name."""
     refused = [name for name, held in (("a relative bias", module.relative_bias is not None),
                                        ("QSA's chosen keys", module.qsa is not None)) if held]
     if refused:
         raise ValueError(f"{module.name}: a later pass's cached call reads its first pass's store beside its "
                          f"own keys, which {' and '.join(refused)} reads as one store")
-    keys, values, places = ring_written(module, ring(module, key.shape[0]), key, value, append.positions)
+    keys, values, places = ring_written(module, ring(module, key.shape[0], window), key, value,
+                                         append.positions)
     rotation = append.store.rotation
     return OwnWindow(keys if rotation is None else rotated(keys, rotation), values, places)
 
