@@ -150,15 +150,16 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
                          valid=None if valid is None else jnp.concatenate([valid, valid], axis=-1))
 
 
-def windowed(seen: jax.Array, width: int, places: jax.Array) -> jax.Array:
+def windowed(seen: jax.Array, width: int, real: jax.Array | None) -> jax.Array:
     """A later pass's pairwise visibility `[B, 1, S, 2K]` over both sources from what the call shows each
     query of its own keys, `seen` `[B, 1, S, K]`: the first pass's keys of its causal prefix as it shows
-    them, its own of its last `width + 1` real tokens up to its own, by their `places` `[B, K]` or `[K]`
-    (`counted_places`: a padding slot the place before it, so a padding hole widens no window), whatever
-    later keys groups or a caller's mask show it."""
+    them, its own of its last `width + 1` real tokens up to its own, counted as `sources` counts them (the
+    tokens' validity `real`, `counted`; by index where every slot is real), never by the places a caller's
+    mask states, whatever later keys groups or a caller's mask show it."""
     queries, keys = seen.shape[-2], seen.shape[-1]
-    prefix = (jnp.arange(queries)[:, None] >= jnp.arange(keys)[None, :])[None, None]
-    held = jnp.atleast_2d(jnp.asarray(places, jnp.int32))
+    index = jnp.arange(keys, dtype=jnp.int32)
+    prefix = (index[:queries, None] >= index[None, :])[None, None]
+    held = index[None] if real is None else counted(jnp.broadcast_to(real, (seen.shape[0], keys)))
     near = (held[:, :queries, None] - held[:, None, :] <= width)[:, None]
     return jnp.concatenate([seen & prefix, seen & prefix & near], axis=-1)
 
@@ -186,7 +187,7 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
         laid = joined(shared, masking.key, masking.value, masking.key_places)
         return masking._replace(
             key=laid.key, value=laid.value, key_places=laid.key_places, causal=False, window=None,
-            mask=windowed(seen, width, masking.key_places), documents=None, max_segments=None, valid=None,
+            mask=windowed(seen, width, masking.real), documents=None, max_segments=None, valid=None,
             runs=None,
             groups=type(groups)(), query_places=None, query_slots=None,
             implementation=mask_kernel(masking.query, laid.key, decode=False))
