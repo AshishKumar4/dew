@@ -17,7 +17,7 @@ from dew.batch import unboxed
 from dew.distributed.placement import Layout, MeshSpec
 from dew.nn.attention_blocks import NormalAttention
 from dew.nn.mlp import GatedMLP
-from dew.nn.sharding import boxed, boxed_axes, declared_axes, ruled_boxes
+from dew.nn.sharding import boxed, boxed_axes, declared_axes
 from dew.registry import mixers, models
 
 LAYOUT = MeshSpec(fsdp=2, expert=2, tensor=2)
@@ -160,6 +160,7 @@ def declared(variables, table=None) -> dict[str, tuple | None]:
     rules = Layout().axis_rules
     # The EMA mirrors the variables whole under its field, as a trainer's state holds it.
     ema = (jax.tree_util.DictKey("ema"),)
-    with boxed(ruled_boxes(boxed_axes(variables) if table is None else table, rules)):
-        return {jax.tree_util.keystr(path): declared_axes(path[1:] if path[:1] == ema else path, leaf.ndim)
+    with boxed(boxed_axes(variables) if table is None else table):
+        return {jax.tree_util.keystr(path): declared_axes(path[1:] if path[:1] == ema else path, leaf.ndim,
+                                                          rules)
                 for path, leaf in jax.tree_util.tree_leaves_with_path(unboxed(variables))}
