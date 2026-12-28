@@ -29,9 +29,9 @@ def mode_run(args) -> dict:
     it took and the candidates it says it judged. `args.phased`, over two phases of data, its middle layer
     running one pass in the first (two steps) and two in the second; `args.diloco`, over two groups of a
     device each, which meet every two updates. With `args.failing`, the last process cannot `get` the steps
-    the cache holds, or the first `replace` one in it, and what each process raised is its report; with
-    `first`, the first step's write alone fails and the next takes seconds, and the report counts those begun
-    and those ended by the time the run raised."""
+    the cache holds, or the first `replace` one in it, the run asked for its best model, and what each process
+    raised is its report; with `first`, the first step's write alone fails and the next takes seconds, and the
+    report counts those begun and those ended by the time the run raised."""
     # Read once this process joined its pool, which must be before it reads its devices, as that module does.
     from test_plan import LIMIT, windows
 
@@ -77,7 +77,8 @@ def mode_run(args) -> dict:
 
         with mock.patch.object(LRUCache, args.failing, gone):
             try:
-                trainer.fit(data, steps=args.steps, log_every=100)
+                trainer.fit(data, steps=args.steps, log_every=100, eval_every=2, checkpoint_every=2,
+                            restore_best=True)
             except (OSError, PeerFailure) as failure:
                 return {"raised": type(failure).__name__}
     with Compiles(None) as heard:
