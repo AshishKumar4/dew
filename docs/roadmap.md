@@ -50,7 +50,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617, 20834]
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20727, 20759, 20835, 20846, 20848]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20727, 20759, 20835, 20846]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - The first compile fits. [4090]
