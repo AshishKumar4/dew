@@ -493,9 +493,10 @@ def _stored_rows(kind: str) -> list[_CalibrationRow]:
     return rows
 
 
-PRICE_VERSION = 4
+PRICE_VERSION = 5
 """The layout of a timed config's prices in its `BenchmarkData.metadata` (`_benchmarks`): since v4 its native
-launches and the XLA work around them each hold their price beside their own kernels' times."""
+launches and the XLA work around them each hold their price beside their own kernels' times; since v5 the XLA
+work's the analytic fused price (`facts.Fused(calibrated=False)`), so a refit never fits a scaled price."""
 
 
 def _profile_from_metadata(
@@ -745,7 +746,9 @@ def _xla_side(flat: jcore.Jaxpr, target: targets.GpuTarget) -> _Side | None:
         return _Side(0.0, launches=0)
     if not target.memory_rate or target.memory_rate <= 0:
         return None
-    xla = cost.Fused(target)
+    # The analytic price, which this run's own fused calibrator scales (`_Calibration.fused`), and the one
+    # a calibration's rows are fitted against.
+    xla = cost.Fused(target, calibrated=False)
     total, works = 0.0, []
     for seg, escaping in segments:
         if all(_zero_cost_xla(eq) for eq in seg):
