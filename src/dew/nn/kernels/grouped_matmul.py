@@ -501,10 +501,9 @@ def batched_launched(lhs: jax.Array, rhs: jax.Array, *, out_dtype, trans_rhs: bo
     if selection.forced(generation.Choice.GROUPED_MATMUL) not in (None, RIME.name):
         return None
     out_dt = jnp.dtype(out_dtype)
-    accurate = generation.numerics().accurate
 
     def launch(a: jax.Array, b: jax.Array) -> jax.Array:
-        return _rime_composites.batched_gemm(a, b, output_dtype=out_dt, accurate=accurate)
+        return _rime_composites.batched_gemm(a, b, output_dtype=out_dt)
 
     a_abs = jax.ShapeDtypeStruct(lhs.shape, lhs.dtype)
     b_abs = jax.ShapeDtypeStruct(rhs.shape, rhs.dtype)

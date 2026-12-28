@@ -25,7 +25,6 @@ import jax
 import numpy as np
 
 from dew import _cache, _facts, _records
-from dew._devices import deterministic_ops_requested
 from dew.nn.kernels import generation, lowerings
 from dew.nn.kernels.kernel_names import kernel_of
 from dew.telemetry import derivations
@@ -75,7 +74,7 @@ Refused = tuple[str, tuple[str, ...] | None]
 """A kernel a compile refused, by its name, and the roles its spill stood in where the compile read them
 (`Binary.spilled_in`, empty for a block limit, None when unread): one
 record of both, a kernel once (`_record` joins its roles), so whatever keys, copies or hands on a refusal
-(`derivation_inputs`, `_proposing`, `refusal_snapshot`) carries what a launch's ladder steps by."""
+(`_proposing`, `refusal_snapshot`) carries what a launch's ladder steps by."""
 
 
 @dataclasses.dataclass
@@ -250,18 +249,6 @@ def traced(digest: str) -> Launch | None:
     """The launch this process traced under `digest`, its own or a kernel's identity within it (`named`, a
     report's `launch`), or None."""
     return _LAUNCHES.get(digest)
-
-
-def derivation_inputs(op, arguments: tokamax.BoundArguments, target
-                      ) -> tuple[str, Hashable, frozenset[tuple[Hashable, frozenset[Refused]]], bool]:
-    """What a launch's derivation of its config for `arguments` on `target` reads of the launch and its
-    compiles: the launch's identity (`_identity`: the op, its arguments' shapes and dtypes, its hooks); the
-    whole target, whose facts price its schedules; each config this context's compiles refused it with the
-    roles its kernels spilled in (`refused`, `Refused`), so a refusal recorded after a derivation derives it
-    again; whether the run asked XLA for deterministic ops, which a launch's legality reads, so a flag
-    flipped within a process derives it again."""
-    identity = _identity(op, arguments, target)
-    return identity, target, refusals_of(identity), deterministic_ops_requested()
 
 
 @_facts.traced_fact

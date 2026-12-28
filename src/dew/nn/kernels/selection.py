@@ -324,8 +324,11 @@ def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, .
     from . import generation
 
     if generation.draws():
-        for kernel in op.kernels:
-            if kernel.generic and kernel.refused(case, forced=True) is None:
+        # A draw derives no launch (`generation.drawing`): JAX's own program first, which plans nothing, where
+        # the op has one; a generic kernel that plans its launch to answer (Rime's GEMMs) only where none.
+        for kernel in sorted((kernel for kernel in op.kernels if kernel.generic),
+                             key=lambda kernel: not kernel.portable):
+            if kernel.refused(case, forced=True) is None:
                 return kernel, kernel.name, None, None
     insisted = _named(op, named)
     if insisted is None and not preference:

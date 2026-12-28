@@ -39,10 +39,11 @@ from dew.nn.precision import at_least_fp32
 from dew.optim_schedules import learning_rate
 from dew.state import Count, TrainState
 from dew.telemetry.instrumentation import (
-    NO_FLOPS,
+    CountedFlops,
     StepFlops,
     compilation_cache_counts,
     model_flops_utilization,
+    summed_flops,
 )
 from dew.training.diloco import rated
 from dew.training.display import EXAMPLES_CONSUMED_SCALAR, TrainingDisplay
@@ -221,6 +222,10 @@ class _Watch:
         self.turned = threading.Condition()
 
 
+type Counted = collections.Counter[CountedFlops]
+"""Steps' work as the calls of each counted program they ran (`Interval.flops`)."""
+
+
 @dataclasses.dataclass
 class Interval:
     """What `fit` sums between logs and between checkpoints.
@@ -263,7 +268,9 @@ class Interval:
     computed: int | None = 0
     """The tokens the steps since the last log computed, each its rows' (`Objective.row_tokens`, read from
     the batch's shape), padding included; None where a step's rows declare none."""
-    flops: StepFlops | None = NO_FLOPS
+    flops: Counted | None = dataclasses.field(default_factory=collections.Counter)
+    """The calls of each counted program the steps since the last log ran (`CountedFlops`), which the log sums
+    (`summed_flops`); None once a step's work was unknown."""
     model_counted: bool = False
     tokens_counted: bool = False
     rollout_seconds: float = 0.0
@@ -372,7 +379,7 @@ class Interval:
                 del self.finished[at]
             return time.time() if seen is None else min(time.time(), seen), earlier
 
-    def count(self, batch: Batch, flops: StepFlops | None, loss: jax.Array, finite: jax.Array,
+    def count(self, batch: Batch, flops: CountedFlops | None, loss: jax.Array, finite: jax.Array,
               committed: Committed | None, aux: Mapping[str, jax.Array] | None = None,
               computed: int | None = None, step: int = 0) -> None:
         """Add one step, `step`: its records, its FLOPs, its loss, its optimizer commit, its consumed
@@ -386,7 +393,8 @@ class Interval:
         self.steps += 1
         self.samples += rows_of(batch)
         self.computed = None if self.computed is None or computed is None else self.computed + computed
-        self.flops = None if self.flops is None or flops is None else self.flops + flops
+        self.flops = (None if self.flops is None or flops is None
+                      else self.flops + collections.Counter((flops,)))
         if self.book is None:
             self.book = self.fresh = fresh_book(loss)
         aux = {} if aux is None else aux
@@ -511,7 +519,7 @@ class Interval:
         if counted is not None:
             self.logged_tokens = counted.tokens
         self.since_log, self.samples, self.computed = 0, 0, 0
-        self.flops, self.rollout_seconds, self.waited, self.compiling = NO_FLOPS, 0.0, 0.0, 0.0
+        self.flops, self.rollout_seconds, self.waited, self.compiling = collections.Counter(), 0.0, 0.0, 0.0
         self.rollout_copied = 0
         self.model_counted = self.tokens_counted = False
         self.inspected = None
@@ -729,7 +737,7 @@ class Tally(NamedTuple):
     steps: int
     samples: int
     computed: int | None
-    flops: StepFlops | None
+    flops: Counted | None
     waited: float
     compiling: float
 
@@ -750,8 +758,7 @@ def _plus(left, right):
 
 
 def _less(left, right):
-    # StepFlops scales and adds alone: the difference as the sum with its negation.
-    return None if left is None or right is None else left + -1 * right
+    return None if left is None or right is None else left - right
 
 
 class Span(NamedTuple):
@@ -764,7 +771,7 @@ class Span(NamedTuple):
     steps: int
     samples: int
     computed: int | None
-    flops: StepFlops | None
+    flops: Counted | None
     waited: float
     compiling: float
     commits: float
@@ -838,7 +845,7 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, mesh: Mesh, 
     # A pooled log that rates none reports its counts over no seconds: no rates, and no fill.
     span, seconds = ((own, 0.0 if pooled else elapsed) if rated is None
                      else (rated[0], rated[1] - rated[0].begun))
-    measured = throughput(seconds, span.steps, span.samples, span.flops, mesh,
+    measured = throughput(seconds, span.steps, span.samples, summed_flops(span.flops), mesh,
                           waited=span.waited, compiling=span.compiling, training_flops=span.work,
                           update_flops=None if update_flops is None or commits is None
                           else update_flops * span.commits, tokens=span.scored)

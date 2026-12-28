@@ -253,6 +253,173 @@ def test_a_programs_modules_are_read_once_within_a_plans_block_and_kept_by_none_
     assert hlo.compiled_modules(compiled) is not hlo.compiled_modules(compiled)
 
 
+def test_a_plans_count_records_its_rung_once_done_and_holds_no_program_past_its_caller(tmp_path):
+    """A plan's FLOP count runs behind its asker (`instrumentation.counting`), the plan's rung record taking
+    it once it is done (`rungs.kept_counted`, the write registered while the count is pending, as a run's
+    first steps begin), and neither the count nor that write holds the program past its caller, the count
+    held by the program's weak key (row 20727's review: a write that held the program kept it, and every
+    program a fit let go, for the process's life)."""
+    import weakref
+    from concurrent import futures
+
+    from dew import _cache
+    from dew._coordination import work_finished
+    from dew.training import rungs
+
+    compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
+    pending: futures.Future[StepFlops | None] = futures.Future()
+    record, named = tmp_path / "rung.json", rungs.fingerprint(compiled)
+    written = rungs.kept_counted(record, {"step": "x @ x"}, None, {"split": 1}, named, pending)
+    assert not written.done() and not record.exists()
+    pending.set_result(rungs.plan_flops(None, compiled, named).result())
+    written.result()
+    assert _cache.read_kept(record)["rung"]["flops"][:3] == [named, 128.0, 128.0]
+    program = weakref.ref(compiled)
+    del compiled
+    work_finished()
+    gc.collect()
+    assert program() is None
+
+
+def test_a_counts_and_its_records_readers_cannot_cancel_the_work_each_waits_for(monkeypatch, tmp_path):
+    """A step's FLOP count (`instrumentation.counting`) and a rung record's write waiting on it
+    (`rungs.kept_counted`) are running as their readers take them: while the count is held back, a second
+    reader's cancel of either fails, and once it ends every reader takes its one outcome and the record
+    holds it (row 20727's review: a pending future any reader could cancel, which ended the run's drain
+    early and failed its producer's result)."""
+    from dew import _cache
+    from dew.telemetry.instrumentation import counting
+    from dew.training import rungs
+
+    compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
+    named, record = rungs.fingerprint(compiled), tmp_path / "rung.json"
+    reached, released = threading.Event(), threading.Event()
+    executable = jax.stages.Compiled.runtime_executable
+
+    def held_back(program: jax.stages.Compiled):
+        reached.set()
+        released.wait(60)
+        return executable(program)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(jax.stages.Compiled, "runtime_executable", held_back)
+        first = counting(compiled)
+        try:
+            assert reached.wait(60)
+            second = counting(compiled)
+            written = rungs.kept_counted(record, {"step": "x @ x"}, None, {"split": 1}, named, second)
+            assert second is first and not second.cancel() and not written.cancel()
+        finally:
+            released.set()
+        counted = first.result(timeout=60)
+    assert counted is not None and written.result(timeout=60) is None
+    assert _cache.read_kept(record)["rung"]["flops"][:2] == [named, counted.model]
+
+
+def test_a_count_whose_thread_cannot_start_fails_its_askers_and_leaves_the_process_no_work_to_wait_for(
+        monkeypatch):
+    """A FLOP count whose thread cannot start (`instrumentation.counting`) fails the future its askers hold,
+    which a later ask then counts anew, and leaves the process no unstarted thread to wait for at its end
+    (`_coordination.begun_behind`; row 20727's review: the future stayed pending, the thread registered)."""
+    from dew._coordination import work_finished
+    from dew.telemetry.instrumentation import counting
+
+    compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
+
+    class Unstarted(RuntimeError):
+        """A thread's start refused, as a process out of threads refuses it."""
+
+    def unstarted(thread: threading.Thread) -> None:
+        raise Unstarted
+
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", unstarted)
+        with pytest.raises(Unstarted):
+            counting(compiled)
+    work_finished()
+    counted = counting(compiled).result(timeout=60)
+    assert counted is not None and counted.model == 128.0
+
+
+def test_a_runs_end_waits_for_each_plans_count_and_a_failed_build_leaves_none_for_the_next(tmp_path):
+    """A plan's FLOP count is waited for at the end of the run it is planned for from the moment it begins
+    (`StepCompiler._counting`, `steps_kept`), whether the run takes the plan and keeps its rung or not; a
+    record's write the count failed raises there; and a failed build's own failure (`steps_kept_after`,
+    `compile_ahead`'s) stays the one raised, the count's noted on it, the trainer's next build finding
+    nothing of it left (row 20727's review: a process keeping no record ended with its count running, and a
+    failed build's left the next build to raise it)."""
+    from concurrent import futures
+
+    from dew.training import rungs
+
+    compiler = make_trainer()._compiler
+    compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
+    counted = compiler._counting(None, compiled, rungs.fingerprint(compiled))
+    compiler.steps_kept()
+    assert counted.done() and counted.result() is not None and counted.result().model == 128.0
+    class Uncounted(RuntimeError):
+        """A count's failure."""
+
+    class Unbuilt(RuntimeError):
+        """A build's own failure."""
+
+    failed: futures.Future[StepFlops | None] = futures.Future()
+    failed.set_exception(Uncounted())
+    record, key = tmp_path / "rung.json", {"step": "x @ x"}
+    compiler._rung_kept(record, key, None, {"split": 1}, "named", failed)()
+    with pytest.raises(Uncounted):
+        compiler.steps_kept()
+    with pytest.raises(Unbuilt) as raised, compiler.steps_kept_after():
+        compiler._rung_kept(record, key, None, {"split": 1}, "named", failed)()
+        raise Unbuilt
+    assert len(raised.value.__notes__) == 1
+    with compiler.steps_kept_after():
+        pass
+
+
+def test_xlas_message_classes_outlive_a_collection_nothing_else_holds_them_across():
+    """Each message class of XLA's schema (`hlo.schema`), a sub-message's no reader asks for by its name
+    among them, lives through a collection nothing else holds it across, as long as the schema: protobuf's
+    upb binding holds a class in a weak cache alone, and a collection on the main thread cleared one that a
+    FLOP count's thread then took from that cache and faulted on (row 20783)."""
+    import weakref
+    from typing import Any
+
+    from dew.telemetry import hlo
+
+    instruction: Any = hlo.message_class("xla.HloInstructionProto")()
+    metadata = instruction.metadata
+    held = weakref.ref(type(metadata))
+    del metadata
+    gc.collect()
+    assert held() is not None
+
+
+def test_xlas_schema_is_one_for_every_thread_asking_for_it_at_once():
+    """XLA's schema (`hlo.schema`) is one for every thread of a fresh process asking for it at once, each
+    taking the same pool and classes: a cache whose concurrent first asks each made a schema kept one, the
+    classes of the others let go to the collector (row 20783's review)."""
+    import subprocess
+    import sys
+
+    source = """
+import threading
+from dew.telemetry import hlo
+asking, taken = threading.Barrier(8), []
+def ask():
+    asking.wait()
+    taken.append((hlo.pool(), hlo.message_class("xla.ShapeProto")))
+threads = [threading.Thread(target=ask) for _ in range(8)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(len(taken), len({id(pool) for pool, _ in taken}), len({id(made) for _, made in taken}))
+"""
+    told = subprocess.run([sys.executable, "-c", source], check=True, capture_output=True, text=True)
+    assert told.stdout.split() == ["8", "1", "1"], told.stdout
+
+
 def test_making_programs_counts_each_moment_once_and_the_compiles_of_a_batch_side_by_side():
     """What making a program takes (`compiles.made`): JAX's work on it, a trace within another a part of it,
     and where its compile is read from JAX's persistent cache, what that saved; or, where an earlier process

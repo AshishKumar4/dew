@@ -294,17 +294,17 @@ def reused_unnamed_phases(appended: bool = False):
     return phases(*head, DataPhase(reused, Steps(6)), DataPhase(unnamed_grain(3000)))
 
 
-SAVED_BY_MAIN = Path(__file__).with_name("fixtures") / "positions"
-"""Positions a main saved, each under that main's sha (`tools/positions_saved_by_main.py`): of the chains
+POSITIONS = Path(__file__).with_name("fixtures") / "positions"
+"""Positions saved by `tools/positions_saved_by_main.py` of the chains
 `saved_positions_support` builds, and of `reused_unnamed_phases` at step 3."""
 
 
 @pytest.mark.parametrize("appended", [False, True], ids=["as-saved", "phase-appended"])
 def test_a_position_main_saved_of_one_unnamed_corpus_two_phases_read_resumes_it(appended):
-    """A position saved at 3113005df in the middle of three phases whose first and last read one unnamed
+    """A position saved in the middle of three phases whose first and last read one unnamed
     corpus, its cursor keyed by the corpus's content: resumed as saved, or with a phase appended reading
     another unnamed corpus, it reads on, the third phase continuing the corpus at its ninth record."""
-    saved = (SAVED_BY_MAIN / "main-3113005df" / "reused_unnamed_phases.position").read_bytes()
+    saved = (POSITIONS / "v20" / "reused_unnamed_phases.position").read_bytes()
     loader = compile(reused_unnamed_phases(appended), read="streamed", loading=READ)
     with own_streams(loader, DataPartition()) as stream:
         whole = read(loader, 8 if appended else 6, stream)[0]
@@ -474,30 +474,23 @@ def test_phases_of_elastic_reads_resume_on_another_share_count(shared):
 
 
 @pytest.mark.parametrize("saved", ["step_phases", "step_phases_later", "bounded_mixture_strided",
-                                   "bounded_mixture_held", "conditioned_phases", "conditioned_phases_earlier",
-                                   "conditioned_mixture"])
+                                   "bounded_mixture_held", "conditioned_phases", "conditioned_mixture"])
 def test_a_position_main_saved_resumes_as_it_was_read(saved):
-    """A position main saved at 3113005df, of phases on their own streams, in the first or past it, or of a
+    """A saved position of phases on their own streams, in the first or past it, or of a
     bounded mixture read while its layout or its held shuffle holds counts, reads on as a read of the same
-    chain does; so do phases and a mix whose steps depend on a condition encoder, the phases' digests in
-    either form this Dew's plan version was published in (`dew.data.plan.PUBLISHED_FORMS`; rows 17385 and
-    17465). One of the plan version before is refused by its version, not as phases read otherwise."""
+    chain does, as do phases and a mix whose steps depend on a condition encoder. An earlier format
+    is refused by its version before the reader tries to compare its phase digests."""
     from saved_positions_support import SAVED
 
-    loader, steps = SAVED[saved.removesuffix("_earlier")]
-    position = (SAVED_BY_MAIN / "main-3113005df" / f"{saved}.position").read_bytes()
+    loader, steps = SAVED[saved]
+    position = (POSITIONS / "v20" / f"{saved}.position").read_bytes()
     stopped, restored = resumed_as_read(loader, steps, position, _ids, 8)
     assert restored == stopped and stopped
     if saved != "step_phases_later":
         return
-    held = json.loads(position)
-    phase = held[_position.STEP_PHASES]
-    own = json.loads(base64.b64decode(phase["position"]))
-    own[_position.PLAN]["version"] = PLAN_VERSION - 1
-    phase["position"] = base64.b64encode(json.dumps(own).encode()).decode()
-    phase["identities"][0] += " as that version wrote it"
+    previous = (POSITIONS / "main-3113005df" / f"{saved}.position").read_bytes()
     with own_streams(loader(), DataPartition()) as stream, pytest.raises(PlanChanged) as refused:
-        stream.set_state(json.dumps(held).encode())
+        stream.set_state(previous)
     assert refused.value.differs == ("version",)
 
 

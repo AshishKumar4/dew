@@ -22,6 +22,7 @@ import os
 import sys
 import types
 import weakref
+from collections import defaultdict
 from collections.abc import Callable, Hashable, Mapping
 from pathlib import Path
 
@@ -40,6 +41,8 @@ from dew._records import JSON, scoped
 from dew._rime import facts as _rime_facts
 
 _RIME_VALUE_TYPES, _NK = _rime_facts.VALUE_TYPES, _rime.NODE_KINDS
+_TUPLE_FIELD = type(_sources.GeneratedField.name)
+"""The descriptor Python generates for a named tuple field."""
 
 
 class Unestablished(ValueError):
@@ -120,6 +123,7 @@ _NONE_KNOWN: Mapping[int, JSON] = types.MappingProxyType({})
 _INSTALLED = contextvars.ContextVar("installed", default=False)
 _OWN = contextvars.ContextVar("own_code_stated", default=True)
 _HERE = contextvars.ContextVar("devices_stated_here", default=False)
+_PLACED = contextvars.ContextVar("array_placement_stated", default=True)
 _Entry = tuple[type | None, frozenset[str]]
 """The context a value is read in, `(receiver, names)`: a bound method's receiver's class and the names its
 call reaches (`_reached`), by which the walk interns each object apart."""
@@ -519,8 +523,23 @@ def _ask(cur, cur_at: str, entry: _Entry
         raise Unestablished(f"{cur_at}: a value of a trace in progress")
     if isinstance(cur, jax.Array):
         return _jax_array(cur, cur_at, entry)
+    if isinstance(cur, np.ndarray):
+        # Plain arrays are native nodes. An ndarray subclass can change the meaning
+        # of its buffer, including when captured by a transform's closure.
+        if type(cur) is np.ma.MaskedArray:
+            parts = (type(cur), cur.data, cur.mask, cur.fill_value, cur.hardmask)
+            return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in parts])
+        if cur is np.ma.masked:
+            return _rime.StatedLeaf(_NK.NAMED, b"numpy.ma\0masked")
+        if type(cur) is np.memmap:
+            parts = (type(cur), np.asarray(cur), cur.filename, cur.offset, cur.mode)
+            return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in parts])
+        raise Unestablished(f"{cur_at}: {type(cur).__qualname__} has no stated array representation")
     if (stated := _program_or_code(cur, cur_at, entry)) is not None:
         return stated
+    if isinstance(cur, defaultdict):
+        parts = (type(cur), cur.default_factory, dict(cur))
+        return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in parts], interned=True)
     if isinstance(cur, tuple | list | set | frozenset | Mapping | functools.partial):
         return None
     if (stated := _callable(cur, cur_at, entry)) is not None:
@@ -537,8 +556,10 @@ def _jax_array(cur: jax.Array, cur_at: str, entry: _Entry) -> _rime.StatedNode:
         raise Unestablished(f"{cur_at}: an array of JAX's this process holds only part of")
     dtype, bits = _keys.held_bits(cur)
     weak = b"\x01" if jax.typeof(cur).weak_type else b"\x00"
-    return _rime.StatedNode(_NK.JAX_ARRAY, weak, [(dtype, f"{cur_at}.dtype", entry), (bits, cur_at, entry),
-                                                (cur.sharding, f"{cur_at}.sharding", entry)])
+    parts = [(dtype, f"{cur_at}.dtype", entry), (bits, cur_at, entry)]
+    if _PLACED.get():
+        parts.append((cur.sharding, f"{cur_at}.sharding", entry))
+    return _rime.StatedNode(_NK.JAX_ARRAY, weak, parts)
 
 
 def _program_or_code(cur, cur_at: str, entry: _Entry
@@ -625,6 +646,10 @@ def _callable(cur, cur_at: str, entry: _Entry
               ) -> _rime.StatedLeaf | _rime.StatedNode | None:
     """A bound method, a function, a value of Rime's, or an instance of a class a generator made; None for
     any other."""
+    if ((inspect.isbuiltin(cur) or inspect.ismethodwrapper(cur)) and cur.__self__ is not None
+            and not isinstance(cur.__self__, types.ModuleType)):
+        return _rime.StatedNode(_NK.METHOD, cur.__name__.encode(), [(cur.__self__, cur_at, entry)],
+                                interned=True)
     if isinstance(cur, types.MethodType):
         function = cur.__func__
         receiver = cur.__self__ if isinstance(cur.__self__, type) else type(cur.__self__)
@@ -665,6 +690,10 @@ def _library_value(cur, cur_at: str, entry: _Entry
     `_keys.parameter_key` states, a traceback, a format, a device, a single device's
     sharding, an object of JAX's by its slots, an attrs converter, or an instance holding nothing of its own;
     refused otherwise."""
+    if type(cur) is _TUPLE_FIELD:
+        # The descriptor's pickle arguments name the tuple index it reads. A
+        # different field order changes a named tuple's behavior under indexing.
+        return _rime.StatedNode(_NK.OBJECT, b"", [(cur.__reduce__(), cur_at, entry)])
     if _HERE.get() and isinstance(cur, jax.sharding.Mesh | jax.sharding.NamedSharding):
         # Down to its devices, each stated by its place (`stated`).
         parts = (cur.__reduce__()[1] if isinstance(cur, jax.sharding.NamedSharding)
@@ -747,7 +776,7 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
 
 
 def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
-           own: bool = True, here: bool = False) -> str:
+           own: bool = True, here: bool = False, placed: bool = True) -> str:
     """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
     holds an equal value iterated alike, computed in `O(V + E + B)` via Rime (`rime.StatedWalk`): a mapping's
     and a set's members in the order they iterate, which code reading them traces in (a set of strings
@@ -756,8 +785,8 @@ def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed
     that holds a user's own code has none (`Unestablished`), nor one that holds an array on a device (a
     program closing over a model's weights, which naming it would read whole); with `here`, a device of this
     process's is stated by its place among them, so each process of a run states alike what it does on its
-    own devices."""
-    with scoped(_OWN, own), scoped(_HERE, here):
+    own devices. With `placed=False`, a data step holds an array's type and values across devices."""
+    with scoped(_OWN, own), scoped(_HERE, here), scoped(_PLACED, placed):
         digest, _ = stated_with_stats(value, at, known, installed=installed)
     return digest
 

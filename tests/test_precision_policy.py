@@ -24,7 +24,6 @@ from dew.nn.float_bits import (
     binade_of,
     exact_power2,
     float_bits,
-    lowered_rounded,
     next_up,
     raised_exactly,
     raw_fields,
@@ -1777,24 +1776,18 @@ def test_a_compensated_primitive_under_jit_is_its_eager_arithmetic(shape, path):
         compensated_primitives_hold_under_jit(shape)
 
 
-def test_a_raise_and_lowering_by_powers_of_two_are_ieee_from_the_bits_on_a_flushing_cpu():
+def test_a_raise_by_powers_of_two_and_a_binade_are_ieee_from_the_bits_on_a_flushing_cpu():
     """On XLA's CPU, whose fp32 multiply flushes a subnormal operand and result (row 4023):
-    `dew.nn.float_bits.raised_exactly` is `x * 2^k` and `lowered_rounded` `x * 2^-k` rounded once to nearest
-    even, bitwise numpy's IEEE `ldexp`, across every binade, subnormals both ways, at shifts 0 to 300, zero
-    kept zero; and `binade_of` is `floor(log2|x|)`, -1024 at zero, int32 (row 6302's finish,
-    `algebra.quotient`, and an initial state's gradient)."""
+    `dew.nn.float_bits.raised_exactly` is `x * 2^k`, bitwise numpy's IEEE `ldexp`, across every binade,
+    subnormals among them, at shifts 0 to 300, zero kept zero; and `binade_of` is `floor(log2|x|)`, -1024 at
+    zero, int32 (row 6302's finish, `algebra.quotient`, and an initial state's gradient)."""
     values = edge_values(np.float32)
-    # The largest int32 shift among them: lowered by it every value is a zero, no exponent's sum wrapping (row
-    # 11807's review: a wrapped sum made it the least normal).
-    shifts = np.asarray([0, 1, 2, 23, 24, 25, 63, 64, 126, 127, 149, 150, 151, 252, 300, 2**31 - 1], np.int32)
+    shifts = np.asarray([0, 1, 2, 23, 24, 25, 63, 64, 126, 127, 149, 150, 151, 252, 300], np.int32)
     on_cpu = jax.devices("cpu")[0]
     x, k = (jax.device_put(each, on_cpu) for each in (values[:, None], shifts[None, :]))
-    lowered = np.asarray(jax.jit(lowered_rounded)(x, k))
-    rounded = np.ldexp(values[:, None], -shifts[None, :]).astype(np.float32)
-    np.testing.assert_array_equal(lowered.view(np.uint32), rounded.view(np.uint32))
-    raised = np.asarray(jax.jit(raised_exactly)(x, k[:, :-1]))
+    raised = np.asarray(jax.jit(raised_exactly)(x, k))
     assert raised.dtype == np.float32
-    exact = np.ldexp(values[:, None].astype(np.float64), shifts[None, :-1])
+    exact = np.ldexp(values[:, None].astype(np.float64), shifts[None, :])
     held = np.abs(exact) <= np.finfo(np.float32).max
     expected = exact[held].astype(np.float32)
     np.testing.assert_array_equal(raised[held].view(np.uint32), expected.view(np.uint32))

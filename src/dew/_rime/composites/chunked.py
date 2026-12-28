@@ -251,7 +251,7 @@ def _wu_decomp(*operands, decay: str, has_reads: bool = False, has_chunks: bool 
 
 
 def recurrence_chunk_wu(k, v, beta, g=None, reads=None, chunks=None, *, decay: str = "per_head",
-                        accurate: bool = False, uses_pdl: bool = False):
+                        accurate: bool | None = None, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_wu`: `(W, U, inverse)` of keys `[B, T, Hk, Dk]`, values `[B, T, Hv, Dv]`,
     write gates and the cumulative decays (`decay`), a correction's reads of its own and a packed row's chunk
     table where given."""
@@ -321,30 +321,6 @@ def leave_slot(stored, after, some, store):
     # Each row addresses at most one slot. Its transpose can read that slot directly
     # without saving a table-shaped overwrite mask for each chunk.
     return stored.at[rows, destination].set(after, mode="drop", unique_indices=True)
-
-
-def walk_slots(advance, streams, initial, table, forks, given, entries, turns, held, leaves):
-    """Advance a fork's whole tokens one chunk at a time, in the same frames and slots as
-    the matrix walk. A chunk is recomputed from its entering state during the reverse."""
-    batch, length = streams[0].shape[:2]
-    at, valid, _ = _laid(table, length)
-    tokens = jax.tree.map(lambda x: _chunked(x, at, valid), streams)
-    loaded, saved, docs = _forks(forks, batch, table.shape[1])
-    rows = jax.tree.map(lambda x: x.swapaxes(0, 1), (tokens, valid[..., 0], loaded, saved, docs, turns))
-    read = jax.tree.leaves((rows, given, entries))
-    initial = varying_like(initial, *read)
-    stored = varying_like(jnp.zeros((batch, held, *initial.shape[1:]), initial.dtype), initial)
-
-    def step(carry, row):
-        memory, stored = carry
-        streams, some, load, store, document, frame = row
-        memory = enter_slot(memory, stored, given, entries, some, load, document, frame)
-        after, output = advance(memory, streams)
-        return (after, leave_slot(stored, after, some, store)), output
-
-    (final, stored), output = lax.scan(step, (initial, stored), rows)
-    tokens = _tokened(output.swapaxes(0, 1), at, valid, length, initial.dtype)
-    return tokens, stored if leaves else final
 
 
 def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bool = False,
@@ -426,7 +402,7 @@ _readout_states = functools.partial(_h_decomp, token_tape=True)
 
 def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, entries=None, *, beta=None,
                        turns=None, held: int = 0, decay: str = "per_head", has_state_out: bool = False,
-                       independent: bool = False, accurate: bool = False, uses_pdl: bool = False,
+                       independent: bool = False, accurate: bool | None = None, uses_pdl: bool = False,
                        token_tape: bool = False):
     """Emit `rime.recurrence_chunk_h`: `(H_c [B, Hv, NC, Dk, Dv], V_new[, H_final][, held])` of keys, the WY
     launch's `W` and `U`, the cumulative decays and the entering state where given, a packed row's table where
@@ -490,7 +466,7 @@ def _readout(readout: str, ranks: int) -> dict:
 
 def recurrence_chunk_o(q, k, corrected, states, g=None, chunks=None, *, own=None, decay: str = "per_head",
                        readout: str = "after", ranks: int = 1, wide: bool = False, score_tape: bool = False,
-                       accurate: bool = False, uses_pdl: bool = False):
+                       accurate: bool | None = None, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_o`: each token's output of the scaled queries, keys, `V_new` and each
     chunk's entering state, the cumulative decays, a packed row's table where given, each query reading the
     state its `readout` names (`READOUTS`, apart from each group of `ranks` tokens' writes); `own` `F32 [Hv,
@@ -540,7 +516,7 @@ def _wu_bwd_decomp(*operands, decay: str, has_reads: bool = False, has_chunks: b
 
 
 def recurrence_chunk_wu_bwd(k, v, beta, inverse, dw, du, g=None, reads=None, chunks=None, *,
-                            decay: str = "per_head", accurate: bool = False, uses_pdl: bool = False):
+                            decay: str = "per_head", accurate: bool | None = None, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_wu_bwd`: `(dK [B, T, Hv, Dk], dV, dbeta[, dG][, dR [B, T, Hv, Dk]])` of the
     WY launch's operands and inverse, `W`'s and `U`'s gradients, a correction's reads of its own and a packed
     row's table where given; with reads, `dK` the keys' through the Gram's columns alone."""
@@ -638,7 +614,7 @@ def recurrence_chunk_bwd_dq_dh(q, k, dout, w=None, g=None, dh_final=None, chunks
                                turns=None, given: int = 0, held: int = 0, entries: int = 0,
                                decay: str = "per_head",
                                delta_rule: bool = True, readout: str = "after", ranks: int = 1,
-                               q_scale: float = 1.0, scores=None, accurate: bool = False,
+                               q_scale: float = 1.0, scores=None, accurate: bool | None = None,
                                uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_bwd_dq_dh`: `(dH_{c+1} [B, Hv, NC, Dk, Dv], dH_0, dV_new)` of the scaled
     queries, keys, the output's gradient, `W` under the delta rule, the cumulative decays, the final state's
@@ -713,7 +689,7 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
 
 def recurrence_chunk_bwd_wy_key(q, k, corrected, dout, states, exits, dcorrected=None, g=None, chunks=None,
                                 *, decay: str = "per_head", delta_rule: bool = True, readout: str = "after",
-                                ranks: int = 1, accurate: bool = False, uses_pdl: bool = False):
+                                ranks: int = 1, accurate: bool | None = None, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_bwd_wy_key`: `(dQ, dK[, dW][, dG])`, a value head's, of the scaled queries,
     keys, `V_new`, the output's gradient, each chunk's entering state (`H_c`) and exit adjoint (`dH_{c+1}`),
     `dV_new` under the delta rule, the cumulative decays and a packed row's table where given; each query

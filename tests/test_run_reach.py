@@ -7,6 +7,7 @@ and the model a run ends on, the steps a split is scored at, the local checkpoin
 reads, the updates an optimizer makes, the placement a harness loads into, and the form a run's attention
 trains in."""
 
+import collections
 import dataclasses
 import functools
 import json
@@ -27,7 +28,7 @@ from dew.checkpoints import Checkpoints
 from dew.config import RunConfig
 from dew.nn.numerics import DTYPE_PRESETS, Numerics
 from dew.registry import ModelConfig
-from dew.training import Keep
+from dew.training import Keep, Layout
 from dew.training._lowering import Lowered
 from dew.training.targets import LowerFor
 
@@ -126,6 +127,29 @@ def attention_forms(call) -> set[str]:
 
 
 @attending("reference")
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("host", [(), ("variables",)], ids=["device", "host"])
+def test_a_run_lowered_for_a_gpu_writes_its_step_as_its_pjrt_client_takes_it(tmp_path, host):
+    """A run lowered for an H100 on this host (`LowerFor`) with a path writes its step's program as JAX hands
+    it to its PJRT client, StableHLO bytecode (`Lowered.write`), which reads back as the very program its
+    lowering made: what an offline compiler compiles for the GPU (rime-pjrt's `steps`, row 20732)."""
+    from jax._src.interpreters import mlir
+    from jax._src.lib.mlir import ir
+
+    with pytest.raises(Lowered) as raised:
+        trained(lm(tmp_path, drawn=False), tmp_path, "lowered",
+                lowering=LowerFor("sm90", path=str(tmp_path / "programs")),
+                trainer={"layout": Layout(min_shard=64, host=host)})
+    # A host step's programs each (the CPU's and the accelerator's), a device step's one.
+    assert raised.value.programs
+    seen = collections.Counter()
+    with mlir.make_ir_context():
+        for name, lowered in raised.value.programs:
+            again, seen[name] = seen[name], seen[name] + 1
+            written = tmp_path / "programs" / (f"{name}-{again}.mlirbc" if again else f"{name}.mlirbc")
+            assert str(ir.Module.parse(written.read_bytes())) == str(lowered.compiler_ir("stablehlo"))
+
+
 @pytest.mark.mesh(devices=8)
 def test_a_runs_numerics_are_named_on_the_command_line_in_its_record_and_at_a_load(tmp_path):
     """A run's numerics are reachable by name (ledger 2500, review row 2589): a recorded run whose
