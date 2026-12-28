@@ -209,7 +209,9 @@ def _stored[L, E](objective: Objective[L, E], tree: Variables | None) -> Variabl
     """`tree`, a tree of `objective`'s, on its stored layers (`layer_names.stored_layers`: each run a
     stage-local store stacks by stage read as `layers_N`), as its draw and its axes read it
     (`Objective.init`, `parameter_axes`), its rows read as they are read (`lazily`, `StoredRow`), no host
-    leaf read whole: the one form a distillation matches, validates and prunes its shared leaves in."""
+    leaf read whole: the one form a distillation matches and validates its shared leaves in. A model's draw
+    is handed its tree as it is (`DistillationObjective.init`), which it cuts itself, its trainer recording
+    the cut (row 20944: handed one read lazily, a row's slice of an explicit stage axis was refused)."""
     from dew.nn.backbones.layer_names import stored_layers
 
     return None if tree is None else stored_layers(objective, tree, lazily=True)
@@ -896,10 +898,12 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
 
     def held_variables(self) -> Variables | None:
         """Return the student's held tree, if any, with the teacher's under `teacher` (omitting any
-        `shared_frozen` leaves so host-backed storage never streams duplicates), each on its stored layers
-        (`_stored`), where the shared leaves are named."""
-        held = dict(_stored_held(self.student) or {})
-        teacher = _stored_held(self.teacher)
+        `shared_frozen` leaves so host-backed storage never streams duplicates): each on its stored layers
+        (`_stored`) where shared leaves are named and matched there, else as each holds it."""
+        if self.shared_frozen:
+            held, teacher = dict(_stored_held(self.student) or {}), _stored_held(self.teacher)
+        else:
+            held, teacher = dict(self.student.held_variables() or {}), self.teacher.held_variables()
         if teacher is not None:
             if self.shared_frozen:
                 self._validate_shared(held, teacher, require_teacher_leaves=True)
@@ -913,17 +917,22 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         (`Objective.parameter_axes`; row 17556: it drew each over its held, unboxed tree, whose axes a rank-3
         expert bank lost)."""
         fresh_draw = variables is not None and not variables
+        # Each model's tree handed to its own draw as it is, which cuts a stage-split store onto its stored
+        # layers as its trainer records the cut (`Objective._initialized`).
         if variables is None:
-            student_held, teacher_held = _stored_held(self.student), _stored_held(self.teacher)
+            student_held = self.student.held_variables()
+            teacher_held = self.teacher.held_variables()
         else:
             held = dict(variables)
             teacher_held = held.pop(TEACHER, {} if fresh_draw else None)
             student_held = held
-            if not fresh_draw:
-                student_held, teacher_held = _stored(self.student, held), _stored(self.teacher, teacher_held)
         student_key, teacher_key, projection_key = jax.random.split(key, 3)
         student_tree = self.student.init(student_key, student_held)
         if self.shared_frozen and not fresh_draw and teacher_held is not None:
+            from dew.nn.backbones.layer_names import stored_layers
+
+            # Matched to the student's drawn leaves on its stored layers, cut as its own draw cuts it.
+            teacher_held = stored_layers(self.teacher, teacher_held)
             self._validate_shared(student_tree, teacher_held, require_teacher_leaves=variables is None)
             # The teacher's held tree handed whole, its shared leaves the student's own, so its init draws
             # none of them; then held without them (`_prune_teacher`): one copy, the student's.

@@ -1533,6 +1533,23 @@ def test_a_distillation_sharing_what_a_scanned_staged_store_holds_frozen_alike_s
         assert set(flatten_dict(dict(tree[TEACHER]["params"]))).isdisjoint(shared.shared_frozen)
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_distillation_of_held_decoders_draws_its_state_over_a_pipelines_explicit_stages():
+    """A distillation of two decoders each holding its weights (`LMObjective(variables=)`), its state drawn
+    over two pipeline stages of an explicit mesh (`MeshSpec(stage=2, explicit=("stage",))`) from the
+    stage-split banks its trainer hands each model's draw (`execution.staged_held`), draws both models: each
+    cuts its banks onto its stored layers as its own draw does (row 20944: the distillation handed them read
+    lazily, a row sliced across the explicit stage axis, `ShardingTypeError`)."""
+    model = decoder(num_layers=4, num_heads=2, num_kv_heads=2, head_dim=8)
+    held = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
+    student, teacher = (LMObjective(model, 8, ema_decay=None, variables=held) for _ in range(2))
+    objective = DistillationObjective(student, teacher, alpha=0.25)
+    trainer = trainer_of(objective, mesh=MeshSpec(stage=2, explicit=("stage",)).build(jax.devices()[:2]))
+    # Placed as its run places it: its start's program draws it over the stage-split banks.
+    state = trainer.place()[0]
+    assert {"params", TEACHER} <= set(state.variables), sorted(state.variables)
+
+
 def test_a_distillation_drawn_from_explicitly_empty_trees_draws_both_models_afresh():
     """A distillation drawn with each model's tree given empty (`init(key, {TEACHER: {}})`, no whole-tree
     fresh draw) draws both anew, as an empty tree asks, never what either holds (the review of row 20863's
