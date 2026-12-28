@@ -991,10 +991,10 @@ class _InContext:
     function: Callable
 
     def __call__(self, context: _Context, *args):
-        from dew.nn.precision import live_rules
+        from dew.nn.precision import interception_token
 
-        # The live rules where the rule begins: its call's held ones answer while they stand.
-        with context.carried.restored(), _cache.QWIX_AROUND(live_rules()):
+        # The providers the rule begins within: its call's held rules answer while no other enters.
+        with context.carried.restored(), _cache.QWIX_AROUND(interception_token()):
             return self.function(*args)
 
 

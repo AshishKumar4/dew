@@ -1139,45 +1139,85 @@ _RULED = ("dot_general", "einsum", "dot")
 """Every op of JAX's a quantized site reads Qwix's rule of (`qwix_rule`, `_REACHED`)."""
 
 
-def live_rules() -> tuple:
-    """Qwix's rule of each op a quantized site reads (`_RULED`) as its interception answers at the calling
-    module (`qwix.pallas.get_current_rule`) where Qwix intercepts JAX's products now (`_JAX_CODE` changed),
-    each none where it does not."""
+def interception_token():
+    """The providers of Qwix's whose interception this thread is within (`qwix.active_interception_token`:
+    one per provider entered, whatever rules they answer), None where none is; without asking Qwix where
+    JAX's products are JAX's own (`_JAX_CODE`)."""
     if (jax.lax.dot_general.__code__, jnp.einsum.__code__) == _JAX_CODE:
-        return tuple((op, None) for op in _RULED)
+        return None
+    import qwix
+
+    return qwix.active_interception_token()
+
+
+def _held(token) -> tuple | None:
+    """The rules a declared derivative's call held (`dew._cache.QWIX_RULES`, none among them authoritative)
+    within its rule where no provider entered or left since it began (`token` the one it began within,
+    `QWIX_AROUND`); else None."""
+    from dew._cache import QWIX_AROUND, QWIX_RULES
+
+    held = QWIX_RULES.value
+    return held if held is not None and token == QWIX_AROUND.value else None
+
+
+def _path(token) -> tuple | None:
+    """The calling module's path as Qwix's providers match their rules against it
+    (`qwix.pallas.current_module_path`) where they intercept (`token`) and no declared call's rules answer
+    (`_held`); else None."""
+    if token is None or _held(token) is not None:
+        return None
     from qwix import pallas as qwix_pallas
 
-    return tuple((op, qwix_pallas.get_current_rule(op)) for op in _RULED)
+    return qwix_pallas.current_module_path()
+
+
+def _answered(op: str, token, path: tuple | None):
+    """Qwix's rule for `op` within `token`'s providers at the module `path` names: a declared call's held
+    one where it answers (`_held`), else the providers' own, read only (`qwix.pallas.get_rule_at`: whichever
+    module is current), None where none intercepts."""
+    held = _held(token)
+    if held is not None:
+        return dict(held)[op]
+    if path is None:
+        return None
+    from qwix import pallas as qwix_pallas
+
+    return qwix_pallas.get_rule_at(op, path)
 
 
 def held_rules() -> tuple:
-    """Qwix's rule of each op a quantized site reads, as it answers here: within a declared derivative's rule
-    the rules its call held (`dew._cache.QWIX_RULES`: none among them as authoritative), where no provider
-    entered since the rule began (the live rules as they stood then, `QWIX_AROUND`); else the live ones
-    (`live_rules`). What a declared call carries to its reverse, which JAX may trace past Qwix's
-    interception or within another provider's module, and the scope Qwix's rule answers in."""
-    from dew._cache import QWIX_AROUND, QWIX_RULES
-
-    live = live_rules()
-    return QWIX_RULES.value if QWIX_RULES.value is not None and live == QWIX_AROUND.value else live
+    """Each op's rule a quantized site reads (`_RULED`) as Qwix's rule answers here (`qwix_rule`), none among
+    them as authoritative as the rest: what a declared derivative's call holds for its rule, which JAX may
+    trace past Qwix's interception or within another provider's module (`dew._cache.QWIX_RULES`)."""
+    token = interception_token()
+    path = _path(token)
+    return tuple((op, _answered(op, token, path)) for op in _RULED)
 
 
-def _rule_now(op: str):
-    """Qwix's rule for `op` as it answers here (`held_rules`)."""
-    return next((rule for name, rule in held_rules() if name == op), None)
+def _scope() -> tuple:
+    """The scope Qwix's rule answers in: this thread's providers (`interception_token`) and the rules a
+    declared call held where they answer (`_held`)."""
+    token = interception_token()
+    return token, _held(token)
 
 
-@_facts.scoped_fact(held_rules)
+@_facts.scoped_fact(_scope)
+def _rule_at(op: str, path: tuple | None):
+    """Qwix's rule for `op` at the module `path` names, as it answers here (`_answered`)."""
+    return _answered(op, interception_token(), path)
+
+
 def qwix_rule(op: str = "dot_general"):
     """Qwix's rule for `op` at the calling module where Qwix intercepts this thread's products, or as a
-    declared derivative's call held it for its reverse (`_rule_now`), None elsewhere and where none matches:
+    declared derivative's call held it for its reverse (`held_rules`), None elsewhere and where none matches:
     every quantized site's one read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s
     layers, `_quantized`), alike under Dew's quantization and a model Qwix quantizes directly, unmatched and
-    unintercepted as matched. Its answers hold within the scope they are read in, the rules answered there
-    (`held_rules`): two providers' rules two scopes; a value made outside Qwix's interception holds on its
-    None, asked again where one opens; a trace around a quantized model's call (a `dew.jit` step) holds on
-    what it reads itself, never on the rules the call's provider answers."""
-    return _rule_now(op)
+    unintercepted as matched. A fact of the module path it asks at (`_rule_at`), so a recording that
+    revalidates it asks of that module, whichever is current; its answers hold within the scope they are
+    read in (`_scope`): two providers' entries two scopes; a value made outside Qwix's interception holds on
+    its None, asked again where one opens; a trace around a quantized model's call (a `dew.jit` step) holds
+    on what it reads itself, never on the rules the call's provider answers."""
+    return _rule_at(op, _path(interception_token()))
 
 
 def _quantized(function: Callable) -> bool:
