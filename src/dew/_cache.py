@@ -638,6 +638,12 @@ def _context(default_value=None, *, priced: bool = True):
     return context
 
 
+def fact_contexts() -> tuple:
+    """Dew's contexts read only through a fact of their value (`FactContext`, `FACT_STATES`): what the key of
+    a trace held with the facts it read leaves out, a restart's among them (`dew.nn.kernels.restarts`)."""
+    return tuple(context for context in _CONTEXTS if STATE_INDEX[context] in FACT_STATES)
+
+
 def _fact_context(default_value=None, *, priced: bool = True) -> FactContext:
     """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`)."""
     return FactContext(_context(default_value, priced=priced))
