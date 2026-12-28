@@ -1368,26 +1368,22 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
     from jax.extend.mlir import ir
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import kernel_calls, reached_operations
 
     fused = fused_injected(1e-6, jnp.bfloat16)
 
-    def reductions(lowered):
-        """Each sum the program itself takes: the operation, and which result of it, that it sums a view of,
-        and the shape it makes."""
-        main, = (op for op in lowered.compiler_ir(dialect="stablehlo").body
-                 if ir.StringAttr(op.attributes["sym_name"]).value == "main")
-        found = []
-        for op in main.regions[0].blocks[0]:
-            if op.operation.name != "stablehlo.reduce":
-                continue
-            value = op.operands[0]
-            while (made := value.owner.operation).name == "stablehlo.reshape":
-                value = made.operands[0]
-            named = ir.StringAttr(made.attributes["name"]).value if "name" in made.attributes else made.name
-            summed = ir.RankedTensorType(op.results[0].type).shape
-            found.append((named, list(made.results).index(value), summed))
-        return found
+    def summed(op):
+        """What a sum takes a view of, the operation and which result of it, and the shape it makes."""
+        if op.name != "stablehlo.reduce":
+            return None
+        value, shape = op.operands[0], ir.RankedTensorType(op.results[0].type).shape
+        while not isinstance(value.owner, ir.Block) and value.owner.operation.name == "stablehlo.reshape":
+            value = value.owner.operands[0]
+        if isinstance(value.owner, ir.Block):
+            return "argument", value.arg_number, shape
+        made = value.owner.operation
+        name = ir.StringAttr(made.attributes["name"]).value if "name" in made.attributes else made.name
+        return name, list(made.results).index(value), shape
 
     def injected(x, branch, inject, scale, cotangent):
         return jax.vjp(fused, x, branch, inject, scale)[1]((cotangent, cotangent))
@@ -1409,8 +1405,8 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
         assert [(c.kind, c.name) for c in calls] == [("rime", "row_norm_fwd"), ("rime", "row_norm_bwd")]
         if branch:
             # The weight's gradient sums the reverse launch's own partials, the branch's the four streams'.
-            assert sorted(reductions(lowered)) == [("rime.row_norm_bwd", 2, [4, width]),
-                                                   ("stablehlo.multiply", 0, [rows, width])]
+            assert sorted(reached_operations(lowered, summed)) == [
+                ("rime.row_norm_bwd", 2, [4, width]), ("stablehlo.multiply", 0, [rows, width])]
 
     for rows in (256, 8192):
         check("sm90", rows, 2048, injected)

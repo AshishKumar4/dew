@@ -369,9 +369,19 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
         compiled = lowered_for(call, args, "sm90" if hopper or kind == "one tile" else "sm103").compile()
     launches = _launches(compiled, rows)
     x, y = (rows, depth), (rows, width)
+    trains, weights = kind in ("train", "weights", "hopper"), kind in ("weights", "hopper")
+    # The forward and each gradient the call takes are native, by their input pairs and results, whatever
+    # the route, the gate or the tile.
+    made = [({x, matrix}, y)]
+    if trains:
+        made.append(({y, matrix}, x))
+    if weights:
+        made.append(({x, y}, matrix))
+    products = [[each for each in launches if pair <= set(each.inputs)
+                 and any(shape[-2:] == output for shape in each.outputs)] for pair, output in made]
+    assert all(products), (made, launches)
     # A product that takes the norm's depth scale takes its row statistic.
     fused = [each.stats for each in launches if {matrix, (depth,), x} <= set(each.inputs)]
-    trains, weights = kind in ("train", "weights", "hopper"), kind in ("weights", "hopper")
     if fused:
         product, = fused
         assert product, launches
@@ -379,23 +389,14 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
             assert any(product & each.stats for each in launches
                        if matrix not in each.inputs and x in each.inputs), launches
         if weights:
-            assert any(product & each.stats for each in launches if {x, y} <= set(each.inputs)), launches
+            assert any(product & each.stats for each in products[2]), launches
     else:
         assert kind != "one tile", launches
         # The cost model may choose a separate norm, whose first result each product of the rows then reads.
-        # Identify the forward and the pullbacks the call takes by their input pairs and results,
-        # irrespective of the chosen gate or tile.
         norms = [(each.name, slot) for each in launches for slot in (0, None)
                  if {x, (depth,)} <= set(each.inputs) and each.outputs[0] == x and (rows,) not in each.inputs]
-        made = [({x, matrix}, y)]
-        if trains:
-            made.append(({y, matrix}, x))
-        if weights:
-            made.append(({x, y}, matrix))
-        for pair, output in made:
-            assert any(pair <= set(each.inputs) and any(shape[-2:] == output for shape in each.outputs)
-                       and (x not in pair or any(each.reads(norm, x) for norm in norms))
-                       for each in launches), (pair, output, launches)
+        for (pair, _), found in zip(made, products, strict=True):
+            assert x not in pair or any(each.reads(norm, x) for each in found for norm in norms), launches
         if trains:
             # The norm's pullback takes the statistic its forward made.
             assert any({name for name, _ in each.stats} & {name for name, _ in norms} for each in launches
