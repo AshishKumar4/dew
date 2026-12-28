@@ -21,7 +21,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from pathlib import Path
-from types import TracebackType
+from types import CodeType, FrameType, TracebackType
 from typing import IO, NamedTuple
 
 import pytest
@@ -1288,3 +1288,53 @@ def refusal(error: BaseException) -> dict:
     kind = type(error).__name__
     named = {"PeerFailure": "rank", "PoolDiffers": "process", "StreamsEnded": "ended"}.get(kind)
     return {"type": kind, "phase": getattr(error, "phase", None), "named": named and getattr(error, named)}
+
+
+@contextlib.contextmanager
+def an_interrupt_at(landing: int, *functions: Callable[..., object], left: threading.Event | None = None,
+                     handler: Callable[[int, FrameType | None], None] = signal.default_int_handler
+                     ) -> Iterator[list[int]]:
+    """A SIGINT raised at the `landing`-th event of `functions`' own frames, Python's own handler taking it,
+    where Python runs a signal's handler: as a call one makes begins, as a builtin one calls begins (where
+    one pending runs, `signal.signal` among them) and returns, and on each backward jump, a loop's back edge
+    (`sys.monitoring`'s JUMP, raised as the jump's own). The events are counted in the list it gives, so a
+    block that saw no more than `landing` ran whole; `left` is set as a frame of the first of `functions`
+    returns or raises. The program's handler is `handler` within the block, Python's own by default."""
+    codes = {function.__code__ for function in functions}
+    calls = [0]
+
+    def counted() -> None:
+        calls[0] += 1
+        if calls[0] == landing + 1:
+            signal.raise_signal(signal.SIGINT)
+
+    def interrupting(frame: FrameType, event: str, _: object) -> None:
+        if left is not None and event == "return" and frame.f_code is functions[0].__code__:
+            left.set()
+        caller = frame.f_back if event == "call" else frame
+        if event in ("call", "c_call", "c_return") and caller is not None and caller.f_code in codes:
+            counted()
+
+    def jumped(_code: CodeType, offset: int, destination: int) -> None:
+        # A backward jump, where Python runs a signal's handler (`JUMP_BACKWARD`'s periodic check): raised
+        # here, the interrupt is the jump's own, whatever handler its offset has.
+        if destination < offset:
+            counted()
+
+    monitoring = sys.monitoring
+    tool = next(each for each in range(6) if monitoring.get_tool(each) is None)
+    monitoring.use_tool_id(tool, "an interrupt sweep")
+    monitoring.register_callback(tool, monitoring.events.JUMP, jumped)
+    for code in codes:
+        monitoring.set_local_events(tool, code, monitoring.events.JUMP)
+    previous = signal.signal(signal.SIGINT, handler)
+    sys.setprofile(interrupting)
+    try:
+        yield calls
+    finally:
+        sys.setprofile(None)
+        for code in codes:
+            monitoring.set_local_events(tool, code, 0)
+        monitoring.register_callback(tool, monitoring.events.JUMP, None)
+        monitoring.free_tool_id(tool)
+        signal.signal(signal.SIGINT, previous)
