@@ -286,8 +286,8 @@ class Run:
 
     def record(self, arm, pack, weights, device, peak, seconds, losses, norms, work, packages,
                precision, storage):
-        if not math.isfinite(seconds) or seconds <= 0 or not peak:
-            raise ValueError(f"{arm} has no positive timed window or allocator peak")
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"{arm} has no positive timed window")
         if any(len(series) != self.total or not np.isfinite(series).all() for series in (losses, norms)):
             raise ValueError(f"{arm} did not complete every update with finite loss and gradient norm")
         if work.tokens_per_step != pack.tokens or work.batch_shape != pack.text.shape:

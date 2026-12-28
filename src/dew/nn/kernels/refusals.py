@@ -25,6 +25,7 @@ import jax
 import numpy as np
 
 from dew import _cache, _facts, _records
+from dew._coordination import interrupts_held
 from dew.nn.kernels import generation, lowerings
 from dew.nn.kernels.kernel_names import kernel_of
 from dew.telemetry import derivations
@@ -120,6 +121,17 @@ walking its records would race a compile worker filling them, and a first lookup
 
 _GUARD = threading.RLock()
 """Serializes the registries' reads and updates between threads."""
+
+
+@contextlib.contextmanager
+def guarded() -> Iterator[None]:
+    """The certification registry (`_GUARD`) held for the block, taken and let go with interrupts held: from
+    Python 3.14 a lock a `with` statement takes is taken by a call past which Python runs a signal's handler
+    before the block's exit is armed, and one landing there left the guard taken, so the next thread
+    certifying a launch waited for ever (row 20854's review). Every reader and writer of the registry's
+    state takes it here."""
+    with interrupts_held(), _GUARD:
+        yield
 
 
 def _registry() -> _Registry:
@@ -256,7 +268,7 @@ def refusals_of(identity: str) -> frozenset[tuple[Hashable, frozenset[Refused]]]
     """Each config this context's compiles refused the launch of `identity` (`_identity`), with the kernels
     refused at it and their roles (`Refused`): what a launch's derivation and legality read of the refusals,
     the one way a trace reads them (`traced_fact`), so a trace kept past a refusal of another launch holds."""
-    with _GUARD:
+    with guarded():
         registry = _READING.get() or _registry()
         if (found := registry.by_launch.get(identity)) is None:
             found = registry.by_launch[identity] = frozenset(
@@ -351,13 +363,13 @@ def keep_refusal(op, arguments: tokamax.BoundArguments, config: Hashable) -> Non
 
 def _kept_launch(identity: str, config: Hashable) -> None:
     """The launch of `identity` refused at `config` kept (`keep_refusal`), in this context's registry."""
-    with _GUARD:
+    with guarded():
         _registry().kept.add((identity, config))
 
 
 def _kept() -> frozenset[tuple[str, Hashable]]:
     """The refusals this context's registry keeps (`keep_refusal`)."""
-    with _GUARD:
+    with guarded():
         return frozenset(_registry().kept)
 
 
@@ -426,7 +438,7 @@ def _aside_block() -> Iterator[Aside]:
             yield aside
     except BaseException:
         # Its captures, which no settle keeps once its trace raised, withdrawn: the next asking lowers afresh.
-        with _GUARD:
+        with guarded():
             pending = list(aside.pending.items())
         _withdrawn_captures(pending)
         raise
@@ -539,7 +551,7 @@ class _Settlement:
         When the settle closes, record all remaining misses as unstepped."""
         registry = _SCOPE.get()
         ready = []
-        with _GUARD:
+        with guarded():
             pending, self.deferred = self.deferred, []
             for entry in pending:
                 key, _, _, reporting = entry
@@ -631,7 +643,7 @@ def refusal_snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
 def _snapshot() -> tuple[tuple[str, Hashable, frozenset[Refused]], ...]:
     """Bookkeeping for dispatch and settlement. Taking a snapshot to check recorded
     facts must not record a dependency on every other launch in the process."""
-    with _GUARD:
+    with guarded():
         return _ordered((_READING.get() or _registry()).refused)
 
 
@@ -649,7 +661,7 @@ def refusals_held(begun: tuple, read: Reading, program: jax_core.Jaxpr
     added = set(now) - set(begun)
     if not added or not set(begun) <= set(now):
         return None
-    with _GUARD:
+    with guarded():
         own = set(_ordered(read.refused)) - set(begun)
     if {(identity, config) for identity, config, _ in added - own} - kept:
         return None
@@ -717,7 +729,7 @@ def _refused(kernel) -> Refused:
 def misses() -> tuple[Miss, ...]:
     """The kernels this process's compiles found spilling (`compiled`), the latest `RECORDS_HELD`, for a run's
     telemetry: a `scope`'s own within it."""
-    with _GUARD:
+    with guarded():
         return tuple(_registry().missed)
 
 
@@ -746,7 +758,7 @@ def _proposing(entries: list[tuple[tuple[str, Hashable], Refused]]) -> Iterator[
     without changing the kept program's registry or its file; every rewrite and pass the replacement's trace
     records, which a successful replacement commits after this scope ends (`derivations.commit`)."""
     registry = _registry()
-    with _GUARD:
+    with guarded():
         proposed = dict(registry.refused)
     for identity, kernel in entries:
         proposed[identity] = _joined(proposed.get(identity, frozenset()) | {kernel})
@@ -758,7 +770,7 @@ def _proposing(entries: list[tuple[tuple[str, Hashable], Refused]]) -> Iterator[
 
 def _new_miss(miss: Miss) -> bool:
     """A later recording still sees a miss the registry already logged."""
-    with _GUARD:
+    with guarded():
         registry = _registry()
         for recording in _RECORDING.get():
             if miss not in recording.missed:
@@ -791,7 +803,7 @@ def _entered(refusal: tuple[str, Hashable], kernels: frozenset[Refused]) -> bool
     """Register a refusal and tell a frozen reader if its held trace must end.
     Other readers see their own updates immediately, independent of concurrent compiles."""
     registry, read = _registry(), _READING.get()
-    with _GUARD:
+    with guarded():
         if refusal not in registry.refused:
             # A newly refused config can change which older configs its launch offers again.
             registry.kept -= {key for key in registry.kept if key[0] == refusal[0] and key != refusal}

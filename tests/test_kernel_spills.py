@@ -30,7 +30,7 @@ from model_support import attending
 
 from dew import _devices
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import assembled, compiling, generation, refusals, report, sass, verdict_store
+from dew.nn.kernels import assembled, begun, compiling, generation, refusals, report, sass, verdict_store
 from dew.nn.kernels.generation import routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
 from dew.nn.numerics import Numerics
@@ -673,11 +673,11 @@ def test_concurrent_compiles_use_each_calls_own_jax_effort(monkeypatch):
 
     requests.clear()
     with config.optimization_level("O3"), config.memory_fitting_level("O1"):
-        begun = options.compiling(run, x)
-        digest = program_digest(begun.lowered)
-        built = begun.attempt.result().executable
+        started = begun.compiling(run, x)
+        digest = program_digest(started.lowered)
+        built = started.attempt.result().executable
     assert built is not None and (level.O3.value, level.O1.value) in {(o, m) for o, m, _ in requests}
-    with config.optimization_level("O1"), options.attempting(begun), taking({digest: lambda: built}):
+    with config.optimization_level("O1"), begun.attempting(started), taking({digest: lambda: built}):
         changed = run.compiled(x)
         assert changed is not built
         np.testing.assert_array_equal(changed(x), x + 3)
@@ -725,7 +725,7 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
         sent = plain.compiled(rows)
         with pytest.raises(jax.errors.JaxRuntimeError):
             unknown.compiled(rows)
-    with options.attempting(options.compiling(plain, rows)), pytest.raises(jax.errors.JaxRuntimeError):
+    with begun.attempting(begun.compiling(plain, rows)), pytest.raises(jax.errors.JaxRuntimeError):
         unknown.compiled(rows)
     held = {program_digest(plain.lower(rows)): lambda: sent}
     with taking(held):
@@ -761,7 +761,7 @@ def test_a_program_under_an_eager_transformation_compiles_under_its_own_options(
         assert false_digest != true_digest and false_placed != true_placed
         with taking({true_digest: lambda: true_exe}):
             assert built_true.compiled(rows) is not true_exe
-            assert options.compiling(built_true, rows).attempt.result().executable is not true_exe
+            assert begun.compiling(built_true, rows).attempt.result().executable is not true_exe
             assert options.compiled_passes([lambda: built_true(rows)])[0][0].executable is not true_exe
         with options.collecting() as collected_false:
             built_true(rows)

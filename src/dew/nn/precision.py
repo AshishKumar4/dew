@@ -784,21 +784,6 @@ def _intercepted() -> bool:
     return QUANTIZED_TRACE.value is not None
 
 
-def products_quantized() -> bool:
-    """Whether a quantized model's rule owns the products the module calling forms: in the trace of a
-    quantized model's method (`dew._cache.QUANTIZED_TRACE`, which jit's cache keys on), a Qwix rule matching
-    `dot_general` at that module (`qwix.pallas.get_current_rule`, Qwix's query for code that runs its own
-    products). A module its rules leave alone forms the plain model's products, summed as the plain model
-    sums them."""
-    from dew._cache import QUANTIZED_TRACE
-
-    if QUANTIZED_TRACE.value is None:
-        return False
-    from qwix import pallas as qwix_pallas
-
-    return qwix_pallas.get_current_rule("dot_general") is not None
-
-
 _OWN_DERIVATIVES = (core.primitives.custom_vjp_call_p, core.primitives.custom_jvp_call_p)
 """JAX's primitives for a function that states its own derivative (`jax.custom_vjp`, `jax.custom_jvp`)."""
 
@@ -1150,6 +1135,16 @@ _REACHED = {jnp.einsum: ("einsum", "dot_general"), jnp.dot: ("dot", "dot_general
 `dot_general` (which every other contraction calls through)."""
 
 
+@_facts.traced_fact
+def qwix_rule(op: str = "dot_general"):
+    """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`), None where none matches:
+    the one read of the rules a quantized model's own layers make (`dew.nn.attention_quantized.owner`),
+    unmatched as matched, which its method answers itself (`dew.quantization._keyed`)."""
+    from qwix import pallas as qwix_pallas
+
+    return qwix_pallas.get_current_rule(op)
+
+
 def _quantized(function: Callable) -> bool:
     """Whether Qwix quantizes the contraction `function` at the module calling it: under its interception of
     JAX's products (`_JAX_CODE` changed), a rule of its matching an op the contraction reaches, as Qwix's own
@@ -1158,10 +1153,7 @@ def _quantized(function: Callable) -> bool:
     kept-in-float parts compute as the unquantized model's."""
     if (jax.lax.dot_general.__code__, jnp.einsum.__code__) == _JAX_CODE:
         return False
-    from qwix import pallas as qwix_pallas
-
-    return any(qwix_pallas.get_current_rule(op) is not None
-               for op in _REACHED.get(function, ("dot_general",)))
+    return any(qwix_rule(op) is not None for op in _REACHED.get(function, ("dot_general",)))
 
 
 def _contraction(product: Callable, preferred_element_type) -> tuple | None:

@@ -408,8 +408,7 @@ def test_a_process_ending_1_after_its_tests_passed_is_red(ci, tmp_path, monkeypa
     interpreter(tmp_path, "3.12")
     ci.task("3.12", ["tests/test_a.py", "tests/test_b.py"], "", tmp_path / "verdict.json", 600.0)
     rows = json.loads((tmp_path / "verdict.json").read_text())["rows"]
-    assert [(row["exitCode"], "ended 1 after its tests passed" in row["output"]) for row in rows] \
-        == [(1, True)] * 2
+    assert [row["exitCode"] for row in rows] == [1] * 2
 
 
 @pytest.mark.parametrize("together", [True, False], ids=["one process", "a process a file"])

@@ -10,6 +10,8 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple
 
+from dew._coordination import Produced, interrupts_held, interrupts_let
+
 if TYPE_CHECKING:
     from dew.nn.kernels.verdict_store import Verdict
 
@@ -24,7 +26,7 @@ class Lowering(NamedTuple):
     context, so whichever thread asks first runs it (`ran`); None for a certification in turn, its own
     caller's to run (`reserved`, `finished`)."""
 
-    future: Future[Result]
+    future: Produced[Result]
     work: Callable[[], Result] | None
 
 
@@ -37,10 +39,10 @@ def reserved(key: tuple, work: Callable[[], Result] | None = None) -> tuple[Lowe
     """Return the unique lowering of this launch and whether the caller owns it. Reserve an inline
     lowering already running, since its caller owns its context. A queued replay carries its own
     context and can be taken by another thread before its worker starts."""
-    with _LOCK:
+    with interrupts_held(), _LOCK:
         if (found := _UNDER_WAY.get(key)) is not None:
             return found, False
-        made = _UNDER_WAY[key] = Lowering(Future(), work)
+        made = _UNDER_WAY[key] = Lowering(Produced(), work)
         if work is None:
             made.future.set_running_or_notify_cancel()
         return made, True
@@ -51,26 +53,35 @@ def ran(key: tuple, lowering: Lowering) -> None:
     work = lowering.work
     if work is None:
         return
-    with _LOCK:
-        if lowering.future.running() or lowering.future.done():
-            return
-        lowering.future.set_running_or_notify_cancel()
-    finished(key, lowering, work)
+    # Taken and run with interrupts held, the work alone let in (`finished`): one landing as it was taken
+    # left it running for no thread, which its worker then passed and its readers waited on for ever (the
+    # review of row 20854's head).
+    with interrupts_held():
+        with _LOCK:
+            if lowering.future.running() or lowering.future.done():
+                return
+            lowering.future.set_running_or_notify_cancel()
+        finished(key, lowering, work)
 
 
 def finished(key: tuple, lowering: Lowering, work: Callable[[], Result]) -> None:
     """`work`'s result, or its error, `lowering`'s: a failed one withdrawn, so the next asking lowers afresh,
-    its error raised to each reader (`report.certified`, `refusals._settled_aside`)."""
-    try:
-        lowering.future.set_result(work())
-    except BaseException as error:
-        withdrawn(key, lowering.future)
-        lowering.future.set_exception(error)
+    its error raised to each reader (`report.certified`, `refusals._settled_aside`). Ended with interrupts
+    held, the work alone let in (`interrupts_let`): an interrupt fails the lowering, never leaves it
+    running."""
+    with interrupts_held():
+        try:
+            lowered = interrupts_let(work)
+        except BaseException as error:
+            withdrawn(key, lowering.future)
+            lowering.future.set_exception(error)
+        else:
+            lowering.future.set_result(lowered)
 
 
 def withdrawn(key: tuple, future: Future | None = None) -> None:
     """`key`'s lowering under way (that of `future`, where given) no longer read: kept, found uncertified,
     failed, or left unsettled by its block."""
-    with _LOCK:
+    with interrupts_held(), _LOCK:
         if (found := _UNDER_WAY.get(key)) is not None and (future is None or found.future is future):
             del _UNDER_WAY[key]

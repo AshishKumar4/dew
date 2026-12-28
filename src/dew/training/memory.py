@@ -33,6 +33,7 @@ from dew._cache import outside_pricing
 from dew._devices import (
     attached,
     device_memory,
+    device_peak,
     gpu_free_bytes,
     is_gpu,
     pool_at,
@@ -41,6 +42,7 @@ from dew._devices import (
     stated_share,
     xla_flag,
 )
+from dew._peaks import most
 from dew._records import JSON, integer, integers, json_value, listed, record, scoped
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
@@ -546,15 +548,14 @@ MEMORY_STATS = ('bytes_limit', 'bytes_in_use', 'bytes_reserved', 'pool_bytes', '
 
 
 def peak_memory_gib(devices: Sequence) -> float | None:
-    """The largest allocator high-water mark among this process's `devices`, in GiB.
+    """The largest memory peak among this process's `devices` (`dew._devices.device_peak`), in GiB.
 
-    The logging tick reads this on process zero. It is the allocator's
-    lifetime peak, not an interval delta or a cross-process maximum. CPU
-    backends and allocators without peak_bytes_in_use report nothing.
+    The logging tick reads this on process zero. It is the client's
+    lifetime peak, not an interval delta or a cross-process maximum.
+    Where a device does not say its own (a CPU), nothing is reported.
     """
-    peaks = [stats['peak_bytes_in_use'] for device in devices
-             if 'peak_bytes_in_use' in (stats := device_memory(device))]
-    return max(peaks) / 1024 ** 3 if peaks else None
+    peak = most(device_peak(device) for device in devices)
+    return None if peak is None else peak / 1024 ** 3
 
 
 def admitted(devices: Sequence, resident: int, beside: int, temporaries: int, *,

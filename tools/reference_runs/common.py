@@ -62,22 +62,26 @@ if TYPE_CHECKING:
 else:
     WorkloadWork = loaded("dew_workload", SOURCE / "telemetry/workload.py").WorkloadWork
 trace = loaded("dew_trace", SOURCE / "telemetry/trace.py")
+most = loaded("dew_peaks", SOURCE / "_peaks.py").most
 
 
-def device_memory(stats: Sequence[Mapping[str, int]]) -> dict[str, list[int | None]]:
-    """A run record's memory, of each local device's allocator `stats` (`Device.memory_stats`): its peak and
-    its limit, None where the device states none, never a 0 it did not measure (row 4597: a CPU states no
-    peak)."""
-    return {"peak_allocated_bytes": [found.get("peak_bytes_in_use") for found in stats],
-            "bytes_limit": [found.get("bytes_limit") for found in stats]}
+def device_memory() -> dict[str, list[int | None]]:
+    """A JAX run record's memory, of each local device: the most it held at once and its allocator's limit,
+    None where the device states none, never a 0 it did not measure (row 4597: a CPU states no peak)."""
+    import jax
+
+    from dew import _devices
+
+    devices = jax.local_devices()
+    return {"peak_allocated_bytes": [_devices.device_peak(device) for device in devices],
+            "bytes_limit": [_devices.device_memory(device).get("bytes_limit") for device in devices]}
 
 
 def stated_peak_gib(peaks: Sequence[int | None]) -> float | None:
-    """The largest of a record's device `peaks` its devices stated, in GiB; None where none stated one, as
-    `dew.training.memory.peak_memory_gib` reads live devices (train 679's review: a CPU run's summary and
-    compare.py raised on its None peaks)."""
-    stated = [peak for peak in peaks if peak is not None]
-    return max(stated) / 2**30 if stated else None
+    """The largest of a record's device `peaks`, in GiB; None where one is unknown or there is none
+    (`dew._peaks.most`), as `dew.training.memory.peak_memory_gib` reads live devices."""
+    peak = most(peaks)
+    return None if peak is None else peak / 2**30
 
 
 def peak_flops(device_kind: str) -> float | None:
@@ -262,6 +266,7 @@ class TracedWindow:
     def before(self, step: int, pending) -> None:
         import jax
 
+        from dew._devices import device_peak
         from dew.telemetry.profile import Profiler
 
         if step not in (self.warmup, self.profile_from):
@@ -272,9 +277,7 @@ class TracedWindow:
             self.start = now
         if step == self.profile_from and self.profiled:
             self.end = now
-            self.whole_peak_allocated = max(
-                (stats["peak_bytes_in_use"] for device in jax.local_devices()
-                 if (stats := device.memory_stats()) and "peak_bytes_in_use" in stats), default=None)
+            self.whole_peak_allocated = most(device_peak(device) for device in jax.local_devices())
             self.capture = Profiler(self.trace_dir, reports=False).start()
 
     def close(self, pending) -> float:

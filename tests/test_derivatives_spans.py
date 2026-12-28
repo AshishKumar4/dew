@@ -113,6 +113,65 @@ def test_a_marked_span_reading_a_banks_dispatch_holds_across_tables_that_dispatc
     assert run(changed) == (3 * scale, {})
 
 
+def test_a_trace_under_the_runs_tables_keeps_its_portable_price_and_launch_context():
+    """A trace under a run's bound tables (`sharding.boxed`, axes alone or with an expert bank's dispatch)
+    keeps a portable price context (`options.price_context`) and names its kernels portably
+    (`options.kernel_context`, never a process-local name), as a trace outside them does: the dispatch is
+    read through its facts, no part of a price's or a launch's identity."""
+    from dew.nn import sharding
+    from dew.nn.kernels import options
+
+    bank = ("params", "layers_0", "moe", "wi")
+    assert isinstance(options.kernel_context().key, options.PriceContext)
+    for dispatches in (None, {bank: "exchange"}):
+        with sharding.boxed({bank: ("embed", "mlp")}, dispatches):
+            assert options.price_context() is not None, dispatches
+            assert isinstance(options.kernel_context().key, options.PriceContext), dispatches
+
+
+def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces):
+    """One marked span reading the quantized attention's rule (`attention_quantized.owner`), called from two
+    siblings a quantized model's patterns tell apart (`Quantization(patterns=...)`), the plain one first: it
+    reads the rule through its fact, None for the plain one (`dew.nn.precision.qwix_rule`), so it holds a
+    program for each answer, the selected sibling's never the plain one's, each taken again."""
+    pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    from dew.nn import attention_quantized, derivatives
+    from dew.nn.derivative_kinds import Algebra
+    from dew.quantization import Quantization
+
+    def body(x):
+        jax.monitoring.record_event("/test/span", body="body")
+        return x * (2.0 if attention_quantized.owner() is None else 3.0)
+
+    span = derivatives.marked(Algebra(), body)
+
+    class Sibling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return span(x)
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return Sibling(name="plain")(x), Sibling(name="chosen")(x)
+
+    model = Quantization(dtype="int8", patterns=("chosen",)).apply(Model())
+    x = jnp.ones((4,), jnp.float32)
+    variables = model.init(jax.random.key(0), x)
+
+    def applied():
+        plain, chosen = jax.jit(lambda x: model.apply(variables, x))(x)
+        np.testing.assert_array_equal(np.asarray(plain), np.full((4,), 2.0, np.float32))
+        np.testing.assert_array_equal(np.asarray(chosen), np.full((4,), 3.0, np.float32))
+
+    applied()
+    traces()
+    applied()
+    assert traces() == {}
+
+
 def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):
     """A mesh operation binds only its constants. Fresh inputs and their gradients use the held span."""
     from dew.mesh import over_arrays
@@ -173,6 +232,20 @@ def test_a_marked_span_no_statement_holds_is_traced_at_each_call_and_counted():
     with derivations.scope():
         made = [float(jax.jit(lambda value: span(value))(jnp.ones(3, jnp.float32))[0]) for _ in range(2)]
         assert (made, derivations.spans()) == ([2.0, 2.0], {"unkeyed": 2})
+
+
+_BANK = ("params", "layers_0", "moe", "wi")
+"""An expert bank's parameter path, whose dispatch a run's tables bind (`sharding.boxed`)."""
+
+
+def _dispatch_slope(primals, tangents, value):
+    """A surrogate's tangent (`derivatives.surrogate`) by the dispatch bound for `_BANK`: twice its operand's
+    under 'exchange', thrice under any other."""
+    from dew.nn import sharding
+
+    del primals, value
+    keys = tuple(jax.tree_util.DictKey(name) for name in _BANK)
+    return tangents[0] * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
 
 
 @jax.custom_vjp
@@ -387,6 +460,79 @@ def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(trac
             assert traces() == traced, role
 
 
+@pytest.mark.parametrize("table", ["dispatch", "axes"])
+def test_a_declared_rule_reads_the_tables_its_call_stood_in_held_or_deferred(table, traces):
+    """A declared derivative whose rule alone reads a bound table (an expert bank's dispatch, a parameter's
+    axes) takes the tables its call stood in (`_cache.captured`): a marked span calling it holds a program for
+    each binding, each taken again under alike tables, and a call inside a checkpoint's or a loop's body
+    binding its own takes the body's, whose rule JAX traces after the body's block has closed."""
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    bank = ("params", "layers_0", "moe", "wi")
+    first, second = ("exchange", "global") if table == "dispatch" else (("embed", "mlp"), ("mlp", "embed"))
+
+    def bound(answer):
+        return sharding.boxed({}, {bank: answer}) if table == "dispatch" else sharding.boxed({bank: answer})
+
+    def slope(primals, tangents, value):
+        del primals, value
+        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+        read = sharding.declared_dispatch(keys) if table == "dispatch" else sharding.declared_axes(keys, 2)
+        return tangents[0] * (2.0 if read == first else 3.0)
+
+    doubled = derivatives.surrogate(lambda x: x * 2.0, slope)
+
+    def outer(x):
+        jax.monitoring.record_event("/test/span", body="outer")
+        return doubled(x) + 1.0
+
+    span = derivatives.marked(Algebra(), outer)
+    x, direction = jnp.ones((4, 8), jnp.float32), jnp.ones((4, 8), jnp.float32)
+    for answer, rate, traced in ((first, 2.0, {"outer": 1}), (second, 3.0, {"outer": 1}), (first, 2.0, {}),
+                                 (second, 3.0, {})):
+        with bound(answer):
+            tangent = jax.jvp(span, (x,), (direction,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4, 8), rate, np.float32))
+        assert traces() == traced, answer
+
+    def body(x):
+        # The declared derivative called afresh within the body's own binding, opposite the caller's.
+        with bound(second):
+            return doubled(x)
+
+    for staged in (jax.checkpoint(body), lambda x: jax.lax.scan(lambda carry, _: (carry, body(carry)), x,
+                                                                 length=1)[1][0]):
+        with bound(first):
+            tangent = jax.jvp(staged, (x,), (direction,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4, 8), 3.0, np.float32))
+
+
+def test_a_span_binding_its_own_axes_keys_on_the_dispatch_its_rule_inherits(traces):
+    """A marked span binding its own axes alone (`boxed` of no dispatches) around a declared derivative
+    whose rule reads a bank's dispatch, which the block inherits from its caller: the span holds a program
+    for each dispatch its caller binds, under the same caller axes, the axes the block binds its own."""
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    bank = _BANK
+    doubled = derivatives.surrogate(lambda x: x * 2.0, _dispatch_slope)
+
+    def outer(x):
+        jax.monitoring.record_event("/test/span", body="outer")
+        with sharding.boxed({bank: ("mlp", "embed")}):
+            return doubled(x) + 1.0
+
+    span = derivatives.marked(Algebra(), outer)
+    x, direction = jnp.ones((4, 8), jnp.float32), jnp.ones((4, 8), jnp.float32)
+    for dispatch, rate, traced in (("exchange", 2.0, {"outer": 1}), ("global", 3.0, {"outer": 1}),
+                                   ("exchange", 2.0, {}), ("global", 3.0, {})):
+        with sharding.boxed({bank: ("embed", "mlp")}, {bank: dispatch}):
+            tangent = jax.jvp(span, (x,), (direction,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4, 8), rate, np.float32))
+        assert traces() == traced, dispatch
+
+
 def test_a_linear_maps_rules_read_the_facts_its_call_stood_in(traces):
     """A linear map whose output's type is given, so no trace of it where it is called reads the role its
     functions read: it expands and transposes under the context its call stood in (`_cache.captured`), and a
@@ -418,6 +564,94 @@ def test_a_linear_maps_rules_read_the_facts_its_call_stood_in(traces):
         np.testing.assert_array_equal(np.asarray(value), np.full((4,), rate, np.float32))
         np.testing.assert_array_equal(np.asarray(cotangent), np.full((4,), rate, np.float32))
         assert traces() == traced, role
+
+
+def test_a_linear_maps_carried_tables_restore_where_it_runs_and_key_by_their_digests():
+    """A linear map whose functions read a bound table, called within a checkpointed body binding its own,
+    expands and transposes under the body's table, though JAX traces both past the body; and the context
+    its call carries (`_cache.captured`) keys each table by its digest alone (`_cache.Bound`), its key the
+    same size under a table of four thousand entries as under one of none, and apart from it."""
+    from dew import _cache, _keys
+    from dew.nn import sharding
+    from dew.nn.kernels import generation
+
+    bank = ("params", "layers_0", "moe", "wi")
+
+    def scaled(residuals, x):
+        del residuals
+        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+        return x * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
+
+    def body(x):
+        with sharding.boxed({}, {bank: "global"}):
+            return generation.linear_map(scaled, scaled, (), x, out_aval=jax.typeof(x))
+
+    x = jnp.ones((4,), jnp.float32)
+    with sharding.boxed({}, {bank: "exchange"}):
+        value, pulled = jax.vjp(jax.checkpoint(body), x)
+        (cotangent,) = pulled(jnp.ones_like(x))
+    np.testing.assert_array_equal(np.asarray(value), np.full((4,), 3.0, np.float32))
+    np.testing.assert_array_equal(np.asarray(cotangent), np.full((4,), 3.0, np.float32))
+
+    large = {("params", f"layers_{layer}", "mlp", "kernel"): ("embed", "mlp") for layer in range(4096)}
+    keyed = []
+    for table in ({}, large):
+        with sharding.boxed(table):
+            keyed.append(repr(_keys.parameter_key(_cache.captured().traced())))
+    assert keyed[0] != keyed[1]
+    assert len(keyed[0]) == len(keyed[1])
+
+
+def test_one_checkpointed_body_takes_the_dispatch_each_of_its_calls_stands_in():
+    """One checkpointed body (`jax.checkpoint`), binding its own axes alone around a declared derivative whose
+    rule reads an expert bank's dispatch, takes at each call the dispatch that call stands in: JAX keys the
+    body it stages on its trace context, which holds the tables bound (`_cache.BOXED`, `_cache.DISPATCHED`),
+    so a body staged under one dispatch is never taken again under another."""
+    from dew.nn import derivatives, sharding
+
+    bank = _BANK
+    doubled = derivatives.surrogate(lambda x: x * 2.0, _dispatch_slope)
+
+    def body(x):
+        with sharding.boxed({bank: ("embed", "mlp")}):
+            return doubled(x)
+
+    staged = jax.checkpoint(body)
+    x = jnp.ones((4,), jnp.float32)
+    for dispatch, rate in (("exchange", 2.0), ("global", 3.0), ("exchange", 2.0)):
+        with sharding.boxed({}, {bank: dispatch}):
+            tangent = jax.jvp(staged, (x,), (x,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4,), rate, np.float32))
+
+
+def test_a_rule_called_before_the_tables_module_loads_reverses_under_the_tables_it_stood_in():
+    """A declared derivative called in a process that has not yet loaded `dew.nn.sharding` carries the tables
+    its call stood in, none, to its reverse: the contexts binding them are registered with Dew's own
+    (`_cache.BOXED`, `_cache.DISPATCHED`), so the pullback, run later inside a block binding an expert bank's
+    dispatch, reads the default its call stood in, not the block's."""
+    from process_support import fresh
+
+    script = """
+import json, sys
+import jax, jax.numpy as jnp
+from dew.nn import derivative_kinds, derivatives
+loaded = "dew.nn.sharding" in sys.modules
+bank = ("params", "layers_0", "moe", "wi")
+
+def backward(residuals, cotangent):
+    from dew.nn import sharding
+    keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+    return (cotangent * (2.0 if sharding.declared_dispatch(keys) == "auto" else 3.0),)
+
+doubled = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * 2.0,
+                                          lambda x: (x * 2.0, None), backward)
+_, pulled = jax.vjp(doubled, jnp.ones((4,), jnp.float32))
+from dew.nn import sharding
+with sharding.boxed({}, {bank: "exchange"}):
+    (cotangent,) = pulled(jnp.ones((4,), jnp.float32))
+print(json.dumps({"loaded": loaded, "rate": float(cotangent[0])}))
+"""
+    assert fresh(script, platforms="cpu") == {"loaded": False, "rate": 2.0}
 
 
 @pytest.mark.mesh(devices=2)
@@ -525,6 +759,39 @@ with sharding.scanned_run(("backbone", "layers_4_6"), 4):
 print(json.dumps([outside, inside]))
 """, str(record), platforms="cpu")
     assert answers == [True, False]
+
+
+def test_a_restart_asks_a_fact_of_a_modules_path_at_its_stores_root_again():
+    """A fact a restart asks again (`restarts.moved_fact`) of the module at the root of the store it is
+    applied in (`sharding.scanned_layers(())`, whose path and the place it is stored at are one empty tuple)
+    holds as it was told: a tuple of plain values states itself wherever it sits (`_facts.stated`), never as
+    a place among the parts stated before it (`_facts.Again`), which the restart handed on as the path
+    (row 20794's train: a pushed adapter's export)."""
+    import json
+
+    from dew import _facts
+    from dew.nn import sharding
+    from dew.nn.kernels import restarts
+
+    with _facts.recording() as reads:
+        assert sharding.scanned_layers(()) is None
+    assert restarts.moved_fact((0,))(json.loads(json.dumps(restarts.facts_told(reads, (0,))))) is None
+
+
+def test_a_scanned_run_within_another_runs_a_module_at_each_layer_of_both():
+    """A module within a scanned run within another's layer (a decoder a mixer runs) runs at each layer of
+    the inner run at each layer of the outer (`sharding.scanned_layers`), and reads its parameters at the
+    inner run's first layer within the outer's (`sharding.stored_names`): row 20803, where both read the
+    outer run alone and an inner layer's adapter target matched no path."""
+    from dew.nn import sharding
+
+    inner = ("layers_0_1", "self_attn", "inner", "layers_0_1")
+    with sharding.scanned_run(("layers_0_1",), 0), sharding.scanned_run(inner, 0):
+        held = sharding.scanned_layers((*inner, "self_attn", "q_proj"))
+        stored = sharding.stored_names(("params", *inner, "self_attn", "q_proj", "kernel"), ())
+    assert sorted(held) == [(f"layers_{outer}", "self_attn", "inner", f"layers_{layer}", "self_attn",
+                             "q_proj") for outer in range(2) for layer in range(2)]
+    assert stored == ("params", "layers_0", "self_attn", "inner", "layers_0", "self_attn", "q_proj", "kernel")
 
 
 def test_a_trees_holes_take_a_mask_as_they_take_a_predicate():

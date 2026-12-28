@@ -201,13 +201,12 @@ def _check_recurrence_step_and_blend() -> None:
 
 def test_rime_supplied_total_fusion_decode_and_blend_contracts():
     """The supplied-total consumer contract (a pinned rms_norm='rime' through squared_product), each family's
-    Rime launch named at its geometries taking the call (a [4, 4] Sinkhorn, a 12-lane memory blend, sm90/sm103
-    routed sums, an FP32 64-wide GDN decode against XLA's), and shared memory-blend backward parity. The
-    8192-expert router and the 24-channel conv are their public flows' (router_matrix's cells,
-    test_short_conv's narrow conv on Rime). Which kernel a call takes unnamed is its selector's measured
-    choice, not this test's."""
-    from dew.nn import linear
-    from dew.nn.kernels import generation, norm_swiglu, projections, routed, selection, short_conv
+    Rime launch named at its geometries taking the call (a 12-lane memory blend, sm90/sm103 routed sums, an
+    FP32 64-wide GDN decode against XLA's), and shared memory-blend backward parity. The 8192-expert router,
+    the Sinkhorn and the 24-channel conv are their public flows' (router_matrix's and sinkhorn_matrix's cells,
+    test_short_conv's narrow conv on Rime), a verify's tokens test_rime_recurrence's staged launch. Which
+    kernel a call takes unnamed is its selector's measured choice, not this test's."""
+    from dew.nn.kernels import generation, norm_swiglu, projections, routed
     from dew.nn.norms import RMSNorm
 
     with generation.assumed("sm103"):
@@ -247,16 +246,6 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
             "rime", x_spec, x_spec, w_spec, jnp.bfloat16, "silu",
             form="gate first, rounded") == "rime"
 
-        sk4 = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
-        sk12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
-        sk_bad = jax.ShapeDtypeStruct((8, 4, 8), jnp.float32)
-        assert norm_swiglu.sinkhorn_kernel("auto", sk_bad, 4, 1e-6) != "rime"
-        assert norm_swiglu.sinkhorn_kernel("rime", sk4, 4, 1e-6) == "rime"
-        assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4, 1e-6) == "rime"
-        narrow_conv = short_conv.ConvCase(
-            whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16), out=np.dtype(jnp.bfloat16),
-            taps=4, taps_dtype=np.dtype(jnp.float32), parts=((24, None),))
-        assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
         lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
         mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
         rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
@@ -268,12 +257,6 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
             assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
             with generation.assumed("sm90"):
                 assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
-
-        state64 = jax.ShapeDtypeStruct((2, 2, 64, 64), jnp.float32)
-        with generation.chosen(delta_decode="rime"):
-            assert linear.decode_kernel(state64, groups=2) == "rime"
-            # A verify's tokens step in one staged launch, keeping its last state.
-            assert linear.decode_kernel(state64, groups=2, tokens=4) == "rime"
 
     _check_gdn64_model_decode()
     _check_recurrence_step_and_blend()

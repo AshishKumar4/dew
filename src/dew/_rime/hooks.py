@@ -10,10 +10,13 @@ them). A function that reads anything else (a reduction, a product, a slice acro
 has no program: `Untranslatable` names what it read, and its call keeps XLA's route for it, reported where its
 route is chosen."""
 
+import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Sequence
+import types
+import weakref
+from collections.abc import Callable, Hashable, Sequence
 from typing import NamedTuple
 
 import jax
@@ -227,14 +230,38 @@ class _LiftedCall:
         return jax.tree.unflatten(self.out_tree[0], flat_out)
 
 
+class DerivedOnce[T]:
+    """What a caller derives of a hook at each domain (its programs, its verdict), made once and held while
+    the hook lives where its identity names it (a plain function or partial, its code and closure its own),
+    by the domain beside this trace's context, its facts apart (`options.trace_context`), and validated and
+    replayed by the facts its making read (`dew._cache.holding`: a model's quantization rule, which a hook
+    may read, among them). A value is detached data (texts, reasons), never the hook, a trace's operand or an
+    exception whose traceback reaches either, so holding it keeps nothing alive; any other callable (a
+    subclass's, whose equality and hash may be its own; a jitted or a custom-derivative function) is derived
+    at each call."""
+
+    def __init__(self, held: int) -> None:
+        self._held: weakref.WeakKeyDictionary[Callable, collections.OrderedDict] = weakref.WeakKeyDictionary()
+        self._bound = held
+
+    def __call__(self, fn: Callable, domain: Hashable, make: Callable[[], T]) -> T:
+        from dew import _cache
+        from dew.nn.kernels import options
+
+        if type(fn) is not types.FunctionType and type(fn) is not functools.partial:
+            return make()
+        if (held := self._held.get(fn)) is None:
+            held = self._held[fn] = collections.OrderedDict()
+        return _cache.holding(held, (domain, options.trace_context(facts_apart=True)), make, self._bound)
+
+
 class Lifted(NamedTuple):
     """Unified real-domain capture lifting result (`lift_captures`): closure-free callable, lifted dynamic
-    operands, optional GEMM side `(shape, axes)` layouts, and remaining host-scalar constants."""
+    operands and optional GEMM side `(shape, axes)` layouts."""
 
     fn: Callable
     operands: tuple
     layouts: tuple[tuple[tuple[int, ...], tuple[str | None, ...]] | None, ...]
-    static_consts: tuple
 
 
 def _captured_side_layout(
@@ -281,8 +308,7 @@ def lift_captures(
         )(*in_avals, *in_avals)
         jvp_dyn = tuple(c for c in jvp_closed.consts if is_dynamic_capture(c))
     if not primal_slots and not jvp_dyn:
-        static = tuple(closed.consts) + (() if jvp_closed is None else tuple(jvp_closed.consts))
-        return Lifted(fn, (), (), static)
+        return Lifted(fn, (), ())
 
     layouts: tuple[tuple[tuple[int, ...], tuple[str | None, ...]] | None, ...] = (None,) * len(primal_slots)
     if tile_axes is not None and in_avals:
@@ -307,7 +333,7 @@ def lift_captures(
         for i, _ in primal_slots:
             static_list[i] = None
         lifted_fn = _LiftedCall(closed.jaxpr, tuple(static_list), captured_slots, (out_tree,))
-        return Lifted(lifted_fn, tuple(c for _, c in primal_slots), layouts, ())
+        return Lifted(lifted_fn, tuple(c for _, c in primal_slots), layouts)
 
     assert jvp_closed is not None
     from jax._src.interpreters import partial_eval as pe
@@ -333,7 +359,7 @@ def lift_captures(
 
     lifted = contracted("test_a_declared_derivative_holds_every_order")(
         declared_tangent(KernelGlue(), _lifted_primal, _lifted_tangent))
-    return Lifted(lifted, (*closed.consts, *jvp_closed.consts), (), ())
+    return Lifted(lifted, (*closed.consts, *jvp_closed.consts), ())
 
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
@@ -346,8 +372,38 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
     `out_dtypes` (or summed over `out_spans` runs of columns in FP32 where given), the tile lying on
     `tile_axes` (an epilogue's `('rows', 'columns')`, a prologue's `('rows', 'depth')`). Dynamic or device
     captures are lifted upstream by `lift_captures` into explicit `sides` and are never copied to host."""
+    from dew.nn.kernels._gemm.hooks import logical_tracer
+
+    logical = logical_tracer(fn)
+    if logical is not None:
+        fn, tile, side_tiles = logical.logical_trace(tile, [s for s, _ in sides])
+    else:
+        side_tiles = [s for s, _ in sides]
+    tiles = [jax.ShapeDtypeStruct(tile, jnp.uint32 if lane in unsigned else tile_dtype)
+             for lane in range(lanes)]
+    return program_of(jax.make_jaxpr(fn)(*tiles, *side_tiles), lanes, sides, tile_axes,
+                      out_dtypes, unsigned=unsigned, out_spans=out_spans)
+
+
+def output_of(body: jax_core.Jaxpr, output: int) -> Callable:
+    """Hook `body` (already traced) as a function of its operands making its `output`th result alone: its
+    recorded equations bound again, never its source's, so a caller deriving several programs of one hook
+    (a norm activation and its slope) translates each from the one trace."""
+    return lambda *args: _eval_jaxpr(body.jaxpr, body.consts, *args)[output]
+
+
+def program_of(body: jax_core.Jaxpr, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
+               tile_axes: tuple[str, str], out_dtypes: Sequence, *, unsigned: Sequence[int] = (),
+               out_spans: Sequence[int | None] | None = None) -> Program:
+    """`program` of a hook already traced at its lanes' tiles then each side's (`body`), so a caller that
+    reads its captures from that trace translates the same graph. Its outputs' work alone
+    (`programs.pruned`): a value no output reads (the primal a pullback's forward forms) is no node of its
+    program, nor a side only it reads one the program reads."""
+    from dew.nn import programs
+
     entries = [entry for side, axes in sides for entry in _entries(side, axes, tile_axes)]
-    traced = _traced(fn, lanes, sides, tile_dtype, unsigned, tile)
+    flat, _, _ = programs.flattened(body)
+    traced = programs.pruned(flat)
     outs = traced.jaxpr.outvars
     if len(outs) != len(out_dtypes):
         raise Untranslatable(f"a hook making {len(outs)} outputs where its call stores {len(out_dtypes)}")
@@ -406,26 +462,6 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
         else:
             builder.output(output_value, tag(dtype))
     return Program(builder.finish(), tuple(read))
-
-
-def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
-            tile_dtype, unsigned: Sequence[int], tile: tuple[int, ...] = TILE):
-    """`fn` traced at `lanes` tiles (`tile`) of `tile_dtype` (those `unsigned` names uint32) then each side's
-    tile, its outputs' work alone (`programs.pruned`): a value no output reads (the primal a pullback's
-    forward forms) is no node of its program, nor a side only it reads one the program reads."""
-    from dew.nn import programs
-    from dew.nn.kernels._gemm.hooks import logical_tracer
-
-    logical = logical_tracer(fn)
-    if logical is not None:
-        fn, tile, side_tiles = logical.logical_trace(tile, [s for s, _ in sides])
-    else:
-        side_tiles = [s for s, _ in sides]
-    tiles = [jax.ShapeDtypeStruct(tile, jnp.uint32 if lane in unsigned else tile_dtype)
-             for lane in range(lanes)]
-    traced = jax.make_jaxpr(fn)(*tiles, *side_tiles)
-    flat, _, _ = programs.flattened(traced)
-    return programs.pruned(flat)
 
 
 def _trace_positions(body) -> dict:

@@ -31,7 +31,7 @@ from jax.sharding import Mesh
 
 from dew import _cache
 from dew._code import Unscoped, reached, scoped_code, stated_class
-from dew._coordination import agreed_values, begun_behind, ended, interrupts_held
+from dew._coordination import Produced, agreed_values, begun_behind, interrupts_held
 from dew._devices import FRACTIONS, device_memory, fraction_name
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
@@ -246,7 +246,7 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
         with interrupts_held(), _WRITING_HELD:
             writing = _WRITING.get(path)
         if writing is not None:
-            ended(writing)
+            writing.ended()
         found = _cache.read_kept(path) if consult else None
         if found is None:
             return path, key, None
@@ -264,7 +264,7 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
 
 
 def plan_flops(recorded: JSON, executable: jax.stages.Compiled, named: str | None
-               ) -> futures.Future[StepFlops | None]:
+               ) -> Produced[StepFlops | None]:
     """A microbatch's FLOPs in the plan `executable` runs: those the `recorded`
     plan's record holds where they were counted for this very executable (its
     fingerprint, `named`, which a persistent-cache hit keeps), else its count begun
@@ -274,9 +274,7 @@ def plan_flops(recorded: JSON, executable: jax.stages.Compiled, named: str | Non
     counted = record(recorded, 'recorded plan').get('flops') if recorded is not None else None
     if (named is not None and isinstance(counted, list)
             and len(counted) == 1 + len(dataclasses.fields(StepFlops)) and counted[0] == named):
-        held: futures.Future[StepFlops | None] = futures.Future()
-        held.set_result(StepFlops(*counted[1:]))
-        return held
+        return Produced.settled(StepFlops(*counted[1:]))
     return counting(executable)
 
 
@@ -293,7 +291,7 @@ def keep_rung(path: Path, key: Mapping[str, JSON], rung: JSON) -> None:
 
 
 def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapping[str, JSON],
-                 named: str | None, flops: futures.Future[StepFlops | None]) -> futures.Future[None]:
+                 named: str | None, flops: Produced[StepFlops | None]) -> Produced[None]:
     """`keep_rung` of `rung` with the FLOPs its executable counts (`plan_flops`), by the executable's
     fingerprint (`named`), where it differs from the `recorded` one, once their count is done: what a
     run's first steps do not wait for. A read of `path` in this process (`recorded_rung`) waits for it;
@@ -302,10 +300,9 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
     callback held would never go. Written behind whoever ends the count, or hands on one already done
     (`begun_behind`, which the process's end waits for), so none writes as it hands the record on: a compile
     hands it to its drain with interrupts held (`StepCompiler._keep_rung`)."""
-    written: futures.Future[None] = futures.Future()
     # Running as its readers take it, so none cancels the write the others wait for.
-    written.set_running_or_notify_cancel()
-    before: futures.Future[None] | None = None
+    written: Produced[None] = Produced.started()
+    before: Produced[None] | None = None
 
     def write(counted: futures.Future[StepFlops | None]) -> None:
         try:
@@ -315,11 +312,11 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
             if before is not None or recorded != chosen:
                 keep_rung(path, key, chosen)
         except BaseException as failed:
-            ended(failed)
+            finished(failed)
         else:
-            ended(None)
+            finished(None)
 
-    def ended(failed: BaseException | None) -> None:
+    def finished(failed: BaseException | None) -> None:
         if failed is None:
             written.set_result(None)
         else:
@@ -332,7 +329,7 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
         try:
             begun_behind(functools.partial(write, counted), name="dew-rung-write", waiting=_waited)
         except BaseException as failed:
-            ended(failed)
+            finished(failed)
 
     # Registered and its write begun on the count, or neither: an interrupt landing between would leave a
     # write nothing ends, which the next read of `path` waits on (`recorded_rung`).
@@ -351,7 +348,7 @@ def _waited() -> None:
     _log.info("the process's end waits for a rung record's write")
 
 
-_WRITING: dict[Path, futures.Future[None]] = {}
+_WRITING: dict[Path, Produced[None]] = {}
 """The rung records this process writes as their step's count is done (`kept_counted`), by their paths,
 the last registered of each until it is written, each written after the one registered before it: a read of
 one (`recorded_rung`) waits for it, so a later plan in the process reads what an earlier one kept."""
