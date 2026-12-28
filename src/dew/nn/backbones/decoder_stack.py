@@ -1913,6 +1913,9 @@ class StackView:
             if collection not in self.staged:
                 tree = self.stage_form(collection, tree, lambda rows, shape: _on_stage_axis(
                     jnp.asarray(stacked_rows(rows, shape))))
+            elif 'stages' in tree:
+                # A stage-local state's runs as its stages map them, each on its stage's devices.
+                tree['stages'] = jax.tree.map(_on_stage_axis, tree['stages'])
             # The layers a pipeline runs outside its stages (`StageSplit`) run beside it, so their
             # entries, a prefix's sown statistics among them, stay out of the stages' scan; the
             # entries the stages write merge back beside them.
@@ -2140,7 +2143,13 @@ class DecoderBank:
 
 def _on_stage_axis(leaf):
     """`leaf`, its leading dimension placed on the stage axis of the mesh in context, the rest as the layout
-    and the batch's placement propagate them."""
+    and the batch's placement propagate them: an Explicit stage axis by the leaf's type, resharded there, its
+    other dimensions as its type places them; an Auto one by a constraint (`constrained`, which places Auto
+    axes alone). Every map of the pipeline reads its operands on the stage axis (row 20953: under an
+    Explicit stage axis its slots were placed on none, and the map refused them)."""
+    if STAGE_AXIS in jax.sharding.get_abstract_mesh().explicit_axes:
+        held = tuple(jax.typeof(leaf).sharding.spec)
+        leaf = jax.sharding.reshard(leaf, P(STAGE_AXIS, *(*held, *(None,) * leaf.ndim)[1:leaf.ndim]))
     return constrained(leaf, P(STAGE_AXIS, *([P.UNCONSTRAINED] * (leaf.ndim - 1))))
 
 
@@ -2216,7 +2225,7 @@ def run_pipeline(model: nn.Module, view: StackView, x, stage: Callable[[nn.Modul
     state_io = _on_stage_axis(x.reshape((stages, slots, *x.shape[1:])))
     shift = _on_stage_axis(jnp.zeros((stages, *x.shape[1:]), x.dtype))
     mesh = jax.sharding.get_abstract_mesh()
-    stage_ids = jnp.arange(stages)
+    stage_ids = _on_stage_axis(jnp.arange(stages))
 
     @functools.partial(jax.shard_map, mesh=mesh, in_specs=P(STAGE_AXIS),
                        out_specs=P(STAGE_AXIS), axis_names={STAGE_AXIS})
@@ -2250,7 +2259,7 @@ def run_pipeline(model: nn.Module, view: StackView, x, stage: Callable[[nn.Modul
         slot = step % slots
         stream = jax.lax.dynamic_index_in_dim(state_io, slot, 1, keepdims=False)
         stages_in = _on_stage_axis(jnp.where(
-            jax.lax.broadcasted_iota(jnp.int32, shift.shape, 0) == 0, stream, shift))
+            _on_stage_axis(jax.lax.broadcasted_iota(jnp.int32, shift.shape, 0)) == 0, stream, shift))
         ids = jnp.clip(step - stage_ids, 0, count - 1)
         stage_inputs = (None if inputs is None else jax.tree.map(_on_stage_axis, jax.vmap(
             lambda index, stage: jax.tree.map(lambda value: jax.lax.dynamic_slice_in_dim(
@@ -2274,7 +2283,12 @@ def run_pipeline(model: nn.Module, view: StackView, x, stage: Callable[[nn.Modul
     # Microbatch 0 finished stages - 1 iterations in, so it sits that
     # many slots along; the rest follow it in order.
     order = (np.arange(slots) + (stages - 1) % slots) % slots
-    finished = state_io[:, order].reshape((count, *x.shape[1:]))
+    finished = state_io[:, order]
+    if STAGE_AXIS in jax.sharding.get_abstract_mesh().explicit_axes:
+        # The stages' slots hold the whole batch's microbatches, read as one off the stage axis, which an
+        # Auto axis's propagation gathers alike.
+        finished = jax.sharding.reshard(finished, P(None, *tuple(jax.typeof(finished).sharding.spec)[1:]))
+    finished = finished.reshape((count, *x.shape[1:]))
     return _whole(finished, batch_axis)
 
 
