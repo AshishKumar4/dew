@@ -431,7 +431,7 @@ def measured_row(case: Case, config: BenchmarkConfig) -> Row:
                  "--dtype", config.dtype, "--attention", config.attention, "--warmup",
                  str(config.warmup), "--steps", str(config.steps),
                  "--fixed-batch" if config.fixed_batch else "--no-fixed-batch", "--json-out", out,
-                 *(["--xla-flags", config.xla_flags] if config.xla_flags else []),
+                 *([f"--xla-flags={config.xla_flags}"] if config.xla_flags else []),
                  *(["--ahead", config.ahead] if config.ahead else []),
                  *(["--profile-dir", config.profile_dir, "--profile-steps", str(config.profile_steps)]
                    if config.profile_dir else []), "--peak-run"])

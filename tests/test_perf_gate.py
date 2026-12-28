@@ -187,7 +187,7 @@ def test_a_results_peaks_are_judged_again_only_where_it_says_what_they_are_of(ga
         results, verdicts = tmp_path / "gate.json", tmp_path / "verdicts.json"
         results.write_text(json.dumps({"base": "b", "head": "h", "rounds": 8, "samples": taken,
                                        "rows": [row.__dict__ for row in rows], **basis}))
-        gate.report(types.SimpleNamespace(results=str(results), verdicts=str(verdicts), claim=False))
+        gate.report(types.SimpleNamespace(results=str(results), table=None, verdicts=str(verdicts)))
         capsys.readouterr()
         said = json.loads(verdicts.read_text())
         return [said[row.name]["state"] for row in rows]
