@@ -85,9 +85,9 @@ def test_the_fit_check_counts_the_copies_the_first_step_builds(monkeypatch):
     the copies are not yet when the first step compiles, since `run` builds
     them before its first call, so their bytes count beside the step with the
     prefetched batches: the headroom the check leaves is the step's own,
-    `step_headroom` of the devices' free bytes, less the bytes held beside it."""
+    `step_admitted` of the devices' free bytes, less the bytes held beside it."""
     from dew.distributed.placement import placed_bytes
-    from dew.training.memory import step_headroom
+    from dew.training.memory import step_admitted
 
     limit = 2 ** 40
     monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {"bytes_limit": limit, "bytes_in_use": 0})
@@ -97,7 +97,7 @@ def test_the_fit_check_counts_the_copies_the_first_step_builds(monkeypatch):
         state, _, trainer = _trained(ADAM_3, copies=copies, steps=1)
         devices = [device for device in trainer.device_mesh.devices.flat
                    if device.process_index == jax.process_index()]
-        held.append(step_headroom(trainer.executable, devices) - trainer.plan["probes"][0]["headroom"])
+        held.append(step_admitted(trainer.executable, devices)[0] - trainer.plan["probes"][0]["headroom"])
         return state
 
     narrow = trained(copies=True)

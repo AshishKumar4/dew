@@ -16,7 +16,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
-from low_precision_support import grouped_truth, nvfp4, routed
+from low_precision_support import grouped_truth, nvfp4, nvfp4_quantized, routed
 
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
@@ -61,12 +61,12 @@ def nvfp4_bank(seed: int, groups: int, depth: int, width: int) -> tuple[formats.
 
 
 def test_an_nvfp4_matrix_holds_its_codes_in_their_own_depth_order():
-    """`formats.NvFp4.quantized` against `bits.nvfp4_quantized`: its codes, block scales and tensor scale,
-    words K-major in OCP's natural order (word w holds depths 8w..8w+7: `formats.staged_rows` each depth its
-    own), `NvFp4.codes` reading back in depth order."""
+    """`formats.NvFp4.quantized` against the tile's own codes (`bits.nvfp4_coded`, packed): its codes, block
+    scales and tensor scale, words K-major in OCP's natural order (word w holds depths 8w..8w+7:
+    `formats.staged_rows` each depth its own), `NvFp4.codes` reading back in depth order."""
     x = jnp.asarray(np.random.default_rng(5).standard_normal((256, 64)), jnp.float32)
     matrix = formats.NvFp4.quantized(x)
-    words, scales, scale = bits.nvfp4_quantized(x)
+    words, scales, scale = nvfp4_quantized(x)
     natural = bits.nvfp4_decoded(words, jnp.full(scales.shape, bits.NVFP4_OWED, jnp.float8_e4m3fn))
     np.testing.assert_array_equal(np.asarray(matrix.codes()), np.asarray(natural, np.float32))
     np.testing.assert_array_equal(np.asarray(matrix.scales.T, np.float32), np.asarray(scales, np.float32))

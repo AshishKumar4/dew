@@ -454,20 +454,34 @@ def _composites(program, *, include_decode=False) -> list[dict]:
     return launches
 
 
-def test_a_call_on_rimes_launch_in_a_run_of_accurate_forms_states_them_forward_and_back():
-    """A static causal window stays in every phase of accurate attention."""
+@pytest.mark.parametrize("staged", ["at once", "checkpointed", "scanned"])
+@pytest.mark.parametrize("inner", ["fast", "accurate"])
+def test_a_call_on_rimes_launch_states_its_calls_forms_forward_and_back(staged, inner):
+    """Every phase of a call on Rime's launch (forward, delta, backward) states the forms its call stood
+    in, its static causal window among its attributes, however its derivative is traced: at once, or past
+    a checkpoint's or a loop's body, whose call stands in forms of its own under the other forms outside
+    it, and whose rules JAX traces after the body's block has closed."""
     from dew.nn.numerics import Numerics
 
+    def attended(query, key, value):
+        with generation.run_precision(Numerics(forms=inner)):
+            return attention.scaled_dot_product_attention(query, key, value, implementation="rime",
+                                                          causal=True, sliding_window=7)
+
     def loss(query, key, value):
-        out = attention.scaled_dot_product_attention(query, key, value, implementation="rime",
-                                                     causal=True, sliding_window=7)
+        if staged == "checkpointed":
+            out = jax.checkpoint(attended)(query, key, value)
+        elif staged == "scanned":
+            out = jax.lax.scan(lambda held, _: (held, attended(*held)), (query, key, value), length=1)[1]
+        else:
+            out = attended(query, key, value)
         return jnp.sum(out.astype(jnp.float32) ** 2)
 
     draw = jax.random.normal(jax.random.key(0), (3, 1, 16, 2, 16)).astype(jnp.bfloat16)
-    with generation.run_precision(Numerics(forms="accurate")):
+    with generation.run_precision(Numerics(forms="fast" if inner == "accurate" else "accurate")):
         stated = _composites(jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(*draw))
     assert {each["direction"] for each in stated} >= {"forward", "delta", "backward"}, stated
-    assert all(each["accurate"] for each in stated), stated
+    assert all(each["accurate"] == (inner == "accurate") for each in stated), stated
     assert all(each.get("window_size") == 7 and not each.get("spans") for each in stated), stated
 
 

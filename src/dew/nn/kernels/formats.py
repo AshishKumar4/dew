@@ -321,7 +321,7 @@ class NvFp4(_Packed):
     @whole_first
     def quantized(cls, x: jax.Array) -> "NvFp4":
         """`x` (`[depth, width]`, or a bank's `[groups, depth, width]`) quantized to NVFP4
-        (`bits.nvfp4_quantized`, each matrix: its block scales and tensor scale, each value rounded to E2M1),
+        (`bits.nvfp4_coded`, each matrix: its block scales and tensor scale, each value rounded to E2M1),
         its codes packed in OCP's natural order, resolving Explicit `unreduced` partial sums before scaling
         (row 18766)."""
         x = jnp.asarray(x)
