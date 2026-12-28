@@ -168,11 +168,10 @@ def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it
 
 def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_its_reload(source):
     """A server of the draft holds the readout its weights fold (`MARKOV_FOLDED`, `served_tables`), derived at
-    its start and again within each reload: every draft its steps trace reads the tables it holds, none
-    scoring the readout by the head a call; and reloaded to other weights it draws what a server started on
-    them draws, sampled, so each draft's logits decide its draws (row 20922)."""
-    from flax import linen as nn
-    from serving_support import assert_same_draws, served
+    its start and again within each reload, and its steps draft from the tables it holds: reloaded to other
+    weights it draws what a server started on them draws, and holding the first weights' tables beside the
+    new weights it draws otherwise, sampled, so each draft's logits decide its draws (row 20922)."""
+    from serving_support import served
 
     from dew.inference import TextGeneration
     from dew.inference.serving import Server
@@ -182,28 +181,22 @@ def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_i
     old = TextGeneration(source.model, source.variables, sampling=sampling)
     new = old.bind(moved(source.variables, jax.random.key(2), 0.1))
     requests = [(tuple(int(token) for token in draw(0)['input_ids'][row, :SPLIT]), 8) for row in range(2)]
-    held, deriving = [], []
 
-    def watched(call, args, kwargs, context):
-        # A draft's read of the folded readout, apart from the derivation that holds it (`hold_folded`).
-        if context.method_name == 'hold_folded':
-            deriving.append(context.module)
-            out = call(*args, **kwargs)
-            deriving.pop()
-            return out
-        if context.method_name == 'folded' and not deriving:
-            held.append(context.module.has_variable(MARKOV_FOLDED, 'spread'))
-        return call(*args, **kwargs)
+    def tokens(tickets):
+        return [np.asarray(ticket.result().host().tokens) for ticket in tickets]
 
-    with nn.intercept_methods(watched):
-        server = Server.from_task(old, slots=2, capacity=64)
-        served(server, requests)
-        server.reload(new.variables)
-        again = served(server, requests, first=len(requests))
-    assert held and all(held), held
-    fresh = served(Server.from_task(new, slots=2, capacity=64), requests, first=len(requests))
+    server = Server.from_task(old, slots=2, capacity=64)
+    first = server._derived
+    assert MARKOV_FOLDED in first, sorted(first)
+    served(server, requests)
+    server.reload(new.variables)
+    again = tokens(served(server, requests, first=len(requests)))
+    fresh = tokens(served(Server.from_task(new, slots=2, capacity=64), requests, first=len(requests)))
     for drawn, alone in zip(again, fresh, strict=True):
-        assert_same_draws(drawn.result(), alone.result())
+        np.testing.assert_array_equal(drawn, alone)
+    server._derived = first
+    stale = tokens(served(server, requests, first=len(requests)))
+    assert any(not np.array_equal(drawn, alone) for drawn, alone in zip(stale, fresh, strict=True))
 
 
 def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
