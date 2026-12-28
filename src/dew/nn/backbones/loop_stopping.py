@@ -417,10 +417,13 @@ def _token_aligned(tree, batch: int, length: int) -> bool:
     `[B, S // rate, D]` holds the rows alone, and a pass reading or leaving one runs over every row. A
     selection the passes share (`Kept`) gathers by its queries, whatever holds it, and a first pass's rows of
     what its later passes read (`PassPublished`) along their rows, their second axis."""
-    return all(_coordinates(leaf) or not isinstance(leaf, jax.Array | np.ndarray) or leaf.ndim == 0
-               or leaf.shape[0] != batch or leaf.shape[:2] == (batch, length)
-               for leaf in jax.tree.leaves(tree, is_leaf=lambda node: _coordinates(node) or isinstance(
-                   node, Kept | PassPublished)))
+    def aligned(leaf) -> bool:
+        if isinstance(leaf, PassPublished):
+            return leaf.holds_tokens(batch, length)
+        return (_coordinates(leaf) or not isinstance(leaf, jax.Array | np.ndarray) or leaf.ndim == 0
+                or leaf.shape[0] != batch or leaf.shape[:2] == (batch, length))
+    return all(aligned(leaf) for leaf in jax.tree.leaves(
+        tree, is_leaf=lambda node: _coordinates(node) or isinstance(node, Kept | PassPublished)))
 
 
 def _coordinates(node) -> bool:
@@ -879,8 +882,10 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
 
     def taken(tree, size: int, capacity: int | None):
         held = [leaf for leaf in jax.tree.leaves(tree, is_leaf=_coordinates) if _coordinates(leaf)]
-        published = any(isinstance(leaf, PassPublished) for leaf in jax.tree.leaves(tree, is_leaf=_taken_whole))
-        segments = _coordinates_repacked(held[0], plan, size, capacity).segments if held and published else None
+        published = any(isinstance(leaf, PassPublished)
+                        for leaf in jax.tree.leaves(tree, is_leaf=_taken_whole))
+        segments = (_coordinates_repacked(held[0], plan, size, capacity).segments if held and published
+                    else None)
 
         def take(leaf, axis: int | None):
             # A part along its rows; the transition's weights where they have any (`axis` None).
@@ -894,7 +899,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
             if isinstance(leaf, Kept):
                 return leaf.gathered(lambda queries: gathered(queries, size))
             if isinstance(leaf, PassPublished):
-                return _rows_taken(leaf.by_rows(lambda each: gathered(each, size, 1), batch), segments)
+                return leaf.relaid(lambda each: gathered(each, size, 1), batch, segments)
             if (moved := _rowwise(take, axis_of, leaf)) is not None:
                 return moved
             if _numbers_blocks(leaf):
@@ -978,20 +983,6 @@ def _scattered(plan: Repack, full, part, size: int, axis: int = 0, *, length: in
     ran = whole_along(_grouped(plan, part, axis, size, length), 2)
     with typed_mesh(plan.placed):
         return ungrouped(jax.vmap(back)(_grouped(plan, full, axis, rows, length), ran, plan.placed))
-
-
-def _rows_taken(moved: PassPublished, segments) -> PassPublished:
-    """A first pass's rows of what its later passes read (`PassPublished`), `moved` into a compacted pass's
-    rows (`compacted`), each key's document the compacted rows' own (`segments`, `_coordinates_repacked`'s),
-    as each slot holds the same token's key."""
-    def documented(held, layers: int):
-        if not isinstance(held, PassKV) or held.documents is None or segments is None:
-            return held
-        return held._replace(documents=jnp.broadcast_to(segments, (layers, *segments.shape)))
-    return PassPublished(tuple(
-        (indices, jax.tree.map(functools.partial(documented, layers=len(indices)), held,
-                               is_leaf=lambda node: isinstance(node, PassKV)))
-        for indices, held in moved.pieces))
 
 
 def _runs_begun(plan: Repack, size: int, trimmed: jax.Array | None) -> jax.Array:

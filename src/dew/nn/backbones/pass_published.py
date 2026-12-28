@@ -5,11 +5,14 @@ held as the stack's runs wrote it, so like layers stay one scanned run."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+from ..mixer_base import PassKV
 
 
 @jax.tree_util.register_pytree_node_class
@@ -56,11 +59,35 @@ class PassPublished:
         ...]`, the rows its second axis, which `move` moves: a compacted pass's or a walk's rows of the
         call's), an array every row shares (`[layers, 1, ...]`, a rotation's angles) as it is."""
         def moved(leaf):
-            if isinstance(leaf, jax.Array | np.ndarray | jax.ShapeDtypeStruct) and len(leaf.shape) > 1 \
-                    and leaf.shape[1] == batch:
+            if (isinstance(leaf, jax.Array | np.ndarray | jax.ShapeDtypeStruct) and len(leaf.shape) > 1
+                    and leaf.shape[1] == batch):
                 return move(leaf)
             return leaf
         return PassPublished(tuple((indices, jax.tree.map(moved, rows)) for indices, rows in self.pieces))
+
+    def holds_tokens(self, batch: int, length: int) -> bool:
+        """Whether each array of these rows lies along the call's `batch` rows and `length` tokens
+        (`[layers, B, S, ...]`) or is one every row shares (`[layers, 1, ...]`): what a compacted pass or a
+        walk moves a token at a time (`relaid`)."""
+        return all(len(leaf.shape) < 2 or leaf.shape[1] == 1 or tuple(leaf.shape[1:3]) == (batch, length)
+                   for leaf in jax.tree.leaves(self))
+
+    def relaid(self, move: Callable, batch: int, segments=None) -> PassPublished:
+        """These rows moved by `move` along the call's `batch` rows (`by_rows`), each key's document
+        (`PassKV.documents`) the one `segments` gives the place it moves to (`[B', S']`, a compacted pass's
+        rows or a walk's new windows, which number their documents anew), so a query there reads its own
+        document's keys alone; as they were where `segments` is None."""
+        moved = self.by_rows(move, batch)
+
+        def documented(held, layers: int):
+            if not isinstance(held, PassKV) or held.documents is None or segments is None:
+                return held
+            return held._replace(documents=jnp.broadcast_to(
+                jnp.asarray(segments, held.documents.dtype), (layers, *segments.shape)))
+        return PassPublished(tuple(
+            (indices, jax.tree.map(functools.partial(documented, layers=len(indices)), rows,
+                                   is_leaf=lambda node: isinstance(node, PassKV)))
+            for indices, rows in moved.pieces))
 
 
 def run_layers(first: int, repeats: int, period: int, positions: tuple[int, ...]) -> tuple[int, ...]:

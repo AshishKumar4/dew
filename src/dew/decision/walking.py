@@ -333,7 +333,7 @@ def walked(decide: Decide, variables: Variables, inputs: DecisionInputs, media: 
         relaid, source, back, _ = _relaid(moving, windows)
         devices = _devices(moving.plan) * moving.plan.processes
         walk = program(_moved, static_argnames=("devices", "reads_offsets"))(
-            held, source, devices=devices, reads_offsets=offsets)
+            held, source, relaid.segments, devices=devices, reads_offsets=offsets)
         gone = continued(walk, relaid)
         returned = program(_returned, static_argnames="devices")(logits, gone, back, devices=devices)
         return completed(returned, walk, relaid, source)
@@ -457,7 +457,13 @@ def _movable(held: ScoringCarry, inputs: DecisionInputs, plan: RowPlan, reads_of
         return all(not leaf.shape or (tuple(leaf.shape[axis:axis + 2]) == tokens
                                        and not jnp.issubdtype(leaf.dtype, jnp.integer))
                    for leaf in jax.tree.leaves(tree))
-    return (led((loop.x, loop.injected, loop.store, loop.left), 0)
+
+    def stored(store) -> bool:
+        # A first pass's rows of what its later passes read (`PassPublished`) follow their tokens, each key's
+        # document the window's it moves to (`_moved`).
+        return all(value.holds_tokens(*tokens) if isinstance(value, PassPublished) else led(value, 0)
+                   for value in (store or {}).values())
+    return (led((loop.x, loop.injected), 0) and stored(loop.store) and stored(loop.left)
             and led((loop.bank, loop.first), 1 if reads_offsets else 0))
 
 
@@ -555,11 +561,12 @@ def _local(leaf: jax.Array, index: jax.Array, devices: int) -> jax.Array:
     return taken.reshape(*index.shape, *leaf.shape[2:])
 
 
-def _moved(held: ScoringCarry, source: jax.Array, *, devices: int, reads_offsets: bool) -> ScoringCarry:
+def _moved(held: ScoringCarry, source: jax.Array, segments: jax.Array, *, devices: int,
+           reads_offsets: bool) -> ScoringCarry:
     """A scoring walk `held` with each of its tokens moved to the place `source` names it at among its
-    device's (`_relaid`, `_local`)."""
+    device's (`_relaid`, `_local`), in windows whose documents are `segments`."""
     take = functools.partial(_local, index=source, devices=devices)
-    return _by_rows(held, take, jax.vmap(take), reads_offsets=reads_offsets)
+    return _by_rows(held, take, jax.vmap(take), reads_offsets=reads_offsets, segments=segments)
 
 
 def _returned(logits: jax.Array, gone: jax.Array, back: jax.Array, *, devices: int) -> jax.Array:
@@ -591,11 +598,12 @@ def _mapped(function, value):
                         and leaf.shape else leaf, value)
 
 
-def _by_rows(held: ScoringCarry, first, second, *, reads_offsets: bool) -> ScoringCarry:
+def _by_rows(held: ScoringCarry, first, second, *, reads_offsets: bool, segments=None) -> ScoringCarry:
     """A scoring walk `held` (`walked`), `first` applied to every array whose rows lead it (its states and
     publications, the context's) and `second` to a residual-read loop's offsets, whose sub-blocks lead them
     (`looping.PassCarry`'s `bank` and `first`), and to a first pass's rows of what its later passes read
-    (`PassPublished`), whose layers lead them."""
+    (`PassPublished`), whose layers lead them, each key's document the one `segments` gives the token it
+    moves to where its tokens move into new windows (`PassPublished.relaid`)."""
     loop = held.loop
     offsets = functools.partial(_mapped, second if reads_offsets else first)
 
@@ -603,7 +611,7 @@ def _by_rows(held: ScoringCarry, first, second, *, reads_offsets: bool) -> Scori
         # Its rows' arrays along the walk's rows, their second axis; an array every row shares as it is.
         rows = loop.x.shape[0]
         return None if store is None else {
-            name: value.by_rows(second, rows) if isinstance(value, PassPublished)
+            name: value.relaid(second, rows, segments) if isinstance(value, PassPublished)
             else _mapped(first, value) for name, value in store.items()}
     walked = loop._replace(x=_mapped(first, loop.x), injected=_mapped(first, loop.injected),
                            store=stored(loop.store), left=stored(loop.left),
