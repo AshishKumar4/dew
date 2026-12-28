@@ -410,13 +410,12 @@ def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_
                       for each in (query, key, value, runs, documents, gate, cotangent))
     kept: list = []
     lowered = lowered_for(pulled, arguments, "sm103", Expected(axes, (None,) * 7, frozenset()), kept=kept)
-    forward = [each for each in equations(kept[0].jaxpr.jaxpr)
-               if each.primitive.name == "composite" and each.params["name"] == "rime.attention"
-               and dict((name, leaves[0]) for name, leaves, _ in each.params["attributes"]).get(
-                   "direction") == "forward"]
-    gates = {dict((name, leaves[0]) for name, leaves, _ in each.params["attributes"]).get("gate")
-             for each in forward}
-    assert len(forward) == 2 and gates == {"sigmoid"}, gates
+    stated = [{name: leaves[0] for name, leaves, _ in each.params["attributes"]}
+              for each in equations(kept[0].jaxpr.jaxpr)
+              if each.primitive.name == "composite" and each.params["name"] == "rime.attention"]
+    gates = [each.get("gate") for each in stated if each.get("direction") == "forward"]
+    assert gates == ["sigmoid", "sigmoid"], gates
+
     def native(compiled) -> tuple[list, list]:
         """The partitioned Rime calls reading a source's keys and values (each `[B, 12, heads, 32]`), and
         those reading both sources' joined."""
