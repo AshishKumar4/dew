@@ -96,9 +96,9 @@ class StoredConsumer:
     """A projection's consumer stored in its launch (`projections.planned_squares`: its rows' sums of squares,
     for the RMS norm after it) as `EPILOGUE`'s kernels read it: what of the projection's own `form` the stage
     cannot take (a quantization recipe or a recipe's chain, rows no device holds whole, a bias no epilogue
-    takes, one GEMM standing in for no projection's own call, a caller reading its original arrays;
-    `form_refused`'s), else the launch it plans (`planned`), the other None, the launch's requirements a
-    planned launch's alone."""
+    takes, one GEMM standing in for no projection's own call, a caller reading its original arrays), or of
+    the edge between them (rows changed before the norm, a norm taking no sums), `form_refused`'s, else the
+    launch it plans (`planned`), the other None, the launch's requirements a planned launch's alone."""
 
     form: Refusal | None
     planned: StoredLaunch | None
