@@ -14,7 +14,7 @@ template algebra. Dew instead holds every equivalent form of a computation in an
 until no new form appears (equality saturation), and extracts the cheapest form whose error meets the precision
 policy. Today saturation also stops at limits derived from the region's size (§6.6). Extraction uses
 Rime's greedy DAG extractor under Dew's model, checked against exact extraction where the oracle is on
-(§6.5). A derivation admits each rule set by its static rounding class. For declared stable forms, the
+(§6.5). A derivation admits each rule set by its static rounding class. For declared derivatives (§1.3), the
 dev-time generator measures candidates' error (§1.5) and emits reviewed Python. A walk's and a recurrence's
 forms are derived as a program traces; the program a user composed is compiled as traced. Nothing runs at
 runtime.
@@ -23,20 +23,17 @@ runtime.
 
 ### 1.1 When it runs
 
-**The dev-time mode** (§6.11) generates stable numeric forms (`StableForm`, including §1.5's acceptance
-cases) and checks flat component pilots. Production derives a recurrence's chunk forms at trace time and
-traces each surrogate's written bodies, not its pilot's generated functions.
+**The dev-time mode** (§6.11) derives the tangents Dew's numerics bind (§1.3) and writes them as checked-in
+code, which production runs. Production derives a recurrence's chunk forms at trace time.
 
 | Mode | When | Input | Rule sets | Output |
 |---|---|---|---|---|
-| Dev time | `python -m tools.algebra.generate` | stable forms and flat component pilots | search and sample stable forms; check components as written (§1.5) | checked-in modules with a shared accuracy and regeneration suite |
+| Dev time | `python -m tools.algebra.generate` | declared derivatives (`TangentForm`) | every set Rime holds, each candidate's error sampled (§1.5) | one checked-in module, held by an accuracy and regeneration suite |
 | Trace time | a recurrence's first trace at a chunk | a declaration (`scan.Scan`) | the derivation's own (§6.9) and the carried split's (`carry.CARRIED`) | the chunk's forms, held in process (§6.9) |
 | Runtime | never | — | — | — |
 
-- **Dev time** searches and checks stable numeric forms. It emits flat template and surrogate component
-  pilots as written, without searching them for alternatives. Both write checked-in tables under
-  `dew.nn.derived`, a module a declaring module of `tools.algebra`. They are dev-time checked twins of the written math, never run in
-  production (rows 3272, 6109, by measurement: §6.11).
+- **Dev time** searches each declared derivative's forms and writes the chosen ones to
+  `dew.nn.derived.tangent_cases`, which `dew.nn.derived.tangents` reads by name.
 - **Runtime** runs nothing of the engine: a compiled program is ordinary XLA, and a generated module is ordinary
   Python. Dew compiles a composed program as it is traced: the e-graph derives forms alone (§2).
 
@@ -65,8 +62,8 @@ traces each surrogate's written bodies, not its pilot's generated functions.
     widened path, a span of its own whatever its caller's)
     and the numerics bodies of custom derivatives (§1.3). A dev-time region holds one as a leaf, which no rule
     touches. A trace-time derivation opens its declaration's calls and keeps whole only a span that states
-    the operation it computes (`Protected.computes`: Dew's one logistic). The generator searches separately
-    declared stable forms (§1.5), whose results land only as reviewed generated code.
+    the operation it computes (`Protected.computes`: Dew's one logistic). The generator searches the forms of
+    declared derivatives apart (§1.5), whose results land only as reviewed generated code.
   - `Surrogate`: a declared surrogate gradient's forward or backward body (§1.3), which no rule relates to
     anything outside it.
   - `KernelGlue`: the XLA glue of a kernel's custom derivative around its launches. A launch the binder binds
@@ -115,9 +112,9 @@ Each site declares a class, which says what a reader of a program may do with it
   `nn.precision`'s compensated and correctly rounded functions, the recurrence algebra's decay prefix and readout,
   `exact_gelu`, the grouped projection's widened sums, among them): both bodies
   are `Protected`. They exist to restructure math for accuracy, often at a cost (the decay prefix costs more time
-  for less error), so no rule undoes them. At dev time the generator searches the
-  alternatives of a body declared as a stable form (`generate.StableForm`; today §1.5's two acceptance cases,
-  no Numerics site's) and proposes one only where its sampled error meets the body's own (§1.5).
+  for less error), so no rule undoes them. A tangent the engine derives for one is declared by its meaning
+  (`generate.TangentForm`), and the generator proposes a form of it only where its sampled error meets the
+  declaration's (§1.5).
 - **Surrogate** (`Objective.with_gradients`' rules, node perturbation, the quantized convolution's
   straight-through backward, `rounded_operand`'s straight-through tangent, among them): a declared
   form, `surrogate(forward, derivative)` (row 3271), whose derivative is a rule, not the forward's. Nothing
@@ -251,10 +248,9 @@ as Herbie weighs error against cost for floating-point expressions:
     total is at least one, as a softmax's is (it holds its maximum's unit weight); under a smaller total
     `exp(s − m)` falls below float32's normal range where the folded exponent does not.
 
-  They are the generator's first acceptance cases, declared in `tools.algebra.acceptance` and generated into
-  `dew.nn.derived.acceptance`: the fold under the accurate policy holds no logarithm, and dV's normalization is
-  proposed on either side of its contraction (the stable set's moved scale), its side chosen by the measured
-  error (tests/test_algebra_generate.py).
+  tests/test_algebra_error.py holds the chooser to both: the accurate policy takes the fold, past whose error
+  the form as written lies, and dV's normalization is proposed on either side of its contraction (the stable
+  set's moved scale).
 - **Each candidate's sums compensated** (the error-free derivation, §1.4) are proposed after every
   uncompensated candidate, each at its form's price: a form the e-graph cannot hold, chosen where every
   uncompensated form rounds a sum's terms away (`(a + b) + c` of `c = -a` large).
@@ -299,7 +295,7 @@ fitted to them, and a rule set ships only with measured receipts.
 
   The hand-written algebra modules are the reference a generated form is held to. It need not equal them. It
   replaces one when it meets both bars §4 states.
-- **Stable numeric forms and surrogate bodies (dev time):** §1.3 and §1.5.
+- **Derived tangents (dev time):** §1.3 and §1.5.
 
 ## 3. Verification
 
@@ -884,8 +880,8 @@ a derived form replaces a hand-written one only where it states the walk, passes
   cumsum of the spans' cotangents; a broadcast summed back is the same kind of map
   (`precision.broadcast_summed`).
 Production derives these forms at trace time (`scan.derive_scan`), a declaration's latest `FORMS_HELD` held
-in its process. The component pilots in §6.11 emit checked-in cases without replacing the launches. A
-declaration states semantics only: token functions along a walked axis. It never states a hand-written form.
+in its process. A declaration states semantics only: token functions along a walked axis. It never states a
+hand-written form.
 
 ```python
 @dataclass(frozen=True)
@@ -955,7 +951,7 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
     format's least normal flushes what it multiplies. A pair's nonfinite dot takes the exact sum.
   - no `error_free` set: the e-graph's equality is the reals', in which a transform's error term is zero, so
     extraction would cancel what a rule wrote. A scan's compensated sums are its written representations
-    (above); a dev-time stable form's is the chooser's error-free derivation (`error.compensated`, §1.4),
+    (above); a dev-time form's is the chooser's error-free derivation (`error.compensated`, §1.4),
     each candidate's sums compensated, measured as every candidate is.
 
 ### 6.10 Marked regions and custom derivatives
@@ -1016,124 +1012,52 @@ def surrogate(forward, derivative, *, nondiff_argnums=()) -> Callable: ...
 
 ### 6.11 The generator
 
-The registry covers stable forms (`StableForm`, rows 9035 and 9037) and flat components (`ComponentForm`,
-rows 6109 and 6110). Attention pilots cover the unscaled online step and split-KV merge, the backward's
-overlapped weight and dropped anchored cotangent phases in both tile orientations, the accurate query
-cotangent, the key-first weight consumer and the value-gradient tile. Recurrence pilots cover scores,
-compensated prefix differences, chunk carry and reverse carry, the strict-lower solver's doubling, weighted
-value application and inverse adjoint, KDA's memory-decay cotangent, and the selective scan's packed and
-unpacked decay. A paired surrogate declaration checks both BF16 and FP16 rounded-operand bodies and
-preserves their written higher-order rule. Other cases cover the masked softcap hook and its slope,
-projected sink state, document-aware sliding visibility, GDN value pullback, KDA's strict intra-chunk band,
-the selective adjoint, Mamba-SSD chunk forward and pullback, GEMM partial scaling, and FP8 and MXFP8
-epilogues. Exact byte witnesses also cover the MX scale exponent, all E4M3 block-scale codes and the NVFP4
-packed payload. The forward walk emits the pure weights and rescale in either layout without owning its dot;
-finalization reads the walk's existing named slots. The straight-through quantizer and classifier-free
-guidance have separately checked value and tangent bodies. Independent code witnesses cover the portable
-saturating FP4 and FP8 encoders (signed zeros, midpoints and their adjacent words), and the standalone E8M0
-decoder's 256 codes. The portable attention-cache E4M3 and E5M2 decodes check every byte, including signed
-zeros, infinities where represented, and the specified signed quiet NaNs. The selective scan's readout uses
-its written balanced tree over the named per-state values. The MX block read covers every E8M0 byte's
-exponent, and the MXFP8 block decode's portable scale application lands each E4M3 code and each scale byte
-of every draw in FP32 and BF16 with one rounding, their pairings sampled across the draws, subnormals and
-signed NaNs included. The selective scan's token stage composes its per-state decay and update as the
-template steps it; its backward's subnormal-step lift and one state's turn of the tangent sums are checked
-as the block's loop takes them. NVFP4's block decode lands each code and each finite E4M3 scale byte of
-every draw in BF16, and the recurrence skip's pullback is checked beside the gated values'. Both written and
-generated components check their primitives on the CPU; an FP8 code's exact widening to FP32 is the one FP8
-conversion check 2 admits. Production still uses the written bodies (row 3272).
+`tools.algebra.tangent_cases` declares each derivative the engine derives, by its meaning as written, the
+function whose JAX derivative the tangent is. The generator chooses each declaration's form and writes them
+all to one module, `dew.nn.derived.tangent_cases`.
 
 ```python
 @dataclass(frozen=True)
-class Generated:
-    declarations: tuple[str, ...]     # the declaring module's declarations it holds, each module and name
-    module: str                       # the generated module: dew/nn/derived/<declaring module>.py
-    tests: str                        # the one suite that holds every generated module (`TESTS`)
-    rules: tuple[str, ...]            # the rule sets it was saturated with
-    rime: str                         # Rime's core version
-
-@dataclass(frozen=True)
 class Cases:                          # where a declaration is generated and checked
     operands: tuple[tuple[jax.ShapeDtypeStruct, ...], ...]   # each case's operands, by dtype and shape
-    draw: Callable[[int, tuple[jax.ShapeDtypeStruct, ...]], tuple]   # the gate's drawn and adversarial families
+    draw: Callable[[int, tuple[jax.ShapeDtypeStruct, ...]], tuple]   # the declaration's own domain
     seeds: int                        # the declared seeds of its check 1 site
     policies: tuple[str, ...]         # the precision policies it is generated for: "default", "accurate"
     targets: tuple[str, ...]          # the GpuTargets it is priced for
+    families: Mapping[str, Draw]      # its adversarial families, each judged apart
 
 @dataclass(frozen=True)
-class StableForm:                     # a numeric function of Dew's own
-    function: Callable                # its math as written: the form as written and, at float64, the truth
-    cases: Cases
+class TangentForm:                    # a derivative the engine derives
+    meaning: Callable                 # the function as written
+    cases: Cases                      # over its primals
+    layout: str                       # "elementwise", or "rows" for a reduction
+    ...
 
-DECLARATIONS: dict[str, StableForm | ComponentForm]
+DECLARATIONS: dict[str, TangentForm]
 
-def declare(module: str, name: str, form: StableForm | ComponentForm): ...
-def generate(*, check: bool = False) -> tuple[Generated, ...]: ...
+def declare(module: str, name: str, form: TangentForm) -> TangentForm: ...
+def generate(*, check: bool = False) -> Path: ...
 ```
 
-**Template and surrogate generation (rows 3272, 6109).** A `ComponentForm` names one flat function,
-its independent reference and its cases. The registry emits its traced arithmetic. Matching contiguous
-primitive bindings share a helper before source is rendered, across every declaring module at once, the
-helpers one generated module of their own (`dew.nn.derived.shared`), so a declaring module splits
-along its seams without writing a helper twice; every declaration therefore generates together. Geometry,
-integer literals and their dtypes, and logical shift direction are static arguments; callers keep their
-own layout and live results. The
-generator admits the final emitted entrypoint, including its case dispatch and shared helpers, against
-the written trace and independent truth. Sharing and case selection add no run-time branch to the program.
-
-- **Templates.** A case builds an existing `scan.Scan` and states the chunk's
-  operands, static numerics flags, and target. Use the existing derivation to choose state slots and their
-  order. Print value-taking components of `forms.Derived` (prepare, step, merge, finish, mapped, and
-  backward where present) over a flat array signature. The wrapper restores the named state and operand
-  trees. The existing initializer still owns the actual slot values, including corrected scans' identity
-  matrices; slot metadata records their order and types. A callback that cannot be separated from its math
-  is not a printable case. A scan's backward retains its incoming state, output cotangent and outgoing state cotangent inputs. Do not use a
-  derivative of the generated forward in place of either.
-- **Surrogates.** A `SurrogateBodies` entry names the forward and tangent bodies passed to
-  `dew.nn.derivatives.surrogate`, their separate cases and their nondifferentiable arguments. A tangent
-  component traces over primals, active tangents and the original forward value; the case key includes
-  static arguments and which tangents are symbolic zeros. Generate each body against its own reference.
-  The opt-in assembly uses the existing surrogate wrapper for the value dependency at higher orders and
-  restores the declared output PyTree from the flat body.
-  An unknown static, activity or array case still uses its written body. CPU checks hold both BF16 and
-  FP16 of `dew.nn.precision.rounded_operand`: the value preserves its rounding barrier and its tangent
-  remains the input tangent, including after another differentiation. Production has not switched.
-- **Admission and cutover.** Use the existing `printed.source` and reject effects, unprintable
-  primitives, or a changed component's state layout, output tree or placed types. Key by component, target,
-  precision policy, operand shapes and dtypes, and only the declared static flags that change its program.
-  Unknown cases continue through the current implementation; a named case not generated is a regeneration
-  error. Stage one of the ordinary attention reduction cells first: compare two different
-  tilings, an online walk and a merged walk, and all backward outputs with the trace-time and independent
-  float64 references. Then run Check 1 and Check 2 at the real launch, and compare latency and memory
-  against the existing template on the same device before activating it (§4). The checked-in module,
-  typed case manifest and `--check` share the stable-form writer and its gate suite; no receipt means
-  no replacement. Production integration of later components needs those receipts, not just a generated file.
-- **Production stays written, by measurement.** The generated components run in no production program; they
-  are the written math's checked twins, regenerated and held to Check 1 and Check 2 by the dev-time suite.
-  On the GH200 the generated components held Check 1 and native Check 2 at their written bodies' host wall
-  (dispatch-dominated, no device-time claim), and an opt-in seam that ran them where a call's exact case was
-  declared reached, in the portable Mamba selective scan (`dew.nn.mixers.mamba.selective_scan`), one site at a
-  case no declaration held (its decay's step operand), running no generated body: an exact-case table holds only the sizes
-  declared, and a table keyed by pattern would run a body checked at other sizes, for no measured gain. The
-  seam was removed (rows 3272, 6109). A template's trace-time derivation at its fixed tiles remains a cold
-  process's first-step cost (a large part of a cold attention step's), which these twins do not remove.
-
-- `python -m tools.algebra.generate [--check]` traces every declared case. For a stable form it
-  saturates with the dev-time sets, measures error against the declaration at float64 and selects
-  by accuracy and price (`tools.algebra.error.choose`). For a component it checks the printed arithmetic
-  against the traced form and its declared reference, without searching for an alternative form. The
-  shared writer emits one function per declaration, keyed by policy, target and operand shapes and
-  dtypes. `tests/test_algebra_generate.py` holds Check 1 and checks regeneration in both processes.
+- A form is generated over `(*primals, *directions, *values)`, each value the forward's. A candidate is held to
+  check 1 beside its transpose, finite wherever the float64 truth is at its first and second orders
+  (`in_range`), and transposable by JAX. A declaration is generated over those before it, whose forms stand in
+  for the written module's while it is chosen (`tangents.overridden`).
+- `python -m tools.algebra.generate [--check]` saturates each declared case with the dev-time sets, measures
+  error against the declaration at float64 and selects by accuracy and price (`tools.algebra.error.select`).
+  A form is printed over its operands' own extents, so one per policy, target and dtypes runs at every shape
+  of its layout, and a rows form at every rank.
 - The output is ordinary Python (`tools.algebra.printed`): each equation its primitive bound at its own
   parameters (`lax.<name>_p.bind`), so it computes bit for bit what the chosen candidate computed when it was
-  measured, with a compensated form's sums through `dew.nn.precision`. Its only Algebra-package
-  dependencies are `dew.nn.derived._generated`, which selects the checked case by shape, dtype, policy and
-  target without importing the registry, rules or extractor, and the generated shared helpers. Generated modules are linted and typed
-  as usual; their headers name the declarations, rule sets, receipts and Rime version. The writer
-  refuses equations it cannot print as plain calls, such as a call with a custom derivative rule.
+  measured, with a compensated form's sums through `dew.nn.precision`. Its only Algebra-package dependency is
+  `dew.nn.derived._generated`, whose tables select a form without importing the registry, rules or extractor.
+  The generated module is linted and typed as usual; its header names the declarations, rule sets and
+  receipts. The writer refuses equations it cannot print as plain calls, such as a call with a custom
+  derivative rule.
 - `--check` regenerates in memory and fails where the checked-in output differs; it runs as a test
   (`generate(check=True)`) on every train, so a changed rule, chooser or declaration lands as a reviewed diff of
-  generated code, with no step of the lint lane's own.
+  generated code, with no step of the lint lane's own. `tests/test_algebra_generate.py` also holds every form to
+  check 1 at twice its case's rows.
 - Sampling is seeded and its families fixed, so generation is deterministic on one platform; the module
   records the platform it was measured on (the CPU CI pins).
 

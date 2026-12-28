@@ -8,7 +8,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 from collections.abc import Callable, Iterator
-from typing import Any, ClassVar, NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -30,21 +30,6 @@ def _block_max(acc: jax.Array, block: int) -> jax.Array:
     padded = jnp.pad(acc, ((0, 0), (0, -columns % block))) if columns % block else acc
     peaks = largest_magnitude(padded.reshape(rows, padded.shape[1] // block, block), -1)
     return jnp.repeat(peaks, block, axis=1)[:, :columns]
-
-
-@dataclasses.dataclass(frozen=True)
-class BlockCodec:
-    """A recipe's quantizing epilogue (`encode`): each row's each `block` columns their own codes and scale
-    (an entry's own where `block` is 1), so a launch's fragment of whole blocks computes that fragment of
-    its whole program (`locality.local_hook`, `rows_local`), its inline-PTX encode no
-    restriction traces."""
-
-    encode: Callable
-    block: int
-    rows_local: ClassVar[bool] = True
-
-    def __call__(self, *arrays):
-        return self.encode(*arrays)
 
 
 def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -97,12 +82,6 @@ def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
     inv_scale = jax.lax.bitcast_convert_type((127 - exponent).astype(jnp.uint32) << jnp.uint32(23),
                                              jnp.float32)
     return encode_tile(acc * inv_scale, bits.E4M3), stored.astype(jnp.uint8)
-
-
-def quantize_mxfp8_epilogue():
-    """GEMM epilogue returning `(e4m3_codes, e8m0_scales)` (each its bytes, uint8) for each 32-column block
-    via `bits.encode_form`."""
-    return BlockCodec(_mxfp8_quantize_epilogue, 32)
 
 
 def blockwise_tile(values: jax.Array, encode: Callable) -> tuple[jax.Array, jax.Array]:

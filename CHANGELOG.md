@@ -7,6 +7,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- `dew.nn.derived` holds the derived tangents alone. Its generated copies of the FP4, FP8 and MX codecs, the
+  GEMM's quantizing epilogues, the rounding surrogates and classifier-free guidance
+  (`format_cases`, `guidance_cases`, `acceptance` and their `shared` helpers) are gone with the generator's
+  `StableForm`, `ComponentForm` and `SurrogateBodies`: no program ran them, and each copied a body that has a
+  check of its own.
+
 - `dew.algebra.rules` is gone. Rime owns every rule set (its rules, their compilation and their proofs), and
   a derivation of Dew's names only the carried split's set, which now lives in `dew.algebra.carry` (`CARRIED`;
   a timing arm leaves it out with `carry.left_out()`). `register`, `Rules.declared`, `admitted`,

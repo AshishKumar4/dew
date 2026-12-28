@@ -327,7 +327,7 @@ def tangent(name: str, layout: str, primals: Sequence, directions: Sequence, val
 
     def form(*operands) -> tuple:
         # Keyed by its operands' dtypes and ranks alone: a placed or weakly typed operand runs the same
-        # arithmetic (the generated ABI's refusals are a written program's, `_generated.refused`).
+        # arithmetic.
         if (entry := forms.cases.get((chosen, TARGET, _generated.key(forms, operands)))) is not None:
             return tuple(entry(*operands))
         if any(jnp.dtype(operand.dtype) == jnp.float64 for operand in operands):
