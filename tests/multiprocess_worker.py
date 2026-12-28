@@ -437,7 +437,10 @@ def mode_placed_bank(args) -> dict:
     """A frozen model's layers a pool's fit placed, global arrays each process holds its own shards of,
     stacked into the bank a run's start holds them in (`execution.host_bank`), wherever the two lie
     (`POOL_PLACED_ROWS`): every process's shards of the bank its layers' rows, in order, at the bank's
-    placement (rows 19755, 19761, 19766)."""
+    placement (rows 19755, 19761, 19766); the same of layers a placed run left every other one in host
+    memory (`mixed`), and, at a bank stacked by stage (`stage-led`), of a layer a host source holds beside
+    placed ones in either memory (row 20834: a held tree's, read whole on each host, which holds none whole,
+    and moved to every stage's devices)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew.training.execution import host_bank
@@ -456,18 +459,37 @@ def mode_placed_bank(args) -> dict:
                                                       for device in devices[2:]]), ("fsdp",))}
     layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
     whole = np.stack(layers)
-    report = {}
-    for name, (rows_on, bank_on) in POOL_PLACED_ROWS.items():
+    def banked(rows_on: str, bank_on: str, *, mixed: bool) -> dict:
         placed = NamedSharding(meshes[rows_on], PartitionSpec("fsdp"))
-        rows = [jax.make_array_from_callback(layer.shape, placed, lambda index, layer=layer: layer[index])
-                for layer in layers]
+        rows = [jax.make_array_from_callback(
+                    layer.shape, placed.with_memory_kind("pinned_host") if mixed and number % 2 else placed,
+                    lambda index, layer=layer: layer[index])
+                for number, layer in enumerate(layers)]
         target = NamedSharding(meshes[bank_on], PartitionSpec(None, "fsdp"))
         stacked: set[int] = set()
         bank = host_bank(rows, target, stacked)
-        report[name] = {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,
-                        "stacked": id(bank) in stacked,
-                        "shards": [bool(np.array_equal(np.asarray(shard.data), whole[shard.index]))
-                                   for shard in bank.addressable_shards]}
+        return {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,
+                "stacked": id(bank) in stacked,
+                "shards": [bool(np.array_equal(np.asarray(shard.data), whole[shard.index]))
+                           for shard in bank.addressable_shards]}
+
+    report = {name: {**banked(*on, mixed=False), "mixed": banked(*on, mixed=True)}
+              for name, on in POOL_PLACED_ROWS.items()}
+    # Four layers banked two a stage, each stage one host's devices: the first a host array, the rest placed
+    # over both hosts, the third in host memory.
+    staged = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(4)]
+    placed = NamedSharding(meshes["every"], PartitionSpec("fsdp"))
+    rows = [staged[0], *(jax.make_array_from_callback(
+        layer.shape, placed.with_memory_kind("pinned_host") if number == 2 else placed,
+        lambda index, layer=layer: layer[index]) for number, layer in enumerate(staged) if number)]
+    target = NamedSharding(Mesh(np.asarray(every).reshape(2, -1), ("stage", "fsdp")),
+                           PartitionSpec("stage", "fsdp"))
+    stacked: set[int] = set()
+    bank = host_bank(rows, target, stacked)
+    whole_staged = np.stack(staged)
+    report["stage-led"] = {"placed": bank.sharding == target, "stacked": id(bank) in stacked,
+                           "shards": [bool(np.array_equal(np.asarray(shard.data), whole_staged[shard.index]))
+                                      for shard in bank.addressable_shards]}
     return report
 
 
