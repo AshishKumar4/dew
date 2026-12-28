@@ -43,6 +43,7 @@ from dew.nn.kv_rings import (
     window_name,
 )
 from dew.nn.mixer_base import PassKV
+from dew.nn.precision import at_least_fp32
 from dew.nn.visibility import window_sides
 
 if TYPE_CHECKING:
@@ -386,15 +387,15 @@ def carried(query: jax.Array, own: OwnWindow, seen: jax.Array, softcap: float | 
     capped as a decode scores them), their weights' sum and their weighed values, `[B, H, 1]` and `[B, 1,
     H, Dv]`, which Rime's decode starts from (`attention_rime.decode`'s `carried`)."""
     heads, width = query.shape[2:]
-    groups = heads // own.keys.shape[2]
-    logits = jnp.einsum("bqhd,bmhd->bhqm", query.astype(jnp.float32),
-                        jnp.repeat(own.keys, groups, axis=2).astype(jnp.float32)) * jnp.float32(width ** -0.5)
+    groups, wide = heads // own.keys.shape[2], at_least_fp32(query.dtype)
+    logits = jnp.einsum("bqhd,bmhd->bhqm", query.astype(wide),
+                        jnp.repeat(own.keys, groups, axis=2).astype(wide)) * jnp.asarray(width ** -0.5, wide)
     if softcap is not None:
         logits = softcap * jnp.tanh(logits / softcap)
     logits = jnp.where(seen, logits, -jnp.inf)
     peak = jnp.max(logits, axis=-1)
     weights = jnp.exp(logits - jnp.where(jnp.isfinite(peak), peak, 0.0)[..., None])
-    values = jnp.repeat(own.values, groups, axis=2).astype(jnp.float32)
+    values = jnp.repeat(own.values, groups, axis=2).astype(wide)
     return composites.Carried(peak, jnp.sum(weights, axis=-1), jnp.einsum("bhqm,bmhd->bqhd", weights, values))
 
 

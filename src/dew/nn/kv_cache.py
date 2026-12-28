@@ -1628,9 +1628,9 @@ class KVStore:
         # A carried state's statistics lie as the queries do, its values each query's own heads (`held`).
         state = () if carried is None else (carried.m, carried.total, carried.acc)
         held = slice(len(given) + len(sunk), len(given) + len(sunk) + len(state))
-        rows, heads = specs.queries[:2]
+        rows, heads = (*specs.queries, None, None)[:2]
         placed = (*(specs.rows,) * (2 + len(given)), *(specs.heads,) * len(sunk),
-                  *((specs.queries, specs.queries, P(rows, None, heads, None)) if state else ()),
+                  *((specs.queries, specs.queries, P(rows, None, heads)) if state else ()),
                   *(specs.scales,) * len(scales))
         return manual_map(local, (specs.queries, specs.pools, specs.pools, *placed), specs.queries)(
             query, *pools, jnp.maximum(lengths, 1), table, *given, *sunk, *state, *scales)

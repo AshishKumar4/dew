@@ -38,6 +38,7 @@ from dew.nn.kv_cache import (
     write_cache,
     written_as,
 )
+from dew.nn.precision import at_least_fp32
 
 RING = ("ring_key", "ring_value")
 """A loop's later pass's own keys and values of its window, each row's last places in a ring (`ring_spec`),
@@ -219,9 +220,9 @@ def carried_attention(query, keys, values, lengths, starts, sinks, carried: comp
     that state (`kv_cache.rime_paged`), the keys' finished state, the sinks' and the carried one merged as
     a split's merge joins them (`means.merged_state`)."""
     heads, width = query.shape[1:]
-    groups = heads // keys.shape[2]
-    logits = jnp.einsum("rhd,rkhd->rhk", query.astype(jnp.float32),
-                        jnp.repeat(keys, groups, axis=2).astype(jnp.float32)) * jnp.float32(width ** -0.5)
+    groups, wide = heads // keys.shape[2], at_least_fp32(query.dtype, carried.m.dtype)
+    logits = jnp.einsum("rhd,rkhd->rhk", query.astype(wide),
+                        jnp.repeat(keys, groups, axis=2).astype(wide)) * jnp.asarray(width ** -0.5, wide)
     if softcap is not None:
         logits = softcap * jnp.tanh(logits / softcap)
     index = jnp.arange(keys.shape[1])[None]
@@ -231,15 +232,15 @@ def carried_attention(query, keys, values, lengths, starts, sinks, carried: comp
     weights = jnp.exp(logits - jnp.where(jnp.isfinite(anchor), anchor, 0.0)[..., None])
     total = jnp.sum(weights, axis=-1)
     own = means.finished(
-        jnp.einsum("rhk,rkhd->rhd", weights, jnp.repeat(values, groups, axis=2).astype(jnp.float32)), total)
+        jnp.einsum("rhk,rkhd->rhd", weights, jnp.repeat(values, groups, axis=2).astype(wide)), total)
     # A state of no values (`acc` None) carries weight alone, as Rime's decode reads it.
     earlier = (jnp.zeros_like(own) if carried.acc is None
-               else means.finished(carried.acc[:, 0].astype(jnp.float32), carried.total[..., 0]))
+               else means.finished(carried.acc[:, 0].astype(wide), carried.total[..., 0]))
     states = [(own, total, anchor), (earlier, carried.total[..., 0], carried.m[..., 0])]
     if sinks is not None:
         # A sink one more key of no value (`attention_sinks`).
-        sunk = jnp.broadcast_to(sinks.astype(jnp.float32), anchor.shape)
+        sunk = jnp.broadcast_to(sinks.astype(wide), anchor.shape)
         states.append((jnp.zeros_like(own), jnp.ones_like(anchor), sunk))
     outputs, totals, anchors = (jnp.stack(each, axis=2) for each in zip(*states, strict=True))
-    return means.merged_state(outputs, totals.astype(jnp.float32), anchors.astype(jnp.float32), means.Units(),
+    return means.merged_state(outputs, totals.astype(wide), anchors.astype(wide), means.Units(),
                               axis=2)[0].astype(query.dtype)
