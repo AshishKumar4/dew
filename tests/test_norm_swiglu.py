@@ -1365,12 +1365,29 @@ def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
 def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
     """Grouped and injected residuals run one Rime launch each way. The reverse computes
     the injection gradient itself, leaving only the reduction over streams for the branch."""
+    from jax.extend.mlir import ir
     from kernel_compile import lowered_for
-    from test_lowering import _operations
 
     from dew.nn.kernels.lowered import kernel_calls
 
     fused = fused_injected(1e-6, jnp.bfloat16)
+
+    def reductions(lowered):
+        """Each sum the program itself takes: the operation, and which result of it, that it sums a view of,
+        and the shape it makes."""
+        main, = (op for op in lowered.compiler_ir(dialect="stablehlo").body
+                 if ir.StringAttr(op.attributes["sym_name"]).value == "main")
+        found = []
+        for op in main.regions[0].blocks[0]:
+            if op.operation.name != "stablehlo.reduce":
+                continue
+            value = op.operands[0]
+            while (made := value.owner.operation).name == "stablehlo.reshape":
+                value = made.operands[0]
+            named = ir.StringAttr(made.attributes["name"]).value if "name" in made.attributes else made.name
+            summed = ir.RankedTensorType(op.results[0].type).shape
+            found.append((named, list(made.results).index(value), summed))
+        return found
 
     def injected(x, branch, inject, scale, cotangent):
         return jax.vjp(fused, x, branch, inject, scale)[1]((cotangent, cotangent))
@@ -1391,10 +1408,9 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
         calls = kernel_calls(lowered, unrun=True)
         assert [(c.kind, c.name) for c in calls] == [("rime", "row_norm_fwd"), ("rime", "row_norm_bwd")]
         if branch:
-            sums = [op[3][0][0] for op in _operations(lowered)
-                    if op[0] == "stablehlo.reduce" and op[2][0][0] == stream.shape]
-            # A weight's partial sums are as many as the rows where each program takes one.
-            assert [made for made in sums if made != (4, width)] == [(rows, width)], sums
+            # The weight's gradient sums the reverse launch's own partials, the branch's the four streams'.
+            assert sorted(reductions(lowered)) == [("rime.row_norm_bwd", 2, [4, width]),
+                                                   ("stablehlo.multiply", 0, [rows, width])]
 
     for rows in (256, 8192):
         check("sm90", rows, 2048, injected)
