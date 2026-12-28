@@ -376,14 +376,15 @@ def test_a_later_pass_reads_its_first_passs_keys_at_the_first_passs_angles():
                     _drawn(variables), "a later pass at angles apart from its first's", seeds=FEWEST_SEEDS)
 
 
-@pytest.mark.parametrize(("axes", "heads"), [((("sequence", 2),), 4),
+@pytest.mark.parametrize(("axes", "heads"), [((("data", 1),), 4), ((("sequence", 2),), 4),
                                              ((("fsdp", 2), ("tensor", 2), ("sequence", 2)), 6)],
-                         ids=["all-to-all", "gather"])
+                         ids=["one device", "all-to-all", "gather"])
 def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_exchange(axes, heads):
-    """A packed, gated call over two sources and its pullback compiled for an sm103 mesh splitting its
-    sequence (either exchange): each source runs on Rime launches of its own, each gating its own output
-    (`attention_rime.attend_apart`); after partitioning the step's native attention calls, forward and back,
-    each read one source's queries and keys, and none both sources' keys or values joined."""
+    """A packed, gated call over two sources and its pullback compiled for an sm103, on one device or a mesh
+    splitting its sequence (either exchange): each source runs on Rime launches of its own (one device's
+    each gating its own output, `attention_rime.attend_apart`; an exchange's output gated past it, as any
+    call's it exchanges); after partitioning the step's native attention calls, forward and back, each read
+    one source's keys and values, and none both sources' joined."""
     from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels.hooks import Hook, Kind, Side
@@ -414,7 +415,7 @@ def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_
               for each in equations(kept[0].jaxpr.jaxpr)
               if each.primitive.name == "composite" and each.params["name"] == "rime.attention"]
     gates = [each.get("gate") for each in stated if each.get("direction") == "forward"]
-    assert gates == ["sigmoid", "sigmoid"], gates
+    assert len(gates) == 2 and ("sequence" in dict(axes) or gates == ["sigmoid"] * 2), gates
 
     def native(compiled) -> tuple[list, list]:
         """The partitioned Rime calls reading a source's keys and values (each `[B, 12, heads, 32]`), and
