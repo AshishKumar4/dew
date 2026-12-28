@@ -289,6 +289,31 @@ def test_a_later_pass_naming_cudnn_is_refused_its_two_sources_runs_never_routed_
     assert refused.value.first.code == "key_runs", refused.value
 
 
+def test_a_later_pass_under_a_callers_mask_naming_cudnn_runs_its_mask_on_cudnn():
+    """An uncached two-pass layer whose later call states its visibility as a caller's pairwise mask, its
+    run naming cuDNN (`generation.chosen`), lowered in bf16 for an H100: its later pass reads both sources
+    under the mask built over them (`pass_keys.windowed`), which the named cuDNN runs as its dense bias
+    (`attention.kernel_for_materialized_mask`), every attention route cuDNN's, never xla's in its place."""
+    from kernel_compile import lowered_for
+
+    layer = _layer(2, dtype=jnp.bfloat16)
+    inputs = jax.ShapeDtypeStruct((ROWS, LENGTH, FEATURES), jnp.bfloat16)
+    variables = jax.eval_shape(layer.init, jax.random.key(0), inputs)
+    places = jnp.asarray(_places(SEGMENTS))
+    later = AttentionMetadata(coordinates=coordinates(positions=places),
+                              pairwise_mask=jnp.asarray(_visible(None)))
+
+    def run(variables, first, second):
+        store = {}
+        layer.apply(variables, first, MixerCall(kv_store=store))
+        return layer.apply(variables, second, MixerCall(metadata=later, kv_store=store))
+
+    with generation.chosen(attention="cudnn"), generation.routes() as routes:
+        lowered_for(run, (variables, inputs, inputs), "sm90")
+    taken = [route.kernel for route in routes if route.choice == generation.Choice.ATTENTION]
+    assert taken and set(taken) == {"cudnn"}, routes
+
+
 def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_source():
     """A later pass of a layer reading bidirectional blocks (`block_groups`, a block's tokens each seeing
     the block whole): its first pass's keys are those of its causal prefix and its own pass's those of its
