@@ -25,8 +25,6 @@ the gradient's walk the given memories' gradient in the entering state's and the
 
 from __future__ import annotations
 
-import functools
-
 import jax
 import jax.numpy as jnp
 import rime as _rime
@@ -39,6 +37,10 @@ from .common import _emit, _take_optional
 
 CHUNK: int = _rime.RECURRENCE_CHUNK
 """The tokens of a chunk, Rime's chunked launches' as Rime states it."""
+
+DIM_QUANTUM: int = _rime.xla_composite_schema()["recurrence_dim_quantum"]
+"""The multiple a chunked launch's key and value widths take, its products' tensor-core tiles' as Rime
+states it."""
 
 _MASK_WORDS = _rime.CHUNK_TABLE_WORDS - 2
 """The words after the first token and length, one bit per document start, low word first."""
@@ -326,9 +328,10 @@ def leave_slot(stored, after, some, store):
 def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bool = False,
               has_state_in: bool = False, has_state_out: bool = False, has_chunks: bool = False,
               slots_given: int = 0, slots_held: int = 0, slots_entries: int = 0, slots_turns: int = 0,
-              token_tape: bool = False, **attrs) -> tuple[jax.Array, ...]:
-    """The state launch's meaning: each chunk's entering state `H_c` (zero where it starts a document; a
-    forked call's document its slot's), `V_new = U - W H_c` in the tokens' dtype (the linear rule's, without
+              **attrs) -> tuple[jax.Array, ...]:
+    """The state launch's meaning: each chunk's entering state `H_c` in the tokens' dtype, as the readout and
+    the backward's products read it (zero where it starts a document; a forked call's document its slot's),
+    `V_new = U - W H_c` in the tokens' dtype (the linear rule's, without
     `delta_rule`, `U` as it comes, no `V_new` returned), `H_{c+1} = 2^g_last H_c + (K 2^(g_last - g))^T
     V_new` of its last document (`_ends`: `H_c`'s term none where a document starts past its first row, the
     keys before its last document none), a chunk of no tokens leaving the state as it is, its entering state
@@ -377,9 +380,7 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
         after = carried + jnp.einsum("bihd,bihv->bhdv", kept_, corrected)
         stored = leave_slot(stored, after, some, store)
         some = some[:, None, None, None]
-        entering = jnp.where(some, state, 0.0)
-        if token_tape:
-            entering = entering.astype(u.dtype)
+        entering = jnp.where(some, state, 0.0).astype(u.dtype)
         return (jnp.where(some, after, state), stored), (entering, corrected)
 
     tokens = table[..., 1]
@@ -395,15 +396,10 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
     return (states, *corrected, *((final,) if has_state_out else ()), *((stored,) if slots_held else ()))
 
 
-# The result type selects the state format in the lowering. The only
-# difference between these decompositions is the readout operand.
-_readout_states = functools.partial(_h_decomp, token_tape=True)
-
 
 def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, entries=None, *, beta=None,
                        turns=None, held: int = 0, decay: str = "per_head", has_state_out: bool = False,
-                       independent: bool = False, accurate: bool | None = None, uses_pdl: bool = False,
-                       token_tape: bool = False):
+                       independent: bool = False, accurate: bool | None = None, uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_h`: `(H_c [B, Hv, NC, Dk, Dv], V_new[, H_final][, held])` of keys, the WY
     launch's `W` and `U`, the cumulative decays and the entering state where given, a packed row's table where
     given; a forked call's `forks` table and `h0` its given memories `[B, S', Hv, Dk, Dv]`, `held` the slots
@@ -413,13 +409,12 @@ def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, entrie
     (`delta_rule` false): `U` its values as the states take them, no `V_new`, its write gate `beta` `F32 [B,
     T, Hv]` where given scaling its decayed keys (`has_write_gate`). Independent documents load
     only given memories and store in the slot indexed by their last chunk. Each can run in parallel.
-    With `token_tape`, only the readout's copy of each chunk's entering state takes the token dtype.
-    The live and returned memories stay in the accumulation dtype."""
+    Each chunk's entering state is in the tokens' dtype, the tape fla's chunked rule keeps (its result type
+    selects that storage in the lowering); the live and returned memories stay in the accumulation dtype."""
     ops = [x for x in (k, w, u, beta, g, h0, chunks, forks, turns, entries) if x is not None]
     gated = {} if beta is None else {'has_write_gate': True}
     linear = {} if w is not None else {'delta_rule': False, **gated}
-    states = _readout_states if token_tape else _h_decomp
-    return _emit("rime.recurrence_chunk_h", states, *ops, decay=decay, **linear,
+    return _emit("rime.recurrence_chunk_h", _h_decomp, *ops, decay=decay, **linear,
                  has_state_in=h0 is not None, has_state_out=has_state_out, has_chunks=chunks is not None,
                  independent=independent,
                  **_slots(forks, 0 if h0 is None else h0.shape[1], held,
@@ -530,10 +525,11 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
                   has_chunks: bool = False, slots_given: int = 0, slots_held: int = 0, slots_entries: int = 0,
                   slots_turns: int = 0, score_tape: bool = False,
                   readout: str = "after", ranks: int = 1, q_scale: float = 1.0, **attrs):
-    """The carry back's meaning, from the last chunk: each chunk's adjoint of the state it leaves `dH_{c+1}`,
-    the entering state's `dH_0`, and `dV_new = S^T dO + K_dec dH_{c+1}` (`S` the chunk's decayed scores of
-    the state each query reads, `_scores`; `K_dec = K 2^(g_last - g)`) in the tokens' dtype; `dH_c = 2^g_last
-    dH_{c+1} + Q_dec^T dO` (`Q_dec = Q 2^gq`, `_queried`), less `W^T dV_new` under the delta rule, zero
+    """The carry back's meaning, from the last chunk: each chunk's adjoint of the state it leaves `dH_{c+1}`
+    in the tokens' dtype, the entering state's `dH_0`, and `dV_new = S^T dO + K_dec dH_{c+1}` (`S` the
+    chunk's decayed scores of the state each query reads, `_scores`; `K_dec = K 2^(g_last - g)`) in the
+    tokens' dtype; `dH_c = 2^g_last dH_{c+1} + Q_dec^T dO` (`Q_dec = Q 2^gq`, `_queried`), less `W^T dV_new`
+    under the delta rule, zero
     leaving a chunk that starts a document, a chunk of no tokens passing it on, its own zero; each the
     forward's of its chunk's documents (`_ends`: the scores one document's, `K_dec`'s rows its last
     document's, `Q_dec`'s its first's, `dH_{c+1}`'s term none where a document starts past its first row). A
@@ -593,7 +589,8 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
             dentries = dentries.at[rows, added].set(before, mode="drop", unique_indices=True)
             before = jnp.where(entered[:, None, None, None], 0.0, before)
         some = some[:, None, None, None]
-        return (jnp.where(some, before, dh), dslots, dentries), (jnp.where(some, dh, 0.0), dcorrected)
+        return (jnp.where(some, before, dh), dslots, dentries), (jnp.where(some, dh, 0.0).astype(dout.dtype),
+                                                                 dcorrected)
 
     starts, tokens = _reset(table), table[..., 1]
     loads, stores, adds = _forks(forks, batch, table.shape[1])
@@ -616,7 +613,8 @@ def recurrence_chunk_bwd_dq_dh(q, k, dout, w=None, g=None, dh_final=None, chunks
                                delta_rule: bool = True, readout: str = "after", ranks: int = 1,
                                q_scale: float = 1.0, scores=None, accurate: bool | None = None,
                                uses_pdl: bool = False):
-    """Emit `rime.recurrence_chunk_bwd_dq_dh`: `(dH_{c+1} [B, Hv, NC, Dk, Dv], dH_0, dV_new)` of the scaled
+    """Emit `rime.recurrence_chunk_bwd_dq_dh`: `(dH_{c+1} [B, Hv, NC, Dk, Dv], dH_0, dV_new)`, `dH_{c+1}` the
+    tape the WY-key backward reads in the tokens' dtype (fla's `chunk_bwd_dhu`'s), of the scaled
     queries, keys, the output's gradient, `W` under the delta rule, the cumulative decays, the final state's
     gradient where given and a packed row's table where given; a forked call's `forks` table over `given`
     memories and `held`, `dH_0` the given memories' gradients `[B, S', Hv, Dk, Dv]`, the held ones' after, and

@@ -286,7 +286,8 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
     (`PACKED_SPANS`' first tokens, its chunk table theirs) as a layer hands them over (bf16 queries, keys and
     values, fp32 gates, decays and states, two value heads 64 wide reading one key head), lowered for an
     sm103: each of its launches (the delta rule's six, the linear rule's states, output and two backward
-    walks) compiles to Rime's native kernel, none spilling."""
+    walks) compiles to Rime's native kernel, none spilling, and each chunk's state and its adjoint pass
+    between the walks in the tokens' dtype, as fla's chunked rule tapes its `h` and `dh`."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import assembled, rime_delta
@@ -313,13 +314,17 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
         return pulled(outputs)
 
     lowered = lowered_for(trained, (keys, keys, values, gates, state, weights, *decays), "sm103")
-    names = sorted(call.name for call in kernel_calls(lowered) if call.kind == "rime")
+    calls = [call for call in kernel_calls(lowered) if call.kind == "rime"]
+    names = sorted(call.name for call in calls)
     launches = ("wu", "h", "o", "wu_bwd", "bwd_dq_dh", "bwd_wy_key") if delta else ("h", "o", "bwd_dq_dh",
                                                                                      "bwd_wy_key")
     expected = [f"recurrence_chunk_{name}" for name in launches]
     if decays:
         expected.extend(["chunked_prefix_scan"] * 2)
     assert names == sorted(expected), names
+    # The per-chunk tapes `[B, Hv, NC, Dk, Dv]`, the only arrays of five axes a launch reads or returns here.
+    tapes = {kind for call in calls for side in call.signature for shape, kind in side if len(shape) == 5}
+    assert tapes == {"bf16"}, tapes
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
     assert len(native) == len(expected) and all(each.frame == 0 for each in native), native
 
