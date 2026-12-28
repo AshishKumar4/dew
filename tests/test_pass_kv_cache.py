@@ -15,6 +15,7 @@ from test_cache_opening import assert_opens_as_it_decodes
 from test_loop import VOCAB, tiny
 
 from dew._rime import composites
+from dew.layout import coordinates
 from dew.nn import attention_rime, kv_cache, kv_rings
 from dew.nn.attention_masks import spans as key_spans
 from dew.nn.attention_terms import RelativeBias
@@ -360,17 +361,19 @@ def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot():
 
 def test_a_later_passs_relative_bias_scores_a_packed_caches_keys_at_their_slots():
     """A later pass's relative bias (`RelativeBias`) over a cache of packed documents, each document's tokens
-    at places of its own ([0, 1, 0, 1, 2, ...]): its cached calls score each key at its slot, the store's
-    and its own window's alike (`pass_keys.slots`), as its uncached call scores its tokens' slots
-    (`counted`), never a slot against a place: each step's logits on par (check 1)."""
-    # ALiBi reads its keys at their places (`_reads_places`), where a cache's keys' places are not slots.
+    at places of its own ([0, 1, 0, 1, 2, ...], its calls' `coordinates`), which ALiBi's keys are read at
+    (`_reads_places`): its cached calls score each key at its slot, the store's and its own window's alike
+    (`pass_keys.slots`), as its uncached call scores its tokens' slots (`counted`), never a slot against a
+    place: each call's logits on par (check 1)."""
     mixer = AttentionMixer(relative_bias=RelativeBias(rank=2, extent=6), alibi=True)
     looped = tiny(dtype="float32", mixer=mixer, loop=Loop(3, step_norm=False, pass_kv_window=2))
     documents = jnp.asarray([[1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4]] * ROWS)
-    # Each call states its tokens' documents and their places in them, a cached call's places not its slots.
     places = jnp.asarray([[0, 1, 0, 1, 2, 0, 1, 2, 3, 0, 1, 2]] * ROWS)
-    given = {"segment_ids": documents, "positions": places}
-    drawn = model_draw(looped, (ROWS, LENGTH), VOCAB)
+    split, drawn = CALLS["a token at a time"], model_draw(looped, (ROWS, LENGTH), VOCAB)
+    made, step = decode_steps(looped)
+
+    def stated(lo, hi):
+        return coordinates(segments=documents[:, lo:hi], positions=places[:, lo:hi])
 
     def draw(seed):
         variables, ids = drawn(seed)
@@ -381,11 +384,23 @@ def test_a_later_passs_relative_bias_scores_a_packed_caches_keys_at_their_slots(
             if jax.tree_util.keystr(path).endswith("['relative_bank']") else leaf, variables["params"])
         return {**variables, "params": params}, ids
 
-    split = CALLS["a token at a time"]
+    def cached(variables, ids):
+        cache, outputs = made(variables, ids.shape[0]), []
+        for lo, hi in split:
+            logits, cache = step(variables, cache, ids[:, lo:hi], coordinates=stated(lo, hi))
+            outputs.append(logits)
+        return jnp.concatenate(outputs, axis=1)
+
+    def forward(model):
+        run = jax.jit(lambda variables, ids, given: model.apply(variables, ids, coordinates=given))
+        return lambda variables, ids: called_outputs(
+            lambda length: run(variables, ids[:, :length], stated(0, length)), split)
+
     wide = looped.clone(dtype=jnp.float64)
-    assert_as_exact(_calls(looped, split, sliced=given), dew_path(_uncached(looped, split, prefixed=given)),
-                    draw, "a later pass's relative bias over packed documents", seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids, **given)))
+    assert_as_exact(cached, dew_path(forward(looped)), draw,
+                    "a later pass's relative bias over packed documents", seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids,
+                                                                       coordinates=stated(0, LENGTH))))
 
 
 def test_a_loops_shared_keys_decode_a_count_of_passes_a_row():
