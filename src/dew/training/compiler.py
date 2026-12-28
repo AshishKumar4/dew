@@ -1668,15 +1668,19 @@ class StepCompiler[L, E](Ladder[L, E]):
         """Wait for every step kept for the run's next process to be written or to fail, and every plan's
         FLOP count (`_counting`), then raise the first failure: a cache's whose errors JAX is asked to raise
         (`kept_steps.keep`), a count's. A run's cleanup, which its processes agree on, so each raises, and
-        which leaves none of its threads writing or counting."""
-        # Taken in place: the compilers planning for the run share the list, and one may add to it meanwhile.
-        writing = self._keeps[:]
-        del self._keeps[:len(writing)]
-        # Each ended before any raises (`Future.exception` waits and returns its error), so none runs on.
-        for written in writing:
-            written.exception()
-        for written in writing:
-            written.result()
+        which leaves none of its threads writing or counting. Taken and waited for with interrupts held
+        (`interrupts_held`), handed on once all have ended, after the first failure where one raises: one
+        landing between would unwind the run with its work still running, and its failures lost."""
+        with interrupts_held():
+            # Taken in place: the compilers planning for the run share the list, and one may add to it
+            # meanwhile.
+            writing = self._keeps[:]
+            del self._keeps[:len(writing)]
+            # Each ended before any raises (`Future.exception` waits and returns its error), so none runs on.
+            for written in writing:
+                written.exception()
+            for written in writing:
+                written.result()
 
     def drained[*Given, T](self, compile: Callable[[*Given], T], *given: *Given) -> T:
         """A public compile's step (`Trainer.compile`, `compile(*given)`) once what its plans began is done
