@@ -241,7 +241,7 @@ def test_a_saved_steps_and_a_releases_retired_indexer_pin_read_as_no_pin():
     from dew.interop.release import ReleaseTask
 
     pinned, kept = {"indexer_scores": "triton", "attention": "xla"}, {"attention": "xla"}
-    assert SavedRun("", {"kernels": pinned}).kernels == (("attention", "xla"),)
+    assert SavedRun("", {"kernels": pinned}, 0).kernels == (("attention", "xla"),)
     assert ReleaseTask.read({"kernels": pinned}) == ReleaseTask.read({"kernels": kept})
 
 
