@@ -635,6 +635,50 @@ def test_an_interrupt_as_the_programs_end_begins_its_wait_leaves_the_work_to_the
     assert landing > 0
 
 
+def test_an_interrupt_at_each_point_of_a_runs_drain_leaves_its_work_waited_for_and_its_failure_raised():
+    """An interrupt landing at each point a run's drain takes and waits for the work its plans began
+    (`StepCompiler.steps_kept`: each call, each line, its loops' back edges), two pieces of it running there,
+    the older failing, leaves both ended and the failure raised, chained to the interrupt where one landed,
+    or, landing before it took them, both still the drain's for its next pass: none runs on past it, nor is
+    its failure lost (the train review of row 20809's head: the drain let its work go before waiting, so one
+    landing as it waited unwound the compile with its work running and its failures gone)."""
+    from dew.training.compiler import StepCompiler
+
+    class Uncounted(RuntimeError):
+        """A count's failure."""
+
+    compiler = make_trainer()._compiler
+    landing = 0
+    while True:
+        older: futures.Future[None] = futures.Future()
+        newer: futures.Future[None] = futures.Future()
+        older.set_running_or_notify_cancel()
+        newer.set_running_or_notify_cancel()
+        compiler._keeps.extend([older, newer])
+        threading.Timer(0.3, newer.set_result, (None,)).start()
+        threading.Timer(1.0, older.set_exception, (Uncounted(),)).start()
+        raised: BaseException | None = None
+        with _an_interrupt_at(landing, StepCompiler.steps_kept) as calls:
+            try:
+                compiler.steps_kept()
+            except BaseException as error:
+                raised = error
+        interrupted = calls[0] > landing
+        if compiler._keeps:
+            # Taken by none, both are the next pass's.
+            assert interrupted and isinstance(raised, KeyboardInterrupt)
+            with pytest.raises(Uncounted):
+                compiler.steps_kept()
+        else:
+            assert older.done() and newer.done(), f"an interrupt at the drain's {landing} let work run on"
+            failures = (raised, None if raised is None else raised.__context__)
+            assert any(isinstance(each, Uncounted) for each in failures)
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
 def test_a_counts_reader_asking_for_it_again_as_it_ends_takes_it(monkeypatch):
     """A reader of a FLOP count called back as the count ends (`Future.add_done_callback`, registered while
     it runs) may ask for that count again, and takes it, the count ending its future past the lock its asks
