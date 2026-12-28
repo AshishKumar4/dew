@@ -725,10 +725,10 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                          else None)
         width, products = value.shape[-1] if keyed else None, products_precision(query.dtype, precision)
         rounded = (gate is None or launched_gate is not None) and value.dtype == query.dtype
-        if key_sources is not None and hooks is None and spans.bits is None and spans.lengths is None:
+        if key_sources is not None and spans.bits is None and spans.lengths is None:
             out = _attended_apart(query, key, None if keyed else value, spans, key_sources, dropping, sinks,
                                   launched_gate, bias=form, softcap=softcap, fill=fill, value_dim=width,
-                                  precision=products, rounded=rounded)
+                                  precision=products, rounded=rounded, fused=fused)
         else:
             out, _ = attention_rime.attend(query, key, None if keyed else value, spans, bias=form, fill=fill,
                                            dropout=dropping, sinks=sinks, softcap=softcap, value_dim=width,
@@ -776,14 +776,16 @@ def _bias_apart(bias: "composites.Bias | None", low: int, high: int) -> "composi
 
 
 def _attended_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, gate, *, bias,
-                    softcap, fill: float | None, value_dim: int | None, precision: str,
-                    rounded: bool) -> jax.Array:
+                    softcap, fill: float | None, value_dim: int | None, precision: str, rounded: bool,
+                    fused: dict) -> jax.Array:
     """A call whose keys lie in two sources, the first `first` of them (`scaled_dot_product_attention`'s
     `key_sources`), on Rime's launches without joining them: the first source's, its sinks among its keys
     and its output unrounded, then the second's carried from its softmax state (`composites.Carried`: its
     log-sum-exp the maximum, a total of one where it holds mass, its output the values' sum), the call's
     gate and rounding the second's; each key's dropout drawn at its place among both, its `bias` each
-    source's own (`_bias_apart`), and a hidden key's `fill` its logit in either, as the joined call's."""
+    source's own (`_bias_apart`), and a hidden key's `fill` its logit in either, as the joined call's; the
+    queries' prologue each launch's, the keys' rotation at each source's own angles (`fused`,
+    `rope.rime_prologues`')."""
     from dew._rime import composites
 
     from . import attention_rime
@@ -795,19 +797,21 @@ def _attended_apart(query, key, value, spans: KeySpans, first: int, dropping, si
         if dropping is not None:
             places = jnp.arange(total, dtype=jnp.int32) if dropping.keys is None else dropping.keys
             drops = dropping._replace(keys=places[low:high])
-        values = None if value is None else value[:, low:high]
-        return key[:, low:high], values, _apart(spans, low, high), drops, _bias_apart(bias, low, high)
+        values, angles = None if value is None else value[:, low:high], fused.get("key_angles")
+        prologued = {**fused, **({} if angles is None else {"key_angles": tuple(
+            table[:, low:high] for table in angles)})}
+        return (key[:, low:high], values, _apart(spans, low, high), drops, _bias_apart(bias, low, high),
+                prologued)
 
-    keys, values, seen, drops, biased = source(0, first)
+    keys, values, seen, drops, biased, prologued = source(0, first)
     out, lse = attention_rime.attend(query, keys, values, dataclasses.replace(seen, excluded=True), fill=fill,
                                      bias=biased, dropout=drops, sinks=sinks, softcap=softcap,
-                                     value_dim=value_dim, precision=precision)
+                                     value_dim=value_dim, precision=precision, **prologued)
     carried = composites.Carried(lse, (~jnp.isneginf(lse)).astype(jnp.float32), out.astype(jnp.float32))
-    keys, values, seen, drops, biased = source(first, total)
+    keys, values, seen, drops, biased, prologued = source(first, total)
     return attention_rime.attend(query, keys, values, seen, fill=fill, bias=biased, dropout=drops,
-                                 softcap=softcap,
-                                 value_dim=value_dim, gate=gate, precision=precision, rounded=rounded,
-                                 carried=carried)[0]
+                                 softcap=softcap, value_dim=value_dim, gate=gate, precision=precision,
+                                 rounded=rounded, carried=carried, **prologued)[0]
 
 
 def _rime_dropping(rate: float, seed, places, rows, heads) -> "composites.Dropping | None":

@@ -71,7 +71,7 @@ from dew.nn.inspection import QK
 from dew.nn.joined import members_apart, side_by_side, squared_dense
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
-from dew.nn.kernels.hooks import Hook, Side
+from dew.nn.kernels.hooks import Hook, Side, prologued
 from dew.nn.kernels.selection import select
 from dew.nn.kv_cache import (
     CURSOR,
@@ -837,8 +837,7 @@ class CausalSelfAttention(nn.Module):
     def _defers(self, decode: bool, kv_store, local: bool) -> bool:
         """Whether uncached calls defer per-head QK norm and half-pair RoPE to attention prologues."""
         ctx = self.ctx
-        if (decode or ctx.kv_shared or (kv_store is not None and ctx.kv_store_key is not None)
-                or ctx.pass_kv is not None):
+        if decode or ctx.kv_shared or (kv_store is not None and ctx.kv_store_key is not None):
             return False
         if self.nope or self.rotary_pairs != 'half' or self.rotary_per_axis:
             return False
@@ -1166,12 +1165,15 @@ class CausalSelfAttention(nn.Module):
         return paired_heads(sinks, sinks, axis=-1) if paired and sinks is not None else sinks
 
     def _placed_heads(self, query, key, value, positions, places, rotary_positions, tokens, deferred: bool,
-                      decode: bool, kv_store) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook] | None]:
+                      decode: bool, kv_store) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook | None] | None]:
         """Rotate/scale Q and K (or defer to prologues), apply post-rotary QK norm/nGPT, and stash KV."""
         prologues = freqs_cos = freqs_sin = None
         if deferred:
             freqs_cos, freqs_sin = self._rotary_angles(rotary_positions, query, tokens, places)
             query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin, query.shape[1])
+            if self.ctx.pass_kv is not None and kv_store is not None:
+                # Keys a loop's passes share as their kernel reads them; the queries' prologue stays fused.
+                key, prologues = prologued(key, prologues[1].fn, prologues[1].sides), (prologues[0], None)
         else:
             ratio = (None if self.ctx.attention_scale is None
                      else self.ctx.attention_scale * math.sqrt(self.ctx.head_dim))
@@ -1957,7 +1959,7 @@ class CausalSelfAttention(nn.Module):
         return self.ctx.attention_chunk is not None or self.alibi
 
     def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None,
-                  prologues: tuple[Hook, Hook] | None = None, gate=None):
+                  prologues: tuple[Hook, Hook | None] | None = None, gate=None):
         """Run paged/decode-step or general attention (`scaled_dot_product_attention`) and optional QK sow; a
         call `masking` has `listed` as one work list over its rows' keys."""
         query_prologue, key_prologue = (None, None) if prologues is None else prologues

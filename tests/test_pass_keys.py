@@ -274,6 +274,24 @@ def test_rimes_two_sources_take_a_bias_each_its_own_keys(form):
                     truth_fn=_pulled("reference", apart=False, bias=bias))
 
 
+def test_rimes_two_sources_rotate_each_ones_keys_at_its_own_angles():
+    """A call over two sources whose queries and keys arrive to be rotated in the launch (`query_prologue`,
+    `key_prologue`, each source's keys at its tokens' places): each source's launch rotates its own keys at
+    its own angles and its queries as the joined launch does, so it computes and differentiates as the
+    joined call."""
+    from dew.nn.rope import rotary_freqs, rotation_prologue
+
+    places = jnp.arange(LENGTH)
+    query_hook = rotation_prologue(*rotary_freqs(places, 32, 10000.0, dtype=jnp.float32), 32, LENGTH)
+    key_hook = rotation_prologue(*rotary_freqs(jnp.concatenate([places, places]), 32, 10000.0,
+                                               dtype=jnp.float32), 32, 2 * LENGTH)
+    hooks = {"query_prologue": query_hook, "key_prologue": key_hook}
+    assert_as_exact(jax.jit(_pulled("rime", apart=True, **hooks)),
+                    jax.jit(_pulled("rime", apart=False, **hooks)), _sourced,
+                    "two sources apart, rotated in their launches", seeds=FEWEST_SEEDS,
+                    truth_fn=_pulled("reference", apart=False, **hooks))
+
+
 def test_rimes_two_sources_of_a_causal_window_read_each_querys_own_key():
     """Two sources whose call states its visibility statically, a causal window of one key over queries as
     many as both sources' keys (each query its own key, in one source or the other): each source's launch
