@@ -23,6 +23,7 @@ place, which would not be the GPU's program.
 from __future__ import annotations
 
 import io
+import json
 import logging
 import math
 from collections import Counter
@@ -163,13 +164,34 @@ class Routed:
 PROGRAM_SUFFIX = ".mlirbc"
 """A lowered program's file's suffix (`Lowered.write`): StableHLO bytecode."""
 
+PROGRAMS_FILE = "programs.json"
+"""The record an export publishes beside its programs (`Lowered.write`): `{"programs": [...]}`, the file name
+of each, which a later export into the same directory retires with it (`_foreign`)."""
+
 
 def _foreign(written: Entries, held: Entries, directory: Path) -> set[Path]:
     """What an earlier export at `directory` holds that `Lowered.write` neither writes, as the same kind of
-    entry, nor owns: any program it holds is an export's own (`PROGRAM_SUFFIX`, at the top), which it
-    replaces or retires; anything else is foreign."""
-    return {entry for entry, kind in held.items() if written.get(entry) != kind
-            and not (kind == "file" and entry.parent == Path() and entry.suffix == PROGRAM_SUFFIX)}
+    entry, nor owns: the programs the earlier export's record names (`PROGRAMS_FILE`) and that record are its
+    own, which it replaces or retires; anything else is foreign, a program file no record names among it (a
+    suffix names a format, not its writer: one an export before records were written left, or another's),
+    which a later export does not take away (row 20842's review)."""
+    owned = ({Path(PROGRAMS_FILE), *map(Path, _exported(directory / PROGRAMS_FILE))}
+             if held.get(Path(PROGRAMS_FILE)) == "file" else set())
+    return {entry for entry, kind in held.items()
+            if written.get(entry) != kind and not (kind == "file" and entry in owned)}
+
+
+def _exported(path: Path) -> tuple[str, ...]:
+    """The program file names an export's record at `path` holds (`PROGRAMS_FILE`), refused where it holds
+    anything else."""
+    return listed(read_record(json.loads(path.read_text()), str(path)).get("programs"),
+                  f"{path}'s programs", read=_named_file, what="a list of the export's program files")
+
+
+def _named_file(value: JSON, key: str) -> str:
+    if not isinstance(value, str) or Path(value).name != value or not value.endswith(PROGRAM_SUFFIX):
+        raise ValueError(f"{key}={value!r}: an export's program is a file of its directory, {PROGRAM_SUFFIX}")
+    return value
 
 
 class Lowered(SystemExit):
@@ -206,8 +228,10 @@ class Lowered(SystemExit):
         (`dew._files.swapped`), by the pool's first process alone, the others waiting on its outcome
         (`agreed`): an earlier export's programs this one does not write go with it (a host step's
         companions, where a device step's one replaces them), an export cut short leaves the earlier one
-        whole, and no two processes write one path. A `directory` holding anything an export neither writes
-        nor owns (`_foreign`: an entry not a program) is refused before anything is written, those named."""
+        whole, and no two processes write one path. Beside them, the record of their names (`PROGRAMS_FILE`),
+        by which a later export knows the programs its own. A `directory` holding anything an export neither
+        writes nor owns (`_foreign`: an entry no earlier export's record names, a program file among them) is
+        refused before anything is written, those named."""
         named = self._named()
         agreed("a lowering's export", lambda: self._published(directory, named))
         return [directory / name for name in named]
@@ -223,6 +247,7 @@ class Lowered(SystemExit):
                 held = io.BytesIO()
                 module.operation.write_bytecode(held)
                 (staging / name).write_bytes(held.getvalue())
+            (staging / PROGRAMS_FILE).write_text(json.dumps({"programs": list(named)}))
 
     def _named(self) -> list[str]:
         """Each program's file name (`write`), a name called again numbered past its first."""
