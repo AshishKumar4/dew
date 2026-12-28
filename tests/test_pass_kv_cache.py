@@ -359,21 +359,19 @@ def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot():
                     truth_fn=jax.jit(uncached(jnp.float64)))
 
 
-def test_a_later_passs_relative_bias_scores_a_packed_caches_keys_at_their_slots():
-    """A later pass's relative bias (`RelativeBias`) over a cache of packed documents, each document's tokens
-    at places of its own ([0, 1, 0, 1, 2, ...], its calls' `coordinates`), which ALiBi's keys are read at
-    (`_reads_places`): its cached calls score each key at its slot, the store's and its own window's alike
-    (`pass_keys.slots`), as its uncached call scores its tokens' slots (`counted`), never a slot against a
-    place: each call's logits on par (check 1)."""
+def test_a_later_passs_relative_bias_scores_a_caches_keys_at_their_slots():
+    """A later pass's relative bias (`RelativeBias`) over a cache whose tokens lie at places past their slots
+    (its calls' `coordinates`, five on), which ALiBi's keys are read at (`_reads_places`): its cached calls
+    score each key at its slot, the store's and its own window's alike (`pass_keys.slots`), as its uncached
+    call scores its tokens' (`counted`), never a slot against a place: each call's logits on par (check 1)."""
     mixer = AttentionMixer(relative_bias=RelativeBias(rank=2, extent=6), alibi=True)
     looped = tiny(dtype="float32", mixer=mixer, loop=Loop(3, step_norm=False, pass_kv_window=2))
-    documents = jnp.asarray([[1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4]] * ROWS)
-    places = jnp.asarray([[0, 1, 0, 1, 2, 0, 1, 2, 3, 0, 1, 2]] * ROWS)
+    places = jnp.broadcast_to(jnp.arange(LENGTH) + 5, (ROWS, LENGTH))
     split, drawn = CALLS["a token at a time"], model_draw(looped, (ROWS, LENGTH), VOCAB)
     made, step = decode_steps(looped)
 
     def stated(lo, hi):
-        return coordinates(segments=documents[:, lo:hi], positions=places[:, lo:hi])
+        return coordinates(positions=places[:, lo:hi])
 
     def draw(seed):
         variables, ids = drawn(seed)
@@ -398,7 +396,7 @@ def test_a_later_passs_relative_bias_scores_a_packed_caches_keys_at_their_slots(
 
     wide = looped.clone(dtype=jnp.float64)
     assert_as_exact(cached, dew_path(forward(looped)), draw,
-                    "a later pass's relative bias over packed documents", seeds=FEWEST_SEEDS,
+                    "a later pass's relative bias at places past its slots", seeds=FEWEST_SEEDS,
                     truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids,
                                                                        coordinates=stated(0, LENGTH))))
 
