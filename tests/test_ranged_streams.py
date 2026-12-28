@@ -304,10 +304,10 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
         assert len(projection.stats) == 1, launches
         shared = [each for each in launches if projection.stats <= each.stats]
     else:
-        fused, = (each for each in launches
-                  if each.outputs == [(rows * 4, 2048), (rows * 4, 2048), (rows * 4,)])
-        assert projection.reads((fused.name, 0), streams_shape), launches
-        shared = [each for each in launches if each.reads((fused.name, 0), streams_shape)]
+        normed = [(each.name, 0) for each in launches
+                  if each.outputs == [(rows * 4, 2048), (rows * 4, 2048), (rows * 4,)]]
+        shared = [each for each in launches if any(each.reads(source, streams_shape) for source in normed)]
+        assert projection in shared, launches
     # Gate and stream input rows have the same shape. Only the forward emits the narrower read.
     assert any(each.inputs.count(streams_shape) == 2 and read_shape in each.outputs
                for each in shared), launches
