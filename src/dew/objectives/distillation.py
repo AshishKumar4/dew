@@ -205,10 +205,27 @@ def _leaf_spec(leaf: jax.Array | _ShapedLeaf | nn.Partitioned) -> tuple[tuple[in
     return tuple(int(dim) for dim in target.shape), jnp.dtype(target.dtype)
 
 
+def _stored[L, E](objective: Objective[L, E], tree: Variables | None) -> Variables | None:
+    """`tree`, a tree of `objective`'s, on its stored layers (`layer_names.stored_layers`: each run a
+    stage-local store stacks by stage read as `layers_N`), as its draw and its axes read it
+    (`Objective.init`, `parameter_axes`), its rows read as they are read (`lazily`, `StoredRow`), no host
+    leaf read whole: the one form a distillation matches, validates and prunes its shared leaves in."""
+    from dew.nn.backbones.layer_names import stored_layers
+
+    return None if tree is None else stored_layers(objective, tree, lazily=True)
+
+
+def _stored_held[L, E](objective: Objective[L, E]) -> Variables | None:
+    """`objective`'s held tree on its stored layers (`_stored`)."""
+    return _stored(objective, objective.held_variables())
+
+
 def _matching_frozen(student: Variables | None, teacher: Variables | None) -> tuple[tuple[str, ...], ...]:
     """Every leaf `student` holds frozen (`FROZEN`) and trains none of that `teacher` holds at the same path
     in its `params`, of the same shape and dtype (`_leaf_spec`, no host leaf read): what a distillation
-    shares where it shares what matches (`shared_frozen="matching"`). None where either holds no tree."""
+    shares where it shares what matches (`shared_frozen="matching"`), each tree on its stored layers
+    (`_stored_held`), the paths its draw and axes take (the review of row 20863's head: a scanned staged
+    store's `stages/...` paths, which neither reads, were refused). None where either holds no tree."""
     frozen = student.get(FROZEN) if isinstance(student, Mapping) else None
     params = teacher.get("params") if isinstance(teacher, Mapping) else None
     if not isinstance(frozen, Mapping) or not isinstance(params, Mapping):
@@ -589,7 +606,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         self.additive = additive
         self.student_validation = student_validation
         if shared_frozen == "matching":
-            shared_frozen = _matching_frozen(student.held_variables(), teacher.held_variables())
+            shared_frozen = _matching_frozen(*map(_stored_held, (student, teacher)))
         normalized_shared = tuple(sorted({tuple(str(part) for part in path) for path in shared_frozen}))
         if any(not path for path in normalized_shared):
             raise ValueError(
@@ -879,9 +896,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
 
     def held_variables(self) -> Variables | None:
         """Return the student's held tree, if any, with the teacher's under `teacher` (omitting any
-        `shared_frozen` leaves so host-backed storage never streams duplicates)."""
-        held = dict(self.student.held_variables() or {})
-        teacher = self.teacher.held_variables()
+        `shared_frozen` leaves so host-backed storage never streams duplicates), each on its stored layers
+        (`_stored`), where the shared leaves are named."""
+        held = dict(_stored_held(self.student) or {})
+        teacher = _stored_held(self.teacher)
         if teacher is not None:
             if self.shared_frozen:
                 self._validate_shared(held, teacher, require_teacher_leaves=True)
@@ -896,12 +914,13 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         expert bank lost)."""
         fresh_draw = variables is not None and not variables
         if variables is None:
-            student_held = self.student.held_variables()
-            teacher_held = self.teacher.held_variables()
+            student_held, teacher_held = _stored_held(self.student), _stored_held(self.teacher)
         else:
             held = dict(variables)
             teacher_held = held.pop(TEACHER, {} if fresh_draw else None)
             student_held = held
+            if not fresh_draw:
+                student_held, teacher_held = _stored(self.student, held), _stored(self.teacher, teacher_held)
         student_key, teacher_key, projection_key = jax.random.split(key, 3)
         student_tree = self.student.init(student_key, student_held)
         if self.shared_frozen and not fresh_draw and teacher_held is not None:
