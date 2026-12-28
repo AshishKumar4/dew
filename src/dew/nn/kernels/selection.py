@@ -6,6 +6,8 @@ publishes the decision to the trace. An unavailable lowering always raises.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
 from collections.abc import Callable, Hashable, Iterator, Mapping
@@ -232,21 +234,45 @@ class Unlowerable(RuntimeError):
 
 class KernelRefused(ValueError):
     """A forced kernel that does not take a call: the op's `choice`, the `kernel` chosen, its first
-    refusal, which its message names, and the rest of the kernel's refusals as `refusals` reads them."""
+    refusal, which its message names, and `asks`, the kernel's refusals of the call from the first on
+    (`Kernel.refusals`), as `refusals` reads them; None where the first is the only one."""
 
-    def __init__(self, choice: str, kernel: str, first: Refusal, rest: Iterator[Refusal]) -> None:
+    def __init__(self, choice: str, kernel: str, first: Refusal,
+                 asks: Callable[[], Iterator[Refusal]] | None = None) -> None:
         super().__init__(f"{choice} kernel {kernel!r} was chosen and does not take this call: "
                          f"{first.code}: {first.detail}")
         self.choice, self.kernel, self.first = choice, kernel, first
-        self._rest, self._refusals = rest, None
+        self._asked = None if asks is None else _asked_here(asks)
+        self._refusals: list[Refusal] | None = None
 
     @property
     def refusals(self) -> list[Refusal]:
         """Every refusal of the call, in the kernel's order: its first, then the requirements after it,
-        evaluated on this first request (`Kernel.refusals`)."""
+        evaluated on this first request (`Kernel.refusals`) in the context that refused the call, wherever
+        they are read (`_asked_here`)."""
         if self._refusals is None:
-            self._refusals = [self.first, *self._rest]
+            self._refusals = [self.first] if self._asked is None else self._asked()
         return self._refusals
+
+
+def _asked_here(asks: Callable[[], Iterator[Refusal]]) -> Callable[[], list[Refusal]]:
+    """The refusals `asks` gives, asked when called, later and wherever that is, as they would be asked here:
+    of this trace's target, meshes, kernel choices, numerics and settings, which a requirement reads as it
+    plans the call. No fact read then reaches a recording that stood here, whose value is made, and an
+    interrupt leaves the reader's own context as it stood (`interrupts_let_within`), the reasons to be asked
+    again."""
+    from dew import _cache, _facts
+    from dew._coordination import interrupts_let_within
+    from dew.nn.programs import meshes_again
+
+    context, carried, meshes = contextvars.copy_context(), _cache.carried(), meshes_again()
+
+    @contextlib.contextmanager
+    def here() -> Iterator[None]:
+        with _facts.detached(), meshes(), carried():
+            yield
+
+    return functools.partial(context.run, lambda: interrupts_let_within(here(), lambda: list(asks())))
 
 
 def forced(choice: Choice) -> str | None:
@@ -339,13 +365,13 @@ def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, .
     first = candidates[0]
     refusal = None
     for kernel in candidates:
-        failures = kernel.refusals(case, forced=kernel is first)
-        if (failed := next(failures, None)) is None:
+        if (failed := kernel.refused(case, forced=kernel is first)) is None:
             return kernel, first.name, refusal, insisted
         if kernel is first:
             refusal = failed
             if insisted is not None and failed.kind != "handoff":
-                raise KernelRefused(op.choice, kernel.name, failed, failures)
+                raise KernelRefused(op.choice, kernel.name, failed,
+                                    functools.partial(kernel.refusals, case, forced=True))
     raise ValueError(f"no {op.choice} kernel takes this call ({refusal})")
 
 

@@ -31,24 +31,24 @@ from .generation import INHERENT
 from .grouped_cells import Kind, Made
 from .grouped_rows import gather_rows, group_offsets
 
+PORTABLE_STAGE = selection.Refusal(
+    'stage', "an explicit portable product (grouped_matmul='xla') runs no stage in a launch", row=INHERENT)
+"""Why a stage named fused is refused beside a product named portable (`names_portable`), never rewritten."""
 
-def stage_choice(choice: generation.Choice) -> str | None:
-    """The kernel the call names for its `choice` stage. An explicit portable product
-    (`grouped_matmul='xla'`) takes its consumer with it; a stage named fused beside it is refused, never
-    rewritten."""
-    named = selection.forced(choice)
-    if selection.forced(generation.Choice.GROUPED_MATMUL) != 'xla':
-        return named
-    if named == 'fused':
-        raise selection.KernelRefused(choice, 'fused', selection.Refusal(
-            'stage', "an explicit portable product (grouped_matmul='xla') runs no stage in a launch",
-            row=INHERENT), iter(()))
-    return 'xla'
+
+def names_portable() -> bool:
+    """Whether the call names the portable product (`grouped_matmul='xla'`), which takes its consumers with
+    it."""
+    return selection.forced(generation.Choice.GROUPED_MATMUL) == 'xla'
 
 
 def required(stages: tuple[generation.Choice, ...]) -> tuple[generation.Choice, ...]:
-    """Stages the selected launch must execute, including a widening read with no callback."""
-    return tuple(stage for stage in stages if stage_choice(stage) == 'fused')
+    """Stages the selected launch must execute, including a widening read with no callback: those the call
+    names fused."""
+    named = tuple(stage for stage in stages if selection.forced(stage) == 'fused')
+    if named and names_portable():
+        raise selection.KernelRefused(named[0], 'fused', PORTABLE_STAGE)
+    return named
 
 
 class RimeLaunch(NamedTuple):
@@ -705,7 +705,7 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
         return selected
     reason = selected.refusal or selection.Refusal(
         'stage', f"{selected.kernel} cannot run {stage} inside this product", row=INHERENT)
-    raise selection.KernelRefused(stage, 'fused', reason, iter(()))
+    raise selection.KernelRefused(stage, 'fused', reason)
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),

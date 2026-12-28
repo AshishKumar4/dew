@@ -2004,7 +2004,7 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
             weight.shape[-1], dtype, consumed,
             functools.partial(gemm_route.stored_launch, inputs, weight, original, after, outputs, **call),
             functools.partial(gemm_route.plain_on_rime, inputs, weight, original, **call))
-        return fused_gemm.stage_route(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(None, planned))
+        return selection.decided(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(planned=planned))
 
     route = _cache.holding(_SQUARES, key, priced, DECISIONS_HELD)
     if route.kernel != 'fused':

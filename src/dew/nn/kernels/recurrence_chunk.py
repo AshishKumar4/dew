@@ -1253,7 +1253,7 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
     """
     if state is not None and state.ndim == 5:
         # A forked call's table (`Chunk.loads`) handed here, refused as the selector refuses the call.
-        raise KernelRefused(GATED_DELTA.choice, 'fla', PORT_FORKED, iter(()))
+        raise KernelRefused(GATED_DELTA.choice, 'fla', PORT_FORKED)
     dtype = jnp.result_type(query, key, value)
     query, key, value, beta = (x.astype(dtype) for x in (query, key, value, beta))
     g = g.astype(jnp.float32)
