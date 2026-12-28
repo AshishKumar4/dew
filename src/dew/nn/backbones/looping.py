@@ -57,7 +57,7 @@ from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import holding
 from ..kv_retention import kept_rows
-from ..kv_rings import without_first
+from ..kv_rings import later_pass
 from ..mixer_base import MixerBase
 from ..moe import passed_with
 from ..pass_rules import (
@@ -106,7 +106,7 @@ from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_b
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, VisitDrafting
 from ..qsa import pass_selection
 from ..scoped import drawn_streams, split_rng, staged_scan, with_rngs
-from .decoder_stack import BY_CALL, PASS_KV, WRITTEN, Loop, PassView, SharedPassView
+from .decoder_stack import BY_CALL, PASS_KV, WRITTEN, ExitingPass, Loop, PassStack, PassView, SharedPassView
 from .layer_names import group_layers
 from .layer_plan import LayerSpec, ResolvedKind
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
@@ -222,87 +222,6 @@ def _stepped(loop: Loop, out, x, injected):
     if loop.euler:
         return damped(x, out, loop.steps)
     return out + (injected - x) if loop.implicit else out
-
-
-@dataclasses.dataclass
-class PassStack:
-    """What later passes write, stacked on a leading pass axis as a scan over `views`' passes reads it,
-    and each pass's back where the unrolled passes put it. A collection a stack writes (`WRITTEN`) holds
-    a pass's layer entries under the names its view (`PassView`) stores them by, but for what a pass
-    observes of the block's weights (`BY_CALL`); under `shared`, and for those, every pass's entries are
-    the block's own, its sows extending them in pass order, and under `shared` the cache is the
-    scan's carry, which comes back dropped. What a pass sows elsewhere (`appended`: captured
-    intermediates, a name of no layer) extends the tuples it sows into at each leaf, pass by pass, as
-    the unrolled passes' sows did. Unstacked (`stacked=False`), its one view's pass is mapped alone, as one
-    call of a pass's program (`_Passes.once`) reads it: its entries unstacked, each sow made afresh and
-    appended after it, so every pass's call sees the same tree. Flax calls `inside` before `outside`
-    within one trace, which holding the tree relies on."""
-
-    views: Sequence[PassView | ExitingPass]
-    shared: bool = False
-    appended: frozenset[str] = frozenset()
-    stacked: bool = True
-    held: dict = dataclasses.field(default_factory=dict)
-    ran: jax.Array | None = None
-    """Whether each pass ran under a count given per call (`sows_appended`'s `ran`); None, every pass did."""
-
-    def _per_pass(self, collection: str) -> bool:
-        """Whether `collection` keeps each pass's layer entries apart, under the pass's own names: none of
-        what a pass observes of the block's weights (`BY_CALL`), which every pass sows at their names."""
-        return collection in WRITTEN and collection not in BY_CALL and not self.shared
-
-    def inside(self, variables: Mapping[str, Mapping]) -> dict:
-        self.held = {collection: dict(tree) for collection, tree in variables.items()}
-        out = {}
-        for collection, tree in self.held.items():
-            if self.shared and collection == 'cache':
-                # The scan's carry, which each pass replaces with the step's entering cache.
-                out[collection] = tree
-            elif self._per_pass(collection):
-                named = [view.layers(tree, cache=collection == 'cache') for view in self.views]
-                out[collection] = (jax.tree.map(lambda *rows: jnp.stack(rows), *named)
-                                   if self.stacked else named[0])
-            else:
-                # Each pass sows afresh; `outside` appends its sows to the step's.
-                out[collection] = {}
-        return out
-
-    def outside(self, variables: Mapping[str, Mapping]) -> dict:
-        out = {collection: dict(tree) for collection, tree in self.held.items()}
-        for collection, tree in variables.items():
-            if self.shared and collection == 'cache':
-                continue
-            kept = out.setdefault(collection, {})
-            separate = [name for name in tree if group_layers(name)] if self._per_pass(collection) else []
-            for index, view in enumerate(self.views):
-                entries = (jax.tree.map(lambda leaf, index=index: leaf[index], dict(tree))
-                           if self.stacked else dict(tree))
-                for name in separate:
-                    kept[view.stored(name)] = without_first(entries.pop(name))
-                if entries:
-                    kept = sows_appended(kept, entries, None if self.ran is None else self.ran[index])
-            out[collection] = kept
-        return out
-
-
-@dataclasses.dataclass
-class ExitingPass:
-    """A later pass of a loop whose pass before it exits (`Loop.exits_at`), as one step of the scan over the
-    passes sees what the stack writes: the exit of the pass before it, the coda run under that exit's own
-    entries (`exit_offset`, `coda`), and its block under its own (`block`), each shown under its layers'
-    own names (`PassView`)."""
-
-    block: PassView
-    coda: PassView
-
-    def layers(self, tree: Mapping, *, cache: bool = False) -> dict:
-        return {**self.coda.layers(tree), **self.block.layers(tree, cache=cache)}
-
-    def stored(self, name: str) -> str:
-        """The name the step's entry `name` is stored by: its block's or its coda's, by its layer."""
-        run = group_layers(name)
-        own = self.coda if run is not None and run.start >= self.coda.first else self.block
-        return own.stored(name)
 
 
 def pass_offset(loop: Loop, layers: int, step: int, block: int = 0) -> int:
@@ -2125,7 +2044,8 @@ class _Passes:
             run = nn.map_variables(later, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
             _, held = carry
-            held, left = run(module, held, self.given(inputs, store))
+            with later_pass():
+                held, left = run(module, held, self.given(inputs, store))
             return (driven.state(held), held), (None, None, None), left
         x, bank = carry
         if theta is None and isinstance(step, int):
@@ -2155,7 +2075,7 @@ class _Passes:
         routing = self.loop.router_weights(step)
         if routing is not None and not self.train:
             routing = one_row(routing, self.loop.router_row(step))
-        with passed_with(routing), clocked(clock):
+        with passed_with(routing), clocked(clock), later_pass():
             out, bank, left = (
                 run(module, entered, bank, store=store, **extra_block, **inputs) if block_rng is None
                 else with_rngs(module, block_rng,

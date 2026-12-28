@@ -8,6 +8,8 @@ pass reads them beside its first pass's whole store of its layer, which its view
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 from collections.abc import Mapping
 from typing import Protocol, runtime_checkable
@@ -16,6 +18,8 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
+from dew import _cache
+from dew._records import scoped
 from dew.nn.kv_cache import (
     CURSOR,
     DOCUMENTS,
@@ -29,6 +33,8 @@ from dew.nn.kv_cache import (
     held_rows,
     is_staged,
     kept,
+    write_cache,
+    written_as,
 )
 
 RING = ("ring_key", "ring_value")
@@ -37,6 +43,33 @@ read beside its first pass's whole store (`FIRST_PASS`)."""
 FIRST_PASS = "first_pass"
 """Where a loop's later pass reads its first pass's store of its layer: that store, as the first pass keeps
 it, shown in the later pass's own cache under this name (`with_first`), read and never written there."""
+
+_LATER: contextvars.ContextVar[bool] = _cache.outside_launch(
+    contextvars.ContextVar("dew_later_pass", default=False))
+
+
+def later_pass() -> contextlib.AbstractContextManager[None]:
+    """Within the block, the calls are a loop's later pass's (`looping._Passes.stepped`), whose attention
+    reads its first pass's keys beside its own of its window over a cache (`in_later_pass`)."""
+    return scoped(_LATER, True)
+
+
+def in_later_pass() -> bool:
+    """Whether the calls are a loop's later pass's (`later_pass`): the role a layer's cache takes there, as
+    it first opens it (`later_cache_of`) and as it reads it after."""
+    return _LATER.get()
+
+
+def first_name(name: str) -> str:
+    """The name a later pass's layer publishes its first pass's store under (`Reading.publishes`), which a
+    layer sharing its keys in a later pass reads as its own first pass's."""
+    return f"{name}:{FIRST_PASS}"
+
+
+def window_name(name: str) -> str:
+    """The name a later pass's layer publishes its own keys of its window under (`OwnWindow`), which a layer
+    sharing its keys in a later pass reads beside its first pass's."""
+    return f"{name}:window"
 
 
 def ring_places(count: jax.Array, size: int) -> jax.Array:
@@ -60,74 +93,105 @@ def ring_written(module: nn.Module, spec: CacheSpec, key: jax.Array, value: jax.
     """The keys and values `module`'s ring (`ring_spec`'s `spec`) held as the call entered it, then the
     call's `key` and `value` `[rows, tokens, ...]`, and each one's place `[rows, size + tokens]` (the call's
     `positions`, -1 padding, its cursor advanced past them, `kv_cache.cache_positions`), -1 where none is
-    held; the ring left holding each slot's latest place, a held row's (`kv_cache.holding`) as it entered.
-    Under a staged call (`kv_cache.staged`) the ring is kept after each token, so a commit keeps any prefix
-    of the call."""
+    held. The ring keeps each place at its place modulo its size, the call's last `size` places alone, a
+    held row's (`kv_cache.holding`) none; under a staged call (`kv_cache.staged`) it is kept after each
+    token, the ring before it with that token written, so a commit keeps any prefix of the call."""
     held = cache_variables(module, {name: spec[name] for name in RING})
     size = held[RING[0]].value.shape[1]
-    before = module.get_variable("cache", CURSOR) - jnp.sum(positions >= 0, axis=1, dtype=jnp.int32)
-    places = jnp.concatenate([ring_places(before, size), positions], axis=1)
-    keys, values = (jnp.concatenate([held[name].value, incoming], axis=1)
-                    for name, incoming in zip(RING, (key, value), strict=True))
+    count = module.get_variable("cache", CURSOR)
+    before = count - jnp.sum(positions >= 0, axis=1, dtype=jnp.int32)
     rows = held_rows()
     written = positions if rows is None else jnp.where(rows[:, None], -1, positions)
-    # The latest place each token leaves the ring holding (its own, or the one before it past padding), the
-    # call's last alone unless a commit may keep a prefix of it.
-    reached = jax.lax.cummax(jnp.maximum(written, before[:, None] - 1), axis=1)
-    reached = reached if is_staged() else reached[:, -1:]
-    laid = jnp.concatenate([places[:, :size], written], axis=1)
-    owns = (laid >= 0)[:, None, None, :] & (laid[:, None, None, :] <= reached[:, :, None, None]) & (
-        jnp.mod(laid, size)[:, None, None, :] == jnp.arange(size)[None, None, :, None])
-    index = jnp.argmax(jnp.where(owns, laid[:, None, None, :], -1), axis=-1)
-    for name, stored in zip(RING, (keys, values), strict=True):
-        ring = jnp.moveaxis(jax.vmap(lambda each, at: each[at])(stored, index), 1, 0)
-        kept(held[name], ring if is_staged() else ring[0], name)
-    return keys, values, places
+    slots = jnp.where(written >= 0, jnp.mod(written, size), -1)
+    # Of a call longer than the ring its last places alone, one write a slot.
+    last = jnp.where(written >= count[:, None] - size, slots, -1)
+    entered = {name: held[name].value for name in RING}
+    for name, incoming in zip(RING, (key, value), strict=True):
+        written_as(name, entered[name].dtype, incoming.dtype)
+        if is_staged():
+            def step(ring, token):
+                slot, each = token
+                ring = write_cache(ring, each[:, None], slot[:, None])
+                return ring, ring
+
+            rings = jax.lax.scan(step, entered[name], (slots.T, jnp.moveaxis(incoming, 1, 0)))[1]
+            kept(held[name], rings, name)
+        else:
+            kept(held[name], write_cache(entered[name], incoming, last), name)
+    keys, values = (jnp.concatenate([entered[name], incoming], axis=1)
+                    for name, incoming in zip(RING, (key, value), strict=True))
+    return keys, values, jnp.concatenate([ring_places(before, size), positions], axis=1)
 
 
 @dataclasses.dataclass(frozen=True)
 class Reading(Append):
     """A loop's later pass's read of its first pass's store at its layer (`FIRST_PASS`): what that pass
-    wrote this call, read as that pass reads it, none of it written again."""
+    wrote this call, read as that pass reads it, none of it written again; published under its own name
+    (`first_name`). A layer whose keys others share keeps its own whole beside it (`own`), the store the
+    layers after its block read as its last pass left it."""
+
+    own: Append | None = None
 
     def __call__(self, key: jax.Array, value: jax.Array, *, cut: bool = False
                  ) -> tuple[jax.Array, jax.Array]:
         return self.store.read(cut=cut)
 
+    def published(self, kv_store: dict, name: str, entry: tuple) -> None:
+        """The first pass's read under its own name (`first_name`), and where the pass keeps its own store
+        whole (`own`, its keys written, `pass_keys.ringed`) that store's under `name`, its tokens' slots,
+        places and history the first pass's, of the same tokens."""
+        kv_store[first_name(name)] = entry
+        if self.own is not None:
+            kv_store[name] = (*self.own.store.read(), *entry[2:])
+
     def places(self, places: jax.Array) -> jax.Array:
+        if self.own is not None:
+            self.own.places(places)
         return self.store.read_places()
 
     def documents(self, segments: jax.Array | None) -> jax.Array:
+        if self.own is not None:
+            self.own.documents(segments)
         if not self.store.layout.documents:
             return cached_validity(self.store.module, self.store.keys_read).astype(jnp.int32)
         return self.store.read_slots(DOCUMENTS)
 
     def groups(self, name: str, groups: jax.Array | None) -> jax.Array:
+        if self.own is not None:
+            self.own.groups(name, groups)
         return self.store.read_groups(name)
 
 
-def with_first(own: Mapping, first: Mapping) -> Mapping:
+def with_first(own: Mapping, first: Mapping) -> tuple[Mapping, tuple[tuple[str, ...], ...]]:
     """A later pass's cache entry `own` of a layer, its first pass's entry `first` of the layer beside it:
     each store of `first` (a module's cache holding keys) under `FIRST_PASS` in `own`'s module at the same
-    path, which reads it there (`decoder_stack.PassView`)."""
-    shown = _shown(own, first)
-    return own if shown is None else shown
-
-
-def _shown(own: Mapping, first: Mapping) -> dict | None:
-    """`with_first`'s entry, None where `first` holds no store."""
+    path, which reads it there (`decoder_stack.PassView`); and those paths, which `without_first` takes back
+    out alone."""
     if "cached_key" in first:
-        return {**own, FIRST_PASS: dict(first)}
-    nested = {name: shown for name, entry in first.items()
-              if isinstance(entry, Mapping) and (shown := _shown(own.get(name, {}), entry)) is not None}
-    return {**own, **nested} if nested else None
+        return {**own, FIRST_PASS: dict(first)}, ((),)
+    shown, paths = dict(own), []
+    for name, entry in first.items():
+        if isinstance(entry, Mapping):
+            nested, held = with_first(own.get(name, {}), entry)
+            if held:
+                shown[name] = nested
+                paths += [(name, *path) for path in held]
+    return (shown, tuple(paths)) if paths else (own, ())
 
 
-def without_first(entry):
-    """A cache entry without the first pass's stores `with_first` showed in it."""
-    if not isinstance(entry, Mapping):
+def without_first(entry: Mapping, paths: tuple[tuple[str, ...], ...]) -> Mapping:
+    """A later pass's cache entry without the first pass's stores `with_first` showed it at `paths`, a
+    module it made for them alone dropped where the pass wrote nothing of its own there."""
+    if not paths:
         return entry
-    return {name: without_first(held) for name, held in entry.items() if name != FIRST_PASS}
+    kept = {name: held for name, held in entry.items() if not (name == FIRST_PASS and () in paths)}
+    for name in {path[0] for path in paths if path}:
+        nested = without_first(kept[name], tuple(path[1:] for path in paths if path and path[0] == name))
+        if nested:
+            kept[name] = nested
+        else:
+            del kept[name]
+    return kept
 
 
 @runtime_checkable

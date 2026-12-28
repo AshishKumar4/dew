@@ -881,8 +881,11 @@ class PassView:
     firsts: bool = False
     """Whether the pass reads its first pass's stores of its layers beside its own cache entries, each layer's
     stored under its own name (`kv_rings.with_first`): a later pass of a loop whose attention reads its first
-    pass's keys (`Loop.pass_kv_window`)."""
+    pass's keys (`Loop.pass_kv_window`), however much of its own the cache holds yet."""
     held: dict = dataclasses.field(default_factory=dict)
+    shown: dict = dataclasses.field(default_factory=dict)
+    """Where in each of its entries the pass was shown its first pass's stores (`kv_rings.with_first`), which
+    `unshown` takes back out alone."""
 
     @staticmethod
     def _moved(name: str, by: int) -> str:
@@ -895,6 +898,10 @@ class PassView:
         """The name the pass's entry `name`, under its layers' own names, is stored by."""
         return self._moved(name, self.offset - self.first)
 
+    def unshown(self, name: str, value):
+        """The pass's entry `name` as it is stored: without the first pass's stores it was shown."""
+        return without_first(value, self.shown.get(name, ()))
+
     def _ours(self, name: str) -> bool:
         """Whether `name` is a layer entry this pass stores, or a name of no layer."""
         run = group_layers(name)
@@ -902,27 +909,38 @@ class PassView:
 
     def layers(self, tree: Mapping, *, cache: bool = False) -> dict:
         """A pass's layer entries alone, without holding a second copy of the whole collection; of the
-        `cache`, each beside its first pass's stores where the pass reads them (`firsts`)."""
+        `cache`, beside its first pass's stores where the pass reads them (`firsts`)."""
         stop = self.offset + self.count
-        return dict(self._shown(tree, self._moved(name, self.first - self.offset), value, cache)
-                    for name, value in tree.items()
-                    if (run := group_layers(name)) is not None and self.offset <= run.start < stop)
+        own = {self._moved(name, self.first - self.offset): value for name, value in tree.items()
+               if (run := group_layers(name)) is not None and self.offset <= run.start < stop}
+        return self._beside_first(tree, own) if cache else own
 
-    def _shown(self, tree: Mapping, name: str, value, cache: bool) -> tuple[str, object]:
-        """The pass's entry `value` under its layers' own `name`, which its first pass stores its own by in
-        `tree`: beside that one's stores where the pass reads them (`firsts`) in its `cache`."""
-        first = tree.get(name) if cache and self.firsts and group_layers(name) is not None else None
-        return name, value if first is None else with_first(value, first)
+    def _beside_first(self, tree: Mapping, own: Mapping) -> dict:
+        """The pass's cache entries `own`, under its layers' own names, each of its layers' beside its first
+        pass's stores where the pass reads them (`firsts`), from the first pass's entry stored by the same
+        name in `tree`: an entry of its own made of them where it holds none yet, so a call opening the cache
+        opens the pass's as its role is (`kv_rings.later_cache_of`)."""
+        if not self.firsts:
+            return dict(own)
+        shown = dict(own)
+        for name, first in tree.items():
+            if (run := group_layers(name)) is not None and self.first <= run.start < self.first + self.count:
+                entry, paths = with_first(own.get(name, {}), first)
+                if paths:
+                    shown[name], self.shown[name] = entry, paths
+        return shown
 
     def inside(self, variables: Mapping[str, Mapping]) -> dict:
         self.held = {collection: dict(tree) for collection, tree in variables.items()}
         back = self.first - self.offset
         # What the pass observes it sows afresh, entering none, as a pipeline's scan writes only the
         # collections that enter it empty; `outside` appends it after the calls before.
-        return {collection: {} if collection in BY_CALL else
-                dict(self._shown(tree, self._moved(name, back), value, collection == 'cache')
-                     for name, value in tree.items() if self._ours(name))
-                for collection, tree in self.held.items()}
+        shown = {collection: {} if collection in BY_CALL else
+                 {self._moved(name, back): value for name, value in tree.items() if self._ours(name)}
+                 for collection, tree in self.held.items()}
+        if 'cache' in shown:
+            shown['cache'] = self._beside_first(self.held['cache'], shown['cache'])
+        return shown
 
     def outside(self, variables: Mapping[str, Mapping]) -> dict:
         out = {collection: tree if collection in BY_CALL else
@@ -933,8 +951,98 @@ class PassView:
                 out[collection] = sows_appended(out.get(collection, {}), tree)
                 continue
             out.setdefault(collection, {}).update(
-                {self.stored(name): without_first(value) for name, value in tree.items()})
+                {self.stored(name): self.unshown(name, value) if collection == 'cache' else value
+                 for name, value in tree.items()})
         return out
+
+
+@dataclasses.dataclass
+class PassStack:
+    """What later passes write, stacked on a leading pass axis as a scan over `views`' passes reads it,
+    and each pass's back where the unrolled passes put it. A collection a stack writes (`WRITTEN`) holds
+    a pass's layer entries under the names its view (`PassView`) stores them by, but for what a pass
+    observes of the block's weights (`BY_CALL`); under `shared`, and for those, every pass's entries are
+    the block's own, its sows extending them in pass order, and under `shared` the cache is the
+    scan's carry, which comes back dropped. What a pass sows elsewhere (`appended`: captured
+    intermediates, a name of no layer) extends the tuples it sows into at each leaf, pass by pass, as
+    the unrolled passes' sows did. Unstacked (`stacked=False`), its one view's pass is mapped alone, as one
+    call of a pass's program (`_Passes.once`) reads it: its entries unstacked, each sow made afresh and
+    appended after it, so every pass's call sees the same tree. Flax calls `inside` before `outside`
+    within one trace, which holding the tree relies on."""
+
+    views: Sequence[PassView | ExitingPass]
+    shared: bool = False
+    appended: frozenset[str] = frozenset()
+    stacked: bool = True
+    held: dict = dataclasses.field(default_factory=dict)
+    ran: jax.Array | None = None
+    """Whether each pass ran under a count given per call (`sows_appended`'s `ran`); None, every pass did."""
+
+    def _per_pass(self, collection: str) -> bool:
+        """Whether `collection` keeps each pass's layer entries apart, under the pass's own names: none of
+        what a pass observes of the block's weights (`BY_CALL`), which every pass sows at their names."""
+        return collection in WRITTEN and collection not in BY_CALL and not self.shared
+
+    def inside(self, variables: Mapping[str, Mapping]) -> dict:
+        self.held = {collection: dict(tree) for collection, tree in variables.items()}
+        out = {}
+        for collection, tree in self.held.items():
+            if self.shared and collection == 'cache':
+                # The scan's carry, which each pass replaces with the step's entering cache.
+                out[collection] = tree
+            elif self._per_pass(collection):
+                named = [view.layers(tree, cache=collection == 'cache') for view in self.views]
+                out[collection] = (jax.tree.map(lambda *rows: jnp.stack(rows), *named)
+                                   if self.stacked else named[0])
+            else:
+                # Each pass sows afresh; `outside` appends its sows to the step's.
+                out[collection] = {}
+        return out
+
+    def outside(self, variables: Mapping[str, Mapping]) -> dict:
+        out = {collection: dict(tree) for collection, tree in self.held.items()}
+        for collection, tree in variables.items():
+            if self.shared and collection == 'cache':
+                continue
+            kept = out.setdefault(collection, {})
+            separate = [name for name in tree if group_layers(name)] if self._per_pass(collection) else []
+            for index, view in enumerate(self.views):
+                entries = (jax.tree.map(lambda leaf, index=index: leaf[index], dict(tree))
+                           if self.stacked else dict(tree))
+                for name in separate:
+                    entry = entries.pop(name)
+                    kept[view.stored(name)] = view.unshown(name, entry) if collection == 'cache' else entry
+                if entries:
+                    kept = sows_appended(kept, entries, None if self.ran is None else self.ran[index])
+            out[collection] = kept
+        return out
+
+
+@dataclasses.dataclass
+class ExitingPass:
+    """A later pass of a loop whose pass before it exits (`Loop.exits_at`), as one step of the scan over the
+    passes sees what the stack writes: the exit of the pass before it, the coda run under that exit's own
+    entries (`exit_offset`, `coda`), and its block under its own (`block`), each shown under its layers'
+    own names (`PassView`)."""
+
+    block: PassView
+    coda: PassView
+
+    def layers(self, tree: Mapping, *, cache: bool = False) -> dict:
+        return {**self.coda.layers(tree), **self.block.layers(tree, cache=cache)}
+
+    def _own(self, name: str) -> PassView:
+        """The view of the step's entry `name`: its block's or its coda's, by its layer."""
+        run = group_layers(name)
+        return self.coda if run is not None and run.start >= self.coda.first else self.block
+
+    def stored(self, name: str) -> str:
+        """The name the step's entry `name` is stored by (`PassView.stored`)."""
+        return self._own(name).stored(name)
+
+    def unshown(self, name: str, value):
+        """The step's entry `name` as it is stored (`PassView.unshown`)."""
+        return self._own(name).unshown(name, value)
 
 
 def _run_module(block: Block, specs: Sequence[LayerSpec], first: int, count: int,

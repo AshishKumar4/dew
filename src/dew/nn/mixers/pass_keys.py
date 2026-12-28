@@ -29,7 +29,16 @@ from dew.nn.kv_cache import (
     open_kv_cache,
     rotated,
 )
-from dew.nn.kv_rings import FIRST_PASS, Reading, ring_spec, ring_written
+from dew.nn.kv_rings import (
+    FIRST_PASS,
+    Reading,
+    first_name,
+    in_later_pass,
+    ring_places,
+    ring_spec,
+    ring_written,
+    window_name,
+)
 from dew.nn.mixer_base import PassKV
 from dew.nn.visibility import window_sides
 
@@ -68,23 +77,40 @@ def ring(module: CausalSelfAttention, rows: int, window: int) -> CacheSpec:
 
 def opened(module: CausalSelfAttention, spec: KVSpec, key, *, valid) -> tuple[jax.Array, Append]:
     """A cached call's slots of its tokens and its store (`kv_cache.open_kv_cache`, as `spec` states it); a
-    later pass's, whose cache shows its first pass's store (`kv_rings.FIRST_PASS`), its own cursor's and
-    that store, read alone (`Reading`): its own keys it keeps in its ring (`ringed`)."""
-    if module.ctx.pass_kv is None or not module.has_variable('cache', FIRST_PASS):
+    loop's later pass's (`kv_rings.in_later_pass`) its first pass's store shown it (`kv_rings.FIRST_PASS`),
+    read alone (`Reading`), beside its own: its ring (`ringed`), or where other layers share its keys its
+    own store whole (`Reading.own`)."""
+    if module.ctx.pass_kv is None or not in_later_pass():
         return open_kv_cache(module, spec, key, valid=valid)
-    positions = cache_positions(module, key.shape[0], key.shape[1], valid)
-    return positions, Reading(FirstPass(spec, name=FIRST_PASS)(), positions)
+    first = FirstPass(spec, name=FIRST_PASS)()
+    if module.ctx.kv_store_key is None:
+        positions = cache_positions(module, key.shape[0], key.shape[1], valid)
+        return positions, Reading(first, positions)
+    positions, own = open_kv_cache(module, spec, key, valid=valid)
+    return positions, Reading(first, positions, own)
+
+
+def shared_name(module: CausalSelfAttention, kv_store: dict) -> str:
+    """The name a layer sharing another's keys reads them under: in a loop's later pass, its provider's
+    first pass's where the provider is a later pass's too (`kv_rings.first_name`), else the provider's."""
+    name = module.ctx.kv_store_key
+    first = first_name(name)
+    return first if in_later_pass() and first in kv_store else name
 
 
 def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, value: jax.Array, places,
               documents: jax.Array | None, prologues: tuple[Hook, Hook] | None, decode: bool, append
               ) -> tuple[PassKV | OwnWindow | None, jax.Array, tuple[Hook, Hook] | None]:
     """What a looped block's later pass reads beside its own keys, with the call's keys and prologues as both
-    take them: its first pass's publication in an uncached call (`MixerContext.pass_kv`, `passed`), its own
-    keys of its window over a cache (`ringed`, beside its first pass's store, `opened`); else None, a first
-    pass's, whose cached call publishes none."""
-    if isinstance(append, Reading) and (window := module.ctx.pass_kv_window) is not None:
-        return ringed(module, key, value, append, window), key, prologues
+    take them: its first pass's publication in an uncached call (`MixerContext.pass_kv`, `passed`); over a
+    cache its own keys of its window (`ringed`, beside its first pass's store, `opened`), or a layer
+    sharing another's keys its provider's (`shared_window`); else None, a first pass's, whose cached call
+    publishes none."""
+    window = module.ctx.pass_kv_window
+    if isinstance(append, Reading) and window is not None:
+        return ringed(module, kv_store, key, value, append, window), key, prologues
+    if decode and module.ctx.kv_shared and window is not None and kv_store is not None and in_later_pass():
+        return shared_window(kv_store, module.ctx.kv_store_key, key, value, places, window), key, prologues
     name = module.ctx.pass_kv
     if name is None or kv_store is None or decode:
         return None, key, prologues
@@ -94,21 +120,47 @@ def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array
     return passed(kv_store, name, key, value, places, documents, prologues)
 
 
-def ringed(module: CausalSelfAttention, key: jax.Array, value: jax.Array, append: Reading, window: int
-           ) -> OwnWindow:
-    """A later pass's own keys of its `window` in a cached call (`kv_rings.ring_written`): its ring's as the
-    call entered it, then the call's, the ring left keeping each row's last `window + 1` places, its keys
-    in its first pass's store's basis. A relative bias scores its keys at their slots of one store
-    (`_logit_bias`), and QSA chooses keys of its own: neither reads both sources, each refused by name."""
+def ringed(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, value: jax.Array,
+           append: Reading, window: int) -> OwnWindow:
+    """A later pass's own keys of its `window` in a cached call, in its first pass's store's basis: its ring's
+    as the call entered it, then the call's (`kv_rings.ring_written`), the ring left keeping each row's
+    last `window + 1` places; or, where other layers share its keys, its own store's at those places, written
+    whole (`Reading.own`), and published for them (`kv_rings.window_name`). A relative bias scores its keys
+    at their slots of one store (`_logit_bias`), and QSA chooses keys of its own: neither reads both
+    sources, each refused by name."""
     refused = [name for name, held in (("a relative bias", module.relative_bias is not None),
                                        ("QSA's chosen keys", module.qsa is not None)) if held]
     if refused:
         raise ValueError(f"{module.name}: a later pass's cached call reads its first pass's store beside its "
                          f"own keys, which {' and '.join(refused)} reads as one store")
+    if append.own is not None:
+        own = _windowed(*append.own(key, value), append.positions, window)
+        if kv_store is not None:
+            kv_store[window_name(module.ctx.kv_store_key)] = own
+        return own
     keys, values, places = ring_written(module, ring(module, key.shape[0], window), key, value,
                                          append.positions)
     rotation = append.store.rotation
     return OwnWindow(keys if rotation is None else rotated(keys, rotation), values, places)
+
+
+def shared_window(kv_store: dict, name: str, key: jax.Array, value: jax.Array, positions, window: int
+                  ) -> OwnWindow:
+    """A later pass's own keys of its `window` where its layer shares another's (`name`'s) keys: its
+    provider's, a later pass's own (`ringed`), else the provider's keys `key` and `value` at those places,
+    which every pass reads alike (a provider before the block), so both sources hold the recent ones."""
+    held = kv_store.get(window_name(name))
+    return _windowed(key, value, positions, window) if held is None else held
+
+
+def _windowed(keys: jax.Array, values: jax.Array, positions: jax.Array, window: int) -> OwnWindow:
+    """A store's keys and values `[B, K, ...]` at the places a ring of `window + 1` held as the call
+    `positions` `[B, S]` entered it, then at the call's (`OwnWindow`)."""
+    count = jnp.max(positions, axis=1) + 1
+    before = count - jnp.sum(positions >= 0, axis=1, dtype=count.dtype)
+    places = jnp.concatenate([ring_places(before, window + 1), positions], axis=1)
+    at = jnp.clip(places, 0, keys.shape[1] - 1)[..., None, None]
+    return OwnWindow(jnp.take_along_axis(keys, at, axis=1), jnp.take_along_axis(values, at, axis=1), places)
 
 
 def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, documents: jax.Array | None,
@@ -239,17 +291,19 @@ def sourced(masking: _Masking, shared: PassKV | OwnWindow | None, width: int | N
 def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[..., AttentionImpl]
            ) -> _Masking:
     """`masking` of a later pass's cached call over its first pass's store (`opened`), its queries reading one
-    softmax over that store's keys as its first pass's queries see them and its own keys of its window
-    (`own`): those a query sees at their places in the store, the last `width + 1` places up to its own. A
-    key of its own is the first pass's at the same place, of the same token, so it lies where that one does
-    to every query (its document, causality, groups), its window aside."""
-    seen = _seen(masking)
+    softmax over that store's keys of their causal prefix as their first pass's queries see them and their
+    own keys of their window (`own`): those a query sees at their places in the store, the last `width + 1`
+    places up to its own (a cache's places count a row's real tokens). A key of its own is the first pass's
+    at the same place, of the same token, so it lies where that one does to every query (its document,
+    groups), its window aside."""
     rows, queries, keys = own.keys.shape[0], masking.query.shape[1], masking.key.shape[-3]
-    seen = jnp.broadcast_to(seen, (rows, seen.shape[1], queries, keys))
+    asked = own.places[:, -queries:]
+    # The first pass's keys of the query's causal prefix alone, whatever later keys its blocks show it.
+    seen = _seen(masking) & (jnp.arange(keys) <= asked[..., None])[:, None]
     at = jnp.clip(own.places, 0, keys - 1)
     mine = jnp.take_along_axis(seen, jnp.broadcast_to(at[:, None, None], (*seen.shape[:3], at.shape[-1])),
                                axis=-1)
-    back = own.places[:, -queries:, None] - own.places[:, None, :]
+    back = asked[:, :, None] - own.places[:, None, :]
     mine = mine & ((own.places >= 0)[:, None, :] & (back >= 0) & (back <= width))[:, None]
     places = jnp.broadcast_to(masking.key_places, (rows, keys))
     key = jnp.concatenate([masking.key, own.keys], axis=-3)

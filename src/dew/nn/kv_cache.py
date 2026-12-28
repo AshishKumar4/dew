@@ -1922,6 +1922,11 @@ class Append:
         self.store.write(key, value, self.positions)
         return self.store.read(cut=cut)
 
+    def published(self, kv_store: dict, name: str, entry: tuple) -> None:
+        """Publish the call's read of the cache `entry` (keys, values, slots, places, history) under `name`
+        to the layers sharing its keys (`kv_store_key`)."""
+        kv_store[name] = entry
+
     def query(self, query: jax.Array) -> jax.Array:
         """Return `query` `[..., head_dim]` in the basis that the stored keys are in."""
         rotation = self.store.rotation

@@ -999,7 +999,8 @@ class CausalSelfAttention(nn.Module):
                  {'k_conv': self.k_conv.cache_spec(rows), 'v_conv': self.v_conv.cache_spec(rows)})
         if not self.ctx.causal or self.ctx.kv_shared:
             return convs
-        window = self.ctx.pass_kv_window if later else None
+        # A layer whose keys others share keeps its own whole, which they read as its last pass left them.
+        window = self.ctx.pass_kv_window if later and self.ctx.kv_store_key is None else None
         held = (pass_keys.ring(self, rows, window) if window is not None
                 else {**self._kv_spec(rows).leaves(), **cursor(rows)})
         return {**held, **convs}
@@ -1080,7 +1081,7 @@ class CausalSelfAttention(nn.Module):
             if kv_store is None or self.ctx.kv_store_key not in kv_store:
                 raise ValueError(f"layer shares K/V under {self.ctx.kv_store_key!r} but no provider "
                                  "stashed them; the model has to pass one kv_store dict down its layer stack")
-            key, value, positions, *held = kv_store[self.ctx.kv_store_key]
+            key, value, positions, *held = kv_store[pass_keys.shared_name(self, kv_store)]
             missing = sorted(set(self._group_fields()) - set(held[1])) if decode else []
             if missing:
                 raise ValueError(f"layer shares K/V under {self.ctx.kv_store_key!r} and reads {missing}, "
@@ -1566,7 +1567,7 @@ class CausalSelfAttention(nn.Module):
                                                           cached_validity(self, key.shape[-3]))
         key_places = append.places(places) if self._reads_places else jnp.arange(key.shape[-3])
         if kv_store is not None and self.ctx.kv_store_key is not None:
-            kv_store[self.ctx.kv_store_key] = (key, value, positions, key_places, history)
+            append.published(kv_store, self.ctx.kv_store_key, (key, value, positions, key_places, history))
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
 
     def _pass_kept[Chosen](self, kv_store: dict | None, choose: Callable[[], Chosen]) -> Chosen:
