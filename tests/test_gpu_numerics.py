@@ -27,6 +27,7 @@ import functools
 import jax.numpy as jnp
 import kernel_matrix
 import pytest
+import sinkhorn_matrix
 import test_audio as audio
 import test_chunked_cross_entropy as chunked_cross_entropy
 import test_float64_terms as float64_terms_tests
@@ -163,8 +164,11 @@ def test_the_norm_swiglu_matrix_holds_on_this_gpu(part):
 
 @kernel_matrix.on_its_gpus("sinkhorn")
 def test_the_sinkhorn_matrix_holds_on_this_gpu():
-    """The Sinkhorn-normalized softmax's check-1 matrix (`sinkhorn_matrix`), every cell on its own GPU."""
-    run_cells(kernel_matrix.cells_on("sinkhorn", "gpu"))
+    """The Sinkhorn-normalized softmax's check-1 matrix (`sinkhorn_matrix`), every cell on its own GPU, and a
+    mixing past eight streams on its selector's own pick (`sinkhorn_matrix.WIDE`)."""
+    run_cells([*kernel_matrix.cells_on("sinkhorn", "gpu"),
+               Cell("a wide mixing's own pick is Rime's launch, on par",
+                    sinkhorn_matrix.a_wide_mixings_own_pick_is_on_par, sinkhorn_matrix.WIDE[0])])
 
 
 @kernel_matrix.on_its_gpus("memory_blend")
