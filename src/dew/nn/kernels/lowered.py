@@ -15,8 +15,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import jax
+from jax._src.core import ShapedArray
+from jax._src.named_sharding import UnspecifiedValue
 from jax.extend.mlir import ir
-from jax.extend.mlir.dialects import stablehlo
+from jax.extend.mlir.dialects import sdy, stablehlo
+from jax.extend.mlir.passmanager import PassManager
+from jax.sharding import NamedSharding, PartitionSpec, Sharding
 
 from dew.nn.kernels import compiling, kernel_names
 from dew.telemetry.instrumentation import (
@@ -330,6 +334,51 @@ def typed(values) -> tuple[Typed, ...]:
     element type (MLIR's spelling, `bf16`): every reader of a lowered call's arrays reads them here."""
     ranked = [kind for kind in (value.type for value in values) if isinstance(kind, ir.RankedTensorType)]
     return tuple((tuple(kind.shape), str(kind.element_type)) for kind in ranked)
+
+
+def laid_results(lowered: jax.stages.Lowered) -> tuple[Sharding | UnspecifiedValue, ...] | None:
+    """Where the results of `lowered`, a program over a mesh, lie, in the order its function returns them
+    (a cell it writes back is none of them): each array where its jit states, else where Shardy's propagation
+    lays it over the program's StableHLO, the pass XLA's own compile lays it by, run here alone, so a target
+    this host is not needs no compiler of its own; a token, which lies nowhere, as it is. None where its jit
+    states every array, or no mesh places the program."""
+    args = lowered._lowering.compile_args
+    stated, avals, written = args["out_shardings"], args["global_out_avals"], args.get("mut")
+    mesh = next((placed.mesh for placed in (*args["in_shardings"], *stated)
+                 if isinstance(placed, NamedSharding)), None)
+    unsaid = [isinstance(placed, UnspecifiedValue) and isinstance(aval, ShapedArray)
+              for placed, aval in zip(stated, avals, strict=True)]
+    if mesh is None or not any(unsaid):
+        return None
+    module = lowered.compiler_ir(dialect="stablehlo")
+    assert module is not None, "a lowered program always has its StableHLO module"
+    with module.context, ir.Location.unknown():
+        propagated = module.operation.clone()
+        PassManager.parse("builtin.module(sdy-propagation-pipeline)").run(propagated)
+        main = next(op.operation for op in propagated.regions[0].blocks[0].operations
+                    if op.operation.name == "func.func"
+                    and ir.StringAttr(op.attributes["sym_name"]).value == "main")
+        found = [_split(ir.DictAttr(marks)) for marks in ir.ArrayAttr(main.attributes["res_attrs"])]
+
+    def laid(aval: ShapedArray, split: tuple) -> NamedSharding:
+        # A key's data has axes past the key's own.
+        return NamedSharding(mesh, PartitionSpec(*split[:aval.ndim]), memory_kind=(
+            "pinned_host" if aval.memory_space is jax.memory.Space.Host else None))
+
+    # A program's ordering tokens come before its results.
+    return tuple(laid(aval, split) if open_ else placed for at, (placed, aval, open_, split) in enumerate(
+        zip(stated, avals, unsaid, found[len(found) - len(stated):], strict=True))
+        if written is None or written.out_mut[at] is None)
+
+
+def _split(marks: ir.DictAttr) -> tuple[tuple[str, ...], ...]:
+    """The mesh axes that split each dimension of an array a program returns, by its `marks` (`sdy.sharding`),
+    none where Shardy marked none: each axis whole, as its pipeline gathers a split by part of one where a
+    program returns it, which no `PartitionSpec` names, and XLA's compile with it."""
+    if "sdy.sharding" not in marks:
+        return ()
+    return tuple(tuple(sdy.AxisRefAttr(axis).name for axis in sdy.DimensionShardingAttr(dimension).axes)
+                 for dimension in sdy.TensorShardingAttr(marks["sdy.sharding"]).dimension_shardings)
 
 
 def custom_calls(lowered: jax.stages.Lowered) -> list[CustomCall]:

@@ -638,7 +638,17 @@ def traced_as(traced: jax.stages.Traced, closed: jcore.Jaxpr) -> jax.stages.Trac
     """jit's own trace `traced` of a program over another program `closed` of the same arguments and results
     (the trace with the work none of its outputs reads dropped, a jaxpr of its own): what it lowers, compiles
     and runs is `closed`, never traced again."""
-    return jax.stages.Traced(traced._meta_tys_flat, {**traced._params, "jaxpr": closed}, traced._in_tree,
+    return _retraced(traced, jaxpr=closed)
+
+
+def returning(traced: jax.stages.Traced, placements: Sequence) -> jax.stages.Traced:
+    """jit's own trace `traced` of a program whose results lie at `placements`, in their order, as if its jit
+    had stated them (`out_shardings`; JAX's `UnspecifiedValue` where it states none)."""
+    return _retraced(traced, out_shardings=tuple(placements))
+
+
+def _retraced(traced: jax.stages.Traced, **changed) -> jax.stages.Traced:
+    return jax.stages.Traced(traced._meta_tys_flat, {**traced._params, **changed}, traced._in_tree,
                              traced.out_tree, traced._consts, traced._fun_sourceinfo)
 
 
