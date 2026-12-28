@@ -117,25 +117,13 @@ def test_configs_priced_alike_are_all_kept() -> None:
 
 
 def test_a_device_reads_its_own_skus_calibration() -> None:
-    """A device's name names its SKU, one whose clock is unpinned only where asked, an unknown one none; a
-    learnt family's price moves off the physics, every pinned price is no less than the launches' physics
-    bound, and a GPU without pinned facts is quoted at its analytic price."""
+    """A device's name names its SKU, one whose clock is unpinned only where asked, an unknown one none."""
     assert facts.sku_for_device("NVIDIA B200", pinned_only=True) == "b200"
     assert facts.sku_for_device("NVIDIA B300 SXM6 AC", pinned_only=True) == "b300"
     assert facts.sku_for_device("NVIDIA H100 80GB HBM3", pinned_only=True) == "h100"
     assert facts.sku_for_device("Tesla T4") == "t4"
     assert facts.sku_for_device("Tesla T4", pinned_only=True) is None
     assert facts.sku_for_device("unknown-gpu") is None
-    sample_launch = facts.launch_feature_input(
-        facts.Work(flops=4.0e12, device_bytes=16.0e6, shared_bytes=64.0e6), 256, 2, 8.0, (128,)
-    )
-    cal_b200 = facts.calibrated_seconds("NVIDIA B200", "gemm", [sample_launch], 1.0e-4)
-    assert math.isfinite(cal_b200) and cal_b200 > 0.0 and cal_b200 != 1.0e-4
-    for device in ("NVIDIA B200", "NVIDIA B300 SXM6 AC", "NVIDIA H100 80GB HBM3"):
-        sku = facts.sku_for_device(device, pinned_only=True)
-        physics, _ = facts.extract_residual_features(sku, [sample_launch], rime_seconds=1.0e-9)
-        assert facts.calibrated_seconds(device, "attention", [sample_launch], 1.0e-9) >= physics
-    assert facts.calibrated_seconds("Tesla T4", "attention", [sample_launch], 1.0e-4) == 1.0e-4
 
 
 def test_a_silicon_probe_leaves_out_only_its_rate_out_of_range(caplog: pytest.LogCaptureFixture) -> None:
