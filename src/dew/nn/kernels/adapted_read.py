@@ -299,23 +299,17 @@ def _shift_epilogue_tile(
     vals: list[jax.Array], d_out_w: jax.Array, shares_c: jax.Array, starts_row: jax.Array, *,
     w_c: jax.Array, bias_w: jax.Array | None, beta_group: jax.Array | None,
     w_part: jax.Array | None, grouped: bool, cfg: _ShiftTileConfig,
-) -> tuple[jax.Array, list[jax.Array], list[jax.Array], list[jax.Array | None], jax.Array | None]:
-    """Per-tile epilogue cotangents `(d_shares_c, st_parts, b_parts, betas, w_part)`: each source's share's
-    one row reduction (`starts + bias` weighing its product with the output's cotangent), its start's sum
-    (`st_parts`) where the starts take a cotangent (`need_starts`) alone, and each source's bias at the
-    tile's rows (`betas`: its group's `[1, D]` row where the rows share their weights, each row's mix of the
-    bias's table where they do not, None without a bias), formed once here, which the sources' cotangents
-    read where they weigh the output's (`_shift_tile_pullback`)."""
+) -> tuple[jax.Array, list[jax.Array], list[jax.Array], jax.Array | None]:
+    """Per-tile epilogue cotangents `(d_shares_c, st_parts, b_parts, w_part)`: each source's share's one row
+    reduction (`starts + bias` weighing its product with the output's cotangent, its bias at the tile's rows
+    `_bias_rows`), and its start's sum (`st_parts`) where the starts take a cotangent (`need_starts`)
+    alone."""
     d_shares_list: list[jax.Array] = []
     st_parts: list[jax.Array] = []
     b_parts: list[jax.Array] = []
-    betas: list[jax.Array | None] = []
     for pos, v_c in enumerate(vals):
         ov = d_out_w * v_c
-        beta_s = None if bias_w is None else (
-            beta_group[pos][None, :] if grouped else
-            jnp.einsum("tr,rd->td", w_c, bias_w[:, pos, :], preferred_element_type=cfg.wide))
-        betas.append(beta_s)
+        beta_s = _bias_rows(w_c, bias_w, beta_group, pos)
         if beta_s is not None:
             if grouped:
                 if cfg.need_bias or cfg.weighed:
@@ -335,7 +329,23 @@ def _shift_epilogue_tile(
             d_shares_list.append(dot_ov)
             if cfg.need_starts:
                 st_parts.append(-jnp.sum(dot_ov))
-    return jnp.stack(d_shares_list, axis=-1), st_parts, b_parts, betas, w_part
+    return jnp.stack(d_shares_list, axis=-1), st_parts, b_parts, w_part
+
+
+def _bias_rows(w_c: jax.Array, bias_w: jax.Array | None, beta_group: jax.Array | None, pos: int
+               ) -> jax.Array | None:
+    """Source `pos`'s bias at a tile's rows: its group's `[1, D]` row where the rows share their weights
+    (`beta_group`), else each row's mix of the bias's table by its weights `w_c` (`[rows, knots]`), a sum of
+    the table's few rows elementwise, which each use's fusion forms where it reads it: no product
+    (`tr,rd->td`, a `[rows, D]` output of depth `knots`) and no `[rows, D]` panel held between the epilogue
+    and the sources' cotangents; None without a bias."""
+    if bias_w is None:
+        return None
+    if beta_group is not None:
+        return beta_group[pos][None, :]
+    table = bias_w[:, pos, :]
+    return functools.reduce(jnp.add, (w_c[:, knot:knot + 1] * table[knot][None, :]
+                                      for knot in range(table.shape[0])))
 
 
 def _shift_tile_pullback(
@@ -375,7 +385,7 @@ def _shift_tile_pullback(
         a_part = d_stream_c = None
         w_part = jnp.zeros_like(w_c) if cfg.weighed else None
 
-    d_shares_c, st_parts, b_parts, betas, w_part = _shift_epilogue_tile(
+    d_shares_c, st_parts, b_parts, w_part = _shift_epilogue_tile(
         vals, d_out_w, shares_c, starts_row, w_c=w_c, bias_w=bias_w, beta_group=beta_group,
         w_part=w_part, grouped=grouped, cfg=cfg)
     d_scores_c = mixed_sources._scores_cotangent(
@@ -403,7 +413,7 @@ def _shift_tile_pullback(
 
     out_sources = []
     for pos, (src, v_c) in enumerate(zip(sources, vals, strict=True)):
-        beta_s, share = betas[pos], shares_c[:, pos:pos + 1]
+        beta_s, share = _bias_rows(w_c, bias_w, beta_group, pos), shares_c[:, pos:pos + 1]
         dv = (share - starts_row[0, pos] if beta_s is None
               else share * (starts_row[0, pos] + beta_s) - starts_row[0, pos]) * d_out_w
         if d_stream_c is not None:
