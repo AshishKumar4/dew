@@ -73,6 +73,46 @@ def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it
     assert run(changed) == (3 * scale, {})
 
 
+@pytest.mark.parametrize("binding", ["caller", "nested", "whole"])
+def test_a_marked_span_reading_a_banks_dispatch_holds_across_tables_that_dispatch_it_alike(binding, traces):
+    """A span reading an expert bank's dispatch depends on that bank's entry alone: held across tables that
+    dispatch it alike, traced again where its entry changes. A block within binding its own dispatches
+    answers its reads itself, never as its caller's; a span reading the table whole depends on it whole."""
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    bank, other = ("params", "layers_0", "moe", "wi"), ("params", "layers_1", "moe", "wi")
+
+    def scaled(x):
+        jax.monitoring.record_event("/test/span", body="scaled")
+        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+        if binding == "whole":
+            return x * (2.0 if sharding.current_dispatches().get(bank) == "exchange" else 3.0)
+        result = x * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
+        if binding == "caller":
+            return result
+        with sharding.boxed(sharding.current_boxes(), {bank: "exchange"}):
+            inner = sharding.declared_dispatch(keys)
+        return result * (5.0 if inner == "exchange" else 7.0)
+
+    span = derivatives.marked(Algebra(), scaled)
+    x = jnp.ones((4, 8), jnp.float32)
+
+    def run(dispatches):
+        with sharding.boxed({}, dispatches):
+            made = jax.jit(lambda value: span(value))(x)
+        return float(made[0, 0]), traces()
+
+    first, changed = {bank: "exchange"}, {bank: "global"}
+    scale = 5 if binding == "nested" else 1
+    assert run(first) == (2 * scale, {"scaled": 1})
+    if binding == "caller":
+        assert run({**first, other: "global"}) == (2.0, {})
+    assert run(changed) == (3 * scale, {"scaled": 1})
+    assert run(first) == (2 * scale, {})
+    assert run(changed) == (3 * scale, {})
+
+
 def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):
     """A mesh operation binds only its constants. Fresh inputs and their gradients use the held span."""
     from dew.mesh import over_arrays

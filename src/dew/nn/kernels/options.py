@@ -1972,7 +1972,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
                        key=lambda pair: (pair[0].name, id(pair[0])))
     # The run's boxed axes whole, where no fact holds them: a trace held with its facts reads each entry it
     # asks through one (`sharding.boxed_at`), checked where it is taken.
-    boxes = () if facts_apart else tuple(sorted(sharding.current_boxes().items(), key=repr))
+    boxes = () if facts_apart else sharding.boxes_stated()
     entry = (sharding.trace_context(), boxes, sharding.stage_sites())
     return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
             tuple(map(stated, nn.get_logical_axis_rules())),
