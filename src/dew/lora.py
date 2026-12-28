@@ -72,6 +72,7 @@ from dew.batch import (
 from dew.distributed.host import frozen_as_stored
 from dew.interop.safetensors_io import read_file, write_file
 from dew.interop.streaming import WeightLayout
+from dew.nn import inspection
 from dew.nn.backbones.layer_names import (
     DEPTHS,
     LAYERS,
@@ -917,15 +918,15 @@ _RUN_ALIKE = {"scanned_like": LAYERS, "depth_like": DEPTHS}
 modules it asks of (`CausalTransformer`)."""
 
 
-def _targets_under(targets: Mapping[Path, Target], path: Path) -> bool:
-    """Whether a target lies at or under the module `path`, a scanned run standing for each layer it
-    runs (`_target_at`)."""
+def _targets_under(targets: Mapping[Path, object], path: Path) -> bool:
+    """Whether a target lies at or under the module `path`, as named or a scanned run standing for each
+    layer it runs (`_target_at`)."""
     paths = [path]
     for depth, name in enumerate(path):
         layers = group_layers(name)
         if layers is not None and len(layers) > 1:
-            paths = [(*held[:depth], f"layers_{index}", *held[depth + 1:])
-                     for held in paths for index in layers]
+            paths += [(*held[:depth], f"layers_{index}", *held[depth + 1:])
+                      for held in paths for index in layers]
     return any(target[:len(held)] == held for target in targets for held in paths)
 
 
@@ -1089,6 +1090,12 @@ class _Branch:
     def _variants(self) -> int:
         """The groups an expert its banks' dispatch counts: over a set, its adapters and the base alone."""
         return len(self.bound.names) + 1 if self.bound.names else 1
+
+    def reaches(self, module: nn.Module) -> bool:
+        """Whether the branch may intercept `module`'s own call (`inspection.reaching`): one it adapts or
+        trains experts of whole, or holding either; never an untargeted one (a sparse attention's indexer)."""
+        return any(_targets_under(targets, self.root + path)
+                   for path in stored_paths(module.path) for targets in (self.targets, self._sliced))
 
     def __call__(self, next_fun, args, kwargs, context):
         module = context.module
@@ -1609,11 +1616,13 @@ def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
             # planned before the branch intercepts the model.
             read = view(self, thaw(variables))
             rowed = branch if adapters is None else dataclasses.replace(branch, rows=adapters)
-            with INTERCEPTED(new_value=True), nn.intercept_methods(rowed), adapter_dropping(bound.dropout):
+            with (INTERCEPTED(new_value=True), inspection.reaching(rowed, rowed.reaches),
+                  adapter_dropping(bound.dropout)):
                 return super().apply(read, *args, **kwargs)
 
         def init_with_output(self, *args, **kwargs):
-            with INTERCEPTED(new_value=True), nn.intercept_methods(branch), adapter_dropping(bound.dropout):
+            with (INTERCEPTED(new_value=True), inspection.reaching(branch, branch.reaches),
+                  adapter_dropping(bound.dropout)):
                 output, variables = super().init_with_output(*args, **kwargs)
             return output, _fp8_packed(model, dict(freeze(variables, bound.trains)))
 
