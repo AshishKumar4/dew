@@ -258,9 +258,9 @@ def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace():
 
 def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_its_own():
     """Two Dense layers Qwix quantizes directly under providers of different rules for one op (int8, fp8), in
-    one `dew.jit` step: each reads its own provider's rule (`dew.nn.precision.qwix_rule`, its scope the rules
-    answered there, `held_rules`), so the step computes as the two layers apart, is taken again at its next
-    call with no trace, and, its second layer's rule another, is traced again and computes as the new
+    one `dew.jit` step: each reads its own provider's rule (`dew.nn.precision.qwix_rule`, its scope each
+    provider entered its own, `_scope`), so the step computes as the two layers apart, is taken again at its
+    next call with no trace, and, its second layer's rule another, is traced again and computes as the new
     layers apart."""
     qwix = pytest.importorskip("qwix")
     import dew
@@ -1005,3 +1005,63 @@ def assert_step_moves_by_the_hosts_gradient():
 
     assert_as_exact(moved, gradient(jnp.float32), draw, "an int8 training step's gradient", seeds=HOST_SEEDS,
                     truth_fn=gradient(jnp.float64))
+
+
+def test_a_declared_reverse_reads_its_calls_rules_until_a_provider_enters_within_it():
+    """A declared derivative called within an int8 provider's module holds its call's rules for its reverse
+    (`dew.nn.precision.held_rules`): taken past that provider, the reverse reads int8, and a model a provider
+    excluding it quantizes, entered within the reverse, reads none, its provider's own answer, though the
+    answers where the reverse began and within the entry alike are none; taken within another provider's
+    module, a module of that provider's entry the reverse calls, which its rules match apart (fp8), reads
+    int8 still: within one entry the call's rules answer at every module."""
+    qwix = pytest.importorskip("qwix")
+    from flax import linen as nn
+
+    from dew.nn import derivative_kinds, derivatives, precision
+
+    seen = []
+
+    class Reading(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            rule = precision.qwix_rule()
+            seen.append((self.name, None if rule is None else rule.weight_qtype))
+            return x
+
+    entered = qwix.quantize_model(Reading(), qwix.QtProvider([qwix.QtRule(module_path="^none$",
+                                                                          weight_qtype=jnp.int8)]))
+    within = []
+
+    def backward(saved, cotangent):
+        del saved
+        rule = precision.qwix_rule()
+        seen.append(("reverse", None if rule is None else rule.weight_qtype))
+        if within:
+            Reading(name="leaf")(cotangent)
+        else:
+            entered.apply({}, cotangent)
+        return (cotangent,)
+
+    copied = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x, lambda x: (x, None),
+                                             backward)
+    pulled = []
+
+    class Calling(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            pulled.append(jax.vjp(copied, x)[1])
+            return x
+
+    class Taking(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            return pulled[-1](x)[0]
+
+    int8 = qwix.QtProvider([qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)])
+    fp8 = qwix.QtProvider([qwix.QtRule(module_path="leaf", weight_qtype=jnp.float8_e4m3fn)])
+    x = jnp.ones((2, 4), jnp.float32)
+    qwix.quantize_model(Calling(), int8).apply({}, x)
+    pulled[-1](x)
+    within.append(True)
+    qwix.quantize_model(Taking(), fp8).apply({}, x)
+    assert seen == [("reverse", jnp.int8), (None, None), ("reverse", jnp.int8), ("leaf", jnp.int8)]
