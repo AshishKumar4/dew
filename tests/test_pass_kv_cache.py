@@ -81,7 +81,8 @@ def _verified(model, block: int, kept: int):
         with kv_cache.staged():
             logits, held = model.apply({**variables, "cache": cache}, ids, decode=True,
                                        mutable=["cache", STAGED])
-        return logits, held["cache"], held[STAGED]
+        # A staged call writing no state but at its tokens' places keeps no collection of steps.
+        return logits, held["cache"], held.get(STAGED, {})
 
     def run(variables, ids):
         logits, cache = step(variables, made(variables, ids.shape[0]), ids[:, :PROMPT])
