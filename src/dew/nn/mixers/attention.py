@@ -1290,8 +1290,7 @@ class CausalSelfAttention(nn.Module):
             # The reference views the doubled output as [.., heads, 2*head_dim]
             # and chunks it: query, then gate (modeling_qwen3_5.py:670-673).
             query, gate = jnp.split(
-                projected.reshape(B, S, self.ctx.num_heads, 2 * self.ctx.head_dim),
-                2, axis=-1)
+                projected.reshape(B, S, self.ctx.num_heads, 2 * self.ctx.head_dim), 2, axis=-1)
         else:
             query = projected.reshape(B, S, self.ctx.num_heads, self.ctx.head_dim)
         if self.ctx.output_gate and self.gate_projection != 'query':
@@ -1966,7 +1965,8 @@ class CausalSelfAttention(nn.Module):
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
         output_hook = self._gated_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
-         key_places, groups, valid, runs, query_places, query_slots, reads, kept, listed, sources) = masking
+         key_places, groups, valid, runs, query_places, query_slots, _, reads, kept, listed,
+         sources) = masking
         if kept is not None:
             return self._kept_read(append.store, query, kept, reads, sinks, gate)
         if listed:

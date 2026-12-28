@@ -127,13 +127,13 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
     rows, queries, first = key.shape[0], key.shape[-3], shared.keys.shape[-3]
     index = jnp.arange(queries, dtype=jnp.int32)
     held = None if real is None else jnp.broadcast_to(real, (rows, queries))
+    begins = jnp.zeros((rows, queries), jnp.int32)
     if documents is not None:
         # A document id of 0 is a padding slot's (`counted_places`).
         documented = jnp.asarray(documents) != 0
         held = documented if held is None else documented & held
+        begins = document_begins(documents, held)
     counts = None if held is None else counted(held)
-    begins = (jnp.zeros((rows, queries), jnp.int32) if documents is None
-              else document_begins(documents, held))
     low = (begins if window is None else jnp.maximum(
         begins, _back(counts, window_sides(causal=True, sliding_window=window)[0], index)))
     near, end = jnp.maximum(low, _back(counts, width, index)), jnp.broadcast_to(index + 1, (rows, queries))
