@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from kernel_matrix import traced_routes
 from model_support import allocated_cache, called_outputs, decode_steps, model_draw
 from reference_error import FEWEST_SEEDS, assert_as_exact, dew_path
 from test_cache_opening import assert_opens_as_it_decodes
@@ -15,6 +16,7 @@ from dew._rime import composites
 from dew.nn import attention_rime, kv_cache, kv_rings
 from dew.nn.attention_masks import spans as key_spans
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.kernels import generation
 from dew.nn.kv_cache import STAGED, KVCache
 from dew.nn.mixers import AttentionMixer
 from dew.nn.mixers.parallel import ParallelBranch, ParallelMixer
@@ -256,3 +258,21 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning():
 
     assert_as_exact(jax.jit(rime), dew_path(jax.jit(meaning)), draw, "Rime's decode from a carried state",
                     seeds=FEWEST_SEEDS)
+
+
+def test_a_later_passs_step_on_a_gpu_reads_its_first_passs_store_where_it_lies():
+    """A looped decoder's one-token step traced for an H100: each later pass's attention reads its first
+    pass's store through Rime's decode, where the store lies, from the state of its own keys of its window
+    (`pass_keys.carried`), the two sources never laid one after the other; a first pass's step over its
+    dense store asks no paged decode."""
+    looped = tiny(dtype="bfloat16", emb_features=128, num_heads=4, num_kv_heads=2, head_dim=64,
+                  mlp_features=128, max_seq_len=64, loop=Loop(3, step_norm=False, pass_kv_window=2))
+    variables, ids = model_draw(looped, (ROWS, PROMPT), VOCAB)(0)
+    cache = jax.eval_shape(lambda variables: allocated_cache(looped, variables, ROWS), variables)
+
+    def step(variables, cache, ids):
+        return looped.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+    routes = traced_routes("sm90", step, variables, cache, ids[:, :1])
+    paged = [route.kernel for route in routes if route.choice is generation.Choice.PAGED_DECODE]
+    assert paged and set(paged) == {"rime"}, routes
