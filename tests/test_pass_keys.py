@@ -74,18 +74,22 @@ def _passes(layer: CausalSelfAttention, *, pairwise: bool, attention: str | None
     return run
 
 
-def _joined(layer: CausalSelfAttention, shift: int = 0, position_bias: jax.Array | None = None):
+def _joined(layer: CausalSelfAttention, shift: int = 0, position_bias: jax.Array | None = None,
+            documents: bool = False):
     """The dense two-source oracle: one call over both passes' tokens laid one after the other, each half at
     its own tokens' places (the second's rotated `shift` places on), whose second half's queries read the
     first half's keys of their causal prefix and the second half's of the last `pass_kv_window + 1` tokens
     within their document (a pairwise mask), each half's keys taking the caller's `position_bias` over its
-    tokens where given; its second half's output."""
+    tokens where given, and, where `documents`, each half its rows' documents, so each counts its tokens'
+    places from its own documents' starts (`counted_places`, what a relative bias reads); its second half's
+    output."""
     plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None))
     causal, near = _visible(None), _visible(layer.ctx.pass_kv_window)
     mask = np.concatenate([np.concatenate([causal, np.zeros_like(causal)], axis=-1),
                            np.concatenate([causal, near], axis=-1)], axis=1)
     places = _places(SEGMENTS)
-    laid = coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1)))
+    laid = coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1)),
+                       segments=jnp.asarray(np.concatenate([SEGMENTS] * 2, 1)) if documents else None)
     metadata = AttentionMetadata(coordinates=laid, pairwise_mask=jnp.asarray(mask),
                                  rotary_positions=jnp.asarray(np.concatenate([places, places + shift], 1)),
                                  position_bias=None if position_bias is None else jnp.tile(position_bias,
@@ -135,7 +139,8 @@ def test_a_later_pass_takes_its_bias_over_both_sources_as_the_joined_call_does(t
     variables = layer.init(jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
     assert_as_exact(jax.jit(with_gradients(_passes(layer, pairwise=pairwise, attention=attention,
                                                    position_bias=bias))),
-                    jax.jit(with_gradients(_joined(layer, position_bias=bias))), _drawn(variables),
+                    jax.jit(with_gradients(_joined(layer, position_bias=bias, documents=True))),
+                    _drawn(variables),
                     f"a later pass's {term} over both sources", seeds=FEWEST_SEEDS)
 
 
