@@ -1,6 +1,6 @@
 """Measure the per-generation kernel choices, one measurement per process.
 
-Each mode prints one JSON line. `peak_bytes_in_use` is a process high-water
+Each mode prints one JSON line. A device's peak memory is a process high-water
 mark, so a row is one process.
 
 - `projection`: `dew.nn.moe.expert_projection` forward and forward plus
@@ -39,6 +39,7 @@ import optax
 from benchmark_cases import LM_DENSE, LM_MOE, Case, grouped_operands, routed
 from benchmark_models import build_trainer, compiled_step, timed_steps
 
+from dew._devices import device_peak
 from dew._records import integer, record
 from dew.nn.kernels import generation, grouped_matmul
 from dew.nn.kernels.options import program
@@ -56,8 +57,7 @@ def timed(function, arguments, repeats: int) -> dict[str, float]:
 
 
 def peak_bytes() -> int | None:
-    stats = jax.local_devices()[0].memory_stats() or {}
-    return stats.get("peak_bytes_in_use")
+    return device_peak(jax.local_devices()[0])
 
 
 ROUTINGS = 16

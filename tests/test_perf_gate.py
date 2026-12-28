@@ -153,6 +153,27 @@ def test_each_short_disk_loses_an_environment_and_one_with_room_none(tmp_path, m
         assert (roomy.exists(), short.exists()) == (True, False)
 
 
+def test_a_trees_peak_counts_where_its_own_tool_states_the_parts_of_it(gate, tmp_path):
+    """Each tree is measured by its own tools (`_run`). A base from before a peak was all its client held
+    wrote its arrays' high-water as the device's: its time is compared and its peak unmeasured, where 6 GiB
+    of arrays read beside a head's 9 GiB of arrays and workspace as half as much again."""
+    def stepped(name: str, **peaks: int | None) -> tuple:
+        tools = tmp_path / name / "tools"
+        tools.mkdir(parents=True)
+        row = {"ms_per_step": 3.0, "loss": 1.0, **peaks}
+        (tools / "benchmark_step.py").write_text(
+            f"import json, sys\nwith open(sys.argv[1], 'w') as out:\n    json.dump([{row!r}], out)\n")
+        out = tmp_path / f"{name}.json"
+        done = gate._run(tmp_path / name, Path(sys.executable), "benchmark_step.py", [str(out)], tools, 60.0)
+        assert done.returncode == 0, done.stderr
+        return gate._stepped(out)
+
+    arrays, workspace, both = 6 * gate.GIB, 5 * gate.GIB, 9 * gate.GIB
+    assert stepped("before", peak_device_bytes=arrays, peak_reserved_bytes=workspace) == (3.0, None, None)
+    assert stepped("after", peak_device_bytes=both, peak_in_use_bytes=arrays, peak_reserved_bytes=workspace) \
+        == (3.0, 9.0, None)
+
+
 def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path):
     tool = load("benchmark_attention")
     config = tool.BenchmarkConfig(implementations=("rime",), batch_size=1, heads=2, kv_groups=2,
@@ -161,7 +182,7 @@ def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path
     out = tmp_path / "attention.json"
     for arm in ("flash", "cudnn"):
         out.write_text(json.dumps([{"implementation": arm, "forward_backward_ms": 3,
-                                    "peak_device_bytes": gate.GIB}, row]))
+                                    "peak_device_bytes": gate.GIB, "peak_in_use_bytes": gate.GIB}, row]))
         train, flash, cudnn, _, flash_peak, cudnn_peak = gate._attended(out)
         assert train > 0 and train == row["forward_backward_ms"]
         absent = {"unavailable": arm}

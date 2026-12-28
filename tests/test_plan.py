@@ -565,7 +565,7 @@ def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkey
     ours = jax.devices()[0]
     monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
         "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": 10 << 30,
-        "peak_bytes_in_use": peak if device == ours else limit,
+        "peak_bytes_in_use": peak if device == ours else limit, "peak_bytes_reserved": 0,
         "largest_free_block_bytes": -1, "bytes_reserved": -1})
     spare = limit - used
     assert admitted(jax.devices()[:1], 0, beside, spare - beside) == 0
