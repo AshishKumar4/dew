@@ -434,8 +434,8 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
     from dew.nn.kernels.lowered import reached_operations, rime_launch
 
     rng = np.random.default_rng(20828)
-    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
-    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, 128)), jnp.bfloat16)
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.float32)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, 128)), jnp.float32)
     sizes = jnp.asarray(SIZES, jnp.int32)
     gains = jnp.asarray([1.25, -0.5, 2.0, 0.75, -1.5, 1.75][:len(SIZES)], jnp.float32)
 
@@ -471,14 +471,14 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
         )(x_s, dy_s, g_s)
     np.testing.assert_allclose(np.asarray(got_out), np.asarray(want_out), rtol=1e-5, atol=1e-5)
     for got_g, want_g in zip(got_grads, want_grads, strict=True):
-        np.testing.assert_allclose(np.asarray(got_g), np.asarray(want_g), rtol=2e-2, atol=2e-2)
+        np.testing.assert_allclose(np.asarray(got_g), np.asarray(want_g), rtol=1e-4, atol=1e-4)
 
     # Native `sm103` compile-only lowering preserves the group-indexed `rime.grouped_tgmm` hook per shard.
     gpu_devices = generation.compile_only_gpus("sm103", count=2)
     gpu_mesh = Mesh(np.asarray(gpu_devices), ("tensor",), axis_types=(AxisType.Explicit,))
     with jax.set_mesh(gpu_mesh), generation.assumed("sm103"):
-        x_g = jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=NamedSharding(gpu_mesh, PartitionSpec()))
-        dy_g = jax.ShapeDtypeStruct(dy.shape, dy.dtype, sharding=NamedSharding(gpu_mesh, PartitionSpec(None, "tensor")))
+        x_g = jax.ShapeDtypeStruct(x.shape, jnp.bfloat16, sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+        dy_g = jax.ShapeDtypeStruct(dy.shape, jnp.bfloat16, sharding=NamedSharding(gpu_mesh, PartitionSpec(None, "tensor")))
         g_g = jax.ShapeDtypeStruct(gains.shape, gains.dtype, sharding=NamedSharding(gpu_mesh, PartitionSpec()))
         native_low = jax.jit(
             lambda x_, dy_, g_: gemm.gemm_t(
