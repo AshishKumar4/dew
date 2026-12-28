@@ -139,12 +139,9 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
     rows, queries, first = key.shape[0], key.shape[-3], shared.keys.shape[-3]
     index = jnp.arange(queries, dtype=jnp.int32)
     held = None if real is None else jnp.broadcast_to(real, (rows, queries))
-    begins = jnp.zeros((rows, queries), jnp.int32)
-    if documents is not None:
-        # A document id of 0 is a padding slot's (`counted_places`).
-        documented = jnp.asarray(documents) != 0
-        held = documented if held is None else documented & held
-        begins = document_begins(documents, held)
+    # A call's documents state their padding in `real` (`real_tokens`), so it is never None beside them.
+    begins = (jnp.zeros((rows, queries), jnp.int32) if documents is None or held is None
+              else document_begins(documents, held))
     counts = None if held is None else counted(held)
     low = (begins if window is None else jnp.maximum(
         begins, _back(counts, window_sides(causal=True, sliding_window=window)[0], index)))
@@ -177,14 +174,17 @@ def windowed(seen: jax.Array, width: int, real: jax.Array | None) -> jax.Array:
 
 
 def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
-            mask_kernel: Callable[..., AttentionImpl]) -> _Masking:
+            mask_kernel: Callable[..., AttentionImpl], metadata: AttentionMetadata | None,
+            segment_ids) -> _Masking:
     """`masking` of a looped block's later pass (its first pass's keys `shared`; itself where None), its
     queries reading one softmax over both sources (`sources`, its own keys' window `width`); a call whose
     visibility a pairwise mask, groups or slots state reads that mask over both (`windowed`), on the kernel
-    a materialized mask takes (`mask_kernel`)."""
+    a materialized mask takes (`mask_kernel`). Both count the windows by the tokens' own validity, read once
+    of the call's coordinates `metadata` and its documents `segment_ids` (`real_tokens`)."""
     if shared is None:
         return masking
     width, runs, documents, groups = width or 0, masking.runs, masking.documents, masking.groups
+    real = real_tokens(metadata, segment_ids)
     if (masking.mask is not None or groups.block_groups is not None or groups.image_groups is not None
             or masking.query_places is not None or masking.query_slots is not None
             or isinstance(runs, KeyBits) or isinstance(documents, CrossDocuments)):
@@ -199,12 +199,12 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
         laid = joined(shared, masking.key, masking.value, masking.key_places)
         return masking._replace(
             key=laid.key, value=laid.value, key_places=laid.key_places, causal=False, window=None,
-            mask=windowed(seen, width, masking.real), documents=None, max_segments=None, valid=None,
+            mask=windowed(seen, width, real), documents=None, max_segments=None, valid=None,
             runs=None,
             groups=type(groups)(), query_places=None, query_slots=None,
             implementation=mask_kernel(masking.query, laid.key, decode=False))
     laid = sources(shared, masking.key, masking.value, masking.key_places, documents=documents,
-                   valid=masking.valid, real=masking.real, runs=runs, window=masking.window, width=width)
+                   valid=masking.valid, real=real, runs=runs, window=masking.window, width=width)
     implementation = (masking.implementation if chosen_attention() == 'auto'
                       else mask_kernel(masking.query, laid.key, decode=False))
     return masking._replace(**laid._asdict(), causal=False, window=None, implementation=implementation)

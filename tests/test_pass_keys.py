@@ -157,7 +157,7 @@ def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
     0 among them, the padding opening no document and widening no window (`pass_keys.counted`,
     `document_begins`, `windowed`). Where the middle slot is a real token whose key the call hides
     (`key_valid` [True, False, True]), its windows count it still, its last query reading its own pass's
-    last key alone (the tokens' validity, `_Masking.real`, never the keys'). Under a caller's mask the
+    last key alone (the tokens' validity, `pass_keys.real_tokens`, never the keys'). Under a caller's mask the
     windows count the tokens as the runs do: the padding its documents state where no validity is given
     (`pass_keys.real_tokens`), and three real tokens at a caller's key places [0, 4, 5] (its
     `key_positions`, in a layer of no window) by their tokens, never those places. It computes, as

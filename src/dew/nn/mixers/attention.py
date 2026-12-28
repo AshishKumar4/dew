@@ -421,7 +421,6 @@ class _Masking(NamedTuple):
     runs: jax.Array | KeyBits | None
     query_places: jax.Array | None
     query_slots: jax.Array | None = None
-    real: jax.Array | None = None
     reads: jax.Array | None = None
     """A cached call's count `[B, S]` of the slots `kept` each query reads alone (`_kept_alone`), in place of
     `key` and `value`."""
@@ -1131,9 +1130,9 @@ class CausalSelfAttention(nn.Module):
             return project(self._referenced(attention, reference), gate, B, S, own_value, progress)
         if refused := self._unhonoured(attention_metadata, "general"):
             raise ValueError(f"{self.name}: only a serving step's decode reads {', '.join(refused)}")
-        masking = pass_keys.sourced(self._masking(
-            query, key, value, positions, counted, held, rotary_positions, append, prefix, kv_store,
-            segment_ids, attention_metadata, decode), shared, self.ctx.pass_kv_window, self._mask_kernel)
+        masking = pass_keys.sourced(self._masking(query, key, value, positions, counted, held,
+            rotary_positions, append, prefix, kv_store, segment_ids, attention_metadata, decode),
+            shared, self.ctx.pass_kv_window, self._mask_kernel, attention_metadata, segment_ids)
         if self.qsa is not None:
             # A decode step reads its kept keys alone where its attention reads nothing beside them: no bias
             # over the cache's keys, sown logits, reference or dropout (a query's own sinks it takes).
@@ -1499,7 +1498,7 @@ class CausalSelfAttention(nn.Module):
         cached = isinstance(documents, CrossDocuments)
         if (cached or groups != _Groups()) and chosen_attention() != 'auto':
             implementation = masked()
-        valid, real = prefix_valid, pass_keys.real_tokens(attention_metadata, segment_ids)
+        valid = prefix_valid
         if (prefix is None and not cached and attention_metadata is not None
                 and (decode or (attention_metadata.valid is not None
                                 and not self._causal_implies_right_padding(attention_metadata, causal)))):
@@ -1542,7 +1541,7 @@ class CausalSelfAttention(nn.Module):
                             attention_metadata, B, S).max_segments) if isinstance(documents, CrossDocuments)
                         else coordinates_of(attention_metadata, B, S).max_segments)
         return _Masking(query, key, value, causal, window, mask, documents, max_segments, implementation,
-                        cursor, starts, key_places, groups, valid, runs, query_places, query_slots, real)
+                        cursor, starts, key_places, groups, valid, runs, query_places, query_slots)
 
     def _appended(self, query, key, value, positions, places, append, kv_store, segment_ids,
                   attention_metadata: AttentionMetadata | None, visibility: tuple):
@@ -1965,8 +1964,7 @@ class CausalSelfAttention(nn.Module):
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
         output_hook = self._gated_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
-         key_places, groups, valid, runs, query_places, query_slots, _, reads, kept, listed,
-         sources) = masking
+         key_places, groups, valid, runs, query_places, query_slots, reads, kept, listed, sources) = masking
         if kept is not None:
             return self._kept_read(append.store, query, kept, reads, sinks, gate)
         if listed:
