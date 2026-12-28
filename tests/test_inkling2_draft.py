@@ -148,26 +148,28 @@ def test_a_head_that_rounds_its_input_scores_each_correction_alone():
     assert not np.array_equal(given, scored(linear=True))
 
 
-def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it(source):
+def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it(source, monkeypatch):
     """The tables a model derives of its weights for a server (`served_tables`: a linear head's scores of the
     Markov readout, `[vocab, r]` in the dtype its drafted states take, read abstractly) are what a draft
     reads where held (`MARKOV_FOLDED`), reading no readout matrix of its own: its logits are those of the
     draft that scores them itself, and tables of other weights draft otherwise, so a reload derives them
     again (a server's start and reload, below)."""
-    from flax import linen as nn
+    from dew.nn.block_draft import BlockDrafter
 
     derive = jax.jit(source.model.served_tables())
     inputs, other = draw(0), moved(source.variables, jax.random.key(2), 0.1)
-    read = []
+    read, matrix = [], BlockDrafter.markov_matrix
 
-    def watched(call, args, kwargs, context):
-        if context.method_name == 'markov_matrix':
-            read.append(context.module)
-        return call(*args, **kwargs)
+    def counted(drafter):
+        read.append(drafter)
+        return matrix(drafter)
 
     def logits(variables, derived_of):
         tables = derive(derived_of)
-        with nn.intercept_methods(watched):
+        # Each read of the readout matrix while the draft runs over the held tables, counted (no interceptor,
+        # which a linear head reads as a watched call).
+        with monkeypatch.context() as patched:
+            patched.setattr(BlockDrafter, 'markov_matrix', counted)
             return np.asarray(drafted(source.model, {**variables, **tables}, inputs)['logits'])
 
     for variables in (source.variables, other):
