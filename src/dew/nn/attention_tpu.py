@@ -162,7 +162,9 @@ def tpu_visibility(mask, key_valid, key_runs, *, filled, abstract=False):
 def _headed(shape: tuple[int, ...]) -> tuple[int, ...]:
     """A key validity's shape as `[B, H, K]`: a shared `[K]` every row's and head's, a row's `[B, K]` every
     head's, each query head's own `[B, H, K]` as it is."""
-    return {1: (1, 1, *shape), 2: (shape[0], 1, shape[1])}.get(len(shape), shape)
+    if len(shape) == 1:
+        return (1, 1, *shape)
+    return (shape[0], 1, shape[1]) if len(shape) == 2 else shape
 
 
 def _query_gate(mask) -> bool:
