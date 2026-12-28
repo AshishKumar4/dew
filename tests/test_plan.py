@@ -59,9 +59,9 @@ BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1)
 
 def test_a_plan_no_rung_compiled_for_says_what_its_last_compile_refused(monkeypatch):
     """A plan whose every rung its compile refused for the devices' memory, so none read any headroom (row
-    20732: a PJRT plugin's compile refused all of a 4B step's rungs for memory), is refused with each rung's
-    probe holding its own compile's refusal (`Probe.refusal`), and says the last, the compiler's own reason,
-    which the allocator's numbers beside it do not give."""
+    20732: a PJRT plugin's compile refused all of a 4B step's rungs for memory), is refused with a probe for
+    each compile it asked, each holding its own compile's refusal (`Probe.refusal`), and says the last, the
+    compiler's own reason, which the allocator's numbers beside it do not give."""
     class Refused(jax.errors.JaxRuntimeError):
         """A compile its device refused for its memory, as XLA states it: an allocation of the device's."""
 
@@ -84,11 +84,12 @@ def test_a_plan_no_rung_compiled_for_says_what_its_last_compile_refused(monkeypa
     with pytest.raises(PlanRefused) as refused:
         trainer.compile(state, BATCH)
     probes = refused.value.probes
-    assert len(probes) > 1 and not any(probe.fits or probe.headroom is not None for probe in probes), probes
-    said = [probe.refusal for probe in probes]
-    assert all(each is not None and any(each.endswith(compile) for compile in told) for each in said), said
-    assert len(set(said)) == len(said) and said[-1].endswith(told[-1]), said
-    assert said[-1] in str(refused.value)
+    assert len(told) > 1 and not any(probe.fits or probe.headroom is not None for probe in probes), probes
+    # A probe a refused compile of the step, in the order the search asked them, each holding its compile's
+    # own refusal: none dropped, none merged.
+    for probe, asked in zip(probes, told, strict=True):
+        assert probe.refusal == f"OutOfDeviceMemory: {asked}", (probe, asked)
+    assert probes[-1].refusal in str(refused.value)
 
 
 def test_every_process_keeps_or_drops_the_narrow_copies_together():
