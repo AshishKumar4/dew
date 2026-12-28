@@ -263,6 +263,9 @@ class MixerBase:
     shares_pass_selection = False
     """Whether the mixer this kind builds reads its sparse selection from the loop's first pass where the
     context names it (`MixerContext.pass_selection`, `Loop.share_selection`): QSA's."""
+    reads_pass_kv = False
+    """Whether the mixer this kind builds publishes its keys on a loop's first pass and reads them on its
+    later ones beside its own where the context names them (`MixerContext.pass_kv`, `PassKV`): attention's."""
 
     draws_init_std = False
     """Whether the mixer this kind builds draws its projections at the context's `init_std` and

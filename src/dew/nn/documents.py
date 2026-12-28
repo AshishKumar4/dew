@@ -54,7 +54,7 @@ def document_begins(segment_ids: jax.Array) -> jax.Array:
     parallel on a mesh splitting the sequence)."""
     ids = jnp.asarray(segment_ids)
     opens = jnp.concatenate([jnp.ones_like(ids[:, :1], bool), ids[:, 1:] != ids[:, :-1]], axis=1)
-    return prefix_max(jnp.where(opens, jnp.arange(ids.shape[1], dtype=jnp.int32), 0), axis=1)
+    return jnp.asarray(prefix_max(jnp.where(opens, jnp.arange(ids.shape[1], dtype=jnp.int32), 0), axis=1))
 
 
 def document_mask(segment_ids) -> jax.Array:
