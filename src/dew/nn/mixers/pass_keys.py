@@ -6,17 +6,16 @@ one after the other."""
 from __future__ import annotations
 
 import dataclasses
-import functools
 from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
 
-from dew.layout import prefix_sum
+from dew.layout import counted_back, prefix_sum
 from dew.nn.attention import AttentionImpl
 from dew.nn.attention_masks import KeyBits, visibility_mask
-from dew.nn.documents import CrossDocuments, document_begins
+from dew.nn.documents import CrossDocuments, document_begins, document_ids, document_mask
 from dew.nn.kernels.hooks import NO_HOOK, Hook, prologued
 from dew.nn.mixer_base import PassKV
 from dew.nn.visibility import window_sides
@@ -130,11 +129,11 @@ def counted(real: jax.Array) -> jax.Array:
 
 def _back(counts: jax.Array | None, by: int, index: jax.Array) -> jax.Array:
     """Each slot's first slot `[B, S]` whose count (`counted`) is at least its own less `by`: where a window
-    of `by` real tokens back from it begins; its `index` less `by` `[S]` where every slot is real (`counts`
-    None), no count taken."""
+    of `by` real tokens back from it begins, each row searched whole (`layout.counted_back`); its `index`
+    less `by` `[S]` where every slot is real (`counts` None), no count taken."""
     if counts is None:
         return jnp.maximum(index - by, 0)
-    return jax.vmap(functools.partial(jnp.searchsorted, side="left"))(counts, counts - by).astype(jnp.int32)
+    return counted_back(counts, by)
 
 
 def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, documents: jax.Array | None,
@@ -175,19 +174,21 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
         jnp.concatenate([first_valid, jnp.ones_like(first_valid) if valid is None else valid], axis=-1)))
 
 
-def windowed(seen: jax.Array, width: int, real: jax.Array | None, first: jax.Array | None) -> jax.Array:
+def windowed(seen: jax.Array, prior: jax.Array, width: int, real: jax.Array | None,
+             first: jax.Array | None) -> jax.Array:
     """A later pass's pairwise visibility `[B, 1, S, 2K]` over both sources from what the call shows each
-    query of its own keys, `seen` `[B, 1, S, K]`: the first pass's keys of its causal prefix as it shows
-    them, its own of its last `width + 1` real tokens up to its own, counted as `sources` counts them (the
-    tokens' validity `real`, `counted`; by index where every slot is real), never by the places a caller's
-    mask states, whatever later keys groups or a caller's mask show it; the first pass's keys its own call
-    hid (`first`, `PassKV.valid`) none."""
+    query of its own keys, `seen` `[B, 1, S, K]`, and of its first pass's, `prior` (`seen` within the
+    documents those keys' own ids state): the first pass's keys of its causal prefix as it shows them, its
+    own of its last `width + 1` real tokens up to its own, counted as `sources` counts them (the tokens'
+    validity `real`, `counted`; by index where every slot is real), never by the places a caller's mask
+    states, whatever later keys groups or a caller's mask show it; the first pass's keys its own call hid
+    (`first`, `PassKV.valid`) none."""
     queries, keys = seen.shape[-2], seen.shape[-1]
     index = jnp.arange(keys, dtype=jnp.int32)
     prefix = (index[:queries, None] >= index[None, :])[None, None]
     held = index[None] if real is None else counted(jnp.broadcast_to(real, (seen.shape[0], keys)))
     near = (held[:, :queries, None] - held[:, None, :] <= width)[:, None]
-    early = seen & prefix if first is None else seen & prefix & first[:, None, None, :]
+    early = prior & prefix if first is None else prior & prefix & first[:, None, None, :]
     return jnp.concatenate([early, seen & prefix & near], axis=-1)
 
 
@@ -198,7 +199,9 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
     queries reading one softmax over both sources (`sources`, its own keys' window `width`); a call whose
     visibility a pairwise mask, groups or slots state reads that mask over both (`windowed`), on the kernel
     a materialized mask takes (`mask_kernel`). Both count the windows by the tokens' own validity, read once
-    of the call's coordinates `metadata` and its documents `segment_ids` (`real_tokens`)."""
+    of the call's coordinates `metadata` and its documents `segment_ids` (`real_tokens`), and both read a
+    first-pass key within the query's document as each pass packed it: the call's documents and the key's
+    own (`PassKV.documents`), as `sources` lays both sources' ids."""
     if shared is None:
         return masking
     width, runs, documents, groups = width or 0, masking.runs, masking.documents, masking.groups
@@ -214,14 +217,18 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
                                masking.mask, documents, block_groups=groups.block_groups,
                                image_groups=groups.image_groups, key_valid=masking.valid, key_runs=runs,
                                places=held, query_slots=masking.query_slots)
+        # Its first pass's keys by their own documents too, never the call's alone (`sources`' ids).
+        prior = seen if documents is None or shared.documents is None else seen & document_mask(
+            CrossDocuments(document_ids(documents)[0], shared.documents))[:, None]
         laid = joined(shared, masking.key, masking.value, masking.key_places)
         return masking._replace(
             key=laid.key, value=laid.value, key_places=laid.key_places, causal=False, window=None,
-            mask=windowed(seen, width, real, shared.valid), documents=None, max_segments=None, valid=None,
-            runs=None,
+            mask=windowed(seen, prior, width, real, shared.valid), documents=None, max_segments=None,
+            valid=None, runs=None,
             groups=type(groups)(), query_places=None, query_slots=None,
             implementation=mask_kernel(masking.query, laid.key, decode=False))
     laid = sources(shared, masking.key, masking.value, masking.key_places, documents=documents,
                    valid=masking.valid, real=real, runs=runs, window=masking.window, width=width)
-    # The call's own request, its kernel reading both sources' runs or refusing them (`key_runs`).
+    # The call's own request, its kernel reading both sources' runs, or the mask they mean where it reads
+    # none (`attention._attention_kernel`: cuDNN's dense bias where it is named).
     return masking._replace(**laid._asdict(), causal=False, window=None)

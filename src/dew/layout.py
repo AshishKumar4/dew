@@ -607,6 +607,16 @@ def _whole_rows(*rows: jax.Array) -> tuple[list[jax.Array], jax.sharding.NamedSh
     return [whole_along(row, 1) for row in placed], laid
 
 
+def counted_back(counts: jax.Array, by: int) -> jax.Array:
+    """Each slot's first slot `[B, S]` whose count is at least its own less `by`, `counts` `[B, S]` each row's
+    running count of what it holds (`prefix_sum` of its real tokens, never falling): where a window of `by`
+    of them back from the slot begins. A search of each whole row, placed back as the counts lay where an
+    Explicit axis splits a row's slots (`_whole_rows`), as JAX searches no split row."""
+    (held,), laid = _whole_rows(jnp.asarray(counts))
+    back = jax.vmap(functools.partial(jnp.searchsorted, side="left"))(held, held - by).astype(jnp.int32)
+    return back if laid is None else jax.sharding.reshard(back, laid)
+
+
 def document_firsts(starts, documents: int, *, xp=jnp):
     """Each row's first `documents` documents' first slots in order `[B, min(documents, S)]`, the row's
     first slot and each of `starts` `[B, S]`, `S` past its last: a sort of each row's slots, which a mesh
