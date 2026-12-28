@@ -349,7 +349,7 @@ class Programs:
         # The states its rows' prefixes leave are kept beside the rows' own (row 20331).
         kept = state_store(placed.decoder, rows.states * self.groups) if rows.stateful else None
         _, said = self.agreed("a server's pool", lambda: pages_held(
-            devices, rows.count, host=host, pool=pool, state=(placed, kept)), list)
+            devices, rows.count, host=host, pool=pool, state=(placed, kept)), lambda held: [*held])
         count, self.workspace = (min(each) for each in zip(*said, strict=True))
         if count == rows.count:
             return model, shapes

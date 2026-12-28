@@ -403,11 +403,7 @@ def _emit_products(builder: TypedJobBuilder, region: terms.Region) -> None:
             builder.emit_relation("unit", literal)
 
 
-type Opening = Callable[[jcore.JaxprEqn], object]
-"""How a flattening opens an equation (`programs.flattened`'s): a launch it keeps opaque its own."""
-
-
-def flattened_live(jaxpr: jcore.Jaxpr, opening: Opening) -> jcore.Jaxpr | None:
+def flattened_live(jaxpr: jcore.Jaxpr, opening: Callable) -> jcore.Jaxpr | None:
     """`jaxpr` with its calls opened by `opening` (`programs.flattened`) and its dead equations pruned; None
     where a platform choice stands in it, which has no single price."""
     flat, _, _ = programs.flattened(jaxpr, opening)
@@ -432,7 +428,7 @@ _REDUCE_JAXPR_PRIMITIVES = frozenset((jax.lax.reduce_window_p, jax.lax.reduce_p)
 """Reduction/window primitives carrying an elementwise combine sub-jaxpr (`_entrywise_combine`)."""
 
 
-def _entrywise_combine(equation: jcore.JaxprEqn, opening: Opening) -> bool:
+def _entrywise_combine(equation: jcore.JaxprEqn, opening: Callable) -> bool:
     """Whether every sub-jaxpr of a reduction/window primitive flattens to entrywise/view operations."""
     for body in jcore.jaxprs_in_params(equation.params):
         if (flat := flattened_live(body, opening)) is None:
@@ -446,7 +442,7 @@ def _entrywise_combine(equation: jcore.JaxprEqn, opening: Opening) -> bool:
     return True
 
 
-def _priceable_xla(equation: jcore.JaxprEqn, opening: Opening) -> bool:
+def _priceable_xla(equation: jcore.JaxprEqn, opening: Callable) -> bool:
     """Whether a flattened non-native XLA equation can be priced by `priced`."""
     prim = equation.primitive
     if any(jcore.jaxprs_in_params(equation.params)):
@@ -493,7 +489,7 @@ def _zero_cost_xla(equation: jcore.JaxprEqn) -> bool:
     return False
 
 
-def segments_priced(flat: jcore.Jaxpr, target: targets.GpuTarget, opening: Opening,
+def segments_priced(flat: jcore.Jaxpr, target: targets.GpuTarget, opening: Callable,
                     native: Callable[[jcore.JaxprEqn], bool]) -> tuple[float, list[facts.Work] | None] | None:
     """The XLA work around a flattened live `flat`'s launches (`native`, those `opening` kept opaque), each
     contiguous segment between them priced as Rime prices XLA's fused schedule (`priced`, analytically:
