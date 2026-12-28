@@ -142,13 +142,14 @@ def entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.Ar
 
 def whole_pool_table(table: jax.Array, pages: int, groups: int) -> jax.Array:
     """A grouped pool's `table` `[rows, ...]`, its pages by row, indexing its `pages` whole: each group's
-    rows' past the start of the group's part (`grouped`), one that names none, the part's size, past every
-    page; an ungrouped pool's as it is."""
+    rows' past the start of the group's part (`grouped`), one that names none of the part (a negative
+    sentinel, or the part's size and past) past every page; an ungrouped pool's as it is."""
     if groups == 1:
         return table
     rows, part = table.shape[0], pages // groups
     starts = jnp.arange(rows, dtype=table.dtype) // (rows // groups) * part
-    return jnp.where(table < part, table + starts.reshape(-1, *(1,) * (table.ndim - 1)), pages)
+    named = (table >= 0) & (table < part)
+    return jnp.where(named, table + starts.reshape(-1, *(1,) * (table.ndim - 1)), pages)
 
 
 def gather_slots(pool: jax.Array, pages: jax.Array, offsets: jax.Array) -> jax.Array:
@@ -202,18 +203,23 @@ class PagedEntries(struct.PyTreeNode):
         """The same entries, each row's table naming its pages in the whole pool."""
         return self.replace(table=whole_pool_table(self.table, self.pool.shape[0], self.groups), groups=1)
 
-    def at(self, entries: jax.Array) -> jax.Array:
-        """Each row's `entries` `[rows, K]` alone, `[rows, K, *shape]`."""
+    def at(self, entries: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Each row's `entries` `[rows, K]` alone, `[rows, K, *shape]`, and whether each lies in a page of the
+        pool `[rows, K]`: one whose table names no page of it (a negative sentinel, or one past its pages)
+        holds none, read from its first page in its place."""
         page, offset = self.places(entries)
         held = self.ungrouped()
         pages = gather_positions(held.table, page, like=page)
-        return gather_slots(held.pool[None], pages, offset)[:, :, 0]
+        present = (pages >= 0) & (pages < held.pool.shape[0])
+        return gather_slots(held.pool[None], jnp.where(present, pages, 0), offset)[:, :, 0], present
 
     def _slice_entries(self, offset: jax.Array | int, count: int,
                        live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Gather `[offset, offset + count)` bounded by `self.count` and optional `live` `[rows]`."""
+        """Gather `[offset, offset + count)` bounded by `[0, self.count)`, optional `live` `[rows]` and the
+        pages the rows' tables name (`at`)."""
         entries, in_bounds, safe = window_slice(offset, count, self.count, self.table.shape[0], live)
-        return entries, in_bounds, self.at(safe)
+        taken, present = self.at(safe)
+        return entries, in_bounds & present, taken
 
     def slice_at(self, offset: jax.Array | int, count: int,
                  live: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:

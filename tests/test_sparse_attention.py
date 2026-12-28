@@ -522,9 +522,9 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
 def test_a_key_no_row_holds_scores_zero_even_against_a_nan_query():
     """The indexer's scores of a key its row does not hold are zero, a NaN query's too, in XLA's program
     (`held_scores`) as in Rime's launch: a slice starting before the first key (`offset=-1`, two windows; the
-    launch reads no negative position, `window_slice`'s bounds at both ends) and a paged cache's keys past a
-    row's live ones (5 of 8), while a held key's score is the whole keys' (a NaN query's NaN), dense keys and
-    a paged cache's alike."""
+    launch reads no negative position, `window_slice`'s bounds at both ends), a paged cache's keys past a
+    row's live ones (5 of 8) and in a page its table names none of (a sentinel, `PagedEntries.at`), while a
+    held key's score is the whole keys' (a NaN query's NaN), dense keys and a paged cache's alike."""
     from dew._rime.composites import indexer_scores
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.sparse_selection import held_scores, index_agreements
@@ -543,6 +543,12 @@ def test_a_key_no_row_holds_scores_zero_even_against_a_nan_query():
     np.testing.assert_array_equal(lived[0, :, 5:], np.zeros_like(lived[0, :, 5:]))
     np.testing.assert_array_equal(lived[0, :, :5], whole[0, :, :5])
     np.testing.assert_array_equal(lived[1], whole[1])
+    # A page its table names none of (a negative sentinel, one past the pool) holds no key: one page of twos
+    # read by queries of ones scores 32 a key of its own page, and zero on either side.
+    ones, page = jnp.ones((1, 1, 1, 16), jnp.bfloat16), jnp.full((1, 4, 16), 2, jnp.bfloat16)
+    sentinel = PagedEntries(page, jnp.asarray([[-1, 0, 1]], jnp.int32), 1, 4)
+    named = np.asarray(indexer_scores(ones, sentinel, 1.0, live=jnp.asarray([12], jnp.int32)))
+    np.testing.assert_array_equal(named[0, 0], np.repeat(np.float32([0, 32, 0]), 4))
 
 
 def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width: int = 128,
