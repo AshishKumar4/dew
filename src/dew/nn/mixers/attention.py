@@ -1496,7 +1496,7 @@ class CausalSelfAttention(nn.Module):
         groups = _Groups(read_groups.get("block_groups"), read_groups.get("image_groups"))
         if whole_blocks:
             causal, window, groups = False, None, groups._replace(block_groups=None)
-        masked = functools.partial(self._mask_kernel, query, key, decode)
+        masked = functools.partial(self._mask_kernel, query, key, value, decode)
         cached = isinstance(documents, CrossDocuments)
         if (cached or groups != _Groups()) and chosen_attention() != 'auto':
             implementation = masked()
