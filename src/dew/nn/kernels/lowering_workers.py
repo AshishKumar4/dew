@@ -177,7 +177,7 @@ class Recipe:
     variables: tuple[tuple[str, str, bytes], ...]
     axes: Sequence
     directory: str | None
-    bound: tuple[tuple[tuple[str, int], str], ...] = ()
+    bound: tuple[tuple[tuple[str, str | int], str], ...] = ()
     """The digest of each bound table among its states (`_Binding`), by the state's name: what its worker
     holds once it has taken the recipe (`_Workers._served`'s record)."""
 
@@ -193,12 +193,12 @@ class _Binding:
     table: dict | None
 
 
-_BOUND: dict[tuple[str, int], _cache.Bound] = {}
+_BOUND: dict[tuple[str, str | int], _cache.Bound] = {}
 """The bound tables this worker holds, each state's by its name in a recipe (`_Binding`): the last its parent
 shipped whole, the one before it dropped."""
 
 
-def _bound_here(named: tuple[str, int], binding: _Binding) -> _cache.Bound:
+def _bound_here(named: tuple[str, str | int], binding: _Binding) -> _cache.Bound:
     """The table `binding` names for the state `named`, held from here on where it ships whole."""
     if binding.table is not None:
         _BOUND[named] = _cache.Bound.restored(binding.digest, binding.table)
@@ -504,7 +504,7 @@ _SAID: dict[str, bool] = {}
 """Each reason a launch was lowered here (`_sent`), told once at INFO, after at DEBUG."""
 
 
-def _sent(worker: _isolated.Isolated, taken: _Taken, bound: dict[tuple[str, int], str]) -> Lowered:
+def _sent(worker: _isolated.Isolated, taken: _Taken, bound: dict[tuple[str, str | int], str]) -> Lowered:
     """`taken` lowered by `worker` (`lowered_by_worker`), which holds the bound tables `bound` records,
     updated to those it holds after (`_Binding`), none where it raised: `NotLowered` where no pickle carries
     its recipe (a hook's closure, which pickle names only) or the worker raised on it; `IsolatedFailure`
@@ -538,7 +538,7 @@ def _sent(worker: _isolated.Isolated, taken: _Taken, bound: dict[tuple[str, int]
     return lowered
 
 
-def _recipe(taken: _Taken, bound: Mapping[tuple[str, int], str]) -> Recipe:
+def _recipe(taken: _Taken, bound: Mapping[tuple[str, str | int], str]) -> Recipe:
     """`taken` as its worker lowers it, each state named and pickled apart, a bound table by its digest
     where its worker holds it (`bound`, `_Binding`); one no pickle carries left out, which costs its
     kernels' keys only (a lowering of another key is told, never read)."""

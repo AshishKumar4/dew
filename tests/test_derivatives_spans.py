@@ -234,6 +234,20 @@ def test_a_marked_span_no_statement_holds_is_traced_at_each_call_and_counted():
         assert (made, derivations.spans()) == ([2.0, 2.0], {"unkeyed": 2})
 
 
+_BANK = ("params", "layers_0", "moe", "wi")
+"""An expert bank's parameter path, whose dispatch a run's tables bind (`sharding.boxed`)."""
+
+
+def _dispatch_slope(primals, tangents, value):
+    """A surrogate's tangent (`derivatives.surrogate`) by the dispatch bound for `_BANK`: twice its operand's
+    under 'exchange', thrice under any other."""
+    from dew.nn import sharding
+
+    del primals, value
+    keys = tuple(jax.tree_util.DictKey(name) for name in _BANK)
+    return tangents[0] * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
+
+
 @jax.custom_vjp
 def _cubed(x):
     """A cube under a custom rule: JAX's pullback of it (`jax.vjp`) holds a linearized program whose rule's
@@ -501,14 +515,8 @@ def test_a_span_binding_its_own_axes_keys_on_the_dispatch_its_rule_inherits(trac
     from dew.nn import derivatives, sharding
     from dew.nn.derivative_kinds import Algebra
 
-    bank = ("params", "layers_0", "moe", "wi")
-
-    def slope(primals, tangents, value):
-        del primals, value
-        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
-        return tangents[0] * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
-
-    doubled = derivatives.surrogate(lambda x: x * 2.0, slope)
+    bank = _BANK
+    doubled = derivatives.surrogate(lambda x: x * 2.0, _dispatch_slope)
 
     def outer(x):
         jax.monitoring.record_event("/test/span", body="outer")
@@ -601,14 +609,8 @@ def test_one_checkpointed_body_takes_the_dispatch_each_of_its_calls_stands_in():
     so a body staged under one dispatch is never taken again under another."""
     from dew.nn import derivatives, sharding
 
-    bank = ("params", "layers_0", "moe", "wi")
-
-    def slope(primals, tangents, value):
-        del primals, value
-        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
-        return tangents[0] * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
-
-    doubled = derivatives.surrogate(lambda x: x * 2.0, slope)
+    bank = _BANK
+    doubled = derivatives.surrogate(lambda x: x * 2.0, _dispatch_slope)
 
     def body(x):
         with sharding.boxed({bank: ("embed", "mlp")}):
