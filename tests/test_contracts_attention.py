@@ -567,19 +567,23 @@ def _routed(implementation: str, query, key, **facts) -> str:
         return refused.kernel
 
 
-@pytest.mark.parametrize(("target", "dtype", "rows", "queries", "width"), [
-    ("sm90", jnp.bfloat16, 4, 1024, 128), ("sm100", jnp.bfloat16, 8, 2048, 128),
-    ("sm80", jnp.bfloat16, 4, 1024, 64), ("sm90", jnp.float32, 4, 1, 128),
-], ids=["h100 bf16", "b200 bf16", "a100 bf16", "h100 decode"])
-def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(target, dtype, rows,
-                                                                                        queries, width):
+@pytest.mark.parametrize(("target", "dtype", "rows", "queries", "width", "taken"), [
+    ("sm90", jnp.bfloat16, 4, 1024, 128, "rime"), ("sm100", jnp.bfloat16, 8, 2048, 128, "rime"),
+    ("sm80", jnp.bfloat16, 4, 1024, 64, "flash"), ("sm80", jnp.float32, 4, 1024, 64, "rime"),
+    ("sm90", jnp.float32, 4, 1, 128, "rime"),
+], ids=["h100 bf16", "b200 bf16", "a100 bf16", "a100 fp32", "h100 decode"])
+def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(
+        target, dtype, rows, queries, width, taken):
+    """An auto call's route: Rime's launch, but on an A100, where Rime's is measured behind FlashAttention-2
+    (`attention_kernels.MEASURED_AHEAD`), FlashAttention's where it takes the call (bf16), Rime's where it
+    refuses it (fp32)."""
     query = jax.ShapeDtypeStruct((rows, queries, 32, width), dtype)
     keys = 4096 if queries == 1 else queries
     key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
     facts = ({"key_value_seq_lengths": jax.ShapeDtypeStruct((rows,), jnp.int32)} if queries == 1
              else {"causal": True})
     with generation.assumed(target):
-        assert _routed("auto", query, key, **facts) == "rime"
+        assert _routed("auto", query, key, **facts) == taken
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
