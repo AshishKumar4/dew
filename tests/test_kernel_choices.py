@@ -533,8 +533,8 @@ def test_a_forced_xla_norm_marks_none_of_the_stream_it_forwards():
     from dew.telemetry import hlo
 
     def step(x, w, scale):
-        return norms.stream_rms_normalized(x @ w, None, scale, 1e-6, jnp.bfloat16, False, False, True,
-                                           implementation="xla")
+        return norms.stream_rms_normalized(x @ w, None, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                           scale_after_cast=False, fp32_statistics=True, implementation="xla")
 
     held = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     with generation.assumed("sm103"):
