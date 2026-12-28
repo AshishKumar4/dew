@@ -154,10 +154,11 @@ def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     (`Schedule.unpriced`)."""
     equations, leaf_bytes = fused_equations(programs.pruned(closed))
     found = _rime.facts_price_fused_equations(equations, leaf_bytes, target, min_kernels=1.0)
-    work, extra = found["work"], found["extra"]
-    # Rime's stub states its dict's values as objects: its work, and its seconds past the schedule's.
-    assert isinstance(work, facts.Work) and isinstance(extra, float), found
-    return cost.Seconds(work, facts.Fused(target), extra)
+    work, extra, seconds = found["work"], found["extra"], found["seconds"]
+    # Rime's stub states its dict's values as objects: its work, and its seconds, past the schedule's and
+    # in all (the schedule's price of the work and those), which the price holds as its value.
+    assert isinstance(work, facts.Work) and isinstance(extra, float) and isinstance(seconds, float), found
+    return cost.Seconds(work, facts.Fused(target), extra, seconds)
 
 
 def _typed(atom: jcore.Var | jcore.Literal) -> tuple[list[int], str, int | None]:
