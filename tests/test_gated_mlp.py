@@ -117,6 +117,10 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
                if ((tokens, depth), "bf16") in call.signature[0]
                and ((tokens,), "f32") not in call.signature[0]
                and ((tokens,), "f32") in call.signature[1]) == 4 - emitted
+    if depth == 2048 and not bias:
+        import gemm_matrix
+
+        gemm_matrix.assert_compiled_stored_squares_feed_reduction("sm100", "float16")
 
     # A custom projection owns its call even when the following norm can
     # consume statistics. Its implementation need not expose Dense fields.

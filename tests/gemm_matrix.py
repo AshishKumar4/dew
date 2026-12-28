@@ -346,12 +346,58 @@ def _squares_truth(x, matrix):
     return _squares_after(jnp.matmul(x, matrix, precision=jax.lax.Precision.HIGHEST))
 
 
+def assert_compiled_stored_squares_feed_reduction(generation_name: str, dtype: str) -> None:
+    """Verify the compiled Rime GEMM for `dtype` on `generation_name` emits its partial-square
+    statistic tuple element and feeds it into the final total reduction rather than re-reducing
+    the projected rows after the GEMM (row 20969)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import fused_gemm
+    from dew.telemetry import hlo
+
+    x = jax.ShapeDtypeStruct((ROWS, DEPTH), dtype)
+    w = jax.ShapeDtypeStruct((DEPTH, WIDTH), dtype)
+    compiled = lowered_for(_squared("fused", interpret=False), (x, w), generation_name).compile()
+    (module,) = hlo.compiled_modules(compiled)
+    entry = {op.name: op for op in hlo.instructions(module) if op.entry}
+    blocks = (WIDTH // fused_gemm.SUMMED.divisor, ROWS)
+    partials = {
+        op.name for op in entry.values()
+        if op.opcode == "get-tuple-element"
+        and tuple(op.proto.shape.dimensions) == blocks
+        and op.operands
+        and entry[op.operands[0]].custom_call_target == "__rime$kernel"
+    }
+    assert partials, f"compiled {generation_name} {dtype} GEMM emitted no {blocks} partial-square statistic"
+    rows_out = {
+        op.name for op in entry.values()
+        if op.opcode == "get-tuple-element"
+        and tuple(op.proto.shape.dimensions) == (ROWS, WIDTH)
+        and op.operands
+        and entry[op.operands[0]].custom_call_target == "__rime$kernel"
+    }
+    (root,) = (op for op in entry.values() if op.root)
+    assert root.opcode == "tuple" and len(root.operands) == 2, root
+    seen, stack = set(), [root.operands[1]]
+    while stack:
+        name = stack.pop()
+        if name in seen or name not in entry:
+            continue
+        seen.add(name)
+        if name in partials:
+            continue
+        stack.extend(entry[name].operands)
+    assert seen & partials, f"compiled {generation_name} {dtype} total does not consume GEMM partial squares"
+    assert not (seen & rows_out), f"compiled {generation_name} {dtype} total re-reads projected rows"
+
+
 def a_projections_stored_squares_are_on_par(generation_name: str, dtype: str, *,
                                             interpret: bool = False) -> None:
     """A projection storing its rounded rows' sums of squares in its launch (`projections.squared_product`,
     `gemm_epilogue` fused) on `generation_name`'s GPU, its rows and sums and the gradients of its rows and
     matrix on par with the rows squared and summed after XLA's product (check 1), from the plain formula in
-    float64; its routes run the stored epilogue on Rime's GEMM."""
+    float64; its routes run the stored epilogue on Rime's GEMM and its compiled GEMM's partial-statistic
+    output feeds the final reduction."""
     def draw(seed):
         rng = np.random.default_rng(17050 + seed)
         return (jnp.asarray(rng.standard_normal((ROWS, DEPTH)), dtype),
@@ -364,6 +410,7 @@ def a_projections_stored_squares_are_on_par(generation_name: str, dtype: str, *,
                         f"stored squares {generation_name} {dtype}", seeds=SEEDS,
                         truth_fn=with_gradients(_squares_truth, has_aux=True))
     ran_alone(routes, ("gemm_epilogue", "fused"), CHOICES)
+    assert_compiled_stored_squares_feed_reduction(generation_name, dtype)
 
 
 def _projection_scope():
