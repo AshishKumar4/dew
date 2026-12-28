@@ -105,7 +105,7 @@ from dew.nn.sharding import Link, measured_links
 from dew.runtime_calls import Libraries, handing, libraries, probes_compiled
 from dew.telemetry.compiles import DUMP_FLAGS, Ledger, measured
 from dew.telemetry.hlo import modules_held
-from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
+from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory
 from dew.training.memory import unlimited
 from dew.training.profiling import pgle_runs
 from dew.training.targets import AheadTarget
@@ -2013,9 +2013,9 @@ def _kept(planned: Planned | None) -> None:
 def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: TrainState, batch: Batch,
                                  phase: int) -> Release:
     """A plan of `trainer`'s step of data phase `phase`, at its pass count and device steps, over `state`'s
-    shapes and `batch` (`LaterPlans`), on a compiler and objective of its own, its executables held by the
-    run's compiler (`FitSearch.executables`), those it compiled before a refusal where no candidate fit the
-    devices as they stand off the loop among them, which the boundary judges again."""
+    shapes and `batch` (`LaterPlans`), on a compiler and objective of its own, its FLOP count waited for here
+    (`steps_kept_after`), its executables held by the run's compiler (`FitSearch.executables`), a search's
+    none of whose candidates fit the devices off the loop among them, which the boundary judges again."""
     from dew.mesh import FSDP_AXIS
     from dew.training.compiler import StepCompiler
     from dew.training.planning import PlanRefused
@@ -2030,7 +2030,8 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
                             remat_stated=trainer._compiler.remat_stated, run=trainer._compiler.run)
     stepping = dataclasses.replace(trainer._stepping(phases.base, compiler), shape=trainer._afresh_shape())
     try:
-        compiler._plan(stepping, state, batch, None, provisional=True)
+        with compiler.steps_kept_after():
+            compiler._plan(stepping, state, batch, None, provisional=True)
     except PlanRefused as refused:
         _log.info("the step of data phase %d fits no plan off the loop; its boundary plans it: %s", phase,
                   str(refused))
@@ -2100,10 +2101,9 @@ def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: B
     planning's seconds by their parts (`AheadOfTime.planned_parts`)."""
     from dew.training.distributed import START_PROGRAM
 
-    with Ledger(None) as work, stepping_whole(), modules_held():
+    with trainer._compiler.steps_kept_after(), Ledger(None) as work, stepping_whole(), modules_held():
         ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology, known=known,
                                resume=resume)
-    trainer._compiler.steps_kept()
     parts = {"start": 0.}
     for event in work.programs:
         key = "start" if event.called == START_PROGRAM else event.kind
@@ -2246,7 +2246,8 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         prepare = _companion_ahead(planned.prepare, planned.options, "a prepare companion")
         fingerprint = _fingerprint(planned.candidate.lowered, planned.options)
     seconds = time.perf_counter() - began
-    compiled = planned.executable
+    compiled, taken = planned.executable, trainer._compiled
+    assert taken is not None and taken.counted is not None, "a device step's plan counts it (`plan_flops`)"
     memory = compiled_memory(compiled)
     if memory is None:
         raise ValueError(f"XLA states no memory of the step it compiled for {generation}")
@@ -2262,8 +2263,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     probes, calls = probes_built(devices, uses)
     return AheadOfTime(
         generation, len(devices), dict(trainer.device_mesh.shape),
-        fingerprint, Executable.of(compiled, target=devices),
-        flops=step_flops(compiled),
+        fingerprint, Executable.of(compiled, target=devices), flops=taken.counted.count.result(),
         argument_bytes=memory.argument, output_bytes=memory.output, alias_bytes=memory.alias,
         temp_bytes=memory.temp, code_bytes=memory.generated_code, live_bytes=memory.live, plan=trainer.plan,
         planned_seconds=seconds,

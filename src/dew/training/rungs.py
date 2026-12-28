@@ -300,6 +300,8 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
     executable: a count is held by its executable's weak key (`instrumentation.counting`), and one its
     callback held would never go."""
     written: futures.Future[None] = futures.Future()
+    # Running as its readers take it, so none cancels the write the others wait for.
+    written.set_running_or_notify_cancel()
     with _WRITING_HELD:
         before, _WRITING[path] = _WRITING.get(path), written
 
