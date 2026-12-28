@@ -2073,7 +2073,7 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     # The epilogue's VJP, traced once, its accumulators' reads and pass-through cotangents read from it.
     vjp = _epilogue_vjp(kept, count, acc, sides)
     backward = vjp[0].jaxpr
-    if set(backward.invars[:count]).isdisjoint(read_by(backward, backward.outvars)):
+    if set(backward.invars[:count]).isdisjoint(read_by(backward.eqns, backward.outvars)):
         accs = (zero(),) * count
     elif (rounded := _rounded_accumulators(saved or {}, count, epilogue, acc, sides,
                                            dtypes=dtypes, vjp=vjp)) is not None:

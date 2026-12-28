@@ -480,12 +480,13 @@ def ragged_layout(lhs_rank: int, rhs_rank: int, numbers) -> RaggedLayout | None:
     return None
 
 
-def read_by(jaxpr: jcore.Jaxpr, sinks: Iterable) -> set[jcore.Var]:
-    """The variables of `jaxpr` that `sinks` read, themselves included: each sink's own, and every operand of
-    an equation one of whose results is read. A literal among `sinks` reads nothing. Effects are not
-    followed: what a value depends on, not what a program must still run (`live`)."""
+def read_by(equations: Sequence[jcore.JaxprEqn], sinks: Iterable) -> set[jcore.Var]:
+    """The variables of `equations` (a program's, in order: its `eqns`, or a region's as it writes them,
+    `dew._rime.terms.written_equations`) that `sinks` read, themselves included: each sink's own, and every
+    operand of an equation one of whose results is read. A literal among `sinks` reads nothing. Effects are
+    not followed: what a value depends on, not what a program must still run (`live`)."""
     read = {value for value in sinks if computed(value)}
-    for equation in reversed(jaxpr.eqns):
+    for equation in reversed(equations):
         if any(var in read for var in equation.outvars):
             read.update(value for value in equation.invars if computed(value))
     return read
