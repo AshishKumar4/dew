@@ -2068,8 +2068,6 @@ def parameter_path(path) -> Suffix:
     return (*reversed(names), *field)
 
 
-
-
 class ExpertBox(nn.LogicallyPartitioned):
     """The box an expert bank is drawn in (`declared` with a `dispatch`): its logical axes, as any
     parameter's, and the dispatch its mixture states (`expert_routes.EXPERT_DISPATCHES`), which decides with
