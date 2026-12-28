@@ -96,8 +96,20 @@ def fetched(tree):
     """
     # A device parameter beside a host bias stays the very same tracer
     # so copies.stored can still match its assigned compute copy.
-    return jax.tree.map(lambda leaf: jax.device_put(leaf, jax.memory.Space.Device)
-                        if _host_leaf(leaf) else leaf, tree)
+    return _placed_where(tree, jax.memory.Space.Device, _host_leaf)
+
+
+def hosted(tree):
+    """`tree` with each differentiable leaf in pinned host memory, its sharding and dtype kept (`fetched`'s
+    reverse), every other leaf where it is: what a loop's recomputed passes keep there
+    (`dew.nn.backbones.loop_window._dedup_window_passes`)."""
+    return _placed_where(tree, jax.memory.Space.Host, differentiable)
+
+
+def _placed_where(tree, space, moves: Callable[[jax.Array], bool]):
+    """`tree` with each leaf `moves` takes in memory `space` (`jax.device_put` to a memory space alone, which
+    keeps its sharding and dtype), every other leaf as it is."""
+    return jax.tree.map(lambda leaf: jax.device_put(leaf, space) if moves(leaf) else leaf, tree)
 
 
 type Index = jax.Array | int
