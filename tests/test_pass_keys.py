@@ -94,8 +94,8 @@ def _joined(layer: CausalSelfAttention, shift: int = 0, position_bias: jax.Array
                        segments=jnp.asarray(np.concatenate([SEGMENTS, later], 1)) if documents else None)
     metadata = AttentionMetadata(coordinates=laid, pairwise_mask=jnp.asarray(mask),
                                  rotary_positions=jnp.asarray(np.concatenate([places, places + shift], 1)),
-                                 position_bias=None if position_bias is None else jnp.tile(position_bias,
-                                                                                           (1, 1, 2, 2)))
+                                 position_bias=None if position_bias is None else jnp.tile(
+                                     position_bias, (1, 1, 2, 2 if position_bias.shape[-1] > 1 else 1)))
 
     def run(variables, first, later):
         both = jnp.concatenate([first, later], axis=1)
@@ -124,20 +124,22 @@ def test_a_later_pass_attends_one_softmax_over_its_first_passs_prefix_and_its_ow
 
 @pytest.mark.parametrize(("pairwise", "attention"), [(False, None), (False, "rime"), (True, None)],
                          ids=["packed documents", "packed documents on Rime", "a caller's mask"])
-@pytest.mark.parametrize("term", ["position bias", "relative bias"])
+@pytest.mark.parametrize("term", ["position bias", "a query's position bias", "relative bias"])
 def test_a_later_pass_takes_its_bias_over_both_sources_as_the_joined_call_does(term, pairwise, attention):
     """A later pass's logits take the caller's position bias over its tokens
-    (`AttentionMetadata.position_bias`) or the layer's relative bias (`RelativeBias`, by each key's place)
-    over both sources, the first pass's keys at their own tokens (`pass_keys.both`), where the two sources'
-    24 keys are not the call's 12 tokens, on Rime's launches each source's own: it computes, as exactly,
-    and differentiates as the dense oracle over both passes' tokens."""
+    (`AttentionMetadata.position_bias`; one of each query alone, its key axis of one, every key's) or the
+    layer's relative bias (`RelativeBias`, by each key's place, the first pass's keys at the places it
+    stored) over both sources, the first pass's keys at their own tokens (`pass_keys.both`), where the two
+    sources' 24 keys are not the call's 12 tokens, on Rime's launches each source's own: it computes, as
+    exactly, and differentiates as the dense oracle over both passes' tokens."""
     from dew.nn.attention_terms import RelativeBias
 
     layer, bias = _layer(2), None
     if term == "relative bias":
         layer = layer.clone(relative_bias=RelativeBias(rank=3, extent=5))
     else:
-        bias = jax.random.normal(jax.random.key(1), (1, 4, LENGTH, LENGTH), jnp.float32)
+        bias = jax.random.normal(jax.random.key(1), (1, 4, LENGTH, LENGTH if term == "position bias" else 1),
+                                 jnp.float32)
     variables = layer.init(jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
     assert_as_exact(jax.jit(with_gradients(_passes(layer, pairwise=pairwise, attention=attention,
                                                    position_bias=bias))),
