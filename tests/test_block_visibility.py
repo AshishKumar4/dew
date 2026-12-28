@@ -1,9 +1,9 @@
 """Block-causal attention layers (`AttentionMixer.bidirectional_blocks`, `bidirectional_images`): each token
 of a block (`AttentionMetadata.block_groups`, `image_groups`) sees the block's later tokens too, within its
 document, on the layers that read them, and every other layer stays causal; a window bounds an image's keys
-behind the query and not a block's. A layer reads exactly the keys the rule keeps, written out here apart
-from Dew (`block_causal`), its QK-Clip maxima taken over them: over packed documents, over windows shorter
-than a block or an image, with padding inside the row, and on a layer reading both groups. A cached rollout
+behind the query and not a block's. A layer reads exactly the keys the rule keeps, its QK-Clip maxima taken
+over them: over packed documents, over windows shorter than a block or an image, with padding inside the
+row, and on a layer reading both groups. A cached rollout
 decodes on par with the full pass (check 1), its cache keeping each slot's groups, so a block's token reads
 the block's earlier keys past the window from any earlier call. A non-causal kind keeps its kernel, a
 server keeps a block layer's prefill apart, and a prediction depth reads the groups of the tokens it reads.

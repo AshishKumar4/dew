@@ -1717,36 +1717,6 @@ class _Typical(NamedTuple):
         return _pooled_finding(self.leaf, found[0], self.measure, self.pooled, self.seeds, self.limit, found)
 
 
-def _below_one(draws: _Draws, index: int, leaf: str, tails: tuple[float, float], *, contained: bool,
-               typical: bool, judged: tuple[float, float, float] | None = None) -> Finding | None:
-    """The FP8 products' rule for a leaf's pooled ratio against a named arm (`_judgement`'s `ratio_rule`,
-    docs/design/testing.md, "FP8 products"): none where Dew's error is below the arm's, its ratio's interval
-    (`_judged`, taken to hold the ratio) wholly under one; a "pooled" finding where it lies wholly at or over
-    one; else the leaf is inconclusive, as a ratio or an end that is not a number is. Below is certified by
-    the whole interval at either stage: no interval is resolved by its width and no typical draw passes a
-    leaf, as check 1's parity allows (`contained`, `typical`). A leaf both hold exactly on every seed has
-    nothing to be below and fails with no measure, a form at parity being check 1's to hold: a finding as
-    any other, so a look of exact seeds draws the next before it is the verdict."""
-    a, b, count = draws.mine[:, index], draws.theirs[:, index], len(draws.mine)
-    if _exact(b):
-        return Finding(leaf, "no measure", 0.0, f"{leaf}: dew and the named arm both equal float64 on "
-                       f"every one of {count} seeds, so nothing is below; a form at parity holds check 1 "
-                       f"(`assert_as_exact`)")
-    ratio, low, high = judged or _judged(draws, index, tails)
-    measure = (_log_sum(a) - _log_sum(b)) / 2
-    found = (f"{leaf}: dew's RMS error from float64 is {ratio:.3f} times the named arm's over {count} seeds, "
-             f"interval [{low:.3f}, {high:.3f}]")
-    if not all(np.isfinite(value) for value in (ratio, low, high)):
-        return Finding(leaf, "inconclusive", measure, f"{found}: inconclusive, not a number")
-    low, high = min(low, ratio), max(high, ratio)
-    if high < 1:
-        return None
-    if low >= 1:
-        return Finding(leaf, "pooled", measure, f"{found} (it must be below one)")
-    return Finding(leaf, "inconclusive", measure, f"{found}: inconclusive, the interval reaches one; give "
-                   f"the site more seeds")
-
-
 def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TAIL, UPPER_TAIL), *,
                contained: bool = True, typical: bool = False, ratio_rule=None,
                power: int = 1, deferring: bool = False, rated: int | None = None,
@@ -1755,11 +1725,11 @@ def _judgement(draws: _Draws, label: str, tails: tuple[float, float] = (LOWER_TA
                bounds: list[tuple[float, float, float]] | None = None
                ) -> tuple[list[Finding], list[Finding]]:
     """Check 1's findings over `draws` (`assert_as_exact`): each leaf its pooled ratio fails (`ratio_rule`:
-    by default over PARITY, `_at_parity`; under the FP8 products' contract not below a named arm,
-    `_below_one`), a row or a value it fails, and each leaf its draws leave inconclusive; with `typical` (a
-    final verdict), a leaf its pooled ratio leaves inconclusive passed by its typical draw where that
-    decides. Every factor is raised to `power`: WRITTEN against a reference as written, else one. With
-    `deferring` (a site that declares its weighed check, `check1_judge.Verdict.defers_to`), a worst row past
+    by default over PARITY, `_at_parity`), a row or a value it fails, and each leaf its draws leave
+    inconclusive; with `typical` (a final verdict), a leaf its pooled ratio leaves inconclusive passed by its
+    typical draw where that decides. Every factor is raised to `power`: WRITTEN against a reference as
+    written, else one. With `deferring` (a site that declares its weighed check,
+    `check1_judge.Verdict.defers_to`), a worst row past
     its factor that one degree of freedom of Dew's rules (`_Draws.ruled`: one element, or one value the row
     is scaled by) is left unresolved, for that check to judge
     in units of the reference's rounding there: at an element its computation amplifies (a step's update of
@@ -1859,8 +1829,7 @@ the budget, and a value not finite, which no later draw undoes. A row's and the 
 later look, as check 1's second stage judged them, final at the last."""
 
 
-def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, ratio_rule=None, power: int = 1,
-            deferring: bool = False,
+def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, power: int = 1, deferring: bool = False,
             evaluated: int | None = None) -> tuple[list[Finding], list[Finding], int]:
     """Check 1 over `drawn(start, stop)`, the draws of seeds start to stop, judged at its looks
     (`staged_site`, one reference): its findings, the leaves left inconclusive and the stage reached, 1
@@ -1868,16 +1837,16 @@ def _staged(drawn, seeds: int, label: str, *, two_stage: bool = True, ratio_rule
     check 1's stages, for comparison: tails PREVIOUS_TAILS, the interval as it is, the declared seeds and,
     only where a leaf's ratio is over PARITY, REDRAW times as many further ones."""
     if two_stage:
-        (found,), look, _ = staged_site([drawn], seeds, [label], [power], ratio_rule=ratio_rule,
-                                        deferring=deferring, evaluated=evaluated)
+        (found,), look, _ = staged_site([drawn], seeds, [label], [power], deferring=deferring,
+                                        evaluated=evaluated)
         return (*found, 2 if look > seeds else 1)
     draws = drawn(0, seeds)
     further = any(not _exact(draws.theirs[:, index]) and _judged(draws, index, PREVIOUS_TAILS)[0] > PARITY
                   for index in range(len(draws.names)))
     if further:
         draws = draws.joined(drawn(seeds, staged_units(seeds)))
-    return (*_judgement(draws, label, PREVIOUS_TAILS, contained=False, ratio_rule=ratio_rule, power=power,
-                        deferring=deferring), 2 if further else 1)
+    return (*_judgement(draws, label, PREVIOUS_TAILS, contained=False, power=power, deferring=deferring),
+            2 if further else 1)
 
 
 def site_tails(seeds: int, at: Sequence[int] | None = None) -> tuple[float, float]:
@@ -1891,7 +1860,7 @@ def site_tails(seeds: int, at: Sequence[int] | None = None) -> tuple[float, floa
 
 
 def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int, labels: Sequence[str],
-                powers: Sequence[int], *, ratio_rule=None, deferring: bool = False,
+                powers: Sequence[int], *, deferring: bool = False,
                 evaluated: int | None = None, at: Sequence[int] | None = None,
                 looked: list[tuple[int, list[list[Finding]]]] | None = None
                 ) -> tuple[list[tuple[list[Finding], list[Finding]]], int, list["_Draws"]]:
@@ -1947,8 +1916,8 @@ def staged_site(drawn_for: Sequence[Callable[[int, int], "_Draws"]], seeds: int,
             shared = dict(zip(asked, _shared_intervals(
                 [parts[index] if look >= len(parts[index].mine) else parts[index].between(0, look)
                  for index in asked], tails), strict=True))
-            return [_judgement(part, label, tails, typical=last and at is None, ratio_rule=ratio_rule,
-                               power=power, deferring=deferring, rated=look, looked=not two_stages,
+            return [_judgement(part, label, tails, typical=last and at is None, power=power,
+                               deferring=deferring, rated=look, looked=not two_stages,
                                settled=last or two_stages, ratios=ratios, bounds=shared.get(index))
                     for index, (part, label, power, ratios)
                     in enumerate(zip(parts, labels, powers, rated, strict=True))]

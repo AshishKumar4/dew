@@ -4,8 +4,8 @@ The data stage `Blocks` makes a packed row's blocks, each document's
 first tokens, its prompt, or a user's runs. The objective trains on
 them, scoring no target in its source's block, and a served prompt
 takes the same blocks (`prompt_blocks`). The trained loss agrees with
-float64 under the mask `block_causal` writes apart from Dew (check 1); a
-served rollout is bitwise the one a request carrying the trained blocks
+float64 (check 1); a served rollout is bitwise the one a request carrying
+the trained blocks
 gets; the counted targets are exact; with no prefix the loss is the
 causal one, bitwise.
 """
