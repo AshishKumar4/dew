@@ -518,6 +518,75 @@ def test_a_forced_xla_call_stays_xlas_on_a_mesh_of_auto_axes():
         assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
 
 
+def test_a_forced_xla_norm_marks_none_of_the_stream_it_forwards():
+    """A forced-XLA pre-norm of a product's stream (`norms.stream_rms_normalized`, `implementation="xla"`,
+    no branch: the stream returned as it came), both outputs live, compiled for a B300: the norm's own
+    operations carry `rime_no_fusion`, the product before it none, its dot Rime's Stage 5 fusion's to take,
+    however the marked lowering returns the stream it forwards."""
+    import jax
+    import jax.numpy as jnp
+    from kernel_compile import lowered_for
+
+    from dew._rime.composites.common import NO_FUSION
+    from dew.nn import norms
+    from dew.nn.kernels import compiling
+    from dew.telemetry import hlo
+
+    def step(x, w, scale):
+        return norms.stream_rms_normalized(x @ w, None, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                           scale_after_cast=False, fp32_statistics=True, implementation="xla")
+
+    held = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+    with generation.assumed("sm103"):
+        compiled = compiling.xla_compiled(
+            lowered_for(step, (held, held, jax.ShapeDtypeStruct((256,), jnp.bfloat16)), "sm103"), None)
+    (module,) = hlo.compiled_modules(compiled)
+    found = list(hlo.instructions(module))
+    products = [op for op in found
+                if op.opcode == "dot" or (op.custom_call_target or "").startswith("__cublas$")]
+    marked = [op for op in found if dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"]
+    assert products and marked, found
+    assert not any(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1" for op in products), products
+
+
+def test_a_forced_xla_grouped_product_stays_marked_through_xlas_ragged_fallback():
+    """A call-scoped forced-XLA BF16 grouped product (`gemm` of 256 rows over four 256x256 experts,
+    `grouped_matmul="xla"`), forward and backward, compiled for a B300 with XLA's ragged-dot fusion and
+    Triton ragged dot off, so its ragged dots expand into loops of dense group dots (`RaggedDotRewriter`):
+    every dot or cuBLAS call it leaves, within those loops too, carries `rime_no_fusion`, and Rime's Stage 5
+    fusion took none: the module launches no kernel of Rime's."""
+    import jax
+    import jax.numpy as jnp
+    from kernel_compile import lowered_for
+
+    from dew._rime.composites.common import NO_FUSION
+    from dew.nn.kernels import compiling
+    from dew.nn.kernels.gemm import gemm
+    from dew.telemetry import hlo
+
+    def forward(x, w, sizes):
+        with generation.chosen(grouped_matmul="xla"):
+            return gemm(x, w, sizes, out_dtype=jnp.bfloat16)
+
+    def backward(x, w, sizes):
+        return jax.grad(lambda x, w: jnp.sum(forward(x, w, sizes).astype(jnp.float32)), argnums=(0, 1))(x, w)
+
+    held = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((4,), jnp.int32))
+    options = {"xla_gpu_experimental_use_ragged_dot_fusion": False,
+               "xla_gpu_experimental_triton_ragged_dot": False}
+    for fn in (forward, backward):
+        with generation.assumed("sm103"):
+            compiled = compiling.xla_compiled(lowered_for(fn, held, "sm103"), options)
+        (module,) = hlo.compiled_modules(compiled)
+        found = list(hlo.instructions(module))
+        assert not [op.name for op in found if op.custom_call_target == "__rime$kernel"], fn.__name__
+        products = [op for op in found
+                    if op.opcode == "dot" or (op.custom_call_target or "").startswith("__cublas$")]
+        assert products and all(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"
+                                for op in products), [op.name for op in products]
+
+
 def test_a_rime_launch_chosen_within_a_forced_xla_call_stays_rimes():
     """A forced-XLA norm (`xla_passthrough`'s marker) whose activation chooses Rime's GEMM itself
     (`kernels.use(grouped_matmul="rime")`): the GEMM's launch is marked fusible and stays Rime's, the norm's
