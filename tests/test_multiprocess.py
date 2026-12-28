@@ -157,6 +157,27 @@ def test_a_frozen_model_a_pool_placed_is_stacked_into_its_bank_where_its_rows_li
             assert (case["rows_addressable"], case["placed"], case["stacked"]) == (False, True, True), name
 
 
+def test_a_pools_fit_whose_count_fails_on_its_unlogging_rank_refuses_on_every_rank_and_fits_again(tmp_path):
+    """A two-process fit keeping no rung record whose plan's FLOP count fails on the rank that logs none of
+    its counts refuses on every rank at its cleanup's agreement, that rank naming its count's failure and
+    its peer the failure; each rank's next fit trains (row 20788)."""
+    # A pool of its own keeping no compilation cache and no rung record, so no write of one waits on the
+    # count either: no cold run's cache directory of its own (`process_support.cold`) among them.
+    reports = run_pool("fit_uncounted", tmp_path / "pool", 2, timeout=300, environment={
+        "JAX_ENABLE_COMPILATION_CACHE": "false", "JAX_COMPILATION_CACHE_DIR": "", "DEW_RUNG_RECORDS": "",
+        "DEW_TEST_COLD_ROOT": ""})
+    assert [report["outcomes"] for report in reports] == [["PeerFailure", None], ["Uncounted", None]], reports
+
+
+def test_a_pools_public_compile_whose_count_fails_on_one_rank_refuses_on_every_rank(tmp_path):
+    """A two-process public compile (`Trainer.compile`) whose plan's FLOP count fails on one rank alone
+    refuses on every rank, the failing rank naming its count's failure and its peer the failure, at the
+    compile's agreement: no rank returns a step and waits at its first collective on a peer that left
+    (row 20789's review)."""
+    reports = run_pool("compile_agreed", tmp_path / "pool", 2, fsdp_size=1, timeout=300)
+    assert sorted(report["refused"] for report in reports) == ["PeerFailure", "Uncounted"]
+
+
 def test_a_pool_whose_held_out_share_holds_a_token_past_its_table_refuses_on_every_rank(tmp_path):
     """A two-process fit whose held-out split holds a token past its model's 64-row table in one rank's
     share (multiprocess_worker.VOCAB) refuses on every rank, the rank holding it naming the token

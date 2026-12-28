@@ -540,9 +540,9 @@ def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_br
         # The transaction must not keep the whole optimizer on device until it can decide
         # whether to accept the candidate, even under both loss scaling and a skip condition.
         from dew.telemetry.instrumentation import array_bytes
-        from dew.training.live_buffers import live_intervals
+        from dew.training.live_buffers import assignment_of
 
-        buffers = live_intervals(trainer.executable)
+        buffers = assignment_of(trainer.executable).intervals()
         assert buffers is not None
         copied = {op.name for op in hlo.instructions(module) if op.opcode == "copy-start"
                   and op.proto.shape.tuple_shapes[1].layout.memory_space}

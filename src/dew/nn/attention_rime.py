@@ -19,7 +19,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew._devices import deterministic_ops_requested
 from dew._rime import composites
-from dew._rime.composites.attention import LOG2E
+from dew._rime.composites.attention import LOG2E, stored_output_dtype
 from dew._rime.rows_dispatch import target_facts, target_sm
 from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
 from dew.nn.kernels import generation
@@ -165,8 +165,9 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
            key_rope: tuple[str, str] = ("half", "leading"),
            precision: str = "default", rounded: bool = False) -> tuple[jax.Array, jax.Array]:
     """A call on Rime's launch over bshd `[B, S, H, D]` operands (`value` None where the values are the
-    keys' leading `value_dim` columns): its f32 output `[B, Q, H, Dv]` and its softmax's natural log-sum-exp
-    `[B, H, Q]`, each differentiable; `bias`'s terms, `sinks`, the `gate`'s values, the queries' `prologue`'s
+    keys' leading `value_dim` columns): its output `[B, Q, H, Dv]` (f32, or the queries' 16-bit dtype where
+    the launch stores it so, `stored_output_dtype`) and its softmax's natural log-sum-exp `[B, H, Q]`, each
+    differentiable; `bias`'s terms, `sinks`, the `gate`'s values, the queries' `prologue`'s
     norm weight and the operands take their gradients in their own dtypes, the rotary angles none (constants
     of their positions). `scale` defaults to the head width's inverse root. The queries enter their
     `prologue` (QK-norm, RoPE) and the output its `gate` in the launch; the keys arrive normed, are rotated at
@@ -195,7 +196,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
         # A row of no mass reads NaN where the call hides no key, as jax.nn's softmax reads it: its value and
         # its derivative, its zeros over a NaN.
         massless = jnp.isneginf(jnp.moveaxis(lse, 1, 2))[..., None]
-        out = out / jnp.where(massless, jnp.float32(jnp.nan), jnp.float32(1.0))
+        out = out / jnp.where(massless, jnp.nan, 1.0).astype(out.dtype)
     return out, lse
 
 
@@ -226,7 +227,8 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
             spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
             dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
             gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
-            precision=statics.precision, reads=statics.reads, reached=statics.reached)
+            precision=statics.precision, reads=statics.reads, reached=statics.reached,
+            rounded=statics.rounded and not kept)
     out, lse2, tail = found[0], found[1], found[2]
     rest = list(found[3:])
     ungated = rest.pop(0) if kept and statics.gate is not None else out
@@ -253,7 +255,9 @@ def _route(statics: Statics) -> Callable:
         prologued = rest.pop(0) if statics.prologue is not None else query
         lse = lse2 / jnp.float32(LOG2E)
         residuals = (query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail)
-        return (out, lse), residuals
+        # Its value in the dtype its meaning's returns (`value_of`, whose launch stores it narrow where the
+        # call is rounded), its delta reading the f32 output kept above.
+        return (out.astype(stored_output_dtype(query, rounded=statics.rounded)), lse), residuals
 
     def value_of(query, key, value, gate, terms, sinks, norm, parts):
         keys = _rotated_keys(statics, key, parts)
@@ -271,7 +275,7 @@ def _route(statics: Statics) -> Callable:
 
     return bind(Statement("test_a_fused_attention_kernel_holds_every_order", meaning=value_of),
                 Realization(value_of, launch=True, forward=forward, pulled=pulled, primal=value_of,
-                            nested=False))
+                            nested=False, zero_cotangents=True))
 
 
 def _aligned(gradient, operand) -> list:
@@ -293,6 +297,11 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
     query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals
     dout, dlse = cotangents
+    # Only this full attention call knows whether the normalizer has another contributor.
+    # An unused LSE has a symbolic zero. A supplied cotangent can be nonzero even at one key.
+    output_only = dlse is None and sinks is None and statics.fill is None
+    if dout is None:
+        dout = zero_cotangent(ungated)
     # A caller that rounds the output already hands back a cotangent of that dtype.
     # The gated delta and backward consume the same effective cotangent. Keep the
     # gate pullback wide under accurate arithmetic and for unrounded callers.
@@ -308,11 +317,12 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     # is its keys' weights' (the products form), as a dropping call's is.
     delta, *through = composites.attention_surface_delta(
         prologued, keys, value, dout, ungated, lse2, tail,
-        dlse=dlse.astype(jnp.float32) / jnp.float32(LOG2E), gate=gated, products=sinks is not None, **given)
+        dlse=None if dlse is None else dlse.astype(jnp.float32) / jnp.float32(LOG2E),
+        gate=gated, products=sinks is not None, **given)
     effective, dgate = through if gated is not None else (dout, None)
     rotary = parts.rotary(statics)
     found = composites.attention_surface_backward(prologued, keys, value, effective, lse2, tail, delta,
-                                                  rotary=rotary, **given)
+                                                  rotary=rotary, output_only=output_only, **given)
     dq, dnorm = _query_pulled(statics, parts, query, norm, found[0], rotary)
     dk = found[1].astype(keys.dtype)
     dv = None if value is None else found[2].astype(value.dtype)

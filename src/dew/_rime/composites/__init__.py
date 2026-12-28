@@ -42,8 +42,6 @@ from .chunked import (
 )
 from .common import (
     COMPOSITE_VERSION,
-    DEFAULT_SCAN_THREADS,
-    SCAN_TILE_ELEMS,
     CompositeDeclined,
     CompositeOut,
     Launch,
@@ -105,9 +103,7 @@ from .walks import (
 
 __all__ = [
     "COMPOSITE_VERSION",
-    "DEFAULT_SCAN_THREADS",
     "GATES",
-    "SCAN_TILE_ELEMS",
     "Bias",
     "Carried",
     "CompositeDeclined",

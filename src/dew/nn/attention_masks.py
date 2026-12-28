@@ -724,7 +724,8 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     """The keys each query of a call sees as Rime's spans (`spans`), from the
     coordinates `scaled_dot_product_attention` takes: causality, a window, a chunk of `chunk` places
     (`chunk_mask`), documents (`CrossDocuments` aligned to their last keys), key lengths and starts, block
-    and image groups, and the keys' validity `key_valid` `[B, K]`, and each query's key runs `key_runs`
+    and image groups, the keys' validity `key_valid` (`[B, K]`, or `[B, H, K]` by query head, one head's
+    being every head's), and each query's key runs `key_runs`
     `[B, Q, R, 2]`, every row's `[Q, R, 2]` or every query's `[R, 2]`, whose union it may see
     (`spans`'s `runs`), its rows taken from the leading axis of the 4-D form alone so a shared
     form's queries or runs are never misread as rows, or that union packed (`KeyBits`, `[B, W, Q]`
@@ -774,8 +775,9 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
                           valid=key_valid, runs=runs, slots=slots)
 
 
-def _by_key_head(read, spans: KeySpans):
-    """Read shared intervals and packed words with each query head's key ids, or one shared set."""
+def by_key_head(read, spans: KeySpans):
+    """`read(spans)` with a query-head axis second: each query head's own where the key ids are each one's
+    (`[B, H, K]`), else one shared (`[B, 1, ...]`)."""
     if spans.key_ids is None or spans.key_ids.ndim == 2:
         return read(spans)[:, None]
     return jax.vmap(lambda ids: read(dataclasses.replace(spans, key_ids=ids)),
@@ -793,7 +795,7 @@ def visibility_mask(query_length: int, key_length: int, causal: bool, sliding_wi
                       key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
                       image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
                       places=places, chunk=chunk, query_slots=query_slots)
-    seen = _by_key_head(dense, spans)
+    seen = by_key_head(dense, spans)
     return seen if mask is None else jnp.logical_and(seen, mask)
 
 
@@ -846,7 +848,7 @@ def visible_rows(query_length: int, key_length: int, causal: bool, sliding_windo
                           key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
                           image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
                           query_slots=query_slots)
-        live = jnp.swapaxes(_by_key_head(reads, spans), 1, 2)[..., None]
+        live = jnp.swapaxes(by_key_head(reads, spans), 1, 2)[..., None]
         if mask is None:
             return live
         # A query gate keeps or hides the entire key set.

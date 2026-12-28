@@ -20,7 +20,16 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _facts
 from dew._cache import Carried, untraced
-from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
+from dew._cleanup import attempted
+from dew._coordination import (
+    agreed,
+    agreed_count,
+    agreed_values,
+    ended,
+    from_every_process,
+    interrupts_held,
+    interrupts_let,
+)
 from dew._devices import cuda_lowering, deviceless
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
@@ -58,7 +67,7 @@ from dew.state import (
 )
 from dew.telemetry.compiles import Compiles, Costs, Ledger, Program, Span, owning
 from dew.telemetry.hlo import modules_held
-from dew.telemetry.instrumentation import StepFlops, compiled_memory
+from dew.telemetry.instrumentation import CountedFlops, StepFlops, compiled_memory
 from dew.training import kept_steps
 from dew.training._candidates import (
     PlanTraces,
@@ -128,7 +137,14 @@ from dew.training.planning import (
 )
 from dew.training.policy import Remat
 from dew.training.profiling import pgle_runs
-from dew.training.rungs import keep_rung, plan_flops, recorded_rung, search_policy, step_digest
+from dew.training.rungs import (
+    fingerprint,
+    kept_counted,
+    plan_flops,
+    recorded_rung,
+    search_policy,
+    step_digest,
+)
 from dew.training.stages import gathering_planned
 from dew.training.transaction import outcome_of
 from dew.training.whole_step import whole_step_program
@@ -717,13 +733,19 @@ class Compiled:
     plan: JSON = None
     memory: JSON = None
     executable: jax.stages.Compiled | None = None
-    step_flops: StepFlops | None = None
+    counted: CountedFlops | None = None
+    """The FLOPs of a step, its split's microbatches, as their count gives them once done (`plan_flops`)."""
     links: Mapping[str, Link] = dataclasses.field(default_factory=dict)
     validation: Validation | None = None
     step: CompiledStep | None = None
     planned: Planned | None = None
     """The plan the step runs, as the run keeps it (`Planned.released`); none where a compile ahead reads its
     plan alone."""
+
+    @property
+    def step_flops(self) -> StepFlops | None:
+        """A step's FLOPs (`counted`), their count waited for; none where it planned none."""
+        return None if self.counted is None else self.counted.result()
 
     @property
     def prepare_executable(self) -> jax.stages.Compiled | None:
@@ -769,7 +791,7 @@ class DrawingStep:
     split: int
     draw: Callable[[int], int]
     """The run's count at a microbatch's global position (`PhasePasses.draw`)."""
-    flops: StepFlops | None
+    flops: CountedFlops | None
     """The cap's program's FLOPs a step."""
     run: CompiledStep | None = None
     counts: list[int] = dataclasses.field(default_factory=list)
@@ -781,7 +803,7 @@ class DrawingStep:
     """What binds each state a call returns to the key its counts draw under (`phase_passes.DrawBindings`), so
     a state this step made draws on as it drew (row 17806)."""
 
-    def drawn(self, interval: Interval, step: int) -> StepFlops | None:
+    def drawn(self, interval: Interval, step: int) -> CountedFlops | None:
         """The counts of the next call's microbatches at the run's dispatched microbatches
         (`Interval.microbatches`, the interval's count past them): a run's first step, its fresh start's
         microbatch 0, a checkpoint's microbatches where it counted them, else (a checkpoint of a run that drew
@@ -795,7 +817,7 @@ class DrawingStep:
         interval.microbatches += self.split
         self._draw()
         self.pending = True
-        return None if self.flops is None else dataclasses.replace(self.flops, bounded=self.flops.hardware)
+        return None if self.flops is None else dataclasses.replace(self.flops, bounded=True)
 
     def _draw(self) -> None:
         """The next call's counts, drawn at `position`, which moves past them."""
@@ -897,13 +919,18 @@ class _PretraceInfo(NamedTuple):
             staging_sites=self.staging_sites, split=split, rung=self.rung, examples=self.examples)
 
 
+type Kept = futures.Future[None] | futures.Future[StepFlops | None]
+"""What a run's end waits for (`StepCompiler.steps_kept`): a kept step's or a rung record's write, or a plan's
+FLOP count."""
+
+
 class StepCompiler[L, E](Ladder[L, E]):
     """Track the selected program per input layout and share the run's executables and link measurements."""
 
     def __init__(self, objective: Objective[L, E], links: Mapping[str, Link] | None,
                  ahead: AheadOfTime | None, phase_passes: PhasePasses[L, E], remat: Remat = "auto",
                  executables: HeldExecutables | None = None, *, remat_stated: bool | None = None,
-                 run: str | None = None):
+                 run: str | None = None, keeps: list[Kept] | None = None):
         self.objective = objective
         # The run its steps are kept for, by the directory a start resumes it from; None for one none resumes.
         self.run = run
@@ -955,8 +982,11 @@ class StepCompiler[L, E](Ladder[L, E]):
         # What each plan's step was looked for by, among those the run's earlier processes kept, None where a
         # step cannot be named, by what it is planned over (`_kept`).
         self._kept_names: dict[Hashable, str | None] = {}
-        self._keeps: list[futures.Future[None]] = []
-        """The writes of the steps this process keeps for the run's next one (`steps_kept`)."""
+        self._keeps: list[Kept] = [] if keeps is None else keeps
+        """What the run's end waits for (`steps_kept`): the writes of the steps this process keeps for the
+        run's next one, and the FLOP count of each plan made for the run (`_counting`), shared with a
+        compiler planning for it under another layout (`anew`'s); a later data phase's planner off the loop
+        waits for its own (`dew.training.ahead`)."""
 
     @contextlib.contextmanager
     def recording_pretrace(self) -> Iterator[None]:
@@ -1262,7 +1292,7 @@ class StepCompiler[L, E](Ladder[L, E]):
     def anew(self) -> StepCompiler[L, E]:
         """Reuse the trace settings under another layout without carrying over its plan."""
         return StepCompiler(self.objective, self.stated_links, self.ahead, self.phase_passes, self.remat,
-                            remat_stated=self.remat_stated, run=self.run)
+                            remat_stated=self.remat_stated, run=self.run, keeps=self._keeps)
 
     @property
     def unplaced(self) -> Planned | None:
@@ -1305,7 +1335,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         self, stepping: Stepping[L, E], state: TrainState, batch: Batch, mesh: Mesh,
         candidates: Sequence[int], links: Mapping[str, Link], placed: Variables, *,
         unplaced: int | Restoring | None, consume: bool,
-    ) -> tuple[Planned, StepFlops | None, JSON, Validation, Callable[[], None]] | None:
+    ) -> tuple[Planned, futures.Future[StepFlops | None], JSON, Validation, Callable[[], None]] | None:
         """Probe pre-trace AOT admission without tracing loss or mutating the compiler rung on miss
         (rows 18790, 18791, 18878)."""
         settings = stepping.settings
@@ -1358,7 +1388,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         extra = 0 if unplaced is None or callable(unplaced) else unplaced
         memory = memory_record(planned.executable, local_devices(mesh), planned.candidate.held + extra,
                                fits=True)
-        compiled = Compiled(split, plan_dict, memory, planned.executable, flops and split * flops,
+        compiled = Compiled(split, plan_dict, memory, planned.executable, CountedFlops(flops, split),
                             links, validation)
         signature = self.plan_signature(counted, stepping.shape)
         self._unplaced = Unplaced(signature, planned, compiled, keep, lambda _: None, ahead=True)
@@ -1445,7 +1475,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # The start's own compile, begun beside the search (`begun`), ended: its scratch held in the
             # allocators no more, which a reading during it counts (row 11712's review).
             if begun is not None:
-                futures.wait([begun.attempt])
+                ended(begun.attempt)
             devices = local_devices(mesh)
 
             def beyond(probe: Probe) -> bool:
@@ -1493,8 +1523,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         return self.sampled_step(compiled, words, bound)
 
     @staticmethod
-    def drawn(held: tuple[CompiledStep, StepFlops | None], interval: Interval,
-              step: int) -> tuple[CompiledStep, StepFlops | None]:
+    def drawn(held: tuple[CompiledStep, CountedFlops | None], interval: Interval,
+              step: int) -> tuple[CompiledStep, CountedFlops | None]:
         """A compiled step and its FLOPs (`held`), a drawing step's (`DrawingStep`) its next call's counts
         drawn at the microbatches `interval` counted, its FLOPs bound by its cap's."""
         compiled, flops = held
@@ -1513,7 +1543,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         rows 7884 and 10770)."""
         draw, planned = self.phase_passes.draw(words), cap.planned
         assert draw is not None and planned is not None and cap.step is not None
-        return DrawingStep(planned.split, draw, cap.step_flops, run=cap.step, bound=bound)
+        return DrawingStep(planned.split, draw, cap.counted, run=cap.step, bound=bound)
 
     def whole_program(self) -> OuterProgram:
         """The program a split step's whole runs on its microbatches' outputs (`whole_step_program`), each
@@ -1550,7 +1580,8 @@ class StepCompiler[L, E](Ladder[L, E]):
                     memory = memory_record(planned.executable, local_devices(mesh), planned.candidate.held,
                                            fits=True)
                     return planned, Compiled(planned.split, plan, memory, planned.executable,
-                                             flops and planned.split * flops, ahead_links, validation), keep
+                                             CountedFlops(flops, planned.split), ahead_links,
+                                             validation), keep
         name = self._kept_names.get(self._kept_key(batch, stepping.shape)) if keeps else None
         began = time.perf_counter()
         links = self.links(mesh)
@@ -1575,7 +1606,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         if (name is not None and self._last_pretrace is not None and whole
                 and time.perf_counter() - began >= jax.config.jax_persistent_cache_min_compile_time_secs):
             keep = self._keeping(name, stepping, state, batch, planned, plan, links, reads, keep)
-        return planned, Compiled(split, plan, memory, planned.executable, flops and split * flops, links,
+        return planned, Compiled(split, plan, memory, planned.executable, CountedFlops(flops, split), links,
                                  validation), keep
 
     def _keeping(self, asked: str, stepping: Stepping, state: TrainState, batch: Batch, planned: Planned,
@@ -1605,19 +1636,87 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         def kept() -> None:
             keep()
-            written = kept_steps.keep(name, packaged, mesh, reads, asked=asked if first else name)
-            if written is not None:
-                self._keeps.append(written)
+            # Handed to the drain as its thread begins (`_keep_rung`).
+            with interrupts_held():
+                written = kept_steps.keep(name, packaged, mesh, reads, asked=asked if first else name)
+                if written is not None:
+                    self._keeps.append(written)
         return kept
 
+    def _counting(self, recorded: JSON, executable: jax.stages.Compiled, named: str | None
+                  ) -> futures.Future[StepFlops | None]:
+        """The FLOP count of a plan's step (`plan_flops`), waited for at the end of the run it is planned for
+        (`steps_kept`) from the moment it begins, whether the run takes the plan or not: a provisional plan
+        searched again or abandoned, or one whose recording raised, leaves no count running past the run."""
+        # Handed to the drain as it begins (`_keep_rung`).
+        with interrupts_held():
+            flops = plan_flops(recorded, executable, named)
+            self._keeps.append(flops)
+        return flops
+
+    def _rung_kept(self, record_path: Path | None, key: Mapping[str, JSON], recorded: JSON,
+                   rung: dict[str, JSON], named: str | None, flops: futures.Future[StepFlops | None]
+                   ) -> Callable[[], None]:
+        """What keeps the plan's `rung` with its step's FLOPs at `record_path` (`kept_counted`), called as a
+        run takes the plan: written as their count is done, which a run's first steps do not wait for, and
+        waited for at its end beside the steps it keeps (`steps_kept`)."""
+        if record_path is None:
+            return lambda: None
+        return functools.partial(self._keep_rung, record_path, key, recorded, rung, named, flops)
+
+    def _keep_rung(self, record_path: Path, key: Mapping[str, JSON], recorded: JSON, rung: dict[str, JSON],
+                   named: str | None, flops: futures.Future[StepFlops | None]) -> None:
+        """`kept_counted`'s write, handed to the run's drain (`steps_kept`) as it is registered, interrupts
+        held (`interrupts_held`): one landing between left the drain waiting on the count alone, the run
+        unwinding while its record was written and its failure lost (row 20811's review)."""
+        with interrupts_held():
+            self._keeps.append(kept_counted(record_path, key, recorded, rung, named, flops))
+
     def steps_kept(self) -> None:
-        """Wait for every step kept for the run's next process to be written or to fail, then raise the first
-        failure of a cache whose errors JAX is asked to raise (`kept_steps.keep`): a run's cleanup, which its
-        processes agree on, so each raises, and which leaves none of its threads writing."""
-        writing, self._keeps = self._keeps, []
-        futures.wait(writing)
-        for written in writing:
-            written.result()
+        """Wait for every step kept for the run's next process to be written or to fail, and every plan's
+        FLOP count (`_counting`), then raise the first failure: a cache's whose errors JAX is asked to raise
+        (`kept_steps.keep`), a count's. A run's cleanup, which its processes agree on, so each raises, and
+        which leaves none of its threads writing or counting. Taken and waited for with interrupts held
+        (`interrupts_held`), handed on once all have ended, after the first failure where one raises: one
+        landing between would unwind the run with its work still running, and its failures lost."""
+        with interrupts_held():
+            # Taken in place: the compilers planning for the run share the list, and one may add to it
+            # meanwhile.
+            writing = self._keeps[:]
+            del self._keeps[:len(writing)]
+            # Each ended before any raises (`Future.exception` waits and returns its error), so none runs on.
+            for written in writing:
+                written.exception()
+            for written in writing:
+                written.result()
+
+    def drained[*Given, T](self, compile: Callable[[*Given], T], *given: *Given) -> T:
+        """A public compile's step (`Trainer.compile`, `compile(*given)`) once what its plans began is done
+        (`steps_kept_after`: their FLOP counts, the steps and records they keep), a failure of theirs its
+        own, none left for a later compile, fit or build; its outcome agreed by every process (`agreed`), so
+        one whose drain failed alone is heard by its peers, not left to hang them at a first collective."""
+        def done() -> T:
+            with self.steps_kept_after():
+                return compile(*given)
+
+        return agreed("compile", done)
+
+    @contextlib.contextmanager
+    def steps_kept_after(self) -> Iterator[None]:
+        """Within it a build (`dew.training.ahead.compile_ahead`, a public compile, a fit) whose end, failed
+        or not, waits for what its plans kept and counted (`steps_kept`): a failed build's own failure stays
+        the one raised, theirs noted on it, and none is left to fail the trainer's next build. Interrupts are
+        held from before the build begins anything and let in for the build alone (`interrupts_let`), so one
+        lands in the build or past its drain, never between, where it would leave the build's work, and its
+        failure, to the next build's drain (row 20823)."""
+        with interrupts_held():
+            try:
+                with interrupts_let():
+                    yield
+            except BaseException as failed:
+                attempted([("Kept step", self.steps_kept)], primary=failed)
+                raise
+            self.steps_kept()
 
     @contextlib.contextmanager
     def _kept(self, stepping: Stepping, state: TrainState, batch: Batch, candidates: Sequence[int]
@@ -1804,7 +1903,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                  mesh: Mesh, schedule: Schedule, resumed: JSON, trials: Trials | None,
                  frontier: bool, unplaced: int | Restoring | None, provisional: bool,
                  placed: Variables | None = None
-                 ) -> tuple[Planned, StepFlops | None, JSON, Validation, Callable[[], None]]:
+                 ) -> tuple[Planned, futures.Future[StepFlops | None], JSON, Validation, Callable[[], None]]:
         """Plan the step from its saved rung, report its FLOPs and validate the state it keeps."""
         settings = stepping.settings
         replicated = NamedSharding(mesh, P())
@@ -1900,10 +1999,9 @@ class StepCompiler[L, E](Ladder[L, E]):
         validation = stepping.validation(planned.candidate.prepared)
         rung = self.current()
         self._keep_plan(batch, rung, planned.split, policy)
-        flops, counted = plan_flops(recorded, planned.executable)
-        chosen = {**rung, 'split': planned.split, 'flops': counted}
-        keep = (functools.partial(keep_rung, record_path, key, chosen)
-                if record_path is not None and recorded != chosen else lambda: None)
+        named = fingerprint(planned.executable)
+        flops = self._counting(recorded, planned.executable, named)
+        keep = self._rung_kept(record_path, key, recorded, {**rung, 'split': planned.split}, named, flops)
         plan = settled(planned, probes, search, above, below)
         if stepping.staging.read_whole:
             # A transformation given built that kept every layer whole on every stage (`StageLocal.of`).
@@ -2010,7 +2108,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         record_path, key, recorded: JSON, frontier: bool, *,
         unplaced: int | Restoring | None = None, consume: bool = True, agreed_ready: bool = False,
         links: Mapping[str, Link] | None = None,
-    ) -> tuple[Planned, StepFlops | None, JSON, Validation, Callable[[], None]] | None:
+    ) -> tuple[Planned, futures.Future[StepFlops | None], JSON, Validation, Callable[[], None]] | None:
         """Load a validated `AheadOfTime` executable without tracing JAX, Rime, or Mosaic when its
         `pretrace_key` matches live inputs, topology, autotune state, links, examples budget, and rung
         (rows 18761, 18790, 18875, 18878, 18879)."""
@@ -2105,10 +2203,9 @@ class StepCompiler[L, E](Ladder[L, E]):
             self.ahead = None
             return None
         validation = stepping.validation(prepared)
-        flops, counted = plan_flops(recorded, step_exe)
-        chosen = {**rung, 'split': first, 'flops': counted}
-        write_rung = (functools.partial(keep_rung, record_path, key, chosen)
-                      if record_path is not None and recorded != chosen else lambda: None)
+        named = fingerprint(step_exe)
+        flops = self._counting(recorded, step_exe, named)
+        write_rung = self._rung_kept(record_path, key, recorded, {**rung, 'split': first}, named, flops)
         if consume:
             self.ahead = None
             self._keep_plan(batch, rung, first, policy)

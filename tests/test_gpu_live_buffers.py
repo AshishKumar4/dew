@@ -28,7 +28,7 @@ from live_buffers_support import counted, scanned_hidden, temporaries
 
 from dew._cache import uncached
 from dew.telemetry.instrumentation import compiled_memory
-from dew.training.live_buffers import live_intervals, peak_live
+from dew.training.live_buffers import assignment_of
 from dew.training.memory import LIMIT_EXIT
 
 pytestmark = [pytest.mark.gpu(reason="XLA:GPU's buffer assignment: its heap simulation and early exit"),
@@ -45,7 +45,8 @@ def _step(x, w):
 
 def test_a_compiles_intervals_hold_its_peak_buffers_at_each_allocations_peak():
     """At the first position a trace's charged intervals hold their most bytes, those covering it are the
-    buffers `peak_live` names of it, as XLA's own count of its peak reads the same simulation."""
+    buffers its assignment's live set names of it (`Assignment.live`), as XLA's own count of its peak reads
+    the same simulation."""
     def step(x, w):
         for _ in range(3):
             x = jnp.tanh(x @ w)
@@ -54,7 +55,7 @@ def test_a_compiles_intervals_hold_its_peak_buffers_at_each_allocations_peak():
     tile = jax.ShapeDtypeStruct((256, 256), jnp.float32)
     with uncached():
         compiled = jax.jit(jax.grad(step, has_aux=True)).lower(tile, tile).compile()
-    intervals, live = live_intervals(compiled), peak_live(compiled)
+    intervals, live = assignment_of(compiled).intervals(), assignment_of(compiled).live()
     assert intervals and all(each.complete for each in intervals)
     peaked = []
     for trace in {each.trace for each in intervals}:
@@ -71,7 +72,8 @@ def test_a_scans_stacked_residual_is_named_by_what_its_body_writes():
     rows = jax.ShapeDtypeStruct((16, 512, 256), jnp.float32)
     weight = jax.ShapeDtypeStruct((256, 256), jnp.float32)
     with uncached():
-        live = peak_live(jax.jit(jax.grad(scanned_hidden, argnums=1)).lower(rows, weight).compile())
+        compiled = jax.jit(jax.grad(scanned_hidden, argnums=1)).lower(rows, weight).compile()
+        live = assignment_of(compiled).live()
     assert live is not None
     stacked = [buffer for buffer in live if buffer.shape == (16, 512, 256)]
     assert ("hidden",) in {buffer.names for buffer in stacked}, stacked
@@ -97,5 +99,5 @@ def test_a_probe_on_the_devices_twin_states_the_devices_own_compile():
     stopped = compiled_memory(probe)
     assert stopped is not None and stopped.stopped
     assert stopped.temp == whole.memory_analysis().temp_size_in_bytes
-    assert peak_live(whole) is not None
-    assert peak_live(probe) == peak_live(whole)
+    assert assignment_of(whole).live() is not None
+    assert assignment_of(probe).live() == assignment_of(whole).live()

@@ -50,8 +50,9 @@ def stated(value) -> Hashable:
     stated (`Again`), so a graph sharing its parts at every level states in time and size linear in its
     parts, not in its paths (an answer two levels of which shared each part grew exponentially); a part
     holding itself, which no contents state, by itself (`Same`). A plain value (`_PLAIN`), and a tuple of
-    plain values, are their own statement, told before any part is walked: most questions and answers a trace
-    reads are one (a trace's context states 40 of them a call, `options.trace_context`)."""
+    plain values, are their own statement wherever they sit, told before any part is walked: most questions
+    and answers a trace reads are one (a trace's context states 40 of them a call,
+    `options.trace_context`)."""
     if type(value) in _PLAIN or (type(value) is tuple and _plain(value)):
         return value
     import jax
@@ -65,7 +66,9 @@ def stated(value) -> Hashable:
 
     def state(value) -> Hashable:
         kind = type(value)
-        if kind in _PLAIN:
+        # A plain value and a tuple of them state themselves wherever they sit, never a place among parts
+        # (`Again`): a question a restart asks again holds them as its arguments (a module's path twice).
+        if kind in _PLAIN or (kind is tuple and _plain(value)):
             return value
         if kind not in (tuple, list, dict):
             if isinstance(value, jax.Array):

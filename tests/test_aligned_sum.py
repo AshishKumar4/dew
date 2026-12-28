@@ -11,7 +11,7 @@ import pytest
 from contract_support import CANCELLING_LEVELS, MOST
 from reference_error import assert_as_exact
 
-from dew.nn.aligned import aligned_segment_sum, aligned_sum
+from dew.nn.aligned import aligned_sum
 from dew.telemetry.instrumentation import hlo_instructions
 
 _EXACT = {}
@@ -438,47 +438,12 @@ def test_an_elementwise_aligned_sum_split_over_a_mesh_is_computed_shard_by_shard
     assert value.sharding.is_equivalent_to(rows, value.ndim)
 
 
-def test_an_aligned_segment_sum_sums_each_segments_rows_exactly():
-    """`aligned_segment_sum` sums each row's product into the segment its table names, exactly, rounded
-    once: 2**240 and -2**240 beside 2**-28 in one segment give 2**-28; 2**128 (as 2**127 times 2) and
-    -2**105 give their finite difference, not inf; 256 and -255.5 times 2**-8 give 2**-9; a segment no row
-    names gives +0, one of -0 products alone -0 (row 1464)."""
-    big = jnp.float32(2.0 ** 120)
-    values = jnp.asarray([[1.0], [-1.0], [2.0 ** -28], [2.0], [-(2.0 ** -22)], [256.0], [-255.5]],
-                         jnp.float32)
-    scales = jnp.asarray([[big], [big], [1.0], [2.0 ** 127], [2.0 ** 127], [2.0 ** -8], [2.0 ** -8]],
-                         jnp.float32)
-    lifts = jnp.asarray([[2.0 ** 120], [2.0 ** 120], [1.0], [1.0], [1.0], [1.0], [1.0]], jnp.float32)
-    table = jnp.asarray([0, 0, 0, 1, 1, 2, 2], jnp.int32)
-    got = jax.jit(lambda: aligned_segment_sum([(values, scales, lifts)], table, 4))()
-    want = np.asarray([[2.0 ** -28], [np.float32(2.0 ** 128 - 2.0 ** 105)], [2.0 ** -9], [0.0]], np.float32)
-    np.testing.assert_array_equal(np.asarray(got), want)
-    # The segment no row names sums to +0, an empty sum's; one holding only -0 products to -0.
-    assert np.copysign(1.0, np.asarray(got)[3, 0]) == 1.0
-    negative = aligned_segment_sum([(jnp.asarray([[-0.0]], jnp.float32),)], jnp.asarray([0], jnp.int32), 2)
-    assert [np.copysign(1.0, value) for value in np.asarray(negative)[:, 0]] == [-1.0, 1.0]
-
-
 def _checked_map(local, inputs, outputs, *, axis="data"):
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), (axis,))
     return jax.shard_map(local, mesh=mesh, in_specs=inputs, out_specs=outputs, check_vma=True)
 
 
 SPLIT, WHOLE = jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()
-
-
-@pytest.mark.mesh(devices=2)
-def test_an_aligned_segment_sum_sums_its_segments_over_a_checked_maps_devices():
-    """Opposite segments of magnitude 2**140 across shards cancel and leave the small term."""
-    values = jnp.asarray([[2.0 ** 70], [2.0 ** -38], [-(2.0 ** 70)], [0.0]], jnp.float32)
-    scales = jnp.asarray([[2.0 ** 70], [1.0], [2.0 ** 70], [1.0]], jnp.float32)
-    tables = jnp.zeros((4,), jnp.int32)
-
-    def each_device(v, s, t):
-        return aligned_segment_sum([(v, s)], t, 1, ("data",))
-
-    got = jax.jit(_checked_map(each_device, (SPLIT,) * 3, WHOLE))(values, scales, tables)
-    np.testing.assert_array_equal(np.asarray(got), np.asarray([[2.0 ** -38]], np.float32))
 
 
 def checked_total(a, b, w):

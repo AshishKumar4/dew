@@ -33,6 +33,7 @@ from dew._cache import outside_pricing
 from dew._devices import (
     attached,
     device_memory,
+    device_peak,
     gpu_free_bytes,
     is_gpu,
     pool_at,
@@ -41,6 +42,7 @@ from dew._devices import (
     stated_share,
     xla_flag,
 )
+from dew._peaks import most
 from dew._records import JSON, integer, integers, json_value, listed, record, scoped
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
@@ -53,7 +55,14 @@ from dew.nn.expert_routes import exchange_axes, expert_axes
 from dew.nn.kernels import compiling
 from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
 from dew.nn.kernels.options import Option, compiler_options, merged
-from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
+from dew.nn.protocols import (
+    UPDATE_SCOPE,
+    KeepsOnHost,
+    OffloadsResiduals,
+    Recomputing,
+    RematChoosing,
+    TritonGemm,
+)
 from dew.nn.sharding import RESIDUAL, declared_axes, declared_dispatch, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
@@ -513,29 +522,20 @@ def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defa
     return {**found, 'gathered': True} if gathered else found
 
 
-def step_headroom(executable: jax.stages.Compiled, devices: Sequence, held: int = 0,
-                  built: int = 0, *, placed: bool = True) -> int | None:
-    """Return the bytes the tightest of `devices` has to spare once the step's memory is placed.
-
-    The step's temporaries and new outputs are placed next to `held` more bytes
-    that the loop keeps outside the step. The result is None if the executable or
-    a device reports no memory, a compile-only GPU reading as its stated memory holds them
-    (`device_memory`). The arguments (the state and the batch) are
-    already resident and counted as in use, and the donated state's buffers are
-    reused for the outputs that alias them; on a stated device, `built` bytes of them, which `held`
-    counts as the step's first call builds them, are not yet.
-
-    XLA's GPU step takes all its temporaries in one allocation, so it needs one
-    free block that large, not that many free bytes in total (`placeable`). Where the state is not `placed`
-    yet, `held` counting it, the devices' free bytes in all hold the step (`available`).
-    """
-    return step_admitted(executable, devices, held, built, placed=placed)[0]
-
-
 def step_admitted(executable: jax.stages.Compiled, devices: Sequence, held: int = 0, built: int = 0, *,
                   placed: bool = True) -> tuple[int | None, tuple[int, int, int] | None]:
-    """`step_headroom` of `executable` and the terms it admitted by (`admission`), each None where the
-    executable states no memory: one reading of its compiled memory for both."""
+    """The bytes the tightest of `devices` has to spare once the step's memory is placed, and the terms it
+    admitted by (`admission`), each None where the executable states no memory: one reading of its compiled
+    memory for both.
+
+    The step's temporaries and new outputs are placed next to `held` more bytes that the loop keeps outside
+    the step; a device reporting no memory gives None too, a compile-only GPU reading as its stated memory
+    holds them (`device_memory`). The arguments (the state and the batch) are already resident and counted as
+    in use, and the donated state's buffers are reused for the outputs that alias them; on a stated device,
+    `built` bytes of them, which `held` counts as the step's first call builds them, are not yet. XLA's GPU
+    step takes all its temporaries in one allocation, so it needs one free block that large, not that many
+    free bytes in total (`placeable`). Where the state is not `placed` yet, `held` counting it, the devices'
+    free bytes in all hold the step (`available`)."""
     stats = compiled_memory(executable)
     if stats is None:
         return None, None
@@ -548,20 +548,19 @@ MEMORY_STATS = ('bytes_limit', 'bytes_in_use', 'bytes_reserved', 'pool_bytes', '
 
 
 def peak_memory_gib(devices: Sequence) -> float | None:
-    """The largest allocator high-water mark among this process's `devices`, in GiB.
+    """The largest memory peak among this process's `devices` (`dew._devices.device_peak`), in GiB.
 
-    The logging tick reads this on process zero. It is the allocator's
-    lifetime peak, not an interval delta or a cross-process maximum. CPU
-    backends and allocators without peak_bytes_in_use report nothing.
+    The logging tick reads this on process zero. It is the client's
+    lifetime peak, not an interval delta or a cross-process maximum.
+    Where a device does not say its own (a CPU), nothing is reported.
     """
-    peaks = [stats['peak_bytes_in_use'] for device in devices
-             if 'peak_bytes_in_use' in (stats := device_memory(device))]
-    return max(peaks) / 1024 ** 3 if peaks else None
+    peak = most(device_peak(device) for device in devices)
+    return None if peak is None else peak / 1024 ** 3
 
 
 def admitted(devices: Sequence, resident: int, beside: int, temporaries: int, *,
              placed: bool = True) -> int | None:
-    """The allocator's admission of a compiled step (`step_headroom`): the bytes the tightest of `devices`
+    """The allocator's admission of a compiled step (`step_admitted`): the bytes the tightest of `devices`
     has to spare once the step's `temporaries` and `beside` more bytes are placed, with `resident` bytes in
     use already (`spare_bytes`); None where a device states no memory. A compile-only GPU's stated memory
     holds `resident` as it would (`device_memory`)."""
@@ -697,7 +696,7 @@ def outside_pool(device) -> int | None:
 
 
 def memory_record(executable: jax.stages.Compiled, devices: Sequence, held: int, *, fits: bool) -> JSON:
-    """What the fit check read for a compiled step, as `step_headroom` reads
+    """What the fit check read for a compiled step, as `step_admitted` reads
     it, and its answer `fits`: XLA's memory analysis of the step, `held`, and
     each of `devices`' allocator stats and free GPU bytes, in bytes. A step
     the check passed and the devices then refused is read from it, with the
@@ -896,11 +895,11 @@ class CodeBounded[K: Hashable, V]:
 
 @dataclasses.dataclass(frozen=True)
 class LiveSet:
-    """What a compile's live set at its peak (`dew.training.live_buffers.peak_live`: each buffer's dimensions'
-    provenance among the step's arguments) says of the step: the bytes of the buffers a microbatch's rows
-    scale (`scaled`: a dimension descends from a batch argument's row axis), and those whose provenance no
-    op states (`unknown`: an opaque kernel's). An argument's buffer (the state, the batch) is neither: no
-    split changes it."""
+    """What a compile's live set at its peak (`dew.training.live_buffers.Assignment.live`: each buffer's
+    dimensions' provenance among the step's arguments) says of the step: the bytes of the buffers a
+    microbatch's rows scale (`scaled`: a dimension descends from a batch argument's row axis), and those whose
+    provenance no op states (`unknown`: an opaque kernel's). An argument's buffer (the state, the batch) is
+    neither: no split changes it."""
 
     scaled: int
     unknown: int
@@ -1250,10 +1249,10 @@ def fits_everywhere(read: Callable[[], int | None], refusals: list[Exception]) -
 def step_fits(executable: jax.stages.Compiled | None, mesh: Mesh, held: int = 0,
               built: int = 0, *, placed: bool = True) -> tuple[bool, int | None]:
     """Whether the compiled step fits in the free memory of every device of `mesh`,
-    and this process's headroom (`step_headroom`), None where it reads none.
+    and this process's headroom (`step_admitted`), None where it reads none.
 
     Each device must also hold `held` more bytes, `built` of them among the step's arguments
-    (`step_headroom`), and the processes that hold them agree on the answer. A step that XLA
+    (`step_admitted`), and the processes that hold them agree on the answer. A step that XLA
     refused for memory (`compiled_if_it_fits`) does not fit, and its process still takes part in
     the agreement. Where the state is not `placed` yet, the devices' free bytes in all hold the step
     (`available`).
@@ -1314,7 +1313,6 @@ def refuse_wide_floats(state: TrainState, mesh: Mesh) -> None:
             f"params{wide[0]}{others} are stored in 64-bit floats, and a TPU has no float64: XLA "
             "rewrites it into pairs of float32, which are not IEEE doubles and have no "
             "nextafter. Store the parameters in float32 on a TPU, or train them on a CPU or a GPU.")
-
 
 
 def tiled_start[LossT, EffectsT](objective: Objective[LossT, EffectsT], templated: Callable[[], bool]
@@ -1424,7 +1422,9 @@ def remat_offloaded[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> b
 
 
 def _uses_host_offload[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool:
-    """Whether any trained module of `objective` actively configures host-memory residual offloading."""
+    """Whether any trained module of `objective` keeps anything in host memory: residuals its rung offloads,
+    as its record states them, or as it says (`KeepsOnHost`: a decoder's loop's recomputed passes, which no
+    record states, a wrapper's by its decoder)."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
 
     rec = recompute_record(objective)
@@ -1435,7 +1435,8 @@ def _uses_host_offload[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -
             return True
         if isinstance(entry, str) and (policy := REMAT_POLICIES.get(entry)) is not None and policy.offload:
             return True
-    return False
+    return any(isinstance(entry.module, KeepsOnHost) and entry.module.keeps_on_host()
+               for entry in objective.program_key() if entry.trained)
 
 
 def offloads[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool:
@@ -1456,8 +1457,6 @@ def moved[LossT, EffectsT](objective: Objective[LossT, EffectsT],
     objective.substitute([entry.module if module is None else module
                           for module, entry in zip(stepped, entries, strict=True)])
     return True
-
-
 
 
 DENSE = {"bfloat16": "bf16", "float8_e4m3fn": "fp8", "float8_e5m2": "fp8"}

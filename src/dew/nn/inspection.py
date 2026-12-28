@@ -341,20 +341,31 @@ def watching(modules: tuple[str, ...], *, histogram: bool = False,
         leaves[index] = tapped(first, module.get_variable(PROBES, PROBE), where, scale, histogram)
         return jax.tree.unflatten(tree, leaves)
 
-    _WATCHES[id(interceptor)] = modules
-    try:
-        with nn.intercept_methods(interceptor):
-            yield
-    finally:
-        del _WATCHES[id(interceptor)]
+    with reaching(interceptor, lambda module: any(_named(module, modules))):
+        yield
 
 
-_WATCHES: dict[int, tuple[str, ...]] = {}
-"""Each method interceptor an open `watching` block installed on Flax's stack, by its identity, with the
-globs it watches: the stack's own entry, so a watch is read where Flax holds it, whatever thread or context
-runs the module. Keyed by `id`, as a caller's interceptor on the stack may be an unhashable callable (row
-11877), and each read one lookup, never a walk another thread's exit shifts (the review of 3606, F2); an
-open block holds its interceptor alive, so no other object takes its identity while it is keyed."""
+@dataclasses.dataclass(frozen=True, eq=False)
+class Reaching:
+    """A method interceptor `reaching` installed on Flax's stack, with the modules whose own calls it may
+    intercept (`watched_by`): each installation its own, so overlapping ones of one interceptor (an adapted
+    model's calls, nested or on two threads) each keep theirs."""
+
+    interceptor: Callable
+    reaches: Callable[[nn.Module], bool]
+
+    def __call__(self, next_fun, args, kwargs, context):
+        return self.interceptor(next_fun, args, kwargs, context)
+
+
+@contextlib.contextmanager
+def reaching(interceptor: Callable, reaches: Callable[[nn.Module], bool]):
+    """Install `interceptor` on Flax's stack (`nn.intercept_methods`) stating the modules whose own calls
+    it may intercept, `reaches` (`watched_by`): a watch the ones its globs name, an adapter's branch the
+    ones it adapts and those holding them, so a rule standing in for any other's call keeps its route."""
+    with nn.intercept_methods(Reaching(interceptor, reaches)):
+        yield
+
 
 def _named(module: nn.Module, modules: tuple[str, ...]) -> tuple[bool, bool]:
     """Whether a glob of `modules` names `module`, by its class name or its path (`layers_3/attn`, and a
@@ -373,11 +384,11 @@ def _named(module: nn.Module, modules: tuple[str, ...]) -> tuple[bool, bool]:
 
 
 def watched_by(interceptor: Callable, module: nn.Module) -> bool:
-    """Whether a method interceptor on Flax's stack may intercept `module`'s own calls: any not a watch of
-    Dew's (`watching`), and a watch where a glob of it names `module` or a layer of the run it is (row 11820:
-    a watch of the MLPs leaves a cross-pass merge to its own rules)."""
-    modules = _WATCHES.get(id(interceptor))
-    return modules is None or any(_named(module, modules))
+    """Whether a method interceptor on Flax's stack may intercept `module`'s own calls: any installed
+    apart from `reaching` (a caller's own), and one installed by it where it reaches `module`: a watch
+    where a glob of it names `module` or a layer of the run it is (row 11820: a watch of the MLPs leaves a
+    cross-pass merge to its own rules), an adapter's branch where it adapts `module` or a projection in it."""
+    return not isinstance(interceptor, Reaching) or interceptor.reaches(module)
 
 
 def kept(inspected: Mapping, modules: tuple[str, ...]) -> set[tuple[str, ...]]:

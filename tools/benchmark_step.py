@@ -440,8 +440,7 @@ def measured_row(case: Case, config: BenchmarkConfig) -> Row:
         (warm,), (row,) = (json.loads(Path(f"{out}.{stage}").read_text()) for stage in ("warm", "measure"))
     return {**row, "compile_seconds": warm["compile_seconds"],
             "compile_cached": warm["compile_cache_hits"] > 0, "compiled_while_measured": compiled,
-            "peak_device_bytes": peak_memory.max_peak(peaks),
-            "peak_bytes_by_device": peaks}
+            **(peaks or peak_memory.Peaks()).row(), "peak_bytes_by_device": peaks and peaks.held}
 
 
 def ahead_name(case: Case) -> str:
@@ -793,7 +792,7 @@ def run(config: BenchmarkConfig, apart: bool) -> list[Row]:
                 else contextlib.nullcontext())
         with sink:
             row = (measured_row(case, config) if apart
-                   else {**measure(case, config), "peak_device_bytes": None, "peak_bytes_by_device": None})
+                   else {**measure(case, config), **peak_memory.Peaks().row(), "peak_bytes_by_device": None})
         rows.append(row)
         if not speaker:
             continue

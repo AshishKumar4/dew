@@ -1266,11 +1266,11 @@ def fixed_remat[**Given, Value](function: Callable[Given, Value]) -> Callable[Gi
 @dataclasses.dataclass(frozen=True)
 class RecomputeStatement:
     """What a model's remat rung recomputes in place of keeping it, as a compile's live set names it
-    (`dew.training.live_buffers.peak_live`): within its blocks (`scope`, a part of the `op_name` of each value
-    its blocks' forward makes, `RUNG_SCOPE`), but under a checkpoint no rung sets (`FIXED_SCOPE`), every value
-    `save` names none of where its rung keeps names (`save`, a checkpoint policy keeping those alone: the
-    unnamed ones too), else only the values it names `recompute` (a rung that recomputes those alone and keeps
-    the rest); no remat keeps all."""
+    (`dew.training.live_buffers.Assignment.live`): within its blocks (`scope`, a part of the `op_name` of each
+    value its blocks' forward makes, `RUNG_SCOPE`), but under a checkpoint no rung sets (`FIXED_SCOPE`), every
+    value `save` names none of where its rung keeps names (`save`, a checkpoint policy keeping those alone:
+    the unnamed ones too), else only the values it names `recompute` (a rung that recomputes those alone and
+    keeps the rest); no remat keeps all."""
 
     scope: str
     save: frozenset[str] | None
@@ -1301,6 +1301,16 @@ class OffloadsResiduals(Protocol):
     (`dew.training.ahead.compile_ahead`'s frontier)."""
 
     def recompute_offloaded(self) -> Self | None: ...
+
+
+@runtime_checkable
+class KeepsOnHost(Protocol):
+    """A model whose training step keeps something in pinned host memory: residuals its rung offloads, or
+    its loop's recomputed passes (`dew.nn.backbones.spanned.offloads`), whose transfers a step's compile
+    pipelines (`dew.training.memory.step_compiler_options`); a module around a decoder answers as its
+    decoder does (`dew.nn.wrapping.DecoderWrapper`)."""
+
+    def keeps_on_host(self) -> bool: ...
 
 
 @dataclasses.dataclass(frozen=True)

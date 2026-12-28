@@ -94,7 +94,7 @@ from dew.optim_schedules import schedule_states, settable_rates, with_config_rat
 from dew.registry import Unrecordable
 from dew.scores import Summary
 from dew.state import MODEL_STATE, Count, TrainState, drawn_in, occupied, update_open
-from dew.telemetry.instrumentation import StepFlops
+from dew.telemetry.instrumentation import CountedFlops, StepFlops
 from dew.telemetry.profile import active_profile, region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
 from dew.training import _cooling as cooling, compiler as _compiler, restoring as _restoring, streaming
@@ -1101,8 +1101,8 @@ class Trainer(Generic[Loss, Effects]):
         Orbax copies a checkpoint to host before `save` returns, provided `Checkpoints` names neither
         prioritized keys nor a concurrent transfer limit. The loader's batch is not donated. The plan takes
         the fewest microbatches at least recomputation, a compile-only GPU holding the memory stated for it,
-        at the pass count of the phase its batch was read in (`PhasePasses.scoped`)."""
-        return self._compiled_step(state, batch, trials, self.passes_words(state))
+        at its batch's phase's pass count (`PhasePasses.scoped`), drained, agreed (`StepCompiler.drained`)."""
+        return self._compiler.drained(self._compiled_step, state, batch, trials, self.passes_words(state))
 
     def _compiled_step(self, state: TrainState, batch: Batch, trials: Trials | None,
                        words: tuple[int, ...]) -> CompiledStep:
@@ -1324,7 +1324,8 @@ class Trainer(Generic[Loss, Effects]):
             # One inventory from placement through return. Checkpoint saves and
             # the final stored state can use the same unstack executables.
             with self._taking():
-                with exited(closing):
+                # Its plans' work drained as its loop ends, its own (`steps_kept_after`), before it closes.
+                with exited(closing), self._compiler.steps_kept_after():
                     with streaming.noting(self):
                         trained = self._training_loop(plan, run, profiler, profile, scope, state)
                     trained = dataclasses.replace(trained, compute=None)
@@ -1456,7 +1457,7 @@ class Trainer(Generic[Loss, Effects]):
             # Read under the axes the modules boxed, a stage-local run's stacked by stage, as `_groups` reads.
             with self._declared():
                 run.update_flops = self._config.update_flops(state.variables["params"])
-        compiled: CodeBounded[Hashable, tuple[CompiledStep, StepFlops | None]] = run.compiled
+        compiled: CodeBounded[Hashable, tuple[CompiledStep, CountedFlops | None]] = run.compiled
         seen = 0
         run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
@@ -1603,7 +1604,6 @@ class Trainer(Generic[Loss, Effects]):
                     ("Primed stream", unopened),
                     ("Profiler", stop_trace), ("Profile export", exported),
                     ("Checkpoint wait", None if checkpoints is None else checkpoints.wait),
-                    ("Kept step", self._compiler.steps_kept),
                     ("Display", self._display.close))
         try:
             attempted([(f"{label} cleanup", cleanup) for label, cleanup in cleanups if cleanup is not None],
@@ -2426,9 +2426,9 @@ class Trainer(Generic[Loss, Effects]):
         counted = prepare_counts(self.objective, batch, count_model=False)
         return counted if self._refusal is None else uncounted(counted, self.phase_passes.drawn_cap())
 
-    def _compiled_for(self, compiled: CodeBounded[Hashable, tuple[CompiledStep, StepFlops | None]],
+    def _compiled_for(self, compiled: CodeBounded[Hashable, tuple[CompiledStep, CountedFlops | None]],
                       state: TrainState, batch: Batch, run: FitRun, interval: Interval,
-                      reported: int | None = None) -> tuple[CompiledStep, StepFlops | None, TrainState]:
+                      reported: int | None = None) -> tuple[CompiledStep, CountedFlops | None, TrainState]:
         """Return this signature's step and FLOPs and the state to step. Settle evaluation work
         before a new signature can change the model or its plan. AutoPGLE may replace the original
         state with its trial copy, including after a ramp changes the window."""
@@ -2466,7 +2466,8 @@ class Trainer(Generic[Loss, Effects]):
             with region("compile"), run.held(), _compiler.host_admitted():
                 step = self._compiled_step(state, batch, trials, run.passes_words)
             planned = None if self._compiled is None else self._compiled.planned
-            run.hold_step(signature, (step, self.step_flops), self.executable, planned,
+            counted = None if self._compiled is None else self._compiled.counted
+            run.hold_step(signature, (step, counted), self.executable, planned,
                           self.phase_passes.program)
             seconds = time.perf_counter() - began
             settled_heap(run, compiled=True)

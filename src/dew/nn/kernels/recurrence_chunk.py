@@ -1679,20 +1679,6 @@ def rwkv6(hooks: recurrence.Hooks) -> bool:
             and not (hooks.delta or hooks.write_gate or hooks.gates or hooks.rated))
 
 
-def chunk_rounding(delta: bool, dtype, *, released: bool = False) -> bool:
-    """Whether a call of `dtype` on the delta rule's route (`chunk`, `GATED_DELTA`) takes the run's fast
-    forms' numbers (`fast_rounding`): a form whose upstream release is its bar (docs/design/testing.md) at
-    that release's rounding, the delta rule's, fla's (TF32 products in an fp32 call), and fla's simple GLA
-    without it (`released`, `simple_gla`): its states and scores bf16 at each product, its sums fp32 (fla
-    0.5.2 ops/common/chunk_h.py:84-151, chunk_o.py:88-139), not fp32's three parts whole, which fall far
-    behind fla's (row 6823); under the accurate forms it keeps them whole, its bar the recurrence a token at
-    a time. A form no release holds has no port, its bar the portable math at full fp32 (row 184's write
-    gate cell); a 16-bit call's rounded numbers are mamba_ssm's, the SSD's, which its scan's route alone asks
-    (`_rated_scan`). A write gate without the delta rule and Mamba-3's bf16 layer miss the portable math
-    under the fast forms, which so leave them whole."""
-    return fast_rounding(dtype) and (delta or released)
-
-
 def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_size: int,
                 max_segments: int | None = None, product: str = 'forward', wide: bool = True,
                 forked: Forked | None = None, report: bool = True) -> str:

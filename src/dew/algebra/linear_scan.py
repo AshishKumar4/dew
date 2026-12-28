@@ -127,31 +127,24 @@ def parts(update: Program, readout: Program, saturation: engine.Saturation) -> P
     reaches no affine form (the refusal says so where a limit stopped the saturation first), or reads the
     state through an equation whose algebra no constructor states."""
     made, read, atoms, stopped = _extracted(update, readout, saturation, pair=False)
-    erase = None
-    if made is None:
-        raise Refused("the update is not a decayed state, exp(z) a scalar's or each key's, plus a rank-one "
-                      "input and corrections of the decayed state or the state entering along the input's "
-                      f"vector or an erase's own{stopped}")
-    if (erased := terms.args_of(made, Affine.erased_before)) is not None:
-        base2, per_key, exponent, erase, correction, left, right = erased
-        erased = (base2, per_key, exponent, left, right, correction)
-    before = erased if erased is not None else terms.args_of(made, Affine.corrected_before)
-    corrected = before if before is not None else terms.args_of(made, Affine.corrected)
-    args = corrected if corrected is not None else terms.args_of(made, Affine.decayed)
-    across = None
-    if args is None and (two_sided := terms.args_of(made, Affine.decayed_across)) is not None:
-        base2, per_key, exponent, across, left, right = two_sided
-        args = (base2, per_key, exponent, left, right)
+    erase = across = before = args = None
+    if made is not None:
+        if (erased := terms.args_of(made, Affine.erased_before)) is not None:
+            base2, per_key, exponent, erase, correction, left, right = erased
+            erased = (base2, per_key, exponent, left, right, correction)
+        before = erased if erased is not None else terms.args_of(made, Affine.corrected_before)
+        corrected = before if before is not None else terms.args_of(made, Affine.corrected)
+        args = corrected if corrected is not None else terms.args_of(made, Affine.decayed)
+        if args is None and (two_sided := terms.args_of(made, Affine.decayed_across)) is not None:
+            base2, per_key, exponent, across, left, right = two_sided
+            args = (base2, per_key, exponent, left, right)
     if args is None:
         raise Refused("the update is not a decayed state, exp(z) a scalar's or each key's, plus a rank-one "
                       "input and corrections of the decayed state or the state entering along the input's "
                       f"vector or an erase's own{stopped}")
-    if read is None:
-        raise Refused("the readout is not the state contracted with a vector over its keys or its values "
-                      f"plus a part free of it{stopped}")
-    readout_args = terms.args_of(read, Affine.readout)
+    readout_args = None if read is None else terms.args_of(read, Affine.readout)
     values_read = readout_args is None
-    found = terms.args_of(read, Affine.applied) if values_read else readout_args
+    found = readout_args if read is None or not values_read else terms.args_of(read, Affine.applied)
     if found is None:
         raise Refused("the readout is not the state contracted with a vector over its keys or its values "
                       f"plus a part free of it{stopped}")

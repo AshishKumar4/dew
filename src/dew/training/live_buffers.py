@@ -14,9 +14,9 @@
 #
 # Modified by Dew: ported from jax/_src/peak_live.py, read as Dew's own
 # (the JAX fork's audit of 2026-11-26, its C01/C02).
-"""The buffers a compile holds: those live at the peak of each of its allocations (`peak_live`), and each over
-the part of a heap simulation's schedule it lives in (`live_intervals`), each with what made it, the
-`checkpoint_name` its value carries and its dimensions' provenance among the call's arguments.
+"""The buffers a compile holds: those live at the peak of each of its allocations (`Assignment.live`), and
+each over the part of a heap simulation's schedule it lives in (`Assignment.intervals`), each with what made
+it, the `checkpoint_name` its value carries and its dimensions' provenance among the call's arguments.
 
 XLA's buffer assignment names them (`BufferAssignmentProto`, its `peak_buffers` and `heap_simulator_traces`);
 the compile states its assignment in its memory analysis (XLA:CPU's, and the CUDA plugin's, which serves its
@@ -140,7 +140,7 @@ class LiveInterval(LiveBuffer):
     occupies at a position is each storage some interval covering it lies in, once, at the most of their
     `bytes`. `charged` says whether XLA's count of the allocation's peak charges it, from its start to its end
     (`_charged`): in a complete allocation's one trace, the charged intervals covering its peak position are
-    `peak_live`'s buffers of it. `bytes` is its slice of the allocation, as the assignment states it.
+    `Assignment.live`'s buffers of it. `bytes` is its slice of the allocation, as the assignment states it.
     """
 
     allocation: int
@@ -381,21 +381,6 @@ class RimePlan:
             uses=tuple((at, name) for at, name in self.readers.get(index, ())
                        if life["first"] <= at <= life["last"]))
             for index, life in self.spans)
-
-
-def peak_live(executable: jax.stages.Compiled) -> tuple[LiveBuffer, ...] | None:
-    """The buffers live at the peak of each of `executable`'s allocations (`Assignment.live`), whether its
-    compile ran whole or stopped after buffer assignment (`xla_gpu_experimental_early_exit`); None where the
-    backend states no assignment."""
-    read = assignment_of(executable)
-    return None if read is None else read.live()
-
-
-def live_intervals(executable: jax.stages.Compiled) -> tuple[LiveInterval, ...] | None:
-    """Each buffer of `executable`'s allocations over the part of a heap simulation's schedule it lives in
-    (`Assignment.intervals`); None where the backend states no assignment."""
-    read = assignment_of(executable)
-    return None if read is None else read.intervals()
 
 
 class Assignment:

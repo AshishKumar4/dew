@@ -496,7 +496,8 @@ def batched_launched(lhs: jax.Array, rhs: jax.Array, *, out_dtype, trans_rhs: bo
                      product: Product, whole: bool, interpret: bool) -> Callable | None:
     """Native `rime.batched_gemm` launch for plain 3D `[B, M, K] @ [B, N, K]^T` products
     (`templates.gemm.batched`), or None when the call should fold through `grouped_gmm` or XLA instead."""
-    if interpret or not trans_rhs or not whole or product.refusal is not None or product.promoted:
+    if (interpret or generation.draws() or not trans_rhs or not whole
+            or product.refusal is not None or product.promoted):
         return None
     if selection.forced(generation.Choice.GROUPED_MATMUL) not in (None, RIME.name):
         return None

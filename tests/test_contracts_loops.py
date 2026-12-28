@@ -271,6 +271,72 @@ def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does(blo
                     seeds=8, terms=False, truth_fn=_each(_step(kept.clone(dtype=jnp.float64))), examples=True)
 
 
+HOSTING = {"an offloaded residual": dataclasses.replace(REMAT_POLICIES["minimal_with_context_offload_q_proj"],
+                                                       spanned_local=True, spanned_chunk=2),
+           "its passes alone": dataclasses.replace(CHUNKED, spanned_offload=True)}
+"""Rungs that keep a cut window's recomputed passes in pinned host memory (`spanned.offloads`), each `CHUNKED`
+but for a residual it offloads (`RematPolicy.offload`) or for its loop's passes alone
+(`RematPolicy.spanned_offload`)."""
+
+
+HOSTED = [*((name, False) for name in HOSTING), ("its passes alone", True)]
+"""`HOSTING`'s rungs, and its loop's passes alone under a multimodal wrapper (row 20791: the wrapper keeps on
+the host what its decoder does, stating no remat of its own)."""
+HOSTED_IDS = [name + ", wrapped" * wrap for name, wrap in HOSTED]
+
+
+def _hosted(hosting: str, wrap: bool):
+    """`_window`'s cut window keeping its passes on the device (`CHUNKED`) and its twin under
+    `HOSTING[hosting]`, both under a multimodal wrapper where `wrap`."""
+    from block_support import wrapped
+
+    device = _window(remat=True)
+    host = device.clone(remat=HOSTING[hosting])
+    return (wrapped(device), wrapped(host)) if wrap else (device, host)
+
+
+@pytest.mark.parametrize(("hosting", "wrap"), HOSTED, ids=HOSTED_IDS)
+def test_a_cut_window_keeping_its_passes_on_the_host_computes_what_it_does_on_the_device(hosting, wrap):
+    """A cut window whose rung keeps its recomputed passes in host memory (`HOSTING`: each pass's entering
+    stream, bank and buffers beside its endpoints, `loop_window._window_dedup_forward`) computes what keeping
+    them on the device does (`CHUNKED`), value for value, its decoder bare or under a multimodal wrapper: its
+    loss along a tangent, logits, routers' scores and gradients, at two passes, its window's earlier steps
+    idle, and at six."""
+    device, host = _hosted(hosting, wrap)
+    draw = _drawn(device)(0)
+    for passes in (2, 6):
+        want, got = (jax.jit(_step(model))(*draw, jnp.int32(passes)) for model in (device, host))
+        for mine, theirs in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+            np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+
+@pytest.mark.parametrize(("hosting", "wrap"), HOSTED, ids=HOSTED_IDS)
+def test_a_cut_window_keeping_its_passes_on_the_host_keeps_each_pass_stream_there(hosting, wrap):
+    """A cut window whose rung keeps its recomputed passes in host memory (`HOSTING`) saves there each of its
+    passes' entering streams beside their endpoints, its window's scan's `[passes, *stream]` rows (traced,
+    never compiled), its decoder bare or under a multimodal wrapper; and the step a run compiles of it
+    pipelines XLA's host offloads, the wrapper answering whether its step keeps anything there as its decoder
+    does (`KeepsOnHost`, row 20791)."""
+    from jax.core import ShapedArray
+
+    from dew.objectives.lm import LMObjective
+    from dew.training import memory
+
+    _, model = _hosted(hosting, wrap)
+    decoder = _window(remat=True)
+    shape, window = (2, 12), decoder.loop.backprop_steps
+    program = jax.make_jaxpr(_step(model))(*_window_shapes(model, shape)).jaxpr
+    rows = [aval for eqn in equations(program)
+            if eqn.primitive is jax.lax.scan_p and eqn.params["length"] == window
+            for out in eqn.outvars[scan_counts(eqn)[1]:]
+            if isinstance(aval := out.aval, ShapedArray)
+            and aval.shape == (window, *shape, decoder.emb_features)]
+    assert rows and all(aval.memory_space is jax.memory.Space.Host for aval in rows), rows
+    with generation.assumed("sm103"):
+        options = memory.step_compiler_options(LMObjective(model, seq_len=8), devices=1)
+    assert options is not None and options.get("xla_gpu_enable_pipelined_host_offloading") is True, options
+
+
 @pytest.mark.parametrize("blocks", [2, 4], ids=["one run", "two runs"])
 def test_a_cut_residual_read_window_keeps_one_history_of_endpoints(blocks):
     """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts stacks one
@@ -386,30 +452,36 @@ B300_OFFLOADS = {"a span's own, saving": ("saving", False, False),
                  "a span's own, offloading": ("offloading", False, False),
                  "a cut window's endpoints, saving": ("saving", True, False),
                  "a cut window's endpoints, offloading": ("offloading", True, False),
-                 "a cut window's banks a pass, offloading": ("offloading", True, True)}
+                 "a cut window's banks a pass, offloading": ("offloading", True, True),
+                 "a span's own, its passes hosted": ("hosting", False, False),
+                 "a cut window's history, its passes hosted": ("hosting", True, False)}
 """The B300 compiles of `test_an_offloading_rungs_spans_and_windows_offload_on_a_b300`, a case each (each
-compile a cold train's minutes): a rung saving or offloading a residual, its passes recomputed by none or a
-cut window's, its reads gated a step apart."""
+compile a cold train's minutes): a rung saving or offloading a residual, or saving every one and keeping its
+loop's recomputed passes on the host (`RematPolicy.spanned_offload`), its passes recomputed by none or a cut
+window's, its reads gated a step apart."""
 
 
 @pytest.mark.parametrize("case", list(B300_OFFLOADS))
 def test_an_offloading_rungs_spans_and_windows_offload_on_a_b300(case):
     """A looped step's compile for a B300, its whole stack its loop's block, holds host memory only under a
-    rung that offloads a residual (`RematPolicy.offload`): a span's own, where its passes are recomputed by
-    none, and the endpoints of a cut window's recomputed passes, whether it keeps one history of them or, its
-    reads gated a step apart (`ResidualReads.step_gate`), a bank a pass."""
+    rung that offloads a residual (`RematPolicy.offload`), or that keeps its loop's passes on the host
+    (`RematPolicy.spanned_offload`) where the loop recomputes them (`Loop.checkpoints`): a span's own, where
+    its passes are recomputed by none, and a cut window's recomputed passes, whether it keeps one history of
+    their endpoints or, its reads gated a step apart (`ResidualReads.step_gate`), a bank a pass."""
     from test_loop import tiny
 
     named, recomputed, gated = B300_OFFLOADS[case]
     kept = (Residual.K_PROJ, Residual.V_PROJ)
-    rung = {"saving": RematPolicy(save=(Residual.Q_PROJ, *kept), spanned_local=True),
+    saving = RematPolicy(save=(Residual.Q_PROJ, *kept), spanned_local=True)
+    rung = {"saving": saving, "hosting": dataclasses.replace(saving, spanned_offload=True),
             "offloading": RematPolicy(save=kept, offload=(Residual.Q_PROJ,), spanned_local=True)}[named]
-    loop = {"steps": 3, "remat": True, "backprop_steps": 2} if recomputed else {"steps": 2, "remat": False}
+    # Two passes in the window, of four: a cut a window takes (`loop_window.window_taken`).
+    loop = {"steps": 4, "remat": True, "backprop_steps": 2} if recomputed else {"steps": 2, "remat": False}
     rule = dataclasses.replace(WINDOW_READS, block_size=2, step_gate=gated)
     model = tiny(num_layers=4, dtype="float32", remat=rung,
                  loop=Loop(**loop, layers=(0, 4), step_norm=False, sampler="exp", rule=rule))
     used = _on_a_b300(model, (4, 12), attention="xla").memory_analysis().host_temp_size_in_bytes
-    assert (used > 0) is (named == "offloading"), (case, used)
+    assert (used > 0) is (named == "offloading" or (named == "hosting" and recomputed)), (case, used)
 
 
 def test_a_layers_taps_add_to_it_whichever_mapping_holds_it():

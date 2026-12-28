@@ -43,7 +43,7 @@ from ..derivatives import (
     zero_like,
 )
 from ..dropout import adapter_dropout
-from ..host_memory import fetched, fetched_at, on_host
+from ..host_memory import fetched, fetched_at, hosted, on_host
 from ..inputs import AttentionMetadata
 from ..kv_cache import AdmittedRows, holding
 from ..kv_retention import kept_rows
@@ -469,7 +469,8 @@ def _split_diff(tree):
 @dataclasses.dataclass(frozen=True)
 class _StagedWindow:
     """Single typed staged contract for `_dedup_window_passes` (plain meaning, forward capture, and reverse
-    replay programs, unified hoisted index maps, saved output avals, and shared endpoint offload policy)."""
+    replay programs, unified hoisted index maps, saved output avals, and whether its passes' history lies in
+    host memory, `hosted`, `spanned.offloads`'s)."""
 
     plain: Callable
     forward: Callable
@@ -479,18 +480,25 @@ class _StagedWindow:
     idx_rep: tuple[int, ...]
     sown_avals: object
     extra_avals: object
-    offload_endpoints: bool
+    hosted: bool
+
+
+def _step_entry(tree, index):
+    """Each leaf's entry `index` along its leading (pass) axis in device memory: brought from host memory
+    where it lies there (`fetched_at`), sliced where it is otherwise."""
+    return jax.tree.map(lambda leaf: (fetched_at(leaf, index, 0) if on_host(leaf)
+                                      else jax.lax.dynamic_index_in_dim(leaf, index, 0, keepdims=False)),
+                        tree)
 
 
 def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, rows_in,
                           steps_in, cut_in, op_in, hoisted_in):
     """Forward scan for `_dedup_window_passes`: saves `init_ep` once and each step's outgoing endpoint bank
-    `out_eps` (`W + 1` banks total instead of `2W`), offloaded to pinned host memory when
-    `staged.offload_endpoints` holds (`spanned.offloads`)."""
+    `out_eps` (`W + 1` banks total instead of `2W`) beside each step's input stream, bank and buffers and
+    its extras, all of them in pinned host memory where `staged.hosted` holds (`spanned.offloads`)."""
     h_f = [hoisted_in[i] for i in staged.idx_fwd]
-    offload_ep = staged.offload_endpoints
-    init_ep = _window_offsets(b0).endpoints
-    init_ep_saved = jax.device_put(init_ep, jax.memory.Space.Host) if offload_ep else init_ep
+    kept = hosted if staged.hosted else (lambda tree: tree)
+    init_ep_saved = kept(_window_offsets(b0).endpoints)
     zero_sows = jax.tree.map(zero_like, staged.sown_avals)
     zero_extra = jax.tree.map(zero_like, staged.extra_avals)
 
@@ -505,12 +513,8 @@ def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, 
             return c, zero_sows, zero_extra
 
         new_carry, sown_i, extra_i = jax.lax.cond(s_i >= 1, run_s, skip_s, carry)
-        next_endpoints = _window_offsets(new_carry[1]).endpoints
-        saved_ep = jax.device_put(next_endpoints, jax.memory.Space.Host) if offload_ep else next_endpoints
-        saved_extra = (jax.tree.map(
-            lambda leaf: jax.device_put(leaf, jax.memory.Space.Host) if differentiable(leaf) else leaf,
-            extra_i) if offload_ep else extra_i)
-        return new_carry, (x_in, _with_endpoints(b_in, ()), bf_in, saved_ep, saved_extra, sown_i)
+        ends = _window_offsets(new_carry[1]).endpoints
+        return new_carry, (*kept((x_in, _with_endpoints(b_in, ()), bf_in, ends, extra_i)), sown_i)
 
     final_carry, (x_ins, b_no_ep_ins, bf_ins, out_eps, extras, sows_all) = jax.lax.scan(
         step, (x0, b0, bf0), (rows_in, steps_in, rngs_in))
@@ -518,11 +522,11 @@ def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, 
 
 
 def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, cotangent, live):
-    """Reverse scan for `_dedup_window_passes`: reads `ep_in` from `init_ep` / `out_eps[t - 1]` (fetching
-    from host memory when offloaded), hands each scan its slice of `out_eps[t]` beside its saved values
-    via `SpanReads.replay_record`, and differentiates every trainable operand."""
+    """Reverse scan for `_dedup_window_passes`: on each step that ran (`s_i >= 1`) alone, reads `ep_in` from
+    `init_ep` / `out_eps[t - 1]` and the step's saved stream, bank, buffers and extras (`_step_entry`,
+    fetching from host memory where they were offloaded), hands each scan its slice of `out_eps[t]` beside
+    its saved values via `SpanReads.replay_record`, and differentiates every trainable operand."""
     init_ep, x_ins, b_no_ep_ins, bf_ins, out_eps, extras = saved
-    offload_ep = staged.offload_endpoints
     w, s, o, rngs_in, _x0, _b0, _bf0, rows_in, steps_in, cut_in, op_in, hoisted_in = operands
     d_final_carry, d_sows_all = cotangent
     inert_sow = jax.tree.map(
@@ -536,28 +540,18 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
     zero_row = None if rows_in is None else jax.tree.map(lambda leaf: jnp.zeros_like(leaf[0]), rows_in)
 
     def back(carried, xs):
-        t, r_i, s_i, rng_i, x_in, b_no_ep, bf_in, d_sow_i = xs
-        prev_t = jnp.maximum(t - 1, 0)
-        if offload_ep:
-            ep_in = jax.lax.cond(
-                t == 0, lambda _: fetched(init_ep), lambda _: fetched_at(out_eps, prev_t, 0), None)
-            ep_out = fetched_at(out_eps, t, 0)
-        else:
-            ep_in = jax.lax.cond(
-                t == 0, lambda _: init_ep,
-                lambda _: jax.lax.dynamic_index_in_dim(out_eps, prev_t, 0, keepdims=False), None)
-            ep_out = jax.lax.dynamic_index_in_dim(out_eps, t, 0, keepdims=False)
-        extra_i = jax.tree.map(
-            lambda leaf: (fetched_at(leaf, t, 0) if on_host(leaf)
-                          else jax.lax.dynamic_index_in_dim(leaf, t, 0, keepdims=False)),
-            extras)
-        b_in = _with_endpoints(b_no_ep, ep_in)
+        t, r_i, s_i, rng_i, d_sow_i = xs
         d_sow_restored = jax.tree.map(
             lambda zero, cot: cot if zero is None else zero, inert_sow, d_sow_i,
             is_leaf=lambda leaf: leaf is None)
 
         def run_bwd(acc):
             dc, dw_a, ds_a, do_a, dop_a, dh_a = acc
+            ep_in = jax.lax.cond(t == 0, lambda _: fetched(init_ep),
+                                 lambda _: _step_entry(out_eps, jnp.maximum(t - 1, 0)), None)
+            x_in, b_no_ep, bf_in, ep_out, extra_i = _step_entry(
+                (x_ins, b_no_ep_ins, bf_ins, out_eps, extras), t)
+            b_in = _with_endpoints(b_no_ep, ep_in)
 
             def step_diff(w_, s_d, o_d, x_, b_, bf_, r_, op_d, h_d):
                 h_all = rebuild_h(h_d)
@@ -578,8 +572,7 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
     start = (d_final_carry, jax.tree.map(zero_cotangent, w), jax.tree.map(zero_cotangent, s_diff),
              jax.tree.map(zero_cotangent, o_diff), jax.tree.map(zero_cotangent, op_diff),
              jax.tree.map(zero_cotangent, h_diff))
-    xs = (jnp.arange(window, dtype=jnp.int32), rows_in, steps_in, rngs_in, x_ins, b_no_ep_ins, bf_ins,
-          d_sows_scan)
+    xs = (jnp.arange(window, dtype=jnp.int32), rows_in, steps_in, rngs_in, d_sows_scan)
     ((d_x0, d_b0, d_bf0), d_w_total, d_s_total, d_o_total, d_op_diff_total,
      d_h_diff_total), d_rows_all = jax.lax.scan(back, start, xs, reverse=True)
     computed = (d_w_total, s_cotangents(d_s_total), o_cotangents(d_o_total), None, d_x0, d_b0, d_bf0,

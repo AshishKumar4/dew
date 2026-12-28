@@ -759,3 +759,55 @@ with sharding.scanned_run(("backbone", "layers_4_6"), 4):
 print(json.dumps([outside, inside]))
 """, str(record), platforms="cpu")
     assert answers == [True, False]
+
+
+def test_a_restart_asks_a_fact_of_a_modules_path_at_its_stores_root_again():
+    """A fact a restart asks again (`restarts.moved_fact`) of the module at the root of the store it is
+    applied in (`sharding.scanned_layers(())`, whose path and the place it is stored at are one empty tuple)
+    holds as it was told: a tuple of plain values states itself wherever it sits (`_facts.stated`), never as
+    a place among the parts stated before it (`_facts.Again`), which the restart handed on as the path
+    (row 20794's train: a pushed adapter's export)."""
+    import json
+
+    from dew import _facts
+    from dew.nn import sharding
+    from dew.nn.kernels import restarts
+
+    with _facts.recording() as reads:
+        assert sharding.scanned_layers(()) is None
+    assert restarts.moved_fact((0,))(json.loads(json.dumps(restarts.facts_told(reads, (0,))))) is None
+
+
+def test_a_scanned_run_within_another_runs_a_module_at_each_layer_of_both():
+    """A module within a scanned run within another's layer (a decoder a mixer runs) runs at each layer of
+    the inner run at each layer of the outer (`sharding.scanned_layers`), and reads its parameters at the
+    inner run's first layer within the outer's (`sharding.stored_names`): row 20803, where both read the
+    outer run alone and an inner layer's adapter target matched no path."""
+    from dew.nn import sharding
+
+    inner = ("layers_0_1", "self_attn", "inner", "layers_0_1")
+    with sharding.scanned_run(("layers_0_1",), 0), sharding.scanned_run(inner, 0):
+        held = sharding.scanned_layers((*inner, "self_attn", "q_proj"))
+        stored = sharding.stored_names(("params", *inner, "self_attn", "q_proj", "kernel"), ())
+    assert sorted(held) == [(f"layers_{outer}", "self_attn", "inner", f"layers_{layer}", "self_attn",
+                             "q_proj") for outer in range(2) for layer in range(2)]
+    assert stored == ("params", "layers_0", "self_attn", "inner", "layers_0", "self_attn", "q_proj", "kernel")
+
+
+def test_a_trees_holes_take_a_mask_as_they_take_a_predicate():
+    """`programs.holes` keeps the leaves a mask marks (one bool per leaf in JAX's flatten order, a dict's by
+    its sorted keys) as it keeps those a predicate selects, equal leaves apart by their places, its `fill`
+    putting values back in those places and every other leaf as it was; a mask shorter or longer than the
+    leaves refused (row 8839)."""
+    from dew.nn import programs
+
+    tree = ({"b": 7, "a": 7}, [7, 4.0])
+    # Flatten order: a's 7, b's 7, the list's 7, 4.0.
+    kept, fill = programs.holes(tree, [False, True, False, True])
+    assert kept == [7, 4.0]
+    assert fill([20, 30]) == ({"b": 20, "a": 7}, [7, 30])
+    by_predicate, _ = programs.holes(tree, lambda leaf: leaf == 4.0)
+    assert by_predicate == [4.0]
+    for mask in ([True, False], [True, False, False, False, True]):
+        with pytest.raises(ValueError):
+            programs.holes(tree, mask)

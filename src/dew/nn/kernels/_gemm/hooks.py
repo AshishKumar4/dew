@@ -50,11 +50,6 @@ class Hooks:
     by group its epilogue takes read at the tile's group, never spread over its rows (`axes.hook_axes`'
     `selected`, row 17738), a kernel gradient's binding's, never a caller's, so a call of no hooks keeps
     `NO_HOOKS`."""
-    handed: object = None
-    """A grouped call's epilogue no fragment of its output computes (a row reading another's, `a + a[:1]`),
-    bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the
-    call is handed to XLA's whole-output program once its route is chosen (`grouped_matmul._output_launch`,
-    row 15319)."""
     store_required: bool = False
     """The gradient launch must store the epilogue result itself. A split that only writes
     partials and applies the hook after a separate reduction cannot implement this binding."""
@@ -303,7 +298,7 @@ class ColumnLocal:
     """Each row's value and cotangent read only that row, also in a tile across two groups."""
     unit: int = 1
     """The columns a slice computes its own in whole multiples of: one where any slice does (a declared
-    hook's), an output form's blocks where its restriction proves no narrower (`locality.proven`)."""
+    hook's), an output form's blocks where `locality.local_hook` proves no narrower."""
 
     def __call__(self, *tiles):
         return self.hook(*tiles)
@@ -343,7 +338,7 @@ class PulledPrologue:
 
 def local_unit(hook) -> int | None:
     """The columns `hook` computes its own slices of in whole multiples of (`ColumnLocal.unit`: declared, or
-    bound so where its whole program's restriction proves it, `locality.proven`), None where it is not
+    proven via `locality.local_hook`), None where it is not
     local, as a launch holds it: through the form every launch takes it in (`tuning.Prepared`'s source; the
     algebra's rewrite computes its function) and its side tiles' dimensions of one given back
     with their logical singleton dimensions. A launch's read-out reads it a chunk of whole units

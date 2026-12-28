@@ -30,6 +30,7 @@ from qwen35 import MODEL, OPTIMIZER, REVISION, SCHEDULE, WHOLE_PEAK_SCOPE, input
 from reference_source import git_head
 from work import measure
 
+from dew._devices import device_peak
 from dew.inputs import Field, InputSpec
 from dew.interop import Pretrained
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -167,9 +168,7 @@ def train(args, trainer, state, compiled, batch):
         finite.append(valid)
     jax.block_until_ready(state)
     seconds = time.perf_counter() - started
-    peak = (jax.local_devices()[0].memory_stats() or {}).get("peak_bytes_in_use")
-    if not args.smoke and peak is None:
-        raise RuntimeError("GPU allocator supplied no peak_bytes_in_use")
+    peak = device_peak(jax.local_devices()[0])
     samples = []
     for _ in range(args.steps):
         started = time.perf_counter()
@@ -228,7 +227,7 @@ def run(args) -> dict:
                    "step_ms_samples": [sample * 1000 for sample in samples],
                    "samples_scope": "diagnostic synchronized pass after timing; not gate samples"},
         "memory": {"whole_peak_bytes": peak_bytes, "whole_peak_scope": WHOLE_PEAK_SCOPE,
-                   "whole_peak_metric": "jax.local_devices()[0].memory_stats()['peak_bytes_in_use']",
+                   "whole_peak_metric": "dew._devices.device_peak(jax.local_devices()[0])",
                    "peak_allocated_bytes": peak_bytes,
                    "peak_allocated_gib": None if peak_bytes is None else peak_bytes / 2**30,
                    "scope": WHOLE_PEAK_SCOPE},

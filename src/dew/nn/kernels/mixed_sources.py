@@ -635,13 +635,17 @@ def _expanded(read: _Read, values: jax.Array) -> jax.Array:
     return _expanded_rows(read.per, values)
 
 
-def _normalized_stream(values: list[jax.Array], starts, eps: float, dtype=None) -> jax.Array:
-    """The start-weighed stream `Σ_s ω_s v_s` RMS-normalized in `values[0]`'s wide dtype, optionally rounded
-    once to `dtype`: shared by `_adapted_reference` and `portable_departure` (row 17781)."""
-    wide = values[0].dtype
+def _normalized_stream(values: Sequence[jax.Array], starts, eps: float, wide, dtype=None
+                       ) -> tuple[jax.Array, jax.Array]:
+    """The stream `Σ_s ω_s v_s`, its starts `ω_s` in `wide` and each term promoted as its source's dtype
+    and `wide` promote, RMS-normalized and optionally rounded once to `dtype`, beside its inverse RMS
+    `[...]`. The inverse weighs each start, so no wide `[R, D]` stream is held across the RMS reduction and
+    the cast. The one normalization of a read's meaning (`_factored_read`) and of its portable form
+    (`portable_departure`), rows 17781 and 18792."""
     stream = _weighed([jnp.asarray(start, wide) for start in starts], values)
-    normed = stream * rms_statistics(stream, eps)[1]
-    return normed if dtype is None else normed.astype(dtype)
+    inverse = rms_statistics(stream, eps)[1]
+    normed = _weighed([jnp.asarray(start, wide) * inverse for start in starts], values)
+    return (normed if dtype is None else normed.astype(dtype)), inverse[..., 0]
 
 
 def _shares_from_scores(scores: jax.Array, *, anchored: bool, valid: jax.Array | None, wide) -> jax.Array:
@@ -712,9 +716,8 @@ def _factored_read(
     `_adapted_reference`, and `_factored_shares` (rows 18759, 18792, 18794): mixes `[R_a, r] @ [r, D]` once
     whenever each weight row serves multiple tokens (`per > 1`) or `R_a <= r` (emitting zero token-rowed
     products), and chunks `[R, D] @ [D, r]` (`_chunked_source_dot`) for per-token weights (`per == 1`,
-    `R_a > r`) so narrow sources never materialize full `[R, D]` FP32 conversions. Distributes
-    `stream_rms_inv` into `starts` for `normed` so XLA never materializes a wide `[R, D]` `weighed` temporary
-    across the RMS reduction and cast."""
+    `R_a > r`) so narrow sources never materialize full `[R, D]` FP32 conversions. Its stream is
+    `_normalized_stream`'s."""
     first_dtype = sources[0].state.dtype if isinstance(sources[0], Partial) else sources[0].dtype
     wide = jnp.result_type(first_dtype, queries.dtype, jnp.float32)
     rows_a, knots = weights.shape
@@ -749,11 +752,9 @@ def _factored_read(
     shares = _shares_from_scores(scores, anchored=anchored, valid=valid, wide=wide)
     if starts is None:
         return shares, None, dots, rms_inv, None
-    values = [_whole(s) for s in sources]
-    weighed = _weighed([jnp.asarray(start, wide) for start in starts], values)
-    stream_rms_inv = rms_statistics(weighed, norm_eps)[1][..., 0]
-    normed = _weighed([jnp.asarray(start, wide) * stream_rms_inv[:, None] for start in starts], values)
-    return shares, (normed if dtype is None else normed.astype(dtype)), dots, rms_inv, stream_rms_inv
+    normed, stream_rms_inv = _normalized_stream([_whole(s) for s in sources], starts, norm_eps, wide,
+                                                dtype=dtype)
+    return shares, normed, dots, rms_inv, stream_rms_inv
 
 
 def _factored_shares(values: list[jax.Array], weights: jax.Array, per: int, queries: jax.Array, *,
@@ -848,7 +849,7 @@ def portable_departure(values, starts, at: jax.Array, queries: jax.Array, *, bia
         departed = departed.reshape(*lead, width)
     if not stream:
         return departed, None
-    weighed = (_normalized_stream(held, starts, norm_eps, dtype=stream_dtype) if normalize_stream
+    weighed = (_normalized_stream(held, starts, norm_eps, wide, dtype=stream_dtype)[0] if normalize_stream
                else _weighed([jnp.asarray(start, wide) for start in starts], held))
     return departed, weighed if preserve else weighed.reshape(*lead, width)
 

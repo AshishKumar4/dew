@@ -12,6 +12,7 @@ the compiler picked a visible Triton dot or an opaque cuBLAS call for the same
 matmul (docs/research/benchmark-parity.md:5-9,93-102).
 """
 
+import contextvars
 import functools
 import importlib
 import importlib.util
@@ -19,14 +20,17 @@ import json
 import logging
 import math
 import re
+import threading
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 import numpy as np
 
+from dew._coordination import begun_behind, interrupts_held, outcome
 from dew.telemetry import hlo
 from dew.telemetry.compiles import (
     compilation_cache_counts as compilation_cache_counts,
@@ -54,10 +58,7 @@ _REPORTED_TARGET = re.compile(r'custom_call_target="([^"]+)"')
 def element_type(shape) -> str:
     """An array shape's element type as HLO names it (`f32`, `bf16`, `pred`), read off XLA's schema's
     own enum (`xla.PrimitiveType`); empty for a tuple's."""
-    if shape.tuple_shapes:
-        return ''
-    return shape.DESCRIPTOR.fields_by_name['element_type'].enum_type.values_by_number[
-        shape.element_type].name.lower()
+    return '' if shape.tuple_shapes else hlo.element_types()[shape.element_type]
 
 
 def _arrays(shape) -> tuple[tuple[str, tuple[int, ...], int], ...]:
@@ -1468,16 +1469,106 @@ def step_flops(compiled: jax.stages.Compiled) -> StepFlops | None:
     The forward a remat recomputes counts once in `model` and twice in
     `hardware`, because the card runs it twice. None comes back when the
     module contains a loop whose length neither XLA states nor its counter
-    gives, since the count would then be the body's, not the run's. Counted once an executable, as
-    `compiled_memory` reads its analysis: a trainer's refits read their kept step's (PF03: its module walked
-    again at each fit, 0.17 s of a four-process pool fit's planning).
+    gives, since the count would then be the body's, not the run's. The count `counting` begins, waited for.
     """
-    if compiled not in _COUNTED:
-        _COUNTED[compiled] = hlo_flops(compiled)
-    return _COUNTED[compiled]
+    return outcome(counting(compiled))
 
 
-_COUNTED: weakref.WeakKeyDictionary[jax.stages.Compiled, StepFlops | None] = weakref.WeakKeyDictionary()
+def counting(compiled: jax.stages.Compiled) -> Future[StepFlops | None]:
+    """`step_flops(compiled)` counted on a thread of its own, begun at the first ask and held once an
+    executable, as `compiled_memory` reads its analysis: a trainer's refits read their kept step's (PF03: its
+    module walked again at each fit). A run's plan begins its step's as it takes the plan, and what reads the
+    count waits for it there (a log's MFU, the plan's record, a package compiled ahead), so the first steps
+    run beside it (a 40-layer hybrid MoE's step module: 21 s of its cold start)."""
+    # Held, its count begun, or neither: an interrupt landing between would leave a held count nothing
+    # ends, which every later ask waits on.
+    with interrupts_held():
+        with _COUNTING:
+            held = _COUNTED.get(compiled)
+            if held is not None:
+                return held
+            # Running as its readers take it, so none cancels the count the others wait for.
+            held = _COUNTED[compiled] = Future()
+            held.set_running_or_notify_cancel()
+        # In the asker's context, so a count asked within `hlo.modules_held` reads the modules its other
+        # readers read; behind the asker as a compile is, which the process's end waits for, as it waits for
+        # what the count's end writes (a plan's record of it).
+        context = contextvars.copy_context()
+
+        def count() -> None:
+            context.run(_count_into, compiled, held)
+
+        try:
+            begun_behind(count, name="dew-step-flops", waiting=_waiting)
+        except BaseException as failed:
+            # Held already, so an asker beside this one waits on it: failed, not left pending for ever.
+            _failed(compiled, held, failed)
+            raise
+    return held
+
+
+def _waiting() -> None:
+    logging.getLogger(__name__).info("the process's end waits for a step's FLOP count")
+
+
+def _count_into(compiled: jax.stages.Compiled, held: Future[StepFlops | None]) -> None:
+    """`compiled`'s count (`hlo_flops`) into `held`, or the error that ended it (`_failed`)."""
+    try:
+        flops = hlo_flops(compiled)
+    except BaseException as failed:
+        _failed(compiled, held, failed)
+    else:
+        held.set_result(flops)
+
+
+def _failed(compiled: jax.stages.Compiled, held: Future[StepFlops | None], failed: BaseException) -> None:
+    """`held`, `compiled`'s count, ended by `failed`, and let go of: the error's traceback holds `compiled`,
+    which its weak key would then never free, and a later ask counts again. Ended past `_COUNTING`, as its
+    count's are (`_count_into`): a future runs its readers' callbacks as it ends, and one asking for a count
+    takes `_COUNTING` again."""
+    with _COUNTING:
+        if _COUNTED.get(compiled) is held:
+            del _COUNTED[compiled]
+    held.set_exception(failed)
+
+
+_COUNTED: weakref.WeakKeyDictionary[jax.stages.Compiled, Future[StepFlops | None]] = (
+    weakref.WeakKeyDictionary())
+_COUNTING = threading.Lock()
+
+
+@dataclass(frozen=True)
+class CountedFlops:
+    """The FLOPs of `calls` calls of a step's program as its count gives them once done (`counting`): a run's
+    steps hold these, and an interval sums them as it logs (`summed_flops`), so no step waits for a count;
+    with `bounded`, the program's hardware work the bound of its calls' (`StepFlops.bounded`: a step at its
+    pass count's cap, `dew.training.compiler.DrawingStep`)."""
+
+    count: Future[StepFlops | None]
+    calls: int = 1
+    bounded: bool = False
+
+    def result(self) -> StepFlops | None:
+        """These calls' FLOPs, their count waited for; None where it counted none."""
+        flops = outcome(self.count)
+        if flops is None:
+            return None
+        flops = self.calls * flops
+        return replace(flops, bounded=flops.hardware) if self.bounded else flops
+
+
+def summed_flops(counted: Mapping[CountedFlops, int] | None) -> StepFlops | None:
+    """The FLOPs of steps that ran each of `counted`'s programs that many times, each count waited for: none
+    where a step's work is unknown (`counted` None) or any program counted none."""
+    if counted is None:
+        return None
+    total = NO_FLOPS
+    for flops, steps in counted.items():
+        each = flops.result()
+        if each is None:
+            return None
+        total = total + steps * each
+    return total
 
 
 def compiled_flops(compiled: jax.stages.Compiled) -> float | None:

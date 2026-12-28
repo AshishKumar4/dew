@@ -558,13 +558,6 @@ def query_rngs(key: jax.Array) -> dict[str, jax.Array]:
     return training_rngs(jax.random.fold_in(key, REFINEMENT_RNG))
 
 
-def document_terms(estimate: jax.Array, first: jax.Array, last: jax.Array, documents: jax.Array,
-                   count: int) -> jax.Array:
-    """Each of `count` documents' term of one site's walk: its errors over its travel (`document_sums`), a
-    document that travelled nowhere adding nothing."""
-    return _ratios(*document_sums(estimate, first, last, documents, count))
-
-
 def document_sums(estimate: jax.Array, first: jax.Array, last: jax.Array, documents: jax.Array,
                   count: int, *, reach: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
     """Each of `count` documents' errors ‖G - Y‖² and travel ‖Y - X‖², each summed over the blocks and the
