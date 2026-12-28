@@ -127,6 +127,8 @@ class AttentionCase:
     starts: bool
     blocks: bool
     spans_only: bool
+    runs: bool
+    """Whether the call reads its keys by runs (`key_runs`: a looped block's later pass's two sources)."""
     mask: bool
     bias: bool
     bias_hook: bool
@@ -339,6 +341,9 @@ CUDNN_SUPPORTS = (
                 "cuDNN takes block groups, key validity or counted places only as the mask the call's spans "
                 "mean, a dense bias, as it takes an arbitrary mask",
                 row='measured: cuDNN dense-mask bias (docs/performance.md)', kind='measured'),
+    _Need('key_runs', lambda case: not case.runs,
+                "cuDNN reads no runs of keys (a looped block's later pass reads its two sources by them)",
+                row=INHERENT),
     _Need('key_starts', lambda case: not case.starts,
                 "cuDNN takes key starts only as their mask, a dense bias, where Rime's decode reads "
                 "each row's span of the cache alone (`attention_rime.decode`)",

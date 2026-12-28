@@ -51,6 +51,10 @@ class PassKV(NamedTuple):
     prologue: Hook | None = None
     """The key prologue the launch applies to the keys (their norm and rotation at their own angles), where
     the call's route leaves it to the launch; None where they arrive as read."""
+    valid: jax.Array | None = None
+    """Each key's validity `[B, S]` as the first pass's call states it (its tokens' own, `real_tokens`, and
+    the keys it hides, `AttentionMetadata.key_valid`): what a later pass reads of the first source beside its
+    own call's restrictions; None where every key is valid."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -100,14 +104,6 @@ class MixerContext:
     pass_selection: str | None = None
     """The name a looped layer's first pass publishes its sparse selection under and its later ones read it
     by (`Loop.share_selection`, `dew.nn.qsa.pass_selection`); None where every call chooses its own."""
-    pass_kv: str | None = None
-    """The name a looped block's first pass publishes its keys and values under (`PassKV`, in the call's
-    `kv_store`) and its later passes read them by, a later pass's query attending one softmax over the first
-    pass's keys of its causal prefix and its own pass's keys of its window (`pass_kv_window`):
-    `Loop.pass_kv_window`, the Loop-Pass Transformer's; None where every pass attends its own keys alone."""
-    pass_kv_window: int | None = None
-    """How far back a later pass's query reads its own pass's keys beside the first pass's prefix: those at
-    places `[i - pass_kv_window, i]`, its own among them at 0; None where `pass_kv` is."""
     sliding_window: int | None = None
     bidirectional_window: bool = False
     """Whether a non-causal layer keeps `sliding_window` on both sides of a
@@ -185,6 +181,14 @@ class MixerContext:
     output_init_std: float | None = None
     """The std of the projection back to the residual stream, which a
     depth-scaled init shrinks; None follows `init_std`."""
+    pass_kv: str | None = None
+    """The name a looped block's first pass publishes its keys and values under (`PassKV`, in the call's
+    `kv_store`) and its later passes read them by, a later pass's query attending one softmax over the first
+    pass's keys of its causal prefix and its own pass's keys of its window (`pass_kv_window`):
+    `Loop.pass_kv_window`, the Loop-Pass Transformer's; None where every pass attends its own keys alone."""
+    pass_kv_window: int | None = None
+    """How far back a later pass's query reads its own pass's keys beside the first pass's prefix: those at
+    places `[i - pass_kv_window, i]`, its own among them at 0; None where `pass_kv` is."""
 
     def policies(self) -> dict[str, bool]:
         """Whether this layer asks each of the attention policies that change

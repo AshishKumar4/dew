@@ -2262,7 +2262,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         documents=None if segment_ids is None else 'cross' if cross else 'own',
         aligned=cross and (causal or sliding_window is not None), max_segments=max_segments,
         lengths=key_value_seq_lengths is not None, starts=key_value_seq_starts is not None,
-        blocks=grouped,
+        blocks=grouped, runs=key_runs is not None,
         spans_only=(grouped or key_valid is not None or key_runs is not None or query_slots is not None
                     or (places is not None and sliding_window is not None)),
         mask=mask is not None, bias=bias is not None,
@@ -2394,8 +2394,9 @@ def _sequence_sharded(query, key, shards: int, *, causal, sliding_window, mask, 
 def kernel_for_materialized_mask(implementation: AttentionImpl, query, key, *, value, dtype=None,
                                  precision=None, force_fp32_for_softmax=True,
                                  wide_logits: bool = False) -> AttentionImpl:
-    """The kernel a call that built an explicit mask runs: a kernel the call names, cuDNN aside, which runs
-    the mask as xla does; else the attention selector's (`_masked_kernel`): one a run's context forces
+    """The kernel a call that built an explicit mask runs: a kernel the call names, which runs the mask as
+    xla does, cuDNN as its dense bias where it takes the call, else refused by its own requirements (a
+    pinned kernel kept); else the attention selector's (`_masked_kernel`): one a run's context forces
     (`generation.chosen`), else the xla kernel, the reference path where xla hands the call on.
 
     cuDNN has no mask argument: jax hands it a bool mask as an additive bias of
@@ -2408,8 +2409,11 @@ def kernel_for_materialized_mask(implementation: AttentionImpl, query, key, *, v
     """
     if implementation not in ('auto', 'cudnn', 'xla'):
         return implementation
-    # cuDNN aside: a call whose run chose it (`chosen_attention`) runs its built mask on xla's kernel, as the
-    # xla kernel the call names, never the cuDNN a context forces, which takes no mask.
+    if implementation == 'cudnn':
+        # Named: its built mask as its dense bias (jax's `combine_bias_and_mask`), or its own refusal.
+        return _masked_kernel(implementation, 'cudnn', query, key, ('cudnn',), value=value, dtype=dtype,
+                              precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
+                              as_bias=True, wide_logits=wide_logits)
     return _masked_kernel(implementation, None if implementation == 'auto' else 'xla', query, key,
                           ('xla', 'reference'), value=value, dtype=dtype, precision=precision,
                           force_fp32_for_softmax=force_fp32_for_softmax, wide_logits=wide_logits)
