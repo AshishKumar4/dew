@@ -7,7 +7,6 @@ without loading JAX or NumPy. All pricing math executes natively in Rust.
 
 from __future__ import annotations
 
-import collections
 import dataclasses
 import functools
 import logging
@@ -197,28 +196,6 @@ def launch_feature_input(
     return out
 
 
-def has_lean_work(work: Work) -> bool:
-    """Whether `work` has any positive resource demand extractable by `extract_residual_features`."""
-    return (
-        work.device_bytes > 0
-        or work.l2_bytes > 0
-        or work.shared_bytes > 0
-        or work.flops > 0
-        or work.tf32_flops > 0
-        or work.fp8_flops > 0
-        or work.nvfp4_flops > 0
-        or work.nvfp4_k96_flops > 0
-        or work.exponentials > 0
-        or work.operations > 0
-        or work.conversions > 0
-        or work.integer_operations > 0
-        or work.integer_multiply_adds > 0
-        or work.shuffles > 0
-        or work.control > 0
-        or work.issue_excess > 0
-    )
-
-
 def extract_quote_features(
     target: TargetLike | str,
     launches: Sequence[LaunchFeatureDict],
@@ -231,7 +208,7 @@ def extract_quote_features(
     if physics_seconds <= 0 or not launches:
         return None
     sku = sku_for_device(_device_kind_of(target), pinned_only=True)
-    if sku is None or not any(has_lean_work(launch["work"]) for launch in launches):
+    if sku is None or not any(launch["work"].has_lean_work for launch in launches):
         return None
     _, features = extract_residual_features(
         sku, launches, rime_seconds=physics_seconds, sm_clock_mhz=sm_clock_mhz
@@ -375,54 +352,20 @@ class EmittedLaunch(NamedTuple):
 
 
 class NativeQuote(NamedTuple):
-    """Single canonical analytical quote and residual feature inputs for a sequence of emitted native
-    launches on a GPU target."""
+    """Rime's analytical quote of a sequence of emitted native launches on a GPU target
+    (`facts_quote_emitted`): their seconds, each launch's residual feature inputs, and their seconds by kernel
+    name."""
 
     seconds: float
     launches: tuple[LaunchFeatureDict, ...]
-    per_kernel: tuple[tuple[str, float], ...]
-
-    def by_kernel(self) -> dict[str, float]:
-        """Analytical seconds summed by kernel name."""
-        grouped: dict[str, float] = collections.defaultdict(float)
-        for name, seconds in self.per_kernel:
-            grouped[name] += seconds
-        return dict(grouped)
-
-    def calibrated(
-        self,
-        target: TargetLike,
-        family: str,
-        *,
-        profile: NodeSiliconProfile | None = None,
-    ) -> float:
-        """Calibrated whole-product seconds on `target` for `family`."""
-        return calibrated_seconds(target, family, self.launches, self.seconds, profile=profile)
+    by_kernel: Mapping[str, float]
 
 
 def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> NativeQuote:
-    """Price each `EmittedLaunch` on `target` once, returning total native seconds, canonical residual
-    feature inputs, and per-kernel `(name, seconds)` entries (row 18914)."""
-    total = 0.0
-    launch_inputs: list[LaunchFeatureDict] = []
-    per_kernel: list[tuple[str, float]] = []
-    for launch in launches:
-        seconds = launch_seconds(
-            launch.work, launch.programs, target, resident=launch.resident, warps=launch.warps
-        )
-        total += seconds
-        launch_inputs.append(
-            launch_feature_input(
-                launch.work,
-                launch.programs,
-                launch.resident,
-                launch.warps,
-                launch.live,
-                shared_bytes_cta=launch.shared_bytes_cta,
-            )
-        )
-        per_kernel.append((launch.name, seconds))
-    return NativeQuote(total, tuple(launch_inputs), tuple(per_kernel))
+    """Each `EmittedLaunch` priced on `target` once by Rime (`facts_quote_emitted`): their native seconds,
+    canonical residual feature inputs and seconds by kernel (row 18914)."""
+    quoted = _rime.facts_quote_emitted(launches, target)
+    return NativeQuote(quoted["total"], tuple(quoted["launch_inputs"]), quoted["by_kernel"])
 
 
 @functools.cache

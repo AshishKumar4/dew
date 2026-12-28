@@ -626,6 +626,25 @@ def _composed_broadcast(
     return None
 
 
+def _written(equation: jcore.JaxprEqn, laid: dict[jcore.Var, tuple[jcore.Var, tuple[int, ...]]]
+             ) -> tuple[jcore.JaxprEqn, Operation | None, tuple[jcore.Var, dict] | None]:
+    """`equation` as a region writes it: its operation where the language speaks it (`_in_language`), a
+    broadcast of a variable already broadcast written as one broadcast of the first's source
+    (`_composed_broadcast`, recorded in `laid`), and that composition, None where none."""
+    composed = _composed_broadcast(equation, laid)
+    if composed is None:
+        return equation, _in_language(equation), None
+    written = equation.replace(invars=[composed[0]], params=composed[1])
+    return written, OPERATIONS[equation.primitive], composed
+
+
+def written_equations(jaxpr: jcore.Jaxpr) -> list[tuple[jcore.JaxprEqn, Operation | None]]:
+    """`jaxpr`'s equations as a region writes them (`_written`), each with its operation (None outside the
+    language), in program order, none proven."""
+    laid: dict[jcore.Var, tuple[jcore.Var, tuple[int, ...]]] = {}
+    return [_written(equation, laid)[:2] for equation in jaxpr.eqns]
+
+
 def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None,
                  targets: Sequence[jcore.Var] | None, deep: bool,
                  init: Mapping[jcore.Var, tuple[Magnitude | None, Apart]] | None = None,
@@ -669,13 +688,8 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
             continue
         if deep and len(equation.outvars) == 1:
             made_eq[equation.outvars[0]] = equation
-        operation = _in_language(equation)
-        composed = _composed_broadcast(equation, laid)
-        if composed is not None:
-            operation = OPERATIONS[equation.primitive]
+        written, operation, composed = _written(equation, laid)
         if equations is not None:
-            written = (equation if composed is None else
-                       equation.replace(invars=[composed[0]], params=composed[1]))
             equations.append((written, operation))
         if operation is not None:
             out = equation.outvars[0]
