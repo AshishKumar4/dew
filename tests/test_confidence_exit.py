@@ -50,7 +50,7 @@ STEPS = 3
 """The passes every looped backbone here runs."""
 CALIBRATION = Calibration(Temperatures(types={"choice": 1.5, "noul": 0.7, "score": 2.0}))
 """Temperatures apart by type, which each question's answer reads its own of."""
-SEEDS = {"labels": 8, "joint": 8, "driven": 8, "drive": 8}
+SEEDS = {"labels": 8, "joint": 8, "driven": 8, "drive": 8, "keys": 8}
 """Check 1's declared seeds for each site of the file."""
 
 
@@ -77,24 +77,28 @@ ARMS = {
     "joint": (brief_joint_row(max_len=1024), CausalTransformer,
               lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
     "driven": (PACKED, _Damped, lambda: LabelReadout(32, LABELS.ids(TOKENIZER, 3))),
+    "keys": (PACKED, CausalTransformer, lambda: LabelReadout(32, LABELS.ids(TOKENIZER, 3))),
     "context": (SegmentLayout.joint_row(max_len=1536, segments=(Text("STATE:\n"), State(),
                                                                Schema(stream="context"), Text("\n"))),
                 functools.partial(CausalTransformer, cross_attention=CrossAttention((0, 1), 1536)),
                 lambda: JointSchemaHead(32, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
 }
 """A request's every question in one row, each read under its labels at its own cue; a joint schema head,
-which pools each question's span; the labels over a loop that drives its own passes, each judged by check 1;
-and a joint schema read as its row's context, in a pass of the backbone's own its cross-attention reads, the
-head pooling each question's span from that pass, which a server answers
+which pools each question's span; the labels over a loop that drives its own passes, and over one whose
+later passes read its first pass's keys, each judged by check 1; and a joint schema read as its row's
+context, in a pass of the backbone's own its cross-attention reads, the head pooling each question's span
+from that pass, which a server answers
 (`test_a_served_confidence_exit_answers_a_joint_schema_read_as_its_context`)."""
 
 
 def _objective(arm: str, dtype) -> DecisionObjective:
     """The arm's decision over a backbone looping its first two layers `STEPS` times before its third, in
-    `dtype`, the labels' loop gated under no threshold, as a saved gated decoder is."""
+    `dtype`, the labels' loop gated under no threshold, as a saved gated decoder is, and the keys' loop's
+    later passes reading its first pass's keys beside their own (`Loop.pass_kv_window`)."""
     layout, kind, head = ARMS[arm]
     looped = kind(vocab_size=256, **{**TINY_DECODER, "num_layers": 3, "max_seq_len": layout.max_len},
-                  dtype=dtype, loop=Loop(STEPS, layers=(0, 2), exit_gate=arm == "labels"))
+                  dtype=dtype, loop=Loop(STEPS, layers=(0, 2), exit_gate=arm == "labels",
+                                         pass_kv_window=3 if arm == "keys" else None))
     return DecisionObjective(looped, tokenizer=TOKENIZER, specials=SPECIALS, layout=layout,
                              head=head().clone(dtype=dtype))
 
@@ -176,7 +180,7 @@ def _candidates(least: np.ndarray) -> list[float]:
 
 
 @attending("xla")
-@pytest.mark.parametrize("arm", ["labels", "joint", "driven"])
+@pytest.mark.parametrize("arm", ["labels", "joint", "driven", "keys"])
 @pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its_last_where_not(arm):
     """Scoring under a confidence exit answers each row as the loop's first pass does where every answer of
@@ -231,7 +235,7 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
 
 
 @attending("xla")
-@pytest.mark.parametrize("arm", ["labels", "driven"])
+@pytest.mark.parametrize("arm", ["labels", "driven", "keys"])
 def test_a_confidence_exits_unsure_rows_move_whole_into_the_fewest_windows_the_later_passes_run(arm):
     """Moving only the unsure documents uses fewer windows than retaining their original
     windows. Admission includes the full state while the compacted state runs."""

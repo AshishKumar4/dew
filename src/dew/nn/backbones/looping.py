@@ -913,7 +913,7 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
     refuse_refined(loop)
     reads = residual_reads(loop)
     assert reads is not None
-    if model.provides:
+    if model.opens_store:
         raise ValueError("a refined query runs the block alone, its layers reading no publication the "
                          "prelude left: a decoder whose layers publish keys, values or selections is refused")
     held = _block_reader(model, decode=False) if train else None
@@ -1103,7 +1103,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
     # its part's and every part after it.
-    left, end, taps = {} if model.provides else None, 0, None
+    left, end, taps = {} if model.opens_store else None, 0, None
     exited, stopped = [], None
     for index, (first, following) in enumerate(loop.schedule(layers)):
         if end < first:
@@ -1215,7 +1215,7 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     first, end = schedule[piece.block] if piece.kind != "closed" else schedule[-1]
     if piece.kind == "opened":
         if piece.block == 0:
-            start, store = 0, {} if model.provides else None
+            start, store = 0, {} if model.opens_store else None
         else:
             assert held is not None, "a later block opens from the block before's walk"
             # The block before's state, normed where the loop reinjects, and the publications its last pass
@@ -1301,7 +1301,7 @@ def _refuse_refining(model, *, decode: bool, driven: Driven | None) -> None:
     """Refuse a forward's refined query (`run_loop`'s `refining`) of a loop that answers none
     (`answers_refined`), or outside a call of its one block's own passes that sows it."""
     refuse_refined(model.loop)
-    if decode or driven is not None or model.loop.blocks is not None or model.provides:
+    if decode or driven is not None or model.loop.blocks is not None or model.opens_store:
         raise ValueError("a forward's refined query runs the one block's own passes, its layers reading no "
                          "publication: not in decode, under driven passes, a loop of blocks or a decoder "
                          "whose layers publish keys, values or selections")

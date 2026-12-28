@@ -458,10 +458,10 @@ class InputSites(Protocol):
 @runtime_checkable
 class AttendsPassWindow(Protocol):
     """A token mixer whose later passes read their own window's keys beside their first pass's
-    (`MixerContext.pass_kv`, `Loop.pass_kv_window`): their products with that window, which a later pass
-    computes beyond the first pass's (`dew.nn.backbones.decoder_counts.pass_window_flops`)."""
+    (`MixerContext.pass_kv`, `Loop.pass_kv_window`): what a later pass's attention computes beyond what each
+    of its calls counts (`dew.nn.backbones.decoder_counts.later_pass_flops`)."""
 
-    def pass_window_flops(self, lengths) -> float: ...
+    def later_pass_flops(self, lengths) -> float: ...
 
 
 @runtime_checkable

@@ -150,6 +150,11 @@ class SimpleDiT(_DiTStackOptions):
         return False
 
     @property
+    def opens_store(self) -> bool:
+        """Whether its loop's stack threads a store of publications: none, as no block publishes."""
+        return False
+
+    @property
     def residual_in_fp32(self) -> bool:
         """Whether its blocks' stream is held in float32 whatever its dtype: a DiT's is its dtype's."""
         return False

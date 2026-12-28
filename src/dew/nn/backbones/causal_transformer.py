@@ -676,7 +676,7 @@ class CausalTransformer(LinearProducts):
     def mixer_context(self, kind: "ResolvedKind", layer_type: str, kv_shared: bool,
                       dex: LayerDex | None = None, dex_start: DexStart | None = None,
                       routed: bool = False, selection: str | None = None,
-                      first_keys: tuple[str, int] | None = None) -> MixerContext:
+                      first_keys: tuple[str, int] | None = None, stored: bool = True) -> MixerContext:
         """Return one layer's mixer geometry as a `MixerContext` built from the resolved kind.
 
         `head_dim`, `rope_theta`, `window`, the rope scaling, the partial
@@ -684,7 +684,9 @@ class CausalTransformer(LinearProducts):
         (`kind_of`), and the precision the model's layers take (`products`). Every other field
         is the model's field of the same name. A kind builds its `DecoderBlock` factory
         from this context and its own record, and `setup` chooses the mixer
-        there and nowhere else.
+        there and nowhere else. `stored`: whether another layer reads its keys and values from the
+        stack's store (`kv_store_key`), a cross-layer provider's or a sharing layer's; a layer of the
+        stack that is neither keeps none there, and defers its rotation to its kernel's prologue.
         """
         resolved = {
             "num_heads": kind.num_heads, "num_kv_heads": kind.num_kv_heads, "head_dim": kind.head_dim,
@@ -692,7 +694,8 @@ class CausalTransformer(LinearProducts):
             "sliding_window": kind.window, "bidirectional_window": kind.bidirectional_window,
             "attention_chunk": kind.chunk,
             "k_eq_v": self.attention_k_eq_v and kind.window is None,
-            "kv_shared": kv_shared, "kv_store_key": layer_type, "pass_selection": selection,
+            "kv_shared": kv_shared, "kv_store_key": layer_type if stored else None,
+            "pass_selection": selection,
             "pass_kv": None if first_keys is None else first_keys[0],
             "pass_kv_window": None if first_keys is None else first_keys[1],
             "partial_rotary_factor": kind.partial_rotary_factor, "attention_sinks": kind.sinks,
@@ -1067,9 +1070,7 @@ class CausalTransformer(LinearProducts):
         # A routed layer's router, hash-routed or not, keeps its rows of change (`Loop.router_deltas`).
         passed = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
         return DecoderBlock(
-            mixer=(spec.kind.mixer or mixer_spec).build(self.mixer_context(
-                spec.kind, spec.layer_type, spec.kv_shared, spec.dex, self._dex_start(index), spec.routed,
-                spec.pass_selection, spec.pass_kv)),
+            mixer=(spec.kind.mixer or mixer_spec).build(self.spec_context(spec, index)),
             feedforward=(
                 functools.partial(routed, expert_bias=False, media_bias=False, hash_vocab=self.vocab_size,
                                   **passed)
@@ -1121,13 +1122,19 @@ class CausalTransformer(LinearProducts):
             name=name)
 
     @nn.nowrap
+    def spec_context(self, spec: LayerSpec, index: int) -> MixerContext:
+        """Layer `index`'s mixer context as its spec states it (`mixer_context`): its keys and values the
+        stack's store's where it is a cross-layer provider or reads another's."""
+        return self.mixer_context(spec.kind, spec.layer_type, spec.kv_shared, spec.dex,
+                                  self._dex_start(index), spec.routed, spec.pass_selection, spec.pass_kv,
+                                  stored=spec.provider is not None or spec.kv_shared)
+
+    @nn.nowrap
     def mixer_of(self, index: int) -> nn.Module:
         """Layer `index`'s mixer, unbound, as its kind builds it over the layer's context."""
         types = self.per_layer_types
         spec = self.layer_specs(types, self.layer_kinds(types), self.layer_mixer)[index]
-        context = self.mixer_context(spec.kind, spec.layer_type, spec.kv_shared, spec.dex,
-                                     self._dex_start(index), spec.routed, spec.pass_selection, spec.pass_kv)
-        return (spec.kind.mixer or self.layer_mixer).build(context)(parent=None)
+        return (spec.kind.mixer or self.layer_mixer).build(self.spec_context(spec, index))(parent=None)
 
     def scanned_like(self, index: int, key: Hashable) -> Hashable:
         """What layer `index`, of spec and stored structure `key`, runs and draws as under a scan (its entry
@@ -1839,7 +1846,7 @@ class CausalTransformer(LinearProducts):
                 held, x, mutable=opened, rngs={'params': jax.random.key(0)},
                 train=train, decode=decode,
                 kv_store=(layer_store(kv_store, self.specs[first], first) if kv_store is not None
-                          else ({} if self.provides else None)),
+                          else ({} if self.opens_store else None)),
                 per_layer_input=None if per_layer_input is None else per_layer_input.layer(first),
                 attention_metadata=attention_metadata), self.layer_shapes((first,))[0])
         output = output if opened is False else output[0]
@@ -1913,10 +1920,15 @@ class CausalTransformer(LinearProducts):
     def provides(self) -> bool:
         """Whether a layer leaves what a later one reads (`LayerSpec.provider`): keys and
         values a sharing layer takes, or a CSA2 layer's publications, which its Reindex
-        and Reuse layers read whether or not any layer shares keys; or what a looped layer's
-        first pass leaves its later passes (`LayerSpec.pass_names`). The stack then threads a
-        kv_store through its layers."""
-        return any(spec.provider is not None or spec.pass_names for spec in self.specs)
+        and Reuse layers read whether or not any layer shares keys."""
+        return any(spec.provider is not None for spec in self.specs)
+
+    @property
+    def opens_store(self) -> bool:
+        """Whether the stack threads a kv_store through its layers: a provider's publications
+        (`provides`), or what a looped layer's first pass leaves its later passes
+        (`LayerSpec.pass_names`)."""
+        return self.provides or any(spec.pass_names for spec in self.specs)
 
     @nn.nowrap
     def routing_visits(self, steps: int | None = None) -> int:
@@ -2288,10 +2300,8 @@ class CausalTransformer(LinearProducts):
     def layer_mixers(self) -> tuple[tuple[MixerBase, MixerContext], ...]:
         """Each layer's mixer and the context it is built with, in order (`decoder_refusals`)."""
         types, default = self.per_layer_types, self.layer_mixer
-        return tuple((spec.kind.mixer or default, self.mixer_context(
-            spec.kind, spec.layer_type, spec.kv_shared, spec.dex, self._dex_start(index), spec.routed,
-            spec.pass_selection, spec.pass_kv))
-            for index, spec in enumerate(self.layer_specs(types, self.layer_kinds(types), default)))
+        return tuple((spec.kind.mixer or default, self.spec_context(spec, index))
+                     for index, spec in enumerate(self.layer_specs(types, self.layer_kinds(types), default)))
 
     @nn.nowrap
     def mixed_admission_refusal(self) -> str | None:

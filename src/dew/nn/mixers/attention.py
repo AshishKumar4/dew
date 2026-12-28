@@ -617,16 +617,20 @@ class CausalSelfAttention(nn.Module):
         return self.ctx.num_heads
 
     @nn.nowrap
-    def pass_window_flops(self, lengths) -> float:
-        """A later pass's products with its own pass's keys beside its first pass's (`MixerContext.pass_kv`):
-        each query's last `pass_kv_window + 1` keys, as many as the layer's own window reads of them and
-        within its chunk; none where it reads no first pass's keys."""
+    def later_pass_flops(self, lengths) -> float:
+        """What a later pass's attention computes beyond what each of its calls counts (`model_flops`) where it
+        reads its first pass's keys (`MixerContext.pass_kv`, `pass_keys.sources`): those keys of each
+        query's causal prefix within the layer's window, beside its own pass's of its last `pass_kv_window +
+        1` tokens, less the call's own keys as the count reads them; none where it reads none."""
         if self.ctx.pass_kv_window is None:
             return 0.0
-        held = self.ctx.sliding_window if self.ctx.causal else None
-        window = self.ctx.pass_kv_window + 1 if held is None else min(self.ctx.pass_kv_window + 1, held)
-        return attention_flops(lengths, self.ctx.num_heads, self.ctx.head_dim, self.value_dim, causal=True,
-                               window=window, chunk=self.ctx.attention_chunk)
+        window = self.ctx.sliding_window
+        own = self.ctx.pass_kv_window + 1 if window is None else min(self.ctx.pass_kv_window + 1, window)
+        products = functools.partial(attention_flops, lengths, self.ctx.num_heads, self.ctx.head_dim,
+                                     self.value_dim, chunk=self.ctx.attention_chunk)
+        counted = window if self.ctx.causal or self.ctx.bidirectional_window else None
+        return (products(causal=True, window=window) + products(causal=True, window=own)
+                - products(causal=self.ctx.causal, window=counted))
 
     def reference_flops(self, lengths, *, trained: bool = False) -> float:
         """A reference's work beside the call's own (`ReadsReference`): its queries' projection and, but where

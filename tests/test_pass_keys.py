@@ -3,6 +3,7 @@ arXiv 2610.02383): `MixerContext.pass_kv`, `PassKV`, `CausalSelfAttention._sourc
 
 import contextlib
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -467,10 +468,10 @@ def test_a_later_pass_reads_its_first_passs_keys_however_either_pass_rotated_the
                     seeds=FEWEST_SEEDS)
 
 
-def _looped(window: int | None, *, layers: int = 2, **loop) -> nn.Module:
+def _looped(window: int | None, *, layers: int = 2, causal: bool = True, **loop) -> nn.Module:
     """A decoder of `layers` like layers looping them over three passes, each later pass's attention reading
     its first pass's keys beside its own of the last `window + 1` tokens (`Loop.pass_kv_window`)."""
-    return tiny(num_layers=layers, dtype="float32",
+    return tiny(num_layers=layers, dtype="float32", causal=causal,
                 loop=Loop(3, pass_kv_window=window, **{"step_norm": False, **loop}))
 
 
@@ -563,27 +564,96 @@ def test_a_loops_later_passes_attend_their_first_passs_keys_beside_their_own(win
 @attending("reference")
 def test_a_loops_like_layers_reading_their_first_passs_keys_stay_one_scan():
     """Like layers reading their first pass's keys keep one scanned run (each layer's row of one
-    publication, `LayerRows`): a loop of four like layers scans them together in each pass, and computes
-    and differentiates what it does unrolled."""
+    publication, `LayerRows`), and each defers its rotation to its kernel's prologue, its keys no store's
+    entry another layer reads (`MixerContext.kv_store_key`): a loop of four like layers scans them together
+    in each pass, and computes and differentiates what it does unrolled."""
     looped = _looped(3, layers=4)
     draw = with_logit_cotangent(model_draw(looped, (ROWS, LENGTH), VOCAB), VOCAB, 0x20863)
     variables, ids, _ = draw(0)
-    with generation.chosen(layer_scan="scanned"):
+    deferred = []
+
+    def defers(call, args, kwargs, context):
+        out = call(*args, **kwargs)
+        if isinstance(context.module, CausalSelfAttention) and context.method_name == "_defers":
+            deferred.append(out)
+        return out
+
+    with generation.chosen(layer_scan="scanned"), nn.intercept_methods(defers):
         program = jax.make_jaxpr(looped.apply)(variables, ids)
     assert 4 in {eqn.params["length"] for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.scan_p}
+    assert deferred and all(deferred), deferred
     assert_as_exact(_scored(looped, scan="scanned"), dew_path(_scored(looped)), draw,
                     "a loop's like layers over their first pass's keys, scanned", seeds=FEWEST_SEEDS,
                     truth_fn=_scored(looped.clone(dtype=jnp.float64)))
 
 
-def test_a_loops_count_holds_each_later_passs_own_window():
-    """A loop's count (`model_flops`) holds each later pass's products with its own window's keys beside
-    its first pass's: three passes of two layers over a window of four count four windows' more than the
-    loop reading its own keys alone."""
+def _trained(model: nn.Module, scan: str):
+    """`model`'s training call's logits and the gradients of its parameters under a cotangent of them, its
+    stack scanned as `scan` names."""
+    def forward(variables, ids):
+        with generation.chosen(layer_scan=scan):
+            return model.apply(variables, ids, train=True)
+
+    def run(variables, ids, cotangent):
+        logits, gradients = with_gradients(lambda held: forward(held, ids))(variables, cotangent)
+        return {"logits": logits, "gradients": gradients}
+
+    return jax.jit(run)
+
+
+def _kinded(**loop) -> nn.Module:
+    """A loop of four layers of two kinds alternating, each its own count of key heads, every later pass's
+    attention reading its first pass's keys beside its own of its last four tokens."""
+    from dew.nn.backbones.layer_plan import LayerKind
+
+    return tiny(num_layers=4, dtype="float32", layer_types=("a", "b") * 2,
+                kinds={"a": LayerKind(num_kv_heads=1), "b": LayerKind(num_kv_heads=2)},
+                loop=Loop(3, step_norm=False, pass_kv_window=3, **loop))
+
+
+@attending("reference")
+@pytest.mark.parametrize("path", ["recomputed", "a span a chunk at a time", "sub-blocks of two kinds"])
+def test_a_loop_reading_its_first_passs_keys_trains_alike_on_every_path(path):
+    """A loop's later passes read their first pass's keys alike on every path a training call takes: its
+    passes recomputed through their spans (`Loop.remat`, `spanned.spanned_run`, each sub-block publishing
+    its keys and reading its rows of them as its operands, their cotangents its own), its spans' sub-blocks
+    recomputed a chunk at a time (`RematPolicy(spanned_local=True, spanned_chunk=1)`), and a residual-read
+    loop's sub-blocks of two layers of their own key heads scanned by their period, each position's keys
+    its own: each computes and differentiates what the loop computes unrolled."""
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    if path == "sub-blocks of two kinds":
+        looped = _kinded(rule=ResidualReads(2, TimeReads(3)))
+    else:
+        looped = _looped(3, layers=4, remat=True)
+    if path == "a span a chunk at a time":
+        looped = looped.clone(remat=RematPolicy(spanned_local=True, spanned_chunk=1))
+    plain = looped.clone(loop=dataclasses.replace(looped.loop, remat=False), remat=None)
+    draw = with_logit_cotangent(model_draw(looped, (ROWS, LENGTH), VOCAB), VOCAB, 0x20864)
+    variables, ids, cotangent = draw(0)
+    if path != "sub-blocks of two kinds":
+        traced = jax.make_jaxpr(_trained(looped, "scanned"))(variables, ids, cotangent).jaxpr
+        assert SPANNED_ENDPOINTS in {eqn.params["name"] for eqn in equations(traced)
+                                     if eqn.primitive.name == "name"}
+    assert_as_exact(_trained(looped, "scanned"), dew_path(_trained(plain, "plain")), draw,
+                    f"a loop over its first pass's keys, trained: {path}", seeds=FEWEST_SEEDS,
+                    truth_fn=_trained(plain.clone(dtype=jnp.float64), "plain"))
+
+
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidirectional"])
+def test_a_loops_count_holds_each_later_passs_two_sources(causal):
+    """A loop's count (`model_flops`) holds each later pass's products with its two sources: its first
+    pass's keys of each query's causal prefix and its own pass's of its window, in place of its own keys
+    as each call reads them: three passes of two layers over a window of four count four times the
+    difference from the loop reading its own keys alone."""
     lengths = np.array([LENGTH, LENGTH])
-    plain = tiny(num_layers=2, dtype="float32", loop=Loop(3, step_norm=False)).model_flops(lengths)
-    windows = attention_flops(lengths, 4, 8, 8, causal=True, window=4)
-    assert _looped(3).model_flops(lengths) - plain == 2 * 2 * windows
+    plain = tiny(num_layers=2, dtype="float32", causal=causal, loop=Loop(3, step_norm=False))
+    products = functools.partial(attention_flops, lengths, 4, 8, 8)
+    later = products(causal=True) + products(causal=True, window=4) - products(causal=causal)
+    counted = _looped(3, causal=causal).model_flops(lengths) - plain.model_flops(lengths)
+    assert counted == pytest.approx(2 * 2 * later)
 
 
 def test_a_loop_reading_its_first_passs_keys_is_refused_where_it_cannot():

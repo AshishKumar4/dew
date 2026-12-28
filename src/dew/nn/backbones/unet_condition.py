@@ -208,6 +208,11 @@ class _LoopedLayers(nn.Module):
         return False
 
     @property
+    def opens_store(self) -> bool:
+        """Whether its loop's stack threads a store of publications: none, as no transformer publishes."""
+        return False
+
+    @property
     def residual_in_fp32(self) -> bool:
         """Whether its transformers' stream is held in float32 whatever its dtype: theirs is its dtype's."""
         return False

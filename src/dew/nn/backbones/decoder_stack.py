@@ -92,6 +92,7 @@ from .layer_names import (
     stage_count,
 )
 from .layer_plan import LayerSpec
+from .layer_rows import LayerRows, run_layers
 from .spanned import in_recomputed_pass, spanned_run
 from .stack_view import StackView, _on_stage_axis, _whole
 
@@ -805,52 +806,6 @@ PASS_KV = "loop_pass_kv"
 one name for every layer, a stack's store holding each layer's row of it (`LayerRows`)."""
 
 
-@jax.tree_util.register_pytree_node_class
-@dataclasses.dataclass(frozen=True)
-class LayerRows:
-    """What each layer of a stack publishes under one name for a later pass over the same layers to read
-    (`LayerSpec.pass_names`), held as the runs wrote it: pieces, each the layers it holds (`indices`, in
-    the order its rows lie) and their rows stacked on a leading axis, a scanned run's as its scan stacked
-    them, a run of one's a row of one. A later pass's run reads its layers' rows as one piece where they
-    are one (`taken`), so a scan's publication passes to the same scan of the next pass as it is."""
-
-    pieces: tuple[tuple[tuple[int, ...], object], ...] = ()
-
-    def tree_flatten(self):
-        return tuple(rows for _, rows in self.pieces), tuple(indices for indices, _ in self.pieces)
-
-    @classmethod
-    def tree_unflatten(cls, held, rows):
-        return cls(tuple(zip(held, rows, strict=True)))
-
-    def taken(self, indices: tuple[int, ...]):
-        """The rows of layers `indices` stacked in their order: the piece holding them as it is, else each
-        layer's row gathered."""
-        for held, rows in self.pieces:
-            if held == indices:
-                return rows
-        return jax.tree.map(lambda *leaves: jnp.stack(leaves), *(self.row(index) for index in indices))
-
-    def row(self, index: int):
-        """Layer `index`'s row."""
-        rows, at = {layer: (rows, at) for held, rows in self.pieces for at, layer in enumerate(held)}[index]
-        return jax.tree.map(lambda leaf: leaf[at], rows)
-
-    def holds(self, indices: tuple[int, ...]) -> bool:
-        """Whether it holds a row of every layer of `indices`."""
-        return set(indices) <= {layer for held, _ in self.pieces for layer in held}
-
-    def with_rows(self, indices: tuple[int, ...], rows) -> "LayerRows":
-        """These rows beside the rows of layers `indices`, stacked in their order."""
-        return LayerRows((*self.pieces, (indices, rows)))
-
-
-def run_layers(first: int, repeats: int, period: int, positions: tuple[int, ...]) -> tuple[int, ...]:
-    """The layers of a run from layer `first` of `repeats` repeats of `period` layers at `positions` of the
-    period, in the order its scan stacks their rows: repeat by repeat."""
-    return tuple(first + repeat * period + position for repeat in range(repeats) for position in positions)
-
-
 @dataclasses.dataclass
 class SharedPassView:
     """The passes of a `Loop` with `shared_cache` over its block's own cache entries, which every
@@ -1063,9 +1018,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # A provider writes its keys and values into the store it is given; inside a lifted
             # transform the writes come back explicitly, as `DecoderBlock.__call__`'s remat returns
             # them, so no tracer of the transform leaks through the dict; its own rows of pass publications.
-            written = None if store is None else {
-                **{name: value for name, value in store.items() if name not in passes.positions},
-                **given}
+            written = None if store is None else {**passes.stripped(store), **given}
             # The iteration's write control: its layers' priors and tables of the run's.
             writes = None if run_writes is None or write_row is None else run_writes.at(*write_row)
             stage = isinstance(layer, PipelineStage)
@@ -1109,21 +1062,23 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             x, written, layer_writes, published = _stepped_tied(stepped, held, run, x, layer_input, store,
                                                                 passes.row(store))
             collected_writes.extend(layer_writes or ())
-            passes.update(store, written, published, scanned=False)
+            passes.update(store, written, passes.iterated(published, periodic=False), scanned=False)
         elif layer_bank is None and run_writes is None and _updates_in_backward(
                 run, run.specs if periodic else (specs[first],), train=train, decode=decode,
                 fetching=fetching, store=store, inputs=inputs):
             # A run reading a pass's bank scans as below: the in-backward run applies a layer on its weights
             # and the call's metadata alone (`_updated_in_backward`), its carry placed as below's.
             x = _updated_in_backward(run, residual_carry(x), attention_metadata, remat, first)
-        elif len(runs) == 1 and not passes.names and _spans_alone(
-                layer_bank, run, x, periodic=periodic, train=train, decode=decode, fetching=fetching,
-                store=store, inputs=inputs):
+        elif len(runs) == 1 and _spans_alone(layer_bank, run, x, periodic=periodic, train=train,
+                                             decode=decode, fetching=fetching, store=store, inputs=inputs):
             kept = _kept_without_a_rung(remat) if remat is None or remat.recompute else None
-            return spanned_run(run, x if layer_bank is None else SpanCarry(x, layer_bank.state), layer_bank,
-                               read_rows, attention_metadata=attention_metadata, first=first, kept=kept,
-                               chunk=remat.spanned_chunk if isinstance(remat, RematPolicy) else None,
-                               store=store, write_spec=run_writes)
+            spanned, published = spanned_run(
+                run, x if layer_bank is None else SpanCarry(x, layer_bank.state), layer_bank, read_rows,
+                attention_metadata=attention_metadata, first=first, kept=kept,
+                chunk=remat.spanned_chunk if isinstance(remat, RematPolicy) else None,
+                store=store, write_spec=run_writes, passes=passes)
+            passes.update(store, {}, published, scanned=True)
+            return spanned
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
@@ -1215,7 +1170,8 @@ class _RunPasses:
     """A run's rows of what a loop's passes publish (`LayerRows`, `LayerSpec.pass_names`): each name's
     positions in the run's period (a run of one's layer, a scan's like layers, a period's layers), the
     run's layers from `first` its `repeats` of `period`, and the names whose rows of them the store holds,
-    which a later pass's layers read where a first pass's publish them."""
+    which a later pass's layers read where a first pass's publish them. Each position's rows stack across
+    the repeats alone, a period's positions being layers of their own shapes."""
 
     positions: Mapping[str, tuple[int, ...]]
     first: int
@@ -1227,30 +1183,36 @@ class _RunPasses:
     def names(self) -> tuple[str, ...]:
         return tuple(self.positions)
 
-    def layers(self, name: str) -> tuple[int, ...]:
-        return run_layers(self.first, self.repeats, self.period, self.positions[name])
+    def layers(self, position: int) -> tuple[int, ...]:
+        return run_layers(self.first, self.repeats, self.period, (position,))
 
     def row(self, store) -> dict:
         """A run of one's own rows of what it reads."""
         return {name: store[name].row(self.first) for name in self.read}
 
     def rows(self, store) -> dict:
-        """A scan's rows of what its layers read, an iteration's `[positions, ...]` on the leading axis."""
-        return {name: jax.tree.map(lambda leaf, name=name: leaf.reshape(
-            self.repeats, len(self.positions[name]), *leaf.shape[1:]), store[name].taken(self.layers(name)))
-            for name in self.read}
+        """A scan's rows of what its layers read, each position's `[repeats, ...]`."""
+        return {name: {position: store[name].taken(self.layers(position))
+                       for position in self.positions[name]} for name in self.read}
 
     def given(self, rows: Mapping, periodic: bool) -> dict:
-        """An iteration's rows as its store holds them: a period's stage's as rows of its own layers, a
-        layer's its row."""
-        return {name: LayerRows(((self.positions[name], held),)) if periodic
-                else jax.tree.map(lambda leaf: leaf[0], held) for name, held in rows.items()}
+        """An iteration's rows (`rows`' slices) as its store holds them: a period's stage's as rows of its own
+        layers, a layer's its row."""
+        return {name: LayerRows(tuple(((position,), jax.tree.map(lambda leaf: leaf[None], row))
+                                      for position, row in held.items())) if periodic else held[0]
+                for name, held in rows.items()}
 
     def iterated(self, published: Mapping, periodic: bool) -> dict:
-        """An iteration's publications stacked in its positions' order, a period's stage's rows of its own
-        layers, a layer's row of one."""
-        return {name: value.taken(self.positions[name]) if periodic
-                else jax.tree.map(lambda leaf: leaf[None], value) for name, value in published.items()}
+        """An iteration's publications, each position's row: a period's stage's of its own layers, a
+        layer's its own."""
+        return {name: {position: value.row(position) for position in self.positions[name]
+                       if value.holds((position,))} if periodic
+                else {0: value} for name, value in published.items()}
+
+    def stripped(self, store):
+        """`store` but for what the passes publish, which a run's layers read their own rows of alone."""
+        return None if store is None else {
+            name: value for name, value in store.items() if name not in self.positions}
 
     def changes(self, written, store) -> dict:
         """What an iteration changed in its store `written`, but for what the passes publish (`of`)."""
@@ -1265,13 +1227,30 @@ class _RunPasses:
 
     def update(self, store, written: Mapping, published: Mapping, *, scanned: bool) -> None:
         """Leave in `store` a run's changes (`written`) and its rows of what it published: a scan's
-        iterations' `[repeats, positions, ...]` each, a run of one's row."""
+        iterations' `[repeats, ...]` each position's, a run of one's row."""
         if store is None:
             return
         store.update(written)
-        rows = published if scanned else jax.tree.map(lambda leaf: leaf[None, None], published)
-        store.update({name: (store.get(name) or LayerRows()).with_rows(self.layers(name), jax.tree.map(
-            lambda leaf: leaf.reshape(-1, *leaf.shape[2:]), held)) for name, held in rows.items()})
+        rows = published if scanned else jax.tree.map(lambda leaf: leaf[None], published)
+        for name, held in rows.items():
+            for position, stacked in held.items():
+                store[name] = (store.get(name) or LayerRows()).with_rows(self.layers(position), stacked)
+
+
+def _run_passes(store, specs: Sequence[LayerSpec], first: int, count: int) -> _RunPasses:
+    """The run's rows of what the passes publish (`_RunPasses`) of its period's `specs` from layer `first`,
+    `count` layers; none where it is handed no store."""
+    period = len(specs)
+    positions: dict[str, tuple[int, ...]] = {}
+    if store is not None:
+        for position, spec in enumerate(specs):
+            for name in spec.pass_names:
+                positions[name] = (*positions.get(name, ()), position)
+    repeats = count // period
+    read = frozenset(name for name, held in positions.items()
+                     if isinstance(rows := store.get(name), LayerRows)
+                     and rows.holds(run_layers(first, repeats, period, held)))
+    return _RunPasses(positions, first, repeats, period, read)
 
 
 def layer_store(store: Mapping, spec: LayerSpec, index: int) -> dict:

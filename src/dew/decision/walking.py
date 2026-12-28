@@ -30,6 +30,7 @@ from dew.decision.model import DecisionModel, ScoringCarry
 from dew.decision.questions import KINDS
 from dew.distributed.placement import explicit_axes
 from dew.mesh import SEQUENCE_AXIS
+from dew.nn.backbones.layer_rows import LayerRows
 from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
 from dew.nn.kernels.options import answering as program, calls_staged, compiling_together
 from dew.nn.pass_rules import residual_reads
@@ -593,11 +594,19 @@ def _mapped(function, value):
 def _by_rows(held: ScoringCarry, first, second, *, reads_offsets: bool) -> ScoringCarry:
     """A scoring walk `held` (`walked`), `first` applied to every array whose rows lead it (its states and
     publications, the context's) and `second` to a residual-read loop's offsets, whose sub-blocks lead them
-    (`looping.PassCarry`'s `bank` and `first`)."""
+    (`looping.PassCarry`'s `bank` and `first`), and to a first pass's rows of what its later passes read
+    (`LayerRows`), whose layers lead them."""
     loop = held.loop
     offsets = functools.partial(_mapped, second if reads_offsets else first)
+
+    def stored(store):
+        # Its rows' arrays along the walk's rows, their second axis; an array every row shares as it is.
+        rows = loop.x.shape[0]
+        return None if store is None else {
+            name: value.by_rows(second, rows) if isinstance(value, LayerRows)
+            else _mapped(first, value) for name, value in store.items()}
     walked = loop._replace(x=_mapped(first, loop.x), injected=_mapped(first, loop.injected),
-                           store=_mapped(first, loop.store), left=_mapped(first, loop.left),
+                           store=stored(loop.store), left=stored(loop.left),
                            bank=offsets(loop.bank), first=offsets(loop.first))
     return held._replace(loop=walked, conditioning=_mapped(first, held.conditioning),
                          spanned=_mapped(first, held.spanned), fused=_mapped(first, held.fused))

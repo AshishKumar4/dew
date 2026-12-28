@@ -35,6 +35,7 @@ from dew.mesh import explicit_placement, kept_axes, mesh_axes
 from ..attention_kernels import FLASH, FLASH_INFERENCE, FLASH_PACKED_SEGMENTS
 from ..derivatives import zero_like
 from ..inputs import AttentionMetadata
+from ..mixer_base import PassKV
 from ..kernels import generation
 from ..nested import nested
 from ..pass_rules import MemoryBank, SpanOffsets
@@ -52,6 +53,8 @@ from ..sharding import (
     whole_along,
     with_partitions,
 )
+
+from .layer_rows import LayerRows
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -412,11 +415,12 @@ def _token_aligned(tree, batch: int, length: int) -> bool:
     beside them (`[B, S, ...]`), as `compacted` gathers and scatters them: a cross-attention's context
     `[B, C, D]`, its lengths `[B]`, a bias over heads `[B, H, S, S]` or a CSA2 layer's compressed entries
     `[B, S // rate, D]` holds the rows alone, and a pass reading or leaving one runs over every row. A
-    selection the passes share (`Kept`) gathers by its queries, whatever holds it."""
+    selection the passes share (`Kept`) gathers by its queries, whatever holds it, and a first pass's rows of
+    what its later passes read (`LayerRows`) along their rows, their second axis."""
     return all(_coordinates(leaf) or not isinstance(leaf, jax.Array | np.ndarray) or leaf.ndim == 0
                or leaf.shape[0] != batch or leaf.shape[:2] == (batch, length)
                for leaf in jax.tree.leaves(tree, is_leaf=lambda node: _coordinates(node) or isinstance(
-                   node, Kept)))
+                   node, Kept | LayerRows)))
 
 
 def _coordinates(node) -> bool:
@@ -840,8 +844,10 @@ def _row_axis(leaf, rows: tuple[int, int]) -> int | None:
 
 def _taken_whole(node) -> bool:
     """Whether a compacted pass moves `node` along its rows whole (`compacted`): the call's coordinates, a
-    selection, a memory bank, offsets, or what numbers its blocks."""
-    return _coordinates(node) or isinstance(node, (Kept, MemoryBank, SpanOffsets)) or _numbers_blocks(node)
+    selection, a first pass's rows of what its later passes read, a memory bank, offsets, or what numbers
+    its blocks."""
+    return (_coordinates(node) or isinstance(node, (Kept, LayerRows, MemoryBank, SpanOffsets))
+            or _numbers_blocks(node))
 
 
 def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int, whole=None):
@@ -897,7 +903,24 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
         with typed_mesh(plan.placed):
             return ungrouped(jax.vmap(back)(grouped(full, axis, rows), ran, plan.placed), axis)
 
+    def rows_taken(rows: LayerRows, size: int, segments) -> LayerRows:
+        # A first pass's rows of what its later passes read, along their rows: each key's document the
+        # compacted rows' own (`_coordinates_repacked`), as each slot holds the same token's key.
+        moved = rows.by_rows(lambda leaf: gathered(leaf, size, 1), batch)
+
+        def documented(held, layers: int):
+            if not isinstance(held, PassKV) or held.documents is None or segments is None:
+                return held
+            return held._replace(documents=jnp.broadcast_to(segments, (layers, *segments.shape)))
+        return LayerRows(tuple((indices, jax.tree.map(functools.partial(documented, layers=len(indices)),
+                                                      held, is_leaf=lambda node: isinstance(node, PassKV)))
+                               for indices, held in moved.pieces))
+
     def taken(tree, size: int, capacity: int | None):
+        held = [leaf for leaf in jax.tree.leaves(tree, is_leaf=_coordinates) if _coordinates(leaf)]
+        segments = (_coordinates_repacked(held[0], plan, size, capacity).segments if held and any(
+            isinstance(leaf, LayerRows) for leaf in jax.tree.leaves(tree, is_leaf=_taken_whole)) else None)
+
         def take(leaf, axis: int | None):
             # A part along its rows; the transition's weights where they have any (`axis` None).
             if axis is None:
@@ -909,6 +932,8 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
                 return _coordinates_repacked(leaf, plan, size, capacity)
             if isinstance(leaf, Kept):
                 return leaf.gathered(lambda queries: gathered(queries, size))
+            if isinstance(leaf, LayerRows):
+                return rows_taken(leaf, size, segments)
             if (moved := _rowwise(take, axis_of, leaf)) is not None:
                 return moved
             if _numbers_blocks(leaf):
@@ -927,11 +952,13 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
         def placed(full, each):
             if (moved := _rowwise(put_back, axis_of, full, each)) is not None:
                 return moved
-            # A selection stays the first pass's, which no later one makes anew.
-            held = full if isinstance(full, Kept) else each
-            return held if axis_of(full) is None else scattered(full, each, size)
-        return jax.tree.map(placed, full_tree, part,
-                            is_leaf=lambda node: isinstance(node, (Kept, MemoryBank, SpanOffsets)))
+            # A selection, and a first pass's rows its later passes read, stay the first pass's, which no later
+            # one makes anew.
+            if isinstance(full, Kept | LayerRows):
+                return full
+            return each if axis_of(full) is None else scattered(full, each, size)
+        return jax.tree.map(placed, full_tree, part, is_leaf=lambda node: isinstance(
+            node, (Kept, LayerRows, MemoryBank, SpanOffsets)))
 
     def bucket(size: int, capacity: int | None):
         def run(module, carry):

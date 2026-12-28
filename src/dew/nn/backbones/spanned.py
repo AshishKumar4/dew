@@ -78,7 +78,7 @@ from .layer_names import run_name
 from .loop_stopping import converted_with_avals, eval_avals
 
 if TYPE_CHECKING:
-    from .decoder_stack import Loop
+    from .decoder_stack import Loop, _RunPasses
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
@@ -151,9 +151,9 @@ def in_recomputed_pass() -> bool:
 
 
 def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | None, rows, *,
-                attention_metadata, first: int, kept: tuple[str, ...] | None = None,
+                attention_metadata, first: int, passes: _RunPasses, kept: tuple[str, ...] | None = None,
                 chunk: int | None = None, store=None, write_spec: WriteSpec | None = None
-                ) -> SpanCarry | WriteCarry | jax.Array:
+                ) -> tuple[SpanCarry | WriteCarry | jax.Array, dict]:
     """`carry`'s stream through `run`'s repeats of its `period` of layers from `first`, each a sub-block,
     as the run's scan steps them (`decoder_stack._scanned_runs`), bound with the write-once reverse (the
     module's docstring): a later residual-read pass's sub-blocks each reading `bank`'s reads over the pass's
@@ -166,7 +166,9 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     layers sow is stacked on the run's iteration axis, as the run's scan stacks it, a box its module made
     naming that axis none (`with_stacked_axes`), and each sub-block reads its row of the stacked parameters
     and collections, a box's names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them
-    (row 16971).
+    (row 16971). What a loop's passes publish (`passes`, `decoder_stack.LayerRows`) each sub-block reads its
+    own rows of, operands as its rows are, and publishes its own, its outputs as its sows are, each
+    position's `[repeats, ...]` returned beside the stream (`decoder_stack._RunPasses.update`).
     The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
     (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
     theirs over the sub-blocks; what the model's own context holds for its layers (`_cache.ambient`: its
@@ -193,7 +195,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     # The span's write control: its sub-blocks' own (`SpanReads.writes`), else the run's.
     ws = bank.writes if isinstance(bank, SpanReads) and bank.writes is not None else write_spec
     is_periodic = isinstance(run, _ChunkedStage)
-    arrays, given_of, metadata_of, store_of = _span_operands(attention_metadata, store)
+    arrays, given_of, metadata_of, store_of = _span_operands(attention_metadata, passes.stripped(store))
 
     # What a sub-block reads that a derivative moves (a cross-attention's context, a provider's keys and
     # values).
@@ -205,9 +207,10 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     policy = jax.checkpoint_policies.save_only_these_names(*kept) if pulled and kept is not None else None
     row_groups = (tuple(run.groups) if pulled and reading is not None and isinstance(run, _ChunkedStage)
                   else ())
-    # Each sub-block's rows beside its write control's (its controlled layers' priors and tables), and the
-    # reads' row weights beside the control's, operands of the span's rule both.
-    rows = (rows, None if ws is None else (ws.prior, ws.tables))
+    # Each sub-block's rows beside its write control's (its controlled layers' priors and tables) and its rows
+    # of the passes' publications, and the reads' row weights beside the control's, operands of the span's
+    # rule all.
+    rows = (rows, None if ws is None else (ws.prior, ws.tables), passes.rows(store))
     weighing = (read_weights, _cache.ambient(), None if ws is None else ws.weights)
 
     def sub_block(apply, index, others_i, rng_i, metadata, weights_i, row_i, opened, finished, fixed,
@@ -218,7 +221,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         # (`read`). The reads' row weights and what the model's own context holds for its layers
         # (`_cache.ambient`) are operands both, so a sub-block the reverse replays after that context closed
         # reads them as it did.
-        r_i, writes_i = row_i
+        r_i, writes_i, passed_i = row_i
         row_weights, held, write_weights = weighing
         reads = _sub_block_reads(reading, pulled, row_groups, fixed, finished, row_weights, opened, index,
                                  r_i)
@@ -226,15 +229,14 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         for place, leaf in zip(moving, read, strict=True):
             given[place] = leaf
         reads, kv_in = _written(ws, writes_i, write_weights, reads, store_of(given), periodic=is_periodic)
+        kv_in = _passed_in(kv_in, passes.given(passed_i, is_periodic))
         # Applied over its own row in the run's own scope (`applied_in_scope`), at its layers (`scanned_run`),
         # as `decoder_stack._updated_in_backward` applies a run's layer.
         with scanned_remat(), scanned_run(path, first), _cache.ambient_as(held):
-            out, sown_i = apply({"params": weights_i, **others_i}, rng_i, opened, train=True, decode=False,
-                                kv_store=kv_in, per_layer_input=None,
-                                attention_metadata=metadata_of(given), prior_bank=reads)
-        if isinstance(out, WriteCarry):
-            return out.stream, (sown_i, out.writes)
-        return out, (sown_i, None)
+            (out, writes, published), sown_i = apply(
+                {"params": weights_i, **others_i}, rng_i, opened, train=True, decode=False, kv_store=kv_in,
+                per_layer_input=None, attention_metadata=metadata_of(given), prior_bank=reads)
+        return out, (sown_i, writes, passes.iterated(published, is_periodic))
 
     def spanning(apply, rngs):
         row = functools.partial(sub_block, apply)
@@ -250,20 +252,23 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         else:
             run_block = None
             call_operands, hoisted, step_fwd, replayed = _chunked_step(
-                apply, slices, path, first, reading, moving, arrays, given_of, operands, ws=ws)
+                apply, slices, path, first, reading, moving, arrays, given_of, operands, ws=ws, passes=passes)
 
         capture_bundle = bool(not pulled and reading is not None and reading.capture_bundle)
         replay_record = reading.replay_record if (not pulled and reading is not None) else None
         return _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed, count, moving,
                              pulled, row_groups, capture_bundle=capture_bundle, replay_record=replay_record)
 
-    endpoints, (sown, stacked_writes), bundle = applied_in_scope(
-        run, spanning, rows=count, method=_call_with_write if ws is not None and not is_periodic else None)
+    called = functools.partial(_call_with_store, writes=ws is not None and not is_periodic,
+                               publishes=tuple(name for name in passes.names if name not in passes.read))
+    endpoints, (sown, stacked_writes, published), bundle = applied_in_scope(
+        run, spanning, rows=count, method=called)
     flat_writes = None if stacked_writes is None else flatten_periodic_writes(stacked_writes, count)
     _sow_stacked(run, sown)
     if state is None:
-        return WriteCarry(endpoints[-1], flat_writes) if flat_writes is not None else endpoints[-1]
-    return _closed(stream, state, endpoints, bundle=bundle, writes=flat_writes)
+        ended = endpoints[-1]
+        return (ended if flat_writes is None else WriteCarry(ended, flat_writes)), published
+    return _closed(stream, state, endpoints, bundle=bundle, writes=flat_writes), published
 
 
 def _sub_block_reads(reading: SpanReads | None, pulled: bool, row_groups: tuple, fixed, finished, row_weights,
@@ -312,13 +317,21 @@ def _sow_stacked(run: nn.Module, sown: dict) -> None:
             run.put_variable(name, key, subtree)
 
 
-def _call_with_write(module, x, *, train, decode, kv_store, per_layer_input, attention_metadata,
-                     prior_bank):
-    """Run one homogeneous `DecoderBlock` inside `applied_in_scope` and return its captured attention write
-    functionally via `WriteCarry` (since `lift_direct_transform` unflattens `kv_store` into a fresh dict)."""
-    out = module(x, train=train, decode=decode, kv_store=kv_store, per_layer_input=per_layer_input,
-                 attention_metadata=attention_metadata, prior_bank=prior_bank)
-    return WriteCarry(out, (kv_store.pop(WRITE_CONTROL_KEY),))
+def _call_with_store(module, x, *, writes: bool, publishes: tuple[str, ...], kv_store, **call):
+    """Run a sub-block (a `DecoderBlock`, a period's stage) inside `applied_in_scope` and return its stream,
+    its write control's writes (a layer's captured attention write where `writes`, a stage's its own) and
+    what it published of `publishes` (the passes' publications, `decoder_stack.LayerRows`), functionally,
+    as `lift_direct_transform` unflattens `kv_store` into a fresh dict."""
+    out = module(x, kv_store=kv_store, **call)
+    stream, written = (out.stream, out.writes) if isinstance(out, WriteCarry) else (out, None)
+    if writes:
+        written = (kv_store.pop(WRITE_CONTROL_KEY),)
+    return stream, written, {name: kv_store[name] for name in publishes if name in kv_store}
+
+
+def _passed_in(kv_in, given: dict):
+    """A sub-block's store with its own rows of the passes' publications (`given`) beside what it reads."""
+    return kv_in if not given else {**(kv_in or {}), **given}
 
 
 def _span_operands(attention_metadata, store):
@@ -344,9 +357,9 @@ def _split_row(row_i, index, *, row_groups, fixed_count: int, finished_count: in
     (`split_period_rows`) where it has groups and rows."""
     if not row_groups or row_i[0] is None:
         return row_i
-    rows, writes = row_i
+    rows, *beside = row_i
     return split_period_rows(rows, index, groups=row_groups, fixed_count=fixed_count,
-                             finished_count=finished_count), writes
+                             finished_count=finished_count), *beside
 
 
 def _merged_row(d_row_i, row_i, *, row_groups):
@@ -354,8 +367,8 @@ def _merged_row(d_row_i, row_i, *, row_groups):
     transpose of `_split_row`)."""
     if not row_groups or row_i[0] is None:
         return d_row_i
-    d_rows, d_writes = d_row_i
-    return merge_period_rows(d_rows, row_i[0], groups=row_groups), d_writes
+    d_rows, *beside = d_row_i
+    return merge_period_rows(d_rows, row_i[0], groups=row_groups), *beside
 
 
 def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed, count: int,
@@ -413,11 +426,11 @@ def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed,
         def replay_value(*given):
             return value(*given[:-3])
 
-        write_avals = eval_avals(value, *call_operands, arrays, hoisted)[1][1]
+        write_avals = eval_avals(value, *call_operands, arrays, hoisted)[1][1:]
 
         def replay_fwd(*given):
             ep, sw, sv = given[-3:]
-            return (ep, (sw, jax.tree.map(zero_like, write_avals))), (ep, sv)
+            return (ep, (sw, *jax.tree.map(zero_like, write_avals))), (ep, sv)
 
         def replay_rev(saved, operands, cotangent, live):
             base_ops = operands[:-3]
@@ -678,12 +691,13 @@ def _merge_sown(parts: tuple[dict, ...]) -> dict:
 
 def _chunk_program(apply, path: tuple[str, ...], first: int, reading: SpanReads | None,
                    moving: tuple[int, ...], given_of, start: int, running: tuple[tuple[int, int], ...],
-                   window: WriteSpec | None):
+                   window: WriteSpec | None, passes: _RunPasses):
     """A chunk of a period's sub-block, its layers from `start` (`_chunked_step`), as its forward stages it
-    (`_in_forward`): reading the span's reads from `start` and its window of the write control."""
+    (`_in_forward`): reading the span's reads from `start`, its window of the write control and its layers'
+    rows of the passes' publications."""
     def chunk_fn(index, others_c, rng_i, metadata, weights_c, row_c, x_in, opened, finished, fixed_in,
                  weighing_in, read):
-        rows_c, writes_c = row_c
+        rows_c, writes_c, passed_c = row_c
         row_weights, held, write_weights = weighing_in
         reads = (None if reading is None else dataclasses.replace(
             span_reading(reading, fixed_in, row_weights, opened, finished, index, rows_c), first=start))
@@ -692,24 +706,23 @@ def _chunk_program(apply, path: tuple[str, ...], first: int, reading: SpanReads 
         for place, leaf in zip(moving, read, strict=True):
             given[place] = leaf
         metadata_c, store = given_of(given)
+        kv_in = _passed_in(None if store is None else dict(store), passes.given(passed_c, True))
         with scanned_remat(), scanned_run(path, first), _cache.ambient_as(held):
-            out, sown_c = apply({"params": weights_c, **others_c}, rng_i, x_in, train=True, decode=False,
-                                kv_store=None if store is None else dict(store), per_layer_input=None,
-                                attention_metadata=metadata_c, prior_bank=reads, running=running)
-        if isinstance(out, WriteCarry):
-            return out.stream, (sown_c, out.writes)
-        return out, (sown_c, None)
+            (out, writes, published), sown_c = apply(
+                {"params": weights_c, **others_c}, rng_i, x_in, train=True, decode=False, kv_store=kv_in,
+                per_layer_input=None, attention_metadata=metadata_c, prior_bank=reads, running=running)
+        return out, (sown_c, writes, passes.iterated(published, True))
 
     return _in_forward(chunk_fn)
 
 
 def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], first: int,
                   reading: SpanReads | None, moving: tuple[int, ...], arrays: list,
-                  given_of, operands: tuple, *, ws: WriteSpec | None = None
+                  given_of, operands: tuple, *, passes: _RunPasses, ws: WriteSpec | None = None
                   ) -> tuple[tuple, list, Callable, Callable]:
     """Chunked sub-block forward and serialized pullback helpers for the shared `spanned_run` scan/reverse:
     `given_of` rebuilds the call's metadata and the publications its layers read (`spanned_run`'s)."""
-    weights, others, rngs, (rows, writes), stream, initial, fixed, weighing = operands
+    weights, others, rngs, (rows, writes, passed), stream, initial, fixed, weighing = operands
     w_chunks = tuple(_slice_vars(weights, part.names) for part in slices)
     o_chunks = tuple(_slice_collections(others, part.names) for part in slices)
     # Each chunk's rows, its layers' of the period's, and its write control, its layers' window of the
@@ -719,10 +732,16 @@ def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], firs
     def chunk_rows(part: _Chunk):
         return None if rows is None else jax.tree.map(lambda leaf: leaf[:, part.start:part.stop], rows)
 
-    r_chunks = tuple((chunk_rows(part), None if window is None else (window.prior, window.tables))
-                     for part, window in zip(slices, windows, strict=True))
+    def chunk_passed(part: _Chunk):
+        # Its layers' rows of the passes' publications, each position's of the period's its own.
+        return {name: {position: held for position, held in positions.items()
+                       if part.start <= position < part.stop} for name, positions in passed.items()}
+
+    r_chunks = tuple((chunk_rows(part), None if window is None else (window.prior, window.tables),
+                      chunk_passed(part)) for part, window in zip(slices, windows, strict=True))
     opened_arg_sample = None if reading is None else stream
-    make_chunk = functools.partial(_chunk_program, apply, path, first, reading, moving, given_of)
+    make_chunk = functools.partial(_chunk_program, apply, path, first, reading, moving, given_of,
+                                   passes=passes)
     programs, hoisted_chunks, sown_templates = [], [], []
     for part, w_c, o_c, r_c, window in zip(slices, w_chunks, o_chunks, r_chunks, windows, strict=True):
         sample = jax.eval_shape(lambda *stacked: jax.tree.map(lambda leaf: leaf[0], stacked),
@@ -741,9 +760,13 @@ def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], firs
         for tmpl in sown_templates)
 
     def merge_chunk_sown(parts):
-        # The chunks' sown collections merged, and their writes in layer order where the span is controlled.
-        writes = None if ws is None else tuple(write for _, each in parts for write in each or ())
-        return _merge_sown(tuple(sown for sown, _ in parts)), writes
+        # The chunks' sown collections merged, their writes in layer order where the span is controlled, and
+        # their layers' publications for the passes after, each position's its own chunk's.
+        writes = None if ws is None else tuple(write for _, each, _ in parts for write in each or ())
+        published = {name: {position: held for _, _, chunk in parts
+                            for position, held in chunk.get(name, {}).items()}
+                     for name in {name for _, _, chunk in parts for name in chunk}}
+        return _merge_sown(tuple(sown for sown, _, _ in parts)), writes, published
 
     def step_fwd(index, o_i, rng_i, metadata, w_i, r_i, opened, finished, fixed_in, rw_in, read, hoisted_in):
         x = opened
