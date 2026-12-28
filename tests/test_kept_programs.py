@@ -7,6 +7,28 @@ import pytest
 
 
 @pytest.mark.mesh(devices=2)
+def test_a_hook_body_calling_the_host_goes_with_its_last_user():
+    """A hook's body that calls the host, which no process keys (`kept_lowerings._local`): named in this
+    process by its own identity, the same name while it lives, and held by no entry of its key, so it and
+    its constants go once its last user drops it."""
+    import gc
+    import weakref
+
+    from dew.nn.kernels import kept_lowerings
+
+    def calling(x):
+        jax.debug.callback(lambda held: None, x)
+        return x + 1
+
+    body = jax.make_jaxpr(calling)(jnp.ones(3)).jaxpr
+    program, portable = kept_lowerings.hooked_program(body)
+    assert not portable and kept_lowerings.hooked_program(body) == (program, portable)
+    held = weakref.ref(body)
+    del body, calling
+    gc.collect()
+    assert held() is None
+
+
 def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
     """Verify a matching device loads kept single- and multi-output programs via native
     `PlacedProgramKey` bindings while a second device or reordered device tuple builds its own."""
