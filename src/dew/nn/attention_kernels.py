@@ -713,8 +713,12 @@ DECODE = Op[AttentionCase](Choice.DECODE, (
     Kernel[AttentionCase]('rime', RIME_DECODE_SUPPORTS, rime=True),
     CUDNN,
     XLA,
+    BLOCKWISE,
     Kernel[AttentionCase]('reference', (), generic=True, portable=True),
 ), _decode_preferred, unlowered)
+"""A decode step's routes: Rime's decode launches, cuDNN's and jax.nn's, and where none takes it and its
+scores would not fit a device whole, Rime's attention's meaning blockwise as a prefill's runs it
+(`BLOCKWISE`, never the decode launches' meaning), else the reference."""
 
 
 def reverse_only(kernel: str) -> bool:

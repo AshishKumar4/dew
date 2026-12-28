@@ -747,28 +747,32 @@ def test_every_kernel_of_one_dtype_refuses_wider_values_than_its_queries():
     assert not any("one_dtype" in refused[name] for name in ("rime", "blockwise", "reference")), refused
 
 
-@pytest.mark.parametrize("queries, memory", [(16, None), (1, None), (4096, 1 << 26)],
-                         ids=["prefill", "decode", "prefill past the device"])
-def test_a_call_of_wider_values_than_its_queries_compiles_on_a_route_keeping_them_on_a_gpu(queries, memory):
+@pytest.mark.parametrize("queries, keys, memory, decoding", [
+    (16, 64, None, False), (1, 64, None, True), (4096, 4096, 1 << 26, False), (16, 1 << 16, 1 << 24, True),
+], ids=["prefill", "decode", "prefill past the device", "draft decode past the device"])
+def test_a_call_of_wider_values_than_its_queries_compiles_on_a_route_keeping_them_on_a_gpu(queries, keys,
+                                                                                            memory, decoding):
     """bf16 queries and keys over fp32 values planned for an sm90: Rime's planner, asked of the launches at
     the values' own dtype, declines them, its prefill and its decode step alike (`AttentionCase.declined`,
     `attention_rime.decode_declined`), and the call compiles on a route that keeps its values' dtype; one
-    whose scores past the device's memory (planned abstractly) on Rime's meaning blockwise."""
+    whose scores would not fit the device (its memory stated, the call lowered and never run) takes Rime's
+    meaning blockwise, a draft decode step's as a prefill's (`attention_kernels.DECODE`)."""
     from kernel_compile import lowered_for
 
-    keys = max(queries, 64)
     query = jax.ShapeDtypeStruct((1, queries, 2, 64), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((1, keys, 2, 64), jnp.bfloat16)
     value = jax.ShapeDtypeStruct((1, keys, 2, 64), jnp.float32)
     lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
 
     def call(query, key, value, lengths):
-        return attention.scaled_dot_product_attention(query, key, value, causal=queries > 1,
+        return attention.scaled_dot_product_attention(query, key, value, causal=not decoding,
                                                       key_value_seq_lengths=lengths)
 
     with generation.routes() as routes:
-        lowered_for(call, (query, key, value, lengths), "sm90", memory=memory).compile()
-    chosen = generation.Choice.DECODE if queries == 1 else generation.Choice.ATTENTION
+        lowered = lowered_for(call, (query, key, value, lengths), "sm90", memory=memory)
+        if memory is None:
+            lowered.compile()
+    chosen = generation.Choice.DECODE if decoding else generation.Choice.ATTENTION
     taken = [each.kernel for each in routes if each.choice == chosen]
     assert taken and "rime" not in taken, routes
     assert memory is None or taken == ["blockwise"], routes

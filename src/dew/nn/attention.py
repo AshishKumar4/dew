@@ -1828,7 +1828,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
         dropout_rate=dropout_rate, wide_logits=wide_logits, scale_logits=scale_logits, in_key=in_key,
-        decoding=route.choice is generation.Choice.DECODE)
+        decoding=route.choice is generation.Choice.DECODE and route.kernel != BLOCKWISE.name)
     # Pass every array operand into `forward_differentiable` explicitly rather than closing over integer or
     # bool tracers, which nested `custom_jvp` calls cannot lower as constants.
     operands, operands_of = holes(
