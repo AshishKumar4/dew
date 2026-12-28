@@ -19,12 +19,15 @@ from .common import (
     _dtype_from_tag,
     _dtype_tag,
     _emit,
+    _emit_working,
     _f32_order_keys,
     _gelu_tanh_f32,
     _logistic_f32,
     _silu_f32,
     _take_optional,
+    bounded_products_work,
     planning_target,
+    products_work,
 )
 
 
@@ -1078,11 +1081,9 @@ def _indexer_scores_decomp(query: jax.Array, keys: jax.Array, *rest: jax.Array, 
     from dew.nn.sparse_selection import held_scores, index_agreements, taken_keys
 
     del total_keys, uses_pdl
-    pending = list(rest)
-    held = PagedEntries(keys, pending.pop(0), per, size) if paged else keys
-    live = pending.pop(0) if has_live else None
-    offset = pending.pop(0)[0] if has_offset else 0
-    taken, valid = taken_keys(held, live=live, offset=offset, window_count=_chunk)
+    (table, live, offset), _ = _take_optional(rest, 0, paged, has_live, has_offset)
+    held = keys if table is None else PagedEntries(keys, table, per, size)
+    taken, valid = taken_keys(held, live=live, offset=0 if offset is None else offset[0], window_count=_chunk)
     return held_scores(index_agreements(query, taken), valid, scale)
 
 
@@ -1108,11 +1109,15 @@ def indexer_scores(query: jax.Array, keys, scale: float, *, live: jax.Array | No
     operands = (query, *((keys.pool, keys.table.astype(jnp.int32)) if paged else (keys,)),
                 *(() if live is None else (live.astype(jnp.int32),)),
                 *((jnp.asarray(offset, jnp.int32).reshape(1),) if stated else ()))
-    return _emit("rime.indexer_scores", _indexer_scores_of(total if window_count is None else window_count),
-                 *operands, scale=float(scale), paged=True if paged else None,
-                 has_live=True if live is not None else None, has_offset=True if stated else None,
-                 total_keys=total, per=keys.per if paged else None, size=keys.size if paged else None,
-                 uses_pdl=uses_pdl)
+    # A call reading its rows' live keys alone works the most they take (`bounded_products_work`: Rime skips
+    # each tile past a row's live count), one of fixed keys its decomposition's products.
+    return _emit_working("rime.indexer_scores",
+                         _indexer_scores_of(total if window_count is None else window_count),
+                         products_work if live is None else bounded_products_work, *operands,
+                         scale=float(scale), paged=True if paged else None,
+                         has_live=True if live is not None else None, has_offset=True if stated else None,
+                         total_keys=total, per=keys.per if paged else None, size=keys.size if paged else None,
+                         uses_pdl=uses_pdl)
 
 
 def _packed_slot_bits_decomp(slots: jax.Array, count: jax.Array, query_ids: jax.Array,

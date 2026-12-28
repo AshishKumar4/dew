@@ -312,7 +312,8 @@ RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
     "blockwise_fp8": frozenset({"mosaic"}), "delta_decode": frozenset({"step"}),
     "diagonal_scan": frozenset({"mosaic_gpu"}), "gated_delta_rule": frozenset({"mosaic_gpu"}),
     "gated_mlp": frozenset({"wide"}), "generated": None, "gated_read": frozenset({"pallas"}),
-    "grouped_matmul": frozenset({"cutlass", "mosaic", "vector"}), "linear_ce": frozenset({"mosaic"}),
+    "grouped_matmul": frozenset({"cutlass", "mosaic", "vector"}), "indexer_scores": frozenset({"triton"}),
+    "linear_ce": frozenset({"mosaic"}),
     "memory_blend": frozenset({"pallas"}), "mx_quantize": frozenset({"pallas"}),
     "mxfp8": frozenset({"mosaic"}), "nvfp4_block": frozenset({"mosaic"}),
     "nvfp4_quantize": frozenset({"pallas"}), "routed_sum": frozenset({"pallas"}),
@@ -338,7 +339,8 @@ CUTLASS, Mosaic and routed-vector launches and the LM loss's Mosaic fused loss, 
 fused loss take since the GEMM switch (rows 19960, 19961), and the attention template's kernels, its mainloops
 and its merges (`template`, `inference` and `triton`'s paged decode among them), whose calls Rime's attention
 and decode take since the attention switch, the Mosaic top-k mask and the Pallas Triton packing of a
-selection's keys, Rime's `top_k_mask`'s and `packed_bits`' since, the Pallas collapsed norm, Rime's
+selection's keys, Rime's `top_k_mask`'s and `packed_bits`' since, the lightning indexer's Pallas Triton
+scores, Rime's `indexer_scores`' since, the Pallas collapsed norm, Rime's
 `mhc_collapsed_norm`'s since it reads a weight and an output of their own dtypes and an activation after it
 (row 20144), and the Pallas prologue pullback and MXFP8 and NVFP4 quantizations, Rime's `row_map`'s and
 `block_quantize`'s since (row 20142); and the unrolled layer loop a run named (`layer_scan='plain'`), whose
