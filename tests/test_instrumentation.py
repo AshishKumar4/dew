@@ -1730,6 +1730,24 @@ def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_hol
     assert held is not None and held.steps == 0
 
 
+GATHERED = """
+HloModule gathers
+
+ENTRY e {
+  w0 = f32[4,8] parameter(0)
+  w1 = f32[2,8] parameter(1)
+  x = f32[2,8] parameter(2)
+  whole = f32[8,8] all-gather(w0), replica_groups={{0,1}}, dimensions={0}
+  started = (f32[2,8], f32[4,8]) all-gather-start(w1), replica_groups={{0,1}}, dimensions={0}
+  landed = f32[4,8] all-gather-done(started)
+  rows = f32[4,8] all-gather(x), replica_groups={{0,1}}, dimensions={0}
+  ROOT out = (f32[8,8], f32[4,8], f32[4,8]) tuple(whole, landed, rows)
+}
+"""
+"""Two weights' gathers, the first's (256 bytes) run as one op, the second's (128 bytes) started and completed
+apart, and a batch's input's (parameter 2) gathered as one op."""
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     """A step's arguments a weight, an input it gathers whole before its product, and an argument it never
@@ -1739,10 +1757,9 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     input's gathers, of an argument as directly as the weight's, are a batch's and count in neither (every
     argument was read as a weight before; the constant shifted every argument's parameter past the one it
     held, read through JAX's private kept indices). Read with the arguments' origins unknown, the weight's
-    gathers are unread, never none. Read by how the schedule runs them (`weight_gathers_apart`), the same
-    256 bytes, those run as one op beside those started and completed apart, as the module states each."""
-    from dew.telemetry import hlo
-    from dew.telemetry.instrumentation import entry_weights, hlo_module, weight_gathers, weight_gathers_apart
+    gathers are unread, never none. Read by how a schedule runs them (`weight_gathers_apart`, `GATHERED`):
+    a weight's gather run as one op apart from one started and completed apart, a batch's in neither."""
+    from dew.telemetry.instrumentation import entry_weights, weight_gathers, weight_gathers_apart
 
     mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices()[:2])
     rows = P("fsdp", None)
@@ -1767,12 +1784,15 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     compiled = jax.jit(step).trace(unread, weight, inputs).lower().compile()
     assert weight_gathers(compiled, entry_weights(compiled, [False, True, False])) == {
         "forward": 128, "backward": 128, "unknown": 0}
-    started = any(op.opcode in ("all-gather-start", "async-start")
-                  for op in hlo.instructions(hlo_module(compiled)))
-    apart = weight_gathers_apart(compiled, entry_weights(compiled, [False, True, False]))
-    assert apart is not None and sum(apart) == 256 and (started or apart[1] == 0), apart
     unknown = weight_gathers(compiled, entry_weights(compiled, [None, None, None]))
     assert unknown is not None and unknown["forward"] == unknown["backward"] == 0 < unknown["unknown"]
+
+    def weights(number: int, element: int | None) -> bool:
+        del element
+        return number < 2
+
+    assert weight_gathers_apart(GATHERED, weights) == (256, 128)
+    assert weight_gathers(GATHERED, weights) == {"forward": 384, "backward": 0, "unknown": 0}
 
 
 def a_fused_attention_counts_the_pairs_its_mask_computes(window):
