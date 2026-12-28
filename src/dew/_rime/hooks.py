@@ -232,12 +232,13 @@ class _LiftedCall:
 
 class DerivedOnce[T]:
     """What a caller derives of a hook at each domain (its programs, its verdict), made once and held while
-    the hook lives where its identity names it (a function or a partial, its code and closure its own),
+    the hook lives where its identity names it (a plain function or partial, its code and closure its own),
     by the domain beside this trace's context, its facts apart (`options.trace_context`), and validated and
     replayed by the facts its making read (`dew._cache.holding`: a model's quantization rule, which a hook
     may read, among them). A value is detached data (texts, reasons), never the hook, a trace's operand or an
-    exception whose traceback reaches either, so holding it keeps nothing alive; any other callable (one its
-    value names, a jitted or a custom-derivative function) is derived at each call."""
+    exception whose traceback reaches either, so holding it keeps nothing alive; any other callable (a
+    subclass's, whose equality and hash may be its own; a jitted or a custom-derivative function) is derived
+    at each call."""
 
     def __init__(self, held: int) -> None:
         self._held: weakref.WeakKeyDictionary[Callable, collections.OrderedDict] = weakref.WeakKeyDictionary()
@@ -247,7 +248,7 @@ class DerivedOnce[T]:
         from dew import _cache
         from dew.nn.kernels import options
 
-        if not isinstance(fn, types.FunctionType | functools.partial):
+        if type(fn) is not types.FunctionType and type(fn) is not functools.partial:
             return make()
         if (held := self._held.get(fn)) is None:
             held = self._held[fn] = collections.OrderedDict()

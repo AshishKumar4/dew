@@ -557,6 +557,24 @@ def test_a_norm_activations_kept_programs_hold_no_activation_alive():
     assert held() is None
 
 
+class _Alike(functools.partial):
+    """A partial whose equality is its own (every one alike), so it has no hash."""
+
+    def __eq__(self, other):
+        return isinstance(other, _Alike)
+
+
+def test_a_norm_activation_of_its_own_equality_is_translated_for_itself():
+    """An activation whose type states its own equality (a partial's subclass, every one equal and none
+    hashed) is no identity a kept program is held by (`hooks.DerivedOnce`): it runs, and each is translated
+    for itself, never another's program."""
+    from dew._rime import rows_dispatch
+
+    halved, doubled = _Alike(jnp.multiply, 0.5), _Alike(jnp.multiply, 2.0)
+    programs = [rows_dispatch.epilogue_programs(each, shape=(2, 3, 31)) for each in (halved, doubled)]
+    assert programs[0].programs is not None and programs[0] != programs[1]
+
+
 @pytest.mark.parametrize("width", [31, 1000])
 def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
     """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused
