@@ -74,6 +74,47 @@ def test_an_nvfp4_matrix_holds_its_codes_in_their_own_depth_order():
     assert matrix.words.shape == (64, 256 // 8)
     np.testing.assert_array_equal(formats.staged_rows(256), np.arange(256))
 
+    # NVFP4, ternary, and window packings share Rime's single validated Packing codec (row 20652).
+    import rime as _rime
+
+    from dew._rime.composites import packing
+    from dew.nn.kernels._gemm.ternary import TERNARY_PACKING
+    from dew.nn.kernels._gemm.window import WINDOW_PACKING
+
+    assert _rime.packing_parse(gemm.NVFP4_PACKING) == (16, 2, [(4, 1, 0)])
+    assert _rime.packing_parse(TERNARY_PACKING)[0] == formats.TERNARY_GROUP
+    assert len(_rime.packing_parse(WINDOW_PACKING)[2]) == 2
+    with pytest.raises(ValueError):
+        packing(16, 2, (4, 1, 0), (4, 1, 1))
+
+    # Compiled `sm103` dense and grouped packed NVFP4 GEMMs through `_nvfp4_read` must still hit
+    # Rime's paired `scaled_e2m1` hardware decode (`E2M1` + `HFMA2` in SASS) with zero spills.
+    from dew.nn.kernels import assembled, sass
+
+    dense_mat, _ = nvfp4(8, 512, 128, scale=0.25)
+    grp_bank, _ = nvfp4_bank(11, 4, 512, 128)
+    x_dense = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
+    x_grp = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
+    grp_sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(nvfp4="packed", grouped_matmul="rime")):
+        dense_exe = jax.jit(lambda a: gemm.nvfp4_product(a, dense_mat, out_dtype=jnp.bfloat16)).lower(
+            x_dense).compile()
+        grp_exe = jax.jit(lambda a, s: gemm.rime_read(
+            a, grp_bank.words, s, grp_bank.scales, read=gemm.NVFP4_READ, dense=False,
+        )).lower(x_grp, grp_sizes).compile()
+    for tag, exe in (("dense", dense_exe), ("grouped", grp_exe)):
+        entries = [
+            (b, elf)
+            for b, elf in assembled.carried_entries(exe.runtime_executable().carried_thunks())
+            if b.kind == "rime" and ("gemm" in b.kernel or "gmm" in b.kernel)
+        ]
+        assert entries, tag
+        for binary, elf in entries:
+            assert binary.frame == 0, (tag, binary)
+            listing = sass.sass_listing(elf)
+            assert listing is not None and "E2M1" in listing and "HFMA2" in listing, (tag, binary)
+
 
 ROUTES = [(None, "nvfp4", "xla", jnp.bfloat16), ("sm80", "nvfp4", "packed", jnp.float32),
           ("sm90", "nvfp4", "packed", jnp.float32)]

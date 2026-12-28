@@ -47,6 +47,7 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
 from dew._facts import Held
+from dew._rime.composites import packing as _rime_packing
 from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, marked, with_gradients_formed, zero_cotangent
@@ -839,7 +840,7 @@ class RimeRead:
     rows: str | None = None
 
 
-NVFP4_PACKING = 'g16 w2 p4.1.0'
+NVFP4_PACKING = _rime_packing(16, 2, (4, 1, 0))
 """How an `NvFp4`'s words lie as Rime's GEMM reads them (`dew._rime.composites.packing(16, 2, (4, 1, 0))`):
 each 16 depths of a row two words, eight 4-bit E2M1 codes a word, code `i` at bits `4i`, OCP's natural
 order."""
@@ -848,21 +849,16 @@ order."""
 @functools.cache
 def _nvfp4_read(*, grouped: bool) -> str:
     """The program Rime's GEMM reads an `NvFp4` matrix through (`NVFP4_PACKING`'s codes its one lane): each
-    depth's E2M1 value times its 16-deep block's E4M3 scale (a side over the matrix's rows and blocks of its
-    depth, a bank's by its group) over 2^8, the decoded matrix's own values (`NvFp4.decoded`,
-    `bits.NVFP4_OWED` owed), exact in bfloat16."""
+    depth's E2M1 value (`bits.decoded`) times its 16-deep block's E4M3 scale (a side over the matrix's rows
+    and blocks of its depth, a bank's by its group) over 2^8, the decoded matrix's own values
+    (`NvFp4.decoded`, `bits.NVFP4_OWED` owed), exact in bfloat16."""
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels.axes import depth_blocks
 
     def read(code, scale):
-        magnitude = code & 7
-        normal = ((magnitude >> 1) + 126) << 23 | (magnitude & 1) << 22
-        unsigned = jnp.where(magnitude <= 1, jnp.where(magnitude == 0, jnp.uint32(0), jnp.uint32(0x3F000000)),
-                             normal)
-        value = jax.lax.bitcast_convert_type(unsigned | (code & 8) << 28, jnp.float32)
-        # The code's value times its block's scale over what the decode owes: one product of an E2M1 value
-        # and a value a column's codes share, which Rime makes two elements an instruction.
-        return value * (scale.astype(jnp.float32) * (1.0 / bits.NVFP4_OWED))
+        # The code's E2M1 value times its block's scale over what the decode owes: one product of an E2M1
+        # value and a value a column's codes share, which Rime makes two elements an instruction.
+        return bits.decoded(code, bits.E2M1) * (scale.astype(jnp.float32) * (1.0 / bits.NVFP4_OWED))
 
     axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(NVFP4_BLOCKS.depth))
     tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.float8_e4m3fn)
