@@ -204,7 +204,7 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
                 "reduce_precision_bits": stated.precision_bits, "int_pow_exponent": stated.power}
         if operation is None:
             spec.update(is_entrywise=programs.entrywise(equation.primitive),
-                        live_outs=[var in live for var in equation.outvars],
+                        live_outs=[var in reached for var in equation.outvars],
                         out_itemsizes=[itemsize for _, _, itemsize in made])
         elif operation.kind == "reduction":
             spec["reduce_axes"] = list(stated.axes)
@@ -217,7 +217,7 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
             spec["param_key"] = str(parameters.setdefault(interned, len(parameters)))
         equations.append(spec)
     leaf_bytes = [float(math.prod(shape) * (itemsize or 0))
-                  for var in (*jaxpr.constvars, *jaxpr.invars) if var in live
+                  for var in (*jaxpr.constvars, *jaxpr.invars) if var in reached
                   for shape, _, itemsize in (_typed(var),)]
     return equations, leaf_bytes
 
