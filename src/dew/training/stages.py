@@ -110,6 +110,16 @@ def _walked(tree, sites: Sequence[DecoderBank], convert: Callable[[DecoderBank, 
                                  for where, child in children])
 
 
+def _at(tree: Mapping, keys: tuple[str, ...]) -> Mapping | None:
+    """The mapping `tree` holds at `keys`, each a mapping's key, or None where it holds none."""
+    for key in keys:
+        child = tree.get(key)
+        if not isinstance(child, Mapping):
+            return None
+        tree = child
+    return tree
+
+
 def _key(where: jax.tree_util.KeyPath) -> str:
     """The name of a mapping's child from its one-step key path: a dict's key, or a record's field."""
     return jax.tree_util.keystr(where, simple=True)
@@ -210,11 +220,14 @@ class HeldForm:
         return _walked(tree, self.sites, lambda site, where, node: site.view.layer_form(node, cut)
                        if self._stacks(site, where) else node)
 
-    def holds(self, variables) -> bool:
-        """Whether `variables` hold their runs stacked by stage."""
-        staged: list[bool] = []
-        _walked(variables, self.sites, lambda site, where, node: staged.append('stages' in node) or node)
-        return any(staged)
+    def holds(self, variables: Mapping) -> bool:
+        """Whether `variables` hold their runs stacked by stage: a run's subtree, where `_walked` finds it
+        (at its site's namespace, in a collection or at the root), holding its stages. Read by the keys on
+        the way to each site alone: a 40-layer run's variables walked whole and rebuilt took its cold start
+        4 s."""
+        roots = (variables, *(each for each in variables.values() if isinstance(each, Mapping)))
+        return any('stages' in node for root in roots for site in self.sites
+                   if (node := _at(root, site.namespace)) is not None and site.view.holds(node))
 
     @overload
     @staticmethod
