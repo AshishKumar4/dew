@@ -164,17 +164,26 @@ def sums_in_launch(query, keys: jax.Array | PagedEntries) -> bool:
 
 
 def taken_keys(keys: jax.Array | PagedEntries, *, live: jax.Array | None = None, offset: jax.Array | int = 0,
-               window_count: int | None = None) -> jax.Array:
+               window_count: int | None = None) -> tuple[jax.Array, jax.Array | None]:
     """The keys `[B, chunk, D]` a query's scores read: `keys`' (a paged cache's, from where they lie) over
-    slice `[offset, offset + chunk)` (`chunk` every key where `window_count` is None), a row's past its `live`
-    first zeros, which score zero (`summed_agreements`' launch and XLA's program alike)."""
+    slice `[offset, offset + chunk)` (`chunk` every key where `window_count` is None), zero outside `[0, T)`
+    and past a row's `live` first; and which of them each row holds, `[B, chunk]` (None where it holds every
+    one), whose scores alone are summed (`held_scores`)."""
     if isinstance(keys, PagedEntries):
         return keys.slice_at(offset, keys.count if window_count is None else window_count, live=live)
     if window_count is None and live is None and isinstance(offset, int) and offset == 0:
-        return keys
+        return keys, None
     count = keys.shape[1] if window_count is None else window_count
     _, in_bounds, safe = window_slice(offset, count, keys.shape[1], keys.shape[0], live)
-    return jnp.where(in_bounds[..., None], jnp.take_along_axis(keys, safe[..., None], axis=1), 0)
+    return jnp.where(in_bounds[..., None], jnp.take_along_axis(keys, safe[..., None], axis=1), 0), in_bounds
+
+
+def held_scores(agreements: jax.Array, held: jax.Array | None, scale: float) -> jax.Array:
+    """`sum_h relu(agreements) * scale` `[B, S, chunk]` of a query's heads' `agreements` `[B, S, H, chunk]`
+    (`index_agreements`), zero at each key its row does not hold (`held` `[B, chunk]`, `taken_keys`'; None
+    where it holds every one): a NaN query's score there too, as `summed_agreements`' launch writes it."""
+    scores = jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
+    return scores if held is None else jnp.where(held[:, None, :], scores, 0)
 
 
 def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, live: jax.Array | None = None,

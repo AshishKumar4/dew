@@ -215,15 +215,18 @@ class PagedEntries(struct.PyTreeNode):
         entries, in_bounds, safe = window_slice(offset, count, self.count, self.table.shape[0], live)
         return entries, in_bounds, self.at(safe)
 
-    def slice_at(self, offset: jax.Array | int, count: int, live: jax.Array | None = None) -> jax.Array:
+    def slice_at(self, offset: jax.Array | int, count: int,
+                 live: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
         """Chunk `[offset, offset + count)` of each row's entries (`[rows, count, *shape]`), zeroing entries
-        past `self.count` (and past `live[row]` when given) without gathering full table width."""
+        outside `[0, self.count)` (and past `live[row]` when given) without gathering full table width, and
+        which of them each row holds (`[rows, count]`)."""
         rows = self.table.shape[0]
         if self.count == 0 or count == 0:
-            return jnp.zeros((rows, count, *self.pool.shape[2:]), self.pool.dtype)
+            return (jnp.zeros((rows, count, *self.pool.shape[2:]), self.pool.dtype),
+                    jnp.zeros((rows, count), jnp.bool_))
         _, in_bounds, taken = self._slice_entries(offset, count, live)
         mask = in_bounds.reshape(rows, count, *((1,) * (taken.ndim - 2)))
-        return jnp.where(mask, taken, jnp.zeros((), taken.dtype))
+        return jnp.where(mask, taken, jnp.zeros((), taken.dtype)), in_bounds
 
     def slice_owned(self, offset: jax.Array | int, count: int, live: jax.Array) -> jax.Array:
         """Chunk `[offset, offset + count)` of paged `INDEX_FIRSTS` (`[rows, count]`), masking out-of-range

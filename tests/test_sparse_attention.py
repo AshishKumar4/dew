@@ -519,25 +519,30 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
     assert_as_exact(scored, written, draw, label, seeds=SEEDS[label])
 
 
-def test_a_slice_of_the_indexers_keys_before_the_first_scores_zero_there():
-    """A slice of the indexer's keys starting before the first (`offset=-1`, two windows) scores its column
-    before the first zero and its next the first key's own, in XLA's program as in Rime's launch, whose
-    positions are never negative (`window_slice`'s bounds, both ends): dense keys and a paged cache's."""
+def test_a_key_no_row_holds_scores_zero_even_against_a_nan_query():
+    """The indexer's scores of a key its row does not hold are zero, a NaN query's too, in XLA's program
+    (`held_scores`) as in Rime's launch: a slice starting before the first key (`offset=-1`, two windows; the
+    launch reads no negative position, `window_slice`'s bounds at both ends) and a paged cache's keys past a
+    row's live ones (5 of 8), while a held key's score is the whole keys' (a NaN query's NaN), dense keys and
+    a paged cache's alike."""
     from dew._rime.composites import indexer_scores
     from dew.nn.paged_entries import PagedEntries
-    from dew.nn.sparse_selection import index_agreements, taken_keys
+    from dew.nn.sparse_selection import held_scores, index_agreements
 
     streams = jax.random.split(jax.random.key(19335), 2)
-    query = jax.random.normal(streams[0], (2, 3, 2, 16), jnp.bfloat16)
+    query = jax.random.normal(streams[0], (2, 3, 2, 16), jnp.bfloat16).at[0, 1].set(jnp.nan)
     keys = jax.random.normal(streams[1], (2, 8, 16), jnp.bfloat16)
-    pool = keys.reshape(4, 4, 16)
-    paged = PagedEntries(pool, jnp.asarray([[0, 1], [2, 3]], jnp.int32), 1, 4)
-    whole = jnp.sum(jnp.maximum(index_agreements(query, keys), 0), axis=-2)
+    paged = PagedEntries(keys.reshape(4, 4, 16), jnp.asarray([[0, 1], [2, 3]], jnp.int32), 1, 4)
+    whole = np.asarray(held_scores(index_agreements(query, keys), None, 1.0))
+    assert np.isnan(whole[0, 1]).all() and not np.isnan(whole[1]).any()
     for held in (keys, paged):
-        sliced = indexer_scores(query, held, 1.0, offset=jnp.int32(-1), window_count=2)
-        assert np.all(np.asarray(sliced[..., 0]) == 0), held
-        np.testing.assert_array_equal(np.asarray(sliced[..., 1]), np.asarray(whole[..., 0]))
-        assert np.all(np.asarray(taken_keys(held, offset=-1, window_count=2)[:, 0]) == 0)
+        sliced = np.asarray(indexer_scores(query, held, 1.0, offset=jnp.int32(-1), window_count=2))
+        np.testing.assert_array_equal(sliced[..., 0], np.zeros_like(sliced[..., 0]))
+        np.testing.assert_array_equal(sliced[..., 1], whole[..., 0])
+    lived = np.asarray(indexer_scores(query, paged, 1.0, live=jnp.asarray([5, 8], jnp.int32)))
+    np.testing.assert_array_equal(lived[0, :, 5:], np.zeros_like(lived[0, :, 5:]))
+    np.testing.assert_array_equal(lived[0, :, :5], whole[0, :, :5])
+    np.testing.assert_array_equal(lived[1], whole[1])
 
 
 def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width: int = 128,
@@ -1026,7 +1031,8 @@ def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks
     from dew.nn.sparse_selection import _laid_keys
 
     # Multi-row slice_at with live=None must broadcast cleanly without reshape failure.
-    sliced_all = blocks_paged.slice_at(4, 16, live=None)
+    sliced_all, held_all = blocks_paged.slice_at(4, 16, live=None)
+    assert bool(np.all(np.asarray(held_all)))
     assert sliced_all.shape == (blocks_paged.table.shape[0], 16, blocks_paged.pool.shape[-1])
     np.testing.assert_array_equal(np.asarray(sliced_all), np.asarray(blocks_paged.gathered()[:, 4:20]))
 

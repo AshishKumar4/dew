@@ -71,6 +71,7 @@ from .sharding import (
 from .sparse_selection import (
     _pool_on_shards,
     compact_selected_entries,
+    held_scores,
     index_agreements,
     merge_top_k_windows,
     rows_mapped,
@@ -236,9 +237,9 @@ def _scores(spec, query, block_keys: jax.Array | PagedEntries, indexer, *, live=
     observed = not indexer.is_initializing() and indexer.is_mutable_collection(SELECTIONS)
     if summed is not None and not observed:
         return summed, None
-    taken = taken_keys(block_keys, live=live, offset=offset, window_count=window_count)
+    taken, held = taken_keys(block_keys, live=live, offset=offset, window_count=window_count)
     agreements = index_agreements(query, taken)
-    written = jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
+    written = held_scores(agreements, held, scale)
     return (written if summed is None else straight_through(written, summed)), agreements
 
 

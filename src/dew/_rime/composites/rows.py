@@ -1059,17 +1059,18 @@ def _indexer_scores_decomp(query: jax.Array, keys: jax.Array, *rest: jax.Array, 
     """`rime.indexer_scores` as Dew's XLA program computes it (`sparse_selection.taken_keys`,
     `index_agreements`): each query's heads' agreements with the keys of its row's slice `[offset, offset +
     chunk)` (a paged cache's `keys` its pool, `rest` its table first, each entry at its run's owning slot),
-    past its `live` first zero, summed past their relu, times `scale`: `[B, S, chunk]` f32."""
+    summed past their relu, times `scale`, zero at each key the row does not hold (`held_scores`: outside the
+    keys or past its `live` first): `[B, S, chunk]` f32."""
     from dew.nn.paged_entries import PagedEntries
-    from dew.nn.sparse_selection import index_agreements, taken_keys
+    from dew.nn.sparse_selection import held_scores, index_agreements, taken_keys
 
     del total_keys, uses_pdl
     pending = list(rest)
     held = PagedEntries(keys, pending.pop(0), per, size) if paged else keys
     live = pending.pop(0) if has_live else None
     offset = pending.pop(0)[0] if has_offset else 0
-    taken = taken_keys(held, live=live, offset=offset, window_count=_chunk)
-    return jnp.sum(jnp.maximum(index_agreements(query, taken), 0), axis=-2) * jnp.float32(scale)
+    taken, valid = taken_keys(held, live=live, offset=offset, window_count=_chunk)
+    return held_scores(index_agreements(query, taken), valid, scale)
 
 
 @functools.cache
