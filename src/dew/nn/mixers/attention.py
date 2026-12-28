@@ -562,8 +562,7 @@ class CausalSelfAttention(nn.Module):
                              "per-head qk norm and a rotation of the layer's own keys")
         if self.ctx.qk_norm:
             if self.ctx.qk_norm_scope not in ('head', 'projection'):
-                raise ValueError(
-                    f"qk_norm_scope is 'head' or 'projection', got {self.ctx.qk_norm_scope!r}")
+                raise ValueError(f"qk_norm_scope is 'head' or 'projection', got {self.ctx.qk_norm_scope!r}")
             norm = functools.partial(
                 RMSNorm, epsilon=self.ctx.norm_eps, with_scale=self.qk_norm_weight,
                 scale_offset=self.ctx.scale_offset, scale_after_cast=self.ctx.scale_after_cast,
@@ -1208,8 +1207,9 @@ class CausalSelfAttention(nn.Module):
                     paired: bool = False, shared: PassKV | None = None):
         """ALiBi, the caller's position_bias and a relative bias, over a later pass's two sources where it
         reads its first pass's keys (`shared`, `pass_keys.both`), a paired head's its pair's (`paired`). A
-        relative bias alone is `RelativeTerms` where the call is one work list (`_lists`), or its queries (a
-        decode step's, ones `in_turn`) lie among more keys than a band holds and no QK-Clip max is sown."""
+        relative bias alone over one source is `RelativeTerms` (a band reads a query's own key at its index)
+        where the call is one work list (`_lists`), or its queries (a decode step's, ones `in_turn`) lie among
+        more keys than a band holds and no QK-Clip max is sown."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1236,7 +1236,7 @@ class CausalSelfAttention(nn.Module):
                   else (states.astype(jnp.float32) * self.relative_scale).astype(states.dtype))
         if spec.temperature:
             states = self._tuned(states, places)
-        if bias is None and (masking.listed or (
+        if bias is None and shared is None and (masking.listed or (
                 (in_turn or decode) and not self._sows and spec.extent < keys)):
             return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
         relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
