@@ -166,6 +166,46 @@ def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it
     assert not np.array_equal(logits(other, source.variables), logits(other, other))
 
 
+def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_its_reload(source):
+    """A server of the draft holds the readout its weights fold (`MARKOV_FOLDED`, `served_tables`), derived at
+    its start and again within each reload: every draft its steps trace reads the tables it holds, none
+    scoring the readout by the head a call; and reloaded to other weights it draws what a server started on
+    them draws, sampled, so each draft's logits decide its draws (row 20922)."""
+    from flax import linen as nn
+    from serving_support import assert_same_draws, served
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.nn.block_draft import MARKOV_FOLDED
+
+    sampling = Sampling(temperature=1.0, pad_token_id=0, strategy=Speculative(block=4))
+    old = TextGeneration(source.model, source.variables, sampling=sampling)
+    new = old.bind(moved(source.variables, jax.random.key(2), 0.1))
+    requests = [(tuple(int(token) for token in draw(0)['input_ids'][row, :SPLIT]), 8) for row in range(2)]
+    held, deriving = [], []
+
+    def watched(call, args, kwargs, context):
+        # A draft's read of the folded readout, apart from the derivation that holds it (`hold_folded`).
+        if context.method_name == 'hold_folded':
+            deriving.append(context.module)
+            out = call(*args, **kwargs)
+            deriving.pop()
+            return out
+        if context.method_name == 'folded' and not deriving:
+            held.append(context.module.has_variable(MARKOV_FOLDED, 'spread'))
+        return call(*args, **kwargs)
+
+    with nn.intercept_methods(watched):
+        server = Server.from_task(old, slots=2, capacity=64)
+        served(server, requests)
+        server.reload(new.variables)
+        again = served(server, requests, first=len(requests))
+    assert held and all(held), held
+    fresh = served(Server.from_task(new, slots=2, capacity=64), requests, first=len(requests))
+    for drawn, alone in zip(again, fresh, strict=True):
+        assert_same_draws(drawn.result(), alone.result())
+
+
 def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
     """At zero temperature every rejected draft is replaced by the target's own token, so Speculative
     decoding with the draft's blocks emits the greedy walk, a left-padded row included."""
