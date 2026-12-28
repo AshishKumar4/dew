@@ -728,8 +728,8 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
         if (key_sources is not None and hooks is None and form is None and spans.bits is None
                 and spans.lengths is None):
             out = _attended_apart(query, key, None if keyed else value, spans, key_sources, dropping, sinks,
-                                  launched_gate, softcap=softcap, value_dim=width, precision=products,
-                                  rounded=rounded)
+                                  launched_gate, softcap=softcap, fill=fill, value_dim=width,
+                                  precision=products, rounded=rounded)
         else:
             out, _ = attention_rime.attend(query, key, None if keyed else value, spans, bias=form, fill=fill,
                                            dropout=dropping, sinks=sinks, softcap=softcap, value_dim=width,
@@ -766,12 +766,13 @@ def _apart(spans: KeySpans, low: int, high: int) -> KeySpans:
 
 
 def _attended_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, gate, *, softcap,
-                    value_dim: int | None, precision: str, rounded: bool) -> jax.Array:
+                    fill: float | None, value_dim: int | None, precision: str, rounded: bool) -> jax.Array:
     """A call whose keys lie in two sources, the first `first` of them (`scaled_dot_product_attention`'s
     `key_sources`), on Rime's launches without joining them: the first source's, its sinks among its keys
     and its output unrounded, then the second's carried from its softmax state (`composites.Carried`: its
     log-sum-exp the maximum, a total of one where it holds mass, its output the values' sum), the call's
-    gate and rounding the second's; each key's dropout drawn at its place among both."""
+    gate and rounding the second's; each key's dropout drawn at its place among both, and a hidden key's
+    `fill` its logit in either, as the joined call's."""
     from dew._rime import composites
 
     from . import attention_rime
@@ -787,12 +788,12 @@ def _attended_apart(query, key, value, spans: KeySpans, first: int, dropping, si
         return key[:, low:high], values, _apart(spans, low, high), drops
 
     keys, values, seen, drops = source(0, first)
-    out, lse = attention_rime.attend(query, keys, values, dataclasses.replace(seen, excluded=True),
+    out, lse = attention_rime.attend(query, keys, values, dataclasses.replace(seen, excluded=True), fill=fill,
                                      dropout=drops, sinks=sinks, softcap=softcap, value_dim=value_dim,
                                      precision=precision)
     carried = composites.Carried(lse, (~jnp.isneginf(lse)).astype(jnp.float32), out.astype(jnp.float32))
     keys, values, seen, drops = source(first, total)
-    return attention_rime.attend(query, keys, values, seen, dropout=drops, softcap=softcap,
+    return attention_rime.attend(query, keys, values, seen, fill=fill, dropout=drops, softcap=softcap,
                                  value_dim=value_dim, gate=gate, precision=precision, rounded=rounded,
                                  carried=carried)[0]
 
@@ -1490,8 +1491,8 @@ def _scaled_dot_product_attention_body(
         force_fp32_for_softmax=force_fp32_for_softmax, implementation=implementation,
         softcap=softcap, wide_logits=wide_logits, scale_logits=scale_logits, mask_fill=mask_fill,
         in_key=in_key, max_segments=max_segments, route=route, deciding=deciding, prologues=prologues,
-        # A sequence exchange's shards hold keys of both sources.
-        key_sources=key_sources if shards == 1 else None)
+        # A sequence exchange hands each shard's kernel every key in its order, the sources' bound kept.
+        key_sources=key_sources)
     rate = dropout_rate if words is not None else 0.0
     if shards > 1:
         out = _output_applied(sequence_parallel_attention(

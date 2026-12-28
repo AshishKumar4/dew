@@ -87,11 +87,12 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
 
 def windowed(seen: jax.Array, width: int) -> jax.Array:
     """A later pass's pairwise visibility `[B, 1, S, 2K]` over both sources from what the call shows each
-    query of its own keys, `seen` `[B, 1, S, K]`: the first pass's keys as it shows them, its own within its
-    last `width + 1` tokens."""
+    query of its own keys, `seen` `[B, 1, S, K]`: the first pass's keys of its causal prefix as it shows
+    them, its own of its last `width + 1` tokens up to its own, whatever later keys groups or a caller's
+    mask show it."""
     queries, keys = seen.shape[-2], seen.shape[-1]
-    near = (jnp.arange(queries)[:, None] - jnp.arange(keys)[None, :]) <= width
-    return jnp.concatenate([seen, seen & near], axis=-1)
+    back = jnp.arange(queries)[:, None] - jnp.arange(keys)[None, :]
+    return jnp.concatenate([seen & (back >= 0), seen & (back >= 0) & (back <= width)], axis=-1)
 
 
 def sourced(masking: _Masking, shared: PassKV | None, width: int | None,

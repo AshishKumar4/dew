@@ -9,14 +9,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.core import ShapedArray
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
 
 from dew.layout import coordinates
+from dew.nn import attention
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation
 from dew.nn.mixer_base import MixerContext, PassKV
+from dew.nn.mixers import pass_keys
 from dew.nn.mixers.attention import CausalSelfAttention
 from dew.nn.programs import equations
-from tests.reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 
 ROWS, LENGTH, FEATURES = 2, 12, 64
 SEGMENTS = np.array([[1] * 5 + [2] * 7, [1] * 9 + [0] * 3])
@@ -203,3 +205,68 @@ def test_a_decode_step_carried_from_another_caches_keys_reads_both_as_one():
 
     assert_as_exact(jax.jit(apart), jax.jit(joined), draw, "a decode step carried across two caches",
                     seeds=FEWEST_SEEDS, truth_fn=truth)
+
+
+def _sourced(seed, rows: int = 2, heads: int = 4):
+    """A draw of a later pass's call over its two sources laid one after the other (`pass_keys.sources`):
+    its queries, keys, values, runs and documents, and its output's cotangent."""
+    keys = jax.random.split(jax.random.key(seed), 6)
+    query = jax.random.normal(keys[0], (rows, LENGTH, heads, 32))
+    first, first_values, own, own_values = (jax.random.normal(at, (rows, LENGTH, 2, 32)) for at in keys[1:5])
+    documents = jnp.asarray(np.resize(SEGMENTS, (rows, LENGTH)))
+    places = jnp.asarray(np.resize(_places(SEGMENTS), (rows, LENGTH)))
+    laid = pass_keys.sources(PassKV(first, first_values, places, documents), own, own_values, places,
+                             documents=documents, valid=None, runs=None, window=None, width=2)
+    assert laid.runs is not None and laid.documents is not None and laid.sources == LENGTH
+    return query, laid.key, laid.value, laid.runs, laid.documents, jax.random.normal(keys[5], query.shape)
+
+
+def _pulled(implementation: str, *, apart: bool, **call):
+    """The call over both sources on `implementation`, each on a launch of its own where `apart`, with
+    its gradients."""
+    def run(query, key, value, runs, documents, cotangent):
+        return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
+            q, k, v, key_runs=runs, segment_ids=documents, implementation=implementation,
+            key_sources=LENGTH if apart else None, **call))(query, key, value, cotangent)
+    return run
+
+
+def test_rimes_two_sources_take_a_fill_as_their_joined_call_does():
+    """A call over two sources with a hidden key's logit stated (`mask_fill`): each source's launch fills
+    its hidden keys, so its keys apart weigh what the joined call's do, forward and back."""
+    assert_as_exact(jax.jit(_pulled("rime", apart=True, mask_fill=-2.0)),
+                    jax.jit(_pulled("rime", apart=False, mask_fill=-2.0)), _sourced,
+                    "two sources apart under a fill", seeds=FEWEST_SEEDS,
+                    truth_fn=_pulled("reference", apart=False, mask_fill=-2.0))
+
+
+@pytest.mark.parametrize("exchange", [pytest.param("all-to-all", marks=pytest.mark.mesh(devices=2)),
+                                      pytest.param("gather", marks=pytest.mark.mesh(devices=8))])
+def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
+    """A call over two sources on a mesh splitting its sequence (either exchange): each shard's kernel
+    holds every key in its order, so it still reads each source on a launch of its own, as many keys as the
+    source holds, and computes and differentiates as the call on one device does."""
+    from dew.training import MeshSpec
+
+    axes, heads = ({"sequence": 2}, 4) if exchange == "all-to-all" else (
+        {"fsdp": 2, "tensor": 2, "sequence": 2}, 6)
+    rows = axes.get("fsdp", 1)
+    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
+    traced = jax.jit(_pulled("rime", apart=True))
+
+    def on_the_mesh(*arguments):
+        # The mesh set around the jitted call, never inside a trace (JAX's `set_mesh` refuses one).
+        with jax.set_mesh(mesh):
+            return traced(*arguments)
+
+    def draw(seed):
+        return _sourced(seed, rows=rows, heads=heads)
+
+    with jax.set_mesh(mesh):
+        read = [aval.shape[1] for each in equations(jax.make_jaxpr(traced)(*draw(0)).jaxpr)
+                if each.primitive.name == "composite" and each.params["name"] == "rime.attention"
+                and isinstance(aval := each.invars[1].aval, ShapedArray)]
+    assert read and set(read) == {LENGTH}, read
+    assert_as_exact(as_given(on_the_mesh), jax.jit(_pulled("rime", apart=True)), draw,
+                    f"two sources apart through the {exchange}", seeds=FEWEST_SEEDS,
+                    truth_fn=_pulled("reference", apart=False))
