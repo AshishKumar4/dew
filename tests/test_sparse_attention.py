@@ -630,6 +630,38 @@ def test_an_indexers_scores_compile_within_one_memory_at_any_count_of_heads(targ
 
 
 @COMPILES_ON_CPU
+def test_a_library_arm_marked_with_the_indexer_is_refused_another_rime_launch():
+    """A library arm marked to make Rime's call as the indexer's kernel (`truths_ahead.library_arm`'s
+    `kernel`), checked on its executable compiled for an H100 (`library_checked`): the indexer's scores
+    (`summed_agreements`) pass; a top-k mask over the same scores, Rime's `__rime$kernel` too and no dot of
+    XLA's, is refused, its kernels none of them the indexer's, though the call alone would pass it."""
+    from kernel_compile import lowered_for
+    from truths_ahead import NotTheLibrary, library_checked
+
+    from dew.nn.kernels import compiling
+    from dew.nn.sparse_selection import summed_agreements, top_k_keys
+
+    query = jax.ShapeDtypeStruct((2, 64, 4, 64), jnp.bfloat16)
+    keys = jax.ShapeDtypeStruct((2, 512, 64), jnp.bfloat16)
+    scores = jax.ShapeDtypeStruct((2, 64, 512), jnp.float32)
+
+    def compiled(fn, *args):
+        return compiling.xla_compiled(lowered_for(jax.jit(fn), args, "sm90"), None)
+
+    def scored(q, k):
+        return summed_agreements(q, k, 0.125)
+
+    def masked(s):
+        return top_k_keys(s, jnp.ones(s.shape, bool), 16)
+
+    mark = ("__rime$kernel", "gpu", "indexer")
+    library_checked(compiled(scored, query, keys), mark, "the indexer's scores")
+    library_checked(compiled(masked, scores), mark[:2] + (None,), "a top-k mask, its call alone")
+    with pytest.raises(NotTheLibrary, match="none of them indexer"):
+        library_checked(compiled(masked, scores), mark, "a top-k mask")
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize("held", ["each lane's keys", "each lane's own pool", "keys every lane shares"])
 def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(held):
     """`summed_agreements` mapped over two lanes (`jax.vmap`: bf16 queries `[2, 1, 4096, 8, 64]` over each
