@@ -1208,8 +1208,9 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
                 return None
             stated = ir.DictAttr(op.attributes["composite_attributes"])
             attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
-            mode = ir.StringAttr(attrs["scale_mode"]).value
-            return mode, "prologue_b" in attrs, ir.StringAttr(attrs["gather_mode"]).value
+            mode, gathers = (ir.StringAttr(attrs[name]).value for name in ("scale_mode", "gather_mode"))
+            held = ir.RankedTensorType(op.operands[1].type).element_type
+            return mode, str(held), "prologue_b" in attrs, gathers
 
         return reached_operations(lowered, read)
 
@@ -1229,21 +1230,22 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
             ).lower(rows, sizes, gather)
         nv_modes = composite_modes(nv_lowered)
         mx_modes = composite_modes(mx_lowered)
-        assert nv_modes == [("nvfp4_w", False, "gathered_rows")], (sm, nv_modes)
-        assert mx_modes == [("mxfp8_w", False, "gathered_rows")], (sm, mx_modes)
-    # At 128 rows per matrix the native weight-only tiles win; 65,536 amortize decoding the bank.
-    # Charging only the weight-only alternative would decode the entire bank.
-    for each, depth in ((128, 512), (65536, 256)):
+        assert nv_modes == [("nvfp4_w", "ui8", False, "gathered_rows")], (sm, nv_modes)
+        assert mx_modes == [("mxfp8_w", "f8E4M3FN", False, "gathered_rows")], (sm, mx_modes)
+    # At 128 rows per matrix the native weight-only tiles win; charging only the weight-only alternative
+    # would decode the entire bank. At 65,536 a 4-bit bank is decoded to bfloat16 once, and an 8-bit one
+    # still in place, by the launch's own prologue.
+    for each, depth, packed in ((128, 512, True), (65536, 256, False)):
         large, large_values = nvfp4_bank(19, 4, depth, 128)
         large_mx = formats.MxFp8Bank.of(jnp.asarray(large_values, jnp.bfloat16))
         tokens = jax.ShapeDtypeStruct((4 * each, depth), jnp.bfloat16)
         with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
-            for matrix, mode in ((large, "nvfp4_w"), (large_mx, "mxfp8_w")):
+            for matrix, expected in (
+                    (large, ("nvfp4_w", "ui8", False) if packed else ("none", "bf16", False)),
+                    (large_mx, ("mxfp8_w" if packed else "none", "f8E4M3FN", not packed))):
                 lowered = jax.jit(lambda x, b, sz: gemm.gemm(x, b, sz, out_dtype=jnp.bfloat16)).lower(
                     tokens, matrix, jax.ShapeDtypeStruct((4,), jnp.int32))
-                ((chosen, decoding, gathers),) = composite_modes(lowered)
-                assert (chosen, gathers) == (mode if each == 128 else "none", "none")
-                assert not (decoding and each == 128)
+                assert composite_modes(lowered) == [(*expected, "none")]
 
     with generation.assumed("sm103"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
         got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(
