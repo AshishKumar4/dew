@@ -150,16 +150,6 @@ def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     return cost.Seconds(found["work"], facts.Fused(target), found["extra"])
 
 
-_SHAPE_PARAMETERS: Mapping[jcore.Primitive, tuple[str, ...]] = {
-    jax.lax.broadcast_in_dim_p: ("broadcast_dimensions",),
-    jax.lax.reshape_p: ("dimensions",),
-    jax.lax.transpose_p: ("permutation",),
-    jax.lax.squeeze_p: ("dimensions",),
-}
-"""What tells two equations of a shape operation over one operand to one shape apart (`param_key`): a
-broadcast's dimensions, a reshape's order, a transpose's permutation and a squeeze's axes."""
-
-
 def _typed(atom: jcore.Var | jcore.Literal) -> tuple[list[int], str, int | None]:
     """`atom`'s shape, its dtype's name and its bytes an element (`algebra_proofs.dtype_name_and_bytes`): a
     token's none."""
@@ -173,8 +163,10 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
     """`closed`'s equations as Rime prices them at XLA's fused schedule (`facts_price_fused_equations`), each
     as a region writes it (`terms.written_equations`: in the language or outside it, a broadcast of a
     broadcast one of its source), those its outputs read, in program order; and the bytes of each input and
-    constant they read. One variable is one identity, and one literal (`_keys.literal_key`) another, so equal
-    equations of the language are priced once, as the region's terms are shared."""
+    constant they read. One variable is one identity, one literal (`_keys.literal_key`) another, and an
+    equation of the language's parameters a third (`param_key`: as its region interns them,
+    `terms.interned_parameters`), so equal equations of the language are priced once, as the region's terms
+    are shared."""
     jaxpr = closed.jaxpr
     written = terms.written_equations(jaxpr)
     live = {atom for atom in jaxpr.outvars if isinstance(atom, jcore.Var)}
@@ -185,6 +177,7 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
             read.append((equation, operation))
     named: dict[jcore.Var, int] = {}
     literals: dict[Hashable, int] = {}
+    parameters: dict[Hashable, int] = {}
 
     def identity(atom: jcore.Var | jcore.Literal) -> int:
         if isinstance(atom, jcore.Literal):
@@ -211,8 +204,10 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
         elif operation.kind == "product":
             lhs, rhs = (atom.aval.dtype for atom in equation.invars)
             spec["product"] = _rime_algebra.product_payload(stated, lhs, rhs, equation.outvars[0].aval.dtype)
-        if (parameters := _SHAPE_PARAMETERS.get(equation.primitive)) is not None:
-            spec["param_key"] = repr(tuple(equation.params.get(name) for name in parameters))
+        if operation is not None:
+            given = terms.interned_parameters(equation, operation)
+            interned = _keys.parameters_key(equation.primitive, given)
+            spec["param_key"] = str(parameters.setdefault(interned, len(parameters)))
         equations.append(spec)
     leaf_bytes = [float(math.prod(shape) * (itemsize or 0))
                   for var in (*jaxpr.constvars, *jaxpr.invars) if var in live

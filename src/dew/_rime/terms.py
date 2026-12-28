@@ -860,6 +860,18 @@ def _literals(literals: list, shapes: list, dtypes: dict, magnitudes: dict
     return literal
 
 
+def interned_parameters(equation: jcore.JaxprEqn, operation: Operation) -> Mapping:
+    """An admitted equation's parameters as its region interns them (`_interned`): a product accumulating in
+    its operands' own dtype one of no preferred type (`rules.plain`), any other's as written."""
+    given = equation.params
+    if operation.kind != "product":
+        return given
+    dtypes = {var.aval.dtype for var in equation.invars if isinstance(var.aval, ShapedArray)}
+    if dtypes != {given.get("preferred_element_type")}:
+        return given
+    return {**given, "preferred_element_type": None}
+
+
 def _term(equation: jcore.JaxprEqn, operation: Operation, read: Callable[..., Term], param: Callable) -> Term:
     """An admitted equation over its inputs' terms, written with its operation's constructor."""
     primitive = equation.primitive
@@ -877,11 +889,7 @@ def _term(equation: jcore.JaxprEqn, operation: Operation, read: Callable[..., Te
         rank = len(programs.shape_of(equation.invars[0]))
         return write(operation.monoid, axes, param(primitive, equation.params, layout=(rank,)))
     if operation.kind == "product":
-        given = dict(equation.params)
-        dtypes = {var.aval.dtype for var in equation.invars if isinstance(var.aval, ShapedArray)}
-        if dtypes == {given.get("preferred_element_type")}:
-            # A product accumulating in its operands' own dtype is one of no preferred type (`rules.plain`).
-            given["preferred_element_type"] = None
+        given = interned_parameters(equation, operation)
         operands = tuple(np.dtype(var.aval.dtype) if isinstance(var.aval, ShapedArray) else None
                          for var in equation.invars)
         (traced,) = (var.aval for var in equation.outvars if isinstance(var.aval, ShapedArray))

@@ -281,14 +281,15 @@ def test_typed_prng_key_and_float0_cotangent_boundaries():
     assert terms.analyze(closed_vjp) is not None
 
 
-@pytest.mark.parametrize("label", ["elementwise", "reductions", "product", "broadcasts", "outside", "shared"])
+@pytest.mark.parametrize("label", ["elementwise", "reductions", "product", "broadcasts", "outside", "shared",
+                                   "roundings"])
 def test_a_programs_fused_price_is_its_regions_unsaturated_extraction(label):
     """`pricing.priced`, Rime's price of a program's equations at XLA's fused schedule
     (`facts_price_fused_equations` over `fused_equations`), is its region's e-graph extracted unrewritten at
     that schedule (`price_fused_unsaturated`), its outputs' fusion one kernel at least: over elementwise
     work, reductions of a cast, a product, a broadcast of a broadcast (one of its source), equations outside
-    the language (a cumulative sum, a sort's two outputs, one unread) and a value formed twice (priced
-    once)."""
+    the language (a cumulative sum, a sort's two outputs, one unread), a value formed twice (priced once)
+    and two roundings of one value that differ in their parameters alone (each priced)."""
     from dew.nn import programs
 
     rows, weight = ShapedArray((64, 128), jnp.bfloat16), ShapedArray((128, 32), jnp.bfloat16)
@@ -301,6 +302,8 @@ def test_a_programs_fused_price_is_its_regions_unsaturated_extraction(label):
         "outside": (lambda x: jax.lax.cumsum(x.astype(jnp.float32), axis=1) + jax.lax.sort((x, -x))[0],
                     (rows,)),
         "shared": (lambda x: jnp.sum(jnp.exp(x)) + jnp.sum(jnp.exp(x)), (rows,)),
+        "roundings": (lambda x: jax.lax.round(x, jax.lax.RoundingMethod.TO_NEAREST_EVEN)
+                      - jax.lax.round(x, jax.lax.RoundingMethod.AWAY_FROM_ZERO), (rows,)),
     }
     function, avals = cases[label]
     target = setting.target("sm90")
