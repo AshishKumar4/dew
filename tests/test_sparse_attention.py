@@ -973,11 +973,12 @@ def _check_sm103_chunked_qsa_compile():
     """Verify `sm103` `decode_slots` ranks a decode step's few queries in one pass, no loop or branch whose
     predicate the host would read (row 19031), long-budget `B=1, Q=32, budget=2048, T=16384` `piece_bits`
     emits chunk-bounded `indexer_scores` launches (`< total` windows), and Rime's `packed_slot_bits` launch
-    (`selected_bits='rime'`) of the piece's 512 words."""
+    (`selected_bits='rime'`) of the piece's 512 words; each program compiled keeps its indexer launch as
+    Rime's binary, its stack frame none."""
     from kernel_compile import lowered_for
 
     from dew.nn.attention_masks import key_words
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import assembled, compiling, generation
     from dew.nn.kernels.lowered import kernel_calls, operations
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.qsa import QSA, QSAIndexer, decode_slots, piece_bits
@@ -1029,6 +1030,14 @@ def _check_sm103_chunked_qsa_compile():
     expected_words = key_words(16384)
     assert all(out_shape == (1, expected_words, 32)
                for c in v_pack for out_shape, _ in c.signature[1]), v_pack
+    # Each program compiled: its indexer launch survives XLA's passes as Rime's binary, its frame none.
+    for each in (lowered, lowered_p):
+        program = compiling.xla_compiled(each, None)
+        entries = assembled.carried_entries(assembled.executable_thunks(program))
+        scored = [assembled.decoded_entry(binary, elf) for binary, elf in entries
+                  if "indexer" in binary.kernel]
+        assert scored and all(binary.frame == 0 for binary in scored), [
+            binary.kernel for binary, _ in entries]
 
 
 def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged,

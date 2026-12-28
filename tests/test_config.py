@@ -233,6 +233,18 @@ def test_a_runs_loop_leaving_its_passes_to_its_search_parses_reads_back_and_resu
         run(remat=remat).check_resume(parsed.record())
 
 
+def test_a_saved_steps_and_a_releases_retired_indexer_pin_read_as_no_pin():
+    """The lightning indexer's Pallas Triton scores (`indexer_scores='triton'`, Rime's since), pinned by a
+    step or a release an earlier Dew saved: each reads as no pin (`_records.retired_kernels`:
+    `SavedRun.kernels`, `ReleaseTask.read`), every other pin as written."""
+    from dew.inference.tasks import SavedRun
+    from dew.interop.release import ReleaseTask
+
+    pinned, kept = {"indexer_scores": "triton", "attention": "xla"}, {"attention": "xla"}
+    assert SavedRun("", {"kernels": pinned}).kernels == (("attention", "xla"),)
+    assert ReleaseTask.read({"kernels": pinned}) == ReleaseTask.read({"kernels": kept})
+
+
 def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     """A run's step list held as its clocked record (`AtSteps`): the command line's `steps:2,4` and
     `updates:2,4` each saved with its clock and loaded as written; a list an earlier Dew saved without its
@@ -243,7 +255,8 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     kernel pins an earlier Dew saved of kernels since retired from their choices (the router's 'fused',
     Sinkhorn's, SwiGLU's and the norm's 'pallas', the recurrences' 'mosaic_gpu' (the short conv's, the
     diagonal and selective scans', RWKV4's, the delta rule's and the rated scan's), the decode's 'step',
-    the grouped product's 'cutlass', the retired symmetric product's choice and the unrolled
+    the grouped product's 'cutlass', the lightning indexer's 'triton', the retired symmetric product's choice
+    and the unrolled
     layer loop a run named, which a live run's config refuses, `_records.RETIRED_KERNELS`) load as no pin,
     every other pin as written:
     the loaded run's selectors choose as an unpinned run's (no route forced), so where Rime refuses a call (a
@@ -277,7 +290,8 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     held.update(router="fused", sinkhorn="pallas", swiglu="pallas", rms_norm="pallas",
                 short_conv="mosaic_gpu", diagonal_scan="mosaic_gpu", selective_scan="mosaic_gpu",
                 gated_delta_rule="mosaic_gpu", ssd="mosaic_gpu", delta_decode="step", wkv4="mosaic_gpu",
-                grouped_matmul="cutlass", gated_mlp="wide", syrk="mosaic", layer_scan="plain")
+                grouped_matmul="cutlass", gated_mlp="wide", syrk="mosaic", layer_scan="plain",
+                indexer_scores="triton")
     (tmp_path / "pinned" / "run.json").write_text(json.dumps(pinned))
     loaded = LMRunConfig.load(str(tmp_path / "pinned"))
     assert loaded.diagnostics.kernels == Kernels(attention="xla")
