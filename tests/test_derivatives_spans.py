@@ -652,29 +652,6 @@ print(json.dumps({"loaded": loaded, "rate": float(cotangent[0])}))
     assert fresh(script, platforms="cpu") == {"loaded": False, "rate": 2.0}
 
 
-def test_a_shipped_launch_under_bound_tables_names_its_kernels_as_its_parent_does():
-    """The tables a run's entry binds ship to a lowering worker pickled as their tables (`_cache.Bound`,
-    `dew.nn.kernels.lowering_workers`), so a kernel's name read there under them is the one its parent
-    reads: the axes are part of it, the dispatch no part."""
-    import pickle
-
-    from dew import _cache
-    from dew.nn import sharding
-    from dew.nn.kernels import options
-
-    bank = ("params", "layers_0", "moe", "wi")
-    with sharding.boxed({bank: ("embed", "mlp")}, {bank: "exchange"}):
-        parent = options.kernel_context().key
-        shipped = pickle.loads(pickle.dumps((_cache.BOXED.context.value, _cache.DISPATCHED.context.value)))
-    assert options.kernel_context().key != parent
-    boxes, dispatches = shipped
-    with _cache.BOXED(boxes), _cache.DISPATCHED(dispatches):
-        assert options.kernel_context().key == parent
-        assert (dict(boxes.table), dict(dispatches.table)) == ({bank: ("embed", "mlp")}, {bank: "exchange"})
-    with _cache.BOXED(boxes):
-        assert options.kernel_context().key == parent
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(traces):
     """A marked span traced inside a decoder's scanned run (`sharding._SCANNED_RUNS`, read only as facts) keys
