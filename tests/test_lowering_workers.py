@@ -442,10 +442,17 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
                 lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
                 _cache.trace_states(), contextvars.copy_context(), nn.get_logical_axis_rules())
 
+    def named(axes: dict, dispatch: dict):
+        # The kernels' context a launch under these tables lowers in, at its lowering's placement.
+        with sharding.boxed(axes, dispatch), generation.assumed("sm90"), meshless(mesh):
+            return options.kernel_context().key
+
     for name, table in (("few", {}), ("many", many)):
         held: dict = {}
         for _ in range(2):
             parent, launch = taken(table)
+            # The bank's axes name its kernels; its dispatch, read where the launch runs, names none.
+            assert named({bank: ("embed", "mlp"), **table}, {}) == parent != named(table, {bank: "exchange"})
             made = lowering_workers._sent(Worker(sizes.setdefault(name, [])), launch, held)
             assert made.error is None, made.error
             assert _ENTERED.pop() == (parent, ("embed", "mlp"), "exchange")
