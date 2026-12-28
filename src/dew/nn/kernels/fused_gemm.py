@@ -77,12 +77,12 @@ SUMMED = quantized.Form(targets.Multiprocessor().warp_threads, transposed=True, 
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
-class StoredConsumer:
-    """A projection's consumer stored in its launch (`projections.planned_squares`: its rows' sums of squares,
-    for the RMS norm after it) as `EPILOGUE`'s kernels read it, each fact asked as a requirement reaches it:
-    the output's `columns` and the rows' `dtype`; whether the norm reads the supplied total (`consumed`); the
-    refusal the products' selection gives the launch storing it (`launch`, None where Rime's GEMM takes it);
-    and whether the plain projection is Rime's launch too (`plain_on_rime`), which weighs the two alike."""
+class StoredLaunch:
+    """A projection's launch storing its consumer as `EPILOGUE`'s requirements of it read it, each fact asked
+    as a requirement reaches it: the output's `columns` and the rows' `dtype`; whether the norm reads the
+    supplied total (`consumed`); the refusal the products' selection gives the launch (`launch`, None where
+    Rime's GEMM takes it); and whether the plain projection is Rime's launch too (`plain_on_rime`), which
+    weighs the two alike."""
 
     columns: int
     dtype: jnp.dtype
@@ -91,21 +91,46 @@ class StoredConsumer:
     plain_on_rime: Callable[[], bool]
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class StoredConsumer:
+    """A projection's consumer stored in its launch (`projections.planned_squares`: its rows' sums of squares,
+    for the RMS norm after it) as `EPILOGUE`'s kernels read it: what of the projection's own `form` the stage
+    cannot take (a quantization recipe or a recipe's chain, rows no device holds whole, a bias no epilogue
+    takes, one GEMM standing in for no projection's own call, a caller reading its original arrays;
+    `form_refused`'s), else the launch it plans (`planned`), the other None, the launch's requirements a
+    planned launch's alone."""
+
+    form: Refusal | None
+    planned: StoredLaunch | None
+
+
+def _of_launch(requirement: Requirement[StoredLaunch]) -> Requirement[StoredConsumer]:
+    """`requirement` of a consumer's planned launch (`StoredConsumer.planned`), which one planning none
+    meets."""
+    return analysed(requirement.code,
+                    lambda case: None if case.planned is None else requirement.analysis(case.planned),
+                    requirement.row, requirement.kind)
+
+
+LAUNCH_SUPPORTS: tuple[Requirement[StoredLaunch], ...] = (
+    Requirement('columns', lambda launch: launch.columns % SUMMED.divisor == 0,
+                lambda launch: f"{launch.columns} columns are no whole {SUMMED.divisor}-column blocks of the "
+                               "summed output", INHERENT),
+    Requirement('dtype', lambda launch: launch.dtype.itemsize <= 2,
+                lambda launch: f"{launch.dtype} rows are wider than the summed epilogue's 16-bit products",
+                INHERENT),
+    Requirement('consumer', lambda launch: launch.consumed(),
+                "the norm after the projection reads no supplied sum of squares", INHERENT),
+    analysed('launch', lambda launch: launch.launch(), INHERENT),
+    Requirement('comparable', lambda launch: launch.plain_on_rime(),
+                "the plain projection runs another launch, so storing the consumer is not weighed alike",
+                INHERENT, kind='measured'),
+)
+"""What the stored stage needs of the launch a projection plans (`StoredLaunch`)."""
+
 EPILOGUE: Op[StoredConsumer] = Op(Choice.GEMM_EPILOGUE, (
-    Kernel('fused', (
-        Requirement('columns', lambda case: case.columns % SUMMED.divisor == 0,
-                    lambda case: f"{case.columns} columns are no whole {SUMMED.divisor}-column blocks of the "
-                                 "summed output", INHERENT),
-        Requirement('dtype', lambda case: case.dtype.itemsize <= 2,
-                    lambda case: f"{case.dtype} rows are wider than the summed epilogue's 16-bit products",
-                    INHERENT),
-        Requirement('consumer', lambda case: case.consumed(),
-                    "the norm after the projection reads no supplied sum of squares", INHERENT),
-        analysed('launch', lambda case: case.launch(), INHERENT),
-        Requirement('comparable', lambda case: case.plain_on_rime(),
-                    "the plain projection runs another launch, so storing the consumer is not weighed alike",
-                    INHERENT, kind='measured')),
-        rime=True),
+    Kernel('fused', (analysed('projection', lambda case: case.form, INHERENT),
+                     *map(_of_launch, LAUNCH_SUPPORTS)), rime=True),
     Kernel('xla', (), generic=True, portable=True)))
 """The epilogue's selector: a projection's stated consumer in the launch's epilogue, else after the product
 in XLA. The kernel is Rime's grouped GEMM (`grouped_matmul.RIME`), the one whose hooks a stage runs in,
@@ -117,3 +142,9 @@ def stage_route(op: Op[StoredConsumer], stage: StoredConsumer) -> generation.Rou
     """`op`'s route for `stage`, reported nowhere (`selection.decided`): an explicit portable product takes
     its stage with it (`grouped_matmul.stage_choice`)."""
     return decided(op, stage, named=grouped_matmul.stage_choice(op.choice))
+
+
+def form_refused(form: Refusal) -> generation.Route:
+    """`EPILOGUE`'s route for a stored consumer whose projection's own `form` it cannot take and which plans
+    no launch (`StoredConsumer`): XLA's, a stage named fused refused."""
+    return stage_route(EPILOGUE, StoredConsumer(form, None))

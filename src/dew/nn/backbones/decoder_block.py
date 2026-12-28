@@ -240,24 +240,33 @@ class WritesSquares(Protocol):
 
 @runtime_checkable
 class ReadsSquares(Protocol):
-    """A norm accepting `Squared` in place of its rows."""
+    """A norm accepting `Squared` in place of its rows where its form `reads_squares`, bound to rows by
+    `square_read`."""
+
+    @property
+    def reads_squares(self) -> bool: ...
 
     def square_read(self, rows): ...
 
 
 def _output_statistics(producer: nn.Module, norm: nn.Module, rows) -> dict:
-    """Request a sum of squares only across an unobserved, direct edge.
-    Capturing or modifying either module must see its original array."""
+    """Request a sum of squares only across a direct edge: a producer returning its projection's rows
+    unchanged into a norm reading their sums. Whether its launch stores them is the stage selector's
+    (`fused_gemm.EPILOGUE`), which refuses a stage named fused where it cannot: capturing or modifying either
+    module must see its original array, which the edge then keeps, the norm's parameters unread."""
     from ..dense import intercepting, observed
-    from ..kernels import generation
+    from ..kernels import fused_gemm
+    from ..kernels.generation import INHERENT
+    from ..kernels.selection import Refusal
 
-    if (not producer.is_initializing()
-            and 'tcgen05' in generation.gpu_target().architecture.issuers
-            and not any(intercepting(module) or observed(module) for module in (producer, norm))
-            and isinstance(producer, WritesSquares) and isinstance(norm, ReadsSquares)
-            and producer.writes_squares and (read := norm.square_read(rows)) is not None):
-        return {"_squares": read}
-    return {}
+    if (producer.is_initializing() or not isinstance(producer, WritesSquares)
+            or not isinstance(norm, ReadsSquares) or not (producer.writes_squares and norm.reads_squares)):
+        return {}
+    if any(intercepting(module) or observed(module) for module in (producer, norm)):
+        fused_gemm.form_refused(Refusal('observed', "a captured or intercepted projection or norm reads its "
+                                        "original arrays", row=INHERENT))
+        return {}
+    return {"_squares": norm.square_read(rows)}
 
 
 def prenormed(normed: jax.Array) -> jax.Array:

@@ -37,8 +37,10 @@ from .blocks import normal_kernel
 from .flops import projection_flops
 from .gated_mlp import gated_mlp, named_gated_product, separate_activation
 from .joined import plain_denses, projections_of, side_by_side, squared_dense
-from .kernels.generation import Choice, kernel_named
+from .kernels import fused_gemm
+from .kernels.generation import INHERENT, Choice, kernel_named
 from .kernels.projections import planned_chain
+from .kernels.selection import Refusal
 from .ngpt import NGPT, normed_hidden
 from .norms import RmsRead
 from .precision import at_least_fp32, float32_dot_general, fp32_sum, scaled, sqrt_or_zero
@@ -253,7 +255,7 @@ class GatedMLP(nn.Module):
         squares = _squares if self.writes_squares else None
         project = functools.partial(self._down, squares=squares) if squares else self._down
         if not isinstance(activation, (str, Situ)):
-            out = self._chained(x, (self.up_proj, self.down_proj), activation, train)
+            out = self._chained(x, (self.up_proj, self.down_proj), activation, train, squares)
             if out is None:
                 up = checkpoint_name(self._placed(self.up_proj(x)), Residual.UP_PROJ)
                 out = project(activation(up), train, gated=False)
@@ -264,7 +266,7 @@ class GatedMLP(nn.Module):
         if isinstance(activation, str) and self._fusable() and kernel_named(Choice.GATE_UP) is None:
             projections = self.gate_proj, self.up_proj, self.down_proj
             if self.swiglu_limit is None and not separate_activation(activation):
-                chained = self._chained(x, projections, gated_hook(activation), train)
+                chained = self._chained(x, projections, gated_hook(activation), train, squares)
                 if chained is not None:
                     return scaled(chained, self.down_multiplier)
             fused = gated_mlp(x, projections, activation, limit=self.swiglu_limit,
@@ -328,7 +330,8 @@ class GatedMLP(nn.Module):
         return normed_hidden(gate, up, self.suv_gate, self.suv_up, ngpt.hidden(self.out_features),
                              gated_product(activation, axes=self._axes(gate)))
 
-    def _chained(self, x, projections_: tuple[nn.Module, ...], activation: Callable, train: bool):
+    def _chained(self, x, projections_: tuple[nn.Module, ...], activation: Callable, train: bool,
+                 squares: RmsRead | None = None):
         """The MLP's output as one chain of its projections where the run's recipe takes them
         (`projections.recipe_chain`: blockwise FP8, the down projection's rows quantized in the up
         projection's epilogue; its gradients bitwise the projections apart, its value too where the
@@ -347,7 +350,9 @@ class GatedMLP(nn.Module):
         one dtype (the chain rounds once, in the rows'), nor float32 or narrower (its quantizing epilogue
         writes no float64), and projections promoting their operands otherwise than flax's `promote_dtype`
         (the chain promotes nothing). Tokens a sequence axis splits chain on each device as they lie
-        (`recipe_chain`'s map)."""
+        (`recipe_chain`'s map). A consumer of the down projection's rows to store (`squares`) the chain
+        stores none of: the stored stage's selector is told (`fused_gemm.form_refused`), a call naming it
+        fused refused there, the chain run otherwise."""
         if not x.size:
             return None
         named = isinstance(self.activation, str) and (len(projections_) == 3 or self.activation in UNGATED)
@@ -382,6 +387,10 @@ class GatedMLP(nn.Module):
         rows = promoted[-1][0]
         down = _promoted(down_proj, rows, down_matrix, None)[1]
         gate = promoted[0][1] if len(before) == 2 else None
+        if squares:
+            fused_gemm.form_refused(Refusal('recipe', "the run's recipe chains the down projection's rows "
+                                            "through its quantizing epilogue, which stores no consumer",
+                                            row=INHERENT))
         out = plan(rows, promoted[-1][1], down, activation, out_dtype=dtype, gate=gate)
         return checkpoint_name(out, Residual.DOWN_PROJ)
 

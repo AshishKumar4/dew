@@ -2000,10 +2000,11 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
                 "applied": held}
         # Every reason the stage does not apply is its selector's (`fused_gemm.EPILOGUE`): one a call names
         # fused raises there, never falling back to the ordinary projection.
-        return fused_gemm.stage_route(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(
+        planned = fused_gemm.StoredLaunch(
             weight.shape[-1], dtype, consumed,
             functools.partial(gemm_route.stored_launch, inputs, weight, original, after, outputs, **call),
-            functools.partial(gemm_route.plain_on_rime, inputs, weight, original, **call)))
+            functools.partial(gemm_route.plain_on_rime, inputs, weight, original, **call))
+        return fused_gemm.stage_route(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(None, planned))
 
     route = _cache.holding(_SQUARES, key, priced, DECISIONS_HELD)
     if route.kernel != 'fused':
