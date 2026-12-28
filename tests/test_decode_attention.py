@@ -284,8 +284,7 @@ def test_a_split_decode_fills_the_multiprocessors_of_the_gpu_it_is_placed_on():
 
     def placed(multiprocessors):
         with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1, multiprocessors=multiprocessors), ("rows",))):
-            with unplaced():
-                probed = target_facts(target_sm())
+            probed = unplaced(lambda: target_facts(target_sm()))
             with chosen(decode="rime"):
                 program = jax.make_jaxpr(lambda q, k, v: scaled_dot_product_attention(
                     q, k, v, key_value_seq_lengths=lengths))(query, key, value)

@@ -529,8 +529,7 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
         return _decoded(sm, query, cache, seen, sinks=sink if sinks else None, bias=bias,
                         softcap=1.0 if softcap else None, scale=None, precision=precision)
 
-    with generation.unplaced():
-        return composites.declined(sm, launch, *operands)
+    return generation.unplaced(lambda: composites.declined(sm, launch, *operands))
 
 
 def furthest(ends: jax.Array) -> jax.Array:

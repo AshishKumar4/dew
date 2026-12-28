@@ -164,8 +164,8 @@ def priced_trace(function: Callable, *operands, **keywords) -> jax_core.Jaxpr:
     raised there). It is priced for the caller's GPU, which only that mesh may name (a compile-only GPU's, on
     a host of none), not for this process's default device. Its kernels' names state their identities as a
     pricing trace's (`kernel_names.pricing`), which a run's naming them on its own mesh replaces."""
-    with generation.unplaced(), kernel_names.pricing():
-        return jax.make_jaxpr(function)(*operands, **keywords)
+    with kernel_names.pricing():
+        return generation.unplaced(lambda: jax.make_jaxpr(function)(*operands, **keywords))
 
 
 def _held(launch: Callable, name: str) -> Callable:

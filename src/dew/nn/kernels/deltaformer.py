@@ -99,8 +99,7 @@ def _attend(query, key, value, seen: KeySpans, **options) -> tuple[jax.Array, ja
 
     # Asked of the launches traced on no mesh, as a device runs them, on the call's GPU (`attention_rime`'s
     # planner's question).
-    with generation.unplaced():
-        reason = composites.declined_here(step, query, key, value, seen)
+    reason = generation.unplaced(lambda: composites.declined_here(step, query, key, value, seen))
     generation.route(generation.Choice.ATTENTION, kernel='rime' if reason is None else 'blockwise',
                      preferred='rime', refusal=None if reason is None else Refusal('plan', reason))
     if reason is None:

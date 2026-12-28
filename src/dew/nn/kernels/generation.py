@@ -120,17 +120,19 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
                    portable=found is not None and found.portable, rime=found is not None and found.rime)
 
 
-@contextlib.contextmanager
-def unplaced() -> Iterator[None]:
-    """No mesh in context (`programs.meshless`), on the GPU the call is placed on (`as_target`), a
-    compile-only one a mesh alone names among them: a launch traced there as a device runs it is planned and
-    priced on the facts its call's dispatch reads (`dew._rime.rows_dispatch.target_facts`), not on this
-    process's default device's."""
+def unplaced[T](work: Callable[[], T]) -> T:
+    """`work()` with no mesh in context (`programs.meshless`), on the GPU the call is placed on
+    (`as_target`), a compile-only one a mesh alone names among them: a launch traced there as a device runs it
+    is planned and priced on the facts its call's dispatch reads (`dew._rime.rows_dispatch.target_facts`),
+    not on this process's default device's. The mesh and the GPU are swapped and put back with interrupts
+    held, let in for the work alone (`dew._coordination.interrupts_let`), so none leaves the call's trace
+    without its mesh or with this GPU assumed past it."""
+    from dew._coordination import interrupts_held, interrupts_let
     from dew.nn import programs
 
     target = gpu_target()
-    with programs.meshless(), as_target(target):
-        yield
+    with interrupts_held(), programs.meshless(), as_target(target):
+        return interrupts_let(work)
 
 
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
