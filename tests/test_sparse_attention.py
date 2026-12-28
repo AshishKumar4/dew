@@ -1290,10 +1290,17 @@ def _check_observed_live_chunks_and_explicit_slots(
 
     qsa._scores = traced_scores
     try:
-        # Nine queries read the chunks their rows fill, and six, whose two heads' agreements are written here;
-        # three, a decode step's few, the table in one pass.
-        for times, live_hi, expected_offs in ((3, 40, [0]), (3, 150, [0, 128]), (2, 150, [0, 128]),
-                                              (1, 150, [0])):
+        # Each count of queries reads its rows' live windows a chunk at a time, its chunk as wide as its keys'
+        # bytes hold its scores (`qsa._chunk_width`): the table in one pass where they hold it all (a decode
+        # step's few queries), past it the chunks the rows fill; 64 times the queries take several.
+        def offsets(times: int, live_hi: int) -> list[int]:
+            chunk = qsa._chunk_width(_asked(q_arr, times), blocks_paged, blocks_paged.count, False)
+            return [0] if blocks_paged.count <= chunk else list(range(0, live_hi, chunk))
+
+        cases = [(times, live_hi, offsets(times, live_hi))
+                 for times, live_hi in ((3, 40), (3, 150), (2, 150), (1, 150), (64, 150))]
+        assert len(cases[-1][2]) > 1, cases
+        for times, live_hi, expected_offs in cases:
             seen_offsets.clear()
             p_cur = jnp.asarray([[20 * per, 18 * per, -1], [live_hi * per, 25 * per, 10 * per]], jnp.int32)
             out_sl, _ = jax.jit(lambda q_, p_: indexer.apply(
