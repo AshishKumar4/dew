@@ -745,7 +745,8 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     forward, = [call for call in calls if call.name == 'wkv4']
     reverse, = [call for call in calls if call.name == 'wkv4_bwd']
     (rows, turns, components, width), dtype = forward.signature[1][2]
-    assert (rows, components, width, dtype) == (*state.shape, 'f32')
+    # Each turn's checkpoint: its state's numerator and denominator, its frame's key and age (`wkv4_meaning`).
+    assert (rows, components, width, dtype) == (state.shape[0], 4, channels, 'f32')
     assert 1 < turns < length
     assert reverse.signature[0][4] == forward.signature[1][2]
     binaries = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == 'rime']
