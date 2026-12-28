@@ -1550,6 +1550,60 @@ def test_a_distillation_of_held_decoders_draws_its_state_over_a_pipelines_explic
     assert {"params", TEACHER} <= set(state.variables), sorted(state.variables)
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_distillation_matching_a_host_banked_teacher_over_explicit_stages_reads_only_the_rows_it_keeps():
+    """A distillation sharing what its student holds frozen alike (`shared_frozen="matching"`) with a teacher
+    whose layers lie in one bank by stage in pinned host memory, split over an Explicit stage axis, draws the
+    teacher from its own rows alone: the student's frozen layers shared, never read, the rest each cut on the
+    stage that holds it and fetched alone, as held (row 20984: every row was cut before the shared ones were
+    pruned, each sliced across the Explicit axis in host memory, which was refused)."""
+    from dew.nn.backbones.layer_names import stacked_rows
+    from dew.nn.sharding import leading_row
+
+    model = decoder(num_layers=4, num_heads=2, num_kv_heads=2, head_dim=8)
+    held = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
+    mesh = MeshSpec(stage=2, explicit=("stage",)).build(jax.devices()[:2])
+    (site,) = model.stage_sites(held, 2)
+    split = {name: site.view.stage_form(name, dict(tree), stacked_rows) for name, tree in held.items()}
+
+    def placed(path, leaf):
+        hosted = any(getattr(key, "key", None) == "stages" for key in path)
+        return jax.device_put(leaf, NamedSharding(mesh, P("stage") if hosted else P(),
+                                                  memory_kind="pinned_host" if hosted else None))
+
+    hosted = jax.tree_util.tree_map_with_path(placed, split)
+    teacher = LMObjective(model, 8, ema_decay=None, variables=hosted)
+    student = LMObjective(model, 8, ema_decay=None, variables=freeze(
+        held, lambda path: not {"layers_0", "layers_1"} & {str(part) for part in path}))
+    objective = DistillationObjective(student, teacher, alpha=0.25, shared_frozen="matching")
+    assert {path[0] for path in objective.shared_frozen} == {"layers_0", "layers_1"}
+    with jax.set_mesh(mesh):
+        drawn = objective.init(jax.random.key(0))[TEACHER]["params"]
+    assert {"layers_0", "layers_1"}.isdisjoint(drawn)
+    for layer in ("layers_2", "layers_3"):
+        for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(drawn[layer]),
+                                     jax.tree.leaves(held["params"][layer]), strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=f"{layer}{path}")
+    # Each row cut from the bank is fetched by the stage holding it alone, under its ownership.
+    bank = jax.tree.leaves(hosted["params"]["stages"])[0]
+    with jax.set_mesh(mesh):
+        program = jax.make_jaxpr(lambda bank: leading_row(bank, (1, 0)))(bank).jaxpr
+    gated = list(_fetches(program))
+    assert gated and all(gated), gated
+
+
+def _fetches(jaxpr, owned: bool = False):
+    """Whether each move into device memory `jaxpr` makes (`device_put`) lies within a conditional."""
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "device_put":
+            yield owned
+        inner = owned or eqn.primitive is jax.lax.cond_p
+        for value in eqn.params.values():
+            for each in value if isinstance(value, tuple) else (value,):
+                if isinstance(each, jcore.ClosedJaxpr | jcore.Jaxpr):
+                    yield from _fetches(getattr(each, "jaxpr", each), inner)
+
+
 def test_a_distillation_drawn_from_explicitly_empty_trees_draws_both_models_afresh():
     """A distillation drawn with each model's tree given empty (`init(key, {TEACHER: {}})`, no whole-tree
     fresh draw) draws both anew, as an empty tree asks, never what either holds (the review of row 20863's

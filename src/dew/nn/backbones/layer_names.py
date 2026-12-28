@@ -147,12 +147,18 @@ def array_rows(path, leaf, shape: tuple[int, ...]) -> list:
     del path
     # The leaf's own leading dimensions, so one whose rows are not the declared `shape` fails the cut's
     # count rather than lose a row.
-    indices = list(np.ndindex(*leaf.shape[:len(shape)]))
-    rows = [leading_row(leaf, index) for index in indices]
+    return [cut_row(leaf, index) for index in np.ndindex(*leaf.shape[:len(shape)])]
+
+
+def cut_row(leaf, index: tuple[int, ...]):
+    """`leaf`'s row at `index`, the indices of its leading axes, as `array_rows` cuts each: taken where it
+    lies (`sharding.leading_row`), a traced leaf's, within `restacking`, noted as its own. A row read lazily
+    (`StoredRow`) is cut so as it is read (`StoredRow._read`)."""
+    row = leading_row(leaf, index)
     cuts = _CUTS.get()
     if cuts is not None and isinstance(leaf, Tracer):
-        cuts.update((id(row), (row, leaf, index)) for row, index in zip(rows, indices, strict=True))
-    return rows
+        cuts[id(row)] = (row, leaf, index)
+    return row
 
 
 _CUTS: contextvars.ContextVar[dict[int, tuple[jax.Array, jax.Array, tuple[int, ...]]] | None] = (
@@ -246,8 +252,10 @@ class StoredRow(HeldRow):
         return StoredRow(self.bank, self.index, dtype, extent=self._extent)
 
     def _read(self) -> jax.Array | np.ndarray:
-        """The row where its bank lies, in its dtype."""
-        row = leading_row(self.bank, self.index)
+        """The row where its bank lies, in its dtype: cut as `array_rows` cuts one (`cut_row`), so a traced
+        bank's row read as it lies is noted as its own, then trimmed to its extent and sent in its dtype,
+        which make another array."""
+        row = cut_row(self.bank, self.index)
         if self._extent is not None and row.shape != self.shape:
             # Take the requested shard first. Only axes still holding padding need a trim.
             row = read_home(row)[tuple(slice(size) for size in self.shape)]
@@ -272,6 +280,11 @@ class StoredRow(HeldRow):
     def __getitem__(self, index: int | tuple[int, ...]) -> StoredRow:
         added = index if isinstance(index, tuple) else (index,)
         return StoredRow(self.bank, self.index + added, self._sent, extent=self._extent)
+
+    def cut(self) -> jax.Array | np.ndarray:
+        """The row read as it is read (`_read`: cut as `array_rows` cuts one, in its extent and dtype): a
+        tree on its stored layers read lazily, cut once a reader has kept the rows it needs."""
+        return self._read()
 
     def split(self, widths: Sequence[int]) -> list[Deferred]:
         """The row's last axis in runs of `widths` (a packed projection's members,

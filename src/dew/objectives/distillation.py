@@ -929,14 +929,20 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         student_key, teacher_key, projection_key = jax.random.split(key, 3)
         student_tree = self.student.init(student_key, student_held)
         if self.shared_frozen and not fresh_draw and teacher_held is not None:
-            from dew.nn.backbones.layer_names import stored_layers
+            from dew.nn.backbones.layer_names import StoredRow, stored_layers
 
-            # Matched to the student's drawn leaves on its stored layers, cut as its own draw cuts it.
-            teacher_held = stored_layers(self.teacher, teacher_held)
+            # Matched to the student's drawn leaves on its stored layers read lazily (`stored_layers`), no
+            # row read; the leaves it shares pruned (`_prune_teacher`), then the rows it keeps alone cut as
+            # they are read (`StoredRow.cut`), so a shared row is never read, a host bank's fetched least of
+            # all (row 20984: every row was cut before the shared ones were pruned).
+            teacher_held = stored_layers(self.teacher, teacher_held, lazily=True)
             self._validate_shared(student_tree, teacher_held, require_teacher_leaves=variables is None)
+            kept = jax.tree.map(lambda leaf: leaf.cut() if isinstance(leaf, StoredRow) else leaf,
+                                self._prune_teacher(teacher_held),
+                                is_leaf=lambda leaf: isinstance(leaf, StoredRow))
             # The teacher's held tree handed whole, its shared leaves the student's own, so its init draws
             # none of them; then held without them (`_prune_teacher`): one copy, the student's.
-            given = _beside(self._prune_teacher(teacher_held), self._shared_leaves(student_tree))
+            given = _beside(kept, self._shared_leaves(student_tree))
             teacher_tree = self._prune_teacher(self.teacher.init(teacher_key, given))
         elif self.shared_frozen:
             # A teacher drawn anew: each leaf it shares drawn as the student's is, refused otherwise, then
