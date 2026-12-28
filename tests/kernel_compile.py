@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 import compile_records
 import jax
+import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
@@ -109,6 +110,23 @@ def lowered_for(fn, args, generation: str, expected: Expected | None = None, *, 
         if kept is not None:
             kept.append(traced)
         return traced.lower()
+
+
+@functools.cache
+def left_to_xla(generation: str) -> tuple[dict[str, str], ...]:
+    """What XLA's Rime pass records (`instrumentation.declined_launches`, row 20259) of a plain bf16 product
+    Rime leaves to XLA on the CUDA `generation`, compiled for it alone. None where the same product named on
+    Rime (`explicit`) launches no kernel of Rime's either: a GEMM it cannot plan is a declined launch. Rime
+    stating the two apart ends this (row 21017)."""
+    from dew._rime import composites
+    from dew.telemetry.instrumentation import declined_launches
+
+    def alone(explicit: bool) -> jax.stages.Compiled:
+        return lowered_for(lambda x, w: composites.gemm(x, w, output_dtype="bf16", explicit=explicit),
+                           (jax.ShapeDtypeStruct((512, 512), jnp.bfloat16),) * 2, generation).compile()
+
+    launched = native_kernels(assembled.binaries(alone(explicit=True)))
+    return declined_launches(alone(explicit=False)) if launched else ()
 
 
 @contextlib.contextmanager
