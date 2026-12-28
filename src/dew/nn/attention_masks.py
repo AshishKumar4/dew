@@ -724,7 +724,8 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     """The keys each query of a call sees as Rime's spans (`spans`), from the
     coordinates `scaled_dot_product_attention` takes: causality, a window, a chunk of `chunk` places
     (`chunk_mask`), documents (`CrossDocuments` aligned to their last keys), key lengths and starts, block
-    and image groups, and the keys' validity `key_valid` `[B, K]`, and each query's key runs `key_runs`
+    and image groups, the keys' validity `key_valid` (`[B, K]`, or `[B, H, K]` by query head, one head's
+    being every head's), and each query's key runs `key_runs`
     `[B, Q, R, 2]`, every row's `[Q, R, 2]` or every query's `[R, 2]`, whose union it may see
     (`spans`'s `runs`), its rows taken from the leading axis of the 4-D form alone so a shared
     form's queries or runs are never misread as rows, or that union packed (`KeyBits`, `[B, W, Q]`
