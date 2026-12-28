@@ -53,7 +53,14 @@ from dew.nn.expert_routes import exchange_axes, expert_axes
 from dew.nn.kernels import compiling
 from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
 from dew.nn.kernels.options import Option, compiler_options, merged
-from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
+from dew.nn.protocols import (
+    UPDATE_SCOPE,
+    KeepsOnHost,
+    OffloadsResiduals,
+    Recomputing,
+    RematChoosing,
+    TritonGemm,
+)
 from dew.nn.sharding import RESIDUAL, declared_axes, declared_dispatch, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
@@ -1415,10 +1422,9 @@ def remat_offloaded[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> b
 
 def _uses_host_offload[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool:
     """Whether any trained module of `objective` keeps anything in host memory: residuals its rung offloads,
-    as its record states them, or its loop's passes where it recomputes them (`spanned.offloads`), which no
-    record states."""
+    as its record states them, or as it says (`KeepsOnHost`: a decoder's loop's recomputed passes, which no
+    record states, a wrapper's by its decoder)."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.backbones.spanned import offloads as passes_offload
 
     rec = recompute_record(objective)
     # Each module's rung, an `auto` loop's resolved passes beside it set aside (`rung_of`).
@@ -1428,7 +1434,8 @@ def _uses_host_offload[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -
             return True
         if isinstance(entry, str) and (policy := REMAT_POLICIES.get(entry)) is not None and policy.offload:
             return True
-    return any(passes_offload(entry.module) for entry in objective.program_key() if entry.trained)
+    return any(isinstance(entry.module, KeepsOnHost) and entry.module.keeps_on_host()
+               for entry in objective.program_key() if entry.trained)
 
 
 def offloads[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool:

@@ -1101,8 +1101,8 @@ class Trainer(Generic[Loss, Effects]):
         Orbax copies a checkpoint to host before `save` returns, provided `Checkpoints` names neither
         prioritized keys nor a concurrent transfer limit. The loader's batch is not donated. The plan takes
         the fewest microbatches at least recomputation, a compile-only GPU holding the memory stated for it,
-        at the pass count of the phase its batch was read in (`PhasePasses.scoped`)."""
-        return self._compiled_step(state, batch, trials, self.passes_words(state))
+        at its batch's phase's pass count (`PhasePasses.scoped`), drained, agreed (`StepCompiler.drained`)."""
+        return self._compiler.drained(self._compiled_step, state, batch, trials, self.passes_words(state))
 
     def _compiled_step(self, state: TrainState, batch: Batch, trials: Trials | None,
                        words: tuple[int, ...]) -> CompiledStep:

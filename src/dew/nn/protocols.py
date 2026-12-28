@@ -1303,6 +1303,16 @@ class OffloadsResiduals(Protocol):
     def recompute_offloaded(self) -> Self | None: ...
 
 
+@runtime_checkable
+class KeepsOnHost(Protocol):
+    """A model whose training step keeps something in pinned host memory: residuals its rung offloads, or
+    its loop's recomputed passes (`dew.nn.backbones.spanned.offloads`), whose transfers a step's compile
+    pipelines (`dew.training.memory.step_compiler_options`); a module around a decoder answers as its
+    decoder does (`dew.nn.wrapping.DecoderWrapper`)."""
+
+    def keeps_on_host(self) -> bool: ...
+
+
 @dataclasses.dataclass(frozen=True)
 class ProjectionGroup:
     """Projections under `path` in `params` that read one input: `members`,

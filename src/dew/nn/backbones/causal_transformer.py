@@ -105,6 +105,7 @@ from . import (
     decoder_refusals,
     decoder_stages,
     embeddings,
+    spanned,
 )
 from .call_metadata import call_metadata
 from .decoder_block import (
@@ -2218,6 +2219,12 @@ class CausalTransformer(LinearProducts):
     def recompute_statement(self) -> RecomputeStatement:
         """What this decoder's rung recomputes (`decoder_recompute.statement`)."""
         return decoder_recompute.statement(self)
+
+    @nn.nowrap
+    def keeps_on_host(self) -> bool:
+        """Whether its training step keeps anything in pinned host memory (`spanned.offloads`,
+        `dew.nn.protocols.KeepsOnHost`)."""
+        return spanned.offloads(self)
 
     @nn.nowrap
     def marked_residuals(self) -> frozenset[str]:

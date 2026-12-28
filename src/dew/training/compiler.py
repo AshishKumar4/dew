@@ -1666,6 +1666,17 @@ class StepCompiler[L, E](Ladder[L, E]):
         for written in writing:
             written.result()
 
+    def drained[*Given, T](self, compile: Callable[[*Given], T], *given: *Given) -> T:
+        """A public compile's step (`Trainer.compile`, `compile(*given)`) once what its plans began is done
+        (`steps_kept_after`: their FLOP counts, the steps and records they keep), a failure of theirs its
+        own, none left for a later compile, fit or build; its outcome agreed by every process (`agreed`), so
+        one whose drain failed alone is heard by its peers, not left to hang them at a first collective."""
+        def done() -> T:
+            with self.steps_kept_after():
+                return compile(*given)
+
+        return agreed("compile", done)
+
     @contextlib.contextmanager
     def steps_kept_after(self) -> Iterator[None]:
         """Within it a build (`dew.training.ahead.compile_ahead`) whose end, failed or not, waits for what its
