@@ -533,7 +533,10 @@ class CompileSlots:
                     try:
                         _waited_for(lambda: self._waited < self._slots)
                     finally:
+                        # Its place given up, by its slot or by an interrupt ending the wait: one behind the
+                        # steps waiting for no step's compile to wait looks again (`_woken`).
                         self._waiting -= 1
+                        _woken()
                     self._waited += 1
                 _woken()
             try:
