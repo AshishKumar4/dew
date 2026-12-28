@@ -27,7 +27,6 @@ from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
-from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
 from dew.nn.paged_entries import PagedEntries, shards_are_groups, window_slice

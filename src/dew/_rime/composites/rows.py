@@ -1064,10 +1064,10 @@ def _indexer_scores_decomp(query: jax.Array, keys: jax.Array, *rest: jax.Array, 
     from dew.nn.sparse_selection import index_agreements, taken_keys
 
     del total_keys, uses_pdl
-    rest = list(rest)
-    held = PagedEntries(keys, rest.pop(0), per, size) if paged else keys
-    live = rest.pop(0) if has_live else None
-    offset = rest.pop(0)[0] if has_offset else 0
+    pending = list(rest)
+    held = PagedEntries(keys, pending.pop(0), per, size) if paged else keys
+    live = pending.pop(0) if has_live else None
+    offset = pending.pop(0)[0] if has_offset else 0
     taken = taken_keys(held, live=live, offset=offset, window_count=_chunk)
     return jnp.sum(jnp.maximum(index_agreements(query, taken), 0), axis=-2) * jnp.float32(scale)
 
