@@ -2,7 +2,7 @@
 (docs/design/algebra.md §6.6): each region's terms and facts emitted once via iterative O(V+E) postorder
 `TypedJobBuilder`, priced under XLA's fused schedule natively in Rust (`rime-facts`, `rime-algebra`'s
 pricing) with no rewrite run (`price_fused_unsaturated`, `priced`), the one path every XLA program a launch
-is weighed against is priced by (a fused GEMM's prologue sides, a tuner's non-native work). The algebra's
+is weighed against is priced by (a GEMM's epilogue consumers, a tuner's non-native work). The algebra's
 saturation and extraction emit their regions through it (`dew.algebra.engine`)."""
 
 from __future__ import annotations
@@ -149,7 +149,7 @@ def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     region writes them (`fused_equations`), each shared value priced once: its leaves' bytes read, its
     reductions and products each a kernel, its elementwise and special-function work per element, and one
     kernel at least, its outputs' fusion, which an elementwise program's launch is (a producer formed whole
-    before a GEMM). The price of an XLA program a launch is weighed against (a fused GEMM's prologue sides,
+    before a GEMM). The price of an XLA program a launch is weighed against (a GEMM's epilogue consumers,
     `fused_gemm.priced`); its `Seconds`, whose work no rate of `target` prices its schedule tells
     (`Schedule.unpriced`)."""
     equations, leaf_bytes = fused_equations(programs.pruned(closed))
@@ -179,12 +179,9 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
     are shared."""
     jaxpr = closed.jaxpr
     written = terms.written_equations(jaxpr)
-    live = {atom for atom in jaxpr.outvars if isinstance(atom, jcore.Var)}
-    read = []
-    for equation, operation in reversed(written):
-        if any(var in live for var in equation.outvars):
-            live.update(atom for atom in equation.invars if isinstance(atom, jcore.Var))
-            read.append((equation, operation))
+    reached = programs.read_by([equation for equation, _ in written], jaxpr.outvars)
+    read = [(equation, operation) for equation, operation in written
+            if any(var in reached for var in equation.outvars)]
     named: dict[jcore.Var, int] = {}
     literals: dict[Hashable, int] = {}
     parameters: dict[Hashable, int] = {}
@@ -195,7 +192,7 @@ def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
         return named.setdefault(atom, len(named))
 
     equations = []
-    for equation, operation in reversed(read):
+    for equation, operation in read:
         given, made = list(map(_typed, equation.invars)), list(map(_typed, equation.outvars))
         stated = _rime_proofs.equation_terms(equation.primitive, equation.params)
         spec = {"prim_name": equation.primitive.name, "in_ids": list(map(identity, equation.invars)),

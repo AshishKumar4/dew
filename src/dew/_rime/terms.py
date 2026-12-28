@@ -656,7 +656,7 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
     """Core walker for `proven`, shared between plain in-language proofs (`deep=False`) and deep slice
     proofs (`deep=True`, peeling calls, `concatenate`/`slice`/`stop_gradient`, NaN guards, and L2 norms)."""
     active_jaxprs = frozenset({id(jaxpr)}) if seen_jaxprs is None else seen_jaxprs | {id(jaxpr)}
-    needed = programs.read_by(jaxpr, targets) if targets is not None else None
+    needed = programs.read_by(jaxpr.eqns, targets) if targets is not None else None
     held: dict[jcore.Var, Magnitude | None] = {}
     apart: dict[jcore.Var, Apart] = {}
     for var in (*jaxpr.constvars, *jaxpr.invars):
