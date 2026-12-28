@@ -709,7 +709,39 @@ def test_an_interrupt_at_each_point_of_a_read_of_a_count_leaves_its_thread_free_
         later = threading.Thread(target=lambda: read.append(step_flops(program)), daemon=True)
         later.start()
         later.join(60)
+        assert not later.is_alive(), f"an interrupt at the read's {landing} held a later read for ever"
         assert (taken := read.pop()) is not None and taken.model == 128.0
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_a_saves_compile_ahead_leaves_a_later_save_to_compile_it():
+    """An interrupt landing at each point a checkpoint save compiles a program ahead (`compile_ahead` of
+    `dew.checkpoints._state_trees`, as a restore's decode is) leaves the program published with its compile
+    begun, or none of it: a later save of the same program compiles it ahead (row 20822's review: a
+    reservation one cut short stayed, so every later save of the program returned at once, and each resume
+    compiled it again)."""
+    from dew.checkpoints import _state_trees
+    from dew.nn.kernels.options import program
+
+    held, x = program(lambda x: x * 2 + 1), jnp.ones((4, 4))
+    landing = 0
+    while True:
+        key = ("an interrupted save", landing)
+        with _an_interrupt_at(landing, _state_trees.compile_ahead) as calls:
+            try:
+                _state_trees.compile_ahead(key, lambda: held, x, what="a test's program")
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        _state_trees.compile_ahead(key, lambda: held, x, what="a test's program")
+        _state_trees.ahead_done()
+        published = _state_trees._AHEAD.get((jax.config.jax_compilation_cache_dir, key))
+        assert published is not None, f"an interrupt at the save's {landing} left a later one none to compile"
         if not interrupted:
             break
         landing += 1

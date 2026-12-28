@@ -337,42 +337,55 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
     them, here, so the build's file holds it for the resume it starts. A compile ahead that fails is no
     failed save: it is logged, and the resume compiles the program as it would have."""
     scoped = (jax.config.jax_compilation_cache_dir, key)
-    with interrupts_held(), _AHEAD_LOCK:
-        if scoped in _AHEAD:
-            return
-        # The signature reserved, so another save's thread neither lowers it again nor waits on this lowering.
-        _AHEAD[scoped] = None
-    began = time.perf_counter()
-    devices = [device for leaf in jax.tree.leaves((args, kwargs))
-               if (placed := getattr(leaf, "sharding", None)) is not None for device in placed.device_set]
+    reserved = False
     try:
-        if options.collected() and devices and all(map(deviceless, devices)):
-            made()(*args, **kwargs)
-            return
-        begun = options.compiling(made(), *args, **kwargs)
-    except (Unlowerable, jax.errors.JaxRuntimeError) as refused:
-        # A lowering refused (a placement no launch lowers for, XLA's refusal) fails no save: the resume
-        # compiles the program as it would have.
-        logger.warning("%s %s did not lower ahead; a resume compiles it\n%s", what, key,
-                       traceback_text(refused))
-        return
-    with interrupts_held(), _AHEAD_LOCK:
-        _AHEAD[scoped] = begun
-
-    def compiled(attempt: concurrent.futures.Future) -> None:
-        # XLA's refusal of the compile (its memory, its device), which the attempt holds as its error
-        # (`compiling.Attempt`): the resume compiles it as it would.
-        refused = attempt.exception() or attempt.result().error
-        if refused is not None:
-            logger.warning("%s %s did not compile ahead; a resume compiles it\n%s", what, key,
+        with interrupts_held(), _AHEAD_LOCK:
+            if scoped in _AHEAD:
+                return
+            # The signature reserved, so another save's thread neither lowers it again nor waits on this
+            # lowering.
+            _AHEAD[scoped] = None
+            reserved = True
+        began = time.perf_counter()
+        devices = [device for leaf in jax.tree.leaves((args, kwargs))
+                   if (placed := getattr(leaf, "sharding", None)) is not None for device in placed.device_set]
+        try:
+            if options.collected() and devices and all(map(deviceless, devices)):
+                made()(*args, **kwargs)
+                return
+            begun = options.compiling(made(), *args, **kwargs)
+        except (Unlowerable, jax.errors.JaxRuntimeError) as refused:
+            # A lowering refused (a placement no launch lowers for, XLA's refusal) fails no save: the resume
+            # compiles the program as it would have, and no later save lowers it again.
+            logger.warning("%s %s did not lower ahead; a resume compiles it\n%s", what, key,
                            traceback_text(refused))
-        else:
-            logger.info("compiled %s ahead, off the step, in %.3f s", what, time.perf_counter() - began)
+            return
 
-    # Registered, and waited for below, never as an interrupt can leave the attempt's condition taken
-    # (`dew._coordination.ended`), which would hold the compile's end, and the process's, for ever.
-    with interrupts_held():
-        begun.attempt.add_done_callback(compiled)
+        def compiled(attempt: concurrent.futures.Future) -> None:
+            # XLA's refusal of the compile (its memory, its device), which the attempt holds as its error
+            # (`compiling.Attempt`): the resume compiles it as it would.
+            refused = attempt.exception() or attempt.result().error
+            if refused is not None:
+                logger.warning("%s %s did not compile ahead; a resume compiles it\n%s", what, key,
+                               traceback_text(refused))
+            else:
+                logger.info("compiled %s ahead, off the step, in %.3f s", what, time.perf_counter() - began)
+
+        # Published with its end's registration, interrupts held: never as an interrupt can leave the
+        # attempt's condition taken (`dew._coordination.ended`), which would hold the compile's end, and the
+        # process's, for ever.
+        with interrupts_held():
+            with _AHEAD_LOCK:
+                _AHEAD[scoped] = begun
+            begun.attempt.add_done_callback(compiled)
+    except BaseException:
+        # A reservation nothing came of (an interrupt, a failure other than a refusal) is let go, so a
+        # later save of the signature compiles it ahead.
+        if reserved:
+            with interrupts_held(), _AHEAD_LOCK:
+                if _AHEAD.get(scoped) is None:
+                    del _AHEAD[scoped]
+        raise
     if jax.process_count() > 1:
         # A global program votes on its cache key across ranks. Background threads racing for
         # bounded compile slots can each hold the slot needed by another rank's vote. Complete
