@@ -141,8 +141,9 @@ def test_rime_reads_a_later_passs_two_sources_apart_as_the_reference_reads_them_
     draw = _drawn(variables)
     apart = _passes(layer, pairwise=False, attention="rime", train=train)
     # Each pass's launches read as many keys as one source holds: the first pass's own, the later pass's two.
-    read = [each.invars[1].aval.shape[1] for each in equations(jax.make_jaxpr(apart)(*draw(0)[:3]).jaxpr)
-            if each.primitive.name == "composite" and each.params["name"] == "rime.attention"]
+    read = [aval.shape[1] for each in equations(jax.make_jaxpr(apart)(*draw(0)[:3]).jaxpr)
+            if each.primitive.name == "composite" and each.params["name"] == "rime.attention"
+            and isinstance(aval := each.invars[1].aval, jax.core.ShapedArray)]
     assert read == [LENGTH] * 3, read
     joined = _passes(layer, pairwise=False, attention="reference", train=train)
     assert_as_exact(jax.jit(with_gradients(apart)), jax.jit(with_gradients(joined)), draw,

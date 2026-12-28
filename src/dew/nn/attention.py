@@ -776,12 +776,14 @@ def _attended_apart(query, key, value, spans: KeySpans, first: int, dropping, si
     from . import attention_rime
 
     total = key.shape[1]
-    places = (None if dropping is None
-              else jnp.arange(total, dtype=jnp.int32) if dropping.keys is None else dropping.keys)
 
     def source(low: int, high: int):
-        return (key[:, low:high], None if value is None else value[:, low:high], _apart(spans, low, high),
-                None if dropping is None else dropping._replace(keys=places[low:high]))
+        drops = None
+        if dropping is not None:
+            places = jnp.arange(total, dtype=jnp.int32) if dropping.keys is None else dropping.keys
+            drops = dropping._replace(keys=places[low:high])
+        values = None if value is None else value[:, low:high]
+        return key[:, low:high], values, _apart(spans, low, high), drops
 
     keys, values, seen, drops = source(0, first)
     out, lse = attention_rime.attend(query, keys, values, dataclasses.replace(seen, excluded=True),
