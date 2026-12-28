@@ -13,7 +13,7 @@ from jax import lax
 from jax.typing import DTypeLike
 
 from .common import (
-    DEFAULT_SCAN_THREADS,
+    SCHEMA,
     AttrInput,
     CompositeOut,
     _dtype_from_tag,
@@ -1095,7 +1095,8 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
                                 uses_pdl: bool, threads_per_block: int, input_scale: float = 1.0,
                                 has_addend: bool = False, has_zero_mask: bool = False) -> CompositeOut:
     del uses_pdl
-    tile = (threads_per_block if threads_per_block > 0 else DEFAULT_SCAN_THREADS) * 4
+    # Rime's tile: the threads its launch states (`chunked_prefix_scan`'s) and each one's items.
+    tile = threads_per_block * SCHEMA["scan_items_per_thread"]
     is_affine = op == "affine"
     if is_affine:
         a, b = operands[0].astype(jnp.float32), operands[1].astype(jnp.float32)
@@ -1182,7 +1183,7 @@ def _chunked_prefix_scan_decomp(*operands: jax.Array, op: str, exclusive: bool, 
 def chunked_prefix_scan(first: jax.Array, *rest: jax.Array, op: str = "add",
                         exclusive: bool = False, reverse: bool = False,
                         emit_chunk_totals: bool = False, has_carry_in: bool = False,
-                        uses_pdl: bool = False, threads_per_block: int = DEFAULT_SCAN_THREADS,
+                        uses_pdl: bool = False, threads_per_block: int | None = None,
                         input_scale: float = 1.0, addend: jax.Array | None = None,
                         zero_mask: jax.Array | None = None) -> CompositeOut:
     """Scan axis 1 of [rows, tokens] or [rows, tokens, channels] in independent tiles.
@@ -1190,13 +1191,15 @@ def chunked_prefix_scan(first: jax.Array, *rest: jax.Array, op: str = "add",
     A carry or total has the same axes, with one entry per tile in place of tokens. A channel
     scan takes `(b + addend) * input_scale` as its term, the offset in an affine scan.
     The shared [rows, tokens] mask zeroes that term on the way in, or in reverse the
-    returned value alone, preserving the carry to all earlier tokens.
+    returned value alone, preserving the carry to all earlier tokens. Its tiles take `threads_per_block`
+    threads, Rime's scan default where None, the one count its launch and its meaning read.
     """
     extra = [x for x in (addend, zero_mask) if x is not None]
+    threads = SCHEMA["scan_default_threads"] if threads_per_block is None else threads_per_block
     return _emit(
         "rime.chunked_prefix_scan", _chunked_prefix_scan_decomp, first, *rest, *extra,
         op=op, exclusive=exclusive, reverse=reverse, emit_chunk_totals=emit_chunk_totals,
-        has_carry_in=has_carry_in, uses_pdl=uses_pdl, threads_per_block=threads_per_block,
+        has_carry_in=has_carry_in, uses_pdl=uses_pdl, threads_per_block=threads,
         input_scale=float(input_scale), has_addend=addend is not None, has_zero_mask=zero_mask is not None,
     )
 

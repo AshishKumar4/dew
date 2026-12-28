@@ -32,13 +32,13 @@ type CompositeOut = jax.Array | tuple[jax.Array, ...]
 
 _log = logging.getLogger(__name__)
 
-COMPOSITE_VERSION: int = 1
-DEFAULT_SCAN_THREADS: int = 256
-SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
-
 SCHEMA = _rime.xla_composite_schema()
-"""Rime's statement of every composite it lowers (`rime.xla_composite_schema`): each one's attributes among
-it, which Dew reads here rather than stating its own."""
+"""Rime's statement of every composite it lowers (`rime.xla_composite_schema`), the one statement of each
+wire fact: each composite's attributes, the version, the dtype tags, a scan's default threads and items each,
+a recurrence chunk's dimension quantum and attention dropout's hash domain and threshold scale. Dew reads
+them here and states none of its own."""
+
+COMPOSITE_VERSION: int = SCHEMA["version"]
 
 FORMED: frozenset[str] = frozenset(
     name for name, composite in SCHEMA["composites"].items()
@@ -420,8 +420,7 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         from dew.nn.sharding import varying_like
 
         tree, typed = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
-        return jax.tree.unflatten(tree, [varying_like(lax.full(output.shape, 0, output.dtype), *args)
-                                         for output in typed])
+        return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
     if _MEANING.get():
         return decomposition(*args, **clean)
     composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
@@ -510,8 +509,22 @@ def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[s
 
 
 def _types(operands: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
-    """A composite's operands as its plan and its results are keyed by them: each one's shape and dtype."""
-    return tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands)
+    """A composite's operands as its plan and its results are keyed by them: each one's shape, dtype and weak
+    type alone (`_unplaced`)."""
+    return tuple(_unplaced(jax.typeof(operand) if isinstance(operand, _ARRAYS) else operand)
+                 for operand in operands)
+
+
+def _placeholder(output: jax.ShapeDtypeStruct) -> jax.Array:
+    """A probe's value of `output`'s type, its weak type among it, so the launch glue around it promotes as
+    the program's own output does (`_emitted` within `planned`)."""
+    from jax._src.lax.lax import _convert_element_type
+
+    zeros = lax.full(output.shape, 0, output.dtype)
+    if not output.weak_type:
+        return zeros
+    # `jnp.asarray` keeps the weak type of what it is handed and types it an Array.
+    return jnp.asarray(_convert_element_type(zeros, output.dtype, weak_type=True))
 
 
 _Typed = tuple[jax.tree_util.PyTreeDef, tuple[jax.ShapeDtypeStruct, ...]]
@@ -684,7 +697,7 @@ _DTYPE_TAGS: dict[jnp.dtype, str] = {
 def _dtype_tag(dtype: jnp.dtype) -> str:
     dt = jnp.dtype(dtype)
     tag = _DTYPE_TAGS.get(dt)
-    if tag is None:
+    if tag is None or tag not in SCHEMA["dtype_tags"]:
         raise ValueError(f"Unsupported Rime dtype tag for {dt}")
     return tag
 

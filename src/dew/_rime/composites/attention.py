@@ -15,6 +15,7 @@ import jax.numpy as jnp
 from dew._hashing import fmix32
 
 from .common import (
+    SCHEMA,
     AttrInput,
     Work,
     _emit,
@@ -152,8 +153,8 @@ def band_dense(values: jax.Array, origins: jax.Array, keys: jax.Array) -> jax.Ar
     return jnp.where(((column >= 0) & (column < width))[:, None], taken, jnp.zeros((), values.dtype))
 
 
-DROP_DOMAIN = 0x6A09E667
-"""The domain a dropout mask's hash starts from (Dew's `Draw`, Rime's launch alike)."""
+DROP_DOMAIN = SCHEMA["dropout_domain"]
+"""The domain a dropout mask's hash starts from (Dew's `Draw`, Rime's launch alike: Rime's schema's)."""
 
 
 class Dropping(NamedTuple):
@@ -186,7 +187,7 @@ class Dropping(NamedTuple):
                      word(at_query)[None, None, :]):
             hashed = fmix32(hashed ^ word(part))
         bits = fmix32(hashed[..., None] ^ word(at_key)[None, None, None, :])
-        kept = bits >= jnp.uint32(int(self.rate * 2 ** 32))
+        kept = bits >= jnp.uint32(int(self.rate * SCHEMA["dropout_threshold_scale"]))
         return jnp.where(kept, jnp.float32(1.0 / (1.0 - self.rate)), jnp.float32(0.0))
 
 
