@@ -1491,7 +1491,7 @@ def _assert_dynamic_eps_sandwich_and_sharded(x, w, proj_w, eps):
     """Verify dynamic epsilon on sandwich norms, rank-3 activations, and sequence-broadcast sharding."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
-    from dew.nn.kernels import projections
+    from dew.nn.kernels import lowered, projections
 
     def _rank_act(z):
         return z * 2.0 if z.ndim == 3 else z * 3.0
@@ -1519,12 +1519,30 @@ def _assert_dynamic_eps_sandwich_and_sharded(x, w, proj_w, eps):
             (2, 8, 64), jnp.bfloat16, sharding=NamedSharding(mesh2, P("data", None, None)))
         e_seq = jax.ShapeDtypeStruct((8, 1), jnp.float32, sharding=NamedSharding(mesh2, P(None, None)))
         with jax.set_mesh(mesh2):
-            out_s, de_s = jax.eval_shape(
-                jax.jit(jax.value_and_grad(
-                    lambda e, a: jnp.sum(
-                        norms.unweighted_rmsnorm(a, e, axes=("data", None, None)).astype(jnp.float32)))),
-                e_seq, x3_s)
-        assert out_s.shape == () and de_s.shape == (8, 1), (out_s, de_s)
+            seq_fn = jax.jit(jax.value_and_grad(
+                lambda e, a: jnp.sum(
+                    norms.unweighted_rmsnorm(a, e, axes=("data", None, None)).astype(jnp.float32))))
+            _, de_s = jax.eval_shape(seq_fn, e_seq, x3_s)
+            seq_lowered = seq_fn.lower(e_seq, x3_s)
+        assert de_s.sharding.spec == P(None, None), de_s
+        assert any(call.kind == "rime" for call in lowered.kernel_calls(seq_lowered))
+        e_seq_val = jnp.linspace(1e-5, 9e-5, 8, dtype=jnp.float32)[:, None]
+        cot_seq = jnp.linspace(-0.75, 1.25, x3.size, dtype=jnp.float32).reshape(x3.shape)
+        (_, sy_seq), (sde_seq, sdx_seq) = jax.jit(jax.value_and_grad(
+            lambda e, a: (
+                jnp.sum(norms.unweighted_rmsnorm(a, e).astype(jnp.float32) * cot_seq),
+                norms.unweighted_rmsnorm(a, e)),
+            argnums=(0, 1), has_aux=True))(e_seq_val, x3)
+        def _ref_unweighted_seq(e, a):
+            xf = a.astype(jnp.float32)
+            y = (xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + e)).astype(a.dtype)
+            return jnp.sum(y.astype(jnp.float32) * cot_seq), y
+        (_, ry_seq), (rde_seq, rdx_seq) = jax.jit(
+            jax.value_and_grad(_ref_unweighted_seq, argnums=(0, 1), has_aux=True))(e_seq_val, x3)
+        _check_norm_pairs("seq broadcast dynamic eps", (
+            ("y", sy_seq.reshape(-1, 64), ry_seq.reshape(-1, 64)),
+            ("dx", sdx_seq.reshape(-1, 64), rdx_seq.reshape(-1, 64)),
+            ("de", sde_seq.reshape(1, -1), rde_seq.reshape(1, -1))))
 
         def _sandwich_loss(a, pw, scale, e):
             mod = norms.RMSNorm(epsilon=e, with_scale=True)

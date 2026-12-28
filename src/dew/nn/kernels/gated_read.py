@@ -53,16 +53,14 @@ def _read_preferred(case: GatedReadCase) -> str:
 
 def _launched(up, streams, ways: int) -> jax.Array:
     """The read of a device's rows `streams` `[rows, ways * width]` gated by `up` (`rime.gated_read`)."""
-    out = composites.gated_read(up, streams, ways=ways, out_dtype=jnp.result_type(up, streams),
-                                accurate=generation.numerics().accurate)
+    out = composites.gated_read(up, streams, ways=ways, out_dtype=jnp.result_type(up, streams))
     assert isinstance(out, jax.Array)
     return out
 
 
 def _pulled(up, streams, gradient, ways: int) -> tuple[jax.Array, jax.Array]:
     """The up product's and the streams' cotangents of `_launched` from the read's `gradient`."""
-    d_up, d_streams = composites.gated_read(up, streams, gradient, ways=ways,
-                                            accurate=generation.numerics().accurate)
+    d_up, d_streams = composites.gated_read(up, streams, gradient, ways=ways)
     return d_up, d_streams
 
 

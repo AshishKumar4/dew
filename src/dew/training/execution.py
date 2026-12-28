@@ -771,7 +771,8 @@ def held_banks(objective, held: Variables | None, placement=None, *, shared: boo
     return banked_frozen(objective, held, stack, held_release(held) if shared else None, nested=True)
 
 
-def held_initializer(objective, resolved, staging: StageLocal, placement=None, *, shared: bool = False):
+def held_initializer(objective, resolved, staging: Callable[[], StageLocal], placement=None, *,
+                     shared: bool = False):
     """`objective`'s initializer (`Objective.initializer`, a subclass's own among them), its held operands
     (`variables`, the held tree `initializer_of` binds) as `held_banks` lays the objective's held tree out
     (`shared` its) and `staged_held` the runs `staging` keeps stage-local, and the positions among its leaves
@@ -782,17 +783,20 @@ def held_initializer(objective, resolved, staging: StageLocal, placement=None, *
     subclass's snapshot of its own beside the objective's held tree, row 19919); an initializer binding no
     held tree, or one laid out otherwise than the objective's, is the objective's as it is (row 19831: a
     subclass's own initializer was rebuilt as the base's, which `Trainer.initial_state` honors). The host
-    tables `staging` holds padded are padded as its placement holds them (`HeldRows.operands`)."""
+    tables `staging` holds padded are padded as its placement holds them (`HeldRows.operands`). `staging` is
+    read only where the initializer binds the held tree: a fresh draw's start reads its staging within its
+    trace, once the draw has recorded the shapes the staging decides by (`Objective.drawn_shapes`), so the
+    start traces the objective's draw once (row 20727)."""
     stacked: set[int] = set()
     bound = resolved.keywords.get("variables")
     if bound is None or jax.tree.structure(bound) != jax.tree.structure(
             held_traced(objective.held_variables())):
         return resolved, frozenset()
-    operands = held_untraced(bound)
-    if staging.tables.entries:
-        operands = staging.tables.operands(operands, placement, stacked)
+    operands, staged = held_untraced(bound), staging()
+    if staged.tables.entries:
+        operands = staged.tables.operands(operands, placement, stacked)
     banked = held_banks(objective, operands, placement, shared=shared, stacked=stacked)
-    banked = held_traced(staged_held(staging, banked, placement, stacked))
+    banked = held_traced(staged_held(staged, banked, placement, stacked))
     initializer = type(resolved)(resolved.func, *resolved.args, **{**resolved.keywords, "variables": banked})
     return initializer, frozenset(position for position, leaf in enumerate(jax.tree.leaves(initializer))
                                   if id(leaf) in stacked)

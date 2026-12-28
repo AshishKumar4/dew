@@ -357,11 +357,8 @@ def local_unit(hook) -> int | None:
             hook = hook.source
         elif isinstance(hook, QuantizedRows):
             # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its
-            # activation is none, declared so, or its restriction proves it of any slice (`locality.proven`).
-            from .locality import proven
-
-            local = hook.activation is None or column_local(hook.activation) or proven(hook.activation) == 1
-            return 1 if local else None
+            # activation is none or declared column-local.
+            return 1 if hook.activation is None or column_local(hook.activation) else None
         else:
             return None
     return hook.unit

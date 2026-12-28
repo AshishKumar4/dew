@@ -18,7 +18,7 @@ Invariants:
 - One form in memory, one on disk. A state the trainer builds, restores or is given holds every run
   stacked by stage, and a checkpoint holds every layer as `layers_N`, the tree every other reader (an
   export, a loader, an average, a resume onto another stage count or none) reads. The conversion is
-  at the checkpoint's seam alone (`StageLocal.saved`, `StageLocal.restored`), through each stage's
+  at the checkpoint's seam alone (`HeldForm.saved`, `StageLocal.restored`), through each stage's
   own devices: a stage's rows are arrays there, and no layer is gathered onto another stage's.
 - Per layer, exactly. The optimizer steps the stacked leaves, so a rule that reads a leaf as one layer
   reads it as the stored layers it stacks (`dew.nn.sharding.stacked_layers`): Dew's
@@ -54,12 +54,12 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from jax._src import core as jax_core
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import AbstractMesh, Mesh, NamedSharding
 
 from dew._coordination import agreed
 from dew._keys import parameter_key, parameters_key
 from dew.batch import FROZEN, Variables, everything, select
-from dew.distributed.held_rows import HeldRows
+from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.mesh import STAGE_AXIS, LayoutRefused, kept_axes
 from dew.nn import programs
 from dew.nn.kernels.options import owned_program, program
@@ -141,26 +141,230 @@ def _stacked_rows(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Arra
     return jnp.asarray(stacked_rows(rows, shape))
 
 
-def _sharded(sharding: NamedSharding, mesh: Mesh, spec: Sequence) -> NamedSharding:
+def _sharded(sharding: NamedSharding, mesh: Mesh | AbstractMesh, spec: Sequence) -> NamedSharding:
     return NamedSharding(mesh, with_partitions(sharding.spec, tuple(spec), over=mesh.axis_names),
                          memory_kind=sharding.memory_kind)
 
 
-@dataclasses.dataclass(frozen=True)
-class StageLocal:
-    """How a trainer over `mesh` keeps the runs `sites` declare stacked by stage (module docstring), on
-    one stage the runs its decoder's scan reads stacked (`StackView.stage_form` under one stage's index);
-    with no site, every conversion leaves a tree as it is. `read_whole` names the transforms of an optimizer
-    given built that kept every layer whole on every stage instead (`whole_reading`), which the run's plan
-    reports (`Trainer.plan`); none otherwise."""
+def _row_shardings(path, sharding: NamedSharding, shape: tuple[int, ...]) -> list[NamedSharding]:
+    """A stacked leaf's rows' shardings (`RowCut`): each the spec its `sharding` gives it past the `shape` of
+    its stack, on every stage of its mesh."""
+    return [_sharded(sharding, sharding.mesh, spec_partitions(sharding.spec)[len(shape):])] * math.prod(shape)
 
-    sites: tuple[DecoderBank, ...]
-    mesh: Mesh
-    read_whole: tuple[str, ...] = ()
-    tables: HeldRows = dataclasses.field(default_factory=HeldRows)
+
+@dataclasses.dataclass(frozen=True)
+class HeldForm:
+    """The form a trainer holds a state in past its stored one (module docstring): the runs `sites` declare
+    stacked by stage over `stages` stages, on one stage the runs its decoder's scan reads stacked
+    (`StackView.stage_form` under one stage's index), and the host tables `tables` holds padded past their
+    own rows (`HeldRows`, row 19475). A state carries the form it is held in (`TrainState.form`), the one
+    place that says it, so whatever writes or exports the state reads it there: a trainer's checkpoint, a
+    `Checkpoints.save` of it outside one and `Trainer.stored` alike hold every layer as `layers_N` and each
+    table's own rows recorded (row 20766). It names no mesh or device, every placement it makes being its
+    leaves' own, so a state's tree, which holds it as its static part, keys the programs that take it as its
+    shapes do."""
+
+    sites: tuple[DecoderBank, ...] = ()
+    stages: int = 1
+    tables: HeldRows = NO_TABLES
     """The host tables the run holds padded past their own rows (`HeldRows`, row 19475): its checkpoints write
     them as it holds them and record their own rows, a restore reads them onto its placement's rows from any
-    count of devices', and an export holds their own rows alone (`Trainer.stored`)."""
+    count of devices', and an export holds their own rows alone (`stored`)."""
+
+    @property
+    def carried(self) -> HeldForm | None:
+        """The form a state held in this one carries (`TrainState.form`): its runs, stage count and tables
+        alone, or none where it holds the state as it is stored."""
+        if not (self.sites or self.tables.entries):
+            return None
+        return HeldForm(self.sites, self.stages, self.tables)
+
+    def _stacks(self, site: DecoderBank, where: str) -> bool:
+        """Whether the run's subtree at `where` is one this state stacks: every collection's over a
+        pipeline's stages; on one stage the parameters' alone, and every mirror of them (an optimizer's
+        moment, an accumulated gradient, whose root is the site's namespace). There the step reads its other
+        collections as its model does: the frozen one banked by run once, as it is placed
+        (`dew.training.execution.banked_frozen`), the small ones stacked in the step."""
+        if self.stages > 1:
+            return True
+        keys = tuple(where.split("/")) if where else ()
+        return keys == site.namespace or keys[:1] == ("params",)
+
+    def staged[Leaf](self, tree, stack: RowStack[Leaf] = _stacked_rows):
+        """`tree`, any tree that holds or mirrors variables, with each run it stacks (`_stacks`) stacked by
+        stage, its rows made one leaf by `stack(rows, shape)` (`StackView.stage_form`): arrays, shapes or
+        shardings. A run already stacked stays as it is."""
+        return _walked(tree, self.sites, lambda site, where, node: site.view.stage_form(where, node, stack)
+                       if self._stacks(site, where) else node)
+
+    def staged_held[Leaf](self, tree, stack: RowStack[Leaf]):
+        """`staged` for a held tree (`Objective.held_variables`), which a draw completes
+        (`Objective.complete_variables`): a collection holding some of a run's layers and not the others stays
+        on its layers, which the draw stacks with the rest."""
+        return _walked(tree, self.sites, lambda site, where, node: site.view.stage_form(where, node, stack)
+                       if self._stacks(site, where) and not site.view.splits(node) else node)
+
+    def layered[Leaf](self, tree, cut: RowCut[Leaf] = _layer_rows):
+        """`staged`'s inverse, `cut(path, leaf, shape)` giving a stacked leaf's rows
+        (`StackView.layer_form`)."""
+        return _walked(tree, self.sites, lambda site, where, node: site.view.layer_form(node, cut)
+                       if self._stacks(site, where) else node)
+
+    def holds(self, variables) -> bool:
+        """Whether `variables` hold their runs stacked by stage."""
+        staged: list[bool] = []
+        _walked(variables, self.sites, lambda site, where, node: staged.append('stages' in node) or node)
+        return any(staged)
+
+    @overload
+    @staticmethod
+    def state(state: TrainState, convert: Callable) -> TrainState: ...
+
+    @overload
+    @staticmethod
+    def state(state: Mapping[str, object], convert: Callable) -> Mapping[str, object]: ...
+
+    @staticmethod
+    def state(state: TrainState | Mapping[str, object], convert: Callable
+              ) -> TrainState | Mapping[str, object]:
+        """`state` (a `TrainState`, its shapes, its placement, or a mapping of some of its fields) with
+        `convert` applied to every field that holds or mirrors the variables: the variables, the
+        optimizer state, the EMA, the narrow copies and the accumulated gradient."""
+        if isinstance(state, Mapping):
+            return {name: convert(value) if name in _MIRRORS else value for name, value in state.items()}
+        fields = {name: convert(getattr(state, name)) for name in _MIRRORS}
+        if state.accumulation is not None:
+            fields["accumulation"] = dataclasses.replace(state.accumulation,
+                                                         gradient=convert(state.accumulation.gradient))
+        return dataclasses.replace(state, **fields)
+
+    def staged_shapes(self, tree):
+        """`tree`'s shapes with each run's stacked by stage."""
+        return self.staged(tree, lambda rows, shape: jax.ShapeDtypeStruct((*shape, *rows[0].shape),
+                                                                          rows[0].dtype))
+
+    def row_shapes(self, tree):
+        """`tree`'s shapes with each stacked run's back on its stored layers, unplaced."""
+        return self.layered(tree, lambda path, leaf, shape: [
+            jax.ShapeDtypeStruct(leaf.shape[len(shape):], leaf.dtype)] * math.prod(shape))
+
+    @property
+    def apart(self) -> bool:
+        """Whether the state it saves (`saved`) holds rows each on its own stage's devices, on part of a pool
+        (`dew.checkpoints.submesh.HeldApart`): a pipelined run's over more than one stage."""
+        return bool(self.sites) and self.stages > 1
+
+    def saved(self, state: TrainState) -> TrainState:
+        """`state` as a checkpoint holds it, every layer `layers_N`, each row an array on its own
+        stage's devices made from that stage's shards: a device copies its own rows, and nothing
+        moves between stages. Compiles the restore restack (`restored`) and, on one stage, the fit's
+        donated unstack (`whole`) ahead off the step, so a resume compiles nothing new; over `state`'s shapes
+        where programs are collected (`options.collecting`: a run's warm-up and a build compiled ahead,
+        `dew.training._written.saved_programs`), its cuts and those among the programs collected
+        (`compile_ahead`)."""
+        def cut(path, leaf: jax.Array | jax.ShapeDtypeStruct, shape: tuple[int, ...]) -> list:
+            sharding = leaf.sharding
+            assert isinstance(sharding, NamedSharding) and isinstance(sharding.mesh, Mesh), (
+                "a stacked leaf is placed on the stage axis of its run's devices")
+            rows, count = [], math.prod(shape) // self.stages
+            for stage in range(self.stages):
+                devices = stage_mesh(sharding.mesh, stage)
+                piece = _stage_piece(leaf, devices,
+                                     _sharded(sharding, devices, (None, *spec_partitions(sharding.spec)[1:])))
+                row = _sharded(sharding, devices, spec_partitions(sharding.spec)[len(shape):])
+                # Each row a checkpoint holds on its own stage's devices, on part of a pool (`apart`).
+                rows.extend(program(_cut_piece, static_argnames="stacked", out_shardings=(row,) * count)(
+                    piece, stacked=len(shape)))
+                _stacked_ahead(count, leaf.shape[len(shape):], leaf.dtype, row, shape[1:],
+                               _piece_sharding(row, devices, len(shape)))
+            return rows
+
+        def saved_tree(tree):
+            if self.stages == 1:
+                self._whole_ahead(tree)
+            return self.layered(tree, cut)
+
+        return self.state(state, saved_tree)
+
+    def _whole_entries(self, variables):
+        entries: list[tuple[DecoderBank, Mapping]] = []
+
+        def collect(site: DecoderBank, where: str, node: Mapping) -> Mapping:
+            # Each stacked run taken out in the one walk, its place held for the layers it becomes.
+            if not (self._stacks(site, where) and "stages" in node):
+                return node
+            entries.append((site, node["stages"]))
+            rest = {key: value for key, value in node.items() if key != "stages"}
+            return _Unstacked(len(entries) - 1, rest)
+
+        return _walked(variables, self.sites, collect), entries
+
+    def _whole_ahead(self, variables) -> None:
+        """Compile a one-stage fit's donated unstack (`whole(..., consumed=True)`) ahead where a save runs,
+        so a resume of a run killed before its fit returns finds it in the persistent cache."""
+        from dew.checkpoints._state_trees import compile_ahead
+
+        _, entries = self._whole_entries(variables)
+        if not entries:
+            return
+        sites = tuple(site for site, _ in entries)
+        stacked = tuple(jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
+                                                                       sharding=leaf.sharding), held)
+                        for _, held in entries)
+        leaves = jax.tree.leaves(stacked)
+        if not leaves:
+            return
+        placements = self._placements(entries)
+        key = ("stage-whole", sites, jax.tree.structure(stacked),
+               tuple((leaf.shape, np.dtype(leaf.dtype), leaf.sharding) for leaf in leaves),
+               jax.tree.structure(placements), tuple(jax.tree.leaves(placements)))
+        compile_ahead(key, lambda: _unstack(placements, consumed=True), sites, stacked,
+                      what="a stage-local stored unstack")
+
+    def _placements(self, entries) -> tuple:
+        """Where each stacked run's layers go back (`whole`'s, and its unstack compiled ahead's)."""
+        return tuple(site.view.layer_form({"stages": jax.tree.map(lambda leaf: leaf.sharding, held)},
+                                          _row_shardings)
+                     for site, held in entries)
+
+    def whole(self, variables, *, consumed: bool = False):
+        """`variables` with each stacked run back on its stored layers, each layer on every stage
+        (`Trainer.stored`'s), their stacked arrays donated where they are `consumed`. It costs what a
+        state that held every layer on every device held throughout; variables that hold no stacked run are
+        returned as they are."""
+        template, entries = self._whole_entries(variables)
+        if not entries:
+            return variables
+        sites, stacked = tuple(site for site, _ in entries), tuple(held for _, held in entries)
+        unstacked = (_unstack(self._placements(entries), consumed=consumed)(sites, stacked)
+                     if jax.tree.leaves(stacked) else _layered_entries(sites, stacked))
+        return jax.tree.map(lambda held: {**held, **unstacked[held.index]} if isinstance(held, _Unstacked)
+                            else held, template, is_leaf=lambda node: isinstance(node, _Unstacked))
+
+    def unstacked(self, state: TrainState, *, consumed: bool = False) -> TrainState:
+        """`state` with every field that holds or mirrors the variables holding each layer whole on every
+        stage (`whole`), as one device's run holds it, its tables as they are held, and the form it then
+        carries saying so. It holds what storing every layer on every stage would; where `state` is
+        `consumed` (a fit's last, which it hands on in this form alone), each field's stacked arrays are
+        donated to its own, so no field is held twice (row 4833)."""
+        unstacked = self.state(state, functools.partial(self.whole, consumed=consumed))
+        return dataclasses.replace(unstacked, form=dataclasses.replace(self, sites=()).carried)
+
+    def stored(self, state: TrainState) -> TrainState:
+        """`state` in its stored form, as an export reads it (`Trainer.stored`): each layer `layers_N`, whole
+        on every stage (`unstacked`), each table at its own rows (`HeldRows.trimmed`), carrying no form."""
+        return dataclasses.replace(self.tables.trimmed(self.unstacked(state)), form=None)
+
+
+@dataclasses.dataclass(frozen=True)
+class StageLocal(HeldForm):
+    """How a trainer over `mesh` holds its state (`HeldForm`) and places, stacks, checks and restores it
+    there; with no site, every conversion leaves a tree as it is. `read_whole` names the transforms of an
+    optimizer given built that kept every layer whole on every stage instead (`whole_reading`), which the
+    run's plan reports (`Trainer.plan`); none otherwise."""
+
+    mesh: Mesh = dataclasses.field(kw_only=True)
+    read_whole: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, objective, mesh: Mesh, *, layout: Layout, local: bool = True,
@@ -181,7 +385,7 @@ class StageLocal:
         axes, extents = objective.parameter_declarations
         with boxed(axes):
             tables = HeldRows.of(layout, mesh, shapes, declared=extents)
-        plain = cls((), mesh, tables=tables)
+        plain = cls((), mesh.shape.get(STAGE_AXIS, 1), tables, mesh=mesh)
         if not local:
             return plain
         stages = plain.stages
@@ -236,41 +440,6 @@ class StageLocal:
         with self.held():
             return optimizer.init(self.tables.under(("params",)).trimmed(params))
 
-    @property
-    def stages(self) -> int:
-        return self.mesh.shape.get(STAGE_AXIS, 1)
-
-    def _stacks(self, site: DecoderBank, where: str) -> bool:
-        """Whether the run's subtree at `where` is one this state stacks: every collection's over a
-        pipeline's stages; on one stage the parameters' alone, and every mirror of them (an optimizer's
-        moment, an accumulated gradient, whose root is the site's namespace). There the step reads its other
-        collections as its model does: the frozen one banked by run once, as it is placed
-        (`dew.training.execution.banked_frozen`), the small ones stacked in the step."""
-        if self.stages > 1:
-            return True
-        keys = tuple(where.split("/")) if where else ()
-        return keys == site.namespace or keys[:1] == ("params",)
-
-    def staged[Leaf](self, tree, stack: RowStack[Leaf] = _stacked_rows):
-        """`tree`, any tree that holds or mirrors variables, with each run it stacks (`_stacks`) stacked by
-        stage, its rows made one leaf by `stack(rows, shape)` (`StackView.stage_form`): arrays, shapes or
-        shardings. A run already stacked stays as it is."""
-        return _walked(tree, self.sites, lambda site, where, node: site.view.stage_form(where, node, stack)
-                       if self._stacks(site, where) else node)
-
-    def staged_held[Leaf](self, tree, stack: RowStack[Leaf]):
-        """`staged` for a held tree (`Objective.held_variables`), which a draw completes
-        (`Objective.complete_variables`): a collection holding some of a run's layers and not the others stays
-        on its layers, which the draw stacks with the rest."""
-        return _walked(tree, self.sites, lambda site, where, node: site.view.stage_form(where, node, stack)
-                       if self._stacks(site, where) and not site.view.splits(node) else node)
-
-    def layered[Leaf](self, tree, cut: RowCut[Leaf] = _layer_rows):
-        """`staged`'s inverse, `cut(path, leaf, shape)` giving a stacked leaf's rows
-        (`StackView.layer_form`)."""
-        return _walked(tree, self.sites, lambda site, where, node: site.view.layer_form(node, cut)
-                       if self._stacks(site, where) else node)
-
     def received(self, objective, state: TrainState) -> TrainState:
         """`state`, one a run handed on (`fit`'s), read as this run's step starts from it: a run stacked
         by stage over another count, or by a run where this one keeps every layer whole, back on its
@@ -290,44 +459,6 @@ class StageLocal:
                     tree, sites, lambda site, where, node: site.view.layer_form(node, _layer_rows)))
         return state
 
-    def holds(self, variables) -> bool:
-        """Whether `variables` hold their runs stacked by stage."""
-        staged: list[bool] = []
-        _walked(variables, self.sites, lambda site, where, node: staged.append('stages' in node) or node)
-        return any(staged)
-
-    @overload
-    @staticmethod
-    def state(state: TrainState, convert: Callable) -> TrainState: ...
-
-    @overload
-    @staticmethod
-    def state(state: Mapping[str, object], convert: Callable) -> Mapping[str, object]: ...
-
-    @staticmethod
-    def state(state: TrainState | Mapping[str, object], convert: Callable
-              ) -> TrainState | Mapping[str, object]:
-        """`state` (a `TrainState`, its shapes, its placement, or a mapping of some of its fields) with
-        `convert` applied to every field that holds or mirrors the variables: the variables, the
-        optimizer state, the EMA, the narrow copies and the accumulated gradient."""
-        if isinstance(state, Mapping):
-            return {name: convert(value) if name in _MIRRORS else value for name, value in state.items()}
-        fields = {name: convert(getattr(state, name)) for name in _MIRRORS}
-        if state.accumulation is not None:
-            fields["accumulation"] = dataclasses.replace(state.accumulation,
-                                                         gradient=convert(state.accumulation.gradient))
-        return dataclasses.replace(state, **fields)
-
-    def staged_shapes(self, tree):
-        """`tree`'s shapes with each run's stacked by stage."""
-        return self.staged(tree, lambda rows, shape: jax.ShapeDtypeStruct((*shape, *rows[0].shape),
-                                                                          rows[0].dtype))
-
-    def row_shapes(self, tree):
-        """`tree`'s shapes with each stacked run's back on its stored layers, unplaced."""
-        return self.layered(tree, lambda path, leaf, shape: [
-            jax.ShapeDtypeStruct(leaf.shape[len(shape):], leaf.dtype)] * math.prod(shape))
-
     def placement(self, rows):
         """The placement of a stage-local tree from `rows`, its stored layers' placement: a run's leaf
         on the stage axis, then the spec of each row, which a like run's rows share."""
@@ -346,12 +477,7 @@ class StageLocal:
     def rows_placement(self, placement):
         """`placement`'s stored layers' own: each row the spec its stacked leaf gives it past the stack,
         on every stage (`_row_shardings`)."""
-        return self.layered(placement, self._row_shardings)
-
-    def _row_shardings(self, path, sharding: NamedSharding, shape: tuple[int, ...]) -> list[NamedSharding]:
-        """A stacked leaf's rows' shardings (`RowCut`): each the spec its `sharding` gives it past the
-        `shape` of its stack, on every stage."""
-        return [_sharded(sharding, self.mesh, spec_partitions(sharding.spec)[len(shape):])] * math.prod(shape)
+        return self.layered(placement, _row_shardings)
 
     @contextlib.contextmanager
     def held(self, *within: contextlib.AbstractContextManager) -> Iterator[None]:
@@ -374,9 +500,15 @@ class StageLocal:
             return placement_of(state)
         return self.state(placement_of(self.state(state, self.row_shapes)), self.placement)
 
+    def laid(self, state: TrainState) -> TrainState:
+        """`state`, its runs already stacked by stage (`staged`), with its tables padded to its placement's
+        held rows (`HeldRows.padded`) and carrying the form it is then held in (`carried`): the step's."""
+        return dataclasses.replace(self.tables.padded(state), form=self.carried)
+
     def supplied_shapes(self, state: TrainState) -> tuple[TrainState, TrainState]:
-        """Shapes at the destination's vocabulary extents, before and after stacking the runs."""
-        whole = jax.eval_shape(lambda given: given, state)
+        """Shapes at the destination's vocabulary extents, before and after stacking the runs, carrying the
+        form the state takes (`carried`)."""
+        whole = jax.eval_shape(lambda given: given, dataclasses.replace(state, form=self.carried))
         if self.tables.entries:
             whole = self.tables.padded(whole)
         return whole, self.state(whole, self.staged_shapes) if self.sites else whole
@@ -394,6 +526,8 @@ class StageLocal:
         state as its caller handed it where `state` was made of it (`received`'s banks cut to another stage
         count, `afresh`'s schedules), gives its moving arrays over the same way."""
         stack = functools.partial(self.state, convert=self.staged)
+        # The form it takes, which its shapes and placement carry alike (`supplied_shapes`).
+        state = dataclasses.replace(state, form=self.carried)
         whole, staged = self.supplied_shapes(state)
         placement = validated(staged)
         laid = validated(whole) if self.sites else placement
@@ -454,14 +588,6 @@ class StageLocal:
                                                      share=share)
         return self.state(restored, self.restored), position
 
-    def stored(self, state: TrainState, *, consumed: bool = False) -> TrainState:
-        """`state` in its stored form, every field that holds or mirrors the variables with each layer whole
-        on every stage (`whole`), as one device's run holds it (`Trainer.stored`). It holds what storing
-        every layer on every stage would; where `state` is `consumed` (a fit's last, which it hands on in
-        this form alone), each field's stacked arrays are donated to its own, so no field is held twice
-        (row 4833)."""
-        return self.state(state, functools.partial(self.whole, consumed=consumed))
-
     def refuse_unpipelined(self, schedule: Schedule, objective) -> None:
         """Refuse a stage axis under a model whose traced step ran no pipeline (`schedule`)."""
         stages = self.mesh.shape.get(STAGE_AXIS, 1)
@@ -483,43 +609,6 @@ class StageLocal:
                 for row in range(math.prod(shape))]
         return self.layered(shapes, cut)
 
-    @property
-    def apart(self) -> bool:
-        """Whether the state it saves (`saved`) holds rows each on its own stage's devices, on part of a pool
-        (`dew.checkpoints.submesh.HeldApart`): a pipelined run's over more than one stage."""
-        return bool(self.sites) and self.stages > 1
-
-    def saved(self, state: TrainState) -> TrainState:
-        """`state` as a checkpoint holds it, every layer `layers_N`, each row an array on its own
-        stage's devices made from that stage's shards: a device copies its own rows, and nothing
-        moves between stages. Compiles the restore restack (`restored`) and, on one stage, the fit's
-        donated unstack (`whole`) ahead off the step, so a resume compiles nothing new; over `state`'s shapes
-        where programs are collected (`options.collecting`: a run's warm-up and a build compiled ahead,
-        `dew.training._written.saved_programs`), its cuts and those among the programs collected
-        (`compile_ahead`)."""
-        def cut(path, leaf: jax.Array | jax.ShapeDtypeStruct, shape: tuple[int, ...]) -> list:
-            sharding = leaf.sharding
-            assert isinstance(sharding, NamedSharding), "a stacked leaf is placed on the stage axis"
-            rows, count = [], math.prod(shape) // self.stages
-            for stage in range(self.stages):
-                devices = stage_mesh(self.mesh, stage)
-                piece = _stage_piece(leaf, devices,
-                                     _sharded(sharding, devices, (None, *spec_partitions(sharding.spec)[1:])))
-                row = _sharded(sharding, devices, spec_partitions(sharding.spec)[len(shape):])
-                # Each row a checkpoint holds on its own stage's devices, on part of a pool (`apart`).
-                rows.extend(program(_cut_piece, static_argnames="stacked", out_shardings=(row,) * count)(
-                    piece, stacked=len(shape)))
-                _stacked_ahead(count, leaf.shape[len(shape):], leaf.dtype, row, shape[1:],
-                               _piece_sharding(row, devices, len(shape)))
-            return rows
-
-        def saved_tree(tree):
-            if self.stages == 1:
-                self._whole_ahead(tree)
-            return self.layered(tree, cut)
-
-        return self.state(state, saved_tree)
-
     def restored(self, tree):
         """`saved`'s inverse of one of a state's trees, read onto `checkpointed`'s placement: each
         stage's rows stacked on its own devices, their buffers given up to it, and the stages' pieces
@@ -540,64 +629,9 @@ class StageLocal:
                 [shard.data for piece in pieces for shard in piece.addressable_shards], dtype=rows[0].dtype)
         return self.staged(tree, stack)
 
-    def _whole_entries(self, variables):
-        entries: list[tuple[DecoderBank, Mapping]] = []
-
-        def collect(site: DecoderBank, where: str, node: Mapping) -> Mapping:
-            # Each stacked run taken out in the one walk, its place held for the layers it becomes.
-            if not (self._stacks(site, where) and "stages" in node):
-                return node
-            entries.append((site, node["stages"]))
-            rest = {key: value for key, value in node.items() if key != "stages"}
-            return _Unstacked(len(entries) - 1, rest)
-
-        return _walked(variables, self.sites, collect), entries
-
-    def _whole_ahead(self, variables) -> None:
-        """Compile a one-stage fit's donated unstack (`whole(..., consumed=True)`) ahead where a save runs,
-        so a resume of a run killed before its fit returns finds it in the persistent cache."""
-        from dew.checkpoints._state_trees import compile_ahead
-
-        _, entries = self._whole_entries(variables)
-        if not entries:
-            return
-        sites = tuple(site for site, _ in entries)
-        stacked = tuple(jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
-                                                                       sharding=leaf.sharding), held)
-                        for _, held in entries)
-        leaves = jax.tree.leaves(stacked)
-        if not leaves:
-            return
-        placements = self._placements(entries)
-        key = ("stage-whole", sites, jax.tree.structure(stacked),
-               tuple((leaf.shape, np.dtype(leaf.dtype), leaf.sharding) for leaf in leaves),
-               jax.tree.structure(placements), tuple(jax.tree.leaves(placements)))
-        compile_ahead(key, lambda: _unstack(placements, consumed=True), sites, stacked,
-                      what="a stage-local stored unstack")
-
-    def _placements(self, entries) -> tuple:
-        """Where each stacked run's layers go back (`whole`'s, and its unstack compiled ahead's)."""
-        return tuple(site.view.layer_form({"stages": jax.tree.map(lambda leaf: leaf.sharding, held)},
-                                          self._row_shardings)
-                     for site, held in entries)
-
-    def whole(self, variables, *, consumed: bool = False):
-        """`variables` with each stacked run back on its stored layers, each layer on every stage
-        (`Trainer.stored`'s), their stacked arrays donated where they are `consumed`. It costs what a
-        state that held every layer on every device held throughout; variables that hold no stacked run are
-        returned as they are."""
-        template, entries = self._whole_entries(variables)
-        if not entries:
-            return variables
-        sites, stacked = tuple(site for site, _ in entries), tuple(held for _, held in entries)
-        unstacked = (_unstack(self._placements(entries), consumed=consumed)(sites, stacked)
-                     if jax.tree.leaves(stacked) else _layered_entries(sites, stacked))
-        return jax.tree.map(lambda held: {**held, **unstacked[held.index]} if isinstance(held, _Unstacked)
-                            else held, template, is_leaf=lambda node: isinstance(node, _Unstacked))
-
 
 class _Unstacked(dict):
-    """A stacked run's place in a tree `StageLocal.whole` takes apart: the rest of its node, beside which
+    """A stacked run's place in a tree `HeldForm.whole` takes apart: the rest of its node, beside which
     its layers go, and its entry's `index` among the runs it unstacks. A dict of its own kind, which no
     pytree registry flattens, so the tree's one map back finds it whole."""
 
@@ -647,7 +681,7 @@ def _restack(piece_sharding: NamedSharding):
 
 
 def _unstack(placements: tuple, *, consumed: bool):
-    """The program `StageLocal.whole` takes its stacked runs back onto their layers by, at `placements`,
+    """The program `HeldForm.whole` takes its stacked runs back onto their layers by, at `placements`,
     their stacked arrays donated where `consumed`: the one its unstack compiled ahead compiles."""
     return program(_layered_entries, static_argnums=0, out_shardings=placements,
                    donate_argnums=(1,) if consumed else ())

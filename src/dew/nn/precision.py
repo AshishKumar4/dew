@@ -66,10 +66,7 @@ from dew.nn.derived import tangents
 
 # The division's public names, which its callers read here as before it had a module of its own; its
 # lowerings and software form its own module's (`dew.nn.division`).
-from dew.nn.division import (
-    correctly_rounded_divide as correctly_rounded_divide,
-    lowered_divide as lowered_divide,
-)
+from dew.nn.division import correctly_rounded_divide as correctly_rounded_divide
 from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_power2, widened_exactly
 from dew.nn.nested import nested
 from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
@@ -133,7 +130,6 @@ __all__ = [
     "running_total",
     "scaled",
     "scaled_logits",
-    "scaled_partial",
     "span_means",
     "spread",
     "sqrt_or_zero",
@@ -568,7 +564,7 @@ def power2(x: jax.typing.ArrayLike, k: jax.typing.ArrayLike, reach: float | None
     """`x * 2^k` for an integral `k` of any size, exactly wherever `x` and the result are normal values of
     its format (`x`'s, at least float32's, `at_least_fp32`), by exact powers of two of `k`'s sign
     (`exact_power2`), `k` held within `reach` (by default the format's saturating bound, 279 in float32):
-    the one owner of scaling by a power of two (`scalar_power2` a Mosaic kernel's scalar `k`). A backend that
+    the one owner of scaling by a power of two. A backend that
     flushes subnormals flushes a subnormal `x` first (`raised_exactly` raises one from its bits).
 
     Past `two_factor_reach`, `x` takes `2^o 2^(k - 2o) 2^o`, its own reverse: `o` zero where `k` is a normal
@@ -628,14 +624,6 @@ def _power2(x: jax.typing.ArrayLike, k: jax.typing.ArrayLike, reach: float | Non
                       jnp.clip((k * np.float32(0.5)).astype(jnp.int32), least, -least))
     side = exact_power2(outer, dtype)
     return x * side * exact_power2(k.astype(jnp.int32) - 2 * outer, dtype) * side
-
-
-def scalar_power2(x: jax.Array, k: jax.Array) -> jax.Array:
-    """`x` times `2^k` for a scalar integral `k` from -252 to 254, as two scalar normal powers of two
-    (`floor(k/2)` and the rest; `exp2` of an integer, a GPU's exactly): `power2`'s form for a Mosaic GPU
-    kernel's scalar `k`, which takes no bitcast of a scalar and no tile of exponent bits (et-c7512)."""
-    half = jnp.floor(k * 0.5)
-    return x * jnp.exp2(half) * jnp.exp2(k - half)
 
 
 _exp = contracted("test_accurate_exp_holds_every_order")(
@@ -1797,11 +1785,6 @@ def twice_scaled_operands(product: jax.Array, first: jax.Array,
     # scale also belongs here when the reversed order would multiply infinity by zero.
     join = ~normal(once) & (product != 0) & (normal(scales) | (first == 0))
     return jnp.where(join, product, once), jnp.where(join, scales, jnp.where(keep, second, first))
-
-
-def scaled_partial(partial: jax.Array, row: jax.Array, column: jax.Array) -> jax.Array:
-    """Apply each row and column scale to the step's partial, as in a tensor-scaled epilogue."""
-    return twice_scaled(partial, row, column)
 
 
 @_protected

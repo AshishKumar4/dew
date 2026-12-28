@@ -26,7 +26,6 @@ from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import fp32_sum, softplus
 
-from . import generation
 from .generation import INHERENT, Choice
 from .selection import Kernel, Op, Requirement
 
@@ -255,9 +254,8 @@ def _differentiated(form: RouterForm, counted: bool = False):
     decomposition = functools.partial(_routing, form, counted)
 
     def launched(logits, *bias):
-        accurate = generation.numerics().accurate
-        return _rime_composites.router(logits, *bias, meaning=decomposition,
-                                       emit_counts=counted, accurate=accurate, **form.attrs())
+        return _rime_composites.router(logits, *bias, meaning=decomposition, emit_counts=counted,
+                                       **form.attrs())
 
     def meaning(logits, *bias, value):
         # The kernel's own choices read again: the scores and the chosen weights the router's own

@@ -169,7 +169,7 @@ class S5Layer(nn.Module):
     `A` is `state_dim` complex poles, stored as the log of the negative
     real part so the recurrence cannot grow. `dt` discretizes them per
     pole, and the discretization and scan run in the module's dtype (the
-    input's where None), at least fp32 (`compute_dtype`).
+    input's where None), at least fp32 (`at_least_fp32`).
 
     The parameters are the poles `log_A_real`/`A_imag`, the input map
     `B_re`/`B_im`, the output map `C_re`/`C_im`, the skip `D` and the
@@ -217,7 +217,7 @@ class S5Layer(nn.Module):
         `A_bar = exp(A dt)` the `[N]` complex poles, `B_bar = (A_bar - 1) /
         A * B` `[N, F]` and `C` `[F, N]` complex, and `D` the `[F]` skip,
         each from the parameters in the real compute `dtype`
-        (`compute_dtype`)."""
+        (`at_least_fp32`)."""
         log_dt, log_A_real, A_imag, B_re, B_im, C_re, C_im, D = (
             jnp.asarray(p, dtype) for p in (self.log_dt, self.log_A_real, self.A_imag, self.B_re, self.B_im,
                                             self.C_re, self.C_im, self.D))
@@ -234,18 +234,13 @@ class S5Layer(nn.Module):
         F = u.shape[-1]
         assert self.features == F, f"S5Layer built for {self.features} features, got {F}"
         dtype = self.dtype if self.dtype is not None else u.dtype
-        y, = _directions(u, (self.operators(compute_dtype(dtype)),), (False,), dtype)
+        y, = _directions(u, (self.operators(at_least_fp32(dtype)),), (False,), dtype)
         return y
-
-
-def compute_dtype(dtype):
-    """The dtype an S5 scan discretizes and recurs in: its module's, at least fp32 (`at_least_fp32`)."""
-    return at_least_fp32(dtype)
 
 
 def _directions(u: jax.Array, operators, reversed_: tuple[bool, ...], dtype) -> list[jax.Array]:
     """Each direction's `Re(C x_k) + D u_k` in `dtype` over `u` `[B, S, F]`,
-    read in reverse where `reversed_` says, computed in `compute_dtype(dtype)`
+    read in reverse where `reversed_` says, computed in `at_least_fp32(dtype)`
     by backend. The split is measured, not chosen (docs/performance.md, the S5
     table).
 
@@ -265,7 +260,7 @@ def _chunked_directions(u: jax.Array, operators, reversed_: tuple[bool, ...], dt
     input product as one real one, the backward recurrence over the reversed
     positions of its projected inputs rather than over a reversed copy of
     `u`."""
-    u = u.astype(compute_dtype(dtype))
+    u = u.astype(at_least_fp32(dtype))
     width = 2 * operators[0][0].shape[0]
     stacked = jnp.concatenate([jnp.concatenate([b.real, b.imag]) for _, b, _, _ in operators])
     projected = float32_einsum('bsf,nf->bsn', u, stacked)
@@ -288,7 +283,7 @@ def _scanned_directions(u: jax.Array, operators, reversed_: tuple[bool, ...], dt
     out = []
     for (pole, b, c, d), backwards in zip(operators, reversed_, strict=True):
         read = jnp.flip(u, axis=1) if backwards else u
-        read = read.astype(compute_dtype(dtype))
+        read = read.astype(at_least_fp32(dtype))
         bu = jnp.einsum('bsf,nf->bsn', read, b)
         _, x = jax.lax.associative_scan(affine_spans, (jnp.broadcast_to(pole[None, None, :], bu.shape), bu),
                                         axis=1)
@@ -318,7 +313,7 @@ class BidirectionalS5Layer(nn.Module):
         # The input u has shape [B, S, F].
         dtype = self.dtype if self.dtype is not None else u.dtype
         operators = tuple(S5Layer(features=self.features, state_dim=self.state_dim, dtype=self.dtype,
-                                  name=name).operators(compute_dtype(dtype))
+                                  name=name).operators(at_least_fp32(dtype))
                           for name in ("s5_forward", "s5_backward"))
         y_fwd, y_bwd = _directions(u, operators, (False, True), dtype)
         y_cat = jnp.concatenate([y_fwd, y_bwd], axis=-1)  # [B, S, 2F]

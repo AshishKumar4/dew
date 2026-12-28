@@ -329,9 +329,10 @@ def test_streamed_banks_train_a_mixed_frozen_root_decoder_like_the_resident_stac
     prefix = updated(objective(), batch, HOST, optimizer=adam, checkpoints=checkpoints)
     checkpoints.save(int(prefix.step), prefix, None)
     checkpoints.wait()
-    restored, _, _ = Trainer(objective(), adam, key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST),
-                             checkpoints=Checkpoints(str(tmp_path / "mixed"))).place()
-    equal(prefix, restored)
+    # The restore holds the state in its trainer's form (`TrainState.form`); the saved one is stored.
+    restoring = Trainer(objective(), adam, key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST),
+                        checkpoints=Checkpoints(str(tmp_path / "mixed")))
+    equal(prefix, restoring.stored(restoring.place()[0]))
     resumed = updated(objective(), batch, HOST, optimizer=adam,
                       checkpoints=Checkpoints(str(tmp_path / "mixed")))
     equal(resumed, updated(objective(), batch, HOST, optimizer=adam, steps=2))

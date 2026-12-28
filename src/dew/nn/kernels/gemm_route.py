@@ -29,11 +29,9 @@ from dew.nn.kernels._gemm.hooks import (
     column_local,
     launch_parts,
 )
-from dew.nn.kernels._gemm.locality import RowProgram
 from dew.nn.kernels.gemm import _UNBUILT, _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
 from dew.nn.kernels.grouped_rows import Gather, routed_rows
 from dew.nn.kernels.product import bf16_part_count, declared
-from dew.nn.norms import RmsRead
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in
 from dew.nn.sharding import launched_whole
@@ -43,17 +41,7 @@ class Consumer(enum.Enum):
     PRIOR_ADD = enum.auto()
 
 
-class RoutePull(NamedTuple):
-    """The passes that run if the product does not pull back its route weights."""
-    reverse: RowProgram[PulledPrologue]
-    generic: bool
-    weights_dtype: jnp.dtype
-    retained: jax.Array | None
-    matrix_live: bool
-    in_kernel: bool
-
-
-type ConsumerPlan = Consumer | RmsRead | Callable[[], RoutePull]
+type ConsumerPlan = Consumer
 
 
 DENSE_SIZES = jax.ShapeDtypeStruct((1,), jnp.int32)
@@ -82,10 +70,8 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     without reporting it: `selection.selected`), each the call `_gemm` makes of it (`_gemm_call`), its outputs
     `outs` (the plain product's the first alone); options as `_gemm`'s (`_input_cotangents`'). A hooked call a
     chosen kernel refuses keeps nothing (its plain products run apart, its hook in XLA)."""
-    # The separate paths materialize an accumulator before adding the previous
-    # product or differentiating the route weights. Only the final store rounds.
-    plain = ((sides[0].dtype,) if consumer is Consumer.PRIOR_ADD else
-             (jnp.dtype(jnp.float32),) if callable(consumer) else outs[:1])
+    # The separate path materializes an accumulator before adding the previous product.
+    plain = (sides[0].dtype,) if consumer is Consumer.PRIOR_ADD else outs[:1]
     found = _launched(lhs, rhs, group_sizes, hook, sides, (plain, outs), summed_as, options,
                       side_axes=side_axes)
     return found is not None and found[0][0] == found[0][1]
@@ -189,15 +175,15 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
                   epilogue_sides, kept: dict, splits: dict, *, out_dtype) -> jax.Array | None:
     """`cells_mapped`'s map over its `splits`' devices' cells on the mesh in context, each operand split along
     its `kept` dimensions: None where their axes are not the mesh's or held manual already, or no cell
-    computes the bound epilogue, or a device's columns hold no whole cells of it."""
+    computes the translated logical hook, or a device's shard holds no whole cells of it."""
     from dew.mesh import mesh_axes
-    from dew.nn.kernels._gemm.locality import cell_columns
+    from dew.nn.kernels._gemm.locality import local_hook
     from dew.nn.sharding import manual_map
 
     lhs, rhs, group_sizes = operands[:3]
     prologue, prologue_arrays, prologue_axes = prologue
     tables, structure = gather
-    epilogue_axes = epilogue_sides[1]
+    epilogue_arrays, epilogue_axes = epilogue_sides
     mesh = jax.sharding.get_abstract_mesh()
     held = [axis for split in splits.values() for axis in mesh_axes(split)]
     if not all(axis in mesh.axis_names and axis not in mesh.manual_axes for axis in held):
@@ -206,27 +192,45 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
     bound, formed = None, prologue
     summed = out_dtype
     if epilogue is not None or prologued:
-        # Both hooks as the whole call's launch binds them, each run as bound on each device's cells: its
-        # whole program's restriction to a fragment of the whole call's domain, never retraced at a device's
-        # share of it (a prologue scaling by its rows' width, which a share's would halve).
+        # Prove shard locality and bake whole-domain constants once through the live translated logical
+        # program, never retracing shape-dependent user Python at a device's narrower shard.
         held, summed = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
                                     jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
                                     out_dtype=out_dtype)
         shards = {name: math.prod(mesh.shape[axis] for axis in mesh_axes(split))
                   for name, split in splits.items()}
-        if prologued and not _prologue_follows(held, lhs.shape[-1], shards['rows']):
-            return None
-        formed = held.prologue if prologued else prologue
-        bound = None if held.handed is not None else held.epilogue
-        unit = None if bound is None else cell_columns(bound)
-        if epilogue is not None and (unit is None or rhs.shape[-1] % (shards['columns'] * unit)):
-            return None
+        if prologued:
+            if held.ranges != 1 or held.prologue is None:
+                return None
+            pro_sides, pro_axes, _ = hook_sides.launchable(prologue_arrays, prologue_axes)
+            found_pro = local_hook(
+                held.prologue, pro_sides, pro_axes, ('rows', 'depth'),
+                lhs.dtype, product_dtype(lhs.dtype, rhs.dtype), (lhs.shape[0], lhs.shape[-1]),
+                split_cols=True,
+            )
+            if found_pro is None:
+                return None
+            formed, _, depth_unit = found_pro
+            if lhs.shape[-1] % (shards['rows'] * depth_unit):
+                return None
+        if epilogue is not None:
+            if held.handed is not None or held.epilogue is None:
+                return None
+            found_ep = local_hook(
+                held.epilogue, epilogue_arrays, epilogue_axes, ('rows', 'columns'),
+                jnp.float32, out_dtype, (lhs.shape[-1], rhs.shape[-1]),
+                split_rows=splits['rows'] is not None, split_cols=splits['columns'] is not None,
+            )
+            if found_ep is None:
+                return None
+            bound, row_unit, col_unit = found_ep
+            if ((splits['rows'] is not None and lhs.shape[-1] % (shards['rows'] * row_unit))
+                    or (splits['columns'] is not None and rhs.shape[-1] % (shards['columns'] * col_unit))):
+                return None
     prologues = len(prologue_arrays)
 
     def local(lhs, rhs, group_sizes, *rest):
         held = rest[prologues:prologues + len(tables)]
-        # A bound prologue's sides as its launch hands them, their dimensions of one squeezed out, which its
-        # restriction restores itself (`RowProgram`), never expanded across a tile's rows again.
         sides, axes_of, _ = (hook_sides.launchable(rest[:prologues], prologue_axes) if formed is not prologue
                              else (rest[:prologues], prologue_axes, ()))
         return gradient(lhs, rhs, group_sizes, prologue=formed, prologue_arrays=sides, prologue_axes=axes_of,
@@ -247,18 +251,6 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
                   for place, operand in enumerate(operands))
     return manual_map(local, specs, jax.sharding.PartitionSpec(None, splits['rows'], splits['columns']))(
         *operands)
-
-
-def _prologue_follows(held: Hooks, depth: int, shards: int) -> bool:
-    """Whether a kernel gradient's prologue as its whole call's launch binds it (`held`, `locality.bound`'s
-    hooks) computes each of `shards` devices' share of its rows' `depth` columns from that share alone: its
-    maker declares it so or its whole program's restriction proves it (`locality.prologue_unit`: a cast, a
-    scale a column), at a unit dividing each share, its rows in one range (a parted prologue's ranges lie
-    across the shares, `Hooks.ranges`)."""
-    from dew.nn.kernels._gemm.locality import prologue_unit
-
-    unit = prologue_unit(held.prologue)
-    return held.ranges == 1 and unit is not None and depth % (shards * unit) == 0
 
 
 def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple, epilogue,
@@ -395,14 +387,13 @@ def prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior,
 
 
 def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group_sizes, outs: tuple,
-                   options: dict, *, separate: Callable[[], RoutePull] | None = None) -> list | None:
+                   options: dict) -> list | None:
     """`d @ matrix` with `pulled` its epilogue over `sides` (each laid on `axes`) and, a grouped call's, its
     row mask (`routed_rows`), its outputs `outs`: `_gemm`'s, where it runs on the launch its plain product
     runs on (`_keeps_launch`), else None; None too where a block names the prologue's pullback
     (`generation.Choice.PROLOGUE_PULLBACK`: a standalone launch or XLA's), which then runs apart as named, a
     product's pullback and a combined one's alike. `pulled` declared as the prologue is: column-local, each
-    row its own where the prologue's is (a grouped call's, `gemm._entrywise`), so a launch binds it on its
-    tiles whole (`locality.bound`), never handed off."""
+    row its own where the prologue's is (a grouped call's, `gemm._entrywise`)."""
     if generation.kernel_named(generation.Choice.PROLOGUE_PULLBACK) is not None:
         return None
     rows_local = isinstance(prologue, ColumnLocal) and prologue.rows_local
@@ -411,7 +402,7 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
         active = routed_rows(group_sizes, sides[0].shape[0]).astype(jnp.int32)
         sides, axes = (*sides, active), (*axes, ('rows',))
     if not _keeps_launch(d, matrix, group_sizes, hook, sides, outs, (pulled.dtype,), options,
-                         side_axes=axes, consumer=separate):
+                         side_axes=axes):
         return None
     return list(_gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, outs, several=True,
                       summed_as=(pulled.dtype,), **options))

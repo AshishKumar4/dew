@@ -64,8 +64,8 @@ class LiveBuffer:
     element an unnamed instruction's buffer holds (XLA's buffer aliases), the names of what the body writes
     into the whole of that element: a scan's stacked output, the residual each step writes a row of
     (`_loop_named`). `parameter` is the entry parameter's number, for a `parameter` buffer. `role` is what it
-    is of the instruction making it beyond its value: `workspace` for a cuBLAS call's scratch (`_role`), which
-    a recomputation frees none of; empty otherwise. `dims` holds, for each of its dimensions, the (argument,
+    is beyond a value the step could recompute: `workspace` for a library call's scratch and
+    `inherited` for a scan that updates only part of an incoming stack. `dims` holds the (argument,
     axis) pairs it descends from, each argument by its flat index among the call's (`args_info`'s leaves),
     through the dimension maps of the ops that made it (`provenance`): empty where its size descends from
     none, None where an op on its path states no map (a custom call stating no `output_dims`). `stack` is,
@@ -199,7 +199,25 @@ def _rime_compiled(executable: jax.stages.Compiled) -> bool:
     return bool(shardings) and next(iter(shardings[0].device_set)).platform in RIME_PLATFORMS
 
 
-class _PlannedTensor(TypedDict):
+class _Origin(TypedDict):
+    name: str | None
+    names: list[str]
+    source: str | None
+
+
+class _Lifetime(_Origin):
+    """One value written into a storage slot, inclusive of its last use."""
+
+    first: int
+    last: int
+
+
+class _StackLifetime(_Lifetime):
+    storage: int
+    complete: bool
+
+
+class _PlannedTensor(_Origin):
     """A tensor of a Rime memory plan (`rime.plan`, format 1), as `RimePlan` reads it."""
 
     bytes: int
@@ -207,29 +225,25 @@ class _PlannedTensor(TypedDict):
     dtype: str
     kind: str
     number: int | None
-    first: int | None
-    last: int | None
     storage: int
-    name: str | None
-    names: list[str]
-    source: str | None
+    memory_space: str
+    in_workspace: bool
+    lifetimes: list[_Lifetime]
 
 
 class _PlannedStep(TypedDict):
-    """A step of a Rime memory plan: its kind (a kernel's, a library call's), the tensors it reads and those
-    it writes, its results then its scratch."""
+    """A Rime step's own producer name and data operands. Structural loop
+    summaries, barriers and fill destinations are absent from data reads."""
 
-    kind: str
-    reads: list[int]
+    data_reads: list[int]
     writes: list[int]
+    write_names: list[str | None]
 
 
 class _PlannedLoop(TypedDict):
     """A loop of a Rime memory plan: its first and last steps and the state tensors it writes a row a turn."""
 
-    start: int
-    end: int
-    stacked: list[int]
+    stack_lifetimes: list[_StackLifetime]
 
 
 class _Plan(TypedDict):
@@ -273,39 +287,69 @@ class RimePlan:
     microbatch's rows by what made it."""
 
     def __init__(self, plan: _Plan):
-        self.tensors = plan["tensors"]
-        self.steps = plan["steps"]
+        tensors = plan["tensors"]
         self.reserved: int = plan["temporary_bytes"]
-        self.buffers = self.tensors
-        # Each stack's loop and its place among the loop's stacks (`LiveBuffer.stack`).
-        self.stacks = {self.tensors[tensor]["storage"]: (loop, element)
-                       for loop, held in enumerate(plan["loops"])
-                       for element, tensor in enumerate(held["stacked"])}
-        self.readers: dict[int, list[int]] = {}
-        for position, step in enumerate(self.steps):
-            for tensor in step["reads"]:
-                self.readers.setdefault(self.tensors[tensor]["storage"], []).append(position)
+        # Views have no allocation of their own. An offloaded residual can be
+        # live across the whole backward without occupying device workspace.
+        self.buffers = {index: t for index, t in enumerate(tensors)
+                        if t["storage"] == index and t["memory_space"] == "device"
+                        and (t["in_workspace"] or t["kind"] in ("parameter", "output"))}
+        # A later scan can reuse the storage of an earlier one. The stack
+        # and producer both belong to the version of the value in that slot.
+        self.spans = [(index, life) for index, t in self.buffers.items() for life in t["lifetimes"]]
+        self.stacks: dict[tuple[int, int, int], tuple[int, int]] = {}
+        self.inherited: set[tuple[int, int, int]] = set()
+        for loop, held in enumerate(plan["loops"]):
+            for element, life in enumerate(held["stack_lifetimes"]):
+                key = life["storage"], life["first"], life["last"]
+                if life["complete"]:
+                    self.stacks[key] = loop, element
+                else:
+                    self.inherited.add(key)
+        self.readers: dict[int, list[tuple[int, str]]] = {}
+        for position, step in enumerate(plan["steps"]):
+            # A fused launch can mix forward and reverse consumers. Every
+            # result matters, even an unnamed one. Library scratch is no result.
+            names = {name or "" for written, name in zip(step["writes"], step["write_names"], strict=True)
+                     if tensors[written]["kind"] != "workspace"}
+            uses = [(position, name) for name in names or {""}]
+            for operand in step["data_reads"]:
+                self.readers.setdefault(tensors[operand]["storage"], []).extend(uses)
 
     @staticmethod
     def of(executable: jax.stages.Compiled) -> RimePlan | None:
         """The plan of `executable` (`rime.plan` of its serialization, as Rime's plugin writes it, a
         compile-only executable's too); None for one of no tensor."""
-        from jax.experimental import serialize_executable
+        from dew.communicators import loaded_program
 
-        serialized, _, _ = serialize_executable.serialize(executable)
+        native = executable.runtime_executable()
+        if native is None:
+            return None
+        # Rime reads IFRT's binary, without the Python pickle and argument trees
+        # jax.experimental.serialize_executable adds for a load in another process.
+        serialized = (native.serialize() if loaded_program(executable) is None
+                      else native.client.serialize_executable(native))
         read = RimePlan(json.loads(_rime.plan(serialized)))
         return read if read.buffers else None
 
-    def described(self, index: int) -> _Described:
+    def described(self, index: int, life: _Lifetime | None = None) -> _Described:
         """`LiveBuffer`'s fields of tensor `index`: a library call's scratch a temporary of the role
         `workspace`, which a recomputation frees none of."""
-        tensor = self.tensors[index]
+        tensor = self.buffers[index]
+        origin = life if life is not None else tensor
         kind, role = ("temporary", "workspace") if tensor["kind"] == "workspace" else (tensor["kind"], "")
+        stack = None
+        if life is not None:
+            key = index, life["first"], life["last"]
+            if key in self.inherited:
+                role = "inherited"
+            else:
+                stack = self.stacks.get(key)
         return {"bytes": tensor["bytes"], "shape": tuple(tensor["shape"]), "dtype": tensor["dtype"],
-                "kind": kind, "instruction": f"tensor {index}", "op_name": tensor["name"] or "",
-                "source": tensor["source"] or "", "names": tuple(tensor["names"]),
+                "kind": kind, "instruction": f"tensor {index}", "op_name": origin["name"] or "",
+                "source": origin["source"] or "", "names": tuple(origin["names"]),
                 "parameter": tensor["number"] if kind == "parameter" else None, "role": role,
-                "dims": (None,) * len(tensor["shape"]), "stack": self.stacks.get(index)}
+                "dims": (None,) * len(tensor["shape"]), "stack": stack}
 
     def live(self) -> tuple[LiveBuffer, ...]:
         """The tensors at the temporaries' peak (`peak`)."""
@@ -316,36 +360,27 @@ class RimePlan:
         each in a memory of its own as XLA's are in allocations of their own; the reservation they lie in,
         past their peak's arrays its unattributed rest (`Assignment.peak`'s fields)."""
         spans: list[RematSpanDict] = [
-            {"storage_group": index, "start": span[0], "end": span[1], "bytes": tensor["bytes"]}
-            for index, tensor in enumerate(self.tensors)
-            if tensor["kind"] in ("temporary", "workspace") and (span := self.span(index)) is not None]
+            {"storage_group": index, "start": life["first"], "end": life["last"] + 1,
+             "bytes": self.buffers[index]["bytes"]}
+            for index, life in self.spans if self.buffers[index]["in_workspace"]]
         peak = _rime.remat_evaluate_schedule_peak(spans, [], [])
         most, at = peak["peak_bytes"], peak["peak_time"]
-        peaked = [span["storage_group"] for span in spans if span["start"] <= at < span["end"]]
-        others = [index for index, tensor in enumerate(self.tensors)
-                  if tensor["kind"] in ("output", "parameter")]
-        return (tuple(LiveBuffer(**self.described(index)) for index in (*peaked, *others)),
+        active = {index: life for index, life in self.spans if life["first"] <= at <= life["last"]}
+        live = tuple(LiveBuffer(**self.described(index, active.get(index)))
+                     for index, tensor in self.buffers.items()
+                     if not tensor["in_workspace"] or index in active)
+        return (live,
                 {"allocated": self.reserved, "arrays": most, "tables": 0, "no_peak": 0,
                  "unattributed": self.reserved - most})
 
-    def span(self, index: int) -> tuple[int, int] | None:
-        """A backing tensor's half-open lifetime. A view or unused input holds no storage of its own."""
-        tensor = self.tensors[index]
-        first, last = tensor["first"], tensor["last"]
-        return None if index != tensor["storage"] or first is None or last is None else (first, last + 1)
-
     def intervals(self) -> tuple[LiveInterval, ...]:
-        """Each backing tensor over its steps, each use through any view named by what the step
-        makes (the first tensor it writes). Unused tensors have no span."""
-        named = [(self.tensors[step["writes"][0]]["name"] if step["writes"] else None) or ""
-                 for step in self.steps]
-        lived = [(index, span) for index in range(len(self.tensors))
-                 if (span := self.span(index)) is not None]
+        """Each version of a backing tensor and the steps that read it through any view."""
         return tuple(LiveInterval(
-            **self.described(index), allocation=0, trace=0, timeline=0, whole=True, complete=True,
-            start=first, end=end, buffer=index, storage=index,
-            charged=True, uses=tuple((position, named[position]) for position in self.readers.get(index, ())))
-            for index, (first, end) in lived)
+            **self.described(index, life), allocation=0, trace=0, timeline=0, whole=True, complete=True,
+            start=life["first"], end=life["last"] + 1, buffer=index, storage=index, charged=True,
+            uses=tuple((at, name) for at, name in self.readers.get(index, ())
+                       if life["first"] <= at <= life["last"]))
+            for index, life in self.spans)
 
 
 def peak_live(executable: jax.stages.Compiled) -> tuple[LiveBuffer, ...] | None:

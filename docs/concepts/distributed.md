@@ -308,7 +308,7 @@ print(max(report.device_bytes.values()), "bytes on the fullest device")
 print(report.batch_axes, report.collectives, report.unbound)
 ```
 
-Where JAX's CUDA plugin does not install (macOS, an aarch64 host, or an install without the plugin), the host's own CPU devices stand in for the GPUs: `with stand_in_gpus(jax.devices("cpu")[:8], 80 * 10**9) as h100s:` states each GPU's memory on them while the block runs, and `validate` holds the run's state to the same allocator limits over `MeshSpec(fsdp=8).build(h100s)`. The host needs eight CPU devices (`XLA_FLAGS=--xla_force_host_platform_device_count=8`), and the block's programs compile for the CPU, not for the GPUs.
+Where JAX's CUDA plugin is not installed, the host's own CPU devices stand in for the GPUs: `with stand_in_gpus(jax.devices("cpu")[:8], 80 * 10**9) as h100s:` states each GPU's memory on them while the block runs, and `validate` holds the run's state to the same allocator limits over `MeshSpec(fsdp=8).build(h100s)`. The host needs eight CPU devices (`XLA_FLAGS=--xla_force_host_platform_device_count=8`), and the block's programs compile for the CPU, not for the GPUs.
 
 `validate` places nothing on the devices. It reports:
 

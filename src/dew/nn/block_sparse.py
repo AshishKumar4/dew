@@ -5,8 +5,8 @@ A selection is each query's key blocks `[B, R, Q, S]` (-1 where it selects none;
 query head's), from a scoring pass the model runs in XLA, selecting through
 `dew.nn.sparse_selection.top_k_selection`: MoBA's gate over chunk-mean keys (`moba_selection`), NSA's
 compressed branch's weights (`nsa_selection`), MiniMax's learned indexer max-pooled to blocks
-(`pooled_selection`; MSA's index branch `MsaIndexer`, its selection `msa_selection`, MiniMax M3's at its
-forced first and local blocks, and its loss `msa_query_kls`), InfLLM-V2's two-window pooling
+(MSA's index branch `MsaIndexer`, its selection `msa_selection`, MiniMax M3's at its forced first and local
+blocks, and its loss `msa_query_kls`), InfLLM-V2's two-window pooling
 (`infllm_selection`; its attention, dense below 8192 keys, `infllm_attention`) or a caller's block mask
 (`masked_selection`). `dew.nn.sparse_selection.selected_attention` runs it, each selected block one of the
 key runs `scaled_dot_product_attention` takes (`key_runs`), which Rime's launch walks as the selected
@@ -193,20 +193,6 @@ def nsa_attention(query: jax.Array, key: jax.Array, value: jax.Array, compressed
     branches = jnp.stack([compressed_out.reshape(rows, queries, heads, -1).astype(selected_out.dtype),
                           selected_out, sliding_out], axis=-1)
     return jnp.sum(branches * gates[..., None, :].astype(branches.dtype), axis=-1)
-
-
-def pooled_selection(index_scores: jax.Array, *, block: int, top_k: int, local: int = 1) -> jax.Array:
-    """MiniMax Sparse Attention's selection (kernel-templates.md §A row 59): a learned token indexer's scores
-    `[B, G, Q, K]` (a GQA group's, causal: -inf past a query) max-pooled to key blocks of `block`, the `top_k`
-    highest of the earlier blocks beside the `local` ending at the query's own, forced: `[B, G, Q, top_k +
-    local]`."""
-    rows, groups, queries, _ = index_scores.shape
-    pooled = block_maxima(index_scores, None, block)
-    keep = _earlier_blocks(queries, pooled.shape[-1], block) & (pooled > -jnp.inf)
-    own = jnp.arange(queries)[:, None] // block
-    forced = own - jnp.arange(local)[None, ::-1]
-    forced = jnp.broadcast_to(jnp.where(forced >= 0, forced, -1), (rows, groups, *forced.shape))
-    return top_k_selection(pooled, keep, top_k, forced=forced)
 
 
 class MsaIndexer(nn.Module):

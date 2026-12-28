@@ -231,7 +231,7 @@ def row_norm_fwd(x: jax.Array, *, kind: str = "rmsnorm", weight: jax.Array | Non
                  after_cast: bool = False, inverse_rounded: bool = False, weight_first: bool = False,
                  weight_period: int = 1, inject_group_size: int = 1, has_total: bool = False,
                  hook: str | None = None, out_dtype: DTypeLike | None = None, eps: float = 1e-6,
-                 accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+                 accurate: bool | None = None, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.row_norm_fwd` over 2D `[R, C]` rows: its output in `out_dtype` (the rows' where None),
     each row's sum of squares read from `total` (`f32[R]`, with `has_total`), the normed rows through the
     element program `hook` (an activation's, before the one cast) where given."""
@@ -363,7 +363,7 @@ def row_norm_bwd(x: jax.Array, dy: jax.Array, stat0: jax.Array, *, stat1: jax.Ar
                  weight_offset: bool = False, after_cast: bool = False,
                  inverse_rounded: bool = False, weight_first: bool = False, weight_period: int = 1,
                  inject_group_size: int = 1, epilogue_hook: str | None = None, eps: float = 1e-6,
-                 accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+                 accurate: bool | None = None, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.row_norm_bwd` over 2D `[R, C]` rows: the output's cotangent `dy` in the output's dtype,
     taken back through an activation's slope program (`epilogue_hook`) where the forward applied one."""
     ops = [a for a in (x, dy, stat0, stat1, weight, gate, d_stream, branch) if a is not None]
@@ -428,7 +428,7 @@ def _gated_read_of(out_dtype: jnp.dtype | None) -> Callable[..., CompositeOut]:
 
 def gated_read(up: jax.Array, streams: jax.Array, d_read: jax.Array | None = None,
                other: jax.Array | None = None, *, ways: int, run_cols: int = 0,
-               out_dtype: DTypeLike | None = None, accurate: bool = False,
+               out_dtype: DTypeLike | None = None, accurate: bool | None = None,
                uses_pdl: bool = False) -> CompositeOut:
     """Emit `rime.gated_read` over `[R, ways * D]` rows: the read in `out_dtype`, or given its cotangent
     `d_read` (`[R, D]`), the cotangents of `up` and of the streams, `other` (`[R, ways * D]`) added to the
@@ -469,7 +469,7 @@ def _swiglu_decomp(*operands: jax.Array, layout: str, backward: bool, accurate: 
 
 
 def swiglu(*operands: jax.Array, layout: str = "apart", backward: bool = False,
-           accurate: bool = False, uses_pdl: bool = False) -> CompositeOut:
+           accurate: bool | None = None, uses_pdl: bool = False) -> CompositeOut:
     """Emit `rime.swiglu` (`layout='apart'|'packed'`, forward or backward): apart, a gate and up of any two
     of fp32, bf16 and fp16, their product in the dtype they promote to and each gradient in its operand's."""
     return _emit("rime.swiglu", _swiglu_decomp, *operands, layout=layout, backward=backward,
@@ -523,7 +523,7 @@ def mhc_collapsed_norm(streams_in: jax.Array, pre: jax.Array, *rest: jax.Array, 
                        backward: bool = False, has_weight: bool = True, weight_offset: bool = False,
                        after_cast: bool = False, has_read_cotangent: bool = False, weight_first: bool = False,
                        inverse_rounded: bool = False, epilogue_hook: str | None = None,
-                       out_dtype: DTypeLike | None = None, eps: float = 1e-6, accurate: bool = False,
+                       out_dtype: DTypeLike | None = None, eps: float = 1e-6, accurate: bool | None = None,
                        uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.mhc_collapsed_norm` (forward or backward): the forward's output in `out_dtype` (the
     streams' where None), the backward's that of its cotangent `rest[0]`."""
@@ -619,7 +619,7 @@ def _sinkhorn_decomp(*operands: jax.Array, dim: int, iters: int, backward: bool,
 
 
 def sinkhorn(*operands: jax.Array, dim: int, iters: int, backward: bool = False,
-             eps: float = 1e-6, accurate: bool = False, uses_pdl: bool = False) -> jax.Array:
+             eps: float = 1e-6, accurate: bool | None = None, uses_pdl: bool = False) -> jax.Array:
     """Emit `rime.sinkhorn` over `[R, H*H]` flattened square matrices."""
     return _emit("rime.sinkhorn", _sinkhorn_decomp, *operands, dim=dim, iters=iters,
                  backward=backward, eps=float(eps), accurate=accurate, uses_pdl=uses_pdl)
@@ -743,7 +743,7 @@ def _mixed_sources_of(groups: int) -> Callable[..., tuple[jax.Array, ...]]:
 def mixed_sources(*operands: jax.Array, kind: str, sources: int, table_rows: int, scaled: bool,
                   backward: bool = False, last_partial: bool = False, emit_stream: bool = False,
                   want_dweights: bool = False, has_known: bool = False, has_valid: bool = False,
-                  shifted: bool = False, groups: int = 1, eps: float = 1e-6, accurate: bool = False,
+                  shifted: bool = False, groups: int = 1, eps: float = 1e-6, accurate: bool | None = None,
                   uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.mixed_sources` (`_mixed_sources_decomp`'s read or its reverse) of its operands in Rime's
     order, a reverse's table partial sums over `groups` persistent programs."""
@@ -776,7 +776,7 @@ def _row_map_decomp(*sides: jax.Array, program: str, outputs: str | None = None,
 
 
 def row_map(*sides: jax.Array, program: str, outputs: str | None = None, aliases: str | None = None,
-            accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+            accurate: bool | None = None, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.row_map` (`_row_map_decomp`'s outputs) of its element `program` over `sides`."""
     return _emit("rime.row_map", _row_map_decomp, *sides, program=program, outputs=outputs,
                  aliases=aliases, accurate=accurate, uses_pdl=uses_pdl)
@@ -883,7 +883,7 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
                    prologue: str | None = None, input_parts: int = 1, decoded_dtype: DTypeLike | None = None,
                    kept_dtype: DTypeLike | None = None, scale_group_blocks: int = 1,
                    slices: tuple[int, ...] = (),
-                   accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+                   accurate: bool | None = None, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.block_quantize` (`format='mxfp8'|'nvfp4'`, 2D/3D, single or dual orientation, a prologue
     program's output of its `sides` where given, decoded where `decoded_dtype`, single-pass residual NVFP4
     terms where `slices` is non-default)."""
@@ -1308,7 +1308,7 @@ def _row_chain_decomp(*operands: jax.Array, reduce: str, pre_ops: str = "", post
 
 def row_chain(x: jax.Array, *sides: jax.Array, reduce: str = "none", pre_ops: str = "",
               post_ops: str = "", weight: jax.Array | None = None, bias: jax.Array | None = None,
-              weight_offset: bool = False, eps: float = 1e-6, accurate: bool = False,
+              weight_offset: bool = False, eps: float = 1e-6, accurate: bool | None = None,
               uses_pdl: bool = False, out_dtype: jnp.dtype | None = None) -> CompositeOut:
     """Emit `rime.row_chain` composable single-launch row fusion."""
     ops: list[jax.Array] = [x, *sides]
@@ -1376,7 +1376,7 @@ def _reduction_decomp(*operands: jax.Array, kind: str, epilogue: str, has_weight
 def reduction(x: jax.Array, *, kind: str, weight: jax.Array | None = None,
               bias: jax.Array | None = None, residual: jax.Array | None = None,
               epilogue: str = "plain", eps: float | None = None, scale: float | None = None,
-              accurate: bool = False, uses_pdl: bool = False) -> CompositeOut:
+              accurate: bool | None = None, uses_pdl: bool = False) -> CompositeOut:
     """Emit `rime.reduction` (`kind='rmsnorm'|'layernorm'|'softmax'|'row_sum'|'row_max'`)."""
     ops = [a for a in (x, weight, bias, residual) if a is not None]
     is_norm = kind in ("rmsnorm", "layernorm")

@@ -12,9 +12,9 @@ import contextlib
 import dataclasses
 import logging
 import os
+import resource
 import select
 import signal
-import sys
 import threading
 import types
 from collections.abc import Callable, Iterator
@@ -193,12 +193,7 @@ def _raise_limits() -> None:
     """Raise the soft descriptor limit toward `_DESCRIPTORS`, as far as the
     hard limit the process was started with allows. The hard limit, which
     only a privileged process can raise, and a soft limit already higher are
-    left as they are. Windows has no RLIMIT_NOFILE to raise (`resource` is
-    POSIX's)."""
-    if sys.platform == "win32":
-        return
-    import resource
-
+    left as they are."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     wanted = _DESCRIPTORS if hard == resource.RLIM_INFINITY else min(_DESCRIPTORS, hard)
     if soft != resource.RLIM_INFINITY and soft < wanted:

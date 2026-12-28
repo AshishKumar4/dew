@@ -71,6 +71,14 @@ class Applying:
         return self.kind()(row)
 
 
+@dataclasses.dataclass(frozen=True)
+class Dispatch:
+    steps: dict
+
+    def __call__(self, row):
+        return max(self.steps, key=self.steps.__getitem__)(row)
+
+
 SHIFT = """import dataclasses
 
 
@@ -389,6 +397,7 @@ EDITED = {
         (SHIFT,), lambda user: Configured(user.shifting, needs=()), **BY, reads=BOTH),
     "a callable object": Edited((SHIFT,), lambda user: user.Shifting(), **BY, reads=BOTH),
     "an object a field holds": Edited((SHIFT,), lambda user: Calling(user.Shifting()), **BY, reads=BOTH),
+    "a mapping key": Edited((SHIFT,), lambda user: Dispatch({user.shifted: 1}), **BY, reads=BOTH),
     "a class a field holds": Edited((SHIFT,), lambda user: Applying(user.Shifting), **BY, reads=BOTH),
     # What a function declares it computes is its identity, whatever its code (row 5862).
     "a function that declares its identity": Edited(
@@ -698,6 +707,14 @@ HELD = {
 ONE_VALUE = {"a standard library callable", "an attrs step its field leads back to",
              "a dataclass step its field leads back to"}
 """Those holding one value, which has no other to refuse."""
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_array_moves_to_another_device_without_changing_the_rows_it_selects():
+    for make in (Keyed, shifted_by_key):
+        first, second = (make(jax.device_put(jax.random.key(8), device)) for device in jax.devices()[:2])
+        state = saved_after_one(lambda first=first: read_step(first))
+        assert resumed_changes(read_step(second), state) == ()
 
 
 @pytest.mark.parametrize("name", HELD)

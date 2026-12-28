@@ -12,7 +12,6 @@ import os
 import signal
 import socket
 import subprocess
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -272,11 +271,10 @@ def slurm_node_gpus() -> int | None:
     return int(stated) if stated else None
 
 
-STACKS_SIGNAL: signal.Signals | None = getattr(signal, "SIGUSR2", None)
+STACKS_SIGNAL = signal.SIGUSR2
 """The signal on which a rank `dew launch` started writes every thread's Python stack to its standard error
 (`dew._faults.answers_stacks`), as its launcher asks when the pool may be stuck
-(`dew._cli.launch.StackWatch`); None where the platform has none (Windows), where `import dew` reads this and
-no rank answers for its stacks."""
+(`dew._cli.launch.StackWatch`)."""
 
 ANSWERS = "dew: stacks on request, pid"
 """What a rank of `dew launch` says once it answers for its stacks (`dew._faults.answers_stacks`), its
@@ -293,14 +291,14 @@ which no line the rank writes reaches (row 19440)."""
 class HostShare:
     """This process's share of its host among its pool's processes there (its kernel's boot), as they stood
     when it joined (`share_host`): `cpus`, its share of the CPUs it is allowed, each over the processes on its
-    host allowed that CPU (None where it joined no pool, or its OS keeps no affinity: the CPUs it is allowed
-    over `processes`); `processes`, its pool's processes on its host, among which the host's memory is shared;
-    and `bound`, each cgroup level that bounds it (a CPU quota's or a memory limit's, by its `level_identity`)
-    and how many of those processes it bounds, among which its quota or its limit is shared. A host is sized
-    for this share (`dew.data.dataset.Host.current`): eight processes of a node each sized its loading workers
-    for the whole node, about 1,670 workers, and the node ran 1.7 TB out of memory (2026-12-02); processes
-    pinned to overlapping CPUs, or under one limited parent through cgroups of their own, each sized for the
-    whole of what they share (row 15385)."""
+    host allowed that CPU (None where it joined no pool: the CPUs it is allowed over `processes`);
+    `processes`, its pool's processes on its host, among which the host's memory is shared; and `bound`, each
+    cgroup level that bounds it (a CPU quota's or a memory limit's, by its `level_identity`) and how many of
+    those processes it bounds, among which its quota or its limit is shared. A host is sized for this share
+    (`dew.data.dataset.Host.current`): eight processes of a node each sized its loading workers for the whole
+    node, about 1,670 workers, and the node ran 1.7 TB out of memory (2026-12-02); processes pinned to
+    overlapping CPUs, or under one limited parent through cgroups of their own, each sized for the whole of
+    what they share (row 15385)."""
 
     cpus: float | None = None
     processes: int = 1
@@ -314,11 +312,11 @@ one (`share_host`)."""
 
 def sharing_key(root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP) -> dict:
     """What bounds a process's CPUs and its memory, as its pool's processes compare it (`shared_by`): its host
-    (its kernel's boot id, else its host name), the CPUs it is allowed (None where its OS keeps no
-    affinity), and each cgroup level of its own and its ancestors' with a CPU quota or a memory limit."""
+    (its kernel's boot id, else its host name), the CPUs it is allowed, and each cgroup level of its own and
+    its ancestors' with a CPU quota or a memory limit."""
     boot = Path("/proc/sys/kernel/random/boot_id")
     host = boot.read_text().strip() if boot.is_file() else socket.gethostname()
-    allowed = sorted(os.sched_getaffinity(0)) if sys.platform.startswith("linux") else None
+    allowed = sorted(os.sched_getaffinity(0))
     group = cgroups.own(root, membership)
     quotas = [level_identity(level) for level in cgroups.levels(group, root)
               if cgroups.cpus(level) is not None]
@@ -368,10 +366,7 @@ def shared_by(mine: Mapping, every: Sequence[Mapping]) -> HostShare:
     among them (`every`): each CPU it is allowed over the processes on its host allowed it, and each cgroup
     level bounding it over the processes on its host it bounds."""
     peers = [key for key in every if key["host"] == mine["host"]]
-    allowed = mine["allowed"]
-    cpus = None if allowed is None else sum(
-        1 / sum(1 for key in peers if key["allowed"] is not None and cpu in key["allowed"])
-        for cpu in allowed)
+    cpus = sum(1 / sum(1 for key in peers if cpu in key["allowed"]) for cpu in mine["allowed"])
     return HostShare(cpus, len(peers),
                      {level: sum(1 for key in peers if level in key["levels"]) for level in mine["levels"]})
 

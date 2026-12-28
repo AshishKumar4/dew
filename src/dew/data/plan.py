@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import dataclasses
 import functools
 import hashlib
@@ -11,9 +9,11 @@ import importlib.metadata
 import inspect
 import json
 import logging
+import operator
 import platform
 import re
 import types
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
@@ -21,24 +21,13 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 import jax
 import numpy as np
 
-from dew import _checkout, _keys, _sources
-from dew._canonical import Graph, canonical, parts
+from dew import _checkout, _sources
+from dew._canonical import Graph, canonical
 from dew._hashing import array_header
 from dew._position import PER_SHARE, STAGES, PlanChanged, unplaced
-from dew._records import (
-    ADDED,
-    JSON,
-    MOVED_PATHS,
-    earlier_described_fields,
-    earlier_spelled,
-    json_value,
-    listed,
-    record,
-    scoped,
-)
+from dew._records import ADDED, JSON, MOVED_PATHS, earlier_described_fields, json_value, listed, record
 from dew._stated import Unestablished, stated
 from dew.data.compilation import checkout_now
-from dew.data.sources.codec import content_fingerprint
 
 _log = logging.getLogger(__name__)
 
@@ -98,7 +87,7 @@ def _former_member(member: Mapping[str, object], digest: str,
         if all((name, config) == pair[:2] for (_, name, config), pair in zip(places, old, strict=True)):
             for (i, _, _), (_, _, written) in zip(places, old, strict=True):
                 steps[i]["config"] = written
-            if described_fingerprint({**member, "steps": steps}) == digest:
+            if fingerprint({**member, "steps": steps}) == digest:
                 return True
     return False
 
@@ -215,50 +204,6 @@ def fingerprint(value: JSON | Mapping[str, object] | np.ndarray) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()
 
 
-def described_fingerprint(value: JSON | Mapping[str, object]) -> str:
-    """`fingerprint` of `value`, a mix member's record, each moved class its typed parts name by the path an
-    earlier Dew wrote (`dew._records.earlier_spelled`), so a digest a position saved before it moved is this
-    one (a member's record holds no tokenizer part, its steps' dependencies spelled either way); its stores'
-    own facts as they are (`dew._records.STORE_FACTS`)."""
-    return fingerprint(earlier_spelled(json_value(value, "data plan"), tokenizers=False))
-
-
-_TOKENIZERS_EARLIER: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "dew.data.plan._TOKENIZERS_EARLIER", default=False)
-"""Whether a plan's digests of its parts (`Plan.parts`) spell each moved tokenizer class as an earlier Dew
-wrote it (`tokenizers_as_earlier`); as it is otherwise."""
-
-
-def tokenizers_as_earlier() -> contextlib.AbstractContextManager[None]:
-    """A plan's digests within spelling its moved tokenizers' classes by the paths they had before they
-    moved: the form a position saved before then holds, where one saved since holds them as they are, the
-    form Dew writes. A finished phase's identity a position saved (`StepPhases`), its manifest's tokenizers'
-    digest among its parts, is the plan's in either form (`published`; row 17465: a tokenizer's digest read
-    in the first form alone refused a position saved in the second)."""
-    return scoped(_TOKENIZERS_EARLIER, value=True)
-
-
-def tokenizers_in_force() -> bool:
-    """Whether the published form in force spells moved tokenizers as before they moved
-    (`tokenizers_as_earlier`)."""
-    return _TOKENIZERS_EARLIER.get()
-
-
-PUBLISHED_FORMS: tuple[Callable[[], contextlib.AbstractContextManager[None]], ...] = (
-    contextlib.nullcontext, tokenizers_as_earlier)
-"""Each form a saved plan's digests were published in, the one Dew writes first (`tokenizers_as_earlier`)."""
-
-
-def published[T](computed: Callable[[], T]) -> Iterator[T]:
-    """`computed()`, a plan's digests or what holds them, in each form they were published in
-    (`PUBLISHED_FORMS`), the one Dew writes first, each computed as it is asked: what a saved digest is
-    compared with, an earlier form computed only where none before it matched."""
-    for form in PUBLISHED_FORMS:
-        with form():
-            value = computed()
-        yield value
-
-
 def identified(value: dict[str, JSON] | list[JSON] | str | int | float | bool | None) -> bool:
     """Whether a source snapshot states the content of every store in it: a store that holds no
     version of its own (a Grain dataset, an iterator, a torch dataset) states it by the name it was
@@ -286,7 +231,7 @@ def reader_name(reader: Callable[..., Batch], declared: str | None) -> str | Non
     """What the reader a batch encoder runs computes, as the encoder's identity states it: `declared`
     where the encoder is given it, else a module function's qualified name (`callable_name`), or a
     configured object's method's, whose object's dependencies the encoder's identity records
-    (`_dependencies`). Any other reader, a partial, a lambda, a function defined in another, another
+    (`_Described`). Any other reader, a partial, a lambda, a function defined in another, another
     object's method or callable, computes what its binding says, which no name holds: None, an encoder
     of it a step of no stable identity (`StepIdentity.of`), which trains as any step does and which an
     exact resume or a cache refuses until the encoder is given what it computes (`declared`)."""
@@ -315,7 +260,7 @@ class StepIdentity:
     code: tuple[int, ...] = ()
     held: tuple[str, ...] = ()
     """The digests of the code of each external callable object it runs that declares no identity, its own
-    and its fields' (`_held_code`, `_code_digest`), which `Manifest.code` compares beside `code`'s; no
+    and its fields' (`_Described.hold`, `_code_digest`), which `Manifest.code` compares beside `code`'s; no
     record holds it."""
 
     @classmethod
@@ -331,35 +276,26 @@ class StepIdentity:
         # `reader_name`) computes what no record holds.
         owner = step if not identity and isinstance(step, _DeclaredIdentity) else None
         declared = identity or (owner.identity if owner is not None else None)
-        config = declared or (repr(step) if frozen else name)
-        # A function made inside another is its code and reads (`dew._stated.stated`); a class made inside one
-        # stays refused there.
-        unstable = any(marker in name or marker in config for marker in ("<lambda>", " at 0x"))
-        # Every external step that declares no identity is held by its code: the files of the external
-        # code it runs, its own class's or function's and every function its fields hold (`_held_code`); a
-        # part that runs code no file holds (a partial, a callable that is no dataclass, a lambda) leaves it
-        # inexact, which an exact resume refuses (data.md §10).
-        held, holdable = ([], True) if declared else _held_code(step, set())
-        # Each held class or function, a function step itself among them, by the code its methods or body
-        # reach (`_code_digest`), where that reaches what no statement holds (`Unestablished`) leaving the
-        # step inexact.
-        reached = [_code_digest(holder) for holder in dict.fromkeys(held)]
+        walk = _Described()
+        if frozen:
+            config = json.dumps(canonical(walk.of(step), walk.graph), sort_keys=True)
+        else:
+            config = declared or name
+            if function and not declared:
+                walk.hold(step)
+            if isinstance(step, _Dependencies):
+                walk.dependencies[id(step)] = step.dependencies()
+        dependencies = walk.dependencies.get(id(step), {})
+        # A declared identity takes responsibility for the code. Otherwise each reached
+        # definition and the values it reads must be statable before an exact resume.
+        reached = [] if declared else [_code_digest(holder) for holder in walk.held]
         digests = [digest for digest in reached if isinstance(digest, str)]
-        holdable = holdable and len(digests) == len(reached)
-        exact = bool(declared) or (not (identity is None and owner is not None) and not unstable and holdable
-                                   and (frozen or function))
+        exact = bool(declared) or (owner is None and (frozen or function) and walk.exact
+                                   and len(digests) == len(reached))
         external = not module.startswith("dew.")
         path = (_sources.source_file(kind) if external and module != "builtins"
                 and not inspect.isbuiltin(step) else None)
         modules = (hashlib.sha256(path.read_bytes()).hexdigest(),) if path is not None else ()
-        dependencies = (step.dependencies() if isinstance(step, _Dependencies) else
-                        _dependencies(step) if frozen else {})
-        if frozen:
-            # A generated instance (a dataclass's, an attrs class's) by its fields, never its repr, which
-            # elides a long array's middle.
-            config = json.dumps(structured(step), sort_keys=True)
-        else:
-            config = re.sub(r" at 0x[0-9a-fA-F]+", "", config)
         code = (0,) if function and declared is None and modules else ()
         named = cls(name, config, exact, modules, declared, dependencies, code,
                     tuple(digests))
@@ -376,7 +312,8 @@ class StepIdentity:
         """This step's identity as the `Configured` stage `factory` resolved it, under `config`: the
         factory's modules after its own, and their places of code (`code`) with them."""
         return dataclasses.replace(
-            self, config=config, modules=(*self.modules, *factory.modules),
+            self, config=config, exact=self.exact and factory.exact,
+            modules=(*self.modules, *factory.modules),
             code=(*self.code, *(len(self.modules) + place for place in factory.code)),
             held=(*self.held, *factory.held))
 
@@ -393,83 +330,18 @@ class StepIdentity:
 
 
 def _code_digest(holder: Callable | type) -> str | Unestablished:
-    """The digest of the code `holder`, a function or a class of the user's (`_held`), runs, as the one
+    """The digest of the code `holder`, a function or class of the user's, runs, as the one
     statement of a user's code states it (`dew._stated.stated`, which a traced program's identity reads
     too): its body, or its methods and its bases' (an inherited `__call__` among them), with what they read,
     so a helper they call that changes changes it, and an edit to its module that nothing reached touches
     leaves it as it was (row 5862); where that reaches a value no statement holds, the refusal
     (`Unestablished`)."""
     try:
-        reached = stated(holder, f"the data step code {holder.__module__}.{holder.__qualname__}")
+        reached = stated(holder, f"the data step code {holder.__module__}.{holder.__qualname__}",
+                         placed=False)
     except Unestablished as refusal:
         return refusal
     return hashlib.sha256(json.dumps(reached, sort_keys=True).encode()).hexdigest()
-
-
-def _held(holder: Callable | type) -> tuple[list[Callable | type], bool]:
-    """`holder`, a function or a class a step runs, as `_held_code` holds it: by its own code where it is the
-    user's (`dew._sources.own_source`), by nothing where Dew's, the standard library's or an installed
-    distribution's (the environment versions it), and refused where it is the user's with no file to hold
-    (a notebook's, a REPL's)."""
-    module = holder.__module__
-    if module.startswith("dew.") or module == "builtins":
-        return [], True
-    if module != "__main__" and not _sources.own_source(module):
-        return [], True
-    return ([holder], True) if _sources.source_file(holder) is not None else ([], False)
-
-
-def _held_code(value, seen: set[int]) -> tuple[list[Callable | type], bool]:
-    """The user's code `value`, a step or a part of one, runs where it declares no identity, each function or
-    class whose code it is (`_held`, `_code_digest`), and whether every part of it that runs code is held
-    so: a function, a class a field holds (which the step calls), a dataclass by its own class and its
-    fields, a bound method by its function and its object, a `functools.partial` by its function and
-    arguments, a wrapped function by what it wraps, a container by its entries. A lambda, and an object of
-    the user's own class that is no dataclass, callable or not, whose state no description holds, are not
-    (`StepIdentity`'s rule: every external step is held by its code, declares an identity or is refused)."""
-    if id(value) in seen or inspect.isbuiltin(value):
-        return [], True
-    seen.add(id(value))
-    if isinstance(value, _DeclaredIdentity) and value.identity:
-        return [], True
-    if isinstance(value, type):
-        return _held(value)
-    if inspect.isfunction(value):
-        if "<lambda>" in value.__qualname__:
-            return [], False
-        # A function made inside another is what its code closes over, whosever module made it: held by its
-        # statement, its cells among it (`_code_digest`, `dew._stated.stated`), where a library's or Dew's,
-        # held by nothing as its environment versions it, would state no closure.
-        return ([value], True) if "<locals>" in value.__qualname__ else _held(value)
-    if inspect.ismethod(value):
-        function, held = _held_code(value.__func__, seen)
-        owner, also = _held_code(value.__self__, seen)
-        return [*function, *owner], held and also
-    if _sources.generated_instance(value):
-        # A dataclass's or an attrs class's instance (`dew._sources.generated`), its fields' code with its
-        # class's.
-        files, holdable = _held(type(value))
-        for name in _sources.field_names(type(value)):
-            more, held = _held_code(getattr(value, name, None), seen)
-            files, holdable = [*files, *more], holdable and held
-        return files, holdable
-    if isinstance(value, _Dependencies | Enum):
-        # A configured object a step calls (a tokenizer) is what its dependencies state, an enum member
-        # by its name (`structured`).
-        return [], True
-    if isinstance(value, functools.partial):
-        found = [_held_code(part, seen) for part in (value.func, value.args, value.keywords)]
-        return [place for files, _ in found for place in files], all(held for _, held in found)
-    if isinstance(value, list | tuple | Mapping):
-        entries = value.values() if isinstance(value, Mapping) else value
-        found = [_held_code(entry, seen) for entry in entries]
-        return [place for files, _ in found for place in files], all(held for _, held in found)
-    if isinstance(value, _sources.Wrapping):
-        # A wrapped function (`jax.jit`'s, `functools.wraps`') runs the code it wraps.
-        return _held_code(value.__wrapped__, seen)
-    files, holdable = _held(type(value))
-    # An object of the user's own class that is no dataclass: its rows follow state no description holds.
-    return [], not files and holdable
 
 
 @runtime_checkable
@@ -482,24 +354,6 @@ class _Dependencies(Protocol):
     def dependencies(self) -> Mapping[str, object]: ...
 
 
-def _dependencies(step) -> Mapping[str, object]:
-    """What the configured objects a generated step's fields hold compute from (`dependencies`), by field."""
-    dependencies: dict[str, Mapping[str, object]] = {}
-    for name in _sources.field_names(type(step)):
-        value = getattr(step, name, None)
-        # A step that calls a configured object's method (`InputSpec.tokenize`) computes what that
-        # object's configuration says.
-        if inspect.ismethod(value):
-            value = value.__self__
-        if isinstance(value, _Dependencies):
-            dependencies[name] = value.dependencies()
-        elif _sources.generated_instance(value):
-            nested = _dependencies(value)
-            if nested:
-                dependencies[name] = nested
-    return dependencies
-
-
 RAMP_STEPS = "ramp_steps"
 """The derived fact a training read whose balance deals by no rule states the steps its batch ramp takes by,
 each its batch from a record (`dew.data.compile._training_plan`; row 17581); a read of no ramp states none. A
@@ -508,7 +362,7 @@ stated it, whose ramp nothing it holds states, alike: its steps unproven, a rela
 again and an exact one is refused (`Plan.check`; row 17581's review: an 8-to-32 ramp's position at record 8
 resumed under 8, 16, 24 and 32)."""
 
-IDENTITY = "structured"
+IDENTITY = "typed-fields"
 """The `identity` rule a plan records (`StepIdentity`, `structured`): each step's configuration described by
 its structure; a behaviour change of it is a new value (docs/design/data.md, the rules)."""
 
@@ -544,102 +398,134 @@ def _added(field: _sources.GeneratedField) -> bool:
 
 
 def by_content(value) -> bool:
-    """Whether `structured`'s description of `value` is its alone, so an equal description shows a later
-    run reads the same value (row 5754): every part described by content and no two values of one
-    description, not a part described by its text, a function that declares no identity a cache keys
-    (`StepIdentity.keyable`), a list (described as a tuple is), a mapping keyed by other than text, or a
-    NumPy scalar (described as its Python value is)."""
+    """Whether a cache can distinguish this configuration, including its callable bindings."""
     walk = _Described()
-    return walk.by_content(walk.of(value))
+    walk.of(value)
+    return walk.exact and walk.keyable
 
 
 class _Described:
-    """One description's graph (`structured`, `by_content`): each value a node once
-    (`dew._canonical.Graph`), however many parts reach it, and whether each node is described by its own
-    content (its parts aside, which are nodes of their own)."""
+    """One graph of deciding fields for configuration, code and dependencies. A back edge
+    names its node without visiting the fields or resolving the dependencies again."""
 
     def __init__(self) -> None:
         self.graph = Graph()
-        self.own: list[bool] = []
+        self.held: dict[Callable | type, None] = {}
+        self.dependencies: dict[int, Mapping[str, object]] = {}
+        self.exact = self.keyable = True
+
+    def hold(self, holder: Callable | type) -> None:
+        """Code reached outside the versioned environment, including a local function's closure."""
+        if inspect.isfunction(holder):
+            if "<lambda>" in holder.__qualname__:
+                self.exact = False
+                return
+            if "<locals>" in holder.__qualname__:
+                self.held[holder] = None
+                return
+        module = holder.__module__
+        if not module.startswith("dew.") and module != "builtins" and (
+                module == "__main__" or _sources.own_source(module)):
+            if _sources.source_file(holder) is None:
+                self.exact = False
+            else:
+                self.held[holder] = None
 
     def of(self, value) -> JSON:
-        """`value`'s description: a scalar's itself, any other value's its node."""
-        if value is None or type(value) in (bool, int, str, float):
-            return _described(self, value)[0]
+        if value is None or type(value) in (bool, int, str):
+            return value
+        if type(value) is float:
+            return value if np.isfinite(value) else {"float": value.hex()}
+        return self.graph.node(id(value), lambda: self._node(value))
 
-        def made() -> JSON:
-            number = len(self.own)
-            self.own.append(True)
-            described, self.own[number] = _described(self, value)
+    def _node(self, value) -> JSON:
+        nested = {}
+
+        def part(name: str, child) -> JSON:
+            described = self.of(child)
+            if dependencies := self.dependencies.get(id(child)):
+                nested[name] = dependencies
             return described
 
-        return self.graph.node(id(value), made)
+        described = self._describe(value, part)
+        if nested:
+            self.dependencies.setdefault(id(value), nested)
+        return described
 
-    def by_content(self, root: JSON) -> bool:
-        """Whether `root`'s description is its alone: every node it reaches described by its own content."""
-        reached, pending = set(), list(parts([root]))
-        while pending:
-            if (node := pending.pop()) in reached:
-                continue
-            reached.add(node)
-            pending.extend(parts(self.graph.templates[node]))
-        return all(self.own[node] for node in reached)
-
-
-def _described(walk: _Described, value) -> tuple[JSON, bool]:
-    """`structured`'s description of `value`, each part it holds described by `walk`, and whether it is
-    described by its own content (`by_content`, its parts aside)."""
-    generated = _sources.generated_instance(value)
-    if generated:
+    def _describe(self, value, part) -> JSON:
         kind = type(value)
-        described: dict[str, JSON] = {"class": f"{kind.__module__}.{kind.__qualname__}"}
-        for field in _stated_fields(value):
-            described[field] = walk.of(getattr(value, field, None))
-        return described, True
-    if isinstance(value, _Dependencies):
-        return json_value(value.dependencies(), type(value).__qualname__), True
-    match value:
-        case None | bool() | int() | str():
-            return value, True
-        case float():
-            return (value if np.isfinite(value) else {"float": value.hex()}), True
-        case Enum():
-            return {"enum": f"{type(value).__module__}.{type(value).__qualname__}", "name": value.name}, True
-        case list() | tuple():
-            return [walk.of(entry) for entry in value], isinstance(value, tuple)
-        case Mapping():
-            # In its order, which a reader of it may take (a chat template's labels, rendered in turn).
-            return ({"mapping": [[name if isinstance(name, str) else repr(name), walk.of(entry)]
-                                 for name, entry in value.items()]},
-                    all(isinstance(name, str) for name in value))
-        case jax.Array() if jax.numpy.issubdtype(value.dtype, jax.dtypes.prng_key):
-            # A typed PRNG key (a transform's seed field), which NumPy cannot read: its key data's bits and
-            # its key type, its implementation stated by its parts (`dew._stated`), as a trace closing over
-            # it states it (`_keys.held_bits`).
-            dtype, bits = _keys.held_bits(value)
-            return {
-                "array": content_fingerprint(bits).hex(),
-                "key": stated(dtype, "a step's key type"),
-            }, True
-        case np.ndarray() | jax.Array():
-            return {"array": content_fingerprint(np.asarray(value)).hex()}, True
-        case np.generic():
-            return walk.of(value.item()), False
-        case np.dtype():
-            return {"dtype": str(value)}, True
-    if isinstance(value, type):
-        named = f"{value.__module__}.{value.__qualname__}"
-        return _dtype_class(named) or {"class": named}, True
-    if inspect.ismethod(value):
-        # A bound method computes what its object's configuration says.
-        return {"method": callable_name(value), "of": walk.of(value.__self__)}, True
-    if inspect.isfunction(value):
-        identity = StepIdentity.of(value)
-        return {"function": identity.semantic()}, identity.keyable(
-            function=True, external=not value.__module__.startswith("dew."))
-    if inspect.isbuiltin(value):
-        return {"function": f"{value.__module__}.{value.__qualname__}"}, True
-    return {"text": re.sub(r" at 0x[0-9a-fA-F]+", "", repr(value))}, False
+        if isinstance(value, type):
+            self.hold(value)
+            named = f"{value.__module__}.{value.__qualname__}"
+            return _dtype_class(named) or {"class": named}
+        if isinstance(value, _Dependencies):
+            self.dependencies[id(value)] = value.dependencies()
+        if _sources.generated_instance(value):
+            described: dict[str, JSON] = {"class": f"{kind.__module__}.{kind.__qualname__}"}
+            if isinstance(value, _DeclaredIdentity) and value.identity:
+                # A batch function can declare its code even when its containing
+                # stage has no declaration. Its deciding fields still bind the rows.
+                described["identity"] = value.identity
+            else:
+                self.hold(kind)
+            for name in _stated_fields(value):
+                described[name] = part(name, getattr(value, name, None))
+            return described
+        if isinstance(value, _Dependencies):
+            return json_value(self.dependencies[id(value)], kind.__qualname__)
+        if isinstance(value, Enum):
+            self.hold(kind)
+            return {"enum": f"{kind.__module__}.{kind.__qualname__}", "name": value.name}
+        if isinstance(value, list | tuple | Mapping):
+            # A named tuple exposes fields and a defaultdict can supply absent labels.
+            # Include the concrete container and both halves of each ordered entry.
+            container: dict[str, JSON] = {}
+            if kind not in (dict, list, tuple):
+                container["type"] = part("type", kind)
+            if isinstance(value, Mapping):
+                container["mapping"] = [[part(f"key{i}", key), part(str(i), child)]
+                                        for i, (key, child) in enumerate(value.items())]
+            else:
+                sequence = "list" if isinstance(value, list) else "tuple"
+                container[sequence] = [part(str(i), child) for i, child in enumerate(value)]
+            if isinstance(value, defaultdict):
+                container["factory"] = part("factory", value.default_factory)
+            return container
+        if isinstance(value, np.dtype):
+            return {"dtype": str(value)}
+        if inspect.ismethod(value) or inspect.isbuiltin(value) or inspect.ismethodwrapper(value):
+            if inspect.ismethod(value):
+                self.hold(value.__func__)
+                name = callable_name(value)
+            elif value.__self__ is None or isinstance(value.__self__, types.ModuleType):
+                return {"function": f"{value.__module__}.{value.__qualname__}"}
+            else:
+                name = value.__qualname__
+            owner = self.of(value.__self__)
+            if dependencies := self.dependencies.get(id(value.__self__)):
+                self.dependencies[id(value)] = dependencies
+            return {"method": name, "of": owner}
+        if inspect.isfunction(value):
+            identity = StepIdentity.of(value)
+            self.exact &= identity.exact
+            self.keyable &= identity.declared is not None
+            if identity.declared is None:
+                self.hold(value)
+            return {"function": identity.semantic()}
+        if isinstance(value, functools.partial):
+            return {"partial": part("partial", value.func), "args": part("args", value.args),
+                    "kwargs": part("kwargs", value.keywords)}
+        if isinstance(value, operator.itemgetter | operator.attrgetter | operator.methodcaller):
+            return {"operator": part("arguments", value.__reduce__())}
+        if isinstance(value, _DeclaredIdentity) and value.identity:
+            return {"identity": value.identity}
+        # Scalars, arrays and wrapped functions have the same semantic form here
+        # as in a closure. A value with no such form cannot certify exact resume.
+        try:
+            return {"stated": stated(value, "a data step field", placed=False)}
+        except Unestablished:
+            self.exact = False
+            return {"text": re.sub(r" at 0x[0-9a-fA-F]+", "", repr(value))}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1017,7 +903,7 @@ def _differing_steps(saved: Sequence[Mapping[str, JSON]], current: Sequence[Mapp
                      if before != after)
 
 
-PLAN_VERSION = 19
+PLAN_VERSION = 20
 """The plan version this Dew records and reads: each step's configuration described once, by its structure
 (`structured`), in its manifest, each stage of its order held by the place of the step that describes it
 (`referenced`), a store's order of lengths (`Source.lengths`) among its derived facts only where a step of
@@ -1177,11 +1063,8 @@ class Plan:
         topology = {name: value for name, value in self.topology.items() if name != "share"}
         recorded: dict[str, JSON] = {"rules": dict(self.rules), "lowering": self.lowering,
                                      **self._facts(topology)}
-        # Each manifest part read under its key as an earlier Dew spelled its moved classes, then digested.
-        tokenizers = _TOKENIZERS_EARLIER.get()
         return {**{name: _digests(value) for name, value in recorded.items()},
-                **{f"manifest {name}": _digests(earlier_spelled(value, name, self.manifest.made,
-                                                                tokenizers=tokenizers))
+                **{f"manifest {name}": _digests(value)
                    for name, value in self.manifest.semantic().items()}}
 
     def check(

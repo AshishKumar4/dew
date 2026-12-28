@@ -25,7 +25,7 @@ import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cache, newton_schulz
-from dew._devices import deviceless
+from dew._devices import cuda_lowering, deviceless
 from dew._records import scoped
 from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
@@ -1044,7 +1044,8 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
                                  ) -> tuple[list[tuple[str, jax.stages.Lowered]],
                                             jax.stages.CompilerOptions | None]:
     """The step (and optional split `prepare` companion; row 18949) `compile` builds first, traced as on a
-    GPU of the CUDA `generation` and lowered for one (`dew.training._lowering`) on this process's devices.
+    GPU of the CUDA `generation` and lowered for one (`dew.training._lowering`) on this process's devices, on
+    the CUDA platform the run's own step would compile on (`cuda_lowering`: Rime's PJRT plugin's or XLA's).
     It traces on an abstract mesh of that GPU's devices, from which JAX's Pallas lowering reads the GPU, at
     the base rung its trainer put the objective at (`StepCompiler.at_base_rung`), its narrow copies where
     that rung keeps them (`narrow`), and the plan's first split: a run that does not fit splits its batch
@@ -1061,7 +1062,7 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
         split = splits(stepping.shape.cut, batch, mesh, settings.microbatches, stepping.shape.split)[0]
         placement, replicated = batch_shardings(mesh, batch), NamedSharding(mesh, P())
         candidate = candidate_for(stepping, state, batch, schedule, placement, replicated, split, narrow,
-                                  mesh=mesh, platforms=('cuda',))
+                                  mesh=mesh, platforms=(cuda_lowering(),))
         # The plan's sizing of its largest layer over the variables as the target's mesh places them, using
         # the candidate's canonical per-leaf narrow copy dtypes (`candidate.copies`, row 18762).
         variables = candidate.prepared.variables

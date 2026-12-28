@@ -17,7 +17,9 @@ import dataclasses
 import importlib.metadata
 import logging
 import os
+import threading
 from collections.abc import Callable, Mapping, Sequence
+from concurrent import futures
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
@@ -36,7 +38,7 @@ from dew.communicators import held as sized_pool, loaded_program
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import compiler_options
 from dew.nn.sharding import trace_context
-from dew.telemetry.instrumentation import StepFlops, step_flops
+from dew.telemetry.instrumentation import StepFlops, counting
 from dew.training.ahead import computation_flags
 from dew.training.phase_passes import numerics_record
 
@@ -240,6 +242,10 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
             return None, {}, None
         key, record_hex = built
         path = directory / f"{record_hex}.json"
+        with _WRITING_HELD:
+            writing = _WRITING.get(path)
+        if writing is not None:
+            futures.wait([writing])
         found = _cache.read_kept(path) if consult else None
         if found is None:
             return path, key, None
@@ -256,27 +262,74 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
     return path, key, rung if all(each == held[0] for each in held) else None
 
 
-def plan_flops(recorded: JSON, executable: jax.stages.Compiled) -> tuple[StepFlops | None, JSON]:
-    """A microbatch's FLOPs in the plan `executable` runs, and what a record
-    keeps of them: those the `recorded` plan's record holds where they were
-    counted for this very executable (its fingerprint, which a
-    persistent-cache hit keeps), else counted from it (`step_flops`), which
-    reads its optimized module. A key read before the step traces cannot tell
-    apart two steps that differ in an objective's arguments alone; the
-    executable can."""
-    # An executable compiled for absent devices is not loaded and has no runtime fingerprint.
-    program = loaded_program(executable)
-    named = program.fingerprint.hex() if program is not None and program.fingerprint is not None else None
+def plan_flops(recorded: JSON, executable: jax.stages.Compiled, named: str | None
+               ) -> futures.Future[StepFlops | None]:
+    """A microbatch's FLOPs in the plan `executable` runs: those the `recorded`
+    plan's record holds where they were counted for this very executable (its
+    fingerprint, `named`, which a persistent-cache hit keeps), else its count begun
+    beside the run (`counting`), which reads its optimized module. A key read
+    before the step traces cannot tell apart two steps that differ in an
+    objective's arguments alone; the executable can."""
     counted = record(recorded, 'recorded plan').get('flops') if recorded is not None else None
     if (named is not None and isinstance(counted, list)
             and len(counted) == 1 + len(dataclasses.fields(StepFlops)) and counted[0] == named):
-        flops = StepFlops(*counted[1:])
-    else:
-        flops = step_flops(executable)
-    return flops, None if flops is None else [named, *dataclasses.astuple(flops)]
+        held: futures.Future[StepFlops | None] = futures.Future()
+        held.set_result(StepFlops(*counted[1:]))
+        return held
+    return counting(executable)
+
+
+def fingerprint(executable: jax.stages.Compiled) -> str | None:
+    """`executable`'s runtime fingerprint; none for one compiled for absent devices, which is not loaded."""
+    program = loaded_program(executable)
+    return program.fingerprint.hex() if program is not None and program.fingerprint is not None else None
 
 
 def keep_rung(path: Path, key: Mapping[str, JSON], rung: JSON) -> None:
     """Record `rung` for `key` at `path`, whole or not at all; a directory that cannot be written keeps
     none, the miss logged (`dew._cache.keep`), and a later run decides its rung again."""
     _cache.keep(path, {'key': dict(key), 'rung': rung}, "a step's rung")
+
+
+def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapping[str, JSON],
+                 named: str | None, flops: futures.Future[StepFlops | None]) -> futures.Future[None]:
+    """`keep_rung` of `rung` with the FLOPs its executable counts (`plan_flops`), by the executable's
+    fingerprint (`named`), where it differs from the `recorded` one, once their count is done: what a
+    run's first steps do not wait for. A read of `path` in this process (`recorded_rung`) waits for it;
+    its failure, the count's among it, is the future's. The write the count runs once done holds no
+    executable: a count is held by its executable's weak key (`instrumentation.counting`), and one its
+    callback held would never go."""
+    written: futures.Future[None] = futures.Future()
+    # Running as its readers take it, so none cancels the write the others wait for.
+    written.set_running_or_notify_cancel()
+    with _WRITING_HELD:
+        before, _WRITING[path] = _WRITING.get(path), written
+
+    def write(counted: futures.Future[StepFlops | None]) -> None:
+        try:
+            flops = counted.result()
+            chosen = {**rung, 'flops': None if flops is None else [named, *dataclasses.astuple(flops)]}
+            # After another write of `path`, the record `recorded` read is that write's, not this plan's.
+            if before is not None or recorded != chosen:
+                keep_rung(path, key, chosen)
+        except BaseException as failed:
+            written.set_exception(failed)
+        else:
+            written.set_result(None)
+        with _WRITING_HELD:
+            if _WRITING.get(path) is written:
+                del _WRITING[path]
+
+    if before is None:
+        flops.add_done_callback(write)
+    else:
+        # Once the write registered before it is done, so the plan kept last is the record.
+        before.add_done_callback(lambda _: flops.add_done_callback(write))
+    return written
+
+
+_WRITING: dict[Path, futures.Future[None]] = {}
+"""The rung records this process writes as their step's count is done (`kept_counted`), by their paths,
+the last registered of each until it is written, each written after the one registered before it: a read of
+one (`recorded_rung`) waits for it, so a later plan in the process reads what an earlier one kept."""
+_WRITING_HELD = threading.Lock()

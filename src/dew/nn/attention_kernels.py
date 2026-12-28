@@ -587,8 +587,7 @@ def _decode_refusal(case: AttentionCase) -> str | None:
     return attention_rime.decode_declined(
         sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks,
-        query_sinks=case.query_sinks, accurate=case.form == "accurate", spans=case.starts, in_key=case.in_key,
-        precision=case.products)
+        query_sinks=case.query_sinks, spans=case.starts, in_key=case.in_key, precision=case.products)
 
 
 

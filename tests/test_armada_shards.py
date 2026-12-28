@@ -899,9 +899,9 @@ def test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup(ci):
 def test_a_map_tasks_record_says_its_first_draw_the_compiles_within_it_and_each_arms_seconds(monkeypatch,
                                                                                             tmp_path):
     """A check-1 site run as a map task writes its first draw's seconds and the compiles JAX reported in it,
-    so `costs.timed` charges a unit less than draws over units, and each arm's seconds over its draws and its
-    first; at a site of followed roundings Dew's run is charged to Dew's arm and each decision set's truth to
-    the truth, each arm's seconds holding at least what its runs waited."""
+    so `costs.timed` charges its units none of what the first took past a later one, and each arm's seconds
+    over its draws and its first; at a site of followed roundings Dew's run is charged to Dew's arm and each
+    decision set's truth to the truth, each arm's seconds holding at least what its runs waited."""
     import time
 
     import jax
@@ -933,7 +933,9 @@ def test_a_map_tasks_record_says_its_first_draw_the_compiles_within_it_and_each_
     costs = load("costs", "tools/armada")
     found = costs.timed("task", [costs.Drawn(**{word: record[word] for word in costs.Drawn.__annotations__
                                                 if word in record})], units=8)
-    assert found["task.unit"] < record["draws"] / 8
+    # Nothing where a later draw paused past the first (2026-12-28: 0.46 s, of draws of 1.4 ms).
+    once = max(record["first"] - (record["draws"] - record["first"]) / 7, 0.0)
+    assert found["task.unit"] == (record["draws"] - once) / 8
 
     waits = {"dew": 0.01, "reference": 0.01, "truth": 0.05}
 

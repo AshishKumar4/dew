@@ -108,21 +108,11 @@ int32 status around an interpreted kernel (three test_linear_attention.py decode
 
 def tpu_mesh(**axes: int) -> jax.sharding.Mesh:
     """A mesh of `axes` over the first of this process's devices, its axes left to the partitioner as
-    a run's are (`MeshSpec`), for `tpu_lowering`."""
+    a run's are (`MeshSpec`)."""
     from jax.sharding import AxisType
 
     return jax.make_mesh(tuple(axes.values()), tuple(axes), axis_types=(AxisType.Auto,) * len(axes),
                          devices=jax.devices()[:math.prod(axes.values())])
-
-
-def tpu_lowering(fn, args, mesh: jax.sharding.Mesh) -> str:
-    """`fn` over `args`, ShapeDtypeStructs placed on `mesh`, lowered for a TPU v6e through `jax.export`
-    on any host, as the module's text: jax refuses there to lower a Mosaic kernel the partitioner
-    would have to split ("Mosaic kernels cannot be automatically partitioned")."""
-    from dew.nn.kernels import generation
-
-    with generation.assumed("v6e"), jax.set_mesh(mesh):
-        return jax.export.export(jax.jit(fn), platforms=["tpu"])(*args).mlir_module()
 
 
 def placed(tree, mesh: jax.sharding.Mesh, *spec):

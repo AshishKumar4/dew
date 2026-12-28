@@ -28,7 +28,7 @@ SEEDS = {"scanned memory decoder gradient": 32, "rematted memory decoder gradien
          "adapted memory": 8, "rows split": 256, "rows split cms": 512,
          "served memory moving": 8, "served memory projections": 8, "served memory convolved": 8,
          "served quantized memory": 128, "served quantized memory alone": 128}
-"""The sites' declared seeds where `seeds_for` on armada sizes them apart from `MEMORY_SEEDS`, each
+"""The sites' declared seeds where `seeds_for` on armada sizes them apart from the memories' 8, each
 reference compared with itself: the continuum-memory level's rows split over a data axis at 512, the other
 memories' at 256, an adapted memory decoder at 8;
 and paired with the arm judged (`seeds_for(..., dew_fn=)`): each served memory (`SERVED`) at 8 with
