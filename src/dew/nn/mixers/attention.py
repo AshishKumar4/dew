@@ -1418,9 +1418,9 @@ class CausalSelfAttention(nn.Module):
             positions = jnp.asarray(positions)
         return positions, append, prefix
 
-    def _mask_kernel(self, query, key, decode: bool) -> AttentionImpl:
+    def _mask_kernel(self, query, key, value, decode: bool) -> AttentionImpl:
         """Kernel for materialized masks (`xla`, or cuDNN additive bias on multi-query cached prefills)."""
-        return mask_kernel(chosen_attention(), query, key, as_bias=decode and query.shape[1] > 1,
+        return mask_kernel(chosen_attention(), query, key, value=value, as_bias=decode and query.shape[1] > 1,
                            dtype=self.ctx.dtype, precision=self.ctx.precision,
                            force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
                            softcap=self.ctx.attn_logit_softcap,
@@ -1612,7 +1612,7 @@ class CausalSelfAttention(nn.Module):
                 # A selection written out as a mask (a layer some interceptor watches, an adapter's; one whose
                 # weights are observed or biased), as wide as the slots its keys are read at.
                 masking = masking.within(kept.mask.shape[-1])
-            implementation = self._mask_kernel(masking.query, masking.key, decode)
+            implementation = self._mask_kernel(masking.query, masking.key, masking.value, decode)
         # A choice among the slots its call reaches, read over as many keys as its attention is handed.
         runs = kept.runs.over(masking.key.shape[-3]) if isinstance(kept.runs, KeyBits) else kept.runs
         return masking._replace(mask=kept.mask, runs=runs, causal=False, window=None, documents=None,
@@ -2178,7 +2178,7 @@ class CausalSelfAttention(nn.Module):
                                key_valid=real, query_slots=slots, block_groups=blocks, image_groups=images)
         # A padding query reads one key, so its (unused) output stays finite.
         keep = keep | ((slots < 0)[:, None, :, None] & (jnp.arange(keep.shape[-1]) == 0))
-        return attention(implementation=self._mask_kernel(queries, keys, decode=True), mask=keep)
+        return attention(implementation=self._mask_kernel(queries, keys, values, decode=True), mask=keep)
 
     def _indexed_written(self, store: KVStore, x, key_input, rotary_positions, positions, token_rows):
         """A QSA layer's mixed call's indexer queries `[groups, T, heads, width]`, turned by their places, its

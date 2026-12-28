@@ -148,9 +148,9 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
             key=laid.key, value=laid.value, key_places=laid.key_places, causal=False, window=None,
             mask=windowed(seen, width), documents=None, max_segments=None, valid=None, runs=None,
             groups=type(groups)(), query_places=None, query_slots=None,
-            implementation=mask_kernel(masking.query, laid.key, decode=False))
+            implementation=mask_kernel(masking.query, laid.key, laid.value, decode=False))
     laid = sources(shared, masking.key, masking.value, masking.key_places, documents=documents,
                    valid=masking.valid, runs=runs, window=masking.window, width=width)
     implementation = (masking.implementation if chosen_attention() == 'auto'
-                      else mask_kernel(masking.query, laid.key, decode=False))
+                      else mask_kernel(masking.query, laid.key, laid.value, decode=False))
     return masking._replace(**laid._asdict(), causal=False, window=None, implementation=implementation)
