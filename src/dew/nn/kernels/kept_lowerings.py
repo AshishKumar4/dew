@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 import weakref
-from collections.abc import Callable, Hashable, Iterator
+from collections.abc import Callable, Hashable, Iterator, Sequence
 from typing import NamedTuple
 
 import jax
@@ -238,7 +238,7 @@ def hooked_program(body) -> tuple[str, bool]:
     return hashlib.sha256(f"{digest} {[id(part) for part in opaque]}".encode()).hexdigest(), False
 
 
-def _hook_key(body) -> tuple[str, tuple[object, ...]]:
+def _hook_key(body) -> tuple[str, Sequence[object]]:
     """`body`'s digest on Rime's canonical walk (`rime.canonical_parameter_key`), unsized and unplaced, beside
     the parts it holds by identity (none where the key is portable, each held here so no other takes its
     id): a body that calls the host or reads a ref none of its operands is held by identity whole."""
@@ -271,7 +271,7 @@ def _hook_key(body) -> tuple[str, tuple[object, ...]]:
     return digest, opaque
 
 
-def _local(body, why: str, eqn) -> tuple[str, tuple[object, ...]]:
+def _local(body, why: str, eqn) -> tuple[str, Sequence[object]]:
     """`_hook_key`'s key of a body no process keys, its parts and itself held by identity, logged with why and
     the equation that makes it so."""
     _log.debug("A hook's kernel is local: %s (%s, %s)", why, eqn.primitive.name, eqn.source_info.name_stack)
