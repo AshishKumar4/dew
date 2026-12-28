@@ -17,7 +17,6 @@ import importlib.metadata
 import json
 import logging
 import os
-import pickle
 import sys
 import tempfile
 import threading
@@ -1392,10 +1391,9 @@ shift."""
 class Bound:
     """A table a block binds (`dew.nn.sharding.boxed`), its `table`, compared, hashed, stated and keyed by
     the digest of its items' statement alone, taken once a binding: JAX's caches, a trace's key and a rule's
-    carried context holding it state the digest, never the table. Pickled (a worker's shipped launch,
-    `dew.nn.kernels.lowering_workers`) as its digest beside its table's pickle, made once a binding, which
-    the receiving process restores once a digest (`_restored_binding`): a cold compile's hundreds of
-    shipped launches neither encode nor decode the run's tables again at each."""
+    carried context holding it state the digest, never the table. Pickled as its digest beside its table,
+    restored with that digest (`restored`); a lowering worker's launches ship it once a binding the worker
+    holds (`dew.nn.kernels.lowering_workers._Binding`)."""
 
     digest: str
 
@@ -1417,25 +1415,15 @@ class Bound:
         return hash(self.digest)
 
     def __reduce__(self):
-        if (pickled := self.__dict__.get("pickled")) is None:
-            pickled = pickle.dumps(dict(self.table))
-            object.__setattr__(self, "pickled", pickled)
-        return _restored_binding, (self.digest, pickled)
+        return Bound.restored, (self.digest, dict(self.table))
 
-
-_RESTORED: dict[str, Bound] = {}
-"""Each binding this process restored from another's pickle (`Bound.__reduce__`), by its digest: a worker's
-every later launch shipped under it takes this one."""
-
-
-def _restored_binding(digest: str, pickled: bytes) -> Bound:
-    """The binding of `digest`, its table read from `pickled` the first time this process meets it."""
-    if (bound := _RESTORED.get(digest)) is None:
-        bound = object.__new__(Bound)
+    @classmethod
+    def restored(cls, digest: str, table: dict) -> "Bound":
+        """The binding of `table` whose digest its binder took (`digest`), not taken again."""
+        bound = object.__new__(cls)
         object.__setattr__(bound, "digest", digest)
-        object.__setattr__(bound, "held", MappingProxyType(pickle.loads(pickled)))
-        bound = _RESTORED.setdefault(digest, bound)
-    return bound
+        object.__setattr__(bound, "held", MappingProxyType(table))
+        return bound
 
 
 BOXED = _fact_context(Bound({}))
