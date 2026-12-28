@@ -63,7 +63,6 @@ from .attention_masks import (
 from .attention_parallel import (
     check_rows,
     four_dimensional,
-    key_axes,
     launched,
     on_attention_shards,
     pad_rows,
@@ -71,6 +70,7 @@ from .attention_parallel import (
     shard_heads,
     split_with_queries,
     tensor_shards,
+    visibility_axes,
     visibility_refused,
 )
 from .attention_tpu import compact_mask, splash_grid, splash_inputs, tpu_attention, tpu_visibility
@@ -735,17 +735,21 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
     # dropping call's draw takes each shard's global rows and heads from the query's own split
     # (`on_attention_shards`'s coordinates), so it does not depend on the mesh or on the rules of the other
     # axes.
-    rows = ("activation_batch",)
+    def split(name: str, held) -> tuple:
+        # Each visibility id split on its rank's axes (`visibility_axes`): a shared one whole.
+        return held, None if held is None else visibility_axes(name, held)
+
     return on_attention_shards(local, query, key, value, coordinates=dropout_seed is not None,
                       sinks=(sinks, ("activation_heads",) if sinks is None or sinks.ndim == 1
                              else ("activation_batch", "activation_length", "activation_heads")),
-                      segment_ids=(segment_ids, ("activation_batch", None)), lengths=(lengths, rows),
-                      starts=(starts, rows), block_groups=(block_groups, ("activation_batch", None)),
-                      image_groups=(image_groups, ("activation_batch", None)),
-                      key_valid=(key_valid, key_axes(key_valid)),
-                      key_runs=(key_runs, ("activation_batch", None, None, None)),
-                      places=(places, ("activation_batch", None)),
-                      query_slots=(query_slots, ("activation_batch", None)), seed=(dropout_seed, (None,)),
+                      segment_ids=split("segment_ids", segment_ids),
+                      lengths=split("key_value_seq_lengths", lengths),
+                      starts=split("key_value_seq_starts", starts),
+                      block_groups=split("block_groups", block_groups),
+                      image_groups=split("image_groups", image_groups),
+                      key_valid=split("key_valid", key_valid),
+                      key_runs=split("key_runs", key_runs), places=split("places", places),
+                      query_slots=split("query_slots", query_slots), seed=(dropout_seed, (None,)),
                       **_bias_sides(bias, query.shape[1], key.shape[1]), **_side_shards(prologues, output))
 
 
@@ -1406,7 +1410,6 @@ def _scaled_dot_product_attention_body(
         query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
         context_named: bool = False):
     value, in_key = _value_of(key, value)
-    _key_heads_checked(key_valid, query.shape[-2])
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
     shards = sequence_shards()
@@ -1415,6 +1418,12 @@ def _scaled_dot_product_attention_body(
     mask_fill = _fill_of(mask_fill, shards)
     words = _dropping(dropout_rate, deterministic, dropout_rng)
     segment_ids = _documents_of(segment_ids, key_segment_ids)
+    # Every row- and head-scoped id the call's, before any route, fold or split reads it.
+    check_rows(query.shape, {name: ids for name, ids in {
+        "segment_ids": segment_ids, "key_value_seq_lengths": key_value_seq_lengths,
+        "key_value_seq_starts": key_value_seq_starts, "block_groups": block_groups,
+        "image_groups": image_groups, "key_valid": key_valid, "key_runs": key_runs, "places": places,
+        "query_slots": query_slots}.items() if ids is not None})
     if not causal and key_runs is None:
         # A call that sees every key sees its groups'; one over runs reads its blocks whole past its
         # window.
@@ -1500,15 +1509,6 @@ def _filled_bits(mask, key_runs, fill: float | None, queries: int, keys: int):
         return mask, key_runs
     packed = visibility_mask(queries, keys, causal=False, sliding_window=None, key_runs=key_runs)
     return (packed if mask is None else jnp.logical_and(mask, packed)), None
-
-
-def _key_heads_checked(key_valid, heads: int) -> None:
-    """Refuse a key validity of each query head's own (`[B, h, K]`) whose h is neither one nor the call's
-    query `heads`, before any route or split: a mesh splitting the heads would hand each shard the whole
-    validity beside its own heads, which would read other heads' keys as theirs."""
-    if key_valid is not None and jnp.ndim(key_valid) == 3 and jnp.shape(key_valid)[1] not in (1, heads):
-        raise ValueError(f"key_valid of shape {jnp.shape(key_valid)} holds {jnp.shape(key_valid)[1]} heads "
-                         f"beside the call's {heads} query heads")
 
 
 def _fill_of(mask_fill, shards: int) -> float | None:
@@ -1828,7 +1828,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
         dropout_rate=dropout_rate, wide_logits=wide_logits, scale_logits=scale_logits, in_key=in_key,
-        decoding=route.choice is generation.Choice.DECODE)
+        decoding=route.choice is generation.Choice.DECODE and route.kernel != BLOCKWISE.name)
     # Pass every array operand into `forward_differentiable` explicitly rather than closing over integer or
     # bool tracers, which nested `custom_jvp` calls cannot lower as constants.
     operands, operands_of = holes(
@@ -2247,6 +2247,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         kv_heads=key.shape[-2],
         head_dim=query.shape[-1], value_dim=(key if value is None else value).shape[-1],
         dtype=jnp.dtype(query.dtype), key_dtype=jnp.dtype(key.dtype),
+        value_dtype=jnp.dtype((key if value is None else value).dtype),
         causal=bool(causal), window=sliding_window,
         documents=None if segment_ids is None else 'cross' if cross else 'own',
         aligned=cross and (causal or sliding_window is not None), max_segments=max_segments,
@@ -2335,8 +2336,9 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, value=N
     if not (decodes(case) and implementation in ('auto', 'cudnn', 'xla')):
         return chosen(ATTENTION, case, None if implementation == 'auto' else implementation)
     if implementation == 'xla':
-        # An explicit xla's decode step: xla's lowering of it, a decode choice `chosen` names overriding it.
-        return chosen(DECODE, case, preference=('xla', 'reference'))
+        # An explicit xla's decode step: xla's lowering of it, a decode choice `chosen` names overriding it;
+        # what xla hands off, XLA's walk of it blockwise where its scores would not fit, else the reference.
+        return chosen(DECODE, case, preference=('xla', BLOCKWISE.name, 'reference'))
     return chosen(DECODE, case, {'auto': None, 'cudnn': 'cudnn'}[implementation])
 
 
@@ -2356,7 +2358,6 @@ def _sequence_sharded(query, key, shards: int, *, causal, sliding_window, mask, 
     queries, keys = query.shape[-3], key.shape[-3]
     ids = {name: x for name, x in {"segment_ids": segment_ids, "key_value_seq_starts": starts,
                                    **spanned}.items() if x is not None}
-    check_rows(query.shape[0], {**ids, "key_value_seq_lengths": lengths})
     if ids and visibility_refused(query, key, shards, ids) is None:
         return causal, sliding_window, mask, lengths, False, ids
     if any(x is not None for x in spanned.values()):
