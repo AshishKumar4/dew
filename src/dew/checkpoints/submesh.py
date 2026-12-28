@@ -29,8 +29,8 @@ import dataclasses
 import json
 import logging
 import math
-from collections.abc import Callable, Mapping, Sequence
-from typing import Protocol, TypeGuard
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Protocol, TypeGuard
 
 import jax
 import jax.numpy as jnp
@@ -38,13 +38,16 @@ import numpy as np
 import orbax.checkpoint as ocp
 import tensorstore as ts
 from jax.experimental.layout import Format
+from jax.sharding import make_single_device_sharding
 from orbax.checkpoint import future
 
 from dew._coordination import from_every_process, pool_size, spans_part_of_pool
+from dew.checkpoints._bank_rows import RowsRestore, viewed
 from dew.checkpoints._planes import (
     PLANES_MANIFEST,
     PlaneCodec,
     PlaneWriteEntry,
+    _reserved_bytes,
     decide_compress_device,
     dtype_from_name,
     eligible_plane_array,
@@ -60,6 +63,10 @@ from dew.checkpoints._planes import (
     write_plane_arrays,
     write_planes_manifest,
 )
+from dew.distributed.regions import bounds
+
+if TYPE_CHECKING:
+    from jaxlib._jax import Device
 
 SHARDINGS = "_sharding"
 """The file of a step's directory Orbax 0.12 reads an array's placement from where a restore states none: one
@@ -270,6 +277,22 @@ def _plane_target_dtype(desc: Mapping[str, object], arg) -> tuple[np.dtype, np.d
     want_dtype = arg.dtype if isinstance(arg, ocp.RestoreArgs) else None
     target_dtype = np.dtype(want_dtype) if want_dtype is not None else stored_dtype
     return stored_dtype, target_dtype
+
+
+async def _by_shard(shape: tuple[int, ...], placed: jax.sharding.Sharding, dtype: np.dtype,
+                    place: Callable[[tuple[slice, ...], Sequence[Device]],
+                                    Awaitable[Mapping[Device, jax.Array]]]) -> jax.Array:
+    """The array of `shape` that `placed` lays, each distinct shard of it this process holds read once and put
+    on the devices that hold it by `place(index, devices)`; made with no shard where it holds none."""
+    indices = {device: index for device, index in placed.addressable_devices_indices_map(shape).items()
+               if index is not None}
+    holders: dict[tuple, list[Device]] = {}
+    for device, index in indices.items():
+        holders.setdefault(_unique(index), []).append(device)
+    laid = await asyncio.gather(*(place(indices[devices[0]], devices) for devices in holders.values()))
+    shards = {device: shard for each in laid for device, shard in each.items()}
+    return jax.make_array_from_single_device_arrays(
+        shape, placed, [shards[device] for device in indices], dtype=dtype)
 
 
 async def _deserialize_with_planes(
@@ -559,9 +582,42 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
     async def metadata(self, infos):
         return await _plane_metadata(infos, super().metadata, with_sharding=True)
 
+    async def _rows_read(self, param, arg: RowsRestore) -> jax.Array:
+        """An array stored as Orbax's own, read by its rows (`RowsRestore`): each device its part of them."""
+        store = (await ts.open(ocp.type_handlers.get_json_tspec_read(
+            param, use_ocdbt=bool(param.is_ocdbt_checkpoint)), open=True, context=param.ts_context))[
+                list(arg.rows)]
+        placed, dtype = _placement(arg), np.dtype(arg.dtype)
+        assert placed is not None and arg.global_shape is not None, "a read by rows states its array"
+
+        async def place(index: tuple[slice, ...], devices: Sequence[Device]
+                        ) -> Mapping[Device, jax.Array]:
+            # Its stored bytes and their cast, held until they land.
+            sizes = [stop - start for start, stop in bounds(index, store.shape)]
+            async with _reserved_bytes(param.byte_limiter, 2 * math.prod(sizes) * dtype.itemsize,
+                                       self._concurrent_bytes):
+                values = np.asarray(await store[index].read()).astype(dtype, copy=False)
+                laid = {device: jax.device_put(values, make_single_device_sharding(
+                    device, memory_kind=placed.memory_kind)) for device in devices}
+                await asyncio.to_thread(jax.block_until_ready, list(laid.values()))
+                return laid
+
+        return await _by_shard(tuple(arg.global_shape), placed, dtype, place)
+
     async def _deserialize_standard(self, infos, args=None):
+        if not infos:
+            return []
+        by_rows = {index: arg for index, arg in enumerate(args or ()) if isinstance(arg, RowsRestore)}
+        if args is not None and by_rows:
+            others = [index for index in range(len(args)) if index not in by_rows]
+            read, rest = await asyncio.gather(
+                asyncio.gather(*(self._rows_read(infos[index], arg) for index, arg in by_rows.items())),
+                self._deserialize_standard([infos[index] for index in others],
+                                           [args[index] for index in others]))
+            values = dict(zip((*by_rows, *others), (*read, *rest), strict=True))
+            return [values[index] for index in range(len(args))]
         # Orbax's own read where every array is placed where this process holds part of it.
-        if args is None or not infos or all(
+        if args is None or all(
                 not isinstance(arg, ocp.ArrayRestoreArgs) or (isinstance(arg.sharding, jax.sharding.Sharding)
                                                               and arg.sharding.addressable_devices)
                 for arg in args):
@@ -606,8 +662,10 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
                 desc = manifest[key]
                 assert isinstance(desc, Mapping)
                 opened = await open_validated_plane_stores(param, desc)
-                global_shape = opened[0]
                 arg = None if args is None else args[index]
+                if isinstance(arg, RowsRestore):
+                    opened = viewed(opened, arg.rows)
+                global_shape = opened[0]
                 _, target_dtype = _plane_target_dtype(desc, arg)
                 if isinstance(arg, ocp.ArrayRestoreArgs) and arg.restore_type is np.ndarray:
                     [full] = await read_plane_slice(
@@ -626,32 +684,14 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
                         param, desc, None, target_dtype=target_dtype,
                         concurrent_bytes=self._concurrent_bytes, opened=opened)
                     return jnp.asarray(full)
-                if not placed.addressable_devices:
-                    return jax.make_array_from_single_device_arrays(
-                        global_shape, placed, [], dtype=target_dtype)
-                dev_map = placed.addressable_devices_indices_map(global_shape)
-                unique_map: dict[tuple, tuple[slice, ...]] = {}
-                for shard_slices in dev_map.values():
-                    if shard_slices is not None:
-                        unique_map.setdefault(_unique(shard_slices), shard_slices)
-                by_dev: dict[object, jax.Array] = {}
-                devs_by_key: dict[tuple, list] = {}
-                for dev, shard_slices in dev_map.items():
-                    if shard_slices is not None:
-                        devs_by_key.setdefault(_unique(shard_slices), []).append(dev)
 
-                async def place_slice(skey: tuple, shard_slices: tuple[slice, ...]) -> None:
-                    placed_map = await place_plane_slice(
-                        param, desc, shard_slices, devs_by_key[skey],
-                        memory_kind=placed.memory_kind, target_dtype=target_dtype,
-                        concurrent_bytes=self._concurrent_bytes, opened=opened,
-                    )
-                    by_dev.update(placed_map)
+                async def place(index: tuple[slice, ...], devices: Sequence[Device]
+                                ) -> Mapping[Device, jax.Array]:
+                    return await place_plane_slice(
+                        param, desc, index, devices, memory_kind=placed.memory_kind,
+                        target_dtype=target_dtype, concurrent_bytes=self._concurrent_bytes, opened=opened)
 
-                await asyncio.gather(*(place_slice(k, s) for k, s in unique_map.items()))
-                shards = [by_dev[dev] for dev, shard_slices in dev_map.items() if shard_slices is not None]
-                restored_array = jax.make_array_from_single_device_arrays(
-                    global_shape, placed, shards, dtype=target_dtype)
+                restored_array = await _by_shard(global_shape, placed, target_dtype, place)
                 return restored_array if target_format is None else jax.device_put(
                     restored_array, target_format)
 

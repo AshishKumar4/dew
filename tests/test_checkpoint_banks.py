@@ -1,6 +1,10 @@
 """A run's checkpoint read back bank by bank: the store holds the trained layers, and loading it
 again runs the programs the first load compiled."""
 
+import contextlib
+import dataclasses
+import shutil
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -107,6 +111,93 @@ def test_rows_from_another_mesh_stack_into_a_staged_bank_each_on_its_own_stage(m
             taken = owned_stack(owned, sharding, (len(owned),), donated=True)
         for bank_of in (restacked, taken):
             np.testing.assert_array_equal(np.asarray(bank_of), np.asarray(stacked))
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("explicit", [(), ("stage",)], ids=["auto", "explicit"])
+def test_a_stored_bank_is_read_onto_the_stages_that_hold_its_layers_alone(tmp_path, explicit):
+    """A run stored as one bank of five layers, read by one whose two stages split four of them and both hold
+    the first (`cut_banks`): each layer lies whole where its template places it, as stored, in the plane
+    codec and in Orbax's own format (a leaf under the codec's least size) alike. Each stage's devices read
+    its three layers and no other's, and nothing moves between devices (row 20966's review: a bank its
+    stages do not divide was read whole onto each, and every layer sent to every stage). The step's digest of
+    the bank is checked over each stored layer once, the one both stages hold too, so a weight written over
+    in it, or in one a stage holds alone, is refused. A run's step restores so, a packed matrix among its
+    frozen layers."""
+    import orbax.checkpoint as ocp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.checkpoints import FROZEN_STORE, _read
+    from dew.checkpoints._handlers import _handler
+    from dew.checkpoints._legacy import banked_read
+    from dew.checkpoints._packed import _stored
+    from dew.checkpoints._state_trees import _item_metadata
+    from dew.nn.kernels.formats import NvFp4
+    from dew.state import TrainState
+    from dew.training.stages import stage_mesh
+
+    drawn = np.random.default_rng(0)
+    bank = {"kernel": drawn.normal(size=(5, 128, 64)).astype(np.float32),
+            "scale": drawn.normal(size=(5, 8)).astype(np.float32)}
+    mesh = MeshSpec(stage=2, fsdp=2, explicit=explicit).build(jax.devices()[:4])
+    where = [mesh, *(stage_mesh(mesh, stage) for stage in (0, 0, 1, 1))]
+    template = {f"layers_{layer}": {
+        name: jax.ShapeDtypeStruct(leaf.shape[1:], leaf.dtype, sharding=NamedSharding(on, P("fsdp")))
+        for name, leaf in bank.items()} for layer, on in enumerate(where)}
+    with ocp.Checkpointer(_handler()) as checkpointer:
+        checkpointer.save(tmp_path / "bank", args=ocp.args.PyTreeSave(
+            {"layers_0_4": jax.tree.map(jnp.asarray, bank)}))
+        stored = dict(_item_metadata(checkpointer.metadata(tmp_path / "bank")))
+        asked, laid = banked_read(template, stored)
+        read = checkpointer.restore(tmp_path / "bank", args=ocp.args.PyTreeRestore(
+            item=stored, restore_args=jax.tree.map(lambda want: _read(want, want.dtype), asked)))
+    for name, leaf in read["layers_0_4"].items():
+        assert {shard.data.shape[0] for shard in leaf.addressable_shards} == {3}, name
+    with jax.transfer_guard_device_to_device("disallow_explicit"):
+        layers = laid(read)
+    assert layers.keys() == template.keys()
+    for layer, held in enumerate(layers.values()):
+        for name, leaf in held.items():
+            assert leaf.sharding == template[f"layers_{layer}"][name].sharding, (layer, name)
+            np.testing.assert_array_equal(np.asarray(leaf), bank[name][layer])
+
+    # A run's step over the same bank, a packed matrix in it, whose stack holds one encoder digest for its
+    # layers: each stage's restore takes its own rows of the matrix's words and scales too. And a float64 leaf
+    # saved with x64 on, which a restore with it off reads on the host, each layer's cast on its own devices.
+    packed = [NvFp4.quantized(jnp.asarray(kernel)) for kernel in bank["kernel"]]
+    whole = {**bank, "wide": drawn.normal(size=(5, 8)),
+             "packed": jax.tree.map(lambda *rows: np.stack([*map(np.asarray, rows)]), *packed)}
+    one, head = jnp.asarray(1, jnp.int32), {"params": {"head": jnp.zeros(2)}}
+    with jax.enable_x64(new_val=True):
+        state = TrainState(step=one, microstep=one, updates=one, opt_state=(), ema=None, scale=None,
+                           key=jax.random.key(0), window_size=one,
+                           variables={**head, FROZEN: {"layers_0_4": jax.tree.map(jnp.asarray, whole)}})
+        with Checkpoints(str(tmp_path / "run")) as checkpoints:
+            checkpoints.save(1, state)
+    asked = dataclasses.replace(state, variables={**head, FROZEN: {
+        name: {**layer, "wide": layer["scale"], "packed": jax.tree.map(
+            lambda leaf, on=on: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=NamedSharding(
+                on, P("fsdp") if leaf.ndim else P())), packed[0])}
+        for (name, layer), on in zip(template.items(), where, strict=True)}})
+    (entry,) = (tmp_path / "run" / FROZEN_STORE).iterdir()
+    for over in (None, 0, 4):
+        if over is not None:
+            shutil.rmtree(entry)
+            written = {**whole, "scale": whole["scale"].copy()}
+            written["scale"][over, 0] += 1
+            with jax.enable_x64(new_val=True), ocp.Checkpointer(_handler()) as checkpointer:
+                checkpointer.save(entry, args=ocp.args.PyTreeSave(
+                    _stored({"layers_0_4": jax.tree.map(jnp.asarray, written)})))
+        with contextlib.nullcontext() if over is None else pytest.raises(ValueError):
+            restored, _ = Checkpoints(str(tmp_path / "run")).restore(asked, 1)
+            for layer, on in enumerate(where):
+                held = restored.variables[FROZEN][f"layers_{layer}"]
+                for got, want in ((held["kernel"], bank["kernel"][layer]), (held["packed"], packed[layer]),
+                                  (held["wide"], whole["wide"][layer].astype(np.float32))):
+                    assert jax.tree.structure(got) == jax.tree.structure(want)
+                    for leaf, stored_leaf in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+                        assert leaf.sharding.device_set == set(on.devices.flat), layer
+                        np.testing.assert_array_equal(np.asarray(leaf), np.asarray(stored_leaf))
 
 
 @pytest.mark.usefixtures("scanned_stacks")

@@ -10,7 +10,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -157,14 +157,23 @@ def cut_row(leaf, index: tuple[int, ...]):
     row = leading_row(leaf, index)
     cuts = _CUTS.get()
     if cuts is not None and isinstance(leaf, Tracer):
-        cuts[id(row)] = (row, leaf, index)
+        cuts.rows[id(row)] = (row, leaf, index)
     return row
 
 
-_CUTS: contextvars.ContextVar[dict[int, tuple[jax.Array, jax.Array, tuple[int, ...]]] | None] = (
+@dataclasses.dataclass(eq=False)
+class _Cuts:
+    """What `restacking` notes: each row `array_rows` cut from a traced leaf (`rows`), by its id, the row
+    itself, which the entry holds so no other object takes its id, the leaf and the row's index; and what
+    `over_rows` made of a leaf whole (`made`), by the leaf's id and what made it, beside the leaf."""
+
+    rows: dict[int, tuple[jax.Array, jax.Array, tuple[int, ...]]] = dataclasses.field(default_factory=dict)
+    made: dict[tuple[int, Hashable], tuple[jax.Array, jax.Array]] = dataclasses.field(default_factory=dict)
+
+
+_CUTS: contextvars.ContextVar[_Cuts | None] = (
     _cache.untraced(contextvars.ContextVar("dew_restacking", default=None)))
-"""Within `restacking`, each row `array_rows` cut from a traced leaf, by its id: the row itself, which the
-entry holds so no other object takes its id, the leaf and the row's index."""
+"""The cuts noted within `restacking`, None outside it."""
 
 
 def restacking() -> contextlib.AbstractContextManager[None]:
@@ -173,16 +182,36 @@ def restacking() -> contextlib.AbstractContextManager[None]:
     layers and stacks it back (a start whose draw passes a stage-local run's pre-stacked held rows through,
     `Trainer._staged_start`) returns the operand, whose buffers its donation then takes, not a copy beside
     them. Each cut stands for one stack: the same rows stacked again are a copy."""
-    return scoped(_CUTS, {})
+    return scoped(_CUTS, _Cuts())
+
+
+def over_rows(function: Callable[..., jax.Array], leaf: jax.Array, *stated: Hashable) -> jax.Array:
+    """`function(leaf, *stated)`, `function` elementwise (a cast, a copy). Within `restacking`, a row cut from
+    a traced leaf comes back as the same row of what `function` makes of that leaf whole, made once, so a
+    run's rows each taken through it and stacked again are that one array: no program slices the run apart to
+    stack it beside itself, nor slices across an Explicit stage axis, which JAX types none of (row 20993: a
+    held run's average, or its bfloat16 weights' float32 masters, over a pipeline's explicit stages)."""
+    cuts = _CUTS.get()
+    entry = None if cuts is None else cuts.rows.get(id(leaf))
+    if cuts is None or entry is None or entry[0] is not leaf:
+        return function(leaf, *stated)
+    _, cut, index = entry
+    key = (id(cut), (function, stated))
+    if key not in cuts.made:
+        cuts.made[key] = cut, function(cut, *stated)
+    whole = cuts.made[key][1]
+    row = leading_row(whole, index)
+    cuts.rows[id(row)] = row, whole, index
+    return row
 
 
 def _restacked(rows: Sequence, shape: tuple[int, ...]) -> jax.Array | None:
     """The traced leaf `rows` were cut from (`restacking`), where they are all its rows of `shape`, in order;
     its cut is spent. None for any others."""
     cuts = _CUTS.get()
-    if not cuts:
+    if cuts is None:
         return None
-    found = [entry for row in rows if (entry := cuts.get(id(row))) is not None and entry[0] is row]
+    found = [entry for row in rows if (entry := cuts.rows.get(id(row))) is not None and entry[0] is row]
     if not found or len(found) != len(rows):
         return None
     leaf = found[0][1]
@@ -191,7 +220,7 @@ def _restacked(rows: Sequence, shape: tuple[int, ...]) -> jax.Array | None:
             entry[1] is not leaf or entry[2] != index for entry, index in zip(found, indices, strict=True)):
         return None
     for row in rows:
-        del cuts[id(row)]
+        del cuts.rows[id(row)]
     return leaf
 
 
@@ -538,7 +567,7 @@ def scanned_store(model, variables: Variables, *, stack: RowStack = stacked_rows
 
 
 def staged_runs(sites: Sequence, variables: Variables, *, stack: RowStack = stacked_rows) -> Variables:
-    """`variables` with the runs `sites` (`DecoderBank`s of one stage) declare stacked by stage
+    """`variables` with the runs `sites` (`DecoderBank`s, one stage's or more) declare stacked by stage
     (`StackView.stage_form`) in each collection that holds a run whole below a site's namespace: its
     parameters, a quantization's scales and packed weights alike; a collection that holds part of a run
     (layers frozen by index) stays on its layers. Each run's rows stack by `stack`, where they lie
