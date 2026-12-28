@@ -7,7 +7,6 @@ cross-host device_put between different device sets (dispatch.py:488-516).
 """
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import itertools
@@ -29,7 +28,7 @@ from dew.distributed.placement import Layout, Placement
 from dew.mesh import LogicalAxes
 from dew.nn.kernels.options import program
 from dew.nn.programs import on_host
-from dew.nn.sharding import Suffix, boxed, current_boxes
+from dew.nn.sharding import Suffix, also_boxed
 
 
 def companion_mesh(accelerator: Mesh, devices=None) -> Mesh:
@@ -302,7 +301,7 @@ class HostPlacement:
 
         shapes = jax.tree_util.tree_map_with_path(shaped, tree)
         axes = self.axes(shapes) if self.axes is not None else None
-        with boxed({**current_boxes(), **axes}) if axes else contextlib.nullcontext():
+        with also_boxed(axes or {}):
             shardings = layout.shardings(mesh, shapes)
             layout.check(shapes, shardings, mesh)
         return shardings

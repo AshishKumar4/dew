@@ -41,6 +41,7 @@ from dew.distributed.placement import Layout
 from dew.interop import Pretrained
 from dew.interop.pretrained import PretrainedFallback
 from dew.interop.torchax_fallback import TransformersTierWarning
+from dew.mesh import LayoutRefused
 from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective
@@ -158,6 +159,23 @@ def test_trainer_steps_move_the_params_and_place_them_by_name(loaded, tokens):
     # takes fsdp and the 4h width the tensor axis (40e6435b's Megatron 2-D).
     assert moved[f"{layer}.mlp.dense_4h_to_h.weight"].sharding.spec == P("fsdp", "tensor")
     assert moved["gpt_neox.embed_in.weight"].sharding.spec == P(("fsdp", "tensor"))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_torch_trees_tensors_whose_axes_no_rule_names_are_placed_by_their_shapes(loaded):
+    """Rules that name none of the axes the model's tensor-parallel plan gives its tensors leave each to its
+    shape, as they leave a native parameter: the embedding and the head split over fsdp, where a plan's name
+    no rule placed kept them whole, and a placement that keeps them whole is refused (row 21058)."""
+    mesh, plain = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(rules={"tokens": "fsdp"}, min_shard=1)
+    layout = LMObjective(loaded, seq_len=SEQ, ema_decay=None).placement(plain)
+    params = {"params": loaded.variables["params"]}
+    placed = layout.shardings(mesh, params)
+    assert placed == plain.shardings(mesh, params)
+    assert "fsdp" in placed["params"]["gpt_neox.embed_in.weight"].spec
+    layout.check(params, placed, mesh)
+    whole = jax.tree.map(lambda _: jax.sharding.NamedSharding(mesh, P()), params)
+    with pytest.raises(LayoutRefused):
+        layout.check(params, whole, mesh)
 
 
 @pytest.mark.mesh(devices=4)
