@@ -328,19 +328,22 @@ def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantiz
     assert direct == wrapped != plain, (direct, wrapped, plain)
 
 
-@pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared"])
+@pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared", "declared, Qwix directly"])
 def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(staged):
-    """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`)
-    whose reverse runs after the model's call returned (`jax.vjp` around it, a remat recomputing its forward
-    there too, a declared derivative's backward pulling it back again, `_DeclaredOnValues`), lowered for an
-    H100: its forward and reverse launch what its call does within the provider (`pulled`), the quantized
-    launch's forward and straight-through reverse, never a plain attention's that a rule asked past its
-    provider takes."""
-    pytest.importorskip("qwix")
+    """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`,
+    or Qwix's own `quantize_model`) whose reverse runs after the model's call returned (`jax.vjp` around it,
+    a remat recomputing its forward there too, a declared derivative's backward pulling it back again once
+    Qwix's interception ended with the call, `_DeclaredOnValues`: the rules its call held,
+    `dew._cache.QWIX_RULES`), lowered for an H100: its forward and reverse launch what its call does within
+    the provider (`pulled`), the quantized launch's forward and straight-through reverse, never a plain
+    attention's that a rule asked past its provider takes."""
+    qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
-    model = Quantization(dtype="int8").apply(_DeclaredOnValues() if staged == "declared"
-                                             else _CausalOnValues())
+    declared = _DeclaredOnValues() if staged.startswith("declared") else _CausalOnValues()
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = (qwix.quantize_model(declared, qwix.QtProvider([rule])) if staged.endswith("directly")
+             else Quantization(dtype="int8").apply(declared))
     value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
 
     def past(x, cotangent):

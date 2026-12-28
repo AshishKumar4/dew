@@ -256,6 +256,48 @@ def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace():
     np.testing.assert_array_equal(np.asarray(first), np.asarray(again), strict=True)
 
 
+def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_its_own():
+    """Two Dense layers Qwix quantizes directly under providers of different rules for one op (int8, fp8), in
+    one `dew.jit` step: each reads its own provider's rule (`dew.nn.precision.qwix_rule`, its scope the rules
+    answered there, `held_rules`), so the step computes as the two layers apart, is taken again at its next
+    call with no trace, and, its second layer's rule another, is traced again and computes as the new
+    layers apart."""
+    qwix = pytest.importorskip("qwix")
+    import dew
+    from dew.nn.dense import Dense
+    from dew.telemetry.compiles import executable_only
+
+    class Stacked(nn.Module):
+        first: nn.Module
+        second: nn.Module
+
+        @nn.compact
+        def __call__(self, x):
+            return self.second(self.first(x))
+
+    def quantized(dtype):
+        rule = qwix.QtRule(module_path=".*", weight_qtype=dtype, act_qtype=dtype)
+        return qwix.quantize_model(Dense(16), qwix.QtProvider([rule], disable_jit=True))
+
+    x = jax.random.normal(jax.random.key(0), (2, 16), jnp.float32)
+    int8, fp8, again8 = quantized(jnp.int8), quantized(jnp.float8_e4m3fn), quantized(jnp.int8)
+    variables = Stacked(int8, fp8).init(jax.random.key(1), x)
+    held = [Stacked(int8, fp8)]
+    step = dew.jit(lambda x: held[0].apply(variables, x))
+
+    def apart(first, second):
+        inner = first.apply({"params": variables["params"]["first"]}, x)
+        return second.apply({"params": variables["params"]["second"]}, inner)
+
+    first = step(x)
+    np.testing.assert_array_equal(np.asarray(first), np.asarray(apart(int8, fp8)), strict=True)
+    with executable_only():
+        np.testing.assert_array_equal(np.asarray(step(x)), np.asarray(first), strict=True)
+    held[0] = Stacked(int8, again8)
+    np.testing.assert_array_equal(np.asarray(step(x)), np.asarray(apart(int8, again8)), strict=True)
+    assert not np.array_equal(np.asarray(apart(int8, again8)), np.asarray(first))
+
+
 def test_a_contraction_step_warmed_plain_takes_a_direct_qwix_rule_inside_its_module():
     """One `dew.jit` contraction (`float32_einsum`) called plain, then within a module Qwix quantizes
     directly (`qwix.quantize_model`, its provider's jits left jitted, so the step's program is held) at the
