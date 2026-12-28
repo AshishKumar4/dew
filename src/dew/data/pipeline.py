@@ -997,9 +997,16 @@ class LaysOutWindows(Protocol):
     """A step over each packed window (`ObjectiveData.packed`) that lays its documents out itself, as its
     model reads them (a decision's rows, `dew.decision.rows.PackedRows`): the read then states the bound of
     its windows' documents alone (`dew.data.steps.generic.Coordinated`). Stated by the step's class, so no
-    recorded plan changes."""
+    recorded plan changes. Its windows hold each token's document under `LAID_DOCUMENTS`, which a balance
+    reads their work by (`dew.data.balance.row_work`)."""
 
     lays_out_windows: ClassVar[bool]
+
+
+LAID_DOCUMENTS = "segments"
+"""The field a window laid out by its own step (`LaysOutWindows`) holds each token's document in, from 1 in
+the order they stand and 0 for padding, as the decoder's coordinates name them (`dew.layout.Coordinates`'
+`segments`): a grouped decision window's rows, which no token field's segment ids state."""
 
 
 @dataclasses.dataclass(frozen=True)

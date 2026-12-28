@@ -32,7 +32,16 @@ from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Placed, Windowed, WindowOrder
-from dew.data.pipeline import CONSUMED, TOKEN_FIELDS, Pack, PackedLayout, Pipeline, Shuffle, WorkBalance
+from dew.data.pipeline import (
+    CONSUMED,
+    LAID_DOCUMENTS,
+    TOKEN_FIELDS,
+    Pack,
+    PackedLayout,
+    Pipeline,
+    Shuffle,
+    WorkBalance,
+)
 from dew.data.staging import Stage
 from dew.layout import token_fields, token_layout
 
@@ -59,9 +68,12 @@ def work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
 def row_work(row: Batch, field: str) -> int:
     """`row`'s attention work: the sum of its documents' squared lengths in real tokens along `field`, read
     through its token layout as the decoder reads it (`dew.layout.token_layout`: the row's `Coordinates`, a
-    laid row's, else its flat validity and segment ids), segment 0 and invalid slots no document's; its real
-    tokens squared where it names no documents, every slot real where nothing marks one invalid."""
+    laid row's, else its flat validity and segment ids), else the documents a window its own step laid out
+    holds (`LAID_DOCUMENTS`: a grouped decision window's rows), segment 0 and invalid slots no document's;
+    its real tokens squared where it names no documents, every slot real where nothing marks one invalid."""
     valid, segments = token_layout(token_fields(row, field), xp=np)
+    if segments is None and LAID_DOCUMENTS in row:
+        segments = np.asarray(row[LAID_DOCUMENTS])
     if segments is None:
         real = np.size(row[field]) if valid is None else int(np.count_nonzero(valid))
         return int(real) ** 2

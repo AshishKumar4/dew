@@ -193,6 +193,53 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
     assert split == 1 and parted == [start] and fake.asked == [start], (parted, fake.asked)
 
 
+def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits_while_faster():
+    """A fit at XLA's effort (`Rung.pipelined`) recomputing more than its start: the lighter places, each at
+    XLA's default effort, which holds no pipelined collectives' or twice-unrolled loops' buffers, are asked at
+    the fit's split, the lightest first, whose miss measures the default effort's schedule, then the lightest
+    that miss's live set reads as fitting, none lighter than that one asked; the first that fits is taken
+    while each updates faster than the fit by its roofline, its gathers no longer hidden (a looped 9B hybrid
+    over eight B300s fit 'minimal' at the default effort, 86 GiB under XLA's, where its O1 jump stood on
+    'save_dot_except_mlpwi'). Where the lightest's miss reads none of the rest as fitting, or the lightest is
+    no faster, no other is asked and the search stands at the fit."""
+    from types import SimpleNamespace
+
+    from dew.training.planning import FitSearch, Priced, Rung
+
+    model = lm(policy="auto").objective.model
+    fit = Rung((model.clone(remat=REMAT_POLICIES["save_dot_except_mlpwi"]),), None, fused=False,
+               xla_defaults=False, narrow=True)
+    lighter = [dataclasses.replace(fit, modules=(model.clone(remat=REMAT_POLICIES[name]),), pipelined=False)
+               for name in ("minimal_with_scan_and_conv", "minimal_with_conv", "minimal")]
+    fake = SimpleNamespace(asked=[], current=fit)
+    fake.at = lambda rung: setattr(fake, "current", rung)
+    fake.rung_now = lambda: fake.current
+    fake.rung = lambda: remat_record(fake.current.modules[0].remat)
+    fake.short = lambda rung: (1, rung)
+
+    def asked(faster, reads):
+        named, compiled = [], []
+        fake.asked, fake.current = [], fit
+        fake.cheaper = lambda split, priced: faster
+        # The lightest's miss reads the last as the lightest fitting, past the one between, or none.
+        fake.by_shortfall = lambda rungs, missed: (rungs, rungs[-1] if reads else None)
+
+        def fits(split):
+            compiled.append(fake.rung())
+            return fake.rung() == "minimal"
+
+        fake.fits_here = fits
+        priced = Priced(None, 2, 1.0, 0.5)
+        return FitSearch.unpipelined(fake, lighter, 2, named, priced), compiled, named, fake.current
+
+    split, compiled, named, standing = asked(True, reads=True)
+    assert split == 2 and compiled == named == ["minimal_with_scan_and_conv", "minimal"], compiled
+    assert standing == lighter[-1] and not standing.pipelined
+    assert asked(True, reads=False) == (None, ["minimal_with_scan_and_conv"], ["minimal_with_scan_and_conv"],
+                                        fit)
+    assert asked(False, reads=True) == (None, [], [], fit)
+
+
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
     """Choose residuals before compiling the finer split, retrying without them only on a miss."""
     from types import SimpleNamespace

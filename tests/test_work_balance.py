@@ -23,7 +23,7 @@ from dew.data import Loading, Memory, Phase, Steps, WorkBalance, balance, orderi
 from dew.data.balance import _WholeBatches, balanced_order
 from dew.data.compile import compile, iterate
 from dew.data.dataset import DataPartition, GlobalStream, Ramp, closed
-from dew.data.pipeline import Phases, Pipeline, Rejected
+from dew.data.pipeline import LAID_DOCUMENTS, Phases, Pipeline, Rejected
 from dew.data.plan import PlanChanged
 from dew.data.ramp import ramped
 from dew.data.sources import Files
@@ -61,6 +61,12 @@ def laid(held: dict) -> dict:
     built = coordinates(segments=segments, positions=positions, max_segments=8, right_padded=True, xp=np)
     return {"index": held["index"], "text": held["text"],
             "text_coordinates": jax.tree.map(lambda leaf: leaf[0], built)}
+
+
+def windowed(held: dict) -> dict:
+    """`held` as a window its own step laid out holds it (`dew.data.pipeline.LaysOutWindows`, a grouped
+    decision window): its documents under `LAID_DOCUMENTS`, no token field's segment ids."""
+    return {"index": held["index"], "text": held["text"], LAID_DOCUMENTS: held["text_segment_ids"]}
 
 
 def made(record: dict) -> dict:
@@ -175,8 +181,9 @@ def test_a_balanced_read_resumes_from_any_step_into_the_batches_it_would_have_gi
     """A read batched with a balance and saved after any of its steps, inside a balance window or at its end,
     resumes into the uninterrupted read's batches: a stream from its window's start, an indexed read from its
     place in the order, and a line file's own window shuffle and its balance's windows on one cursor
-    (`dew.data.ordering.Windowed`). Rows laid out as a coordinated batch's are dealt as their flat ones are,
-    by the work of their documents (`dew.layout.token_layout`)."""
+    (`dew.data.ordering.Windowed`). Rows laid out as a coordinated batch's, and windows their own step laid
+    out (`LAID_DOCUMENTS`), are dealt as their flat ones are, by the work of their documents
+    (`dew.layout.token_layout`; row 20922: a grouped decision window's rows read as one document)."""
     lengths = [(index * 5) % 8 + 1 for index in range(40)]
     if read == "lines":
         lines = tmp_path / "rows.jsonl"
@@ -187,10 +194,12 @@ def test_a_balanced_read_resumes_from_any_step_into_the_batches_it_would_have_gi
                                      loading=READ), 12, range(1, 12), ids)
         assert set(itertools.chain(*given)) == set(range(40))
         return
-    flat, coordinated = (
+    flat, coordinated, windows = (
         resumed_pass(compile(Memory(held).batch(4, balance=WorkBalance(steps=3)), read=read, loading=READ),
-                     9, range(1, 8), ids) for held in (rows(lengths), [laid(each) for each in rows(lengths)]))
-    assert flat == coordinated and sorted(itertools.chain(*flat)) == list(range(36))
+                     9, range(1, 8), ids)
+        for held in (rows(lengths), [laid(each) for each in rows(lengths)],
+                     [windowed(each) for each in rows(lengths)]))
+    assert flat == coordinated == windows and sorted(itertools.chain(*flat)) == list(range(36))
 
 
 @pytest.mark.mesh(devices=2)
