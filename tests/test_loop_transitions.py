@@ -245,7 +245,7 @@ def _trained_sites() -> dict[str, tuple[CausalTransformer, str, CausalTransforme
 
 COLLAPSED = {NormSite.INPUT: "attn_hc", NormSite.POST_ATTENTION: "ffn_hc"}
 """The hyper-connection site whose read each of a layer's pre-norms collapses (`CollapsingNorm.collapsed`)."""
-PRELUDE = frozenset(f"layers_{index}" for index in range(LOOP.layers[0]))
+PRELUDE = frozenset((f"layers_{index}",) for index in range(LOOP.layers[0]))
 """The layers before the loop: the first's streams are copies of one embedding, along every read."""
 
 
@@ -258,7 +258,7 @@ def _read_cotangents(model: CausalTransformer):
     def site_of(context):
         # The prelude's layers alone, whose calls lie in the model's own trace, outside the loop's programs.
         path = context.module.path
-        if path[0] not in PRELUDE:
+        if path[:1] not in PRELUDE:
             return None
         if isinstance(context.module, HyperConnection) and context.method_name == "mapping":
             return path[:-1], path[-1]
