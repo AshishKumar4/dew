@@ -25,7 +25,7 @@ block, and that is where a linear-attention mixer goes.
 import dataclasses
 import functools
 import math
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import ClassVar, Literal, Self
 
 import jax
@@ -1368,6 +1368,12 @@ class CausalTransformer(LinearProducts):
     def reach_drafter(self, tokens, dtype):
         """Create the block drafter's parameters, which no forward pass reaches (`decoder_drafts.reach`)."""
         return decoder_drafts.reach(self, tokens, dtype)
+
+    @nn.nowrap
+    def served_tables(self, variables: Mapping) -> Callable[[Mapping], dict] | None:
+        """What a server derives once a snapshot of these weights for its drafts (`DerivesServedTables`,
+        `decoder_drafts.served_tables`)."""
+        return decoder_drafts.served_tables(self, variables)
 
     def draft_context(self, prediction_inputs: Mapping) -> jax.Array:
         """The block drafter's context `[B, S, targets * D]` from `prediction_inputs`

@@ -148,6 +148,23 @@ def test_a_head_that_rounds_its_input_scores_each_correction_alone():
     assert not np.array_equal(given, scored(linear=True))
 
 
+def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it(source):
+    """A server derives a linear head's scores of the Markov readout once a snapshot (`served_tables`: the
+    rows' `[vocab, r]` in the dtype its drafted states take, read abstractly), and a draft reads them where
+    held (`MARKOV_FOLDED`): its logits are those of the draft that scores them itself, and tables of other
+    weights draft otherwise, so a reload derives them again."""
+    derive = jax.jit(source.model.served_tables(source.variables))
+    inputs, other = draw(0), moved(source.variables, jax.random.key(2), 0.1)
+
+    def logits(variables, derived_of):
+        return np.asarray(drafted(source.model, {**variables, **derive(derived_of)}, inputs)['logits'])
+
+    for variables in (source.variables, other):
+        np.testing.assert_array_equal(logits(variables, variables),
+                                      np.asarray(drafted(source.model, variables, inputs)['logits']))
+    assert not np.array_equal(logits(other, source.variables), logits(other, other))
+
+
 def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
     """At zero temperature every rejected draft is replaced by the target's own token, so Speculative
     decoding with the draft's blocks emits the greedy walk, a left-padded row included."""

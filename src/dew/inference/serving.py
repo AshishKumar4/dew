@@ -185,7 +185,14 @@ from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, ROW_CURSORS, SCALES, TABLE, l
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import Members, pack_projections, packed_layout
-from dew.nn.protocols import BlockDrafting, CrossAttending, LaneStates, ProjectionGroup, StagedStacks
+from dew.nn.protocols import (
+    BlockDrafting,
+    CrossAttending,
+    DerivesServedTables,
+    LaneStates,
+    ProjectionGroup,
+    StagedStacks,
+)
 from dew.nn.visibility import with_served_blocks
 from dew.sampling.decoding import Finishing, LogitsTransform, StopStrings
 from dew.sampling.guided import Grammar
@@ -337,6 +344,12 @@ class Server:
             self._hold_layout(model, variables)
             model, shapes = self.programs.fitted(model, variables)
             self.model = model
+            derive = model.served_tables(variables) if isinstance(model, DerivesServedTables) else None
+            self._derive: Callable[[Variables], Variables] | None = (None if derive is None
+                                                                      else jax.jit(derive))
+            """What the served model derives of its weights alone (`DerivesServedTables`), compiled once."""
+            self._derived: Variables = {} if self._derive is None else self._derive(variables)
+            """The tables it derived of the weights served now, handed every call beside them (`_served`)."""
             held = {leaf_name(path) for path, _ in
                     jax.tree_util.tree_leaves_with_path(shapes.decoder.cache)}
             self.group_fields = frozenset(name for name, leaf in GROUPS.items() if leaf in held)
@@ -360,9 +373,15 @@ class Server:
                                  f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
-            self.programs.open(model, shapes, variables)
+            self.programs.open(model, shapes, self._served)
             self._open()
             self.programs.open_movers(self._state_shapes)
+
+    @property
+    def _served(self) -> Variables:
+        """The weights served and the tables the model derived of them (`_derived`), as every call reads
+        them."""
+        return {**self.variables, **self._derived}
 
     @property
     def progress(self) -> Progress:
@@ -594,7 +613,7 @@ class Server:
         took = []
         for tokens in (1, width):
             seconds, self._resident, self._carried, failed = self.programs.seconds(
-                self.sizes.whole._replace(tokens=tokens), self.variables, self._resident, self._carried)
+                self.sizes.whole._replace(tokens=tokens), self._served, self._resident, self._carried)
             self._stopped(list(range(self.slots)))
             if failed.get() is not None:
                 self.release()
@@ -676,7 +695,7 @@ class Server:
         # Each array's shape, dtype and placement alone: the weights' are what `reload` places the next
         # weights by.
         self.programs.bindings.clear()
-        self.variables = abstract(self.variables)
+        self.variables, self._derived = abstract(self.variables), abstract(self._derived)
         if self.programs.apart is not None:
             self.programs.apart.variables = abstract(self.programs.apart.variables)
         self._resident, self._carried = abstract(self._resident), abstract(self._carried)
@@ -1101,15 +1120,19 @@ class Server:
         # weights, the rows and the cache it had (row 19428).
         packed = incoming if packed_already else pack_projections(incoming, self._weight_groups, Members)
 
-        def placed() -> tuple[Variables, Variables | None]:
+        def placed() -> tuple[Variables, Variables, Variables | None]:
             held = reloaded(packed, self.variables, borrowed=borrowed, pooled=self.programs.pooled)
-            return held, None if self.programs.apart is None else self.programs.apart.copied(held)
+            # The tables of the weights, derived where they are placed: a reload that fails deriving them
+            # leaves every process on the weights and tables it served.
+            with self.programs.context():
+                derived = {} if self._derive is None else jax.block_until_ready(self._derive(held))
+            return held, derived, None if self.programs.apart is None else self.programs.apart.copied(held)
 
-        (served, copied), _ = self.programs.agreed("reloaded weights", placed, lambda _: None)
+        (served, derived, copied), _ = self.programs.agreed("reloaded weights", placed, lambda _: None)
         with self.programs.context():
             opening = self._store_opening(served, self.progress if progress is None else progress)
         replay = self._seated_again()
-        self.variables = served
+        self.variables, self._derived = served, derived
         if self.programs.apart is not None and copied is not None:
             self.programs.apart.variables = copied
         self.programs.bindings.clear()
@@ -1457,7 +1480,7 @@ class Server:
                    for slot, row in self._rows.items()]
             launched = time.perf_counter()
             error, (self._resident, self._carried, told) = self.programs.run(
-                call, self.variables, self._resident, self._carried)
+                call, self._served, self._resident, self._carried)
             # On its way home as it is made, so the step that reads it waits for no copy.
             told.words.copy_to_host_async()
             made = _InFlight(error, told, ran, self.programs.step_of(call), launched, self.steps)
