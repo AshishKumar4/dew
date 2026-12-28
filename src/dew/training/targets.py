@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING
 
-from dew._devices import DEW_SHARE
+from dew._devices import CUDA_LOWERINGS, DEW_SHARE
 
 if TYPE_CHECKING:
     from dew.checkpoints import Resume
@@ -39,19 +39,20 @@ class LowerFor:
 class AheadTarget:
     """Where a configured run compiles its first step ahead and saves it, training nothing (`RunConfig.lower`,
     `dew lower run.json target:ahead --target.generation sm90 --target.devices 8 --target.path step.dew-aot`):
-    for XLA's CUDA compiler, which needs the CUDA plugin and no GPU, written with what it costs (each device's
-    peak bytes and the step's FLOPs, read before booking the GPUs), for `devices` GPUs of the CUDA
-    `generation` (`compile_only_gpus`), or the `devices` TPUs of the TPU topology it names ('v5e:4x4',
-    `compile_only_tpus`), which this host need not have, written to `path` (`AheadOfTime.save`).
+    by the compiler `platform` names, XLA's CUDA backend or Rime's PJRT plugin, which needs its plugin and no
+    GPU, written with what it costs (each device's peak bytes and the step's FLOPs, read before booking the
+    GPUs), for `devices` GPUs of the CUDA `generation` (`compile_only_gpus`), or the `devices` TPUs of the TPU
+    topology it names ('v5e:4x4', `compile_only_tpus`), which this host need not have, written to `path`
+    (`AheadOfTime.save`).
     `capacity_gib` states each GPU's memory, its total as the GPU states it, once: the run's own plan there is
     made and reported against the allocator's limit derived from it (`compile_ahead`), the offline answer to
     what fits, a run with its remat set told of no rung but its own. A host's own `topology` states its GPUs'
     memory instead, and a TPU topology its own. The links it compiles with are the run's
     (`Diagnostics.links`), which no compile-only device measures. To ask what fits beside a run's remat,
-    compile it ahead once at each remat its fit policy takes (`FitPolicy.remat`) and compare the plans. Such a
-    file is XLA's untuned program for those GPUs, which a run handed it does not run (`AheadOfTime.runnable`):
-    a file a run takes is compiled over the GPU host's own `topology`, with that host's compilation cache once
-    a run there has tuned the step."""
+    compile it ahead once at each remat its fit policy takes (`FitPolicy.remat`) and compare the plans. XLA's
+    file is its untuned program for those GPUs, which a run handed it does not run (`AheadOfTime.runnable`):
+    one a run takes is compiled over the GPU host's own `topology`, with that host's compilation cache once a
+    run there has tuned the step. Rime tunes nothing on a device, so a run on such a GPU takes its file."""
 
     generation: str
     devices: int
@@ -82,10 +83,19 @@ class AheadTarget:
     Dew's own as Dew prepares a training process, or the run's named one. Its plan is admitted against the
     limit it derives (`StatedGpu.share`), not this process's own share, which a prepare packed beside
     another job holds of its own GPU alone (row 7644: 6.78 GiB of an 80 GiB target)."""
+    platform: str = "cuda"
+    """The PJRT platform the GPUs' step compiles for (`dew._devices.CUDA_LOWERINGS`), the one the run that
+    loads it runs on: XLA's CUDA compiler's (`cuda`), or Rime's PJRT plugin's (`rime_cuda`), whose plugin
+    makes the generation's GPUs offline as XLA's does (`compile_only_gpus`). Named, as a host compiling
+    ahead runs on its CPU, whichever platform its GPUs' run takes."""
 
     def __post_init__(self) -> None:
         if not 0 < self.share <= 1:
             raise ValueError(f"a pool's share of a GPU is in (0, 1], not {self.share!r}")
+        if self.platform not in CUDA_LOWERINGS:
+            raise ValueError(f"a GPU's step compiles for one of {CUDA_LOWERINGS}, not {self.platform!r}")
+        if ":" in self.generation and self.platform != "cuda":
+            raise ValueError(f"a TPU topology ({self.generation}) compiles for its TPUs, not {self.platform}")
 
     @property
     def memory(self) -> int | None:

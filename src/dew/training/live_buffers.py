@@ -42,7 +42,6 @@ import jax.numpy as jnp
 import rime as _rime
 from jax._src import ad_checkpoint
 
-from dew._pool import RIME_PLATFORMS
 from dew.nn.kernels.outputs import OUTPUT_DIMS
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import array_bytes, call_scratch, element_type, kernel_launch, xla_gemm
@@ -182,7 +181,7 @@ def assignment_of(executable: jax.stages.Compiled) -> Assignment | RimePlan | No
     serving no executable metadata) or the compile holds no module (`hlo.compiled_modules`: no executable),
     or one of no buffer: a compile XLA stopped before optimizing, its entry arguments alone over its memory
     limit (`memory.LIMIT_EXIT`), whose allocations are its arguments' sizes and nothing it assigned."""
-    if _rime_compiled(executable):
+    if hlo.rime_compiled(executable):
         return RimePlan.of(executable)
     assignment, argument = _stated(executable)
     if assignment is None or not (modules := hlo.compiled_modules(executable)):
@@ -190,13 +189,6 @@ def assignment_of(executable: jax.stages.Compiled) -> Assignment | RimePlan | No
     (module,) = modules
     read = Assignment(assignment, module, argument)
     return read if read.buffers else None
-
-
-def _rime_compiled(executable: jax.stages.Compiled) -> bool:
-    """Whether Rime's PJRT plugin compiled `executable` (`RIME_PLATFORMS`): by the devices its first
-    sharding places it on, one program's platform."""
-    shardings = jax.tree.leaves((executable.input_shardings, executable.output_shardings))
-    return bool(shardings) and next(iter(shardings[0].device_set)).platform in RIME_PLATFORMS
 
 
 class _Described(TypedDict):

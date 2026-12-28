@@ -614,12 +614,11 @@ def modules_held() -> contextlib.AbstractContextManager[None]:
 
 def rime_compiled(compiled: jax.stages.Compiled) -> bool:
     """Whether Rime's PJRT plugin compiled `compiled` (`RIME_PLATFORMS`): to a plan of its own, of which no
-    HLO module is. A program compiled for devices this process has not (`communicators.loaded_program`) XLA
-    compiled."""
-    from dew.communicators import loaded_program
-
-    loaded = loaded_program(compiled)
-    return loaded is not None and any(device.platform in RIME_PLATFORMS for device in loaded.devices)
+    HLO module is. Read off the devices its first sharding places it on, one program's platform, attached or
+    compile-only (`compile_only_gpus`): a program compiled ahead for Rime's GPUs on a host that has none is
+    Rime's too."""
+    shardings = jax.tree.leaves((compiled.input_shardings, compiled.output_shardings))
+    return bool(shardings) and next(iter(shardings[0].device_set)).platform in RIME_PLATFORMS
 
 
 def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | None:

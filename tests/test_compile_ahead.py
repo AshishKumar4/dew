@@ -26,6 +26,7 @@ from kernel_compile import gate_generations
 from model_support import TINY_DECODER, attending, memory_limited_to
 from token_support import token_rows
 
+from dew._devices import CUDA_LOWERINGS
 from dew._records import listed, record
 from dew.data.pipeline import DeviceStep
 from dew.nn.kernels.generation import chosen as attended
@@ -1886,11 +1887,15 @@ def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_r
 
 
 @pytest.mark.usefixtures("libtpu_shared")
-def test_a_configured_run_compiles_its_step_ahead_for_a_tpu_topology_with_its_stated_links(tmp_path):
-    """`AheadTarget.generation` names a TPU topology as well as a CUDA generation: the run
-    compiles its first step for that topology's compile-only devices here, through the plan a run takes,
-    and writes it as any step compiled ahead (ledger 2551). The links it compiles with are the run's own
-    (`diagnostics.links`), which the step records (ledger 2552)."""
+@pytest.mark.parametrize(("target", "compiler"), [
+    (AheadTarget("v5e:2x2", 4), "xla"),
+    (AheadTarget("sm90", 2, capacity_gib=80.0, platform="rime_cuda"), "rime")], ids=("tpu", "rime"))
+def test_a_configured_run_compiles_its_step_ahead_for_absent_devices_with_its_stated_links(
+        target, compiler, tmp_path):
+    """A run compiles its first step for the compile-only devices its target names, a TPU topology's or the
+    GPUs Rime's PJRT plugin makes of a CUDA generation, through the plan a run takes, and writes it as any
+    step compiled ahead: what compiled it, its peak and its FLOPs (ledger 2551, row 20732). The links it
+    compiles with are the run's own (`diagnostics.links`), which the step records (ledger 2552)."""
     from run_kinds import lm
 
     from dew.config.lm import LMRunConfig
@@ -1905,12 +1910,29 @@ def test_a_configured_run_compiles_its_step_ahead_for_a_tpu_topology_with_its_st
                            "--diagnostics.links",
                            json.dumps(links)], default=default)
     with pytest.raises(CompiledAhead) as ended:
-        run.lower(AheadTarget(generation="v5e:2x2", devices=4, path=str(path)))
+        run.lower(dataclasses.replace(target, path=str(path)))
     assert ended.value.code == 0
     saved = AheadOfTime.load(path)
-    assert (saved.generation, saved.devices) == ("v5e", 4) and saved.peak_bytes > 0
+    assert (saved.generation, saved.devices) == (target.generation.split(":")[0], target.devices)
+    assert saved.built is not None and saved.built.compiler == compiler
+    assert saved.peak_bytes > 0 and saved.flops is not None and saved.flops.hardware > 0
     assert saved.links["tensor"].bytes_per_second == 4.5e11
     assert not runs.exists()
+
+
+@pytest.mark.parametrize("platform", CUDA_LOWERINGS)
+def test_a_hosts_serialized_topology_states_its_gpus_memory_to_the_compiler_it_names(platform, tmp_path):
+    """The GPUs a target reads off a host's serialized topology are admitted against the memory that host's
+    own state, whichever compiler wrote it: XLA's in its topology's proto, Rime's on each device."""
+    from jax.experimental import topologies
+
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.training.ahead import stated_limit
+
+    host, topology = compile_only_gpus("sm90", 2, 40 * 2**30, platform=platform), tmp_path / "topology"
+    topology.write_bytes(topologies.TopologyDescription(list(host)).serialize())
+    target = AheadTarget("sm90", 2, topology=str(topology), platform=platform)
+    assert stated_limit(target.compile_only()) == stated_limit(host)
 
 
 CLOCKED = ["--trainer.examples", "48", "--trainer.eval-every", "3", "--trainer.checkpoint-every", "3",

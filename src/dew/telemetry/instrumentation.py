@@ -1515,9 +1515,10 @@ def _waiting() -> None:
 
 
 def _count_into(compiled: jax.stages.Compiled, held: Produced[StepFlops | None]) -> None:
-    """`compiled`'s count (`hlo_flops`) into `held`, or the error that ended it (`_failed`)."""
+    """`compiled`'s count (`hlo_flops`, or Rime's own, `rime_flops`) into `held`, or the error that ended it
+    (`_failed`)."""
     try:
-        flops = hlo_flops(compiled)
+        flops = rime_flops(compiled) if hlo.rime_compiled(compiled) else hlo_flops(compiled)
     except BaseException as failed:
         _failed(compiled, held, failed)
     else:
@@ -1906,6 +1907,26 @@ def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tup
                              described[each.name].traced | completed.traced, sum(completed.buffers),
                              each.asynchronous, len(work), _summed(work), completed.buffers))
     return tuple(found)
+
+
+RIME_FLOPS = ("hardware_flops", "bounded_flops", "unsized_launches")
+"""The FLOPs Rime's PJRT plugin states of every program it compiles, in its cost analysis (`rime_flops`)."""
+
+
+def rime_flops(compiled: jax.stages.Compiled) -> StepFlops:
+    """One call's FLOPs as Rime's PJRT plugin states them of its plan, which no HLO module is
+    (`cost_analysis`, `RIME_FLOPS`): every product its launches run (`hardware_flops`), those counted at a
+    stated bound (`bounded_flops`) and the launches whose work it could not size (`unsized_launches`), with
+    the model's share of them (`model_flops`) where the program states which products a remat recomputes.
+    Where it does not, the model's FLOPs are the hardware's at most: counted so and bounded, as the names
+    its utilizations are logged by say (`StepFlops.bound`), never guessed."""
+    cost = compiled.cost_analysis()
+    assert cost is not None, "Rime's plugin states the cost of every program it compiles"
+    hardware, bounded, unsized = (float(cost[key]) for key in RIME_FLOPS)
+    model = cost.get("model_flops")
+    if model is None:
+        return StepFlops(hardware, hardware, unsized, hardware)
+    return StepFlops(float(model), hardware, unsized, bounded)
 
 
 def hlo_flops(source: str | jax.stages.Compiled) -> StepFlops | None:
