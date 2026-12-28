@@ -37,6 +37,7 @@ from dew.nn.kv_rings import (
     Reading,
     first_name,
     in_later_pass,
+    later_store,
     ring_places,
     ring_spec,
     ring_written,
@@ -95,12 +96,12 @@ def opened(module: CausalSelfAttention, spec: KVSpec, key, *, valid) -> tuple[ja
     return positions, Reading(first, positions, own)
 
 
-def shared_name(module: CausalSelfAttention, kv_store: dict) -> str | None:
-    """The name a layer sharing another's keys reads them under: in a loop's later pass, its provider's
-    first pass's where the provider is a later pass's too (`kv_rings.first_name`), else the provider's."""
+def shared_entry(module: CausalSelfAttention, kv_store: dict) -> tuple:
+    """What a layer sharing another's keys reads of them: in a loop's later pass its provider's first pass's
+    where the provider is a later pass's too (`kv_rings.later_store`), else the provider's publication."""
     name = module.ctx.kv_store_key
-    first = first_name(name)
-    return first if in_later_pass() and first in kv_store else name
+    held = later_store(kv_store).get(first_name(name)) if in_later_pass() else None
+    return kv_store[name] if held is None else held
 
 
 def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, value: jax.Array, places,
@@ -138,7 +139,7 @@ def ringed(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, v
     if append.own is not None:
         own = _windowed(*append.own(key, value), append.positions, window)
         if kv_store is not None:
-            kv_store[window_name(module.ctx.kv_store_key)] = own
+            later_store(kv_store)[window_name(module.ctx.kv_store_key)] = own
         return own
     keys, values, places = ring_written(module, ring(module, key.shape[0], window), key, value,
                                          append.positions)
@@ -151,7 +152,7 @@ def shared_window(kv_store: dict, name: str | None, key: jax.Array, value: jax.A
     """A later pass's own keys of its `window` where its layer shares another's (`name`'s) keys: its
     provider's, a later pass's own (`ringed`), else the provider's keys `key` and `value` at those places,
     which every pass reads alike (a provider before the block), so both sources hold the recent ones."""
-    held = kv_store.get(window_name(name))
+    held = later_store(kv_store).get(window_name(name))
     return _windowed(key, value, positions, window) if held is None else held
 
 
@@ -220,6 +221,21 @@ def both(values: jax.Array, shared: PassKV | OwnWindow | None) -> jax.Array:
         return jnp.concatenate([laid, jnp.take_along_axis(
             laid, jnp.broadcast_to(at, (*laid.shape[:-1], own)), axis=-1)], axis=-1)
     return jnp.concatenate([values, values], axis=-1)
+
+
+def stored(shared: PassKV | OwnWindow | None, keys: int) -> int:
+    """Of a call's `keys`, those of its store: a later pass's cached call's beside its own of its window
+    (`cached`), every one else."""
+    return keys - shared.places.shape[1] if isinstance(shared, OwnWindow) else keys
+
+
+def slots(shared: PassKV | OwnWindow | None, keys: int) -> jax.Array:
+    """A cached call's `keys`' slots: its store's in order, then a later pass's own keys' (`cached`, -1 where
+    none is held)."""
+    if not isinstance(shared, OwnWindow):
+        return jnp.arange(keys)
+    rows, own = shared.places.shape
+    return jnp.concatenate([jnp.broadcast_to(jnp.arange(keys - own), (rows, keys - own)), shared.places], -1)
 
 
 class Sources(NamedTuple):
@@ -378,7 +394,10 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     laid = _masked(masking, key, jnp.concatenate([masking.value, own.values], axis=-3),
                    jnp.concatenate([places, jnp.take_along_axis(places, at, axis=-1)], axis=-1),
                    jnp.concatenate([seen, mine], axis=-1), mask_kernel(masking.query, key, decode=True))
-    return laid if queries > 1 else laid._replace(carried=carried(masking.query, own, mine, softcap))
+    # A step whose store a caller's mask, validity, runs or forks read is no plain step: it reads both laid.
+    if queries > 1 or masking.mask is not masking.cursor:
+        return laid
+    return laid._replace(carried=carried(masking.query, own, mine, softcap))
 
 
 def carried(query: jax.Array, own: OwnWindow, seen: jax.Array, softcap: float | None) -> composites.Carried:

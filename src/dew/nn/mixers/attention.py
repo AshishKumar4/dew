@@ -102,7 +102,6 @@ from dew.nn.kv_cache import (
     within_reach,
     written_as,
 )
-from dew.nn.kv_rings import carried_attention
 from dew.nn.local_attention import local_attention
 from dew.nn.mixer_base import MixerBase, MixerContext, PassKV
 from dew.nn.mixers import pass_keys
@@ -1056,7 +1055,7 @@ class CausalSelfAttention(nn.Module):
             if kv_store is None or self.ctx.kv_store_key not in kv_store:
                 raise ValueError(f"layer shares K/V under {self.ctx.kv_store_key!r} but no provider "
                                  "stashed them; the model has to pass one kv_store dict down its layer stack")
-            key, value, positions, *held = kv_store[pass_keys.shared_name(self, kv_store)]
+            key, value, positions, *held = pass_keys.shared_entry(self, kv_store)
             missing = sorted(set(self._group_fields()) - set(held[1])) if decode else []
             if missing:
                 raise ValueError(f"layer shares K/V under {self.ctx.kv_store_key!r} and reads {missing}, "
@@ -1191,7 +1190,7 @@ class CausalSelfAttention(nn.Module):
             position_bias = attention_metadata.position_bias
             if decode:
                 # Stated over the cache's slots, of which the call may read its rows' first alone.
-                position_bias = within_reach(position_bias, masking.key.shape[-3])
+                position_bias = within_reach(position_bias, pass_keys.stored(shared, masking.key.shape[-3]))
             position_bias = pass_keys.both(position_bias, shared)
             bias = position_bias if bias is None else bias + position_bias
         bias = paired_bias(bias) if paired and bias is not None else bias
@@ -1199,9 +1198,10 @@ class CausalSelfAttention(nn.Module):
             return bias
         batch, length, keys = x.shape[0], x.shape[1], masking.key.shape[-3]
         if decode:
-            query_slots, key_slots = positions, jnp.arange(keys) if shared is None else masking.key_places
+            query_slots, key_slots = positions, pass_keys.slots(shared, keys)
         elif shared is not None or keys == length:
-            query_slots, key_slots = counted, counted if shared is None else masking.key_places
+            # A later pass's first source holds its call's own tokens: their slots twice.
+            query_slots, key_slots = counted, jnp.concatenate([counted] * (1 + (shared is not None)), -1)
         else:
             raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
                              f"{keys} keys are not its {length} tokens")
@@ -1956,8 +1956,9 @@ class CausalSelfAttention(nn.Module):
             self.sow(QK, "kv_heads", jnp.asarray(key.shape[-2]))
             self.sow(QK, "head_dim", jnp.asarray(query.shape[-1]))
         dropping = bool(self.ctx.attention_dropout_rate and train)
-        plain_step = (not dropping and append is not None and (mask is cursor or carried is not None)
-                      and S == 1 and bias is None and not sowing and not self.projected_sinks)
+        plain_step = (not dropping and append is not None and S == 1 and bias is None and not sowing
+                      and not self.projected_sinks
+                      and (mask is cursor or self._carries(append.store, query, carried, sinks, starts)))
         assert not (plain_step and prologues), "a cached step's heads are rotated as its cache keeps them"
         if plain_step:
             at = jnp.asarray(positions).reshape(B, S)[:, 0]
@@ -2005,8 +2006,8 @@ class CausalSelfAttention(nn.Module):
         """Run one decode step through a paged kernel when available, else gathered `_decode_attention`,
         its output gated by `gate` where given: the gathered call's template takes it (`output_hook`), the
         paged kernel's output after it. Given `at` `[rows, S, K]`, a row's S queries each read slots of their
-        own (`KVStore.decode`'s), `dense_kv` their copy. From a `carried` state, the store's rows where the
-        kernel takes none (`kv_rings.carried_attention`)."""
+        own (`KVStore.decode`'s), `dense_kv` their copy; from a `carried` state, which only a paged kernel
+        takes (`_carries`)."""
         if route is not None:
             paged = route[0]
         elif sinks is not None and sinks.ndim == 3:
@@ -2015,12 +2016,10 @@ class CausalSelfAttention(nn.Module):
         else:
             paged = self._paged_route(store, query_step, starts is not None, sinks, at, carried is not None)
         kernel = None if paged is None else store.paged_of(generation.published(paged))
-        out = (store.decode(query_step, paged_reads, kernel, self.ctx.attn_logit_softcap, starts, sinks, at,
-                            carried) if kernel is not None else None if carried is None else
-               carried_attention(query_step, *store.read(), paged_reads, starts, sinks, carried,
-                                 softcap=self.ctx.attn_logit_softcap))
-        if out is not None:
-            out = out[:, None] if gate is None else gated(out[:, None], gate, self.ctx.output_gate_activation)
+        if kernel is not None:
+            out = store.decode(query_step, paged_reads, kernel, self.ctx.attn_logit_softcap, starts, sinks,
+                               at, carried)[:, None]
+            out = out if gate is None else gated(out, gate, self.ctx.output_gate_activation)
             return checkpoint_name(out, Residual.CONTEXT)
         key, value = dense_kv() if callable(dense_kv) else dense_kv
         return self._decode_attention(query_step[:, None], key, value, dense_reads, starts, sinks,
@@ -2282,6 +2281,15 @@ class CausalSelfAttention(nn.Module):
                                                            self.ctx.force_fp32_for_softmax),
                                  named=chosen_attention(), windowed=windowed, sinks=sinks,
                                  kept=None if at is None else at.shape[-1], carried=carried)
+
+    def _carries(self, store, query, carried, sinks, starts) -> bool:
+        """Whether a step reads its store from a `carried` state (a loop's later pass's own keys,
+        `pass_keys.carried`): where its paged route, with its window's starts and without, names a kernel
+        taking it (`kv_cache.RIME_PAGED`), as that route honors the step's arithmetic and its products'
+        owner; else it reads both sources laid together through the layer's attention."""
+        return carried is not None and all(
+            (route := self._paged_route(store, query[:, 0], windowed, sinks, carried=True)) is not None
+            and store.paged_of(route) is not None for windowed in {starts is not None, False})
 
     def _decode_masks(self, positions, rows: int, key_length: int, valid, history: dict[str, jax.Array]
                       ) -> tuple[jax.Array, jax.Array | None]:

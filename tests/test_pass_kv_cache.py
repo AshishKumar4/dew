@@ -2,6 +2,8 @@
 the first pass's whole store read where it lies (`kv_rings.FIRST_PASS`), each later pass's own keys of its
 window in a ring (`kv_rings.ring_written`), and a speculative verify's ring kept a token at a time."""
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,10 +17,14 @@ from test_loop import VOCAB, tiny
 from dew._rime import composites
 from dew.nn import attention_rime, kv_cache, kv_rings
 from dew.nn.attention_masks import spans as key_spans
+from dew.nn.attention_terms import RelativeBias
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation
-from dew.nn.kv_cache import STAGED, KVCache
+from dew.nn.kv_cache import STAGED, KVCache, materialized, reaching
+from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers import AttentionMixer
+from dew.nn.mixers.attention import CausalSelfAttention
 from dew.nn.mixers.parallel import ParallelBranch, ParallelMixer
 from dew.nn.staged_steps import committed
 from dew.registry import mixers
@@ -32,28 +38,35 @@ def _looped(window: int, **fields):
     return tiny(dtype="float32", loop=Loop(3, step_norm=False, pass_kv_window=window), **fields)
 
 
-def _calls(model, calls, **given):
+def _calls(model, calls, *, sliced=None, **whole):
     """`model`'s cached calls over a row's tokens, each `(lo, hi)` its tokens `lo` to `hi` after the call
-    before (`decode_steps`), their logits joined along the sequence; `given` the call's other inputs over
-    the whole row (`attention_mask`, `block_groups`), each call its own of them."""
+    before (`decode_steps`), their logits joined along the sequence: `sliced` the call's inputs over the
+    whole row (`attention_mask`, `block_groups`), each call its own of them, and `whole` those every call
+    takes as they are (a cache's key validity over its slots, a row's count of passes)."""
     made, step = decode_steps(model)
 
     def run(variables, ids):
         cache, outputs = made(variables, ids.shape[0]), []
         for lo, hi in calls:
-            logits, cache = step(variables, cache, ids[:, lo:hi],
-                                 **{name: field[:, lo:hi] for name, field in given.items()})
+            logits, cache = step(variables, cache, ids[:, lo:hi], **whole,
+                                 **{name: field[:, lo:hi] for name, field in (sliced or {}).items()})
             outputs.append(logits)
         return jnp.concatenate(outputs, axis=1)
 
     return run
 
 
-def _uncached(model, calls):
+def _uncached(model, calls, *, prefixed=None, **whole):
     """`model`'s uncached forward at each of `calls` over the sequence up to its last token, at the width the
-    call reads (`called_outputs`): a cached call's reference."""
+    call reads (`called_outputs`): a cached call's reference, `prefixed` its inputs over the whole row cut
+    to the forward's tokens, `whole` those it takes as they are."""
     forward = jax.jit(model.apply)
-    return lambda variables, ids: called_outputs(lambda length: forward(variables, ids[:, :length]), calls)
+
+    def run(variables, ids):
+        return called_outputs(lambda length: forward(variables, ids[:, :length], **whole, **{
+            name: field[:, :length] for name, field in (prefixed or {}).items()}), calls)
+
+    return run
 
 
 CALLS = {"a token at a time": [(0, PROMPT), *((at, at + 1) for at in range(PROMPT, LENGTH))],
@@ -150,7 +163,7 @@ def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole():
     windows count them (`pass_keys.real_tokens`): the last token's logits on par (check 1)."""
     looped = _looped(1)
     mask = jnp.asarray([[1, 0, 1]] * ROWS)
-    cached = _calls(looped, [(0, 3)], attention_mask=mask)
+    cached = _calls(looped, [(0, 3)], sliced={"attention_mask": mask})
     forward = jax.jit(lambda variables, ids, model=looped: model.apply(variables, ids, attention_mask=mask))
     wide = jax.jit(lambda variables, ids: looped.clone(dtype=jnp.float64).apply(variables, ids,
                                                                                 attention_mask=mask))
@@ -201,7 +214,7 @@ def test_a_later_passs_prefill_under_bidirectional_blocks_reads_no_later_key_of_
         return called_outputs(lambda length: forward(variables, ids[:, :length], blocks[:, :length]), split)
 
     wide = looped.clone(dtype=jnp.float64)
-    assert_as_exact(_calls(looped, split, block_groups=blocks), dew_path(uncached),
+    assert_as_exact(_calls(looped, split, sliced={"block_groups": blocks}), dew_path(uncached),
                     model_draw(looped, (ROWS, LENGTH), VOCAB),
                     "a later pass's prefill under bidirectional blocks", seeds=FEWEST_SEEDS,
                     truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids, block_groups=blocks)))
@@ -260,19 +273,127 @@ def test_rimes_decode_from_a_carried_state_is_the_carried_meaning():
                     seeds=FEWEST_SEEDS)
 
 
-def test_a_later_passs_step_on_a_gpu_reads_its_first_passs_store_where_it_lies():
-    """A looped decoder's one-token step traced for an H100: each later pass's attention reads its first
-    pass's store through Rime's decode, where the store lies, from the state of its own keys of its window
-    (`pass_keys.carried`), the two sources never laid one after the other; a first pass's step over its
-    dense store asks no paged decode."""
+ROUTED = {"a cursor step": ({}, {}, {"rime"}),
+          "a caller's key validity": ({}, {"attention_key_valid": np.arange(64) != 1}, set()),
+          "a softmax outside fp32": ({"force_fp32_for_softmax": False}, {}, set())}
+"""A later pass's one-token step traced for an H100: the model's fields, the step's inputs, and the kernels
+its paged decode takes."""
+
+
+@pytest.mark.parametrize("case", list(ROUTED))
+def test_a_later_passs_step_on_a_gpu_reads_its_first_passs_store_where_it_lies(case):
+    """A looped decoder's one-token step traced for an H100: where the step's mask is its cursor's and Rime's
+    decode honors its arithmetic, each later pass's attention reads its first pass's store through that
+    decode, where the store lies, from the state of its own keys of its window (`pass_keys.carried`), the
+    two sources never laid one after the other, and a first pass's step over its dense store asks no paged
+    decode. A step whose keys a caller's validity hides, or whose softmax runs outside fp32, which no paged
+    decode takes (`kv_cache.RIME_PAGED`'s requirements), reads both sources through the layer's attention."""
+    fields, given, kernels = ROUTED[case]
     looped = tiny(dtype="bfloat16", emb_features=128, num_heads=4, num_kv_heads=2, head_dim=64,
-                  mlp_features=128, max_seq_len=64, loop=Loop(3, step_norm=False, pass_kv_window=2))
+                  mlp_features=128, max_seq_len=64, loop=Loop(3, step_norm=False, pass_kv_window=2),
+                  **fields)
     variables, ids = model_draw(looped, (ROWS, PROMPT), VOCAB)(0)
     cache = jax.eval_shape(lambda variables: allocated_cache(looped, variables, ROWS), variables)
+    inputs = {name: jnp.asarray(np.broadcast_to(field, (ROWS, *field.shape)))
+              for name, field in given.items()}
 
     def step(variables, cache, ids):
-        return looped.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"])
+        return looped.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"], **inputs)
 
     routes = traced_routes("sm90", step, variables, cache, ids[:, :1])
     paged = [route.kernel for route in routes if route.choice is generation.Choice.PAGED_DECODE]
-    assert paged and set(paged) == {"rime"}, routes
+    assert set(paged) == kernels, routes
+
+
+def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot():
+    """A layer's position bias over its paged cache's 16 slots (`AttentionMetadata.position_bias`), its calls
+    reaching 8 of them (`kv_cache.reaching`): a later pass's cached call reads it at its first pass's
+    store's slots and at its own keys' of its window (`pass_keys.both`), as its uncached passes read it over
+    their own tokens: each call's output on par (check 1)."""
+    capacity, length, rows, features = 16, 7, 2, 32
+    calls = [(0, 4), (4, 5), (5, 7)]
+
+    def layer(dtype):
+        return CausalSelfAttention(ctx=MixerContext(
+            emb_features=features, num_heads=4, num_kv_heads=2, head_dim=8, max_seq_len=capacity,
+            dtype=dtype, kv_cache=KVCache(page_size=4), pass_kv="first", pass_kv_window=1))
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        params = layer(jnp.float32).init(keys[0], jnp.zeros((rows, length, features)), MixerCall())
+        first, later = (jax.random.normal(at, (rows, length, features)) for at in keys[1:3])
+        return params, first, later, jax.random.normal(keys[3], (1, 4, capacity, capacity))
+
+    def cached(params, first, later, table):
+        # The first pass's call, then the later pass's beside its store (`kv_rings.with_first`'s form).
+        module, outputs = layer(jnp.float32), []
+        held, own = materialized(module.cache_spec(rows)), materialized(module.cache_spec(rows, later=True))
+        for lo, hi in calls:
+            call = MixerCall(decode=True, metadata=AttentionMetadata(position_bias=table[:, :, lo:hi]))
+            with reaching(8):
+                held = module.apply({**params, "cache": held}, first[:, lo:hi], call,
+                                    mutable=["cache"])[1]["cache"]
+                with kv_rings.later_pass():
+                    out, made = module.apply({**params, "cache": {**own, kv_rings.FIRST_PASS: held}},
+                                             later[:, lo:hi], call, mutable=["cache"])
+            own = kv_rings.without_first(made["cache"], ((),))
+            outputs.append(out)
+        return jnp.concatenate(outputs, axis=1)
+
+    def uncached(dtype):
+        module = layer(dtype)
+
+        def passes(params, first, later, table):
+            def upto(length):
+                store = {}
+                call = MixerCall(metadata=AttentionMetadata(position_bias=table[:, :, :length, :length]),
+                                 kv_store=store)
+                module.apply(params, first[:, :length], call)
+                return module.apply(params, later[:, :length], dataclasses.replace(call, kv_store=store))
+            return called_outputs(upto, calls)
+        return passes
+
+    assert_as_exact(jax.jit(cached), dew_path(jax.jit(uncached(jnp.float32))), draw,
+                    "a later pass's position bias over a reaching cache", seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(uncached(jnp.float64)))
+
+
+def test_a_later_passs_relative_bias_scores_a_packed_caches_keys_at_their_slots():
+    """A later pass's relative bias (`RelativeBias`) over a cache of packed documents, each document's tokens
+    at places of its own ([0, 1, 0, 1, 2, ...]): its cached calls score each key at its slot, the store's
+    and its own window's alike (`pass_keys.slots`), as its uncached call scores its tokens' slots
+    (`counted`), never a slot against a place: each step's logits on par (check 1)."""
+    looped = tiny(dtype="float32", mixer=AttentionMixer(relative_bias=RelativeBias(rank=2, extent=6)),
+                  loop=Loop(3, step_norm=False, pass_kv_window=2))
+    documents = jnp.asarray([[1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4]] * ROWS)
+    drawn = model_draw(looped, (ROWS, LENGTH), VOCAB)
+
+    def draw(seed):
+        variables, ids = drawn(seed)
+        key = jax.random.key(seed)
+        params = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: jax.random.normal(jax.random.fold_in(key, len(jax.tree_util.keystr(path))),
+                                                 leaf.shape, leaf.dtype)
+            if jax.tree_util.keystr(path).endswith("['relative_bank']") else leaf, variables["params"])
+        return {**variables, "params": params}, ids
+
+    split, given = CALLS["a token at a time"], {"segment_ids": documents}
+    wide = looped.clone(dtype=jnp.float64)
+    assert_as_exact(_calls(looped, split, sliced=given), dew_path(_uncached(looped, split, prefixed=given)),
+                    draw, "a later pass's relative bias over packed documents", seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids, **given)))
+
+
+def test_a_loops_shared_keys_decode_a_count_of_passes_a_row():
+    """A looped block whose layer shares its provider's keys, decoded at a count of passes a row (one, then
+    three): what a later pass publishes for its block's layers alone stays within the pass
+    (`kv_rings.later_store`), so a row running its passes and one holding them leave alike what the layers
+    after the block read: each step's logits on par with the uncached forward's at those counts (check 1)."""
+    looped = _shared("a sharer and its provider in the block")
+    counts, split = jnp.asarray([1, 3]), CALLS["a token at a time"]
+    wide = looped.clone(dtype=jnp.float64)
+    assert_as_exact(_calls(looped, split, loop_passes=counts),
+                    dew_path(_uncached(looped, split, loop_passes=counts)),
+                    model_draw(looped, (ROWS, LENGTH), VOCAB), "shared keys decoded at a count a row",
+                    seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids, loop_passes=counts)))

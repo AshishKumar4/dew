@@ -63,6 +63,23 @@ def in_later_pass() -> bool:
     return _LATER.get()
 
 
+LATER = "later_pass"
+"""Where a loop's later pass publishes what its block's own layers alone read (`later_store`)."""
+
+
+def later_store(kv_store: dict) -> dict:
+    """The publications of a loop's later pass in `kv_store` that its block's layers alone read: a provider's
+    first pass's store (`first_name`) and its own keys of its window (`window_name`), which the pass leaves
+    behind (`block_left`), so what the block leaves the layers after it, or a count's other branch, is
+    every pass's alike."""
+    return kv_store.setdefault(LATER, {})
+
+
+def block_left(kv_store: dict | None) -> dict | None:
+    """`kv_store` as a pass leaves its block: without its later pass's own publications (`later_store`)."""
+    return None if kv_store is None else {name: held for name, held in kv_store.items() if name != LATER}
+
+
 def first_name(name: str | None) -> str:
     """The name a later pass's layer publishes its first pass's store under (`Reading.publishes`), which a
     layer sharing its keys in a later pass reads as its own first pass's."""
@@ -143,7 +160,7 @@ class Reading(Append):
         """The first pass's read under its own name (`first_name`), and where the pass keeps its own store
         whole (`own`, its keys written, `pass_keys.ringed`) that store's under `name`, its tokens' slots,
         places and history the first pass's, of the same tokens."""
-        kv_store[first_name(name)] = entry
+        later_store(kv_store)[first_name(name)] = entry
         if self.own is not None:
             kv_store[name] = (*self.own.store.read(), *entry[2:])
 

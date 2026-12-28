@@ -56,7 +56,7 @@ from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import holding
 from ..kv_retention import kept_rows
-from ..kv_rings import later_pass
+from ..kv_rings import block_left, later_pass
 from ..mixer_base import MixerBase
 from ..moe import passed_with
 from ..pass_rules import (
@@ -338,9 +338,8 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
 
     messages = module.loop.messages
     store = None if store is None else dict(store)
-    # The block's like layers one scan a pass where the run names no layer scan, a decode's as its store
-    # holds them (`_part`).
-    with contextlib.nullcontext() if decode else walking_a_loop():
+
+    def run():
         if residual_reads(module.loop) is not None:
             return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store,
                               span_exchange=span_exchange, **inputs)
@@ -351,6 +350,13 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
             return module.stack(x, span=span, train=train, decode=decode, prior_bank=read, kv_store=store,
                                 **inputs)
         return (*message_pass(module, x, bank, block or (0, module.num_layers), stacked), store)
+
+    # The block's like layers one scan a pass where the run names no layer scan, a decode's as its store
+    # holds them (`_part`).
+    with contextlib.nullcontext() if decode else walking_a_loop():
+        *passed, left = run()
+    # What a later pass published for its block's layers alone stays within it (`kv_rings.later_store`).
+    return (*passed, block_left(left))
 
 
 def _forms_offsets(module) -> bool:
@@ -1616,7 +1622,7 @@ class _Passes:
         if self.driven is not None:
             given = self.given(self.inputs, self.prelude)
             held = self.driven.later(module, step, self.injected, bank, given)
-            return self.driven.state(held), held, given.get("kv_store")
+            return self.driven.state(held), held, block_left(given.get("kv_store"))
         rows = _theta(module, self.loop, range(1, self.loop.steps), rows=True)
         theta = (_theta(module, self.loop, range(1, 2)) if rows is None
                  else jax.tree.map(lambda row: row[step - 1], rows))
