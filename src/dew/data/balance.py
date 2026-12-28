@@ -36,13 +36,12 @@ from dew.data.pipeline import (
     CONSUMED,
     LAID_DOCUMENTS,
     TOKEN_FIELDS,
-    LaysOutWindows,
-    Map,
     Pack,
     PackedLayout,
     Pipeline,
     Shuffle,
     WorkBalance,
+    lays_out_windows,
 )
 from dew.data.staging import Stage
 from dew.layout import token_fields, token_layout
@@ -55,40 +54,48 @@ def laid_out(pipeline: Pipeline) -> bool:
     """Whether a step before the chain's batch lays its windows out itself (`LaysOutWindows`: a decision's
     rows, `dew.decision.rows.PackedRows`), holding their documents under `LAID_DOCUMENTS`; a memory read's
     steps among those it ran as it held its rows (`_written`)."""
-    return any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows)
-               for stage in _written(pipeline.source, pipeline.stages[:pipeline.batch_at]))
+    return lays_out_windows(_written(pipeline.source, pipeline.stages[:pipeline.batch_at]))
 
 
-def work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
-    """The field a balanced batch reads its rows' work along (`WorkBalance.field`): the one it names, else
-    the documents of windows a step lays out itself (`laid_out`, `LAID_DOCUMENTS`), else the first token
-    field of the last pack before the batch (a memory read's held one among them), or of the packed
-    source's, else the default."""
+@dataclasses.dataclass(frozen=True)
+class RowWork:
+    """What a balanced batch reads its rows' work of (`row_work`): `field`'s token layout, or, `laid`, the
+    documents a step before the batch laid its windows out in (`LaysOutWindows`, `LAID_DOCUMENTS`: a
+    grouped decision window's rows), which a read's plan states (`WorkBalance.LAID`)."""
+
+    field: str
+    laid: bool = False
+
+
+def row_work_of(balance: WorkBalance, pipeline: Pipeline) -> RowWork:
+    """What a balanced batch reads its rows' work of (`RowWork`): the field it names (`WorkBalance.field`),
+    else the documents of windows a step lays out itself (`laid_out`), else the first token field of the
+    last pack before the batch (a memory read's held one among them), or of the packed source's, else the
+    default."""
     if balance.field is not None:
-        return balance.field
+        return RowWork(balance.field)
     if laid_out(pipeline):
-        return LAID_DOCUMENTS
+        return RowWork(LAID_DOCUMENTS, laid=True)
     # A memory read's packs among the stages it ran as it held its rows (`_written`).
     packs = [stage for stage in _written(pipeline.source, pipeline.stages[:pipeline.batch_at])
              if isinstance(stage, Pack)]
     if packs:
-        return packs[-1].fields[0]
+        return RowWork(packs[-1].fields[0])
     if isinstance(pipeline.source, PackedLayout):
-        return pipeline.source.packed_layout()[0].fields[0]
-    return TOKEN_FIELDS[0]
+        return RowWork(pipeline.source.packed_layout()[0].fields[0])
+    return RowWork(TOKEN_FIELDS[0])
 
 
-def row_work(row: Batch, field: str) -> int:
-    """`row`'s attention work: the sum of its documents' squared lengths in real tokens along `field`, read
-    through its token layout as the decoder reads it (`dew.layout.token_layout`: the row's `Coordinates`, a
-    laid row's, else its flat validity and segment ids), or, where `field` is a laid window's documents
-    (`LAID_DOCUMENTS`, `work_field`), those as they lie (a grouped decision window's rows), segment 0 and
-    invalid slots no document's; its real tokens squared where it names no documents, every slot real where
-    nothing marks one invalid."""
-    valid, segments = ((None, np.asarray(row[field])) if field == LAID_DOCUMENTS
-                       else token_layout(token_fields(row, field), xp=np))
+def row_work(row: Batch, work: RowWork) -> int:
+    """`row`'s attention work: the sum of its documents' squared lengths in real tokens along `work.field`,
+    read through its token layout as the decoder reads it (`dew.layout.token_layout`: the row's
+    `Coordinates`, a laid row's, else its flat validity and segment ids), or a laid window's documents as
+    its step laid them out (`RowWork.laid`), segment 0 and invalid slots no document's; its real tokens
+    squared where it names no documents, every slot real where nothing marks one invalid."""
+    valid, segments = ((None, np.asarray(row[LAID_DOCUMENTS])) if work.laid
+                       else token_layout(token_fields(row, work.field), xp=np))
     if segments is None:
-        real = np.size(row[field]) if valid is None else int(np.count_nonzero(valid))
+        real = np.size(row[work.field]) if valid is None else int(np.count_nonzero(valid))
         return int(real) ** 2
     held = segments if valid is None else np.where(valid, segments, 0)
     ids = np.asarray(held).reshape(-1)
@@ -172,13 +179,13 @@ class Dealing:
 @dataclasses.dataclass(frozen=True)
 class Balanced(WindowOrder):
     """A balance's window order (`dew.data.ordering.WindowOrder`): each window of `balance.steps` steps where
-    `dealing` places it given in its balanced order (`balanced_order`), each row's work read along `field`,
+    `dealing` places it given in its balanced order (`balanced_order`), each row's work read of `work`,
     over `shares` shares of `shards` row shards each; it reads its windows whole, as it orders them by what
     their rows hold."""
 
     balance: WorkBalance
     dealing: Dealing
-    field: str
+    work: RowWork
     shares: int = 1
     shards: int = 1
     name: ClassVar[str] = "WorkBalancedDatasetIterator"
@@ -187,7 +194,7 @@ class Balanced(WindowOrder):
         return self.dealing.window(window)[1]
 
     def given(self, records: list[Batch], window: int) -> list[Batch]:
-        works = [row_work(row, self.field) for row in records]
+        works = [row_work(row, self.work) for row in records]
         batch = self.dealing.window(window)[2]
         return [records[place] for place in balanced_order(works, batch, self.balance, window,
                                                             shares=self.shares, shards=self.shards)]
@@ -195,15 +202,15 @@ class Balanced(WindowOrder):
 
 class WorkBalanced(pygrain.IterDataset[Batch]):
     """A stream of a share's rows, each window of `balance.steps` steps where `dealing` places it given in its
-    balanced order (`Balanced`) over the share's `shards` row shards, each row's work read along `field`;
+    balanced order (`Balanced`) over the share's `shards` row shards, each row's work read of `work`;
     over `shares` shares where the stream is the whole read's (an elastic read's, each share keeping every
     `shares`-th row). Its windows are read and its position saved as a window shuffle's
     (`dew.data.ordering.Windowed`)."""
 
-    def __init__(self, parent: pygrain.IterDataset[Batch], balance: WorkBalance, dealing: Dealing, field: str,
-                 *, shares: int = 1, shards: int = 1):
+    def __init__(self, parent: pygrain.IterDataset[Batch], balance: WorkBalance, dealing: Dealing,
+                 work: RowWork, *, shares: int = 1, shards: int = 1):
         super().__init__(parent)
-        self._rows, self._order = parent, Balanced(balance, dealing, field, shares, shards)
+        self._rows, self._order = parent, Balanced(balance, dealing, work, shares, shards)
 
     def __iter__(self) -> Windowed:
         return Windowed(self._rows.__iter__(), self._order)
@@ -212,17 +219,17 @@ class WorkBalanced(pygrain.IterDataset[Batch]):
 class WorkBalancedRows[Item](Placed[Item]):
     """A global order's `given` items, each window of `balance.steps` steps where `dealing` places it (over
     `shares` shares, each cutting every `shares`-th, of `shards` row shards each) given in the balanced order
-    of the `rows` at their places (`balanced_order`), each row's work read along `field`: the order's rows
+    of the `rows` at their places (`balanced_order`), each row's work read of `work`: the order's rows
     themselves, or a twin of their draws a phase continuing a corpus reads (`dew.data.compile._drawn_order`).
     A window's order is made as an item of it is first asked and kept while its items are asked, so no read
     holds more than one window's. Each step's rows are one set at any count of shares or shards, so a run
     resumed at another count trains them."""
 
     def __init__(self, given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance,
-                 dealing: Dealing, field: str, *, shares: int = 1, shards: int = 1):
+                 dealing: Dealing, work: RowWork, *, shares: int = 1, shards: int = 1):
         super().__init__(given)
         self._given, self._rows, self._balance, self._dealing = given, rows, balance, dealing
-        self._field, self._shares, self._shards = field, shares, shards
+        self._work, self._shares, self._shards = work, shares, shards
         self._window: tuple[int, int, list[int]] | None = None
 
     def __len__(self) -> int:
@@ -236,7 +243,7 @@ class WorkBalancedRows[Item](Placed[Item]):
             start, size, batch = self._dealing.window(number)
             held = range(start, min(start + size, len(self._rows)))
             # A row the read drops (None) holds no work.
-            works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
+            works = [0 if (row := self._rows[at]) is None else row_work(row, self._work) for at in held]
             dealt = number, start, balanced_order(works, batch, self._balance, number,
                                                   shares=self._shares, shards=self._shards)
             self._window = dealt
@@ -481,7 +488,7 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     batching = pipeline.fixed_batch
     balance = batching.balance
     assert balance is not None, "a balanced read's batch states its balance"
-    batch, field = partition.rows(batching.size), work_field(balance, pipeline)
+    batch, work = partition.rows(batching.size), row_work_of(balance, pipeline)
     shares, shards = (1, partition.row_multiple) if over is None else (over.count, over.row_multiple)
     # An elastic read deals its whole order, which a batch ramp steps (`DataPartition.ramp`), in the order its
     # batches are delivered (`delivered`); no ramp reads a share's own stream.
@@ -489,9 +496,9 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     if over is not None and over.ramp and delivers(pipeline):
         rows = _delivered_stream(build, rows, pipeline, over, batching.size)
     if (hold := build.held(pipeline, pipeline.batch_at)) is None:
-        return WorkBalanced(rows, balance, dealt, field, shares=shares, shards=shards)
+        return WorkBalanced(rows, balance, dealt, work, shares=shares, shards=shards)
     units = Numbered(rows, reach=build.holding(pipeline, pipeline.batch_at, hold, apart=False).reach)
-    return Completed(WorkBalanced(units, balance, dealt, field, shares=shares, shards=shards))
+    return Completed(WorkBalanced(units, balance, dealt, work, shares=shares, shards=shards))
 
 
 def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition
@@ -503,10 +510,10 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
     stage = pipeline.fixed_batch
     balance = stage.balance
     assert balance is not None, "a balanced order's batch states its balance"
-    field = work_field(balance, pipeline)
+    work = row_work_of(balance, pipeline)
 
     def order(given: pygrain.MapDataset) -> pygrain.MapDataset:
-        return dealt_rows(given, rows, balance, field, partition, stage.size)
+        return dealt_rows(given, rows, balance, work, partition, stage.size)
 
     hold = build.held(pipeline, pipeline.batch_at)
     if hold is None:
@@ -515,12 +522,12 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
                              blocks=Dealing(balance.steps, stage.size, partition.ramp).block)
 
 
-def dealt_rows(given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance, field: str,
+def dealt_rows(given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance, work: RowWork,
                partition: DataPartition, size: int) -> WorkBalancedRows:
     """A global order's `given` rows balanced whole by block of `rows`' work in batches of `size`, as
     `partition`'s readers cut them (`WorkBalancedRows`): each window where the steps its ramp takes of the
     order place it (`Dealing`), each share's rows dealt among its row shards. The one dealing a read of the
     order (`ordered`) and its twin of draws (`dew.data.compile._drawn_order`) take (row 17633: the twin dealt
     the rows as one share would)."""
-    return WorkBalancedRows(given, rows, balance, Dealing(balance.steps, size, partition.ramp), field,
+    return WorkBalancedRows(given, rows, balance, Dealing(balance.steps, size, partition.ramp), work,
                             shares=partition.count, shards=partition.row_multiple)

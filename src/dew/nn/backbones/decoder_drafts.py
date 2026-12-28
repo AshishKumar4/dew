@@ -100,18 +100,19 @@ def linear_head(decoder: CausalTransformer) -> bool:
         watched_or_owned(getattr(decoder, name)) for name in names)
 
 
-def served_tables(decoder: CausalTransformer, variables: Mapping) -> Callable[[Mapping], dict] | None:
-    """What a server derives once a snapshot of `decoder`'s weights `variables` (abstract or held) for its
-    drafts to read (`DerivesServedTables`): a Markov block drafter's readout scored by a linear head
+def served_tables(decoder: CausalTransformer) -> Callable[[Mapping], dict] | None:
+    """What a server derives once a snapshot of `decoder`'s weights for its drafts to read
+    (`DerivesServedTables`): a Markov block drafter's readout scored by a linear head
     (`BlockDrafter.hold_folded`, `MARKOV_FOLDED`), in the dtype its drafted states take, which an abstract
-    evaluation of a drafted block reads (no array made); None where the decoder drafts by no such readout."""
+    evaluation of a drafted block reads as the function is traced (no array made), none where the head
+    scores no such readout; None where the decoder drafts by no block drafter."""
     if decoder.block_draft is None:
-        return None
-    states = jax.eval_shape(lambda held: decoder.apply(held, method=_drafted_states), variables)
-    if states is None:
         return None
 
     def derived(held: Mapping) -> dict:
+        states = jax.eval_shape(lambda weights: decoder.apply(weights, method=_drafted_states), held)
+        if states is None:
+            return {}
         _, tables = decoder.apply(held, states.dtype, method=_hold_folded, mutable=[MARKOV_FOLDED])
         return dict(tables)
 

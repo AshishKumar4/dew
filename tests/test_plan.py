@@ -200,11 +200,12 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     that miss's live set reads as fitting, none lighter than that one asked; the first that fits is taken
     while each updates faster than the fit by its roofline, its gathers no longer hidden (a looped 9B hybrid
     over eight B300s fit 'minimal' at the default effort, 86 GiB under XLA's, where its O1 jump stood on
-    'save_dot_except_mlpwi'). Where the lightest's miss reads none of the rest as fitting, or the lightest is
-    no faster, no other is asked and the search stands at the fit."""
+    'save_dot_except_mlpwi'). A miss that prices none of the rest (no live set stated) leaves them asked in
+    the ladder's order. Where the lightest's miss reads none of the rest as fitting, or the lightest is no
+    faster, no other is asked and the search stands at the fit."""
     from types import SimpleNamespace
 
-    from dew.training.planning import FitSearch, Priced, Rung
+    from dew.training.planning import FitSearch, Priced, Rung, Shortfall
 
     model = lm(policy="auto").objective.model
     fit = Rung((model.clone(remat=REMAT_POLICIES["save_dot_except_mlpwi"]),), None, fused=False,
@@ -221,8 +222,10 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
         named, compiled = [], []
         fake.asked, fake.current = [], fit
         fake.cheaper = lambda split, priced: faster
-        # The lightest's miss reads the last as the lightest fitting, past the one between, or none.
-        fake.by_shortfall = lambda rungs, missed: (rungs, rungs[-1] if reads else None)
+        # The lightest's miss reads the last as the lightest fitting, past the one between, or prices them
+        # and reads none, or prices none.
+        fake.by_shortfall = lambda rungs, missed: Shortfall(rungs, rungs[-1] if reads == "last" else None,
+                                                            reads != "unpriced")
 
         def fits(split):
             compiled.append(fake.rung())
@@ -232,12 +235,15 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
         priced = Priced(None, 2, 1.0, 0.5)
         return FitSearch.unpipelined(fake, lighter, 2, named, priced), compiled, named, fake.current
 
-    split, compiled, named, standing = asked(True, reads=True)
+    split, compiled, named, standing = asked(True, reads="last")
     assert split == 2 and compiled == named == ["minimal_with_scan_and_conv", "minimal"], compiled
     assert standing == lighter[-1] and not standing.pipelined
-    assert asked(True, reads=False) == (None, ["minimal_with_scan_and_conv"], ["minimal_with_scan_and_conv"],
-                                        fit)
-    assert asked(False, reads=True) == (None, [], [], fit)
+    split, compiled, named, standing = asked(True, reads="unpriced")
+    assert split == 2 and compiled == named == ["minimal_with_scan_and_conv", "minimal_with_conv", "minimal"]
+    assert standing == lighter[-1]
+    assert asked(True, reads="none") == (None, ["minimal_with_scan_and_conv"], ["minimal_with_scan_and_conv"],
+                                         fit)
+    assert asked(False, reads="last") == (None, [], [], fit)
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():

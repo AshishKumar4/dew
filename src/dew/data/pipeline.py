@@ -974,11 +974,11 @@ class WorkBalance:
     of a balanced read; a saved position naming another, or none, is refused."""
 
     LAID: ClassVar[str] = "laid-documents"
-    """How a balance reads the work of windows a step lays out itself (`LaysOutWindows`): by the documents
-    the step laid them out in (`LAID_DOCUMENTS`), a grouped decision window's rows among them, where an
-    earlier Dew read such a window as one document. Recorded in the plan of such a balanced read (its
-    `balance_work` rule); a saved position naming none, which dealt its windows by the earlier work, is
-    refused, as its rows would come next by another order."""
+    """How a balance naming no field reads the work of windows a step lays out itself (`LaysOutWindows`):
+    by the documents the step laid them out in (`dew.data.balance.RowWork.laid`, `LAID_DOCUMENTS`), a grouped
+    decision window's rows among them, where an earlier Dew read such a window as one document. Recorded in
+    the plan of such a balanced read (its `balance_work` rule); a saved position naming none, which dealt its
+    windows by the earlier work, is refused, as its rows would come next by another order."""
 
     def __post_init__(self) -> None:
         if self.steps < 1:
@@ -1008,6 +1008,11 @@ class LaysOutWindows(Protocol):
     reads their work by (`dew.data.balance.row_work`)."""
 
     lays_out_windows: ClassVar[bool]
+
+
+def lays_out_windows(stages: Iterable[Stage]) -> bool:
+    """Whether a step among `stages` lays its windows out itself (`LaysOutWindows`)."""
+    return any(isinstance(stage, Map) and isinstance(stage.step, LaysOutWindows) for stage in stages)
 
 
 LAID_DOCUMENTS = "segments"

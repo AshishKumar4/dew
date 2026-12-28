@@ -342,15 +342,15 @@ class Server:
         step agreed among them (`Programs.agreed`); an `Engine` steps a server of one process."""
         with self.programs.context():
             self._hold_layout(model, variables)
-            model, shapes = self.programs.fitted(model, variables)
-            self.model = model
-            derive = model.served_tables(variables) if isinstance(model, DerivesServedTables) else None
+            derive = model.served_tables() if isinstance(model, DerivesServedTables) else None
             self._derive: Callable[[Variables], Variables] | None = (None if derive is None
                                                                       else jax.jit(derive))
             """What the served model derives of its weights alone (`DerivesServedTables`), compiled once."""
             self._derived: Variables = self._agreed_tables(variables)
             """The tables it derived of the weights served now, handed every call beside them (`_served`),
-            held before the cache is opened beside them."""
+            held before its pool is sized, which the room they leave bounds (`Programs.fitted`)."""
+            model, shapes = self.programs.fitted(model, variables)
+            self.model = model
             held = {leaf_name(path) for path, _ in
                     jax.tree_util.tree_leaves_with_path(shapes.decoder.cache)}
             self.group_fields = frozenset(name for name, leaf in GROUPS.items() if leaf in held)
@@ -379,8 +379,11 @@ class Server:
             self.programs.open_movers(self._state_shapes)
 
     def _agreed_tables(self, variables: Variables) -> Variables:
-        """The tables the served model derives of `variables` (`_made`), within one agreement: a process
-        that fails to make them stops every process there, none entering a later collective alone."""
+        """The tables the served model derives of `variables` (`_made`), traced, made and held within one
+        agreement: a process that fails to make them stops every process there, none entering a later
+        collective alone. None, and no agreement, where the model derives none."""
+        if self._derive is None:
+            return {}
         return self.programs.agreed("served tables", lambda: self._made(variables), lambda _: None)[0]
 
     def _made(self, variables: Variables) -> Variables:

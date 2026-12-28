@@ -1189,7 +1189,7 @@ class _Build:
 
     def rules(self, pipeline: Pipeline) -> dict[str, str]:
         """Rules deciding row order for `pipeline` (`Plan.rules`, docs/design/data.md)."""
-        from dew.data.balance import laid_out
+        from dew.data.balance import row_work_of
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
         from dew.data.plan import IDENTITY
@@ -1205,9 +1205,9 @@ class _Build:
         drawn = self.in_order and draws_after_expansion(pipeline)[1]
         balances = [(chain, stage.balance) for chain in chains(pipeline) for stage in chain.stages
                     if self.training and isinstance(stage, BatchStage) and stage.balance is not None]
-        # A balance over windows a step lays out reads their laid documents (`WorkBalance.LAID`) where it
-        # names no field of its own.
-        laid = any(balance.field is None and laid_out(chain) for chain, balance in balances)
+        # The work each balance reads, as it reads it (`row_work_of`): a laid window's documents name their
+        # rule (`WorkBalance.LAID`).
+        laid = any(row_work_of(balance, chain).laid for chain, balance in balances)
         return {"identity": IDENTITY, **({"shuffle": self.SHUFFLE} if shuffled else {}),
                 **({"mix": MIX} if mixed else {}), **({"dealing": DEALING} if self.in_order else {}),
                 **({"phases": self.DRAWN} if self.skipped else {}),

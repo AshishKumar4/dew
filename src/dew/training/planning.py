@@ -684,6 +684,16 @@ the place frees, the split whose profile priced it and what the start was short 
 (`FitSearch.quoted`)."""
 
 
+class Shortfall(NamedTuple):
+    """A miss's read of the remats it may climb (`FitSearch.by_shortfall`): them in the order to ask them,
+    the lightest read as fitting first (None where none is), and whether every process priced them
+    (`FitSearch.priced_drops`), so a read of none is a measured read that none fits only where it did."""
+
+    ordered: list[Rung]
+    read: Rung | None
+    priced: bool
+
+
 class Jump(NamedTuple):
     """The place a start's schedule reads as fitting (`FitSearch.jumped`): its rung, the index among the
     candidate splits of the split it reads it at (where its walk begins, `walked`'s `first`), what the
@@ -1512,7 +1522,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         missed = self.short(named[0])
         if (split := parted(start)) is not None:
             return split
-        ordered, read = self.by_shortfall(self.recomputing(start, narrow, group), missed)
+        ordered, read, _ = self.by_shortfall(self.recomputing(start, narrow, group), missed)
         for rung in ordered:
             if rung in self.asked:
                 continue
@@ -1622,9 +1632,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         default effort, that fits and updates faster than the fit (`cheaper`, its gathers no longer hidden):
         the lightest first, whose miss measures the default effort's schedule no quote at XLA's effort read,
         then the lightest its live set reads as fitting (`by_shortfall`, none lighter than it asked), each
-        miss's own read naming the next, in the ladder's order where a miss states no live set on some
-        process, while each is faster; None, the search put back at the fit, where a miss's live set, read
-        on every process, reads none of the rest as fitting, or none is faster."""
+        miss's own read naming the next, in the ladder's order where some process's miss prices them not
+        (`priced_drops`: no live set, or a place stating no recompute), while each is faster; None, the
+        search put back at the fit, where every process's miss prices the rest and reads none as fitting, or
+        none is faster."""
         fit, rungs = self.rung_now(), list(lighter)
         while rungs:
             place = rungs.pop(0)
@@ -1636,11 +1647,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 named.append(self.rung())
             if self.fits_here(split):
                 return split
-            missed = self.short(self.rung())
-            _, read = self.by_shortfall(rungs, missed)
+            _, read, priced = self.by_shortfall(rungs, self.short(self.rung()))
             if read is not None:
                 rungs = rungs[rungs.index(read):]
-            elif all(self.gather(missed is not None)):
+            elif priced:
                 break
         self.at(fit)
         return None
@@ -1682,7 +1692,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         miss, live = self.misses.get((self.rung(), coarse)), self.live.get((self.rung(), coarse))
         missed = None if miss is None or live is None else (miss.shortfall, live)
         rungs = [dataclasses.replace(fit, modules=place.modules) for place in heavier]
-        _, read = self.by_shortfall(rungs, missed)
+        _, read, _ = self.by_shortfall(rungs, missed)
         if read is None:
             return None
         for place in rungs[rungs.index(read):]:
@@ -2430,28 +2440,36 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self.at(standing)
         return stated
 
-    def by_shortfall(self, rungs: list[Rung], missed: tuple[int, LiveSet] | None
-                     ) -> tuple[list[Rung], Rung | None]:
+    def by_shortfall(self, rungs: list[Rung], missed: tuple[int, LiveSet] | None) -> Shortfall:
         """Start with the lightest remat whose named drops cover the measured deficit on every rank.
         Use the original order if any rank lacks evidence. A miss still leaves lighter rungs available."""
-        stated = [keeping.stated(rung.trained) for rung in rungs]
-        dropped = ([] if missed is None or None in stated
-                   else [missed[1].frees(said.drops) for said in stated if said is not None])
-        local = next((at for at, freed in enumerate(dropped) if missed is not None and freed >= missed[0]),
-                     None)
+        dropped = self.priced_drops(rungs, missed)
+        local = None if dropped is None or missed is None else next(
+            (at for at, freed in enumerate(dropped) if freed >= missed[0]), None)
         # One order on every process: where each reads a rung, the heaviest of them, which covers what each
         # was short of; where any reads none, the ladder's own.
-        firsts = self.gather(local)
+        said = self.gather([local, dropped is not None])
+        firsts, priced = [first for first, _ in said], all(known for _, known in said)
         if None in firsts:
-            return rungs, None
+            return Shortfall(rungs, None, priced)
         first = max(firsts)
-        said = stated[first]
-        assert said is not None and missed is not None
+        stated = keeping.stated(rungs[first].trained)
+        assert stated is not None and missed is not None and dropped is not None
         _log.info("the step's miss reads first the rung keeping %s: dropping its forward's values frees %d "
-                  "bytes of the peak (%s), the step %d short", sorted(said.save) if said.save is not None
-                  else f"all but {sorted(said.recompute)}", dropped[first],
+                  "bytes of the peak (%s), the step %d short", sorted(stated.save) if stated.save is not None
+                  else f"all but {sorted(stated.recompute)}", dropped[first],
                   "over its schedule" if missed[1].profile is not None else "at it", missed[0])
-        return [*rungs[first:], *rungs[:first]], rungs[first]
+        return Shortfall([*rungs[first:], *rungs[:first]], rungs[first], priced)
+
+    @staticmethod
+    def priced_drops(rungs: Sequence[Rung], missed: tuple[int, LiveSet] | None) -> list[int] | None:
+        """What dropping each of `rungs`' named values frees of the peak a miss's live set reads (`missed`,
+        `LiveSet.frees`), in their order; None, no evidence, where the miss states no live set or a rung
+        states no recompute (`keeping.stated`), which no live set prices (`by_shortfall`'s `priced`)."""
+        stated = [keeping.stated(rung.trained) for rung in rungs]
+        if missed is None or None in stated:
+            return None
+        return [missed[1].frees(said.drops) for said in stated if said is not None]
 
     def moved(self, rung: str, split: int | None, predicted: int, short: int) -> None:
         """Say what the miss at `rung` (as `rung` names it), a place the start's miss read as fitting (the

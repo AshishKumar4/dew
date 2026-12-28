@@ -1319,9 +1319,9 @@ class DerivesServedTables(Protocol):
     `dew.nn.block_draft.MARKOV_FOLDED`), which a server derives once a snapshot of the weights it serves, at
     its start and within a reload's agreement, and hands every call beside them (`dew.inference.serving`)."""
 
-    def served_tables(self, variables: VariableDict) -> Callable[[VariableDict], VariableDict] | None:
-        """The function of weights laid out as `variables` (abstract or held) that derives the tables, None
-        where the model reads none."""
+    def served_tables(self) -> Callable[[VariableDict], VariableDict] | None:
+        """The function of its weights that derives the tables, read of the model's structure alone, so a
+        server makes none where it returns None; None where the model reads none."""
         ...
 
 
