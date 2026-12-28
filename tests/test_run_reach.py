@@ -151,6 +151,17 @@ def test_a_run_lowered_for_a_gpu_writes_its_step_as_its_pjrt_client_takes_it(tmp
             assert str(ir.Module.parse(written.read_bytes())) == str(lowered.compiler_ir("stablehlo"))
 
 
+def test_a_run_lowered_for_a_stores_location_is_refused_before_anything_is_written(tmp_path, monkeypatch):
+    """A run lowered for a GPU with a store's location for its programs (`LowerFor.path`, a `gs://` URI) is
+    refused as the location it is, before the run lowers anything, and writes nothing on this host (row
+    20868: read as a path it lost its `//`, and the export was published under a local `gs:` folder)."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError):
+        trained(lm(tmp_path, drawn=False), tmp_path, "stored",
+                lowering=LowerFor("sm90", path="gs://bucket/programs"))
+    assert not (tmp_path / "gs:").exists()
+
+
 def test_a_lowerings_export_replaces_an_earlier_one_whole_and_refuses_a_directory_holding_more(tmp_path):
     """A lowering's export (`Lowered.write`) where an earlier one was published replaces it whole: a host
     step's companion programs its device step does not write are gone with it, and every process's paths are

@@ -30,11 +30,12 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import NoReturn
 
 import jax
 
-from dew._coordination import agreed
-from dew._files import Entries, swapped
+from dew._coordination import agreed, agreed_outcome, agreed_same, interrupts_held, interrupts_let
+from dew._files import Entries, local_directory, swapped
 from dew._records import JSON, listed, record as read_record
 from dew.nn.kernels import generation, refusals, targets
 from dew.nn.kernels.generation import Route
@@ -193,6 +194,38 @@ def _named_file(value: JSON, key: str) -> str:
     if not isinstance(value, str) or Path(value).name != value or not value.endswith(PROGRAM_SUFFIX):
         raise ValueError(f"{key}={value!r}: an export's program is a file of its directory, {PROGRAM_SUFFIX}")
     return value
+
+
+@interrupts_held()
+def published_lowering[T](lower: Callable[[], T], path: str | None) -> NoReturn:
+    """`lower()`, a run lowered for its target, which ends by raising what it lowered (`Lowered`), its
+    programs published at `path` (`Lowered.write`) and the lowering raised on. A pool's processes agree on
+    the path before anything lowers, refused where one names another or none, or where it names a store's
+    location, read as the string it is (`dew._files.local_directory`, row 20868); then on every process's
+    lowering, a failure or an interrupt on any raised on all, before any publishes (row 20867: an
+    interrupted process left its peer publishing, then waiting for it at the export's agreement).
+
+    Interrupts are held from before the first agreement to past the publication's (`interrupts_held`, the
+    call's whole), and let in for the lowering alone (`interrupts_let`), where one is the lowering's failure
+    every process agrees on: one landing at an agreement or a handoff between them, which no process agreed
+    on, left the others waiting there for it (row 20867's review). One kept past the lowering is raised as
+    the call returns, on this process alone, every process having published."""
+    destination = agreed_same("a lowering's destination", lambda: path)
+    directory = None if destination is None else local_directory(destination, "lowering's export")
+    lowered: Lowered | None = None
+    failed: BaseException | None = None
+    try:
+        interrupts_let(lower)
+        failed = AssertionError("a run lowered for a target ends by raising")
+    except Lowered as raised:
+        lowered = raised
+    except BaseException as error:
+        failed = error
+    agreed_outcome(failed, phase="a lowering", survives=False)
+    assert lowered is not None
+    if directory is not None:
+        lowered.write(directory)
+    raise lowered
 
 
 class Lowered(SystemExit):

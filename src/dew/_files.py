@@ -199,6 +199,17 @@ def staged(directory: Path) -> Iterator[Path]:
         _removed(staging)
 
 
+def local_directory(destination: str, what: str) -> Path:
+    """`destination` as the local directory `what` is published at in one rename (`swapped`), read as the
+    string it is: refused where it is a store's location (a `<scheme>://` URI, `gs://`, `s3://`), where no
+    rename publishes it whole, and which a path's reading would turn into a local folder of the store's
+    name, its `//` lost (row 14124's rule, `dew.interop.releases.refused_store`; row 20868)."""
+    if is_uri(destination):
+        raise ValueError(f"{destination} is a store's location, where no {what} is published whole; write it "
+                         "to a local directory and copy that whole")
+    return Path(destination)
+
+
 def published(built: Path, directory: Path) -> bool:
     """Publish the directory `built`, written on `directory`'s filesystem, as `directory` by one
     rename, whether this call published it. A `directory` another writer published first is kept,

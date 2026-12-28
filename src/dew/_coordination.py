@@ -951,8 +951,11 @@ def interrupts_let[T](work: Callable[[], T]) -> T:
     if not isinstance(standing, _Interrupts) or not standing.holds:
         return work()
     hold = standing.holds[-1]
-    # An attribute's store calls nothing, so no interrupt lands before the protected call begins.
-    hold.forwarding = True
+    # An attribute's read and store call nothing, so no interrupt lands before the protected call begins.
+    # A let within another's work on the same hold (a fit's start inside its loop's) leaves it letting them in
+    # as it found it: one ending it held, and a later step's interrupt waited for the next let or the fit's
+    # end (the review of row 20855's landing).
+    was, hold.forwarding = hold.forwarding, True
     try:
         # What any enclosing hold kept lands here, the first point any of them lets one in, as one arriving
         # now would: kept by the outer one alone, it waited for it to end, the work blocked till then (the
@@ -963,7 +966,7 @@ def interrupts_let[T](work: Callable[[], T]) -> T:
             standing.program(signal.SIGINT, arrived[0])
         return work()
     finally:
-        hold.forwarding = False
+        hold.forwarding = was
 
 
 class _Interrupts:
