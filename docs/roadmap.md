@@ -9,18 +9,18 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Kernels and performance
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964]
-- Performance measurements. [569, 1378, 20841]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 20830]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 19611]
 - The kernel challenge's lessons in the templates. [5271]
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 20832]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 20864]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20389, 20390, 20400, 20607, 20729, 20731, 20736, 20748, 20749, 20769]
 - P0 findings. [16706, 20045, 20046, 20063]
-- The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20394, 20689, 20728, 20732, 20753, 20758, 20842, 20845, 20847]
+- The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20394, 20689, 20728, 20732, 20753, 20758, 20845, 20847]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [20829, 20831]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 20652]
+- Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 5284, 5285]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
@@ -53,7 +53,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20727, 20759, 20835, 20846, 20848]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
-- CI time: every test within 120 seconds. [20844]
 - The first compile fits. [4090]
 - Serving and RL measured where users run them. [5568]
 - Diffusion solvers on par with their sources under check 1. [13657]
@@ -69,7 +68,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- Every decoder scans: one stacked program from training to serving. [20833]
+- Every decoder scans: one stacked program from training to serving. [20833, 20862]
 - RL: lossless records, composed methods and real publication. [729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
@@ -92,8 +91,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [16588]
 - Final post18 native wheels and Python correction. [19945]
-- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20641, 20838, 20843]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
 - P1 findings. [19771]
+- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20641]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469]
 - Dew's CI, test cache and compile-ahead tests. [11756, 14356]

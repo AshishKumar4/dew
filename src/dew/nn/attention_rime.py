@@ -464,28 +464,30 @@ def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, hea
 
 
 def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool,
-                    spans: bool, sources: bool = False, in_key: bool = False,
+                    value_dim: int, dtype: str, page_size: int, *, value_dtype: str, softcap: bool,
+                    sinks: bool, spans: bool, sources: bool = False, in_key: bool = False,
                     quantized: KVDtype | None = None, query_sinks: bool = False,
                     precision: str, band_width: int | None = None) -> str | None:
     """Why Rime's planner declines on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
-    length, or within `spans` of its own, their values the keys' leading columns where `in_key`, or codes and
-    their scales in a cache's `quantized` format; its `sinks` a head's, or each query's own (`query_sinks`).
+    length, or within `spans` of its own, its queries and keys `dtype` and its values `value_dtype`, the
+    keys' leading columns where `in_key`, or codes and their scales in a cache's `quantized` format; its
+    `sinks` a head's, or each query's own (`query_sinks`).
     The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
     themselves, traced abstractly on no mesh, as a device runs them (`composites.declined`, their verdicts'
     reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`)
     and in the run's forms, which they state: a kernel for these heads may take one of those forms and not
     another. None where it takes them."""
     return _decode_declined(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim, value_dim,
-                            dtype, page_size, softcap, sinks, generation.numerics().accurate, spans, sources,
-                            in_key, quantized, query_sinks, precision, band_width)
+                            dtype, value_dtype, page_size, softcap, sinks, generation.numerics().accurate,
+                            spans, sources, in_key, quantized, query_sinks, precision, band_width)
 
 
 @functools.lru_cache(maxsize=512)
 def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
-                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, softcap: bool,
-                     sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
+                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, value_dtype: str,
+                     page_size: int, softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool,
+                     in_key: bool,
                      quantized: KVDtype | None, query_sinks: bool, precision: str,
                      band_width: int | None) -> str | None:
     """Hold the verdict by the multiprocessors and opt-in shared memory `composites.common._plan_of`
@@ -507,8 +509,10 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
         held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
     band = (() if band_width is None else
             (held((rows, heads, queries, band_width), jnp.float32), whole((rows, queries))))
+    stored = (dtype,) if in_key else (dtype, value_dtype)
     operands = (held((rows, queries, heads, head_dim), dtype),
-                tuple(held(pool, dtype if form is None else form.code_dtype) for pool in pools),
+                tuple(held(pool, kind if form is None else form.code_dtype)
+                      for pool, kind in zip(pools, stored, strict=True)),
                 whole(owner) if page_size or sources else None,
                 whole((rows, queries)), whole((rows, queries)), whole((rows,)),
                 held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band)

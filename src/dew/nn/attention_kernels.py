@@ -117,6 +117,7 @@ class AttentionCase:
     value_dim: int
     dtype: np.dtype
     key_dtype: np.dtype
+    value_dtype: np.dtype
     causal: bool
     window: int | None
     documents: str | None
@@ -205,6 +206,21 @@ _FAST = _Need('form', lambda case: case.form == "fast", "no accurate form", row=
 _FAST_HANDOFF = _Need('form', lambda case: case.form == "fast", "no accurate form", row=INHERENT,
                       kind='handoff')
 
+def _one_dtype(kind: str = 'capability') -> _Need:
+    """A kernel takes one dtype on its queries, keys and values, and would round values of another to the
+    query's (jax.nn's `_check_shape_and_dtype` refuses them, FlashAttention's wheel raises, Splash and
+    tokamax store the query's): a call of wider values takes a route keeping them (`BLOCKWISE`, the
+    reference, or Rime's launch where its planner takes them)."""
+    return _Need('one_dtype', lambda case: case.key_dtype == case.dtype == case.value_dtype,
+                 lambda case: f"the query is {case.dtype}, the keys {case.key_dtype} and the values "
+                              f"{case.value_dtype}, where the kernel takes one dtype on all three",
+                 row=INHERENT, kind=kind)
+
+
+ONE_DTYPE = _one_dtype()
+"""`_one_dtype` of a kernel a call names or the selector takes alike."""
+
+
 def _flash_built() -> bool:
     """Whether the installed FlashAttention wheel holds code for the GPU a call lowers for
     (`generation.lowering_generation`, as `flash_target` tells the wheel; `flash_built_for` its
@@ -230,6 +246,7 @@ FLASH_SUPPORTS = (
                 row='measured: flash packed-document cap (docs/performance.md)', kind='measured'),
     _Need('dtype', lambda case: case.dtype in SIXTEEN_BIT, lambda case: f"the query is {case.dtype}",
                 row=INHERENT),
+    ONE_DTYPE,
     _Need('head_dim', lambda case: case.head_dim % 8 == 0 and case.head_dim <= _flash_widest(),
                 lambda case: f"the heads are {case.head_dim} wide, past the {_flash_widest()} its "
                              "backward takes here", row=INHERENT),
@@ -281,6 +298,7 @@ CUDNN_SUPPORTS = (
                 "cuDNN takes bf16 and fp16 from sm80", row=INHERENT),
     _Need('dtype', lambda case: cudnn_takes(case.dtype), lambda case: f"the query is {case.dtype}",
                 row=INHERENT),
+    ONE_DTYPE,
     _Need('head_dim', lambda case: case.head_dim % 8 == 0 and case.head_dim <= cudnn_max_head_dim(),
                 lambda case: f"the heads are {case.head_dim} wide, past the {cudnn_max_head_dim()} it "
                              "tiles here", row=INHERENT),
@@ -319,6 +337,7 @@ TRITON_SUPPORTS = (
     _ON_GPU,
     _Need('capability', lambda case: generation.cuda_at_least(8, 0), "tokamax's Triton kernel needs sm80",
                 row=INHERENT),
+    ONE_DTYPE,
     _Need('dtype', lambda case: case.dtype in SIXTEEN_BIT,
                 lambda case: f"the query is {case.dtype}, where it was measured on bf16 and fp16 alone",
                 row='measured: tokamax Triton attention (docs/performance.md)', kind='measured'),
@@ -369,6 +388,7 @@ TPU_SUPPORTS = (
     # Elsewhere it runs interpreted, where 'tpu' is named.
     TPU_BACKEND,
     NATIVE_FLOAT16,
+    ONE_DTYPE,
     _Need('bias', lambda case: not case.bias or case.separable_bias,
           "splash takes no bias; flash adds a dense one beside the scores, which XLA's attention adds alike",
           row=INHERENT, kind='measured'),
@@ -413,10 +433,7 @@ XLA_SUPPORTS = (
                 row=INHERENT, kind='handoff'),
     _Need('dropout', lambda case: not case.dropout, "jax.nn's attention takes no probability dropout",
           row=INHERENT, kind='handoff'),
-    _Need('dtypes', lambda case: case.key_dtype == case.dtype,
-          lambda case: f"jax.nn's attention takes a query of its keys' dtype, not {case.dtype} over "
-                       f"{case.key_dtype} (`dot_product_attention`'s `_check_shape_and_dtype`)",
-          row=INHERENT, kind='handoff'),
+    _one_dtype('handoff'),
     _Need('wide_cpu', lambda case: not (wide_cpu_arithmetic() and generation.backend() == 'cpu'),
           "a CPU under Dew's wide arithmetic (`WIDE_CPU_ARITHMETIC`) sums fp32 products in float64 "
           "(`precision.accumulated`), where jax.nn's attention sums them in fp32: its reference path keeps "
@@ -536,7 +553,8 @@ _RIME_OPERANDS = (
           "compute (`AttentionCase.quantized`)", row=INHERENT),
     _Need('dtype', lambda case: case.dtype in RIME_DTYPES and case.key_dtype == case.dtype,
           lambda case: f"the query is {case.dtype} and the keys are {case.key_dtype}, where Rime's attention "
-                       "takes one dtype of fp32, bf16 and fp16 on its operands", row=INHERENT),
+                       "takes one dtype of fp32, bf16 and fp16 on its queries and keys (its values' its "
+                       "planner states, `AttentionCase.declined`)", row=INHERENT),
     NATIVE_FLOAT16,
     _Need('mask', lambda case: not case.mask,
           "the call has an arbitrary mask, which Rime's attention reads as spans and never as a mask",
@@ -586,7 +604,8 @@ def _decode_refusal(case: AttentionCase) -> str | None:
     rows, heads, kv_heads = case.launched
     return attention_rime.decode_declined(
         sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
-        jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks,
+        jnp.dtype(case.dtype).name, 0, value_dtype=jnp.dtype(case.value_dtype).name,
+        softcap=case.softcap is not None, sinks=case.sinks,
         query_sinks=case.query_sinks, spans=case.starts, in_key=case.in_key, precision=case.products)
 
 
@@ -694,8 +713,12 @@ DECODE = Op[AttentionCase](Choice.DECODE, (
     Kernel[AttentionCase]('rime', RIME_DECODE_SUPPORTS, rime=True),
     CUDNN,
     XLA,
+    BLOCKWISE,
     Kernel[AttentionCase]('reference', (), generic=True, portable=True),
 ), _decode_preferred, unlowered)
+"""A decode step's routes: Rime's decode launches, cuDNN's and jax.nn's, and where none takes it and its
+scores would not fit a device whole, Rime's attention's meaning blockwise as a prefill's runs it
+(`BLOCKWISE`, never the decode launches' meaning), else the reference."""
 
 
 def reverse_only(kernel: str) -> bool:

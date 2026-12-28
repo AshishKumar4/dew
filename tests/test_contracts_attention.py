@@ -232,10 +232,42 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
         np.testing.assert_array_equal(actual, expected, strict=True)
 
 
-def test_a_quantized_call_reads_each_query_heads_key_validity_forward_and_back():
-    """An int8 Qwix model's call on Rime's quantized launch with a key validity of each query head's own
-    (`[B, H, K]`): each head's output and query gradient are the head's own validity's, shared by every
-    head, in its straight-through pullback as in its forward (`attention_masks.by_key_head`)."""
+def test_a_quantized_attention_step_is_taken_again_with_no_trace():
+    """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule) stepped through
+    `dew.jit`: the rule the model's own provider answers within it (`dew.nn.precision.qwix_rule`) is its own,
+    never the step's, where Qwix answers none, so the step's program is taken again at the next identical
+    call with no trace (`executable_only`)."""
+    pytest.importorskip("qwix")
+    import dew
+    from dew.quantization import Quantization
+    from dew.telemetry.compiles import executable_only
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, value):
+            zeros = jnp.zeros_like(value)
+            return attention.scaled_dot_product_attention(zeros, zeros, value, implementation="rime",
+                                                          causal=True)
+
+    model = Quantization(dtype="int8").apply(Model())
+    value = jnp.eye(16, dtype=jnp.bfloat16)[None, :, None, :]
+    variables = model.init(jax.random.key(0), value)
+
+    def stepped(x):
+        out, pull = jax.vjp(lambda x: model.apply(variables, x), x)
+        return out, pull(jnp.ones_like(out))[0]
+
+    step = dew.jit(stepped)
+    first = step(value)
+    with executable_only():
+        again = step(value)
+    for one, other in zip(first, again, strict=True):
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), strict=True)
+
+
+def _quantized_attention(**call):
+    """An int8 Qwix model's call on Rime's quantized launch (`attention_quantized`) and its variables at
+    `query`, `key`, `value` and `valid`, the call's other arguments `call`."""
     pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
@@ -243,29 +275,40 @@ def test_a_quantized_call_reads_each_query_heads_key_validity_forward_and_back()
         @nn.compact
         def __call__(self, query, key, value, valid):
             return attention.scaled_dot_product_attention(query, key, value, implementation="rime",
-                                                          key_valid=valid)
+                                                          key_valid=valid, **call)
 
-    model = Quantization(dtype="int8").apply(Model())
-    keys = jax.random.split(jax.random.key(20806), 3)
-    query = jax.random.normal(keys[0], (1, 64, 4, 64), jnp.bfloat16)
-    key, value = (jax.random.normal(each, (1, 64, 2, 64), jnp.bfloat16) for each in keys[1:])
-    at = jnp.arange(64)
-    valid = (at % 4 == jnp.arange(4)[:, None]) | (at < 8)
+    return Quantization(dtype="int8").apply(Model())
+
+
+def test_a_quantized_call_pulls_no_hidden_key_of_any_head_back():
+    """An int8 Qwix model's call with a key validity of each query head's own (`[B, H, K]`), each head
+    seeing every fourth key from its own: in its straight-through pullback no key a head hides takes a
+    gradient through it (`attention_masks.by_key_head`), and every key it sees does, of its keys and of
+    their values."""
+    model = _quantized_attention()
+    keys = jax.random.split(jax.random.key(20853), 4)
+    query, key, value, cotangent = (jax.random.normal(each, (1, 64, 4, 64), jnp.bfloat16) for each in keys)
+    valid = jnp.arange(64) % 4 == jnp.arange(4)[:, None]
     variables = model.init(jax.random.key(0), query, key, value, valid[None])
+    _, pull = jax.vjp(lambda q, k, v: model.apply(variables, q, k, v, valid[None]), query, key, value)
+    _, d_key, d_value = pull(cotangent)
+    for gradient in (d_key, d_value):
+        reached = np.abs(np.asarray(gradient[0], np.float32)).sum(-1).T
+        assert not reached[~np.asarray(valid)].any() and reached[np.asarray(valid)].all(), reached
 
-    def pulled(valid):
-        def loss(query):
-            out = model.apply(variables, query, key, value, valid)
-            return jnp.sum(jnp.asarray(out, jnp.float32) ** 2), out
 
-        (_, out), d_query = jax.value_and_grad(loss, has_aux=True)(query)
-        return out, d_query
-
-    out, d_query = jax.jit(pulled)(valid[None])
-    for head in range(4):
-        alone, d_alone = jax.jit(pulled)(valid[None, head])
-        np.testing.assert_array_equal(out[:, :, head], alone[:, :, head], strict=True)
-        np.testing.assert_array_equal(d_query[:, :, head], d_alone[:, :, head], strict=True)
+def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wide():
+    """An int8 Qwix model's call of bf16 queries and keys over fp32 values: its output and its
+    straight-through pullback in the values' dtype (`attention_quantized`), so a query whose window holds its
+    own key alone reads past bf16 (1 + 2^-10 rounds to 1 there), and the value's gradient is its cotangent,
+    1 + 2^-10, whole."""
+    model = _quantized_attention(causal=True, sliding_window=1)
+    query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
+    value = jnp.full((1, 16, 2, 64), 1 + 2.0 ** -10, jnp.float32)
+    variables = model.init(jax.random.key(0), query, key, value, None)
+    out, pull = jax.vjp(lambda value: jnp.asarray(model.apply(variables, query, key, value, None)), value)
+    assert out.dtype == jnp.float32 and not np.any(np.asarray(out) == 1.0), out
+    np.testing.assert_array_equal(pull(value)[0], value, strict=True)
 
 
 @pytest.mark.parametrize("exchange", [pytest.param("all-to-all", marks=pytest.mark.mesh(devices=2)),
@@ -313,20 +356,53 @@ def test_each_query_heads_key_validity_splits_with_its_queries_through_a_sequenc
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("axes", [{}, {"tensor": 2}, {"sequence": 2}])
-def test_a_key_validity_of_other_heads_than_the_calls_is_refused_wherever_it_runs(axes):
-    """Two heads' key validity `[B, 2, K]` beside four query heads holds no head of its own for half of
-    them: the call refuses it before any route or split (`attention._key_heads_checked`), on one device as
-    on a mesh splitting the heads over tensor or the sequence, rather than read the two heads' masks on
-    every shard's heads."""
+@pytest.mark.parametrize("axes", [{}, {"fsdp": 2}, {"tensor": 2}, {"sequence": 2}])
+@pytest.mark.parametrize("held", ["other heads", "other rows"])
+def test_a_key_validity_of_other_rows_or_heads_than_the_calls_is_refused_wherever_it_runs(axes, held):
+    """Two heads' key validity `[B, 2, K]` beside four query heads, or two rows' beside four, holds no row or
+    head of its own for half of the call's: the call refuses it before any route or split
+    (`attention_parallel.check_rows`), on one device as on a mesh splitting the rows, the heads or the
+    sequence, rather than read those rows' or heads' masks on every shard's."""
     from dew.training import MeshSpec
 
-    query, key = jnp.zeros((1, 64, 4, 64), jnp.bfloat16), jnp.zeros((1, 64, 2, 64), jnp.bfloat16)
-    valid = jnp.ones((1, 2, 64), bool)
+    rows, valid = ((1, jnp.ones((1, 2, 64), bool)) if held == "other heads"
+                   else (4, jnp.ones((2, 4, 64), bool)))
+    query, key = jnp.zeros((rows, 64, 4, 64), jnp.bfloat16), jnp.zeros((rows, 64, 2, 64), jnp.bfloat16)
     placed = jax.set_mesh(MeshSpec(**axes).build(jax.devices()[:2])) if axes else contextlib.nullcontext()
     with placed, pytest.raises(ValueError):
         jax.eval_shape(lambda: attention.scaled_dot_product_attention(
             query, key, key, causal=True, key_valid=valid, implementation="rime"))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_key_validity_every_row_shares_is_read_whole_on_a_mesh_splitting_the_rows():
+    """A key validity every row shares (`[K]`, as long as the batch here) beside two rows split over fsdp:
+    each shard reads it whole (`attention_parallel.visibility_axes`), never as its rows' share of it, so
+    the call on the mesh is on par with it on one device, forward and back."""
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    valid = jnp.asarray([True, False])
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        query, key, value, cotangent = (jax.random.normal(each, (2, 2, 2, 64), jnp.bfloat16) for each in keys)
+        return query, key, value, cotangent
+
+    def pulled(implementation):
+        return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
+            q, k, v, key_valid=valid, implementation=implementation))
+
+    traced = jax.jit(pulled("rime"))
+
+    def on_the_mesh(*arguments):
+        # The mesh set around the jitted call, never inside a trace (JAX's `set_mesh` refuses one).
+        with jax.set_mesh(mesh):
+            return traced(*arguments)
+
+    assert_as_exact(as_given(on_the_mesh), jax.jit(pulled("rime")), draw,
+                    "a shared key validity beside rows split over fsdp", seeds=FEWEST_SEEDS,
+                    truth_fn=pulled("reference"))
 
 
 def _gated_attention(implementation, cos, sin, **options):
@@ -677,16 +753,69 @@ def test_a_call_on_rimes_launch_states_its_calls_forms_forward_and_back(staged, 
 
 
 def test_a_call_of_wider_values_than_its_queries_keeps_its_output_and_value_gradient_wide():
-    """bf16 queries and keys over fp32 values: the call returns the values' dtype, which its queries' is
-    not, so Rime's launch stores no narrow output and its backward takes the cotangent as it arrives
-    (`attend`'s `rounded`). A query whose window holds its own key alone reads that key's value whole,
-    1 + 2^-10, and the value's gradient is its cotangent, each of which bf16 rounds to 1."""
+    """bf16 queries and keys over fp32 values: the route the call takes keeps its values' dtype (Rime's
+    launch's meaning states no rounding of an output its caller does not round to the queries' dtype), so
+    a query whose window holds its own key alone reads that key's value whole, 1 + 2^-10, and the value's
+    gradient is its cotangent, each of which bf16 rounds to 1."""
     query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
     value = jnp.full((1, 16, 2, 64), 1 + 2.0 ** -10, jnp.float32)
     out, pull = jax.vjp(lambda value: attention.scaled_dot_product_attention(
-        query, key, value, causal=True, sliding_window=1, implementation="rime"), value)
+        query, key, value, causal=True, sliding_window=1), value)
     np.testing.assert_array_equal(out, value, strict=True)
     np.testing.assert_array_equal(pull(value)[0], value, strict=True)
+
+
+def test_every_kernel_of_one_dtype_refuses_wider_values_than_its_queries():
+    """bf16 queries and keys over fp32 values: each kernel taking one dtype on all three, which would round
+    the values to the queries' (FlashAttention's, tokamax's, cuDNN's, the TPU's, jax.nn's), refuses the call
+    (`attention_kernels._one_dtype`), so the selector falls past them to a route keeping the values."""
+    from dew.nn import attention_kernels
+
+    query = key = jax.ShapeDtypeStruct((1, 64, 2, 64), jnp.bfloat16)
+    case = attention.attention_case(query, key, value=jax.ShapeDtypeStruct(key.shape, jnp.float32),
+                                    causal=True, planned=False)
+    refused = {kernel.name: {each.code for each in kernel.refusals(case)}
+               for kernel in attention_kernels.ATTENTION.kernels}
+    assert all("one_dtype" in refused[name] for name in ("flash", "triton", "cudnn", "tpu", "xla")), refused
+    assert not any("one_dtype" in refused[name] for name in ("rime", "blockwise", "reference")), refused
+
+
+@pytest.mark.parametrize("queries, keys, memory, decoding, implementation", [
+    (16, 64, None, False, "auto"), (1, 64, None, True, "auto"), (4096, 4096, 1 << 26, False, "auto"),
+    (16, 1 << 16, 1 << 24, True, "auto"), (16, 1 << 16, 1 << 24, True, "xla"),
+], ids=["prefill", "decode", "prefill past the device", "draft decode past the device",
+        "draft decode past the device, xla named"])
+def test_a_call_of_wider_values_than_its_queries_compiles_on_a_route_keeping_them_on_a_gpu(
+        queries, keys, memory, decoding, implementation):
+    """bf16 queries and keys over fp32 values planned for an sm90: Rime's planner, asked of the launches at
+    the values' own dtype, declines them, its prefill and its decode step alike (`AttentionCase.declined`,
+    `attention_rime.decode_declined`), and the call compiles on a route that keeps its values' dtype; one
+    whose scores would not fit the device (an sm90 of that memory assumed, the call traced alone) takes Rime's
+    meaning blockwise, a draft decode step's as a prefill's (`attention_kernels.DECODE`), one naming xla
+    among them (xla hands it off)."""
+    from kernel_compile import lowered_for
+
+    query = jax.ShapeDtypeStruct((1, queries, 2, 64), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, keys, 2, 64), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((1, keys, 2, 64), jnp.float32)
+    lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    def call(query, key, value, lengths):
+        return attention.scaled_dot_product_attention(query, key, value, causal=not decoding,
+                                                      key_value_seq_lengths=lengths,
+                                                      implementation=implementation)
+
+    with generation.routes() as routes:
+        if memory is None:
+            lowered_for(call, (query, key, value, lengths), "sm90").compile()
+        else:
+            # Planned for an sm90 holding `memory` bytes, its route asked of the trace alone.
+            with generation.assumed(generation.gpu_target("sm90").replace(memory=memory)):
+                jax.jit(call).trace(query, key, value, lengths)
+    chosen = generation.Choice.DECODE if decoding else generation.Choice.ATTENTION
+    taken = [each.kernel for each in routes if each.choice == chosen]
+    assert taken and "rime" not in taken, routes
+    assert memory is None or taken == ["blockwise"], routes
 
 
 def _doubled(tile, positions):

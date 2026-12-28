@@ -24,6 +24,7 @@ from pathlib import Path
 
 from dew import _environment, _xla_flags
 from dew._builds import CUDA_BUILDS, PACKAGE_INDEX, QUERY, listed_gpus, newest_build, runs_on
+from dew._peaks import whole_peak
 from dew._pool import (
     GPU_PLATFORMS,
     RIME_PLATFORMS,
@@ -420,6 +421,12 @@ def device_memory(device, arguments: int = 0) -> Mapping[str, int]:
         said = (device.memory_stats() or {}) if attached(device) else {}
         return {name: figure for name, figure in said.items() if figure >= 0}
     return fresh_pool(stated.memory, arguments, stated.share)
+
+
+def device_peak(device) -> int | None:
+    """The most bytes `device`'s client has held at once (`dew._peaks.whole_peak`), None where it does not
+    say."""
+    return whole_peak(device_memory(device))
 
 
 def fresh_pool(memory: int, arguments: int = 0, share: float | None = None) -> dict[str, int]:
