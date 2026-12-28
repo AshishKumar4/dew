@@ -294,14 +294,11 @@ def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operatio
 
 def rime_launch(operation: ir.Operation) -> str | None:
     """The name of the Rime launch `operation` is (a `rime.*` `stablehlo.composite` lowered by
-    `librime_xla` to its kernel's custom call, excluding `rime.xla_passthrough` markers whose
-    decomposition XLA inlines), None for any other operation."""
+    `librime_xla` to its kernel's custom call), None for any other operation."""
     if operation.name != "stablehlo.composite":
         return None
-    from dew._rime.composites.common import XLA_PASSTHROUGH
-
     name = ir.StringAttr(operation.attributes["name"]).value
-    return name if name.startswith("rime.") and name != XLA_PASSTHROUGH else None
+    return name if name.startswith("rime.") else None
 
 
 def read_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None]) -> list[T]:
