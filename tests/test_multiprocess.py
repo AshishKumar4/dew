@@ -2063,6 +2063,32 @@ def test_masked_task_preserves_pool_rows_and_coordinates_invalid_requests(tmp_pa
 
 
 @pytest.mark.distributed
+def test_a_pools_lowering_publishes_only_what_every_rank_lowered_to_the_path_every_rank_named(tmp_path):
+    """A pool's lowering for a target (`published_lowering`, `dew lower`'s): a path one rank alone names is
+    refused on both ranks before either lowers; a lowering one rank's interrupt ends is published by none,
+    the interrupted rank raising its interrupt and its peer the peer's (`PeerCancelled`), neither waiting
+    for the other; and one both lower to one path is published there once (row 20867: the uninterrupted
+    rank, or the one naming a path, published and then waited for its peer at the export's agreement). An
+    interrupt landing on one rank at each point of its call, an agreement or a handoff between two, ends the
+    call on every rank, published by all or by none: its path holds the programs where its peer published
+    (row 20867's review: one landing between the lowering and its agreement, or past it, left the peer
+    waiting at the next agreement)."""
+    reports = run_pool("lowering_export", tmp_path / "pool", 2, devices=1, timeout=600)
+    assert all(report["stated"] not in ("published", "returned") for report in reports), reports
+    assert [report["interrupted"] for report in reports] == ["PeerCancelled", "KeyboardInterrupt"], reports
+    assert [report["agreed"] for report in reports] == ["published"] * 2, reports
+    assert all(report["written"] == ["agreed"] for report in reports), reports
+    assert reports[0]["programs"] == ["programs.json", "step.mlirbc"]
+    swept = [report["swept"] for report in reports]
+    assert len(swept[0]) == len(swept[1]) > 2, swept
+    for landing, ((first, held), (second, seen)) in enumerate(zip(*swept, strict=True)):
+        assert held == seen == (first == "published"), (landing, swept)
+        assert first in ("published", "PeerCancelled") and second in ("published", "KeyboardInterrupt"), (
+            landing, swept)
+    assert swept[1][-1][0] == "published"
+
+
+@pytest.mark.distributed
 def test_a_profile_window_that_fails_on_a_rank_ends_no_run_and_waits_for_its_peers_exports(tmp_path):
     """A profile never ends a run (a two-node run's capture refused by CUPTI ended it): a capture that cannot
     start, its directory a file, starts on no rank, leaving none open; one rank 0 cannot write as the window

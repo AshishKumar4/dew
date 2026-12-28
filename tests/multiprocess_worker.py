@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import inspect
 import os
 import shutil
 import threading
@@ -34,6 +35,7 @@ from pool_records import (
     replicated_loader,
 )
 from process_support import (
+    an_interrupt_at,
     compiled_while,
     grid_refusals,
     placement_axes,
@@ -1291,6 +1293,55 @@ def mode_compile_agreed(args) -> dict:
     return {"refused": None}
 
 
+def mode_lowering_export(args) -> dict:
+    """A run's lowering published by a pool (`_lowering.published_lowering`), four ways in turn: a path
+    named on rank 0 alone, refused on both before either lowers; rank 1's lowering interrupted, which no
+    rank then publishes, each raising; both lowering to one path, published once; and an interrupt landing
+    on rank 1 at each point of its call, its agreements and the handoffs between them among them, each
+    landing's outcome on each rank and whether its path then holds the programs (`swept`), the sweep's end,
+    a landing past rank 1's last point, told rank 0 by rank 1 (row 20867's review)."""
+    from dew.training._lowering import Lowered, published_lowering
+
+    root, x = Path(args.out).parent, jnp.ones(4)
+
+    def lowering(*, interrupted: bool):
+        def lower() -> None:
+            if interrupted:
+                raise KeyboardInterrupt
+            raise Lowered("sm90", [("step", jax.jit(lambda v: v * 2).lower(x))])
+        return lower
+
+    def outcome(lower, path: Path | None) -> str:
+        try:
+            published_lowering(lower, None if path is None else str(path))
+        except Lowered:
+            return "published"
+        except BaseException as raised:
+            return type(raised).__name__
+        return "returned"
+
+    stated = outcome(lowering(interrupted=False), root / "stated" if args.process_id == 0 else None)
+    interrupted = outcome(lowering(interrupted=args.process_id == 1), root / "interrupted")
+    agreed = outcome(lowering(interrupted=False), root / "agreed")
+    written = sorted(path.name for path in root.iterdir() if path.is_dir())
+    swept: list[tuple[str, bool]] = []
+    while True:
+        path = root / "swept" / str(len(swept))
+        landed = False
+        if args.process_id == 1:
+            with an_interrupt_at(len(swept), inspect.unwrap(published_lowering)) as calls:
+                ended = outcome(lowering(interrupted=False), path)
+            landed = calls[0] > len(swept)
+        else:
+            ended = outcome(lowering(interrupted=False), path)
+        multihost_utils.sync_global_devices(f"swept {len(swept)}")
+        swept.append((ended, path.is_dir()))
+        if not multihost_utils.broadcast_one_to_all(np.int32(landed), is_source=args.process_id == 1):
+            break
+    return {"stated": stated, "interrupted": interrupted, "agreed": agreed, "written": written,
+            "programs": sorted(path.name for path in (root / "agreed").iterdir()), "swept": swept}
+
+
 def mode_pipeline(args) -> dict:
     """`--steps` steps of a two-stage pipeline in the pool: each process
     holds its rows of the batch and half of every stage's devices."""
@@ -2354,6 +2405,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "replicated_rollout": mode_replicated_rollout,
          "steps": mode_steps, "fit": mode_fit, "validate": mode_validate,
          "tracked": mode_tracked, "pipeline": mode_pipeline, "compile_agreed": mode_compile_agreed,
+         "lowering_export": mode_lowering_export,
          "fit_uncounted": mode_fit_uncounted,
          "training_contract": mode_training_contract, **EVALUATION_MODES,
          "evaluation_clocks": mode_evaluation_clocks,

@@ -494,31 +494,31 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
 
     from dew._rime import composites
 
-    rows_spec = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
+    rows_spec = jax.ShapeDtypeStruct((4096, 512), jnp.bfloat16)
 
     def gated(gate, up):
         (out,) = jax.tree.leaves(composites.swiglu(gate, up, layout="apart"))
         return jnp.sum(out.astype(jnp.float32), axis=-1)
 
-    assert _launched(gated, (rows_spec, rows_spec), frozenset({(0, 0), (1, 0)})) == [((1024, 512), True)]
+    assert _launched(gated, (rows_spec, rows_spec), frozenset({(0, 0), (1, 0)})) == [((4096, 512), True)]
 
     def normed(x, dy, stat, weight):
         dx, partials = composites.row_norm_bwd(x, dy, stat, weight=weight)
         return jnp.sum(dx.astype(jnp.float32), axis=-1), jnp.sum(partials, axis=-1)
 
-    specs = (rows_spec, rows_spec, jax.ShapeDtypeStruct((1024,), jnp.float32),
+    specs = (rows_spec, rows_spec, jax.ShapeDtypeStruct((4096,), jnp.float32),
              jax.ShapeDtypeStruct((512,), jnp.bfloat16))
     found = dict(_launched(normed, specs, frozenset({(0, 0), (1, 0), (2, 0)})))
     expected_groups = _rime.codegen_plan_row_launch(
-        "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024, weight_period=1,
+        "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=4096, weight_period=1,
     )["persistent_ctas"]
     assert isinstance(expected_groups, int) and expected_groups > 0
-    assert found[(1024, 512)] is True and found[(expected_groups, 512)] is not True, found
+    assert found[(4096, 512)] is True and found[(expected_groups, 512)] is not True, found
     # Same-SM targets with distinct SM counts (132 vs 114 SMs on H100) get distinct persistent CTA counts
     # in ambient lowering and same-SM `planned`, while unrelated `planned("sm_103a")` uses catalog facts.
     h100_114 = generation.gpu_target("sm90").replace(multiprocessors=114)
     expected_114 = _rime.codegen_plan_row_launch(
-        "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024,
+        "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=4096,
         weight_period=1, sm_count=114,
     )["persistent_ctas"]
     assert isinstance(expected_114, int) and 0 < expected_114 < expected_groups, (
@@ -535,7 +535,7 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
             _, dw_planned_b300 = jax.eval_shape(
                 lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
             expected_b300 = _rime.codegen_plan_row_launch(
-                "sm_103a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024,
+                "sm_103a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=4096,
                 weight_period=1,
             )["persistent_ctas"]
             assert isinstance(expected_b300, int) and expected_b300 != expected_114

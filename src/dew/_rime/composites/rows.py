@@ -246,6 +246,26 @@ def row_norm_fwd(x: jax.Array, *, kind: str = "rmsnorm", weight: jax.Array | Non
         has_total=has_total, hook=hook, eps=float(eps), accurate=accurate, uses_pdl=uses_pdl)
 
 
+def _norm_bwd_dx(u: jax.Array, centered: jax.Array, inv: jax.Array, msq: jax.Array, mult: jax.Array,
+                 cols: int, out_dtype: jnp.dtype, *, is_ln: bool, inverse_rounded: bool) -> jax.Array:
+    """Pull back scaled output cotangent `u` through RMSNorm or LayerNorm statistics."""
+    inv_cols = jnp.float32(1.0 / cols)
+    inv_cube = (inv / msq)[:, None]
+    if is_ln:
+        sum_u = jnp.sum(u, axis=-1, keepdims=True)
+        dot_u_c = jnp.sum(u * centered, axis=-1, keepdims=True)
+        return (u - sum_u * inv_cols) * mult[:, None] - centered * (dot_u_c * inv_cols * inv_cube)
+    if inverse_rounded:
+        # Match XLA's VJP of `x * rsqrt(msq).astype(out_dtype)` and Rime's `inverse_rounded` PTX:
+        # round `u * x`, its row sum, and both dx terms in `out_dtype`, keeping unrounded `inv / msq`.
+        dot_u_c = _rounded(jnp.sum(_rounded(u * centered, out_dtype), axis=-1, keepdims=True), out_dtype)
+        corr = dot_u_c * (jnp.float32(-0.5) * inv_cube) * inv_cols
+        return (_rounded(u * mult[:, None], out_dtype)
+                + _rounded((jnp.float32(2.0) * centered) * corr, out_dtype))
+    dot_u_c = jnp.sum(u * centered, axis=-1, keepdims=True)
+    return u * mult[:, None] - centered * (dot_u_c * inv_cols * inv_cube)
+
+
 def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_form: str,
                          gate_activation: str, has_weight: bool, has_bias: bool,
                          weight_offset: bool, after_cast: bool, inverse_rounded: bool,
@@ -315,15 +335,8 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
     dw_row = dy_norm * normed_w if has_weight else None
     db_row = dy_norm if has_bias else None
 
-    u = dy_norm * wf
-    inv_cols = jnp.float32(1.0 / cols)
-    dot_u_c = jnp.sum(u * centered, axis=-1, keepdims=True)
-    if is_ln:
-        sum_u = jnp.sum(u, axis=-1, keepdims=True)
-        deff = ((u - sum_u * inv_cols) * mult[:, None]
-                - centered * (dot_u_c * inv_cols * (inv * inv * mult)[:, None]))
-    else:
-        deff = u * mult[:, None] - centered * (dot_u_c * inv_cols * (inv * inv * mult)[:, None])
+    deff = _norm_bwd_dx(dy_norm * wf, centered, inv, msq, mult, cols, out_dtype,
+                        is_ln=is_ln, inverse_rounded=inverse_rounded)
 
     if has_gate and gate is not None and gate_first and ga is not None and gs is not None:
         dgate_out = (deff * xf * gs).astype(gate.dtype)

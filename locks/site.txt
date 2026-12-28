@@ -3183,9 +3183,9 @@ rich==15.0.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') a
     #   dewml (pyproject.toml)
     #   flax
     #   typer
-rime==0.2.23rc9 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:869d51938d871665b8f346a2581cac59c3b35a590988d9203904c30c3b5051d7 \
-    --hash=sha256:874b9a19a60bf0c19c9e3bccf8913bcb598c4e0acee740dd0c4dd26d8270cf44
+rime==0.2.23rc13 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:a2c64694a24e72eb64c8139d277f4c8be762527479adf6188d05ac16b1e37dda \
+    --hash=sha256:c751d2de36d79d655844ccb3dfba2766b5ededc72375f18662e56b782ed2bfb2
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt
