@@ -560,11 +560,9 @@ def test_an_interrupt_at_each_call_of_a_wait_for_work_leaves_later_work_free_to_
     assert landing > 1
 
 
-def _counts_held_back(monkeypatch) -> Callable[[float], futures.Future[StepFlops | None]]:
-    """Begin a FLOP count (`counting`) of a program of its own, its thread held back for `seconds` as it reads
-    the program: the counts begun in turn end in the order their holds say."""
-    from dew.telemetry.instrumentation import counting
-
+def _counts_held_back(monkeypatch) -> Callable[[float], jax.stages.Compiled]:
+    """A program of its own whose FLOP count's thread (`counting`) is held back for `seconds` as it reads the
+    program: the counts begun in turn end in the order their holds say."""
     executable, held = jax.stages.Compiled.runtime_executable, {}
 
     def held_back(program: jax.stages.Compiled):
@@ -572,11 +570,11 @@ def _counts_held_back(monkeypatch) -> Callable[[float], futures.Future[StepFlops
             release.wait(60)
         return executable(program)
 
-    def begun(seconds: float) -> futures.Future[StepFlops | None]:
+    def begun(seconds: float) -> jax.stages.Compiled:
         program = jax.jit(lambda x: x @ x + seconds).lower(jnp.ones((4, 4))).compile()
         held[program] = release = threading.Event()
         threading.Timer(seconds, release.set).start()
-        return counting(program)
+        return program
 
     monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", held_back)
     return begun
@@ -589,11 +587,12 @@ def test_an_interrupt_at_each_point_of_the_programs_end_wait_leaves_no_work_runn
     review: the wait let a thread go before joining it, and one landing on its loop's back edge as the newer
     ended unwound past the older, so a compile ran on into the process's teardown)."""
     from dew import _coordination
+    from dew.telemetry.instrumentation import counting
 
     begun = _counts_held_back(monkeypatch)
     landing = 0
     while True:
-        counts = [begun(1.0), begun(0.3)]
+        counts = [counting(begun(1.0)), counting(begun(0.3))]
         with _an_interrupt_at(landing, _coordination._drained) as calls:
             try:
                 _coordination._wait_for_work()
@@ -614,11 +613,12 @@ def test_an_interrupt_as_the_programs_end_begins_its_wait_leaves_the_work_to_the
     (`_coordination._wait_for_work`, before it holds interrupts) leaves every thread registered, so the next
     of the hooks that wait (Python's own, then atexit's) waits for both counts running there."""
     from dew import _coordination
+    from dew.telemetry.instrumentation import counting
 
     begun = _counts_held_back(monkeypatch)
     landing = 0
     while True:
-        counts = [begun(1.0), begun(0.3)]
+        counts = [counting(begun(1.0)), counting(begun(0.3))]
         with _an_interrupt_at(landing, _coordination._wait_for_work) as calls:
             try:
                 _coordination._wait_for_work()
@@ -673,6 +673,43 @@ def test_an_interrupt_at_each_point_of_a_runs_drain_leaves_its_work_waited_for_a
             assert older.done() and newer.done(), f"an interrupt at the drain's {landing} let work run on"
             failures = (raised, None if raised is None else raised.__context__)
             assert any(isinstance(each, Uncounted) for each in failures)
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_a_read_of_a_count_leaves_its_thread_free_to_end_it(monkeypatch):
+    """An interrupt landing at each point a read of a FLOP count waits for it (`step_flops`, the future's own
+    `result` and `add_done_callback`), its thread held back there, leaves that thread free to end the count,
+    and a later read takes it (row 20822: from Python 3.14 `Future.result` takes the future's condition by a
+    `with` statement, and one landing as it did left the condition taken, so the count's thread waited for
+    ever to end the future, the process's end with it)."""
+    from dew._coordination import work_finished
+    from dew.telemetry.instrumentation import step_flops
+
+    begun = _counts_held_back(monkeypatch)
+    read: list[StepFlops | None] = []
+    landing = 0
+    while True:
+        program = begun(0.5)
+        sweep = (step_flops, futures.Future.result, futures.Future.add_done_callback)
+        with _an_interrupt_at(landing, *sweep) as calls:
+            try:
+                step_flops(program)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        waited = threading.Thread(target=work_finished, daemon=True)
+        waited.start()
+        waited.join(60)
+        assert not waited.is_alive(), f"an interrupt at the read's {landing} held its count's thread"
+        later = threading.Thread(target=lambda: read.append(step_flops(program)), daemon=True)
+        later.start()
+        later.join(60)
+        assert (taken := read.pop()) is not None and taken.model == 128.0
         if not interrupted:
             break
         landing += 1

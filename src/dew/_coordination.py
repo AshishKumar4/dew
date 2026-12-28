@@ -916,6 +916,28 @@ def interrupts_held() -> Iterator[None]:
             interrupting(signal.SIGINT, arrived[0])
 
 
+def outcome[T](future: concurrent.futures.Future[T]) -> T:
+    """`future`'s result once it has ended (`ended`), read with interrupts held (`interrupts_held`): reading
+    takes the future's condition by a `with` statement, which from Python 3.14 an interrupt can leave
+    taken."""
+    ended(future)
+    with interrupts_held():
+        return future.result()
+
+
+def ended(future: concurrent.futures.Future) -> None:
+    """Wait for `future` to end on a lock its end lets go, an interrupt landing in the wait as in any other,
+    never as it takes the future's condition: `concurrent.futures.wait` and `Future.result` take it before the
+    statement that lets it go is armed (`_AcquireFutures.__enter__`, and from Python 3.14 a `with`), so one
+    landing there leaves it taken, and the thread that would end the future, the process's end with it,
+    waits for ever. Its callback is registered with interrupts held (`interrupts_held`), for the same."""
+    gate = threading.Lock()
+    gate.acquire()
+    with interrupts_held():
+        future.add_done_callback(lambda _: gate.release())
+    gate.acquire()
+
+
 _BEGINNING = threading.Lock()
 """Held while work begins behind (`begun_behind`) and while a release holds it (`work_held`)."""
 

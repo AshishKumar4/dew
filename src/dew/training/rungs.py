@@ -31,7 +31,7 @@ from jax.sharding import Mesh
 
 from dew import _cache
 from dew._code import Unscoped, reached, scoped_code, stated_class
-from dew._coordination import agreed_values, begun_behind, interrupts_held
+from dew._coordination import agreed_values, begun_behind, ended, interrupts_held
 from dew._devices import FRACTIONS, device_memory, fraction_name
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
@@ -246,7 +246,7 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
         with interrupts_held(), _WRITING_HELD:
             writing = _WRITING.get(path)
         if writing is not None:
-            futures.wait([writing])
+            ended(writing)
         found = _cache.read_kept(path) if consult else None
         if found is None:
             return path, key, None

@@ -21,7 +21,14 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import _facts
 from dew._cache import Carried, untraced
 from dew._cleanup import attempted
-from dew._coordination import agreed, agreed_count, agreed_values, from_every_process, interrupts_held
+from dew._coordination import (
+    agreed,
+    agreed_count,
+    agreed_values,
+    ended,
+    from_every_process,
+    interrupts_held,
+)
 from dew._devices import cuda_lowering, deviceless
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
@@ -1467,7 +1474,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # The start's own compile, begun beside the search (`begun`), ended: its scratch held in the
             # allocators no more, which a reading during it counts (row 11712's review).
             if begun is not None:
-                futures.wait([begun.attempt])
+                ended(begun.attempt)
             devices = local_devices(mesh)
 
             def beyond(probe: Probe) -> bool:

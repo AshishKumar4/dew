@@ -21,6 +21,7 @@ import numpy as np
 import orbax.checkpoint as ocp
 
 from dew import _records
+from dew._coordination import ended, interrupts_held
 from dew._devices import deviceless
 from dew._records import JSON, record
 from dew.batch import Variables, under_roots
@@ -336,7 +337,7 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
     them, here, so the build's file holds it for the resume it starts. A compile ahead that fails is no
     failed save: it is logged, and the resume compiles the program as it would have."""
     scoped = (jax.config.jax_compilation_cache_dir, key)
-    with _AHEAD_LOCK:
+    with interrupts_held(), _AHEAD_LOCK:
         if scoped in _AHEAD:
             return
         # The signature reserved, so another save's thread neither lowers it again nor waits on this lowering.
@@ -355,7 +356,7 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
         logger.warning("%s %s did not lower ahead; a resume compiles it\n%s", what, key,
                        traceback_text(refused))
         return
-    with _AHEAD_LOCK:
+    with interrupts_held(), _AHEAD_LOCK:
         _AHEAD[scoped] = begun
 
     def compiled(attempt: concurrent.futures.Future) -> None:
@@ -368,12 +369,15 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
         else:
             logger.info("compiled %s ahead, off the step, in %.3f s", what, time.perf_counter() - began)
 
-    begun.attempt.add_done_callback(compiled)
+    # Registered, and waited for below, never as an interrupt can leave the attempt's condition taken
+    # (`dew._coordination.ended`), which would hold the compile's end, and the process's, for ever.
+    with interrupts_held():
+        begun.attempt.add_done_callback(compiled)
     if jax.process_count() > 1:
         # A global program votes on its cache key across ranks. Background threads racing for
         # bounded compile slots can each hold the slot needed by another rank's vote. Complete
         # each request in tree order before submitting another or starting a foreground compile.
-        concurrent.futures.wait((begun.attempt,))
+        ended(begun.attempt)
 
 
 def decoded_ahead(planes: jax.Array, live: jax.Array, dtype, encoding: str = DELTA_ENCODING) -> None:
@@ -391,9 +395,10 @@ def decoded_ahead(planes: jax.Array, live: jax.Array, dtype, encoding: str = DEL
 
 def ahead_done() -> None:
     """Wait for every program a save began compiling ahead (`compile_ahead`)."""
-    with _AHEAD_LOCK:
+    with interrupts_held(), _AHEAD_LOCK:
         begun = [compiling.attempt for compiling in _AHEAD.values() if compiling is not None]
-    concurrent.futures.wait(begun)
+    for attempt in begun:
+        ended(attempt)
 
 
 def _planes_sharding(sharding):
