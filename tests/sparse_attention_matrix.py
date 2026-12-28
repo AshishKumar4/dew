@@ -9,8 +9,8 @@ from kernel_matrix import AXES, matrix_cell
 from reference_error import assert_as_exact
 
 from dew.nn import sparse_selection
-from dew.nn.precision import at_least_fp32
 from dew.nn.kernels import generation, selection
+from dew.nn.precision import at_least_fp32
 
 CHOICES = frozenset({"sparse_attention", "top_k", "indexer_scores", "selected_bits"})
 """The `generation.CHOICES` entries the family runs, which the matrices' own test reads with every other
