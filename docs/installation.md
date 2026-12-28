@@ -131,6 +131,8 @@ With post53, `Device.memory_stats()` states `peak_allocated_bytes`, the most a d
 
 With post54, a compiled program larger than 2 GiB is read back from the compilation cache; the builds before stored it, and the next process could abort reading it. A CPU program that sorts can be serialized after it has run.
 
+With post55, a norm or a grouped product you choose to run on XLA keeps that choice for its own operations alone: the products around it still fuse on Rime, and the choice holds where XLA rewrites a grouped product as a loop.
+
 Each commit on the release branch (`release/<version>`) says what it fixes and why Dew needs it. A fix leaves the build once a JAX release has it.
 
 ## Optional extras
