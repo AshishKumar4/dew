@@ -1203,16 +1203,30 @@ def _scope() -> tuple:
     return token, _held(token), _path(token)
 
 
-@_facts.scoped_fact(_scope)
 def qwix_rule(op: str = "dot_general"):
     """Qwix's rule for `op` at the calling module where Qwix intercepts this thread's products, or as a
     declared derivative's call held it for its reverse (`held_rules`), None elsewhere and where none matches:
     every quantized site's one read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s
     layers, `_quantized`), alike under Dew's quantization and a model Qwix quantizes directly, unmatched and
-    unintercepted as matched. Its answers hold within the scope they are read in (`_scope`): two providers'
-    entries, or two modules of one, two scopes; a value made outside Qwix's interception holds on its None,
-    asked again where one opens; a trace around a quantized model's call (a `dew.jit` step) holds on what
-    it reads itself, never on the rules the call's provider answers."""
+    unintercepted as matched. A fact (`_rule_here`) whose answers hold within the scope they are read in
+    (`_scope`): two providers' entries, or two modules of one, two scopes, a recording holding the one it
+    opened in; a value made outside Qwix's interception holds on its None, asked again where one opens; a
+    trace around a quantized model's call (a `dew.jit` step) holds on what it reads itself, never on the
+    rules the call's provider answers."""
+    token = interception_token()
+    rule = _rule_here(op)
+    if token is None or _held(token) is not None:
+        return rule
+    from qwix import pallas as qwix_pallas
+
+    # The providers' own selection, counted as Qwix's ops count theirs (`get_unused_rules`): the rule read.
+    return qwix_pallas.get_current_rule(op)
+
+
+@_facts.scoped_fact(_scope)
+def _rule_here(op: str):
+    """Qwix's rule for `op` as it answers at the calling module (`_answered`), read only: what a recording
+    holds and asks again (`qwix_rule`'s fact)."""
     token = interception_token()
     return _answered(op, token, _path(token))
 
