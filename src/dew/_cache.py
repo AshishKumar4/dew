@@ -17,6 +17,7 @@ import importlib.metadata
 import json
 import logging
 import os
+import pickle
 import sys
 import tempfile
 import threading
@@ -1391,8 +1392,10 @@ shift."""
 class Bound:
     """A table a block binds (`dew.nn.sharding.boxed`), its `table`, compared, hashed, stated and keyed by
     the digest of its items' statement alone, taken once a binding: JAX's caches, a trace's key and a rule's
-    carried context holding it state the digest, never the table; pickled as its table (a worker's shipped
-    launch binds it alike, `dew.nn.kernels.lowering_workers`)."""
+    carried context holding it state the digest, never the table. Pickled (a worker's shipped launch,
+    `dew.nn.kernels.lowering_workers`) as its digest beside its table's pickle, made once a binding, which
+    the receiving process restores once a digest (`_restored_binding`): a cold compile's hundreds of
+    shipped launches neither encode nor decode the run's tables again at each."""
 
     digest: str
 
@@ -1414,7 +1417,25 @@ class Bound:
         return hash(self.digest)
 
     def __reduce__(self):
-        return Bound, (dict(self.table),)
+        if (pickled := self.__dict__.get("pickled")) is None:
+            pickled = pickle.dumps(dict(self.table))
+            object.__setattr__(self, "pickled", pickled)
+        return _restored_binding, (self.digest, pickled)
+
+
+_RESTORED: dict[str, Bound] = {}
+"""Each binding this process restored from another's pickle (`Bound.__reduce__`), by its digest: a worker's
+every later launch shipped under it takes this one."""
+
+
+def _restored_binding(digest: str, pickled: bytes) -> Bound:
+    """The binding of `digest`, its table read from `pickled` the first time this process meets it."""
+    if (bound := _RESTORED.get(digest)) is None:
+        bound = object.__new__(Bound)
+        object.__setattr__(bound, "digest", digest)
+        object.__setattr__(bound, "held", MappingProxyType(pickle.loads(pickled)))
+        bound = _RESTORED.setdefault(digest, bound)
+    return bound
 
 
 BOXED = _fact_context(Bound({}))
