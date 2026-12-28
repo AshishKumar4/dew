@@ -725,10 +725,9 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                          else None)
         width, products = value.shape[-1] if keyed else None, products_precision(query.dtype, precision)
         rounded = (gate is None or launched_gate is not None) and value.dtype == query.dtype
-        if (key_sources is not None and hooks is None and form is None and spans.bits is None
-                and spans.lengths is None):
+        if key_sources is not None and hooks is None and spans.bits is None and spans.lengths is None:
             out = _attended_apart(query, key, None if keyed else value, spans, key_sources, dropping, sinks,
-                                  launched_gate, softcap=softcap, fill=fill, value_dim=width,
+                                  launched_gate, bias=form, softcap=softcap, fill=fill, value_dim=width,
                                   precision=products, rounded=rounded)
         else:
             out, _ = attention_rime.attend(query, key, None if keyed else value, spans, bias=form, fill=fill,
@@ -757,22 +756,34 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
 
 def _apart(spans: KeySpans, low: int, high: int) -> KeySpans:
     """`spans` over the keys `[low, high)` alone, as a call over those keys reads them: each query's runs
-    within them, counted from `low`, and the keys' ids theirs."""
+    within them, counted from `low`, stated as runs (its static form's bounds are the joined keys'), and
+    the keys' ids theirs."""
     width = high - low
     start, end = (jnp.clip(bound - low, 0, width) for bound in (spans.start, spans.end))
-    return dataclasses.replace(spans, start=jnp.minimum(start, end), end=end, keys=width, reads=None,
-                               reached=(-1, -1),
+    return dataclasses.replace(spans, start=jnp.minimum(start, end), end=end, keys=width, form="spans",
+                               reads=None, reached=(-1, -1),
                                key_ids=None if spans.key_ids is None else spans.key_ids[..., low:high])
 
 
-def _attended_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, gate, *, softcap,
-                    fill: float | None, value_dim: int | None, precision: str, rounded: bool) -> jax.Array:
+def _bias_apart(bias: "composites.Bias | None", low: int, high: int) -> "composites.Bias | None":
+    """`bias` over the keys `[low, high)` alone: each term a key indexes (`Bias.keyed`) cut to them, a
+    band's origins counted from `low`."""
+    if bias is None:
+        return None
+    terms = tuple(term[..., low:high] if keyed else term for term, keyed in zip(bias.terms, bias.keyed(),
+                                                                                strict=True))
+    return bias._replace(terms=terms, origins=None if bias.origins is None else bias.origins - low)
+
+
+def _attended_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, gate, *, bias,
+                    softcap, fill: float | None, value_dim: int | None, precision: str,
+                    rounded: bool) -> jax.Array:
     """A call whose keys lie in two sources, the first `first` of them (`scaled_dot_product_attention`'s
     `key_sources`), on Rime's launches without joining them: the first source's, its sinks among its keys
     and its output unrounded, then the second's carried from its softmax state (`composites.Carried`: its
     log-sum-exp the maximum, a total of one where it holds mass, its output the values' sum), the call's
-    gate and rounding the second's; each key's dropout drawn at its place among both, and a hidden key's
-    `fill` its logit in either, as the joined call's."""
+    gate and rounding the second's; each key's dropout drawn at its place among both, its `bias` each
+    source's own (`_bias_apart`), and a hidden key's `fill` its logit in either, as the joined call's."""
     from dew._rime import composites
 
     from . import attention_rime
@@ -785,15 +796,16 @@ def _attended_apart(query, key, value, spans: KeySpans, first: int, dropping, si
             places = jnp.arange(total, dtype=jnp.int32) if dropping.keys is None else dropping.keys
             drops = dropping._replace(keys=places[low:high])
         values = None if value is None else value[:, low:high]
-        return key[:, low:high], values, _apart(spans, low, high), drops
+        return key[:, low:high], values, _apart(spans, low, high), drops, _bias_apart(bias, low, high)
 
-    keys, values, seen, drops = source(0, first)
+    keys, values, seen, drops, biased = source(0, first)
     out, lse = attention_rime.attend(query, keys, values, dataclasses.replace(seen, excluded=True), fill=fill,
-                                     dropout=drops, sinks=sinks, softcap=softcap, value_dim=value_dim,
-                                     precision=precision)
+                                     bias=biased, dropout=drops, sinks=sinks, softcap=softcap,
+                                     value_dim=value_dim, precision=precision)
     carried = composites.Carried(lse, (~jnp.isneginf(lse)).astype(jnp.float32), out.astype(jnp.float32))
-    keys, values, seen, drops = source(first, total)
-    return attention_rime.attend(query, keys, values, seen, fill=fill, dropout=drops, softcap=softcap,
+    keys, values, seen, drops, biased = source(first, total)
+    return attention_rime.attend(query, keys, values, seen, fill=fill, bias=biased, dropout=drops,
+                                 softcap=softcap,
                                  value_dim=value_dim, gate=gate, precision=precision, rounded=rounded,
                                  carried=carried)[0]
 

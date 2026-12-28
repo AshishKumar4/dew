@@ -260,6 +260,43 @@ def test_rimes_two_sources_take_a_fill_as_their_joined_call_does():
                     truth_fn=_pulled("reference", apart=False, mask_fill=-2.0))
 
 
+@pytest.mark.parametrize("form", ["key", "dense"])
+def test_rimes_two_sources_take_a_bias_each_its_own_keys(form):
+    """A call over two sources with a logit bias of each key (ALiBi's form) or of each query and key: each
+    source's launch reads its own keys' columns of it (`attention._bias_apart`), weighing what the joined
+    call's do, forward and back."""
+    rows, heads = 2, 4
+    shape = (1, heads, 1, 2 * LENGTH) if form == "key" else (rows, heads, LENGTH, 2 * LENGTH)
+    bias = jnp.asarray(np.linspace(-1.0, 1.0, int(np.prod(shape)), dtype=np.float32).reshape(shape))
+    assert_as_exact(jax.jit(_pulled("rime", apart=True, bias=bias)),
+                    jax.jit(_pulled("rime", apart=False, bias=bias)), _sourced,
+                    f"two sources apart under a {form} bias", seeds=FEWEST_SEEDS,
+                    truth_fn=_pulled("reference", apart=False, bias=bias))
+
+
+def test_rimes_two_sources_of_a_causal_window_read_each_querys_own_key():
+    """Two sources whose call states its visibility statically, a causal window of one key over queries as
+    many as both sources' keys (each query its own key, in one source or the other): each source's launch
+    reads the bounds the call's form states, rebased to its keys, so it computes and differentiates as the
+    joined call."""
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        query = jax.random.normal(keys[0], (2, 2 * LENGTH, 4, 32))
+        key, value = (jax.random.normal(at, (2, 2 * LENGTH, 2, 32)) for at in keys[1:3])
+        return query, key, value, jax.random.normal(keys[3], query.shape)
+
+    def pulled(implementation: str, *, apart: bool):
+        def run(query, key, value, cotangent):
+            return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
+                q, k, v, causal=True, sliding_window=1, implementation=implementation,
+                key_sources=LENGTH if apart else None))(query, key, value, cotangent)
+        return run
+
+    assert_as_exact(jax.jit(pulled("rime", apart=True)), jax.jit(pulled("rime", apart=False)), draw,
+                    "two sources apart under a causal window of one", seeds=FEWEST_SEEDS,
+                    truth_fn=pulled("reference", apart=False))
+
+
 @pytest.mark.parametrize("exchange", [pytest.param("all-to-all", marks=pytest.mark.mesh(devices=2)),
                                       pytest.param("gather", marks=pytest.mark.mesh(devices=8))])
 def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
