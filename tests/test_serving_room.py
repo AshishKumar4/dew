@@ -36,6 +36,7 @@ from serving_support import (
     submitted,
 )
 
+from dew import _cache
 from dew.inference import TextGeneration, serving_caches, serving_sizes
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_kernel import AdmittedSize, Dispatched, Held, Piece
@@ -552,7 +553,7 @@ def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatc
         pool = [jax.ShapeDtypeStruct((most + 1, size), jnp.uint8, sharding=lies)
                 for size, lies in ((near, here), (far, here.with_memory_kind("pinned_host")))]
         other = jax.ShapeDtypeStruct((beside,), jnp.uint8, sharding=pool[1].sharding)
-        return pages_held(jax.devices()[:devices], most, host=host, pool=pool, state=(pool, other))
+        return pages_held(jax.devices()[:devices], most, host=host, pool=pool, state=(pool, other))[0]
 
     for near, far in ((1000, 0), (0, 1000), (500, 500)):
         assert (held(1, near, far), held(2, near, far), held(1, near, far, 1500)) == (3, 1, 2)
@@ -574,6 +575,11 @@ def test_a_pool_in_the_hosts_memory_takes_no_more_than_its_part_of_it(monkeypatc
         rows.held_to(whole)
         programs.fitted(server.model, server.variables)
         taken.append(rows.count * page)
+        # The pool two thirds at most of the room the rest leaves, the last third at least the steps': half
+        # the pool's bytes at least, every step traced within it (`dew._cache.WORKSPACE`).
+        with programs.context():
+            assert _cache.WORKSPACE.value == programs.workspace
+        assert programs.workspace is not None and 2 * programs.workspace >= rows.count * page
     alone, shared = taken
     assert 3 * 2 * shared <= 2 * available < 3 * 2 * alone
 
