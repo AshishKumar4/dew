@@ -204,6 +204,62 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     return out, lse
 
 
+def spans_apart(spans: KeySpans, low: int, high: int) -> KeySpans:
+    """`spans` over the keys `[low, high)` alone, as a call over those keys reads them: each query's runs
+    within them, counted from `low`, stated as runs (its static form's bounds are the joined keys'), and
+    the keys' ids theirs."""
+    width = high - low
+    start, end = (jnp.clip(bound - low, 0, width) for bound in (spans.start, spans.end))
+    return dataclasses.replace(spans, start=jnp.minimum(start, end), end=end, keys=width, form="spans",
+                               reads=None, reached=(-1, -1),
+                               key_ids=None if spans.key_ids is None else spans.key_ids[..., low:high])
+
+
+def bias_apart(bias: composites.Bias | None, low: int, high: int) -> composites.Bias | None:
+    """`bias` over the keys `[low, high)` alone: each term a key indexes (`Bias.keyed`) cut to them, one
+    every key shares (an extent of one) as it is, a band's origins counted from `low`."""
+    if bias is None:
+        return None
+    terms = tuple(term[..., low:high] if keyed and term.shape[-1] > 1 else term
+                  for term, keyed in zip(bias.terms, bias.keyed, strict=True))
+    return bias._replace(terms=terms, origins=None if bias.origins is None else bias.origins - low)
+
+
+def attend_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, gate, *, bias,
+                 softcap, fill: float | None, value_dim: int | None, precision: str, rounded: bool,
+                 fused: dict) -> jax.Array:
+    """A call whose keys lie in two sources, the first `first` of them (`scaled_dot_product_attention`'s
+    `key_sources`), on Rime's launches without joining them: the first source's, its sinks among its keys
+    and its output unrounded, then the second's carried from its softmax state (`composites.Carried`: its
+    log-sum-exp the maximum, a total of one where it holds mass, its output the values' sum), the call's
+    gate and rounding the second's; each key's dropout drawn at its place among both, its `bias` each
+    source's own (`bias_apart`), and a hidden key's `fill` its logit in either, as the joined call's; the
+    queries' prologue each launch's, the keys' rotation at each source's own angles (`fused`,
+    `rope.rime_prologues`')."""
+    total = key.shape[1]
+
+    def source(low: int, high: int):
+        drops = None
+        if dropping is not None:
+            places = jnp.arange(total, dtype=jnp.int32) if dropping.keys is None else dropping.keys
+            drops = dropping._replace(keys=places[low:high])
+        values, angles = None if value is None else value[:, low:high], fused.get("key_angles")
+        prologued = {**fused, **({} if angles is None else {"key_angles": tuple(
+            table[:, low:high] for table in angles)})}
+        return (key[:, low:high], values, spans_apart(spans, low, high), drops, bias_apart(bias, low, high),
+                prologued)
+
+    keys, values, seen, drops, biased, prologued = source(0, first)
+    out, lse = attend(query, keys, values, dataclasses.replace(seen, excluded=True), fill=fill, bias=biased,
+                      dropout=drops, sinks=sinks, softcap=softcap, value_dim=value_dim, precision=precision,
+                      **prologued)
+    carried = composites.Carried(lse, (~jnp.isneginf(lse)).astype(jnp.float32), out.astype(jnp.float32))
+    keys, values, seen, drops, biased, prologued = source(first, total)
+    return attend(query, keys, values, seen, fill=fill, bias=biased, dropout=drops, softcap=softcap,
+                  value_dim=value_dim, gate=gate, precision=precision, rounded=rounded, carried=carried,
+                  **prologued)[0]
+
+
 def _bias(statics: Statics, terms, parts: Parts) -> composites.Bias | None:
     """The call's bias in Rime's form, its terms in f32, None without one."""
     return None if statics.form is None else composites.Bias(statics.form, tuple(

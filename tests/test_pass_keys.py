@@ -263,7 +263,7 @@ def test_rimes_two_sources_take_a_fill_as_their_joined_call_does():
 @pytest.mark.parametrize("form", ["key", "dense"])
 def test_rimes_two_sources_take_a_bias_each_its_own_keys(form):
     """A call over two sources with a logit bias of each key (ALiBi's form) or of each query and key: each
-    source's launch reads its own keys' columns of it (`attention._bias_apart`), weighing what the joined
+    source's launch reads its own keys' columns of it (`attention_rime.bias_apart`), weighing what the joined
     call's do, forward and back."""
     rows, heads = 2, 4
     shape = (1, heads, 1, 2 * LENGTH) if form == "key" else (rows, heads, LENGTH, 2 * LENGTH)
