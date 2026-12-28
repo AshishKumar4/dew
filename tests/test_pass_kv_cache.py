@@ -363,8 +363,9 @@ def test_a_later_passs_relative_bias_scores_a_packed_caches_keys_at_their_slots(
     at places of its own ([0, 1, 0, 1, 2, ...]): its cached calls score each key at its slot, the store's
     and its own window's alike (`pass_keys.slots`), as its uncached call scores its tokens' slots
     (`counted`), never a slot against a place: each step's logits on par (check 1)."""
-    looped = tiny(dtype="float32", mixer=AttentionMixer(relative_bias=RelativeBias(rank=2, extent=6)),
-                  loop=Loop(3, step_norm=False, pass_kv_window=2))
+    # ALiBi reads its keys at their places (`_reads_places`), where a cache's keys' places are not slots.
+    mixer = AttentionMixer(relative_bias=RelativeBias(rank=2, extent=6), alibi=True)
+    looped = tiny(dtype="float32", mixer=mixer, loop=Loop(3, step_norm=False, pass_kv_window=2))
     documents = jnp.asarray([[1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4]] * ROWS)
     drawn = model_draw(looped, (ROWS, LENGTH), VOCAB)
 
@@ -387,13 +388,20 @@ def test_a_later_passs_relative_bias_scores_a_packed_caches_keys_at_their_slots(
 def test_a_loops_shared_keys_decode_a_count_of_passes_a_row():
     """A looped block whose layer shares its provider's keys, decoded at a count of passes a row (one, then
     three): what a later pass publishes for its block's layers alone stays within the pass
-    (`kv_rings.later_store`), so a row running its passes and one holding them leave alike what the layers
-    after the block read: each step's logits on par with the uncached forward's at those counts (check 1)."""
-    looped = _shared("a sharer and its provider in the block")
-    counts, split = jnp.asarray([1, 3]), CALLS["a token at a time"]
+    (`kv_rings.block_left`), so a row running its passes and one holding them leave alike what the layers
+    after the block read: each row's logits on par with the uncached forward's at its count (check 1), the
+    rows of a forward a count each."""
+    looped, counts = _shared("a sharer and its provider in the block"), (1, 3)
+    split = CALLS["a token at a time"]
     wide = looped.clone(dtype=jnp.float64)
-    assert_as_exact(_calls(looped, split, loop_passes=counts),
-                    dew_path(_uncached(looped, split, loop_passes=counts)),
+
+    def each_row(forward):
+        # A forward takes one count a call: each row of the forward at its own count.
+        return lambda variables, ids: jnp.stack([forward(count)(variables, ids)[row]
+                                                 for row, count in enumerate(counts)])
+
+    assert_as_exact(_calls(looped, split, loop_passes=jnp.asarray(counts)),
+                    dew_path(each_row(lambda count: _uncached(looped, split, loop_passes=jnp.int32(count)))),
                     model_draw(looped, (ROWS, LENGTH), VOCAB), "shared keys decoded at a count a row",
-                    seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids, loop_passes=counts)))
+                    seeds=FEWEST_SEEDS, truth_fn=each_row(lambda count: jax.jit(
+                        lambda variables, ids: wide.apply(variables, ids, loop_passes=jnp.int32(count)))))

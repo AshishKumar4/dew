@@ -34,14 +34,13 @@ from dew.nn.kv_cache import (
 )
 from dew.nn.kv_rings import (
     FIRST_PASS,
+    LaterPublished,
     Reading,
-    first_name,
     in_later_pass,
-    later_store,
+    publish_later,
     ring_places,
     ring_spec,
     ring_written,
-    window_name,
 )
 from dew.nn.mixer_base import PassKV
 from dew.nn.precision import at_least_fp32
@@ -98,10 +97,9 @@ def opened(module: CausalSelfAttention, spec: KVSpec, key, *, valid) -> tuple[ja
 
 def shared_entry(module: CausalSelfAttention, kv_store: dict) -> tuple:
     """What a layer sharing another's keys reads of them: in a loop's later pass its provider's first pass's
-    where the provider is a later pass's too (`kv_rings.later_store`), else the provider's publication."""
-    name = module.ctx.kv_store_key
-    held = later_store(kv_store).get(first_name(name)) if in_later_pass() else None
-    return kv_store[name] if held is None else held
+    where the provider is a later pass's too (`kv_rings.LaterPublished`), else the provider's publication."""
+    held = kv_store[module.ctx.kv_store_key]
+    return held.first if isinstance(held, LaterPublished) else held
 
 
 def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, value: jax.Array, places,
@@ -131,15 +129,15 @@ def ringed(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, v
     """A later pass's own keys of its `window` in a cached call, in its first pass's store's basis: its ring's
     as the call entered it, then the call's (`kv_rings.ring_written`), the ring left keeping each row's
     last `window + 1` places; or, where other layers share its keys, its own store's at those places, written
-    whole (`Reading.own`), and published for them (`kv_rings.window_name`). QSA chooses keys of its own of
-    one store, which no later pass reads beside another: refused by name."""
+    whole (`Reading.own`), and published for them (`kv_rings.LaterPublished.window`). QSA chooses keys of
+    its own of one store, which no later pass reads beside another: refused by name."""
     if module.qsa is not None:
         raise ValueError(f"{module.name}: a later pass's cached call reads its first pass's store beside its "
                          "own keys, which QSA's chosen keys read as one store")
     if append.own is not None:
         own = _windowed(*append.own(key, value), append.positions, window)
         if kv_store is not None:
-            later_store(kv_store)[window_name(module.ctx.kv_store_key)] = own
+            publish_later(kv_store, module.ctx.kv_store_key, window=own)
         return own
     keys, values, places = ring_written(module, ring(module, key.shape[0], window), key, value,
                                          append.positions)
@@ -152,8 +150,10 @@ def shared_window(kv_store: dict, name: str | None, key: jax.Array, value: jax.A
     """A later pass's own keys of its `window` where its layer shares another's (`name`'s) keys: its
     provider's, a later pass's own (`ringed`), else the provider's keys `key` and `value` at those places,
     which every pass reads alike (a provider before the block), so both sources hold the recent ones."""
-    held = later_store(kv_store).get(window_name(name))
-    return _windowed(key, value, positions, window) if held is None else held
+    held = kv_store.get(name)
+    if isinstance(held, LaterPublished) and held.window is not None:
+        return held.window
+    return _windowed(key, value, positions, window)
 
 
 def _windowed(keys: jax.Array, values: jax.Array, positions: jax.Array, window: int) -> OwnWindow:

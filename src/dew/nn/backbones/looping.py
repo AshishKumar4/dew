@@ -355,7 +355,7 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
     # holds them (`_part`).
     with contextlib.nullcontext() if decode else walking_a_loop():
         *passed, left = run()
-    # What a later pass published for its block's layers alone stays within it (`kv_rings.later_store`).
+    # What a later pass published for its block's layers alone stays within it (`kv_rings.block_left`).
     return (*passed, block_left(left))
 
 
@@ -2045,7 +2045,7 @@ class _Passes:
 
             def later(module, carry, given):
                 carry = driven.later(module, step, injected, carry, given)
-                return carry, given.get("kv_store")
+                return carry, block_left(given.get("kv_store"))
             run = nn.map_variables(later, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
             _, held = carry

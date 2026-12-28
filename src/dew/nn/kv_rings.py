@@ -12,7 +12,7 @@ import contextlib
 import contextvars
 import dataclasses
 from collections.abc import Mapping
-from typing import Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -63,33 +63,30 @@ def in_later_pass() -> bool:
     return _LATER.get()
 
 
-LATER = "later_pass"
-"""Where a loop's later pass publishes what its block's own layers alone read (`later_store`)."""
+class LaterPublished(NamedTuple):
+    """A provider's publication in a loop's later pass (`publish_later`): its ordinary `entry`, the store
+    its own keys of its later pass make, which the layers after its block read; beside it what its block's
+    layers sharing its keys alone read: its first pass's store (`first`) and its own keys of its window
+    (`window`, `pass_keys.OwnWindow`), each None until published. The pass leaves its `entry` alone
+    (`block_left`), so what the block leaves is every pass's alike."""
+
+    entry: tuple | None = None
+    first: tuple | None = None
+    window: tuple | None = None
 
 
-def later_store(kv_store: dict) -> dict:
-    """The publications of a loop's later pass in `kv_store` that its block's layers alone read: a provider's
-    first pass's store (`first_name`) and its own keys of its window (`window_name`), which the pass leaves
-    behind (`block_left`), so what the block leaves the layers after it, or a count's other branch, is
-    every pass's alike."""
-    return kv_store.setdefault(LATER, {})
+def publish_later(kv_store: dict, name: str | None, **parts) -> None:
+    """`parts` of the later pass's publication under `name` (`LaterPublished`), beside any it holds."""
+    held = kv_store.get(name)
+    kv_store[name] = (held if isinstance(held, LaterPublished) else LaterPublished())._replace(**parts)
 
 
 def block_left(kv_store: dict | None) -> dict | None:
-    """`kv_store` as a pass leaves its block: without its later pass's own publications (`later_store`)."""
-    return None if kv_store is None else {name: held for name, held in kv_store.items() if name != LATER}
-
-
-def first_name(name: str | None) -> str:
-    """The name a later pass's layer publishes its first pass's store under (`Reading.publishes`), which a
-    layer sharing its keys in a later pass reads as its own first pass's."""
-    return f"{name}:{FIRST_PASS}"
-
-
-def window_name(name: str | None) -> str:
-    """The name a later pass's layer publishes its own keys of its window under (`OwnWindow`), which a layer
-    sharing its keys in a later pass reads beside its first pass's."""
-    return f"{name}:window"
+    """`kv_store` as a pass leaves its block: each later pass's publication its ordinary entry alone
+    (`LaterPublished`)."""
+    if kv_store is None:
+        return None
+    return {name: held.entry if isinstance(held, LaterPublished) else held for name, held in kv_store.items()}
 
 
 def ring_places(count: jax.Array, size: int) -> jax.Array:
@@ -146,9 +143,9 @@ def ring_written(module: nn.Module, spec: CacheSpec, key: jax.Array, value: jax.
 @dataclasses.dataclass(frozen=True)
 class Reading(Append):
     """A loop's later pass's read of its first pass's store at its layer (`FIRST_PASS`): what that pass
-    wrote this call, read as that pass reads it, none of it written again; published under its own name
-    (`first_name`). A layer whose keys others share keeps its own whole beside it (`own`), the store the
-    layers after its block read as its last pass left it."""
+    wrote this call, read as that pass reads it, none of it written again; published beside its own
+    (`LaterPublished.first`). A layer whose keys others share keeps its own whole beside it (`own`), the
+    store the layers after its block read as its last pass left it."""
 
     own: Append | None = None
 
@@ -157,12 +154,11 @@ class Reading(Append):
         return self.store.read(cut=cut)
 
     def published(self, kv_store: dict, name: str, entry: tuple) -> None:
-        """The first pass's read under its own name (`first_name`), and where the pass keeps its own store
-        whole (`own`, its keys written, `pass_keys.ringed`) that store's under `name`, its tokens' slots,
-        places and history the first pass's, of the same tokens."""
-        later_store(kv_store)[first_name(name)] = entry
-        if self.own is not None:
-            kv_store[name] = (*self.own.store.read(), *entry[2:])
+        """The first pass's read as `first`, and the pass's own store whole (`own`, its keys written,
+        `pass_keys.ringed`) as its `entry`, of `name`'s later publication (`publish_later`): its tokens'
+        slots, places and history the first pass's, of the same tokens."""
+        own = None if self.own is None else (*self.own.store.read(), *entry[2:])
+        publish_later(kv_store, name, entry=own, first=entry)
 
     def places(self, places: jax.Array) -> jax.Array:
         if self.own is not None:
