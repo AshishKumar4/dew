@@ -303,7 +303,8 @@ def _shift_epilogue_tile(
     """Per-tile epilogue cotangents `(d_shares_c, st_parts, b_parts, w_part)`: each source's share's one row
     reduction (`starts + bias` weighing its product with the output's cotangent, its bias at the tile's rows
     `_bias_rows`), and its start's sum (`st_parts`) where the starts take a cotangent (`need_starts`)
-    alone."""
+    alone. Rows of one weight (`grouped`) sum their bias's cotangent over the rows beside the source's other
+    row sums (`_shift_tile_pullback`, `_row_sums`), none here."""
     d_shares_list: list[jax.Array] = []
     st_parts: list[jax.Array] = []
     b_parts: list[jax.Array] = []
@@ -311,10 +312,7 @@ def _shift_epilogue_tile(
         ov = d_out_w * v_c
         beta_s = _bias_rows(w_c, bias_w, beta_group, pos)
         if beta_s is not None:
-            if grouped:
-                if cfg.need_bias or cfg.weighed:
-                    b_parts.append(jnp.sum(shares_c[:, pos:pos + 1] * ov, axis=0))
-            else:
+            if not grouped:
                 if cfg.need_bias:
                     b_parts.append(jnp.einsum("tr,td->rd", w_c * shares_c[:, pos:pos + 1], ov,
                                               preferred_element_type=cfg.wide))
@@ -346,6 +344,15 @@ def _bias_rows(w_c: jax.Array, bias_w: jax.Array | None, beta_group: jax.Array |
     table = bias_w[:, pos, :]
     return functools.reduce(jnp.add, (w_c[:, knot:knot + 1] * table[knot][None, :]
                                       for knot in range(table.shape[0])))
+
+
+def _row_sums(values: jax.Array, weights: dict[str, jax.Array]) -> dict[str, jax.Array]:
+    """Each of `weights`' `[rows, D]` against `values`' rows, summed over the rows (`[D]` each, by name): one
+    reduction reading `values` once for them all, where a reduction each read them again."""
+    if not weights:
+        return {}
+    summed = jnp.sum(jnp.stack(list(weights.values())) * values[None], axis=1)
+    return dict(zip(weights, summed, strict=True))
 
 
 def _shift_tile_pullback(
@@ -416,17 +423,27 @@ def _shift_tile_pullback(
         beta_s, share = _bias_rows(w_c, bias_w, beta_group, pos), shares_c[:, pos:pos + 1]
         dv = (share - starts_row[0, pos] if beta_s is None
               else share * (starts_row[0, pos] + beta_s) - starts_row[0, pos]) * d_out_w
+        c_dot = cd_c[:, pos - cfg.pre:pos - cfg.pre + 1] if pos >= cfg.pre else None
+        # The source's row-summed cotangents, each a weight of its rows summed against them: its bias's
+        # (`share` weighing the output's cotangent), its query's (`c_dot`) and its start's from the stream's
+        # (`d_stream_c`), one reduction over its rows reading them once where the rows share their weights.
+        weighing = {"bias": None if not (grouped and beta_s is not None and (cfg.need_bias or cfg.weighed))
+                    else share * d_out_w,
+                    "query": None if not (grouped and c_dot is not None and q_part is not None)
+                    else jnp.broadcast_to(c_dot, d_out_w.shape),
+                    "start": None if d_stream_c is None or not cfg.need_starts else d_stream_c}
+        summed = _row_sums(v_c, {name: rows for name, rows in weighing.items() if rows is not None})
+        if "bias" in summed:
+            b_parts.append(summed["bias"])
+        if "start" in summed:
+            st_parts[pos] = st_parts[pos] + jnp.sum(summed["start"])
         if d_stream_c is not None:
             dv = dv + starts_row[0, pos] * d_stream_c
-            if cfg.need_starts:
-                st_parts[pos] = st_parts[pos] + jnp.sum(d_stream_c * v_c)
-        if pos >= cfg.pre:
-            t_idx = pos - cfg.pre
-            c_dot = cd_c[:, t_idx:t_idx + 1]
-            dv = dv + c_dot * q_rows_c + cr_c[:, t_idx:t_idx + 1] * v_c
+        if c_dot is not None:
+            dv = dv + c_dot * q_rows_c + cr_c[:, pos - cfg.pre:pos - cfg.pre + 1] * v_c
             if grouped:
-                if q_part is not None:
-                    q_part = q_part + jnp.sum(c_dot * v_c, axis=0)
+                if "query" in summed:
+                    q_part = q_part + summed["query"]
             else:
                 if q_part is not None:
                     q_part = q_part + jnp.einsum("tr,td->rd", c_dot * w_c, v_c,
