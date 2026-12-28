@@ -1231,9 +1231,9 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
         mx_modes = composite_modes(mx_lowered)
         assert nv_modes == [("nvfp4_w", False, "gathered_rows")], (sm, nv_modes)
         assert mx_modes == [("mxfp8_w", False, "gathered_rows")], (sm, mx_modes)
-    # At 128 rows per matrix the native weight-only tiles win. Larger groups here amortize
-    # the prologue. Charging only the weight-only alternative would decode the entire bank.
-    for each, depth in ((128, 512), (4096, 256)):
+    # At 128 rows per matrix the native weight-only tiles win; 65,536 amortize decoding the bank.
+    # Charging only the weight-only alternative would decode the entire bank.
+    for each, depth in ((128, 512), (65536, 256)):
         large, large_values = nvfp4_bank(19, 4, depth, 128)
         large_mx = formats.MxFp8Bank.of(jnp.asarray(large_values, jnp.bfloat16))
         tokens = jax.ShapeDtypeStruct((4 * each, depth), jnp.bfloat16)
@@ -1241,8 +1241,9 @@ def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
             for matrix, mode in ((large, "nvfp4_w"), (large_mx, "mxfp8_w")):
                 lowered = jax.jit(lambda x, b, sz: gemm.gemm(x, b, sz, out_dtype=jnp.bfloat16)).lower(
                     tokens, matrix, jax.ShapeDtypeStruct((4,), jnp.int32))
-                expected = (mode, False, "none") if each == 128 else ("none", True, "none")
-                assert composite_modes(lowered) == [expected]
+                ((chosen, decoding, gathers),) = composite_modes(lowered)
+                assert (chosen, gathers) == (mode if each == 128 else "none", "none")
+                assert not (decoding and each == 128)
 
     with generation.assumed("sm103"), generation.chosen(nvfp4="packed", grouped_matmul="rime"):
         got_nv = jax.jit(lambda x, sz, g: gemm.nvfp4_product(

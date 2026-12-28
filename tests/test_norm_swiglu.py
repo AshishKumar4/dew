@@ -1391,9 +1391,10 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
         calls = kernel_calls(lowered, unrun=True)
         assert [(c.kind, c.name) for c in calls] == [("rime", "row_norm_fwd"), ("rime", "row_norm_bwd")]
         if branch:
-            sums = [op for op in _operations(lowered)
+            sums = [op[3][0][0] for op in _operations(lowered)
                     if op[0] == "stablehlo.reduce" and op[2][0][0] == stream.shape]
-            assert len(sums) == 1, sums
+            # A weight's partial sums are as many as the rows where each program takes one.
+            assert [made for made in sums if made != (4, width)] == [(rows, width)], sums
 
     for rows in (256, 8192):
         check("sm90", rows, 2048, injected)
