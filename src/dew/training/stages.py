@@ -447,7 +447,12 @@ class StageLocal(HeldForm):
         """`state`, one a run handed on (`fit`'s), read as this run's step starts from it: a run stacked
         by stage over another count, or by a run where this one keeps every layer whole, back on its
         stored layers (`objective`'s stage sites at the count it holds, one stage's included), every mirror
-        alike. The destination's logical rows apply regardless of where a donor snapshot lies."""
+        alike. The destination's logical rows apply regardless of where a donor snapshot lies. A state that
+        carries the form it is held in (`TrainState.form`) is unstacked by that form, its donor's
+        (`HeldForm.unstacked`), each layer whole and its tables as the donor held them, which `supplied` then
+        resizes onto this run's shards: this run's own sites, of another layout, find other banks than the
+        donor stacked (row 20833: under dropout a residual-read loop's layers are held apart, and a one-stage
+        donor's run stacked at its period was never undone)."""
         from dew.nn.backbones.layer_names import stacked_by_stage, stage_count
 
         if stacked_by_stage(state.variables):
@@ -456,6 +461,8 @@ class StageLocal(HeldForm):
             # critic stacked where this run only stacks the critic.
             if (not self.sites or held != self.stages or jax.tree.structure(state.variables)
                     != jax.tree.structure(self.staged_shapes(objective.drawn_shapes()))):
+                if state.form is not None:
+                    return state.form.unstacked(state)
                 shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(np.shape(x), x.dtype), state.variables)
                 sites = objective.stage_sites(shapes, held)
                 state = self.state(state, lambda tree: _walked(
