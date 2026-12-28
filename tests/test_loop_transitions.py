@@ -277,8 +277,10 @@ def _read_cotangents(model: CausalTransformer):
             streams, *rest = args
             return next_fun(streams + probes.get(key, 0.0), *rest, **kwargs)
 
+        # Its passes counted as they trace (`PASSES`, no switch on a traced count), so each read lies in the
+        # call's own trace, which the probes' gradient reads.
         with nn.intercept_methods(interceptor), generation.chosen(layer_scan="plain"):
-            logits = model.apply(variables, ids, train=True, loop_passes=jnp.int32(PASSES))
+            logits = model.apply(variables, ids, train=True, loop_passes=PASSES)
         return jnp.vdot(logits, cotangent), read
 
     return loss, jax.jit(jax.grad(loss, has_aux=True))
