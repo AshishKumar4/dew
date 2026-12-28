@@ -1086,6 +1086,42 @@ def test_an_adapter_over_a_loaded_tasks_periodic_store_reads_each_positions_pack
                     truth_fn=_trained_under(wide, frozen, "plain"))
 
 
+def test_an_adapter_over_a_loaded_tasks_periodic_store_decodes_through_its_factors():
+    """An adapter over a loaded task's packed periodic store decodes a prompt from its cache under the plain
+    layer scan as the base merged with its factors computes it: the cache, held a layer at a time, leaves
+    each position's packed group found where the run holds it (row 20859: the cache hid the run's positions
+    from the split, and the packed `qkv_proj` served the base)."""
+    from model_support import float64_twin
+    from reference_error import FEWEST_SEEDS
+
+    from dew.nn.kernels import generation
+    from dew.nn.projections import packed_owned, staged_owned
+
+    model, tree = _hybrid()
+    with generation.chosen(layer_scan="scanned"):
+        store = staged_owned(model, packed_owned(model, jax.tree.map(jnp.copy, tree)))
+    lora_spec = LoRA(rank=2, modules=("q_proj",))
+    plain, packed = (lora_spec.apply(model, held, key=0) for held in (tree, store))
+    frozen = packed.variables[FROZEN]
+    draw = _drawn_factors(plain)
+
+    def decoded(params, tokens):
+        with generation.chosen(layer_scan="plain"):
+            variables = {FROZEN: frozen, "params": params}
+            cache = packed.model.apply(variables, tokens.shape[0], method="init_cache", mutable=["cache"])[1]
+            return packed.model.apply({**variables, **cache}, tokens, decode=True, mutable=["cache"])[0]
+
+    def merged(base: nn.Module, base_frozen):
+        def run(params, tokens):
+            return base.apply(plain.merge({FROZEN: base_frozen, "params": params}), tokens)
+        return run
+
+    # The truth merges in float64 over the frozen tree widened, so it repeats no rounding of the merge.
+    assert_as_exact(decoded, dew_path(merged(model, plain.variables[FROZEN])), lambda seed: draw(seed)[:2],
+                    "an adapter decoding over a loaded task's periodic store", seeds=FEWEST_SEEDS,
+                    truth_fn=merged(float64_twin(model), widened(plain.variables[FROZEN])))
+
+
 def test_an_adapter_reads_its_targets_through_a_host_banked_run_as_through_a_resident_one():
     """A run of like layers a host bank holds (`HeldBanks`: inference fetches a layer at a time,
     `decoder_stack.run_stack`'s prefetch) reads its adapters' targets at each layer and computes their
