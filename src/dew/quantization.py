@@ -75,6 +75,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
+from dew import _facts
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
 from dew._records import scoped
 from dew.batch import merge, unboxed
@@ -329,12 +330,24 @@ class QuantizedTrace:
         return policy is None or (policy.bwd_qtype is not None and policy.bwd_stochastic_rounding is not None)
 
 
+@_facts.traced_fact
+def qwix_rule():
+    """Qwix's `dot_general` rule at the calling module (`qwix.pallas.get_current_rule`), None where none
+    matches: a fact a quantized model's own layers read (`dew.nn.attention_quantized.owner`), which its
+    method answers itself (`_keyed`)."""
+    from qwix import pallas as qwix_pallas
+
+    return qwix_pallas.get_current_rule("dot_general")
+
+
 def _keyed[**Arguments, Result](method: Callable[Arguments, Result],
                                  trace: QuantizedTrace) -> Callable[Arguments, Result]:
-    """`method` run under `trace` in `QUANTIZED_TRACE`."""
+    """`method` run under `trace` in `QUANTIZED_TRACE`, the rules its provider sets its own answers
+    (`_facts.answering` of `qwix_rule`): a trace around the quantized model's call (a `dew.jit` step) keys on
+    what it reads itself, where Qwix's rule answers None, never on the model's."""
     @functools.wraps(method)
     def keyed(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        with QUANTIZED_TRACE(trace), INTERCEPTED(new_value=True):
+        with _facts.answering(qwix_rule), QUANTIZED_TRACE(trace), INTERCEPTED(new_value=True):
             return method(*args, **kwargs)
     return keyed
 
