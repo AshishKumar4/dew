@@ -17,7 +17,6 @@ import jax.numpy as jnp
 import numpy as np
 import rime as _rime
 from jax._src import ad_util
-
 from jax.core import ShapedArray
 
 from dew import _keys
@@ -137,7 +136,7 @@ def emit_bundle(
     return bundle, resolved
 
 
-def priced(closed: jcore.ClosedJaxpr, target: targets.GpuTarget) -> cost.Seconds:
+def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     """`closed` as XLA's fusion runs it on `target`, priced by Rime (`facts_price_fused_equations`) at XLA's
     schedule (`facts.Fused`): the equations its outputs read (`programs.pruned`: none it leaves dead) as a
     region writes them (`fused_equations`), each shared value priced once: its leaves' bytes read, its
@@ -170,7 +169,7 @@ def _typed(atom: jcore.Var | jcore.Literal) -> tuple[list[int], str, int | None]
     return [int(extent) for extent in atom.aval.shape], name, itemsize
 
 
-def fused_equations(closed: jcore.ClosedJaxpr) -> tuple[list[dict], list[float]]:
+def fused_equations(closed: jcore.Jaxpr) -> tuple[list[dict], list[float]]:
     """`closed`'s equations as Rime prices them at XLA's fused schedule (`facts_price_fused_equations`), each
     as a region writes it (`terms.written_equations`: in the language or outside it, a broadcast of a
     broadcast one of its source), those its outputs read, in program order; and the bytes of each input and
@@ -210,8 +209,8 @@ def fused_equations(closed: jcore.ClosedJaxpr) -> tuple[list[dict], list[float]]
         elif operation.kind == "reduction":
             spec["reduce_axes"] = list(stated.axes)
         elif operation.kind == "product":
-            spec["product"] = _rime_algebra.product_payload(
-                stated, *(atom.aval.dtype for atom in equation.invars), equation.outvars[0].aval.dtype)
+            lhs, rhs = (atom.aval.dtype for atom in equation.invars)
+            spec["product"] = _rime_algebra.product_payload(stated, lhs, rhs, equation.outvars[0].aval.dtype)
         if (parameters := _SHAPE_PARAMETERS.get(equation.primitive)) is not None:
             spec["param_key"] = repr(tuple(equation.params.get(name) for name in parameters))
         equations.append(spec)

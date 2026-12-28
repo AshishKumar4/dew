@@ -310,7 +310,7 @@ def test_a_programs_fused_price_is_its_regions_unsaturated_extraction(label):
     priced = pricing.priced(closed, target)
     assert priced.work.kernels == expected.work.kernels, (priced.work, expected.work)
     assert priced.work.device_bytes == expected.work.device_bytes, (priced.work, expected.work)
-    assert priced.value == pytest.approx(expected.value, rel=1e-9), (priced.work, expected.work)
+    assert priced.value == expected.value, (priced.work, expected.work)
 
 
 def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
