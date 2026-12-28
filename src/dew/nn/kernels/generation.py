@@ -1132,8 +1132,9 @@ def _linear_primitive() -> type:
         stated = staticmethod(_stated_function)
 
         def entered(self) -> contextlib.AbstractContextManager[None]:
-            """The trace context the map was called in (`carried`), entered; none within a launch's body."""
-            return contextlib.nullcontext() if self.carried is None else self.carried()
+            """The trace context the map was called in (`carried`), restored as its own
+            (`_cache.Carried.restored`); none within a launch's body."""
+            return contextlib.nullcontext() if self.carried is None else self.carried.restored()
 
         def expand(self, *args):
             residuals, moving = args

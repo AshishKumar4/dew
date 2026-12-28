@@ -423,6 +423,45 @@ def test_a_reverse_traced_at_transposition_reads_the_trace_context_its_call_stoo
     assert seen == {(where, called, precision) for where in ("forward", "backward", "pullback")}, seen
 
 
+def test_a_step_whose_reverse_reads_its_calls_choice_is_taken_again_with_no_trace():
+    """A step whose loss calls a declared reverse and a linear map within a block choosing an implementation
+    (`generation.chosen`), differentiated outside it: the backward and the pullback, which JAX traces at
+    transposition under the choice their call stood in, read it as that block's own answer
+    (`_cache.Carried.restored`), so the step's program, held with the facts its own trace read, is taken
+    again at the next identical call with no trace (`executable_only`)."""
+    import dew
+    from dew.nn import derivative_kinds, derivatives
+    from dew.nn.kernels import generation
+    from dew.telemetry.compiles import executable_only
+
+    def forward(x):
+        return x * x, x
+
+    def backward(x, cotangent):
+        scale = 2.0 if generation.kernel_named("grouped_matmul") == "xla" else 0.0
+        return (scale * x * cotangent,)
+
+    def pullback(scale, cotangent):
+        return cotangent * scale * (1.0 if generation.kernel_named("grouped_matmul") == "xla" else 0.0)
+
+    square = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * x, forward, backward)
+
+    def loss(x):
+        with generation.chosen(grouped_matmul="xla"):
+            scaled = generation.linear_map(lambda scale, moving: moving * scale, pullback, jnp.float32(3), x)
+            return jnp.sum(square(x) + scaled)
+
+    def stepped(x):
+        value, pull = jax.vjp(loss, x)
+        return pull(jnp.ones_like(value))[0]
+
+    x = jnp.arange(4.0, dtype=jnp.float32)
+    step = dew.jit(stepped)
+    np.testing.assert_array_equal(step(x), 2 * np.asarray(x) + 3)
+    with executable_only():
+        np.testing.assert_array_equal(step(x), 2 * np.asarray(x) + 3)
+
+
 def test_a_launchs_second_order_is_as_exact_as_its_twins():
     """A launch's second order and its pullback with the gain frozen are as exact as its twin's (check 1)."""
     bound, eager, _ = _launch()
