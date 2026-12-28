@@ -2102,10 +2102,10 @@ _BOXED: contextvars.ContextVar[Bound] = _cache.captured_variable(
     contextvars.ContextVar("boxed", default=_UNBOUND))
 """The axes a run's modules box their parameters in (`boxed_axes` of the objective's draw), which
 `declared_axes` reads while `boxed` holds them, an entry through a fact (`boxed_at`)."""
-_DISPATCHED: contextvars.ContextVar[Bound] = _cache.captured_variable(
-    contextvars.ContextVar("dispatched", default=_UNBOUND))
-"""The dispatch each expert bank's mixture states (`boxed_dispatches` of the objective's draw), which
-`declared_dispatch` reads while `boxed` holds them, an entry through a fact (`dispatched_at`)."""
+_DISPATCHED: contextvars.ContextVar[Bound] = _cache.outside_launch(_cache.captured_variable(
+    contextvars.ContextVar("dispatched", default=_UNBOUND)))
+"""The dispatch each expert bank's mixture states (`boxed_dispatches`), which `declared_dispatch` reads
+while `boxed` holds them, through a fact (`dispatched_at`): outside a price's and a launch's identity."""
 
 
 class ExpertBox(nn.LogicallyPartitioned):

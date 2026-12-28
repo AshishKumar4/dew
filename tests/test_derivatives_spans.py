@@ -113,6 +113,22 @@ def test_a_marked_span_reading_a_banks_dispatch_holds_across_tables_that_dispatc
     assert run(changed) == (3 * scale, {})
 
 
+def test_a_trace_under_the_runs_tables_keeps_its_portable_price_and_launch_context():
+    """A trace under a run's bound tables (`sharding.boxed`, axes alone or with an expert bank's dispatch)
+    keeps a portable price context (`options.price_context`) and names its kernels portably
+    (`options.kernel_context`, never a process-local name), as a trace outside them does: the dispatch is
+    read through its facts, no part of a price's or a launch's identity."""
+    from dew.nn import sharding
+    from dew.nn.kernels import options
+
+    bank = ("params", "layers_0", "moe", "wi")
+    assert isinstance(options.kernel_context().key, options.PriceContext)
+    for dispatches in (None, {bank: "exchange"}):
+        with sharding.boxed({bank: ("embed", "mlp")}, dispatches):
+            assert options.price_context() is not None, dispatches
+            assert isinstance(options.kernel_context().key, options.PriceContext), dispatches
+
+
 def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):
     """A mesh operation binds only its constants. Fresh inputs and their gradients use the held span."""
     from dew.mesh import over_arrays
