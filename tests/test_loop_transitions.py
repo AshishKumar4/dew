@@ -345,15 +345,20 @@ def _trained_terms(reference: CausalTransformer):
 
 @pytest.mark.parametrize("label", [
     pytest.param("an eager loop scanned", id="eager-scanned",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=64)),
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
     pytest.param("an eager loop under a remat rung", id="eager-remat",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=64)),
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
     pytest.param("a recomputed loop", id="recomputed",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=64)),
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
     pytest.param("a recomputed cut window", id="recomputed-cut",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=64)),
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64)),
     pytest.param("a cut window stepped a chunk of a span at a time", id="chunked-cut",
-                 marks=pytest.mark.check1_shards(seeds=64, per_task=64))])
+                 marks=pytest.mark.check1_shards(
+                     seeds=64, per_task=64, conditioning=256, conditioning_per_task=64))])
 def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
     """A loop whose transitions and write control are drawn nonzero computes its logits and their gradients
     alike on every path a training call takes: its passes scanned as run plainly, and under a remat rung
@@ -364,9 +369,13 @@ def test_a_transitioned_loop_trains_alike_on_every_path(label, request):
     # A gradient of a few elements a layer (a hyper-connection's scale) sums its tokens' terms, which some
     # draws cancel to a residue: seed 31's layers_0 hc scale is 1/700 of the median draw's, every program's
     # error there 2 to 3% of it, the plain cut window's own among them. Each row is sized by its terms.
+    # A GDN's decay leaves and a later prelude layer's hyper-connection bases, a few elements a layer, sum
+    # their tokens' terms, one element ruling a draw's error: their pooled ratios' draws heavy-tailed about
+    # parity, which the weighed check judges in units of the reference's rounding there.
     assert_as_exact(_trained(model, layer_scan), dew_path(_trained(reference, "plain")),
                     _routed_draw(_looped()[0], 0x7E0), label, seeds=marked_seeds(request),
-                    truth_fn=_trained(float64_twin(reference), "plain"), terms=_trained_terms(reference))
+                    truth_fn=_trained(float64_twin(reference), "plain"), terms=_trained_terms(reference),
+                    conditioning=request.node.get_closest_marker("check1_shards").kwargs["conditioning"])
 
 
 def test_a_streamed_loops_refined_estimate_reads_its_writes_at_each_tokens_time():
