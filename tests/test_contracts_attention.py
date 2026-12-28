@@ -720,30 +720,46 @@ def test_a_call_on_rimes_launch_states_its_calls_forms_forward_and_back(staged, 
 
 
 def test_a_call_of_wider_values_than_its_queries_keeps_its_output_and_value_gradient_wide():
-    """bf16 queries and keys over fp32 values: no route that narrows them takes the call (Rime's launches
-    take one dtype on their operands, `attention_kernels._RIME_OPERANDS`), so a query whose window holds its
-    own key alone reads that key's value whole, 1 + 2^-10, and the value's gradient is its cotangent, each
-    of which bf16 rounds to 1."""
+    """bf16 queries and keys over fp32 values: the route the call takes keeps its values' dtype (Rime's
+    launch's meaning states no rounding of an output its caller does not round to the queries' dtype), so
+    a query whose window holds its own key alone reads that key's value whole, 1 + 2^-10, and the value's
+    gradient is its cotangent, each of which bf16 rounds to 1."""
     query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
     value = jnp.full((1, 16, 2, 64), 1 + 2.0 ** -10, jnp.float32)
-    with generation.routes() as routes:
-        out, pull = jax.vjp(lambda value: attention.scaled_dot_product_attention(
-            query, key, value, causal=True, sliding_window=1), value)
-    assert routes and all(each.kernel != "rime" for each in routes), routes
+    out, pull = jax.vjp(lambda value: attention.scaled_dot_product_attention(
+        query, key, value, causal=True, sliding_window=1), value)
     np.testing.assert_array_equal(out, value, strict=True)
     np.testing.assert_array_equal(pull(value)[0], value, strict=True)
 
 
-@pytest.mark.parametrize("queries", [16, 1], ids=["prefill", "decode"])
-def test_a_call_of_wider_values_than_its_queries_compiles_on_a_route_keeping_them_on_a_gpu(queries):
-    """bf16 queries and keys over fp32 values planned for an sm90: Rime's launches, which take one dtype on
-    their operands, refuse the call before any plan of it (`attention_kernels._RIME_OPERANDS`), its prefill
-    and its decode step alike, and it compiles on a route that keeps its values' dtype."""
+def test_every_kernel_of_one_dtype_refuses_wider_values_than_its_queries():
+    """bf16 queries and keys over fp32 values: each kernel taking one dtype on all three, which would round
+    the values to the queries' (FlashAttention's, tokamax's, cuDNN's, the TPU's, jax.nn's), refuses the call
+    (`attention_kernels._one_dtype`), so the selector falls past them to a route keeping the values."""
+    from dew.nn import attention_kernels
+
+    query = key = jax.ShapeDtypeStruct((1, 64, 2, 64), jnp.bfloat16)
+    case = attention.attention_case(query, key, value=jax.ShapeDtypeStruct(key.shape, jnp.float32),
+                                    causal=True, planned=False)
+    refused = {kernel.name: {each.code for each in kernel.refusals(case)}
+               for kernel in attention_kernels.ATTENTION.kernels}
+    assert all("one_dtype" in refused[name] for name in ("flash", "triton", "cudnn", "tpu", "xla")), refused
+    assert not any("one_dtype" in refused[name] for name in ("rime", "blockwise", "reference")), refused
+
+
+@pytest.mark.parametrize("queries, memory", [(16, None), (1, None), (4096, 1 << 26)],
+                         ids=["prefill", "decode", "prefill past the device"])
+def test_a_call_of_wider_values_than_its_queries_compiles_on_a_route_keeping_them_on_a_gpu(queries, memory):
+    """bf16 queries and keys over fp32 values planned for an sm90: Rime's planner, asked of the launches at
+    the values' own dtype, declines them, its prefill and its decode step alike (`AttentionCase.declined`,
+    `attention_rime.decode_declined`), and the call compiles on a route that keeps its values' dtype; one
+    whose scores past the device's memory (planned abstractly) on Rime's meaning blockwise."""
     from kernel_compile import lowered_for
 
+    keys = max(queries, 64)
     query = jax.ShapeDtypeStruct((1, queries, 2, 64), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, 64, 2, 64), jnp.bfloat16)
-    value = jax.ShapeDtypeStruct((1, 64, 2, 64), jnp.float32)
+    key = jax.ShapeDtypeStruct((1, keys, 2, 64), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((1, keys, 2, 64), jnp.float32)
     lengths = jax.ShapeDtypeStruct((1,), jnp.int32)
 
     def call(query, key, value, lengths):
@@ -751,10 +767,11 @@ def test_a_call_of_wider_values_than_its_queries_compiles_on_a_route_keeping_the
                                                       key_value_seq_lengths=lengths)
 
     with generation.routes() as routes:
-        lowered_for(call, (query, key, value, lengths), "sm90").compile()
-    chosen = {generation.Choice.ATTENTION if queries > 1 else generation.Choice.DECODE}
-    taken = [each for each in routes if each.choice in chosen]
-    assert taken and all(each.kernel != "rime" for each in taken), routes
+        lowered_for(call, (query, key, value, lengths), "sm90", memory=memory).compile()
+    chosen = generation.Choice.DECODE if queries == 1 else generation.Choice.ATTENTION
+    taken = [each.kernel for each in routes if each.choice == chosen]
+    assert taken and "rime" not in taken, routes
+    assert memory is None or taken == ["blockwise"], routes
 
 
 def _doubled(tile, positions):
