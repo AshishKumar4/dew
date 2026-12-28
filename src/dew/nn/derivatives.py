@@ -43,6 +43,7 @@ import numpy as np
 from jax._src import ad_util, util as jax_util
 from jax._src.ad_checkpoint import name_p
 from jax._src.api import VJP
+from jax._src.api_util import resolve_kwargs
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray, Tracer, eval_context
@@ -913,23 +914,33 @@ def surrogate[Value](forward: Callable[..., Value], derivative: Callable[..., Va
     The value a derivative reads is the surrogate's own, so a derivative of a derivative meets the
     declared rule again wherever it differentiates the value (a straight-through rounding's tangent is
     never rounded at a second order). With `symbolic_zeros`, an operand no derivative moves takes a
-    `SymbolicZero` tangent, as `jax.custom_jvp.defjvp` passes it."""
+    `SymbolicZero` tangent, as `jax.custom_jvp.defjvp` passes it. Its rule is traced under the trace context
+    its call stood in (`_Calling`)."""
     declared = _static_places(nondiff_argnums)
+    span = bound_span(Surrogate(), forward, static=declared)
     rule = contracted("test_a_surrogate_holds_every_order")(
-        jax.custom_jvp(bound_span(Surrogate(), forward, static=declared), nondiff_argnums=declared))
+        jax.custom_jvp(_Called(span), nondiff_argnums=_after_context(declared)))
+    called = _Calling(rule, span)
 
     def tangent(*arguments):
         *fixed, primals, tangents = arguments
-        value = rule(*_placed(fixed, primals, declared))
+        value = called(*_placed(fixed, primals, declared))
         return value, derivative(*fixed, primals, tangents, value)
 
-    rule.defjvp(bound_span(Surrogate(), tangent, static=range(len(declared))), symbolic_zeros=symbolic_zeros)
-    return rule
+    rule.defjvp(_InContext(bound_span(Surrogate(), tangent, static=range(len(declared)))),
+                symbolic_zeros=symbolic_zeros)
+    return called
 
 
 def _static_places(nondiff_argnums: Sequence[int]) -> tuple[int, ...]:
     """Pass static arguments in positional order, the same order used to rebuild the call."""
     return tuple(sorted(set(nondiff_argnums)))
+
+
+def _after_context(fixed: tuple[int, ...]) -> tuple[int, ...]:
+    """A custom rule's static places (`fixed`, its function's) after the context its call stood in, the rule's
+    first argument (`_Calling`)."""
+    return (0, *(place + 1 for place in fixed))
 
 
 def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward: Callable,
@@ -941,61 +952,73 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
     rule its numerics need as written (`Protected`), a derivative of Dew's choosing (`Surrogate`) or one
     written to restructure algebra (`Algebra`). The rule outermost, a differentiated call traces its forward
     alone, not its primal too, and each part is traced where it runs, so a value of that trace it closes over
-    is its own (`marked`); the backward, which JAX traces at transposition, under the trace context the call
-    stood in (`_Saved`: a block's kernel choices, its numerics). Forward mode refuses it as a bare
-    `jax.custom_vjp` does."""
+    is its own (`marked`); its forward and backward, which JAX may trace after the call (at transposition,
+    or past a checkpoint's or a loop's body), under the trace context the call stood in (`_Calling`: a
+    block's kernel choices, its numerics). Forward mode refuses it as a bare `jax.custom_vjp` does."""
     fixed = _static_places(nondiff_argnums)
+    span = bound_span(kind, primal, static=fixed)
     rule = contracted("test_a_declared_derivative_holds_every_order")(jax.custom_vjp(
-        bound_span(kind, primal, static=fixed), nondiff_argnums=fixed))
-    rule.defvjp(_SavingContext(bound_span(kind, forward, static=fixed, saving=True)),
-                _InSavedContext(bound_span(kind, backward, static=range(len(fixed))), len(fixed)),
+        _Called(span), nondiff_argnums=_after_context(fixed)))
+    rule.defvjp(_InContext(bound_span(kind, forward, static=fixed, saving=True)),
+                _InContext(bound_span(kind, backward, static=range(len(fixed)))),
                 symbolic_zeros=symbolic_zeros)
-    return rule
+    return _Calling(rule, span)
 
 
 @jax.tree_util.register_static
 @dataclasses.dataclass(frozen=True, eq=False)
-class _Saved:
-    """The trace context a declared reverse's forward ran in (`_cache.carried`), beside its residuals a static
-    of their tree, no array, held by its identity (a setting's value need not hash): its backward, which JAX
-    traces at transposition, outside the blocks the call stood in (a module's `generation.chosen`) and under
-    the settings then, is traced under it (`_InSavedContext`)."""
+class _Context:
+    """The trace context a declared derivative's call stood in (`_cache.carried`), its custom rule's first
+    argument, a static one, no array, held by its identity (a setting's value need not hash)."""
 
-    context: _cache.Carried
+    carried: _cache.Carried
 
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
-class _SavingContext:
-    """`declared_derivative`'s forward: `forward`'s value and residuals, the residuals beside the trace
-    context it runs in (`_Saved`). A value of its function, as `_BoundSpan` is (JAX's caches hold it so)."""
+class _Calling:
+    """A declared derivative as its callers call it (`declared_derivative`, `declared_tangent`, `surrogate`):
+    `rule`, JAX's custom derivative, over the trace context the call stands in (`_Context`) and the call's
+    arguments, bound to their places by `primal`'s signature (its function's span, `bound_span`'s) as JAX
+    binds a rule's own (`resolve_kwargs`). Each part of the rule JAX traces after the call, outside the
+    blocks the call stood in and under the settings then, is traced under that context (`_InContext`): a
+    reverse at transposition, and a forward, a tangent and a reverse a checkpoint or a loop traces past its
+    body, whose call stood in a block of its own (its numerics, its kernel choices). Read through as
+    `primal` (`__wrapped__`: its signature), as `_BoundSpan` is; a value of its parts (JAX's caches hold it
+    so)."""
 
-    forward: Callable
+    rule: Callable
+    primal: Callable
 
     @property
     def __wrapped__(self) -> Callable:
-        return self.forward
+        return self.primal
 
     def __call__(self, *args, **kwargs):
-        value, residuals = self.forward(*args, **kwargs)
-        return value, (residuals, _Saved(_cache.carried()))
+        return self.rule(_Context(_cache.carried()), *resolve_kwargs(self.primal, args, kwargs))
 
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
-class _InSavedContext:
-    """`declared_derivative`'s backward over its `fixed` static arguments, its residuals and its cotangent:
-    `backward` traced under the trace context its forward ran in (`_SavingContext`)."""
+class _Called:
+    """A declared derivative's function (`_Calling`'s rule's), traced where it is called: `function` over the
+    call's arguments past the context it stood in (`_Context`)."""
 
-    backward: Callable
-    fixed: int
+    function: Callable
 
-    @property
-    def __wrapped__(self) -> Callable:
-        return self.backward
+    def __call__(self, context: _Context, *args):
+        del context
+        return self.function(*args)
 
-    def __call__(self, *args):
-        (residuals, saved), cotangent = args[self.fixed:]
-        with saved.context():
-            return self.backward(*args[:self.fixed], residuals, cotangent)
+
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class _InContext:
+    """A declared derivative's rule (`_Calling`'s rule's forward, tangent or backward): `function` over its
+    arguments past the context its call stood in (`_Context`), traced under that context."""
+
+    function: Callable
+
+    def __call__(self, context: _Context, *args):
+        with context.carried():
+            return self.function(*args)
 
 
 def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tangent: Callable, *,
@@ -1005,7 +1028,8 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     its tangent, as `jax.custom_jvp.defjvp` takes it, which reverse mode transposes; with `symbolic_zeros`,
     an operand no tangent reaches is a `SymbolicZero` there, as `defjvp` gives it), the primal and the rule
     each one marked call of `kind` (`bound_span`) within the custom rule, as `declared_derivative` declares
-    its; a surrogate's tangent is `surrogate`'s, whose rule reads the surrogate's own value, so a second
+    its, the rule traced under the trace context the call stood in (`_Calling`); a surrogate's tangent is
+    `surrogate`'s, whose rule reads the surrogate's own value, so a second
     order meets the rule again (`TangentKind`). A protected kind that states the operation its primal
     computes (`Protected.computes`) states it of the primal alone, as a launch's declared span (`KernelGlue`)
     states its statement: the rule's span is of the kind stating nothing (`undeclared`), as partial
@@ -1014,11 +1038,13 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     primal's: an accurate primal kept `Protected` beside a rule the engine derived (`Algebra`,
     `dew.nn.derived.tangents.derived`)."""
     fixed = _static_places(nondiff_argnums)
+    span = bound_span(kind, primal, static=fixed)
     rule = contracted("test_a_declared_derivative_holds_every_order")(jax.custom_jvp(
-        bound_span(kind, primal, static=fixed), nondiff_argnums=fixed))
+        _Called(span), nondiff_argnums=_after_context(fixed)))
     ruled = rule_kind if rule_kind is not None else undeclared(kind)
-    rule.defjvp(bound_span(ruled, tangent, static=range(len(fixed))), symbolic_zeros=symbolic_zeros)
-    return rule
+    rule.defjvp(_InContext(bound_span(ruled, tangent, static=range(len(fixed)))),
+                symbolic_zeros=symbolic_zeros)
+    return _Calling(rule, span)
 
 
 def custom_rule(value) -> tuple[str, dict] | None:
