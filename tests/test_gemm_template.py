@@ -422,6 +422,78 @@ def test_a_kernel_gradients_update_local_at_24_columns_is_never_read_out_at_64(g
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+@pytest.mark.mesh(devices=2)
+def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_zero_allgather():
+    """Two-device Explicit column-sharded grouped `gemm.gemm_t` with `Side(gain, ('groups',))` (unequal
+    per-group gains, undeclared epilogue indexing the per-group row vector `g[:, None]`, row 20828):
+    callback tile and backing-buffer coordinates share `sides.gradient_side`, so forward values and
+    `(x, dy, gain)` pullbacks match unsharded truth with zero `all-gather`, and native `sm103` lowering
+    emits `rime.grouped_tgmm` with its fused `hook`."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    rng = np.random.default_rng(20828)
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, 128)), jnp.bfloat16)
+    sizes = jnp.asarray(SIZES, jnp.int32)
+    gains = jnp.asarray([1.25, -0.5, 2.0, 0.75][:len(SIZES)], jnp.float32)
+
+    def scale_by_group(dw, g):
+        assert g.ndim == 1 and g.shape[0] == dw.shape[0], (dw.shape, g.shape)
+        return (dw * g[:, None]).astype(jnp.float32)
+
+    def ref_loss(x_, dy_, g_):
+        dw = _kernel_gradient(x_, dy_, SIZES)
+        out = (dw * g_[:, None, None]).astype(jnp.float32)
+        return jnp.sum(out * jnp.arange(1, out.size + 1, dtype=jnp.float32).reshape(out.shape) * 1e-3), out
+
+    (_, want_out), want_grads = jax.value_and_grad(ref_loss, argnums=(0, 1, 2), has_aux=True)(x, dy, gains)
+
+    def sharded_run(x_, dy_, g_):
+        hook = Hook(scale_by_group, (Side(g_, ("groups",)),))
+        return gemm.gemm_t(x_, dy_, sizes, out_dtype=jnp.float32, epilogue=hook, interpret_on_cpu=True)
+
+    def sharded_loss(x_, dy_, g_):
+        out = sharded_run(x_, dy_, g_)
+        return jnp.sum(out * jnp.arange(1, out.size + 1, dtype=jnp.float32).reshape(out.shape) * 1e-3), out
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        x_s = jax.device_put(x, NamedSharding(mesh, PartitionSpec()))
+        dy_s = jax.device_put(dy, NamedSharding(mesh, PartitionSpec(None, "tensor")))
+        g_s = jax.device_put(gains, NamedSharding(mesh, PartitionSpec()))
+        lowered = jax.jit(sharded_run).lower(x_s, dy_s, g_s)
+        hlo_text = lowered.compile().as_text()
+        assert "all-gather" not in hlo_text, hlo_text
+        (_, got_out), got_grads = jax.jit(
+            jax.value_and_grad(sharded_loss, argnums=(0, 1, 2), has_aux=True)
+        )(x_s, dy_s, g_s)
+    np.testing.assert_allclose(np.asarray(got_out), np.asarray(want_out), rtol=1e-5, atol=1e-5)
+    for got_g, want_g in zip(got_grads, want_grads, strict=True):
+        np.testing.assert_allclose(np.asarray(got_g), np.asarray(want_g), rtol=2e-2, atol=2e-2)
+
+    # Native `sm103` compile-only lowering preserves the group-indexed `rime.grouped_tgmm` hook per shard.
+    gpu_devices = generation.compile_only_gpus("sm103", count=2)
+    gpu_mesh = Mesh(np.asarray(gpu_devices), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(gpu_mesh), generation.assumed("sm103"):
+        x_g = jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+        dy_g = jax.ShapeDtypeStruct(dy.shape, dy.dtype, sharding=NamedSharding(gpu_mesh, PartitionSpec(None, "tensor")))
+        g_g = jax.ShapeDtypeStruct(gains.shape, gains.dtype, sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+        native_low = jax.jit(
+            lambda x_, dy_, g_: gemm.gemm_t(
+                x_, dy_, sizes, out_dtype=jnp.float32,
+                epilogue=Hook(scale_by_group, (Side(g_, ("groups",)),)),
+            )
+        ).lower(x_g, dy_g, g_g)
+        tgmm_hooks = reached_operations(
+            native_low,
+            lambda op: (str(op.attributes["composite_attributes"])
+                        if rime_launch(op) == "rime.grouped_tgmm" else None),
+        )
+        assert tgmm_hooks and any("hook" in attrs for attrs in tgmm_hooks), tgmm_hooks
+
+
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("dense", [False, True], ids=["grouped", "dense"])
 @pytest.mark.parametrize("axis", ["data", "tensor"])

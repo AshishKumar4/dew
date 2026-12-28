@@ -408,6 +408,20 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
     return Program(builder.finish(), tuple(read))
 
 
+def _unwrap_logical_domain(fn: Callable):
+    """Unwrap `ColumnLocal`/`StatedEpilogue`/`StatedPrologue`/`tuning.Prepared` to a folded logical-domain
+    hook carrying `logical_trace`, if present."""
+    cur = fn
+    for _ in range(4):
+        if hasattr(cur, "logical_trace"):
+            return cur
+        nxt = getattr(cur, "hook", None) or getattr(cur, "fn", None) or getattr(cur, "source", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return None
+
+
 def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
             tile_dtype, unsigned: Sequence[int], tile: tuple[int, ...] = TILE):
     """`fn` traced at `lanes` tiles (`tile`) of `tile_dtype` (those `unsigned` names uint32) then each side's
@@ -415,9 +429,14 @@ def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
     forward forms) is no node of its program, nor a side only it reads one the program reads."""
     from dew.nn import programs
 
+    logical = _unwrap_logical_domain(fn)
+    if logical is not None:
+        fn, tile, side_tiles = logical.logical_trace(tile, [s for s, _ in sides])
+    else:
+        side_tiles = [s for s, _ in sides]
     tiles = [jax.ShapeDtypeStruct(tile, jnp.uint32 if lane in unsigned else tile_dtype)
              for lane in range(lanes)]
-    traced = jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides))
+    traced = jax.make_jaxpr(fn)(*tiles, *side_tiles)
     flat, _, _ = programs.flattened(traced)
     return programs.pruned(flat)
 
@@ -712,6 +731,13 @@ def info(text: str):
 def _side(value: jax.Array, placement, entry: int, rows, cols, groups) -> jax.Array:
     """Read one side at the program's coordinates, including the two dimensions of a packed member."""
     dtype, grouped, row, col = placement
+    if grouped and groups is None:
+        # Per-group callback tile (e.g. `LogicalProgram` under `gradient_epilogue`'s `vmap`): a group-only
+        # side (`('groups',)`) is broadcast along the tile's rows (`tile_dims == (0,)`); any other grouped
+        # side already has its leading group axis removed by `vmap`.
+        if row[0] == "broadcast" and col[0] == "broadcast":
+            row = ("block", 1, 0, 1)
+        grouped = False
     indices = [groups] if grouped else []
     for index, (kind, span, at, count) in ((rows, row), (cols, col)):
         if kind == "broadcast":
