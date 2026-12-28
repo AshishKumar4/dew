@@ -13,11 +13,10 @@ import json
 import os
 import pathlib
 import signal
-import sys
 import threading
 import time
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent import futures
 
 import jax
@@ -27,6 +26,7 @@ import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
 from jax.sharding import NamedSharding, PartitionSpec as P
+from process_support import an_interrupt_at
 from recording import RecordingTracker
 
 from dew._cache import autotune_dir
@@ -440,56 +440,6 @@ def test_a_count_whose_start_is_interrupted_once_its_thread_runs_counts_nothing_
     assert later is not None and later.model == 128.0
 
 
-@contextlib.contextmanager
-def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: threading.Event | None = None,
-                     handler: Callable[[int, types.FrameType | None], None] = signal.default_int_handler
-                     ) -> Iterator[list[int]]:
-    """A SIGINT raised at the `landing`-th event of `functions`' own frames, Python's own handler taking it,
-    where Python runs a signal's handler: as a call one makes begins, as a builtin one calls begins (where
-    one pending runs, `signal.signal` among them) and returns, and on each backward jump, a loop's back edge
-    (`sys.monitoring`'s JUMP, raised as the jump's own). The events are counted in the list it gives, so a
-    block that saw no more than `landing` ran whole; `left` is set as a frame of the first of `functions`
-    returns or raises. The program's handler is `handler` within the block, Python's own by default."""
-    codes = {function.__code__ for function in functions}
-    calls = [0]
-
-    def counted() -> None:
-        calls[0] += 1
-        if calls[0] == landing + 1:
-            signal.raise_signal(signal.SIGINT)
-
-    def interrupting(frame: types.FrameType, event: str, _: object) -> None:
-        if left is not None and event == "return" and frame.f_code is functions[0].__code__:
-            left.set()
-        caller = frame.f_back if event == "call" else frame
-        if event in ("call", "c_call", "c_return") and caller is not None and caller.f_code in codes:
-            counted()
-
-    def jumped(_code: types.CodeType, offset: int, destination: int) -> None:
-        # A backward jump, where Python runs a signal's handler (`JUMP_BACKWARD`'s periodic check): raised
-        # here, the interrupt is the jump's own, whatever handler its offset has.
-        if destination < offset:
-            counted()
-
-    monitoring = sys.monitoring
-    tool = next(each for each in range(6) if monitoring.get_tool(each) is None)
-    monitoring.use_tool_id(tool, "an interrupt sweep")
-    monitoring.register_callback(tool, monitoring.events.JUMP, jumped)
-    for code in codes:
-        monitoring.set_local_events(tool, code, monitoring.events.JUMP)
-    previous = signal.signal(signal.SIGINT, handler)
-    sys.setprofile(interrupting)
-    try:
-        yield calls
-    finally:
-        sys.setprofile(None)
-        for code in codes:
-            monitoring.set_local_events(tool, code, 0)
-        monitoring.register_callback(tool, monitoring.events.JUMP, None)
-        monitoring.free_tool_id(tool)
-        signal.signal(signal.SIGINT, previous)
-
-
 def test_an_interrupt_at_each_call_of_a_counts_ask_ends_its_count_once_and_leaves_no_work_waiting(
         monkeypatch):
     """An interrupt landing at each call a FLOP count's ask and its start make (`counting`, `begun_behind`)
@@ -505,7 +455,7 @@ def test_an_interrupt_at_each_call_of_a_counts_ask_ends_its_count_once_and_leave
     landing = 0
     while True:
         compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
-        with _an_interrupt_at(landing, counting, begun_behind) as calls:
+        with an_interrupt_at(landing, counting, begun_behind) as calls:
             try:
                 counting(compiled)
             except KeyboardInterrupt:
@@ -553,7 +503,7 @@ def test_an_interrupt_at_each_call_of_a_wait_for_work_leaves_later_work_free_to_
         released.clear()
         counting(jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile())
         threading.Timer(0.5, released.set).start()
-        with _an_interrupt_at(landing, work_finished) as calls:
+        with an_interrupt_at(landing, work_finished) as calls:
             try:
                 work_finished()
             except KeyboardInterrupt:
@@ -606,7 +556,7 @@ def test_an_interrupt_at_each_point_of_the_programs_end_wait_leaves_no_work_runn
     landing = 0
     while True:
         counts = [counting(begun(1.0)), counting(begun(0.3))]
-        with _an_interrupt_at(landing, _coordination._drained) as calls:
+        with an_interrupt_at(landing, _coordination._drained) as calls:
             try:
                 _coordination._wait_for_work()
             except KeyboardInterrupt:
@@ -632,7 +582,7 @@ def test_an_interrupt_as_the_programs_end_begins_its_wait_leaves_the_work_to_the
     landing = 0
     while True:
         counts = [counting(begun(1.0)), counting(begun(0.3))]
-        with _an_interrupt_at(landing, _coordination._wait_for_work) as calls:
+        with an_interrupt_at(landing, _coordination._wait_for_work) as calls:
             try:
                 _coordination._wait_for_work()
             except KeyboardInterrupt:
@@ -690,7 +640,7 @@ def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
         threading.Timer(1.0, newer.set_result, (None,)).start()
         began.clear()
         raised: BaseException | None = None
-        with _an_interrupt_at(landing, *sweep) as calls:
+        with an_interrupt_at(landing, *sweep) as calls:
             try:
                 built()
             except BaseException as error:
@@ -738,7 +688,7 @@ def test_an_interrupt_at_each_point_of_a_read_of_a_count_leaves_its_thread_free_
         program = begun(0.5)
         sweep = (step_flops, Produced.result, Produced.ended, _End.waited, futures.Future.result,
                  futures.Future.add_done_callback)
-        with _an_interrupt_at(landing, *sweep) as calls:
+        with an_interrupt_at(landing, *sweep) as calls:
             try:
                 step_flops(program)
             except KeyboardInterrupt:
@@ -792,7 +742,7 @@ def test_an_interrupt_at_each_point_of_a_saves_compile_ahead_leaves_its_compile_
         held = options.program(lambda v, landing=landing: v * 2 + landing)
         release.clear()
         launches[0] = 0
-        with _an_interrupt_at(landing, _state_trees.compile_ahead, begun.compiling) as calls:
+        with an_interrupt_at(landing, _state_trees.compile_ahead, begun.compiling) as calls:
             try:
                 _state_trees.compile_ahead(key, lambda held=held: held, x, what="a test's program")
             except KeyboardInterrupt:
@@ -842,7 +792,7 @@ def test_an_interrupt_at_each_point_of_a_programs_first_compile_leaves_a_later_c
     landing = 0
     while True:
         held, ran = options.program(lambda v, landing=landing: v * 3 + landing), []
-        with _an_interrupt_at(landing, *sweep) as calls:
+        with an_interrupt_at(landing, *sweep) as calls:
             try:
                 held(x)
             except KeyboardInterrupt:
@@ -893,7 +843,7 @@ def test_an_interrupt_at_each_point_of_a_wait_for_a_compile_slot_leaves_the_slot
         other.start()
         assert taken.wait(60)
         waits = (inspect.unwrap(compiling.CompileSlots.held), compiling._waited_for)
-        with _an_interrupt_at(landing, *waits) as calls:
+        with an_interrupt_at(landing, *waits) as calls:
             threading.Thread(target=let_go, args=(release, over, calls, gated), daemon=True).start()
             try:
                 with slots.held():
@@ -986,12 +936,12 @@ def test_an_interrupt_at_each_point_of_a_programs_making_leaves_the_next_free_to
 
 def _each_interrupt_leaves_a_later_call_free(called: Callable[[], object], *functions: Callable[..., object],
                                              what: str) -> None:
-    """`called()`, an interrupt landing at each point of `functions`' frames (`_an_interrupt_at`), and after
+    """`called()`, an interrupt landing at each point of `functions`' frames (`an_interrupt_at`), and after
     each a later `called()`, on a thread of its own, ending: what an interrupt there left taken (a lock, a
     reservation) would hold it for ever."""
     landing = 0
     while True:
-        with _an_interrupt_at(landing, *functions) as calls:
+        with an_interrupt_at(landing, *functions) as calls:
             try:
                 called()
             except KeyboardInterrupt:
@@ -1079,7 +1029,7 @@ def test_an_interrupt_at_each_point_of_a_produced_futures_reads_leaves_its_produ
         made.set_running_or_notify_cancel()
         producer = threading.Timer(0.05, made.set_result, (landing,))
         producer.start()
-        with _an_interrupt_at(landing, *sweep) as calls:
+        with an_interrupt_at(landing, *sweep) as calls:
             try:
                 assert read(made) == landing
             except KeyboardInterrupt:
@@ -1122,7 +1072,7 @@ def test_an_interrupt_at_each_point_of_an_interrupt_hold_leaves_the_programs_han
         captured = Captured()
         held, program = weakref.ref(captured), raising(captured)
         del captured
-        with _an_interrupt_at(landing, inspect.unwrap(interrupts_held), handler=program) as calls:
+        with an_interrupt_at(landing, inspect.unwrap(interrupts_held), handler=program) as calls:
             try:
                 with interrupts_held():
                     pass
@@ -1191,7 +1141,7 @@ def test_an_interrupt_at_each_point_of_a_schemas_first_read_leaves_it_free_to_re
         files = [descriptor_pb2.FileDescriptorProto(
             name=f"interrupted_{landing}.proto", package=f"interrupted{landing}",
             message_type=[descriptor_pb2.DescriptorProto(name="Read")]).SerializeToString()]
-        with _an_interrupt_at(landing, hlo.schema) as calls:
+        with an_interrupt_at(landing, hlo.schema) as calls:
             try:
                 hlo.schema(files)
             except KeyboardInterrupt:
@@ -1235,7 +1185,7 @@ def test_an_interrupt_at_each_point_of_a_lowerings_export_leaves_the_earlier_or_
         earlier.write(directory)
         before = held(directory)
         exporting = (Lowered.write, Lowered._published, inspect.unwrap(_files.swapped))
-        with _an_interrupt_at(landing, *exporting) as calls:
+        with an_interrupt_at(landing, *exporting) as calls:
             try:
                 later.write(directory)
             except KeyboardInterrupt:
@@ -1292,7 +1242,7 @@ def test_an_interrupt_at_each_call_of_a_rung_records_write_leaves_the_next_write
     while True:
         record = tmp_path / f"rung-{landing}.json"
         pending: Produced[StepFlops | None] = Produced()
-        with _an_interrupt_at(landing, rungs.kept_counted) as calls:
+        with an_interrupt_at(landing, rungs.kept_counted) as calls:
             try:
                 rungs.kept_counted(record, {"step": "x"}, None, {"split": 1}, None, pending)
             except KeyboardInterrupt:
@@ -1328,7 +1278,7 @@ def test_an_interrupt_at_each_point_of_a_compilers_rung_hand_off_leaves_any_writ
     while True:
         record = tmp_path / f"rung-{landing}.json"
         pending: Produced[StepFlops | None] = Produced()
-        with _an_interrupt_at(landing, StepCompiler._keep_rung, rungs.kept_counted) as calls:
+        with an_interrupt_at(landing, StepCompiler._keep_rung, rungs.kept_counted) as calls:
             try:
                 compiler._rung_kept(record, {"step": "x"}, None, {"split": 1}, None, pending)()
             except KeyboardInterrupt:

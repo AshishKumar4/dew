@@ -364,16 +364,13 @@ class Prepared[LossT, EffectsT]:
         """Build the run under `name` as `train` would and compile (`AheadTarget`) or lower (`LowerFor`) its
         first step for `target`, training nothing: it ends by raising what says it did (`CompiledAhead`,
         `dew.training._lowering.Lowered`), a `SystemExit` of status 0; a lowering's programs written where
-        its target names a path (`LowerFor.path`)."""
-        from dew.training._lowering import Lowered
+        its target names a path (`LowerFor.path`), as the pool agrees (`published_lowering`)."""
+        from dew.training._lowering import published_lowering
 
-        try:
-            self._run(name, lowering=target)
-        except Lowered as lowered:
-            if isinstance(target, LowerFor) and target.path is not None:
-                lowered.write(Path(target.path))
-            raise
-        raise AssertionError("a run lowered for a target ends by raising")
+        if isinstance(target, LowerFor):
+            published_lowering(lambda: self._run(name, lowering=target), target.path)
+        self._run(name, lowering=target)
+        raise AssertionError("a run compiled ahead for a target ends by raising")
 
     def inspected(self, name: str) -> dict[str, float]:
         with self.run.trainer._reading(name, self._resume):
