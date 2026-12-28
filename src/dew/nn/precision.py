@@ -1212,12 +1212,13 @@ def qwix_rule(op: str = "dot_general"):
     every quantized site's one read of its rule (`dew.nn.attention_quantized.owner`, `dew.nn.dense`'s
     layers, `_quantized`), alike under Dew's quantization and a model Qwix quantizes directly, unmatched and
     unintercepted as matched. A fact (`_rule_here`) whose answers hold within the scope they are read in
-    (`_scope`): two providers' entries two scopes, a program holding where it began (`qwix_entry`); a value
-    made outside Qwix's interception holds on its None, asked again where one opens; a trace around a
-    quantized model's call (a `dew.jit` step) holds on what it reads itself, never on the rules the call's
-    provider answers."""
+    (`_scope`), asked again at the module it was read at: two providers' entries two scopes, a program
+    holding where it began (`qwix_entry`), so one made outside Qwix's interception is made again where one
+    opens, and a child module its program applies asked at the child's own path wherever it is replayed; a
+    trace around a quantized model's call (a `dew.jit` step) holds on what it reads itself, never on the
+    rules the call's provider answers."""
     token = interception_token()
-    rule = _rule_here(op)
+    rule = _rule_here(op, _path(token))
     if token is None or _rules_held(token) is not None:
         return rule
     from qwix import pallas as qwix_pallas
@@ -1227,11 +1228,10 @@ def qwix_rule(op: str = "dot_general"):
 
 
 @_facts.scoped_fact(_scope)
-def _rule_here(op: str):
-    """Qwix's rule for `op` as it answers at the calling module (`_answered`), read only: what a recording
-    holds and asks again (`qwix_rule`'s fact)."""
-    token = interception_token()
-    return _answered(op, token, _path(token))
+def _rule_here(op: str, path: tuple[str, ...] | None):
+    """Qwix's rule for `op` as it answers at the module `path` names (`_answered`), read only: what a
+    recording holds and asks again there (`qwix_rule`'s fact), whichever module a replay is called in."""
+    return _answered(op, interception_token(), path)
 
 
 _UNSTATED = "unstated"

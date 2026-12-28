@@ -260,9 +260,9 @@ def test_a_direct_qwix_quantized_dense_step_is_taken_again_with_no_trace():
 def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_its_own():
     """Two Dense layers Qwix quantizes directly under providers of different rules for one op (int8, fp8), in
     one `dew.jit` step: each reads its own provider's rule (`dew.nn.precision.qwix_rule`, its scope each
-    provider entered its own, `_scope`), so the step computes as the two layers apart, is taken again at its
-    next call with no trace, and, its second layer's rule another, is traced again and computes as the new
-    layers apart."""
+    provider entered its own, `_scope`), so the step computes as JAX's jit computes the two layers apart (a
+    compile of Qwix's fake quantization rounds as no eager run does), is taken again at its next call with
+    no trace, and, its second layer's rule another, is traced again and computes as the new layers apart."""
     qwix = pytest.importorskip("qwix")
     import dew
     from dew.nn.dense import Dense
@@ -287,8 +287,12 @@ def test_two_layers_qwix_quantizes_by_rules_of_their_own_in_one_step_read_each_i
     step = dew.jit(lambda x: held[0].apply(variables, x))
 
     def apart(first, second):
-        inner = first.apply({"params": variables["params"]["first"]}, x)
-        return second.apply({"params": variables["params"]["second"]}, inner)
+        @jax.jit
+        def layers(x):
+            inner = first.apply({"params": variables["params"]["first"]}, x)
+            return second.apply({"params": variables["params"]["second"]}, inner)
+
+        return layers(x)
 
     first = step(x)
     np.testing.assert_array_equal(np.asarray(first), np.asarray(apart(int8, fp8)), strict=True)
