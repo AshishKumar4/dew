@@ -1505,6 +1505,49 @@ def test_a_distillation_sharing_what_its_student_holds_frozen_alike_shares_each_
             scored(matched, inits[0], batch), scored(listed, inits[1], batch))))
 
 
+def test_a_distillation_sharing_what_a_scanned_staged_store_holds_frozen_alike_shares_it_on_its_layers():
+    """A teacher sharing what its student holds frozen alike (`shared_frozen="matching"`), both held as a
+    scanned decode's store stacks its layers by stage (`staged_owned`, `stages/layers_0_1`), shares each
+    such leaf at the path its draw and axes read it by (`layers_N`, `stored_layers`), so its axes, its held
+    tree and its draw of that or of its own take it, the teacher's holding none of them (the review of row
+    20863's head: the stacked `stages/...` paths, which neither reads, were refused)."""
+    from dew.nn.projections import staged_owned
+
+    model = decoder(num_layers=2, num_heads=2, num_kv_heads=2, head_dim=8, dtype="bfloat16")
+    with generation.chosen(layer_scan="scanned"):
+        held = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
+        stored = staged_owned(model, jax.tree.map(jnp.array, held))
+        assert "stages" in stored["params"], sorted(stored["params"])
+        student, teacher = (LMObjective(model, 8, ema_decay=None, variables=variables) for variables in (
+            freeze(stored, lambda path: "stages" not in path), stored))
+        shared = DistillationObjective(student, teacher, alpha=0.25, shared_frozen="matching")
+        assert shared.shared_frozen and not any("stages" in path for path in shared.shared_frozen)
+        assert {path[0] for path in shared.shared_frozen} == {"layers_0", "layers_1"}
+        assert shared.parameter_axes
+        # As a trainer takes it: its held tree, and that tree drawn; and drawn from its own.
+        held = shared.held_variables()
+        assert held is not None and set(flatten_dict(dict(held[TEACHER]["params"]))).isdisjoint(
+            shared.shared_frozen)
+        drawn = [shared.init(jax.random.key(0), held), shared.init(jax.random.key(0))]
+    for tree in drawn:
+        assert set(flatten_dict(dict(tree[TEACHER]["params"]))).isdisjoint(shared.shared_frozen)
+
+
+def test_a_distillation_drawn_from_explicitly_empty_trees_draws_both_models_afresh():
+    """A distillation drawn with each model's tree given empty (`init(key, {TEACHER: {}})`, no whole-tree
+    fresh draw) draws both anew, as an empty tree asks, never what either holds (the review of row 20863's
+    head: the stored-layer normalization read an empty tree as none, and each model's held weights were drawn
+    again in its place)."""
+    model = decoder(num_layers=2, num_heads=2, num_kv_heads=2, head_dim=8, dtype="bfloat16")
+    held = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
+    # Held weights no draw makes.
+    marked = jax.tree.map(lambda leaf: jnp.full_like(leaf, 7), held)
+    student, teacher = (LMObjective(model, 8, ema_decay=None, variables=marked) for _ in range(2))
+    drawn = DistillationObjective(student, teacher, alpha=0.25).init(jax.random.key(0), {TEACHER: {}})
+    for tree in (drawn["params"], drawn[TEACHER]["params"]):
+        assert not any(bool(jnp.all(leaf == 7)) for leaf in jax.tree.leaves(tree))
+
+
 def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_trains_alike():
     """A teacher declared to share its student's frozen leaves (`shared_frozen`) holds none of them, over
     arrays, shapes and a host's leaves it never reads, names no axes for them, and gives the loss, gradient
