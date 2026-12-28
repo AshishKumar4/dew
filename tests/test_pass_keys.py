@@ -150,9 +150,10 @@ def test_a_later_pass_takes_its_bias_over_both_sources_as_the_joined_call_does(t
 def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(pairwise):
     """A row whose middle slot is padding (`valid` [True, False, True]), its one document running on across
     it ([1, 0, 1]), a later pass of window 1 in a layer of window 2: its last query reads its first pass's
-    prefix within two real tokens and its own pass's last two real tokens, slot 0 among them, the padding
-    opening no document and widening no window (`pass_keys.counted`, `document_begins`). It computes, as
-    exactly, and differentiates as the dense oracle over both passes whose mask counts real tokens."""
+    prefix (within two real tokens; all a caller's mask shows) and its own pass's last two real tokens, slot
+    0 among them, the padding opening no document and widening no window (`pass_keys.counted`,
+    `document_begins`, `windowed`). It computes, as exactly, and differentiates as the dense oracle over both
+    passes whose mask counts real tokens."""
     segments = np.array([[1, 0, 1]])
     valid, length = segments != 0, segments.shape[1]
     counts = np.cumsum(valid, axis=1)
@@ -177,8 +178,10 @@ def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(pairwise)
 
     plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None,
                                                 sliding_window=None))
+    # A caller's mask states what a query reads of its first pass's prefix, past the layer's own window.
+    prefixed = near if pairwise else near & (back <= 2)
     mask = np.concatenate([np.concatenate([near, np.zeros_like(near)], -1),
-                           np.concatenate([near & (back <= 2), near & (back <= 1)], -1)], axis=1)
+                           np.concatenate([prefixed, near & (back <= 1)], -1)], axis=1)
     laid = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1))),
                              pairwise_mask=jnp.asarray(mask),
                              rotary_positions=jnp.asarray(np.concatenate([places] * 2, 1)))
