@@ -511,6 +511,44 @@ def test_a_forced_xla_call_stays_xlas_on_a_mesh_of_auto_axes():
         assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
 
 
+def test_a_rime_launch_chosen_within_a_forced_xla_call_stays_rimes():
+    """A forced-XLA norm (`xla_passthrough`'s marker) whose activation chooses Rime's GEMM itself
+    (`kernels.use(grouped_matmul="rime")`): the GEMM's launch carries no mark and stays Rime's, the norm's
+    own arithmetic marked around it."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew._rime.composites.common import NO_FUSION
+    from dew.nn import norms
+    from dew.nn.kernels import gemm
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    rows = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
+    weight = np.eye(256, dtype=np.float32)
+
+    def projected(y):
+        with kernels.use(grouped_matmul="rime"):
+            return gemm.gemm(y, jnp.asarray(weight, y.dtype), out_dtype=y.dtype)
+
+    def normed(x):
+        return norms.stream_rms_normalized(x, None, jnp.ones((256,), jnp.float32), 1e-6, x.dtype,
+                                           scale_offset=False, scale_after_cast=False, fp32_statistics=True,
+                                           implementation="xla", activation=projected)[1]
+
+    with compiling_for("sm103", mesh):
+        compiled = jax.jit(normed).lower(rows).compile()
+    (module,) = hlo.compiled_modules(compiled)
+    found = list(hlo.instructions(module))
+    launches = [op for op in found if op.custom_call_target == "__rime$kernel"]
+    assert launches and not any(NO_FUSION in dict(op.proto.frontend_attributes.map) for op in launches)
+    assert any(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1" for op in found
+               if op.custom_call_target != "__rime$kernel")
+
+
 def test_explicit_tp_xla_passthrough_and_gemm_t():
     """Explicit TP contractions (`P(None,'tp') @ P('tp',None)`, `gemm.gemm_t` on `P('tp',None)`, and
     2D `P('fsdp','tp') @ P('tp','fsdp')`) keep local dots marked `rime_no_fusion` and run

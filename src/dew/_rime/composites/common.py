@@ -446,7 +446,9 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
     def launched(*operands: jax.Array) -> T:
         # Its results' own operation states them, the composite alone: a scope would state them on every
         # operation its decomposition traces too, a composite JAX writes among them (`chlo.top_k`) included.
-        made = composite(*operands, **clean)
+        # A launch its call chose stays Rime's within a forced-XLA call around it (`xla_passthrough`).
+        with set_xla_metadata(**{NO_FUSION: None}):
+            made = composite(*operands, **clean)
         if not stated:
             return made
         return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **stated), made)
@@ -604,7 +606,7 @@ def _first_split(whole: jax.Array, splits: int, axis: int, empty: float = 0.0) -
 NO_FUSION = "rime_no_fusion"
 """The frontend attribute a forced-XLA call's operations carry (`xla_passthrough`): Rime's Stage 5 rewriters
 (`RimeFusionRewriter`, `RimeCompositeRewriter`) take an instruction holding it as opaque, never fusing or
-rewriting it."""
+rewriting it. A Rime launch the call itself chose within (`_emitted`) carries none."""
 
 
 def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None) -> T:
@@ -612,8 +614,6 @@ def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None)
     (`jax.experimental.xla_metadata.set_xla_metadata`, a frontend attribute its derivatives' operations take
     too): Rime's Stage 5 fusion leaves it XLA's under any jit, transform and mesh, its operations plain HLO
     that Shardy and the SPMD partitioner place as any other, and nothing where no Rime pass runs."""
-    from jax.experimental.xla_metadata import set_xla_metadata
-
     with set_xla_metadata(**{NO_FUSION: "1"}):
         return fn(*args)
 
