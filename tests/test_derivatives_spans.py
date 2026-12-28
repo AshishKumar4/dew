@@ -280,6 +280,38 @@ def test_a_marked_span_holds_a_program_for_each_answer_of_a_context_it_reads_as_
         assert run() == ([2.0, 3.0, 5.0], {})
 
 
+def test_a_held_spans_declared_rule_reads_a_fact_where_the_span_is_differentiated(traces):
+    """A marked span held across a fact's answers (a projection's role, which its own trace reads none of)
+    calling a declared derivative whose rule alone reads the fact: the rule, traced where the held span is
+    differentiated, reads the answer standing there, never the one the span's first trace stood in
+    (`derivatives._call_context`), the span traced once."""
+    from dew import _cache
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+    from dew.nn.numerics import projection_role
+
+    def slope(primals, tangents, value):
+        del primals, value
+        return tangents[0] * (2.0 if _cache.PROJECTION_ROLE.value == "mlp" else 3.0)
+
+    doubled = derivatives.surrogate(lambda x: x * 2.0, slope)
+
+    def outer(x):
+        jax.monitoring.record_event("/test/span", body="outer")
+        return doubled(x) + 1.0
+
+    span = derivatives.marked(Algebra(), outer)
+    x = jnp.ones((4,), jnp.float32)
+    with projection_role("mlp"):
+        jax.make_jaxpr(span)(x)
+    assert traces() == {"outer": 1}
+    for role, rate in (("router", 3.0), ("mlp", 2.0)):
+        with projection_role(role):
+            tangent = jax.jvp(span, (x,), (jnp.ones_like(x),))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4,), rate, np.float32))
+    assert traces() == {}
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(traces):
     """A marked span traced inside a decoder's scanned run (`sharding._SCANNED_RUNS`, read only as facts) keys
