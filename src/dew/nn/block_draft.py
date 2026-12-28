@@ -46,6 +46,7 @@ from dew.nn.kv_cache import (
     compute_dtype,
     cursor,
     kept,
+    ring_places,
     unpaged,
 )
 from dew.nn.norms import RMSNorm
@@ -233,14 +234,6 @@ class ContextStore(nn.Module):
             return Context(store.plain(keys), values, places, places < count[:, None], count)
         places = ring_places(count, self.slots())
         return Context(store.plain(keys), values, places, places >= 0, count)
-
-
-def ring_places(count: jax.Array, size: int) -> jax.Array:
-    """Each slot's place in a ring of `size` slots after `count` `[rows]` places were written into it, each
-    at its place modulo `size`: the latest place below the count a slot holds, negative where the count
-    has reached no place of it, so the slot holds none (`ContextStore`)."""
-    slots = jnp.arange(size)[None]
-    return count[:, None] - 1 - jnp.mod(count[:, None] - 1 - slots, size)
 
 
 class Carried(nn.Module):

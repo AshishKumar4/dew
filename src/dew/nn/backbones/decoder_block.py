@@ -68,7 +68,7 @@ from ..inputs import (
     routing_blocks,
 )
 from ..kernels.router import WEIGHT_SUM_EPSILON
-from ..kv_cache import CacheSpec, cache_of
+from ..kv_cache import CacheSpec, cache_of, later_cache_of
 from ..mlp import GatedMLP
 from ..moe import GROUPED_MATMULS, SparseMLP
 from ..ngpt import NGPT, stepped
@@ -1408,16 +1408,22 @@ class DecoderBlock(nn.Module):
         return (*mixer, *declared_groups(*other))
 
     @nn.nowrap
-    def cache_spec(self, rows: int) -> CacheSpec:
+    def later_cache_spec(self, rows: int) -> CacheSpec:
+        """The layer's decode cache in a loop's later pass: its mixer's there (`kv_cache.later_cache_of`)."""
+        return self.cache_spec(rows, later=True)
+
+    @nn.nowrap
+    def cache_spec(self, rows: int, *, later: bool = False) -> CacheSpec:
         """The layer's decode cache for `rows` rows, each holder's under its name (`cache_of`): its
-        mixer's, its engram's convolution's and its cross-attention's, a holder that keeps none left
-        out."""
+        mixer's (in a loop's `later` pass, `later_cache_of`'s), its engram's convolution's and its
+        cross-attention's, a holder that keeps none left out."""
         holders = {'self_attn': self.self_attn,
                    **({'engram': self.engram_layer} if self.engram is not None else {}),
                    **({CROSS_ATTENTION: self.cross_attention} if self.cross is not None else {}),
                    **({'attn_conv': self.attn_conv} if self.mixer_conv is not None else {}),
                    **({'mlp_conv': self.mlp_conv} if self.feedforward_conv is not None else {})}
-        held = {name: cache_of(holder, rows) for name, holder in holders.items()}
+        held = {name: (later_cache_of if later and name == 'self_attn' else cache_of)(holder, rows)
+                for name, holder in holders.items()}
         return {name: spec for name, spec in held.items() if spec}
 
     @overload

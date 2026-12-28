@@ -46,7 +46,8 @@ from ..host_memory import Index, fetched_at, fetched_layer, fetched_row, fetched
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
 from ..kernels import generation
-from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, pooled_as, regrouped_rows
+from ..kv_cache import (STAGED, cache_at_layer, cache_from_layer, pooled_as, regrouped_rows, with_first,
+                        without_first)
 from ..moe import ROUTER_COLLECTION
 from ..pass_rules import (
     SAMPLERS,
@@ -519,8 +520,11 @@ class Loop:
     reads the first pass's keys at places j <= i and its own pass's at [i - pass_kv_window, i], one softmax
     over both (`MixerContext.pass_kv`). Each layer's are its row of one publication (`PASS_KV`,
     `PassPublished`), so like layers stay one scanned run, and the first pass's keys cross a backprop cut
-    as its state does. None: every pass attends its own keys alone. Not beside `shared_cache`, whose passes
-    write one cache entry. A decoder's alone: a DiT's or a U-Net's loop is refused it."""
+    as its state does. Over a decode cache the first pass keeps its whole store and publishes none, and each
+    later pass reads it where it lies (`kv_cache.FIRST_PASS`) beside a ring of its own last pass_kv_window +
+    1 places (`kv_cache.ring_spec`), a speculative verify's ring kept a token at a time. None: every pass
+    attends its own keys alone. Not beside `shared_cache`, whose passes write one cache entry. A decoder's
+    alone: a DiT's or a U-Net's loop is refused it."""
 
     @property
     def router_rows(self) -> int:
@@ -874,6 +878,10 @@ class PassView:
     offset: int
     first: int
     count: int
+    firsts: bool = False
+    """Whether the pass reads its first pass's stores of its layers beside its own cache entries, each layer's
+    stored under its own name (`kv_cache.with_first`): a later pass of a loop whose attention reads its first
+    pass's keys (`Loop.pass_kv_window`)."""
     held: dict = dataclasses.field(default_factory=dict)
 
     @staticmethod
@@ -892,11 +900,19 @@ class PassView:
         run = group_layers(name)
         return run is None or self.offset <= run.start < self.offset + self.count
 
-    def layers(self, tree: Mapping) -> dict:
-        """A pass's layer entries alone, without holding a second copy of the whole collection."""
+    def layers(self, tree: Mapping, *, cache: bool = False) -> dict:
+        """A pass's layer entries alone, without holding a second copy of the whole collection; of the
+        `cache`, each beside its first pass's stores where the pass reads them (`firsts`)."""
         stop = self.offset + self.count
-        return {self._moved(name, self.first - self.offset): value for name, value in tree.items()
-                if (run := group_layers(name)) is not None and self.offset <= run.start < stop}
+        return dict(self._shown(tree, self._moved(name, self.first - self.offset), value, cache)
+                    for name, value in tree.items()
+                    if (run := group_layers(name)) is not None and self.offset <= run.start < stop)
+
+    def _shown(self, tree: Mapping, name: str, value, cache: bool) -> tuple[str, object]:
+        """The pass's entry `value` under its layers' own `name`, which its first pass stores its own by in
+        `tree`: beside that one's stores where the pass reads them (`firsts`) in its `cache`."""
+        first = tree.get(name) if cache and self.firsts and group_layers(name) is not None else None
+        return name, value if first is None else with_first(value, first)
 
     def inside(self, variables: Mapping[str, Mapping]) -> dict:
         self.held = {collection: dict(tree) for collection, tree in variables.items()}
@@ -904,7 +920,8 @@ class PassView:
         # What the pass observes it sows afresh, entering none, as a pipeline's scan writes only the
         # collections that enter it empty; `outside` appends it after the calls before.
         return {collection: {} if collection in BY_CALL else
-                {self._moved(name, back): value for name, value in tree.items() if self._ours(name)}
+                dict(self._shown(tree, self._moved(name, back), value, collection == 'cache')
+                     for name, value in tree.items() if self._ours(name))
                 for collection, tree in self.held.items()}
 
     def outside(self, variables: Mapping[str, Mapping]) -> dict:
@@ -916,7 +933,7 @@ class PassView:
                 out[collection] = sows_appended(out.get(collection, {}), tree)
                 continue
             out.setdefault(collection, {}).update(
-                {self.stored(name): value for name, value in tree.items()})
+                {self.stored(name): without_first(value) for name, value in tree.items()})
         return out
 
 

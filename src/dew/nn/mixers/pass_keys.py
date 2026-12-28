@@ -1,7 +1,9 @@
 """A looped block's later passes reading their first pass's keys beside their own (the Loop-Pass
 Transformer's, arXiv 2610.02383): what a first pass publishes (`PassKV`, `passed`) and the two sources of
 keys a later pass's queries attend in one softmax (`sources`, `sourced`), each its own run of keys, laid
-one after the other."""
+one after the other. Over a cache a first pass publishes none: a later pass reads its first pass's store of
+its layer where it lies (`opened`, `kv_cache.FIRST_PASS`) and keeps its own keys of its window alone, in a
+ring (`ringed`, `kv_cache.ring_written`), which its queries read beside that store (`cached`)."""
 
 from __future__ import annotations
 
@@ -11,16 +13,91 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
+from flax import linen as nn
 
 from dew.nn.attention import AttentionImpl, chosen_attention
 from dew.nn.attention_masks import KeyBits, visibility_mask
 from dew.nn.documents import CrossDocuments, document_begins
 from dew.nn.kernels.hooks import NO_HOOK, Hook, prologued
+from dew.nn.kv_cache import (FIRST_PASS, Append, CacheSpec, KVSpec, KVStore, Reading, cache_positions,
+                             compute_dtype, open_kv_cache, ring_spec, ring_written, rotated)
 from dew.nn.mixer_base import PassKV
 from dew.nn.visibility import window_sides
 
 if TYPE_CHECKING:
-    from dew.nn.mixers.attention import _Masking
+    from dew.nn.mixers.attention import CausalSelfAttention, _Masking
+
+
+class OwnWindow(NamedTuple):
+    """A later pass's own keys and values in a cached call (`ringed`): its ring's as the call entered it, then
+    the call's, its keys in its first pass's store's basis (`KVStore.rotation`), and each one's place `[B,
+    M]`, -1 where none is held."""
+
+    keys: jax.Array
+    values: jax.Array
+    places: jax.Array
+
+
+class FirstPass(nn.Module):
+    """A later pass's reading of its first pass's store at its layer (`kv_cache.FIRST_PASS`), as `spec`
+    states it."""
+
+    spec: KVSpec
+
+    @nn.compact
+    def __call__(self) -> KVStore:
+        return KVStore.open(self, self.spec)
+
+
+def ring(module: CausalSelfAttention, rows: int) -> CacheSpec:
+    """The ring a later pass keeps of its own keys of its window (`kv_cache.ring_spec`), `pass_kv_window + 1`
+    slots a row, as `module` computes its keys and values."""
+    ctx = module.ctx
+    return ring_spec(rows, ctx.pass_kv_window + 1, ctx.num_kv_heads, ctx.head_dim, module.value_dim,
+                     compute_dtype(module, ctx.dtype))
+
+
+def opened(module: CausalSelfAttention, spec: KVSpec, key, *, valid) -> tuple[jax.Array, Append]:
+    """A cached call's slots of its tokens and its store (`kv_cache.open_kv_cache`, as `spec` states it); a
+    later pass's, whose cache shows its first pass's store (`kv_cache.FIRST_PASS`), its own cursor's and
+    that store, read alone (`Reading`): its own keys it keeps in its ring (`ringed`)."""
+    if module.ctx.pass_kv is None or not module.has_variable('cache', FIRST_PASS):
+        return open_kv_cache(module, spec, key, valid=valid)
+    positions = cache_positions(module, key.shape[0], key.shape[1], valid)
+    return positions, Reading(FirstPass(spec, name=FIRST_PASS)(), positions)
+
+
+def published(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, value: jax.Array, places,
+              documents: jax.Array | None, prologues: tuple[Hook, Hook] | None, decode: bool, append
+              ) -> tuple[PassKV | OwnWindow | None, jax.Array, tuple[Hook, Hook] | None]:
+    """What a looped block's later pass reads beside its own keys, with the call's keys and prologues as both
+    take them: its first pass's publication in an uncached call (`MixerContext.pass_kv`, `passed`), its own
+    keys of its window over a cache (`ringed`, beside its first pass's store, `opened`); else None, a first
+    pass's, whose cached call publishes none."""
+    if isinstance(append, Reading):
+        return ringed(module, key, value, append), key, prologues
+    name = module.ctx.pass_kv
+    if name is None or kv_store is None or decode:
+        return None, key, prologues
+    if module.qsa is not None:
+        raise ValueError(f"{module.name}: a later pass reads its first pass's keys (`pass_kv`) in a layer "
+                         "choosing no keys of its own (QSA's)")
+    return passed(kv_store, name, key, value, places, documents, prologues)
+
+
+def ringed(module: CausalSelfAttention, key: jax.Array, value: jax.Array, append: Reading) -> OwnWindow:
+    """A later pass's own keys of its window in a cached call (`kv_cache.ring_written`): its ring's as the
+    call entered it, then the call's, the ring left keeping each row's last `pass_kv_window + 1` places, its
+    keys in its first pass's store's basis. A relative bias scores its keys at their slots of one store
+    (`_logit_bias`), and QSA chooses keys of its own: neither reads both sources, each refused by name."""
+    refused = [name for name, held in (("a relative bias", module.relative_bias is not None),
+                                       ("QSA's chosen keys", module.qsa is not None)) if held]
+    if refused:
+        raise ValueError(f"{module.name}: a later pass's cached call reads its first pass's store beside its "
+                         f"own keys, which {' and '.join(refused)} reads as one store")
+    keys, values, places = ring_written(module, ring(module, key.shape[0]), key, value, append.positions)
+    rotation = append.store.rotation
+    return OwnWindow(keys if rotation is None else rotated(keys, rotation), values, places)
 
 
 def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, documents: jax.Array | None,
@@ -123,34 +200,70 @@ def windowed(seen: jax.Array, width: int) -> jax.Array:
     return jnp.concatenate([seen & (back >= 0), seen & (back >= 0) & (back <= width)], axis=-1)
 
 
-def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
+def sourced(masking: _Masking, shared: PassKV | OwnWindow | None, width: int | None,
             mask_kernel: Callable[..., AttentionImpl]) -> _Masking:
-    """`masking` of a looped block's later pass (its first pass's keys `shared`; itself where None), its
-    queries reading one softmax over both sources (`sources`, its own keys' window `width`); a call whose
-    visibility a pairwise mask, groups or slots state reads that mask over both (`windowed`), on the kernel
-    a materialized mask takes (`mask_kernel`)."""
+    """`masking` of a looped block's later pass (its first pass's keys `shared`, or over a cache its own keys
+    of its window beside its first pass's store, `cached`; itself where None), its queries reading one
+    softmax over both sources (`sources`, its own keys' window `width`); a call whose visibility a pairwise
+    mask, groups or slots state reads that mask over both (`windowed`), on the kernel a materialized mask
+    takes (`mask_kernel`)."""
     if shared is None:
         return masking
     width, runs, documents, groups = width or 0, masking.runs, masking.documents, masking.groups
+    if isinstance(shared, OwnWindow):
+        return cached(masking, shared, width, mask_kernel)
     if (masking.mask is not None or groups.block_groups is not None or groups.image_groups is not None
             or masking.query_places is not None or masking.query_slots is not None
             or isinstance(runs, KeyBits) or isinstance(documents, CrossDocuments)):
-        # What the call shows each query of its own keys, as its attention reads it (`_attended`).
-        held = (None if (masking.valid is None and runs is None) or masking.window is None
-                else masking.key_places if masking.query_places is None
-                else (masking.query_places, masking.key_places))
-        seen = visibility_mask(masking.query.shape[1], masking.key.shape[-3], masking.causal, masking.window,
-                               masking.mask, documents, block_groups=groups.block_groups,
-                               image_groups=groups.image_groups, key_valid=masking.valid, key_runs=runs,
-                               places=held, query_slots=masking.query_slots)
         laid = joined(shared, masking.key, masking.value, masking.key_places)
-        return masking._replace(
-            key=laid.key, value=laid.value, key_places=laid.key_places, causal=False, window=None,
-            mask=windowed(seen, width), documents=None, max_segments=None, valid=None, runs=None,
-            groups=type(groups)(), query_places=None, query_slots=None,
-            implementation=mask_kernel(masking.query, laid.key, decode=False))
+        return _masked(masking, laid.key, laid.value, laid.key_places, windowed(_seen(masking), width),
+                       mask_kernel(masking.query, laid.key, decode=False))
     laid = sources(shared, masking.key, masking.value, masking.key_places, documents=documents,
                    valid=masking.valid, runs=runs, window=masking.window, width=width)
     implementation = (masking.implementation if chosen_attention() == 'auto'
                       else mask_kernel(masking.query, laid.key, decode=False))
     return masking._replace(**laid._asdict(), causal=False, window=None, implementation=implementation)
+
+
+def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[..., AttentionImpl]
+           ) -> _Masking:
+    """`masking` of a later pass's cached call over its first pass's store (`opened`), its queries reading one
+    softmax over that store's keys as its first pass's queries see them and its own keys of its window
+    (`own`): those a query sees at their places in the store, the last `width + 1` places up to its own. A
+    key of its own is the first pass's at the same place, of the same token, so it lies where that one does
+    to every query (its document, causality, groups), its window aside."""
+    seen = _seen(masking)
+    rows, queries, keys = own.keys.shape[0], masking.query.shape[1], masking.key.shape[-3]
+    seen = jnp.broadcast_to(seen, (rows, seen.shape[1], queries, keys))
+    at = jnp.clip(own.places, 0, keys - 1)
+    mine = jnp.take_along_axis(seen, jnp.broadcast_to(at[:, None, None], (*seen.shape[:3], at.shape[-1])),
+                               axis=-1)
+    back = own.places[:, -queries:, None] - own.places[:, None, :]
+    mine = mine & ((own.places >= 0)[:, None, :] & (back >= 0) & (back <= width))[:, None]
+    places = jnp.broadcast_to(masking.key_places, (rows, keys))
+    key = jnp.concatenate([masking.key, own.keys], axis=-3)
+    return _masked(masking, key, jnp.concatenate([masking.value, own.values], axis=-3),
+                   jnp.concatenate([places, jnp.take_along_axis(places, at, axis=-1)], axis=-1),
+                   jnp.concatenate([seen, mine], axis=-1), mask_kernel(masking.query, key, decode=True))
+
+
+def _seen(masking: _Masking) -> jax.Array:
+    """What a call shows each query of its own keys `[B or 1, H or 1, S, K]`, as its attention reads it
+    (`_attended`)."""
+    groups = masking.groups
+    held = (None if (masking.valid is None and masking.runs is None) or masking.window is None
+            else masking.key_places if masking.query_places is None
+            else (masking.query_places, masking.key_places))
+    return visibility_mask(masking.query.shape[1], masking.key.shape[-3], masking.causal, masking.window,
+                           masking.mask, masking.documents, block_groups=groups.block_groups,
+                           image_groups=groups.image_groups, key_valid=masking.valid, key_runs=masking.runs,
+                           places=held, query_slots=masking.query_slots)
+
+
+def _masked(masking: _Masking, key: jax.Array, value: jax.Array, key_places: jax.Array, mask: jax.Array,
+            implementation: AttentionImpl) -> _Masking:
+    """`masking` reading `key` and `value` (at `key_places`) under the pairwise `mask` alone."""
+    return masking._replace(
+        key=key, value=value, key_places=key_places, causal=False, window=None, mask=mask, documents=None,
+        max_segments=None, valid=None, runs=None, groups=type(masking.groups)(), query_places=None,
+        query_slots=None, cursor=None, starts=None, implementation=implementation)

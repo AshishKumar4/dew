@@ -16,7 +16,7 @@ from flax import linen as nn
 from dew.nn.backbones.decoder_block import ReadsMixing
 from dew.nn.flops import counted_flops, parameter_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, PredictionPhase
-from dew.nn.kv_cache import CacheSpec, cache_of
+from dew.nn.kv_cache import CacheSpec, cache_of, later_cache_of
 from dew.nn.mixer_base import MixerBase, MixerContext, joined_lane_states
 from dew.nn.precision import scaled
 from dew.nn.protocols import (
@@ -117,12 +117,16 @@ class ParallelMixers(nn.Module):
         return declared_groups(*self.mixers)
 
     @nn.nowrap
-    def cache_spec(self, rows: int) -> CacheSpec:
-        """Each branch's decode cache for `rows` rows under the branch's name (`cache_of`), a branch that
-        keeps none left out."""
-        held = {name: cache_of(mixer, rows)
-                for mixer, (name, *_) in zip(self.mixers, self.branches, strict=True)}
+    def cache_spec(self, rows: int, *, of: Callable[[nn.Module, int], CacheSpec] = cache_of) -> CacheSpec:
+        """Each branch's decode cache for `rows` rows under the branch's name (`of`), a branch that keeps
+        none left out."""
+        held = {name: of(mixer, rows) for mixer, (name, *_) in zip(self.mixers, self.branches, strict=True)}
         return {name: spec for name, spec in held.items() if spec}
+
+    @nn.nowrap
+    def later_cache_spec(self, rows: int) -> CacheSpec:
+        """Each branch's decode cache in a loop's later pass (`kv_cache.later_cache_of`)."""
+        return self.cache_spec(rows, of=later_cache_of)
 
     def __call__(self, x, call: MixerCall = PLAIN_CALL, *, train: bool = False,
                  prediction_phase: PredictionPhase = 'ordinary',

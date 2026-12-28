@@ -97,13 +97,12 @@ from dew.nn.kv_cache import (
     kept,
     mixed_counts,
     mixed_positions,
-    open_kv_cache,
     rotated,
     within_reach,
     written_as,
 )
 from dew.nn.local_attention import local_attention
-from dew.nn.mixer_base import MixerBase, MixerContext, PassKV
+from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers import pass_keys
 from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm, RmsRead
@@ -195,6 +194,7 @@ def mixed_attention_refusal(ctx: MixerContext, *, alibi: bool, relative_bias: bo
         "a relative position bias": relative_bias,
         "projected sinks": projected_sinks,
         "short convolutions": short_convs,
+        "a loop's later passes reading their first pass's keys": ctx.pass_kv is not None,
     }
     named = [reason for reason, refused in refusals.items() if refused]
     return None if not named else ", ".join(named)
@@ -991,13 +991,21 @@ class CausalSelfAttention(nn.Module):
                 (INDEX_FIRSTS, SlotLeaf((), jnp.int32, -1, per=ratio)))
 
     @nn.nowrap
-    def cache_spec(self, rows: int) -> CacheSpec:
-        """Decode cache leaves for `rows` rows (KV cache, cursor, optional QSA indexer and short convs)."""
+    def cache_spec(self, rows: int, *, later: bool = False) -> CacheSpec:
+        """Decode cache leaves for `rows` rows (KV cache, cursor, optional QSA indexer and short convs); a
+        loop's `later` pass's a ring of its keys of its window, where it reads its first pass's beside them
+        (`MixerContext.pass_kv_window`, `pass_keys.ring`)."""
         convs = ({} if self.short_convs is None or self.ctx.kv_shared else
                  {'k_conv': self.k_conv.cache_spec(rows), 'v_conv': self.v_conv.cache_spec(rows)})
         if not self.ctx.causal or self.ctx.kv_shared:
             return convs
-        return {**self._kv_spec(rows).leaves(), **cursor(rows), **convs}
+        held = pass_keys.ring(self, rows) if later and self.ctx.pass_kv is not None else {
+            **self._kv_spec(rows).leaves(), **cursor(rows)}
+        return {**held, **convs}
+
+    @nn.nowrap
+    def later_cache_spec(self, rows: int) -> CacheSpec:
+        return self.cache_spec(rows, later=True)
 
     def _group_fields(self) -> tuple[str, ...]:
         return group_fields(self.ctx.causal, images=self.bidirectional_images,
@@ -1096,8 +1104,8 @@ class CausalSelfAttention(nn.Module):
         project = functools.partial(self._output, squares=_squares, kv_store=kv_store)
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
-        shared, key, prologues = self._pass_keys(kv_store, key, value, counted, segment_ids, prologues,
-                                                 decode, append, prefix)
+        shared, key, prologues = pass_keys.published(self, kv_store, key, value, counted, segment_ids,
+                                                     prologues, decode, append)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
@@ -1134,7 +1142,7 @@ class CausalSelfAttention(nn.Module):
                 reach=self._phase_reach(rotary_positions, None if decode else tokens, places)))
             masking = self._reads_kept(masking, kept_keys, append, decode)
         masking = masking._replace(listed=append is not None and prologues is None and reference is None
-                                   and not (self.ctx.attention_dropout_rate and train)
+                                   and shared is None and not (self.ctx.attention_dropout_rate and train)
                                    and self._lists(masking, append.store, attention_metadata))
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, in_turn,
                                 paired=reference is not None, joined=shared is not None)
@@ -1391,7 +1399,7 @@ class CausalSelfAttention(nn.Module):
         if decode:
             if self.ctx.causal:
                 if not self.ctx.kv_shared:
-                    positions, append = open_kv_cache(
+                    positions, append = pass_keys.opened(
                         self, self._kv_spec(key.shape[0]), key,
                         valid=None if attention_metadata is None else attention_metadata.valid)
             elif self.ctx.kv_shared:
@@ -1559,19 +1567,6 @@ class CausalSelfAttention(nn.Module):
         if kv_store is not None and self.ctx.kv_store_key is not None:
             kv_store[self.ctx.kv_store_key] = (key, value, positions, key_places, history)
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
-
-    def _pass_keys(self, kv_store: dict | None, key, value, places, documents, prologues, decode: bool,
-                   append, prefix) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
-        """A looped block's first pass's publication (`MixerContext.pass_kv`, `pass_keys.passed`) where this
-        call is a later pass's, read beside its own keys (`pass_keys.sourced`), with the call's keys and
-        prologues as both take them; else None, a first's."""
-        name = self.ctx.pass_kv
-        if name is None or kv_store is None:
-            return None, key, prologues
-        if decode or append is not None or prefix is not None or self.qsa is not None:
-            raise ValueError(f"{self.name}: a later pass reads its first pass's keys (`pass_kv`) in an "
-                             "uncached call of a layer choosing no keys of its own (QSA's)")
-        return pass_keys.passed(kv_store, name, key, value, places, documents, prologues)
 
     def _pass_kept[Chosen](self, kv_store: dict | None, choose: Callable[[], Chosen]) -> Chosen:
         """The keys a QSA call's queries read (`Kept`, `_mixed_kept`): what its indexer chooses (`choose`),
