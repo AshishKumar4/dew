@@ -281,7 +281,7 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(mode
         branch = jax.ShapeDtypeStruct((devices, rows, 2048), factors, sharding=split)
         ids = None
     with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)), compiling_for("sm103", mesh),
-          generation.chosen(rms_norm="rime", gated_read="rime")):
+          generation.chosen(rms_norm="rime", gated_read="rime", grouped_matmul="rime")):
         lowered = jax.jit(step).lower(variables, streams, injection, branch, ids)
     calls = kernel_calls(lowered)
     norm, = (call for call in calls if call.name == "row_norm_fwd")

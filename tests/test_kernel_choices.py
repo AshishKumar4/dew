@@ -392,8 +392,8 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     forced-XLA op `rime_no_fusion` (`xla_passthrough`) keeps it on XLA under both
     `options.program(...).compiled(...)` and direct `jax.jit(...).lower(...).compile()` across `jax.grad`,
     `jax.vmap` (including closed NumPy operands), and static NumPy host scales, while keeping explicit
-    `rime.*` composites and unmarked dots on Rime right beside it and emitting no composite of its own under
-    Rime PJRT (`rime_cuda`)."""
+    `rime.*` composites and unmarked dots on Rime right beside it (an H100's, where Rime takes every
+    product) and emitting no composite of its own under Rime PJRT (`rime_cuda`)."""
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -404,7 +404,7 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     from dew.nn.kernels import gemm, lowered as lowered_mod, options, xla_products
     from dew.telemetry import hlo, instrumentation
 
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 1)), ("data",))
     whole = NamedSharding(mesh, PartitionSpec())
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
     w = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16, sharding=whole)
@@ -430,7 +430,7 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
         return norms.rms_normalized(a, host_scale, 1e-6, jnp.bfloat16, scale_offset=False,
                                     scale_after_cast=False, fp32_statistics=True, implementation="xla")
 
-    with compiling_for("sm103", mesh):
+    with compiling_for("sm90", mesh):
         inner_lowered = jax.jit(_inner_xla_only).lower(x, x)
         inner_compiled = options.program(inner_xla_mixed).compiled(x, w, sizes)
         direct_compiled = jax.jit(inner_xla_mixed).lower(x, w, sizes).compile()
@@ -448,7 +448,7 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
             "norm_numpy": jax.jit(inner_xla_norm_numpy).lower(x).compile(),
         }
         override_compiled = jax.jit(inner_overridden).lower(x, x).compile()
-    with generation.assumed("sm103", rime=True):
+    with generation.assumed("sm90", rime=True):
         rime_pjrt_lowered = jax.jit(_inner_xla_only).lower(x, x)
     assert "stablehlo.composite" not in lowered_mod.operations(rime_pjrt_lowered)
     for compiled in (inner_compiled, direct_compiled):
@@ -474,13 +474,13 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     from jax.sharding import AxisType
     from sharded import collective_axes
 
-    exp_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("data",),
+    exp_mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 2)), ("data",),
                     axis_types=(AxisType.Explicit,))
     x_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
                                  sharding=NamedSharding(exp_mesh, PartitionSpec("data", None)))
     w_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
                                  sharding=NamedSharding(exp_mesh, PartitionSpec()))
-    with generation.assumed("sm103"), jax.set_mesh(exp_mesh):
+    with generation.assumed("sm90"), jax.set_mesh(exp_mesh):
         exp_compiled = jax.jit(_inner_xla_only).lower(x_exp, w_exp).compile()
     (exp_mod,) = hlo.compiled_modules(exp_compiled)
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
@@ -879,7 +879,7 @@ print(json.dumps({
 
 def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
     """Covers rows 20504, 20505, and 20506 (+ F2 parameter barrier):
-    - Operand-sharded `compile_only_gpus('sm103')` direct `jax.jit` (with no ambient `assumed()` /
+    - Operand-sharded `compile_only_gpus('sm90')` direct `jax.jit` (with no ambient `assumed()` /
       `compiling_for`) still protects call-scoped XLA ops, while CPU lowering stays composite-free.
     - Effective Stage 5 pass exclusions enter `compiling.option_key`, `options.program_digest`, and
       `CompiledOnce.key` so `options.taking` never replays an unforced `__rime$kernel` executable.
@@ -896,7 +896,7 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
     from dew.nn.kernels import compiling, lowered as lowered_mod, options
     from dew.telemetry import hlo
 
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 1)), ("data",))
     whole = NamedSharding(mesh, PartitionSpec())
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
     s = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=whole)
@@ -910,7 +910,7 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
 
     # Row 20505: ambient `kernels.use(...="xla")` changes `option_key`, `program_digest`, and
     # `CompiledOnce.key`, and explicit compile-time pass lists keep XLA last-value-wins semantics.
-    with compiling_for("sm103", mesh):
+    with compiling_for("sm90", mesh):
         dot_prog = options.program(lambda a, b: a @ b)
         dot_lowered = jax.jit(lambda a, b: a @ b).lower(x, x)
         unforced_key = compiling.option_key(dot_lowered, None)
@@ -928,7 +928,7 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
     assert not any(op.custom_call_target == "__rime$kernel"
                    for op in hlo.instructions(hlo.compiled_modules(taken_exe)[0]))
 
-    with compiling_for("sm103", mesh), compiling.compiled_once():
+    with compiling_for("sm90", mesh), compiling.compiled_once():
         emb_dot = jax.jit(
             lambda a, b: a @ b,
             compiler_options={options.DISABLED_PASSES: options.RIME_FUSION_PASS},
@@ -950,7 +950,7 @@ def test_xla_passthrough_operand_cuda_option_keys_and_traced_norm_eps():
                                            scale_after_cast=False, fp32_statistics=True,
                                            implementation="xla")
 
-    with compiling_for("sm103", mesh):
+    with compiling_for("sm90", mesh):
         stream_grad_lowered = jax.jit(jax.grad(
             lambda a, sc, e: jnp.sum(stream_xla(a, sc, e)[1].astype(jnp.float32)), argnums=(0, 1)
         )).lower(x, s, eps_sds)
@@ -1000,14 +1000,14 @@ def test_compiled_with_ambient_pass_keys_and_compiled_passes():
     from dew.nn.kernels import compiling, options
     from dew.telemetry import hlo
 
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90", 1)), ("data",))
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
     jitted_dot = options.jit(lambda a, b: a @ b)
     fetched_dot = options.Fetched(options.jit(lambda a, b: (a @ b) + (a @ b)))
     no_rime = options.without_pass(None, options.RIME_REWRITER_PASS)
     fusion_only = {options.DISABLED_PASSES: options.RIME_FUSION_PASS}
     fusion_and_cse = {options.DISABLED_PASSES: f"{options.RIME_FUSION_PASS},cse"}
-    with compiling_for("sm103", mesh):
+    with compiling_for("sm90", mesh):
         default_ctx = jitted_dot.execution_context()
         lowered_dot = jitted_dot.lower(x, x)
         assert compiling.option_key(lowered_dot, None) == ""

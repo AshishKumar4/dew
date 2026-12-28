@@ -129,7 +129,7 @@ On Linux, post52 preserves GPU operations when a program also reads host tables.
 
 With post53, `Device.memory_stats()` states `peak_allocated_bytes`, the most a device's client held at once, where its plugin reports it, and a CPU program read from the compilation cache can be serialized again.
 
-With post54, a compiled program larger than 2 GiB is read back from the compilation cache; the builds before stored it, and the next process aborted reading it. A CPU program that sorts can be serialized after it has run.
+With post54, a compiled program larger than 2 GiB is read back from the compilation cache; the builds before stored it, and the next process could abort reading it. A CPU program that sorts can be serialized after it has run.
 
 Each commit on the release branch (`release/<version>`) says what it fixes and why Dew needs it. A fix leaves the build once a JAX release has it.
 

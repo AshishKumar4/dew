@@ -19,6 +19,7 @@ from .common import (
     _dtype_from_tag,
     _dtype_tag,
     _emit,
+    _emit_inlined,
     _emit_working,
     _first_split,
     _gelu_tanh_f32,
@@ -293,8 +294,9 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
                  has_b_tensor_scale: bool = False, has_b_column_scales: bool = False,
                  has_out_tensor_scale_buf: bool = False, hook: str | None = None,
                  prologue_a: str | None = None, prologue_b: str | None = None,
-                 prologue_b_packing: str | None = None, requested_splits: int = 0) -> CompositeOut:
-    del persistent, uses_clc, uses_pdl, requested_splits
+                 prologue_b_packing: str | None = None, requested_splits: int = 0,
+                 explicit: bool = False) -> CompositeOut:
+    del persistent, uses_clc, uses_pdl, requested_splits, explicit
     past = b_parts - 1
     b_in = (jnp.concatenate([operands[1], operands[2]], axis=1 if b_layout == "kn" else 0)
             if b_parts == 2 else operands[1])
@@ -323,6 +325,20 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
     return y_f32.astype(out_dt)
 
 
+def _gemm_inlined(a: jax.Array, b: jax.Array, *extra: jax.Array, **attrs) -> CompositeOut:
+    """`_gemm_decomp`'s value as XLA runs it on a GPU whose plain bf16 products Rime leaves to it: its library
+    sums in fp32 and stores bf16 in one launch, where the decomposition's fp32 sums would be stored, read back
+    and rounded by a second. A product `gemm_xla.direct_dtype` keeps wide stays the decomposition's."""
+    from dew.nn.kernels.gemm_xla import direct_dtype
+
+    at = 0 if attrs.get("b_layout") == "kn" else 1
+    alone = (not extra and attrs["epilogue"] == "plain" and attrs.get("output_dtype") in (None, "bf16")
+             and all(attrs.get(program) is None for program in ("hook", "prologue_a", "prologue_b")))
+    if not alone or direct_dtype(a, 1, b, at, jnp.bfloat16, None, None) is None:
+        return _gemm_decomp(a, b, *extra, **attrs)
+    return lax.dot_general(a, b, (((1,), (at,)), ((), ())), preferred_element_type=jnp.bfloat16)
+
+
 def _parts_asked() -> int | None:
     """The parts a product asks Rime to sum its depth in: one under deterministic ops
     (`deterministic_ops_requested`), where blocks each adding their own part to the output as they end would
@@ -338,19 +354,22 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = N
          out_tensor_scale: float | None = None, has_a_tensor_scale: bool = False,
          has_b_tensor_scale: bool = False, has_b_column_scales: bool = False,
          has_out_tensor_scale_buf: bool = False, hook: str | None = None, prologue_a: str | None = None,
-         prologue_b: str | None = None, prologue_b_packing: str | None = None) -> CompositeOut:
+         prologue_b: str | None = None, prologue_b_packing: str | None = None,
+         explicit: bool = False) -> CompositeOut:
     """Emit `rime.gemm` for `A[M, K] @ B[N, K]^T` (`b_layout='nk'`) or `A[M, K] @ B[K, N]` (`'kn'`): when
     `b1` is given (`b_parts=2`), `b` and `b1` are the two halves of a gated B side by side; its element
     programs (`dew._rime.hooks.program`'s canonical texts) `hook` at each element of its output, its further
     outputs its results past the first, and `prologue_a`/`prologue_b` at each element of A or B, which lie as
     their own types, or B packed in words as `prologue_b_packing` states (`packing`); each program's sides
-    its operands after the product's own, in that order. Its depth's parts are `_parts_asked`'s."""
+    its operands after the product's own, in that order. Its depth's parts are `_parts_asked`'s. `explicit`
+    keeps a plain product on Rime where Rime leaves it to XLA: a bf16 one alone in its launch, on an A100, an
+    A10, a B200 or a B300."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     out_tag = (output_dtype if isinstance(output_dtype, str)
                else (_dtype_tag(output_dtype) if output_dtype is not None else None))
-    return _emit(
-        "rime.gemm", _gemm_decomp, a, b, *(() if b1 is None else (b1,)), *extra,
+    return _emit_inlined(
+        "rime.gemm", _gemm_decomp, _gemm_inlined, a, b, *(() if b1 is None else (b1,)), *extra,
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
         accurate=accurate, round_pre_act=(True if round_pre_act else None),
@@ -364,7 +383,7 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = N
         has_b_column_scales=(True if has_b_column_scales else None),
         has_out_tensor_scale_buf=(True if has_out_tensor_scale_buf else None),
         hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
-        requested_splits=_parts_asked(),
+        requested_splits=_parts_asked(), explicit=(True if explicit else None),
     )
 
 

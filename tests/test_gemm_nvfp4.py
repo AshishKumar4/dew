@@ -583,7 +583,7 @@ def _routed_on_an_h100(rows: int, matrix: formats.NvFp4, sizes, mesh: AbstractMe
     return {route.kernel for route in routes if route.choice == "nvfp4"}
 
 
-@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (8192, "xla")])
+@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (4096, "xla")])
 def test_an_nvfp4_banks_route_reads_the_rows_each_of_its_experts_multiplies(each, kernel):
     """Hopper decode reads the bank in place. Prefill can instead amortize one BF16 decode."""
     experts = 4
@@ -660,13 +660,13 @@ def test_a_packed_bank_decodes_in_one_pass_on_an_h100(fmt):
 
 @pytest.mark.parametrize("group_sizes", [None, (8, 8)], ids=["matrix", "expert bank"])
 def test_an_nvfp4_product_over_operands_a_mesh_splits_decodes_its_matrix(group_sizes):
-    """An NVFP4 product at the H100's 16-row decode cell (`grouped_cells.NVFP4_CELLS`), a matrix's or an
-    expert bank's, takes its packed launch over whole operands and decodes its matrix where a mesh XLA places
-    splits them (an automatic axis of two, `sharding.automatic_axes`), as every GEMM selector's launch reads
-    one device's operands whole (row 11642: a Linear forced XLA by hand beside it, and an expert bank's
-    product took the packed launch under such a mesh)."""
+    """An NVFP4 product of 16 rows on an H100, by a wide matrix or each of an expert bank's, takes its packed
+    launch over whole operands and decodes its matrix where a mesh XLA places splits them (an automatic axis
+    of two, `sharding.automatic_axes`), as every GEMM selector's launch reads one device's operands whole
+    (row 11642: a Linear forced XLA by hand beside it, and an expert bank's product took the packed launch
+    under such a mesh)."""
     if group_sizes is None:
-        matrix, sizes = nvfp4(0, 512, 128, scale=0.25)[0], None
+        matrix, sizes = nvfp4(0, 4096, 4096, scale=0.25)[0], None
     else:
         rng = np.random.default_rng(1)
         codes = rng.integers(0, 16, size=(len(group_sizes), 512, 128)).astype(np.uint8)
