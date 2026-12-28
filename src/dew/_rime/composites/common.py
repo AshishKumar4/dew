@@ -521,7 +521,10 @@ def _placeholder(output: jax.ShapeDtypeStruct) -> jax.Array:
     from jax._src.lax.lax import _convert_element_type
 
     zeros = lax.full(output.shape, 0, output.dtype)
-    return _convert_element_type(zeros, output.dtype, weak_type=True) if output.weak_type else zeros
+    if not output.weak_type:
+        return zeros
+    # `jnp.asarray` keeps the weak type of what it is handed and types it an Array.
+    return jnp.asarray(_convert_element_type(zeros, output.dtype, weak_type=True))
 
 
 _Typed = tuple[jax.tree_util.PyTreeDef, tuple[jax.ShapeDtypeStruct, ...]]
