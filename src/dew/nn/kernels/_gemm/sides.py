@@ -72,7 +72,7 @@ def split(sides: tuple[Side, ...], hook: str,
     return tuple(arrays), tuple(axes_of)
 
 
-def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array, rows: int) -> tuple:
+def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array | None, rows: int) -> tuple:
     """The side operands as XLA's program reads them: a `groups` axis as `rows` rows, each its group's
     value (`axes.at_rows`), a `runs` axis as each run's slice in their order (`axes.RUNS`), a `whole` axis
     as the tuple of its entries its hook takes (`axes.entries`), a block of the depth
