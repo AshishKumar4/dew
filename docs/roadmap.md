@@ -36,10 +36,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Models and interop
 
-- Formats read and written. [871, 2548, 2534, 2535, 13744, 20766]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
+- Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
