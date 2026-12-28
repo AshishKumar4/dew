@@ -610,6 +610,29 @@ def test_a_call_of_values_wider_than_its_query_is_no_fused_kernels_own():
     lowered_for(attended, (query, query, value), "sm80")
 
 
+def test_a_padded_sliding_call_of_wider_values_takes_a_route_keeping_them():
+    """A bf16 sliding-window call (128) on an A100 over right-padded rows (`local_attention`'s banded and
+    masked paths), its values (128 wide) wider than its queries and keys (64): its early, local and
+    materialized-mask selectors read the call's own values (`attention.mask_kernel`'s `value`), so no fused
+    kernel a value's width refuses is chosen where the dispatch would refuse it: its routes Rime's, and it
+    lowers."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.local_attention import local_attention
+
+    query = jax.ShapeDtypeStruct((4, 1024, 16, 64), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((4, 1024, 16, 128), jnp.bfloat16)
+    valid = jax.ShapeDtypeStruct((4, 1024), jnp.bool_)
+
+    def attended(q, k, v, real):
+        return local_attention(q, k, v, window=128, valid=real, right_padded=True)
+
+    with generation.routes() as routes:
+        lowered_for(attended, (query, query, value, valid), "sm80")
+    taken = {route.kernel for route in routes if route.choice == generation.Choice.ATTENTION}
+    assert taken == {"rime"}, routes
+
+
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
     """Use bf16 dO at the default and keep the gated fp32 pullback in accurate arithmetic."""
