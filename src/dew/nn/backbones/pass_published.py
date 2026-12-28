@@ -1,5 +1,5 @@
 """What each layer of a stack publishes under one name for a later pass over the same layers to read
-(`LayerRows`): a looped block's first pass's keys and values (`decoder_stack.PASS_KV`), each layer's row
+(`PassPublished`): a looped block's first pass's keys and values (`decoder_stack.PASS_KV`), each layer's row
 held as the stack's runs wrote it, so like layers stay one scanned run."""
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import numpy as np
 
 @jax.tree_util.register_pytree_node_class
 @dataclasses.dataclass(frozen=True)
-class LayerRows:
+class PassPublished:
     """What each layer of a stack publishes under one name for a later pass over the same layers to read
     (`LayerSpec.pass_names`), held as the runs wrote it: pieces, each the layers it holds (`indices`, in
     the order its rows lie) and their rows stacked on a leading axis, a scanned run's as its scan stacked
@@ -47,11 +47,11 @@ class LayerRows:
         """Whether it holds a row of every layer of `indices`."""
         return set(indices) <= {layer for held, _ in self.pieces for layer in held}
 
-    def with_rows(self, indices: tuple[int, ...], rows) -> LayerRows:
+    def with_rows(self, indices: tuple[int, ...], rows) -> PassPublished:
         """These rows beside the rows of layers `indices`, stacked in their order."""
-        return LayerRows((*self.pieces, (indices, rows)))
+        return PassPublished((*self.pieces, (indices, rows)))
 
-    def by_rows(self, move: Callable, batch: int) -> LayerRows:
+    def by_rows(self, move: Callable, batch: int) -> PassPublished:
         """These rows with `move` applied to each array the call's `batch` rows lie along (`[layers, B,
         ...]`, the rows its second axis, which `move` moves: a compacted pass's or a walk's rows of the
         call's), an array every row shares (`[layers, 1, ...]`, a rotation's angles) as it is."""
@@ -60,7 +60,7 @@ class LayerRows:
                     and leaf.shape[1] == batch:
                 return move(leaf)
             return leaf
-        return LayerRows(tuple((indices, jax.tree.map(moved, rows)) for indices, rows in self.pieces))
+        return PassPublished(tuple((indices, jax.tree.map(moved, rows)) for indices, rows in self.pieces))
 
 
 def run_layers(first: int, repeats: int, period: int, positions: tuple[int, ...]) -> tuple[int, ...]:

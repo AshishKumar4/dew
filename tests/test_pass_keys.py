@@ -513,15 +513,16 @@ def _first_passs_keys_joined(window: int, *, cut: bool):
 
 
 def _scored(model: nn.Module, *, scan: str = "plain", oracle: int | None = None, cut: bool = False,
-            embedding: bool = False):
+            embedding: bool = False, train: bool = False):
     """`model`'s logits and gradients under a cotangent of them, its stack scanned as `scan` names, each
     later pass's attention the dense oracle's (`_first_passs_keys_joined`) where `oracle` gives its window:
-    the gradients of every parameter, or of the token embedding alone where `embedding`."""
+    the gradients of every parameter, or of the token embedding alone where `embedding`; a training call's
+    where `train`."""
     def forward(variables, ids):
         joined = nn.intercept_methods(_first_passs_keys_joined(oracle, cut=cut)) if oracle is not None \
             else contextlib.nullcontext()
         with generation.chosen(layer_scan=scan), joined:
-            return model.apply(variables, ids)
+            return model.apply(variables, ids, train=train)
 
     def run(variables, ids, cotangent):
         if not embedding:
@@ -564,7 +565,7 @@ def test_a_loops_later_passes_attend_their_first_passs_keys_beside_their_own(win
 @attending("reference")
 def test_a_loops_like_layers_reading_their_first_passs_keys_stay_one_scan():
     """Like layers reading their first pass's keys keep one scanned run (each layer's row of one
-    publication, `LayerRows`), and each defers its rotation to its kernel's prologue, its keys no store's
+    publication, `PassPublished`), and each defers its rotation to its kernel's prologue, its keys no store's
     entry another layer reads (`MixerContext.kv_store_key`): a loop of four like layers scans them together
     in each pass, and computes and differentiates what it does unrolled."""
     looped = _looped(3, layers=4)
@@ -587,20 +588,6 @@ def test_a_loops_like_layers_reading_their_first_passs_keys_stay_one_scan():
                     truth_fn=_scored(looped.clone(dtype=jnp.float64)))
 
 
-def _trained(model: nn.Module, scan: str):
-    """`model`'s training call's logits and the gradients of its parameters under a cotangent of them, its
-    stack scanned as `scan` names."""
-    def forward(variables, ids):
-        with generation.chosen(layer_scan=scan):
-            return model.apply(variables, ids, train=True)
-
-    def run(variables, ids, cotangent):
-        logits, gradients = with_gradients(lambda held: forward(held, ids))(variables, cotangent)
-        return {"logits": logits, "gradients": gradients}
-
-    return jax.jit(run)
-
-
 def _kinded(**loop) -> nn.Module:
     """A loop of four layers of two kinds alternating, each its own count of key heads, every later pass's
     attention reading its first pass's keys beside its own of its last four tokens."""
@@ -612,34 +599,36 @@ def _kinded(**loop) -> nn.Module:
 
 
 @attending("reference")
-@pytest.mark.parametrize("path", ["recomputed", "a span a chunk at a time", "sub-blocks of two kinds"])
+@pytest.mark.parametrize("path", ["like layers recomputed", "two kinds recomputed",
+                                  "two kinds recomputed a chunk at a time",
+                                  "two kinds reading their residuals"])
 def test_a_loop_reading_its_first_passs_keys_trains_alike_on_every_path(path):
-    """A loop's later passes read their first pass's keys alike on every path a training call takes: its
-    passes recomputed through their spans (`Loop.remat`, `spanned.spanned_run`, each sub-block publishing
-    its keys and reading its rows of them as its operands, their cotangents its own), its spans' sub-blocks
-    recomputed a chunk at a time (`RematPolicy(spanned_local=True, spanned_chunk=1)`), and a residual-read
-    loop's sub-blocks of two layers of their own key heads scanned by their period, each position's keys
-    its own: each computes and differentiates what the loop computes unrolled."""
+    """A loop's later passes read their first pass's keys alike on every path a training call takes
+    through its spans (`spanned.spanned_run`, each sub-block publishing its keys and reading its rows of
+    them as its operands, their cotangents its own): its passes recomputed (`Loop.remat`) over like layers,
+    a sub-block a layer, and over a period of two layers of their own key heads, each position's keys its
+    own, the period whole and a chunk at a time (`RematPolicy(spanned_local=True, spanned_chunk=1)`); and a
+    residual-read loop's sub-blocks of that period (`ResidualReads`): each computes and differentiates what
+    the loop computes unrolled."""
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
     from dew.nn.pass_rules import ResidualReads, TimeReads
 
-    if path == "sub-blocks of two kinds":
-        looped = _kinded(rule=ResidualReads(2, TimeReads(3)))
-    else:
-        looped = _looped(3, layers=4, remat=True)
-    if path == "a span a chunk at a time":
-        looped = looped.clone(remat=RematPolicy(spanned_local=True, spanned_chunk=1))
+    looped = {"like layers recomputed": lambda: _looped(3, layers=4, remat=True),
+              "two kinds recomputed": lambda: _kinded(remat=True),
+              "two kinds recomputed a chunk at a time": lambda: _kinded(remat=True).clone(
+                  remat=RematPolicy(spanned_local=True, spanned_chunk=1)),
+              "two kinds reading their residuals": lambda: _kinded(
+                  rule=ResidualReads(2, TimeReads(3)))}[path]()
     plain = looped.clone(loop=dataclasses.replace(looped.loop, remat=False), remat=None)
     draw = with_logit_cotangent(model_draw(looped, (ROWS, LENGTH), VOCAB), VOCAB, 0x20864)
-    variables, ids, cotangent = draw(0)
-    if path != "sub-blocks of two kinds":
-        traced = jax.make_jaxpr(_trained(looped, "scanned"))(variables, ids, cotangent).jaxpr
-        assert SPANNED_ENDPOINTS in {eqn.params["name"] for eqn in equations(traced)
-                                     if eqn.primitive.name == "name"}
-    assert_as_exact(_trained(looped, "scanned"), dew_path(_trained(plain, "plain")), draw,
+    trained = _scored(looped, scan="scanned", train=True)
+    traced = jax.make_jaxpr(trained)(*draw(0)).jaxpr
+    assert SPANNED_ENDPOINTS in {eqn.params["name"] for eqn in equations(traced)
+                                 if eqn.primitive.name == "name"}
+    assert_as_exact(trained, dew_path(_scored(plain, train=True)), draw,
                     f"a loop over its first pass's keys, trained: {path}", seeds=FEWEST_SEEDS,
-                    truth_fn=_trained(plain.clone(dtype=jnp.float64), "plain"))
+                    truth_fn=_scored(plain.clone(dtype=jnp.float64), train=True))
 
 
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidirectional"])
@@ -653,7 +642,7 @@ def test_a_loops_count_holds_each_later_passs_two_sources(causal):
     products = functools.partial(attention_flops, lengths, 4, 8, 8)
     later = products(causal=True) + products(causal=True, window=4) - products(causal=causal)
     counted = _looped(3, causal=causal).model_flops(lengths) - plain.model_flops(lengths)
-    assert counted == pytest.approx(2 * 2 * later)
+    assert counted == 2 * 2 * later
 
 
 def test_a_loop_reading_its_first_passs_keys_is_refused_where_it_cannot():

@@ -214,13 +214,13 @@ class LayerSpec:
     """The name the layer's first pass publishes its keys and values under, its later ones reading them there
     beside their own of their window, and that window (`Loop.pass_kv_window`, `decoder_stack.PASS_KV`), where
     it is in a looped block reading them and of a kind that does (`MixerBase.reads_pass_kv`); None for the
-    rest. One name for every such layer, its stack holding each layer's row of it (`LayerRows`), so like
+    rest. One name for every such layer, its stack holding each layer's row of it (`PassPublished`), so like
     layers stay one scanned run."""
 
     @property
     def pass_names(self) -> tuple[str, ...]:
         """The names the layer's first pass publishes under for its later passes, each layer's row of them
-        (`decoder_stack.LayerRows`)."""
+        (`pass_published.PassPublished`)."""
         return () if self.pass_kv is None else (self.pass_kv[0],)
 
 

@@ -618,8 +618,8 @@ class CausalSelfAttention(nn.Module):
 
     @nn.nowrap
     def later_pass_flops(self, lengths) -> float:
-        """What a later pass's attention computes beyond what each of its calls counts (`model_flops`) where it
-        reads its first pass's keys (`MixerContext.pass_kv`, `pass_keys.sources`): those keys of each
+        """What a later pass's attention computes beyond what each of its calls counts (`model_flops`) where
+        it reads its first pass's keys (`MixerContext.pass_kv`, `pass_keys.sources`): those keys of each
         query's causal prefix within the layer's window, beside its own pass's of its last `pass_kv_window +
         1` tokens, less the call's own keys as the count reads them; none where it reads none."""
         if self.ctx.pass_kv_window is None:

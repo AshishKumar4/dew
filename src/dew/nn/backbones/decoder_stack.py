@@ -92,7 +92,7 @@ from .layer_names import (
     stage_count,
 )
 from .layer_plan import LayerSpec
-from .layer_rows import LayerRows, run_layers
+from .pass_published import PassPublished, run_layers
 from .spanned import in_recomputed_pass, spanned_run
 from .stack_view import StackView, _on_stage_axis, _whole
 
@@ -517,8 +517,8 @@ class Loop:
     prefix (the Loop-Pass Transformer's shared causal keys, arXiv 2610.02383): the first pass attends as
     without it and publishes the keys and values its kernel read (`PassKV`); a later pass's query at place i
     reads the first pass's keys at places j <= i and its own pass's at [i - pass_kv_window, i], one softmax
-    over both (`MixerContext.pass_kv`). Each layer's are its row of one publication (`PASS_KV`, `LayerRows`),
-    so like layers stay one scanned run, and the first pass's keys cross a backprop cut as its state does.
+    over both (`MixerContext.pass_kv`). Each layer's are its row of one publication (`PASS_KV`,
+    `PassPublished`), so like layers stay one scanned run, and the first pass's keys cross a backprop cut as its state does.
     None: every pass attends its own keys alone. Not beside `shared_cache`, whose passes write one cache
     entry. A decoder's alone: a DiT's or a U-Net's loop is refused it."""
 
@@ -803,7 +803,7 @@ class Loop:
 PASS_KV = "loop_pass_kv"
 """The name each attention layer of a looped block publishes its first pass's keys and values under
 (`PassKV`), its later passes reading their own layer's there beside their own (`Loop.pass_kv_window`):
-one name for every layer, a stack's store holding each layer's row of it (`LayerRows`)."""
+one name for every layer, a stack's store holding each layer's row of it (`PassPublished`)."""
 
 
 @dataclasses.dataclass
@@ -1166,8 +1166,8 @@ def _run_store(kv_store, specs: Sequence[LayerSpec], count: int, *, publishes: b
 
 
 @dataclasses.dataclass(frozen=True)
-class _RunPasses:
-    """A run's rows of what a loop's passes publish (`LayerRows`, `LayerSpec.pass_names`): each name's
+class RunPasses:
+    """A run's rows of what a loop's passes publish (`PassPublished`, `LayerSpec.pass_names`): each name's
     positions in the run's period (a run of one's layer, a scan's like layers, a period's layers), the
     run's layers from `first` its `repeats` of `period`, and the names whose rows of them the store holds,
     which a later pass's layers read where a first pass's publish them. Each position's rows stack across
@@ -1195,24 +1195,23 @@ class _RunPasses:
         return {name: {position: store[name].taken(self.layers(position))
                        for position in self.positions[name]} for name in self.read}
 
-    def given(self, rows: Mapping, periodic: bool) -> dict:
+    def given(self, rows: Mapping, *, periodic: bool) -> dict:
         """An iteration's rows (`rows`' slices) as its store holds them: a period's stage's as rows of its own
         layers, a layer's its row."""
-        return {name: LayerRows(tuple(((position,), jax.tree.map(lambda leaf: leaf[None], row))
+        return {name: PassPublished(tuple(((position,), jax.tree.map(lambda leaf: leaf[None], row))
                                       for position, row in held.items())) if periodic else held[0]
                 for name, held in rows.items()}
 
-    def iterated(self, published: Mapping, periodic: bool) -> dict:
+    def iterated(self, published: Mapping, *, periodic: bool) -> dict:
         """An iteration's publications, each position's row: a period's stage's of its own layers, a
         layer's its own."""
         return {name: {position: value.row(position) for position in self.positions[name]
                        if value.holds((position,))} if periodic
                 else {0: value} for name, value in published.items()}
 
-    def stripped(self, store):
+    def stripped(self, store: Mapping) -> dict:
         """`store` but for what the passes publish, which a run's layers read their own rows of alone."""
-        return None if store is None else {
-            name: value for name, value in store.items() if name not in self.positions}
+        return {name: value for name, value in store.items() if name not in self.positions}
 
     def changes(self, written, store) -> dict:
         """What an iteration changed in its store `written`, but for what the passes publish (`of`)."""
@@ -1234,11 +1233,11 @@ class _RunPasses:
         rows = published if scanned else jax.tree.map(lambda leaf: leaf[None], published)
         for name, held in rows.items():
             for position, stacked in held.items():
-                store[name] = (store.get(name) or LayerRows()).with_rows(self.layers(position), stacked)
+                store[name] = (store.get(name) or PassPublished()).with_rows(self.layers(position), stacked)
 
 
-def _run_passes(store, specs: Sequence[LayerSpec], first: int, count: int) -> _RunPasses:
-    """The run's rows of what the passes publish (`_RunPasses`) of its period's `specs` from layer `first`,
+def _run_passes(store, specs: Sequence[LayerSpec], first: int, count: int) -> RunPasses:
+    """The run's rows of what the passes publish (`RunPasses`) of its period's `specs` from layer `first`,
     `count` layers; none where it is handed no store."""
     period = len(specs)
     positions: dict[str, tuple[int, ...]] = {}
@@ -1248,33 +1247,17 @@ def _run_passes(store, specs: Sequence[LayerSpec], first: int, count: int) -> _R
                 positions[name] = (*positions.get(name, ()), position)
     repeats = count // period
     read = frozenset(name for name, held in positions.items()
-                     if isinstance(rows := store.get(name), LayerRows)
+                     if isinstance(rows := store.get(name), PassPublished)
                      and rows.holds(run_layers(first, repeats, period, held)))
-    return _RunPasses(positions, first, repeats, period, read)
+    return RunPasses(positions, first, repeats, period, read)
 
 
 def layer_store(store: Mapping, spec: LayerSpec, index: int) -> dict:
-    """A copy of `store` as layer `index` of `spec` reads it: of what the passes publish (`LayerRows`), its
-    own row where the store holds one, none where its first pass is yet to publish it."""
+    """A copy of `store` as layer `index` of `spec` reads it: of what the passes publish (`PassPublished`),
+    its own row where the store holds one, none where its first pass is yet to publish it."""
     return {**{name: value for name, value in store.items() if name not in spec.pass_names},
             **{name: rows.row(index) for name in spec.pass_names
-               if isinstance(rows := store.get(name), LayerRows) and rows.holds((index,))}}
-
-
-def _run_passes(store, specs: Sequence[LayerSpec], first: int, count: int) -> _RunPasses:
-    """The run's rows of what the passes publish (`_RunPasses`) of its period's `specs` from layer `first`,
-    `count` layers; none where it is handed no store."""
-    period = len(specs)
-    positions: dict[str, tuple[int, ...]] = {}
-    if store is not None:
-        for position, spec in enumerate(specs):
-            for name in spec.pass_names:
-                positions[name] = (*positions.get(name, ()), position)
-    repeats = count // period
-    read = frozenset(name for name, held in positions.items()
-                     if isinstance(rows := store.get(name), LayerRows)
-                     and rows.holds(run_layers(first, repeats, period, held)))
-    return _RunPasses(positions, first, repeats, period, read)
+               if isinstance(rows := store.get(name), PassPublished) and rows.holds((index,))}}
 
 
 def _run_inputs_and_rows(run, first_spec: LayerSpec, first: int, count: int, *, periodic: bool,
@@ -1306,17 +1289,16 @@ def _first_read_row(prior_bank, read_rows):
 
 def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int, periodic: bool,
                  fetching: bool, train: bool, decode: bool, remat: RematPolicy | None, read_rows=None,
-                 write_rows=None, passes: _RunPasses) -> tuple:
+                 write_rows=None, passes: RunPasses) -> tuple:
     """A run of `count` like layers (a periodic run's repeats of its period) under flax's scan, each
     iteration calling `step` on its layer (`_scanned_runs`): its output, its write control's writes in layer
     order (None where `write_rows` controls none, or a sub-block scan's state carries them), and what its
     layers published for later passes (`passes`, each name's `[repeats, positions, ...]`, read rows in)."""
-    # A longer run's layers share keys or own them, so they only read the store: a provider
-    # is always a run of one (`run_stack`).
-    # The layers the run holds a row each (`LAYER_ROWS`) are closed over whole, each iteration
-    # reading its row in place, by the iteration's index, into the collections they join
-    # (`_rows_joined`), recomputed in the backward (`_rows_recomputed`); every other collection
-    # scans its stacked layers.
+    # A longer run's layers share keys or own them, so they only read the store, but for their rows of what
+    # the passes publish: a provider is always a run of one (`run_stack`). The layers the run holds a row each
+    # (`LAYER_ROWS`) are closed over whole, each iteration reading its row in place, by the iteration's index,
+    # into the collections they join (`_rows_joined`), recomputed in the backward (`_rows_recomputed`); every
+    # other collection scans its stacked layers.
     rows = tuple(run.variables.get(LAYER_ROWS, {}))
     repeats = count // len(run.specs) if periodic else count
     # A served quantized run's scales read as the unrolled stack reads them (`held_scales`).
@@ -1357,8 +1339,9 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
 
         def layered(layer, carry):
             out, _, writes, published = step(layer, carry, per_layer_input, store,
-                                             passes.given(pass_rows, periodic), row=row, write_row=write_row)
-            return out, (writes, passes.iterated(published, periodic))
+                                             passes.given(pass_rows, periodic=periodic), row=row,
+                                             write_row=write_row)
+            return out, (writes, passes.iterated(published, periodic=periodic))
 
         if carried:
             bank = {'cache': layer.variables['cache']}
@@ -1433,14 +1416,15 @@ def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead
     period's repeats (`SpanReads`: a later evaluation's reading its finished offsets, a first pass's reading
     none), or one reading no bank in a pass the loop recomputes (`spanned.in_recomputed_pass`), a layer or a
     period a sub-block, whose checkpoint then keeps its endpoints, not its layers' scan replayed whole; a
-    training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its
-    layers' parameters stacked as its scan reads them (made: no initialization's), reading the publications
-    the layers before it left as operands of its own (`store`, `_run_store`: its layers only read them),
-    reading no per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under
-    no capture of its modules' outputs (an `intermediates` collection open: a caller's `capture_layers`),
-    whose scope a layer applied on its own would leave. An interceptor's or a quantizer's run spans too: its
-    sub-blocks' program is staged where the forward runs them, under its hooks (`spanned._staged`), drawing
-    each stream they draw a row each (`scoped.fanned_streams`, row 17115's review)."""
+    training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its layers'
+    parameters stacked as its scan reads them (made: no initialization's), reading the publications the layers
+    before it left as operands of its own (`store`, `_run_store`: its layers only read them, but for their
+    rows of what the passes publish, each sub-block's operands and outputs, `RunPasses`), reading no per-layer
+    input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under no capture of its modules'
+    outputs (an `intermediates` collection open: a caller's `capture_layers`), whose scope a layer applied on
+    its own would leave. An interceptor's or a quantizer's run spans too: its sub-blocks' program is staged
+    where the forward runs them, under its hooks (`spanned._staged`), drawing each stream they draw a row each
+    (`scoped.fanned_streams`, row 17115's review)."""
     return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
             and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
             and not fetching and inputs is None and LAYER_ROWS not in run.variables

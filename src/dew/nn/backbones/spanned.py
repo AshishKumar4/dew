@@ -78,7 +78,7 @@ from .layer_names import run_name
 from .loop_stopping import converted_with_avals, eval_avals
 
 if TYPE_CHECKING:
-    from .decoder_stack import Loop, _RunPasses
+    from .decoder_stack import Loop, RunPasses
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
@@ -151,7 +151,7 @@ def in_recomputed_pass() -> bool:
 
 
 def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | None, rows, *,
-                attention_metadata, first: int, passes: _RunPasses, kept: tuple[str, ...] | None = None,
+                attention_metadata, first: int, passes: "RunPasses", kept: tuple[str, ...] | None = None,
                 chunk: int | None = None, store=None, write_spec: WriteSpec | None = None
                 ) -> tuple[SpanCarry | WriteCarry | jax.Array, dict]:
     """`carry`'s stream through `run`'s repeats of its `period` of layers from `first`, each a sub-block,
@@ -166,9 +166,9 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     layers sow is stacked on the run's iteration axis, as the run's scan stacks it, a box its module made
     naming that axis none (`with_stacked_axes`), and each sub-block reads its row of the stacked parameters
     and collections, a box's names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them
-    (row 16971). What a loop's passes publish (`passes`, `decoder_stack.LayerRows`) each sub-block reads its
-    own rows of, operands as its rows are, and publishes its own, its outputs as its sows are, each
-    position's `[repeats, ...]` returned beside the stream (`decoder_stack._RunPasses.update`).
+    (row 16971). What a loop's passes publish (`passes`, `pass_published.PassPublished`) each sub-block
+    reads its own rows of, operands as its rows are, and publishes its own, its outputs as its sows are,
+    each position's `[repeats, ...]` returned beside the stream (`decoder_stack.RunPasses.update`).
     The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
     (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
     theirs over the sub-blocks; what the model's own context holds for its layers (`_cache.ambient`: its
@@ -195,7 +195,8 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     # The span's write control: its sub-blocks' own (`SpanReads.writes`), else the run's.
     ws = bank.writes if isinstance(bank, SpanReads) and bank.writes is not None else write_spec
     is_periodic = isinstance(run, _ChunkedStage)
-    arrays, given_of, metadata_of, store_of = _span_operands(attention_metadata, passes.stripped(store))
+    arrays, given_of, metadata_of, store_of = _span_operands(
+        attention_metadata, None if store is None else passes.stripped(store))
 
     # What a sub-block reads that a derivative moves (a cross-attention's context, a provider's keys and
     # values).
@@ -229,14 +230,14 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         for place, leaf in zip(moving, read, strict=True):
             given[place] = leaf
         reads, kv_in = _written(ws, writes_i, write_weights, reads, store_of(given), periodic=is_periodic)
-        kv_in = _passed_in(kv_in, passes.given(passed_i, is_periodic))
+        kv_in = _passed_in(kv_in, passes.given(passed_i, periodic=is_periodic))
         # Applied over its own row in the run's own scope (`applied_in_scope`), at its layers (`scanned_run`),
         # as `decoder_stack._updated_in_backward` applies a run's layer.
         with scanned_remat(), scanned_run(path, first), _cache.ambient_as(held):
             (out, writes, published), sown_i = apply(
                 {"params": weights_i, **others_i}, rng_i, opened, train=True, decode=False, kv_store=kv_in,
                 per_layer_input=None, attention_metadata=metadata_of(given), prior_bank=reads)
-        return out, (sown_i, writes, passes.iterated(published, is_periodic))
+        return out, (sown_i, writes, passes.iterated(published, periodic=is_periodic))
 
     def spanning(apply, rngs):
         row = functools.partial(sub_block, apply)
@@ -320,7 +321,7 @@ def _sow_stacked(run: nn.Module, sown: dict) -> None:
 def _call_with_store(module, x, *, writes: bool, publishes: tuple[str, ...], kv_store, **call):
     """Run a sub-block (a `DecoderBlock`, a period's stage) inside `applied_in_scope` and return its stream,
     its write control's writes (a layer's captured attention write where `writes`, a stage's its own) and
-    what it published of `publishes` (the passes' publications, `decoder_stack.LayerRows`), functionally,
+    what it published of `publishes` (the passes' publications, `pass_published.PassPublished`), functionally,
     as `lift_direct_transform` unflattens `kv_store` into a fresh dict."""
     out = module(x, kv_store=kv_store, **call)
     stream, written = (out.stream, out.writes) if isinstance(out, WriteCarry) else (out, None)
@@ -691,7 +692,7 @@ def _merge_sown(parts: tuple[dict, ...]) -> dict:
 
 def _chunk_program(apply, path: tuple[str, ...], first: int, reading: SpanReads | None,
                    moving: tuple[int, ...], given_of, start: int, running: tuple[tuple[int, int], ...],
-                   window: WriteSpec | None, passes: _RunPasses):
+                   window: WriteSpec | None, passes: "RunPasses"):
     """A chunk of a period's sub-block, its layers from `start` (`_chunked_step`), as its forward stages it
     (`_in_forward`): reading the span's reads from `start`, its window of the write control and its layers'
     rows of the passes' publications."""
@@ -706,19 +707,19 @@ def _chunk_program(apply, path: tuple[str, ...], first: int, reading: SpanReads 
         for place, leaf in zip(moving, read, strict=True):
             given[place] = leaf
         metadata_c, store = given_of(given)
-        kv_in = _passed_in(None if store is None else dict(store), passes.given(passed_c, True))
+        kv_in = _passed_in(None if store is None else dict(store), passes.given(passed_c, periodic=True))
         with scanned_remat(), scanned_run(path, first), _cache.ambient_as(held):
             (out, writes, published), sown_c = apply(
                 {"params": weights_c, **others_c}, rng_i, x_in, train=True, decode=False, kv_store=kv_in,
                 per_layer_input=None, attention_metadata=metadata_c, prior_bank=reads, running=running)
-        return out, (sown_c, writes, passes.iterated(published, True))
+        return out, (sown_c, writes, passes.iterated(published, periodic=True))
 
     return _in_forward(chunk_fn)
 
 
 def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], first: int,
                   reading: SpanReads | None, moving: tuple[int, ...], arrays: list,
-                  given_of, operands: tuple, *, passes: _RunPasses, ws: WriteSpec | None = None
+                  given_of, operands: tuple, *, passes: "RunPasses", ws: WriteSpec | None = None
                   ) -> tuple[tuple, list, Callable, Callable]:
     """Chunked sub-block forward and serialized pullback helpers for the shared `spanned_run` scan/reverse:
     `given_of` rebuilds the call's metadata and the publications its layers read (`spanned_run`'s)."""
