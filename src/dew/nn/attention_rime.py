@@ -200,6 +200,63 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     return out, lse
 
 
+def spans_apart(spans: KeySpans, low: int, high: int) -> KeySpans:
+    """`spans` over the keys `[low, high)` alone, as a call over those keys reads them: each query's runs
+    within them, counted from `low`, stated as runs (its static form's bounds are the joined keys'), and
+    the keys' ids theirs."""
+    width = high - low
+    start, end = (jnp.clip(bound - low, 0, width) for bound in (spans.start, spans.end))
+    return dataclasses.replace(spans, start=jnp.minimum(start, end), end=end, keys=width, form="spans",
+                               reads=None, reached=(-1, -1),
+                               key_ids=None if spans.key_ids is None else spans.key_ids[..., low:high])
+
+
+def bias_apart(bias: composites.Bias | None, low: int, high: int) -> composites.Bias | None:
+    """`bias` over the keys `[low, high)` alone: each term a key indexes (`Bias.keyed`) cut to them, one
+    every key shares (an extent of one) as it is, a band's origins counted from `low`."""
+    if bias is None:
+        return None
+    terms = tuple(term[..., low:high] if keyed and term.shape[-1] > 1 else term
+                  for term, keyed in zip(bias.terms, bias.keyed, strict=True))
+    return bias._replace(terms=terms, origins=None if bias.origins is None else bias.origins - low)
+
+
+def attend_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, gate, *, bias, softcap,
+                 fill: float | None, value_dim: int | None, precision: str, fused: dict) -> jax.Array:
+    """A call whose keys lie in two sources, the first `first` of them (`scaled_dot_product_attention`'s
+    `key_sources`), on Rime's launches without joining them: each source's launch, its output unrounded
+    and its log-sum-exp, the first's with the sinks, merged as the convex mean of finished states
+    (`means.merged_state`: each weighed by its mass, a source a row reads nothing of none), which
+    differentiates as the joined softmax; f32 `[B, Q, H, Dv]`, which the caller rounds once. The output
+    `gate`, a factor of each output entry, is each launch's own, so it gates their mean as it would the
+    joined output. Each
+    key's dropout drawn at its place among both, its `bias` each source's own (`bias_apart`), a hidden key's
+    `fill` its logit in either, as the joined call's; the queries' prologue each launch's, the keys' rotation
+    at each source's own angles (`fused`, `rope.rime_prologues`')."""
+    from dew.nn import means
+
+    total = key.shape[1]
+    outputs, anchors = [], []
+    for low, high, held in ((0, first, sinks), (first, total, None)):
+        drops = None
+        if dropping is not None:
+            places = jnp.arange(total, dtype=jnp.int32) if dropping.keys is None else dropping.keys
+            drops = dropping._replace(keys=places[low:high])
+        angles = fused.get("key_angles")
+        prologued = {**fused, **({} if angles is None else {"key_angles": tuple(
+            table[:, low:high] for table in angles)})}
+        out, lse = attend(query, key[:, low:high], None if value is None else value[:, low:high],
+                          dataclasses.replace(spans_apart(spans, low, high), excluded=True), fill=fill,
+                          bias=bias_apart(bias, low, high), dropout=drops, sinks=held, softcap=softcap,
+                          value_dim=value_dim, gate=gate, precision=precision, **prologued)
+        outputs.append(out.astype(jnp.float32))
+        anchors.append(jnp.moveaxis(lse, 1, 2))
+    anchors = jnp.stack(anchors, axis=-1)
+    totals = jnp.where(jnp.isneginf(anchors), 0.0, 1.0)
+    merged, _, _ = means.merged_state(jnp.stack(outputs, axis=-2), totals, anchors, means.Units(), axis=-1)
+    return merged
+
+
 def _bias(statics: Statics, terms, parts: Parts) -> composites.Bias | None:
     """The call's bias in Rime's form, its terms in f32, None without one."""
     return None if statics.form is None else composites.Bias(statics.form, tuple(

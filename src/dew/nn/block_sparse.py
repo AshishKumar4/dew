@@ -678,6 +678,7 @@ class BlockSparseAttentionMixer(AttentionMixer):
     packed_cache = False
     reads_forks = False
     drops_attention = False
+    reads_pass_kv = False
 
     def mixed_refusal(self, ctx: MixerContext) -> str | None:
         return ("block-selected attention reads each query's blocks as key runs, which a mixed serving step "
