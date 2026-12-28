@@ -54,14 +54,15 @@ def _layer(window: int, **fields) -> CausalSelfAttention:
 
 
 def _passes(layer: CausalSelfAttention, *, pairwise: bool, attention: str | None = None,
-            train: bool = False):
+            train: bool = False, position_bias: jax.Array | None = None):
     """The output of a later pass over `later` after the first pass ran over `first`, its documents its
     rows' packing's, or stated as a caller's pairwise mask (`pairwise`), on the `attention` named where
-    given; a training call's dropout drawn from one key."""
+    given, its logits taking the caller's `position_bias` over its tokens where given; a training call's
+    dropout drawn from one key."""
     tokens = coordinates(segments=jnp.asarray(SEGMENTS), positions=jnp.asarray(_places(SEGMENTS)))
     metadata = (AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(_places(SEGMENTS))),
-                                  pairwise_mask=jnp.asarray(_visible(None)))
-                if pairwise else AttentionMetadata(coordinates=tokens))
+                                  pairwise_mask=jnp.asarray(_visible(None)), position_bias=position_bias)
+                if pairwise else AttentionMetadata(coordinates=tokens, position_bias=position_bias))
 
     def run(variables, first, later):
         store, drawn = {}, {"train": train, "rngs": {"dropout": jax.random.key(7)}}
@@ -73,11 +74,12 @@ def _passes(layer: CausalSelfAttention, *, pairwise: bool, attention: str | None
     return run
 
 
-def _joined(layer: CausalSelfAttention, shift: int = 0):
+def _joined(layer: CausalSelfAttention, shift: int = 0, position_bias: jax.Array | None = None):
     """The dense two-source oracle: one call over both passes' tokens laid one after the other, each half at
     its own tokens' places (the second's rotated `shift` places on), whose second half's queries read the
     first half's keys of their causal prefix and the second half's of the last `pass_kv_window + 1` tokens
-    within their document (a pairwise mask); its second half's output."""
+    within their document (a pairwise mask), each half's keys taking the caller's `position_bias` over its
+    tokens where given; its second half's output."""
     plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None))
     causal, near = _visible(None), _visible(layer.ctx.pass_kv_window)
     mask = np.concatenate([np.concatenate([causal, np.zeros_like(causal)], axis=-1),
@@ -85,7 +87,9 @@ def _joined(layer: CausalSelfAttention, shift: int = 0):
     places = _places(SEGMENTS)
     laid = coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1)))
     metadata = AttentionMetadata(coordinates=laid, pairwise_mask=jnp.asarray(mask),
-                                 rotary_positions=jnp.asarray(np.concatenate([places, places + shift], 1)))
+                                 rotary_positions=jnp.asarray(np.concatenate([places, places + shift], 1)),
+                                 position_bias=None if position_bias is None else jnp.tile(position_bias,
+                                                                                           (1, 1, 2, 2)))
 
     def run(variables, first, later):
         both = jnp.concatenate([first, later], axis=1)
@@ -110,6 +114,29 @@ def test_a_later_pass_attends_one_softmax_over_its_first_passs_prefix_and_its_ow
     assert_as_exact(jax.jit(with_gradients(_passes(layer, pairwise=pairwise))),
                     jax.jit(with_gradients(_joined(layer))), _drawn(variables),
                     f"a later pass over its first pass's keys, {window} back", seeds=FEWEST_SEEDS)
+
+
+@pytest.mark.parametrize(("pairwise", "attention"), [(False, None), (False, "rime"), (True, None)],
+                         ids=["packed documents", "packed documents on Rime", "a caller's mask"])
+@pytest.mark.parametrize("term", ["position bias", "relative bias"])
+def test_a_later_pass_takes_its_bias_over_both_sources_as_the_joined_call_does(term, pairwise, attention):
+    """A later pass's logits take the caller's position bias over its tokens
+    (`AttentionMetadata.position_bias`) or the layer's relative bias (`RelativeBias`, by each key's place)
+    over both sources, the first pass's keys at their own tokens (`pass_keys.both`), where the two sources'
+    24 keys are not the call's 12 tokens, on Rime's launches each source's own: it computes, as exactly,
+    and differentiates as the dense oracle over both passes' tokens."""
+    from dew.nn.attention_terms import RelativeBias
+
+    layer, bias = _layer(2), None
+    if term == "relative bias":
+        layer = layer.clone(relative_bias=RelativeBias(rank=3, extent=5))
+    else:
+        bias = jax.random.normal(jax.random.key(1), (1, 4, LENGTH, LENGTH), jnp.float32)
+    variables = layer.init(jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
+    assert_as_exact(jax.jit(with_gradients(_passes(layer, pairwise=pairwise, attention=attention,
+                                                   position_bias=bias))),
+                    jax.jit(with_gradients(_joined(layer, position_bias=bias))), _drawn(variables),
+                    f"a later pass's {term} over both sources", seeds=FEWEST_SEEDS)
 
 
 def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_source():
