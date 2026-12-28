@@ -583,7 +583,7 @@ def _routed_on_an_h100(rows: int, matrix: formats.NvFp4, sizes, mesh: AbstractMe
     return {route.kernel for route in routes if route.choice == "nvfp4"}
 
 
-@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (8192, "xla")])
+@pytest.mark.parametrize("each, kernel", [(64, "packed"), (128, "packed"), (4096, "xla")])
 def test_an_nvfp4_banks_route_reads_the_rows_each_of_its_experts_multiplies(each, kernel):
     """Hopper decode reads the bank in place. Prefill can instead amortize one BF16 decode."""
     experts = 4
