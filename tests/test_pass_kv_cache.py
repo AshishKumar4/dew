@@ -367,6 +367,9 @@ def test_a_later_passs_relative_bias_scores_a_packed_caches_keys_at_their_slots(
     mixer = AttentionMixer(relative_bias=RelativeBias(rank=2, extent=6), alibi=True)
     looped = tiny(dtype="float32", mixer=mixer, loop=Loop(3, step_norm=False, pass_kv_window=2))
     documents = jnp.asarray([[1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4]] * ROWS)
+    # Each call states its tokens' documents and their places in them, a cached call's places not its slots.
+    places = jnp.asarray([[0, 1, 0, 1, 2, 0, 1, 2, 3, 0, 1, 2]] * ROWS)
+    given = {"segment_ids": documents, "positions": places}
     drawn = model_draw(looped, (ROWS, LENGTH), VOCAB)
 
     def draw(seed):
@@ -378,7 +381,7 @@ def test_a_later_passs_relative_bias_scores_a_packed_caches_keys_at_their_slots(
             if jax.tree_util.keystr(path).endswith("['relative_bank']") else leaf, variables["params"])
         return {**variables, "params": params}, ids
 
-    split, given = CALLS["a token at a time"], {"segment_ids": documents}
+    split = CALLS["a token at a time"]
     wide = looped.clone(dtype=jnp.float64)
     assert_as_exact(_calls(looped, split, sliced=given), dew_path(_uncached(looped, split, prefixed=given)),
                     draw, "a later pass's relative bias over packed documents", seeds=FEWEST_SEEDS,
