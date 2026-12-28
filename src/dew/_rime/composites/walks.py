@@ -280,31 +280,42 @@ def selective_scan_bwd(x: jax.Array, dt: jax.Array, rates: jax.Array, b: jax.Arr
 def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.Array,
                  state: jax.Array, starts: jax.Array | None, *, span_tokens: int):
     """FLA's recurrent RWKV4 in the state's precision. The carry before each turn is the backward's
-    checkpoint. A reset discards all three components. A tie for the new frame belongs to the key."""
+    checkpoint: its numerator and denominator, its frame's key and the tokens the frame has aged since that
+    key, a count's bits in the state's width (Rime's `wkv4::ENTERING`), so a replay ages each frame from its
+    key as the walk did. A reset discards all three components. A tie for the new frame belongs to the
+    key."""
     batch, length, _ = key.shape
     fresh = jnp.zeros((batch, length), bool) if starts is None else starts != 0
     tokens = tuple(jnp.swapaxes(part, 0, 1) for part in (key, value, fresh))
     state = varying_like(state, *tokens, decay, bonus)
+    count = jnp.dtype(f"uint{jnp.dtype(state.dtype).itemsize * 8}")
 
     def step(carry, token):
         k, v, first = token
         k, v = k.astype(state.dtype), v.astype(state.dtype)
-        alpha, beta, top = carry
+        alpha, beta, top, origin, age = carry
         alpha, beta = (jnp.where(first[:, None], 0.0, x) for x in (alpha, beta))
-        top = jnp.where(first[:, None], -jnp.inf, top)
+        top, origin = (jnp.where(first[:, None], -jnp.inf, x) for x in (top, origin))
         own = bonus + k
         tau = jnp.maximum(own, top)
         past, present = jnp.exp(top - tau), jnp.exp(own - tau)
         out = (past * alpha + present * v) / (past * beta + present)
         aged = decay + top
-        frame = jnp.where(k >= aged, k, aged)
+        won = k >= aged
+        frame = jnp.where(won, k, aged)
         kept, added = jnp.exp(aged - frame), jnp.exp(k - frame)
-        after = (kept * alpha + added * v, kept * beta + added, frame)
+        after = (kept * alpha + added * v, kept * beta + added, frame, jnp.where(won, k, origin),
+                 jnp.where(won, 0, age + 1).astype(count))
         return after, (out, carry)
 
-    final, (out, before) = jax.lax.scan(step, (state[:, 0], state[:, 1], state[:, 2]), tokens)
-    checkpoints = jnp.stack([part[::span_tokens].swapaxes(0, 1) for part in before], axis=2)
-    return out.swapaxes(0, 1).astype(jnp.result_type(key, value)), jnp.stack(final, axis=1), checkpoints
+    entering = (state[:, 0], state[:, 1], state[:, 2], state[:, 2],
+                varying_like(jnp.zeros(state[:, 2].shape, count), state))
+    final, (out, before) = jax.lax.scan(step, entering, tokens)
+    alpha, beta, _, origin, age = before
+    held = (alpha, beta, origin, jax.lax.bitcast_convert_type(age, state.dtype))
+    checkpoints = jnp.stack([part[::span_tokens].swapaxes(0, 1) for part in held], axis=2)
+    return (out.swapaxes(0, 1).astype(jnp.result_type(key, value)), jnp.stack(final[:3], axis=1),
+            checkpoints)
 
 
 def _wkv4_decomp(*operands: jax.Array, span_tokens: int):
@@ -319,10 +330,11 @@ def _wkv4_bwd_decomp(*operands: jax.Array, span_tokens: int):
     def walked(k, v, w, u, state):
         return _wkv4_decomp(k, v, w, u, state, *starts, span_tokens=span_tokens)[:2]
 
-    # Each row returns its own decay and bonus cotangents. Their sum spans the row mesh as well.
+    # Each row returns its own decay and bonus cotangents. Their sum spans the row mesh as well. The first
+    # turn's checkpoint is the entering state, its frame its key at no age (`wkv4_meaning`).
     rows = (key.shape[0], key.shape[-1])
     _, pull = jax.vjp(walked, key, value, jnp.broadcast_to(decay, rows), jnp.broadcast_to(bonus, rows),
-                      entering[:, 0])
+                      entering[:, 0, :3])
     return pull((dy, dfinal))
 
 
