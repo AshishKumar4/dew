@@ -58,6 +58,7 @@ from dew.batch import (
     Batch,
     Variables,
     at_path,
+    leaves_by_path,
     merge,
     placed_at,
     thaw,
@@ -197,11 +198,32 @@ class _ShapedLeaf(Protocol):
     dtype: jnp.dtype
 
 
-def _leaf_spec(leaf: _ShapedLeaf | nn.Partitioned) -> tuple[tuple[int, ...], jnp.dtype]:
+def _leaf_spec(leaf: jax.Array | _ShapedLeaf | nn.Partitioned) -> tuple[tuple[int, ...], jnp.dtype]:
     """`(shape, dtype)` of a parameter leaf (array, `ShapeDtypeStruct`, `HostSource`, or `Partitioned` box)
     without reading or materializing host-backed storage."""
     target = leaf.value if isinstance(leaf, nn.Partitioned) else leaf
     return tuple(int(dim) for dim in target.shape), jnp.dtype(target.dtype)
+
+
+def _matching_frozen(student: Variables | None, teacher: Variables | None) -> tuple[tuple[str, ...], ...]:
+    """Every leaf `student` holds frozen (`FROZEN`) and trains none of that `teacher` holds at the same path
+    in its `params`, of the same shape and dtype (`_leaf_spec`, no host leaf read): what a distillation
+    shares where it shares what matches (`shared_frozen="matching"`). None where either holds no tree."""
+    frozen = student.get(FROZEN) if isinstance(student, Mapping) else None
+    params = teacher.get("params") if isinstance(teacher, Mapping) else None
+    if not isinstance(frozen, Mapping) or not isinstance(params, Mapping):
+        return ()
+    trained = student.get("params") if isinstance(student, Mapping) else None
+    matched = []
+    for path, leaf in leaves_by_path(frozen).items():
+        held = at_path(params, path)
+        if held is None or isinstance(held, Mapping):
+            continue
+        if isinstance(trained, Mapping) and at_path(trained, path) is not None:
+            continue
+        if _leaf_spec(leaf) == _leaf_spec(held):
+            matched.append(tuple(str(part) for part in path))
+    return tuple(sorted(matched))
 
 
 def _shared_leaf(variables: Variables, path: Sequence[str]):
@@ -481,7 +503,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         ce_gate: categorical.TokenGate = "none",
         additive: bool = False,
         student_validation: bool = False,
-        shared_frozen: Sequence[Sequence[str]] = (),
+        shared_frozen: Sequence[Sequence[str]] | Literal["matching"] = (),
     ):
         """Build a distillation of `teacher` into `student` over one batch.
 
@@ -525,7 +547,11 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         its run's bank whole or its row read in place. A path that is not a frozen
         leaf of the student's, that is also
         trainable, or whose teacher leaf has another shape or dtype raises
-        `ValueError`.
+        `ValueError`. `"matching"` names every such leaf the two hold alike: each leaf the student holds
+        frozen that the teacher holds at the same path, of the same shape and dtype, and the student trains
+        none of (`_matching_frozen`), read off their held trees, so a frozen base under a student's adapters
+        is shared whole without its leaves listed; one the student alone holds (a head of its own), or the
+        teacher holds of another shape or dtype, is the student's own and the teacher's own.
         """
         if divergence not in ("full", "selected"):
             raise ValueError(f"divergence is full or selected, not {divergence!r}")
@@ -562,6 +588,8 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         self.ce_gate: categorical.TokenGate = ce_gate
         self.additive = additive
         self.student_validation = student_validation
+        if shared_frozen == "matching":
+            shared_frozen = _matching_frozen(student.held_variables(), teacher.held_variables())
         normalized_shared = tuple(sorted({tuple(str(part) for part in path) for path in shared_frozen}))
         if any(not path for path in normalized_shared):
             raise ValueError(
