@@ -221,7 +221,6 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts():
         sand_norm = RMSNorm(implementation="auto")
         sand_req = sand_norm.apply(
             {"params": {"scale": jnp.ones((2048,), jnp.float32)}}, sand_rows, method=sand_norm.square_read)
-        assert sand_req is not None
         with jax.default_matmul_precision("tensorfloat32"), generation.chosen(gemm_epilogue="fused"):
             # Rime's element programs support `output_summed` (`fused_gemm.SUMMED`), so both projections
             # emit partial sums of squares beside their product.

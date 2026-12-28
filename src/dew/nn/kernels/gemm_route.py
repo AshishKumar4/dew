@@ -439,7 +439,7 @@ def _stored_call(rows, matrix, epilogue, *, precision, interpret_on_cpu, prologu
 
 def stored_launch(rows, matrix, epilogue, after, outputs, **call) -> selection.Refusal | None:
     """The refusal the products' selection gives a dense projection storing its consumer `after` in its
-    launch (`fused_gemm.StoredConsumer.launch`): the stage's own requirement, raised there where the epilogue
+    launch (`fused_gemm.StoredLaunch.launch`): the stage's own requirement, raised there where the epilogue
     is named (`grouped_matmul._chosen`), else any launch but Rime's GEMM; None where Rime's GEMM takes it."""
     rows, bank, sides, axes, options = _stored_call(rows, matrix, epilogue, **call)
     with _cache.trial():
@@ -457,7 +457,7 @@ def stored_launch(rows, matrix, epilogue, after, outputs, **call) -> selection.R
 
 def plain_on_rime(rows, matrix, epilogue, **call) -> bool:
     """Whether the plain projection, its own epilogue alone, runs Rime's GEMM as the one storing its consumer
-    does (`fused_gemm.StoredConsumer.plain_on_rime`): the unhooked projection may be a measured XLA cell with
+    does (`fused_gemm.StoredLaunch.plain_on_rime`): the unhooked projection may be a measured XLA cell with
     no comparable tile."""
     rows, bank, sides, axes, options = _stored_call(rows, matrix, epilogue, **call)
     with _cache.trial():

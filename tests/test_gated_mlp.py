@@ -1,6 +1,7 @@
 """The fused gated MLP (`dew.nn.gated_mlp`): its products, and its selector's call site in `GatedMLP`."""
 
 
+import contextlib
 import dataclasses
 
 import jax
@@ -175,6 +176,103 @@ def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
             return
         result = jax.eval_shape(project, rows, matrix, residual)
     assert isinstance(result, Squared) == expected
+
+
+def _output_norms_skipped(next_fun, args, kwargs, context):
+    """A Flax interceptor (`nn.intercept_methods`) returning each output norm's rows as it takes them, so the
+    norms create and read no scale."""
+    from dew.nn.norms import NormSite
+
+    if context.method_name == "__call__" and context.module.name in (NormSite.ATTENTION_OUTPUT,
+                                                                       NormSite.MLP_OUTPUT):
+        return args[0]
+    return next_fun(*args, **kwargs)
+
+
+@pytest.mark.parametrize(("gpu", "named", "around", "dtype", "expected"), [
+    ("sm103", {"gemm_epilogue": "fused"}, None, jnp.bfloat16, "stored"),
+    ("sm90", {"gemm_epilogue": "fused"}, None, jnp.bfloat16, ["rime_plan"]),
+    ("sm103", {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, None, jnp.bfloat16, ["stage"]),
+    ("sm103", {"gemm_epilogue": "fused"}, "captured", jnp.bfloat16, ["observed"]),
+    ("sm103", {"gemm_epilogue": "fused"}, "intercepted", jnp.bfloat16, ["observed"]),
+    ("sm103", {"gemm_epilogue": "fused"}, None, jnp.float32, ["narrow"]),
+    ("sm103", {"gemm_epilogue": "fused"}, "fp8 mlp", jnp.bfloat16, ["recipe"]),
+    ("sm103", {}, "captured", jnp.bfloat16, "apart"),
+    ("sm103", {}, "intercepted", jnp.bfloat16, "apart"),
+    ("sm103", {}, "fp8 mlp", jnp.bfloat16, "chained"),
+])
+def test_a_sandwich_decoders_named_fused_epilogue_stores_its_squares_or_is_refused(
+        gpu, named, around, dtype, expected):
+    """A bf16 sandwich decoder block's training step under a block's kernels (`dew.kernels.Kernels`) naming
+    the stored epilogue fused: Blackwell's launches store both output projections' squares; an H100's, whose
+    Rime GEMM sums no epilogue output, an explicit portable product, a capture of the block's intermediates or
+    an interceptor of its output norms, which must read the projections' original rows, a float32 block,
+    whose projections no one GEMM stands in for, and a blockwise FP8 recipe of the MLP's, whose chain stores
+    no consumer, refuse it, every refusal of the call readable (`KernelRefused.refusals`), never running the
+    norms apart silently. Unnamed, a captured or intercepted block keeps its original rows, its norms apart,
+    an intercepted norm's scale never created nor read; an FP8 MLP keeps its recipe's one chain."""
+    from flax import linen as nn
+
+    from dew import kernels
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.derivative_kinds import Surrogate
+    from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.norms import NormSite
+    from dew.nn.numerics import LowPrecision, Numerics
+    from dew.nn.programs import equations
+
+    depth, tokens = 2048, 4096
+    model = CausalTransformer(vocab_size=1024, num_layers=1, emb_features=depth, mlp_features=4096,
+                              num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
+                              dtype=dtype, sandwich_norms=True)
+    block, = model.counted_blocks()
+    x = jax.ShapeDtypeStruct((1, tokens, depth), dtype)
+
+    def around_block():
+        if around == "intercepted":
+            return nn.intercept_methods(_output_norms_skipped)
+        if around == "fp8 mlp":
+            return generation.run_precision(Numerics(low_precision=LowPrecision(recipe="blockwise_fp8",
+                                                                                roles=("mlp",))))
+        return contextlib.nullcontext()
+
+    with around_block():
+        params = jax.eval_shape(block.init, jax.random.key(0), x)
+    assert (NormSite.ATTENTION_OUTPUT in params["params"]) == (around != "intercepted")
+
+    def applied(p, rows):
+        if around == "captured":
+            return block.apply(p, rows, train=True, capture_intermediates=True, mutable=["intermediates"])[0]
+        with around_block():
+            return block.apply(p, rows, train=True)
+
+    def train(params, x, dy):
+        y, pull = jax.vjp(applied, params, x)
+        return y, pull(dy)
+
+    with kernels.use(kernels.Kernels(**named)), jax.default_matmul_precision("tensorfloat32"):
+        if isinstance(expected, list):
+            with generation.assumed(gpu), pytest.raises(KernelRefused) as refused:
+                jax.eval_shape(train, params, x, x)
+            assert [refusal.code for refusal in refused.value.refusals] == expected, refused.value.refusals
+            return
+        if expected == "chained":
+            with generation.assumed(gpu):
+                graph = jax.make_jaxpr(applied)(params, x)
+            assert len([eq for eq in equations(graph) if isinstance(eq.params.get("kind"), Surrogate)]) == 1
+            return
+        from kernel_compile import lowered_for
+
+        lowered = lowered_for(train, (params, x, x), gpu)
+    # Both output projections, the attention's of its heads' rows and the MLP's of its hidden rows, store
+    # their squares' block sums beside their rows; or, apart, neither.
+    summed = ((depth // fused_gemm.SUMMED.divisor, tokens), "f32")
+    storing = {call.signature[0][0] for call, _ in kernel_launches(lowered) if summed in call.signature[1]}
+    if expected == "apart":
+        assert not storing, storing
+        return
+    assert {((tokens, 16 * 128), "bf16"), ((tokens, 4096), "bf16")} <= storing, storing
 
 
 def test_the_gated_mlp_retains_the_named_down_input():
