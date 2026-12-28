@@ -519,13 +519,37 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
     assert_as_exact(scored, written, draw, label, seeds=SEEDS[label])
 
 
+def test_a_slice_of_the_indexers_keys_before_the_first_scores_zero_there():
+    """A slice of the indexer's keys starting before the first (`offset=-1`, two windows) scores its column
+    before the first zero and its next the first key's own, in XLA's program as in Rime's launch, whose
+    positions are never negative (`window_slice`'s bounds, both ends): dense keys and a paged cache's."""
+    from dew._rime.composites import indexer_scores
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.sparse_selection import index_agreements, taken_keys
+
+    streams = jax.random.split(jax.random.key(19335), 2)
+    query = jax.random.normal(streams[0], (2, 3, 2, 16), jnp.bfloat16)
+    keys = jax.random.normal(streams[1], (2, 8, 16), jnp.bfloat16)
+    pool = keys.reshape(4, 4, 16)
+    paged = PagedEntries(pool, jnp.asarray([[0, 1], [2, 3]], jnp.int32), 1, 4)
+    whole = jnp.sum(jnp.maximum(index_agreements(query, keys), 0), axis=-2)
+    for held in (keys, paged):
+        sliced = indexer_scores(query, held, 1.0, offset=jnp.int32(-1), window_count=2)
+        assert np.all(np.asarray(sliced[..., 0]) == 0), held
+        np.testing.assert_array_equal(np.asarray(sliced[..., 1]), np.asarray(whole[..., 0]))
+        assert np.all(np.asarray(taken_keys(held, offset=-1, window_count=2)[:, 0]) == 0)
+
+
 def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width: int = 128,
-                             windows: int = 1024, paged: bool = False) -> list[str]:
-    """The Rime launches a call of two rows of `queries` queries, `heads` heads of `width` each, over
-    `windows` windows lowers to for the CUDA generation `target`, its program then compiled: the windows
-    whole, or `paged`, a cache's of 16 a page, read through each row's table to its live ones."""
+                             windows: int = 1024, paged: bool = False) -> tuple[list[str], list]:
+    """A call of two rows of `queries` queries, `heads` heads of `width` each, over `windows` windows, lowered
+    for the CUDA generation `target` and compiled: the Rime launches it lowers to, and the binaries of the
+    indexer's (`assembled.binaries`: each one's registers and stack frame a thread and the shared bytes its
+    launch stages); the windows whole, or `paged`, a cache's of 16 a page, read through each row's table to
+    its live ones."""
     from kernel_compile import lowered_for
 
+    from dew.nn.kernels import assembled, compiling
     from dew.nn.kernels.lowered import reached_operations, rime_launch
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.sparse_selection import summed_agreements
@@ -539,24 +563,50 @@ def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width
             jax.ShapeDtypeStruct((2,), jnp.int32)) if paged else (
         jax.ShapeDtypeStruct((2, windows, width), jnp.bfloat16),)
     lowered = lowered_for(scored, (query, *keys), target)
-    launches = reached_operations(lowered, rime_launch)
-    lowered.compile()
-    return launches
+    compiled = compiling.xla_compiled(lowered, None)
+    found = [binary for binary in assembled.binaries(compiled) if binary.kind == "rime"]
+    return reached_operations(lowered, rime_launch), found
+
+
+@COMPILES_ON_CPU
+def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
+    """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334: a
+    launch took 64 query rows a head, 63 of them masked), compiled for an A100 and a B200: its one Rime launch
+    stages the shared bytes the launch of 16 queries does (an mma.sync tile's rows), fewer than the launch of
+    64 queries, and as many over a paged cache's windows, read through each row's table to its live ones."""
+    def staged(target, queries, **shape) -> int:
+        launches, (binary,) = _indexer_scores_compiled(target, queries, **shape)
+        assert launches == ["rime.indexer_scores"], launches
+        return binary.shared
+
+    for target in ("sm80", "sm100"):
+        one, tile, whole = (staged(target, queries) for queries in (1, 16, 64))
+        assert one == tile < whole, (target, one, tile, whole)
+        assert staged(target, 1, paged=True) == one, target
 
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm100", "sm103"])
-def test_an_indexers_scores_compile_on_rimes_launch_at_any_count_of_heads_and_queries(target):
-    """An indexer's scores compile to one Rime launch (`rime.indexer_scores`) on an A100, an H100, a B200 and
-    a B300 whatever the queries and heads its model gives it: a decode step's one query (row 17334), 16 heads
-    of 16 over 32 windows (row 19869), over a paged cache's live windows too, and a long context's 32768
-    queries over 8192 windows at 4 heads of 64 and at 8, 16 and 64 of 128 (a V3.2 indexer's)."""
-    shapes = [(1, {}), (1, {"paged": True}), (64, {"heads": 16, "width": 16, "windows": 32}),
+def test_an_indexers_scores_compile_within_one_memory_at_any_count_of_heads(target):
+    """An indexer's scores compile to one Rime launch (`rime.indexer_scores`) on an A100, an H100, a B200
+    and a B300 whatever the heads its model gives it: 16 of 16 over 32 windows (row 19869), over a paged
+    cache's live windows too, a long context's 32768 queries over 8192 windows at 4 heads of 64, and at 8, 16
+    and 64 of 128 (a V3.2 indexer's), where its launch stages as many shared bytes at 64 heads as at 8 and
+    holds no more registers a thread, spilling none (row 19893)."""
+    shapes = [(64, {"heads": 16, "width": 16, "windows": 32}),
               (64, {"heads": 16, "width": 16, "paged": True}),
-              (32768, {"heads": 4, "width": 64, "windows": 8192}),
-              *((32768, {"heads": heads, "windows": 8192}) for heads in (8, 16, 64))]
-    launched = {str(shape): _indexer_scores_compiled(target, queries, **shape) for queries, shape in shapes}
-    assert all(launches == ["rime.indexer_scores"] for launches in launched.values()), launched
+              (32768, {"heads": 4, "width": 64, "windows": 8192})]
+    for queries, shape in shapes:
+        launches, found = _indexer_scores_compiled(target, queries, **shape)
+        assert launches == ["rime.indexer_scores"] and len(found) == 1, (shape, launches, found)
+    held = {heads: _indexer_scores_compiled(target, 32768, heads=heads, windows=8192)
+            for heads in (8, 16, 64)}
+    assert all(launches == ["rime.indexer_scores"] and len(found) == 1
+               for launches, found in held.values()), held
+    binaries = {heads: found[0] for heads, (_, found) in held.items()}
+    assert len({binary.shared for binary in binaries.values()}) == 1, binaries
+    assert all(binary.registers <= binaries[8].registers and binary.frame == 0
+               for binary in binaries.values()), binaries
 
 
 def test_a_qsa_models_draw_of_its_variables_stages_no_launch():

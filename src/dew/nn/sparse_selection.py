@@ -114,9 +114,10 @@ def _launched(query, keys: jax.Array | PagedEntries, live, offset) -> tuple[tupl
     """`summed_agreements`' operands as its launches read them, and their specs on the active mesh's automatic
     axes (None off one): the queries' rows, and each row's table and live keys, a shard's (`rows_on_mesh`),
     the keys whole on each, a paged cache's pool its shards' own group's part where they are its groups
-    (`shards_are_groups`), else whole; the slice's offset where it starts past zero. A paged cache's keys
-    keep their tables as written (`_addressed` names the pages each launch's tables read)."""
-    shifted = () if isinstance(offset, int) and offset == 0 else (jnp.asarray(offset, jnp.int32),)
+    (`shards_are_groups`), else whole; the slice's offset, as given, where it starts anywhere but zero. A
+    paged cache's keys keep their tables as written (`_addressed` names the pages each launch's tables
+    read)."""
+    shifted = () if isinstance(offset, int) and offset == 0 else (offset,)
     operands = (query, keys, live, *shifted)
     if not automatic_axes():
         return operands, None
@@ -141,6 +142,8 @@ def _scores_case(query, keys: jax.Array | PagedEntries, operands: tuple, specs: 
     plan reads."""
     paged = isinstance(keys, PagedEntries)
     flat, tree = jax.tree.flatten(operands)
+    # A slice's offset given as a number is an int32 scalar to a plan, which reads no operand's value.
+    flat = [jax.ShapeDtypeStruct((), jnp.int32) if isinstance(each, int) else each for each in flat]
     shaped = (shard_shapes(flat, jax.tree.leaves(specs, is_leaf=lambda spec: isinstance(spec, P)))
               if specs is not None else [jax.ShapeDtypeStruct(each.shape, each.dtype) for each in flat])
     stated = jax.tree.unflatten(tree, shaped)
@@ -167,7 +170,7 @@ def taken_keys(keys: jax.Array | PagedEntries, *, live: jax.Array | None = None,
     first zeros, which score zero (`summed_agreements`' launch and XLA's program alike)."""
     if isinstance(keys, PagedEntries):
         return keys.slice_at(offset, keys.count if window_count is None else window_count, live=live)
-    if window_count is None and live is None:
+    if window_count is None and live is None and isinstance(offset, int) and offset == 0:
         return keys
     count = keys.shape[1] if window_count is None else window_count
     _, in_bounds, safe = window_slice(offset, count, keys.shape[1], keys.shape[0], live)
@@ -192,7 +195,8 @@ def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, li
     if select(INDEXER_SCORES, case).kernel != 'rime':
         return None
     scored = functools.partial(_scored, scale=scale, window_count=window_count)
-    held = (operands[0], _addressed(keys, specs), *operands[2:])
+    shifted = (jnp.asarray(each, jnp.int32) for each in operands[3:])
+    held = (operands[0], _addressed(keys, specs), live, *shifted)
     if specs is None:
         return scored(*held)
     return manual_map(scored, specs, P(*specs[0][:2], None))(*held)

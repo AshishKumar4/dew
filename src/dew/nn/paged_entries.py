@@ -168,10 +168,11 @@ def gather_pages(pool: jax.Array, table: jax.Array, groups: int) -> jax.Array:
 
 def window_slice(offset: jax.Array | int, count: int, total: int, rows: int,
                  live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Slice geometry `(entries, in_bounds, safe)` over `[offset, offset + count)` bounded by `total` and
-    optional per-row `live` `[rows]`: `entries` `[1, count]`, `in_bounds` and `safe` `[rows, count]`."""
+    """Slice geometry `(entries, in_bounds, safe)` over `[offset, offset + count)` bounded by `[0, total)` and
+    optional per-row `live` `[rows]`: `entries` `[1, count]`, `in_bounds` and `safe` `[rows, count]`. An entry
+    before the first (a slice starting at a negative offset) is in no bound, as one past the last."""
     entries = (jnp.asarray(offset, jnp.int32) + jnp.arange(count, dtype=jnp.int32))[None, :]
-    in_bounds = jnp.broadcast_to(entries < total, (rows, count))
+    in_bounds = jnp.broadcast_to((entries >= 0) & (entries < total), (rows, count))
     if live is not None:
         in_bounds = in_bounds & (entries < live[:, None])
     return entries, in_bounds, jnp.where(in_bounds, entries, 0)
