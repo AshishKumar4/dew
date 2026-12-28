@@ -476,7 +476,7 @@ def test_a_value_made_under_a_restored_context_keys_on_the_device_a_block_names(
     from dew import _cache
     from dew.nn.kernels import generation, refusals, report
 
-    # Captured on the host's CPU under an assumed sm90, which certifies on no device of its own wherever it runs.
+    # Captured on the host's CPU under an assumed sm90: it certifies on no device, wherever it runs.
     with generation.assumed("sm90"), jax.default_device(jax.devices("cpu")[0]):
         carried = _cache.carried()
     found = []
