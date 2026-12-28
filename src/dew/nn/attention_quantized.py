@@ -15,15 +15,21 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
 from dew.nn.precision import float32_einsum, products_quantized
 
-from .attention_masks import KeySpans, dense
+from .attention_masks import KeySpans, by_key_head, dense
 from .attention_rime import rime_spans
 
 
 @traced_fact
 def owner():
-    """Active Qwix `dot_general` rule at the calling module, or None."""
-    if not products_quantized():
-        return None
+    """Active Qwix `dot_general` rule at the calling module, or None: Qwix's rule read through a fact of its
+    own (`qwix_rule`), which no restored context sets (`dew._cache.Carried.restored`)."""
+    return qwix_rule() if products_quantized() else None
+
+
+@traced_fact
+def qwix_rule():
+    """Qwix's `dot_general` rule at the calling module (`qwix.pallas.get_current_rule`), None where none
+    matches."""
     from qwix import pallas as qwix_pallas
 
     return qwix_pallas.get_current_rule("dot_general")
@@ -135,7 +141,7 @@ def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     if (bias := scored.bias) is not None:
         logits = logits + bias.logits(bias.terms, jnp.arange(keys, dtype=jnp.int32))
     hidden = jnp.float32(-jnp.inf if scored.fill is None else scored.fill)
-    logits = jnp.where(dense(spans)[:, None], logits, hidden)
+    logits = jnp.where(by_key_head(dense, spans), logits, hidden)
     peak = jnp.max(logits, axis=-1, keepdims=True)
     weights = jnp.exp(logits - jnp.where(jnp.isfinite(peak), peak, 0.0))
     total = jnp.sum(weights, axis=-1, keepdims=True)

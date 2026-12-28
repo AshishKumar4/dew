@@ -471,9 +471,30 @@ def certifying_kind() -> str | None:
     none: what a certification's verdict reads of the device, one assembler a kind, so a trace reading it (a
     launch's derivation, `certified`) is held by it (`dew._facts.traced_fact`) and not by the device the block
     names (`certifying`, a context read as a fact, `dew._cache.read_as_fact`): a marked span traced certifying
-    on one compile-only GPU holds on another of its kind."""
+    on one compile-only GPU holds on another of its kind. The device a block names and the mesh a run
+    targets, which no restored context sets (`dew._cache.Carried.restored`), are read through facts of
+    their own (`named_certifying_kind`, `targeted_kinds`): a trace around a rule whose restored context
+    answers this fact as its own still keys on them."""
     device = _certifying_device()
     return None if device is None else device.device_kind
+
+
+@_facts.traced_fact
+def named_certifying_kind() -> str | None:
+    """The kind of the device a block names launches certified on (`certifying`), None where none does."""
+    named = _CERTIFYING.get()
+    return None if named is None else named.device_kind
+
+
+@_facts.traced_fact
+def targeted_kinds() -> tuple[str, ...] | None:
+    """The kind of this process's first device of the mesh a run targets (`targeting`), none where it holds
+    none of them; None where the run targets no mesh."""
+    targeted = _TARGETED.get()
+    if targeted is None:
+        return None
+    return tuple(device.device_kind for device in targeted.devices.flat
+                 if device.process_index == jax.process_index())[:1]
 
 
 def _certifying_device():
@@ -486,11 +507,11 @@ def _certifying_device():
     certify each launch a second time, apart from the start's compile certifying it on the mesh's."""
     from jax._src import mesh as mesh_lib
 
-    named = _CERTIFYING.get()
-    if named is not None:
-        return named
+    if named_certifying_kind() is not None:
+        return _CERTIFYING.get()
     placed = mesh_lib.get_concrete_mesh()
     if placed.empty:
+        targeted_kinds()
         placed = _TARGETED.get()
     if placed is None:
         # JAX's own default for a plain call: the device named, else this process's first of the platform

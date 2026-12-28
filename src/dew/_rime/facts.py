@@ -76,8 +76,6 @@ multiplied = _rime.facts_multiplied
 issued = _rime.facts_issued
 nvfp4_product = _rime.facts_nvfp4_product
 units = _rime.facts_units
-spanned = _rime.facts_spanned
-step_latency = _rime.facts_step_latency
 path = _rime.facts_path
 chained = _rime.facts_chained
 grouped = _rime.facts_grouped
@@ -88,7 +86,6 @@ wave = _rime.facts_wave
 sharing = _rime.facts_sharing
 streamed = _rime.facts_streamed
 launch_seconds = _rime.facts_launch_seconds
-fused_pieces = _rime.facts_fused_pieces
 fused_unpriced = _rime.facts_fused_unpriced
 walk_pieces = _rime.facts_walk_pieces
 walk_unpriced = _rime.facts_walk_unpriced
@@ -100,17 +97,21 @@ IEEE_DIVISION: Work = _rime.facts_ieee_division()
 
 @dataclasses.dataclass(frozen=True)
 class Fused:
-    """XLA's fusion schedule over a target's facts (`FusedSchedule`): the seconds it gives a work, the larger
-    of its pieces at the target's rates (`fused_pieces`) and its span's steps at the device's step latency;
-    no tie between two works of one time; the work no rate of the target prices (`fused_unpriced`)."""
+    """XLA's fusion schedule over a target's facts (Rime's `FusedSchedule`): the seconds it gives a work, the
+    larger of its pieces at the target's rates (`rime.facts_fused_pieces`) and its span's steps at the
+    device's step latency (`rime.facts_fused_spanned`); no tie between two works of one time; the work no rate
+    of the target prices (`fused_unpriced`). `calibrated` its target's fitted fused scale applied, as a
+    planner reads the price; else the analytic price alone, the one a calibration's rows are fitted against
+    (`tuning_run`), whatever scale the target ships."""
 
     facts: TargetLike
+    calibrated: bool = True
 
     def pieces(self, done: Work) -> tuple[float, ...]:
-        return fused_pieces(done, self.facts)
+        return _rime.facts_fused_pieces(done, self.facts, calibrated=self.calibrated)
 
     def spanned(self, done: Work) -> float:
-        return spanned(done, step_latency(self.facts, device=True))[0]
+        return _rime.facts_fused_spanned(done, self.facts, calibrated=self.calibrated)
 
     def __call__(self, done: Work) -> float:
         return max(*self.pieces(done), self.spanned(done))

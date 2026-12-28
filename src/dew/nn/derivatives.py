@@ -1007,7 +1007,7 @@ class _InContext:
     function: Callable
 
     def __call__(self, context: _Context, *args):
-        with context.carried():
+        with context.carried.restored():
             return self.function(*args)
 
 

@@ -144,7 +144,7 @@ for _ in range(3):
         restores.append(time.perf_counter() - started)
 if sys.argv[2:] != ["--peak-run"]:
     print(json.dumps({"save_ms": 1e3 * sorted(saves)[1], "restore_ms": 1e3 * sorted(restores)[1],
-                      "peak_device_bytes": None if None in peaks else max(peaks)}))
+                      **peaks.row()}))
 """
 
 
@@ -194,9 +194,10 @@ GIB = 2 ** 30
 
 def peak(record: dict) -> float | None:
     """A tool's record's measured peak device memory in GiB (`peak_device_bytes`, tools/peak_memory.py), or
-    None where it measured none: a tree whose tool predates it, or a device whose allocator keeps no
-    high-water, which the gate shows unmeasured, never as zero."""
-    measured = record.get("peak_device_bytes")
+    None where it measured none, which the gate shows unmeasured, never as zero: a device that does not say
+    its peak, or a tree whose tool states no parts beside it (`Peaks.row`) and so took the arrays' own
+    high-water for the whole, which a workspace a head adds is not in."""
+    measured = record.get("peak_device_bytes") if "peak_in_use_bytes" in record else None
     return None if measured is None else measured / GIB
 
 

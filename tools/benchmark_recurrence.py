@@ -504,11 +504,13 @@ def jax_arms(name: str, shape: Shape, warmup: int, repeats: int, only: str) -> l
 
 
 def _jax_peak() -> float | None:
-    """The process's peak device memory so far in MB (None where the backend keeps no statistics)."""
+    """The process's peak device memory so far in MB (None where the device states none)."""
     import jax
 
-    stats = jax.devices()[0].memory_stats()
-    return None if not stats or 'peak_bytes_in_use' not in stats else stats['peak_bytes_in_use'] / 2 ** 20
+    from dew._devices import device_peak
+
+    peak = device_peak(jax.devices()[0])
+    return None if peak is None else peak / 2 ** 20
 
 
 def _failure(error: BaseException) -> str:
@@ -773,26 +775,29 @@ def main(argv: list[str] | None = None) -> None:
     except Unselected as refused:
         parser.error(str(refused))
     failed = []
-    for name, arms in runs:
+    pairs = [(name, arm) for name, arms in runs for arm in arms]
+    if len(pairs) > 1:
+        # Each (shape, arm) in its own process however another ended, an arm named or not: a process's peak
+        # memory never falls (JAX's is a process's), so a pair after another would read the earlier one's
+        # high water as its own. One ending without its row fails the run.
+        for name, arm in pairs:
+            command = [sys.executable, __file__, args.mode, '--shape', name, '--arm', arm, '--warmup',
+                       str(args.warmup), '--repeats', str(args.repeats), '--sha', args.sha,
+                       *(['--out', args.out] if args.out else []),
+                       *(['--length', str(args.length)] if args.length is not None else [])]
+            ended = subprocess.run(command, check=False)
+            if ended.returncode:
+                failed.append(f"{name} {arm} (exit {ended.returncode})")
+    else:
+        (name, arm), = pairs
         shape = SHAPES[name] if args.length is None else dataclasses.replace(SHAPES[name], length=args.length)
-        if args.mode == 'jax' and args.arm is None:
-            # Every arm runs in its process however another ended; one ending without its row fails the run.
-            for arm in arms:
-                command = [sys.executable, __file__, 'jax', '--shape', name, '--arm', arm, '--warmup',
-                           str(args.warmup), '--repeats', str(args.repeats), '--sha', args.sha,
-                           *(['--out', args.out] if args.out else []),
-                           *(['--length', str(args.length)] if args.length else [])]
-                ended = subprocess.run(command, check=False)
-                if ended.returncode:
-                    failed.append(f"{name} {arm} (exit {ended.returncode})")
-            continue
         if args.mode == 'jax':
             import jax
-            found = jax_arms(name, shape, args.warmup, args.repeats, args.arm)
+            found = jax_arms(name, shape, args.warmup, args.repeats, arm)
             for row in found:
                 row['device'] = jax.devices()[0].device_kind
         else:
-            found = [torch_arm(name, shape, args.arm, args.warmup, args.repeats)]
+            found = [torch_arm(name, shape, arm, args.warmup, args.repeats)]
         for row in found:
             row.update(time=time.time(), length=shape.length)
             line = json.dumps(row)

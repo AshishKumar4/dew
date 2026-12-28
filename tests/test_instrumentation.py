@@ -1211,6 +1211,45 @@ def test_an_interrupt_at_each_point_of_a_schemas_first_read_leaves_it_free_to_re
     assert landing > 1
 
 
+def test_an_interrupt_at_each_point_of_a_lowerings_export_leaves_the_earlier_or_the_later_whole(tmp_path):
+    """An interrupt landing at each point of a lowering's export (`Lowered.write`, its publication through
+    `dew._files.swapped`) where an earlier one was leaves the directory the earlier export whole or the later
+    one whole, never a mix (row 20842: each file was rewritten in place, so an export cut short left the
+    earlier one's programs beside some of the later one's)."""
+    from dew import _files
+    from dew.training._lowering import Lowered
+
+    def held(directory: pathlib.Path) -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+    x = jnp.ones(4)
+    earlier = Lowered("sm90", [("update", jax.jit(lambda v: v + 1).lower(x)),
+                               ("step", jax.jit(lambda v: v * 2).lower(x))])
+    later = Lowered("sm90", [("step", jax.jit(lambda v: v - 1).lower(x)),
+                             ("step", jax.jit(lambda v: v * 3).lower(x))])
+    later.write(tmp_path / "later")
+    whole = held(tmp_path / "later")
+    landing = 0
+    while True:
+        directory = tmp_path / f"programs-{landing}"
+        earlier.write(directory)
+        before = held(directory)
+        exporting = (Lowered.write, Lowered._published, inspect.unwrap(_files.swapped))
+        with _an_interrupt_at(landing, *exporting) as calls:
+            try:
+                later.write(directory)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        assert held(directory) in (before, whole), f"an interrupt at {landing} left {sorted(held(directory))}"
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
 def test_a_counts_reader_asking_for_it_again_as_it_ends_takes_it(monkeypatch):
     """A reader of a FLOP count called back as the count ends (`Future.add_done_callback`, registered while
     it runs) may ask for that count again, and takes it, the count ending its future past the lock its asks

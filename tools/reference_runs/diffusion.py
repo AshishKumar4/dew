@@ -357,7 +357,6 @@ def main() -> None:
         timed["images_per_s"] = timed.pop("tokens_per_s")
         flops_image = work.training_flops_per_step / work.examples_per_step
         peak_rate = peak_flops(device_kind)
-        stats = [device.memory_stats() or {} for device in jax.local_devices()]
         record = {
             "framework": args.framework,
             "precision": args.dtype,
@@ -382,7 +381,7 @@ def main() -> None:
             "hlo_flops_per_step": (None if trainer is None or trainer.step_flops is None
                                    else trainer.step_flops.hardware),
             "mfu": mfu(work.training_flops_per_step, window.timed_steps, window_seconds, peak_rate, devices),
-            "memory": device_memory(stats),
+            "memory": device_memory(),
         }
         if args.profile_steps:
             write_record(args.out, record)

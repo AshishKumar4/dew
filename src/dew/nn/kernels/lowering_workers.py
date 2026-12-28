@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 import types
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -178,6 +178,32 @@ class Recipe:
     variables: tuple[tuple[str, str, bytes], ...]
     axes: Sequence
     directory: str | None
+    bound: tuple[tuple[tuple[str, str | int], str], ...] = ()
+    """The digest of each bound table among its states (`_Binding`), by the state's name: what its worker
+    holds once it has taken the recipe (`_Workers._served`'s record)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Binding:
+    """A run's bound table (`dew._cache.Bound`: its parameters' axes, its expert banks' dispatches) as a
+    recipe ships it: by its digest, and whole (`table`) only where its worker holds another for that state,
+    which it then holds in its place (`_BOUND`), so a table ships to a worker once a binding, its later
+    launches naming it by its digest alone; None where the worker holds it already."""
+
+    digest: str
+    table: dict | None
+
+
+_BOUND: dict[tuple[str, str | int], _cache.Bound] = {}
+"""The bound tables this worker holds, each state's by its name in a recipe (`_Binding`): the last its parent
+shipped whole, the one before it dropped."""
+
+
+def _bound_here(named: tuple[str, str | int], binding: _Binding) -> _cache.Bound:
+    """The table `binding` names for the state `named`, held from here on where it ships whole."""
+    if binding.table is not None:
+        _BOUND[named] = _cache.Bound.restored(binding.digest, binding.table)
+    return _BOUND[named]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -355,12 +381,13 @@ class _Workers:
         idle: `IsolatedFailure`) is sent nothing more; one that lowered launches before is replaced by a new
         one (`_replaced`), none once the workers end. Its thread ends where none replaces it, and however it
         ends, its worker ended and it counted no more (`_retired`)."""
-        served, held, failed = 0, worker, None
+        # The digest of each bound table the worker holds (`_Binding`), by its state: none in a new one.
+        served, held, failed, bound = 0, worker, None, {}
         try:
             while (job := self._next()) is not None:
                 taken, future = job
                 try:
-                    lowered = _sent(held, taken)
+                    lowered = _sent(held, taken, bound)
                 except _isolated.IsolatedFailure as ended:
                     _told("failed")
                     _log.warning("a Triton lowering worker ended: %s", str(ended))
@@ -369,7 +396,7 @@ class _Workers:
                     lost.__exit__(RuntimeError, None, None)
                     if not served or (held := self._replaced()) is None:
                         return
-                    served = 0
+                    served, bound = 0, {}
                     continue
                 except NotLowered as unlowered:
                     future.set_exception(unlowered)
@@ -483,12 +510,14 @@ _SAID: dict[str, bool] = {}
 """Each reason a launch was lowered here (`_sent`), told once at INFO, after at DEBUG."""
 
 
-def _sent(worker: _isolated.Isolated, taken: _Taken) -> Lowered:
-    """`taken` lowered by `worker` (`lowered_by_worker`): `NotLowered` where no pickle carries its recipe (a
-    hook's closure, which pickle names only) or the worker raised on it; `IsolatedFailure` where its process
-    ended before replying."""
+def _sent(worker: _isolated.Isolated, taken: _Taken, bound: dict[tuple[str, str | int], str]) -> Lowered:
+    """`taken` lowered by `worker` (`lowered_by_worker`), which holds the bound tables `bound` records,
+    updated to those it holds after (`_Binding`), none where it raised: `NotLowered` where no pickle carries
+    its recipe (a hook's closure, which pickle names only) or the worker raised on it; `IsolatedFailure`
+    where its process ended before replying."""
     try:
-        recipe = pickle.dumps(_recipe(taken))
+        shipped = _recipe(taken, bound)
+        recipe = pickle.dumps(shipped)
     except (pickle.PicklingError, AttributeError, TypeError) as unpicklable:
         _told("unshipped")
         reason = f"a {type(taken.op).__name__} launch is lowered here, its recipe pickling not: {unpicklable}"
@@ -497,6 +526,10 @@ def _sent(worker: _isolated.Isolated, taken: _Taken) -> Lowered:
         _log.log(logging.DEBUG if said else logging.INFO, "%s", reason)
         raise NotLowered(reason) from unpicklable
     lowered: Lowered = worker.call(lowered_by_worker, recipe)
+    if lowered.error is None:
+        bound.update(shipped.bound)
+    else:
+        bound.clear()
     with interrupts_held(), _TALLY_LOCK:
         _TALLY["peak"] = max(_TALLY["peak"], lowered.peak)
     if lowered.unkeyed:
@@ -511,9 +544,10 @@ def _sent(worker: _isolated.Isolated, taken: _Taken) -> Lowered:
     return lowered
 
 
-def _recipe(taken: _Taken) -> Recipe:
-    """`taken` as its worker lowers it, each state named and pickled apart; one no pickle carries left out,
-    which costs its kernels' keys only (a lowering of another key is told, never read)."""
+def _recipe(taken: _Taken, bound: Mapping[tuple[str, str | int], str]) -> Recipe:
+    """`taken` as its worker lowers it, each state named and pickled apart, a bound table by its digest
+    where its worker holds it (`bound`, `_Binding`); one no pickle carries left out, which costs its
+    kernels' keys only (a lowering of another key is told, never read)."""
     from jax._src import config as jax_config
 
     from dew.nn.kernels import tuning
@@ -522,13 +556,17 @@ def _recipe(taken: _Taken) -> Recipe:
     # The placement's own devices, by themselves: another client's device of the same id (a CPU's 0) is none.
     placed = frozenset(taken.placement[0].devices.flat)
     states: list = []
+    binds: list = []
     dew = 0
     for state, value in taken.states:
         if isinstance(state, jax_config.State) and state.name in _BACKENDS:
             continue
         named = ("jax", state.name) if isinstance(state, jax_config.State) else ("dew", dew)
         dew += not isinstance(state, jax_config.State)
-        _kept(states, named, value, placed)
+        if isinstance(value, _cache.Bound):
+            value = _Binding(value.digest, None if bound.get(named) == value.digest else dict(value.table))
+        if _kept(states, named, value, placed) and isinstance(value, _Binding):
+            binds.append((named, value.digest))
     names = _variable_names()
     variables: list = []
     for variable, value in taken.context.items():
@@ -538,7 +576,7 @@ def _recipe(taken: _Taken) -> Recipe:
     arguments = jax.tree.map(lambda leaf: _Array.of(leaf) if tuning.traced_operand(leaf) else leaf,
                              dict(taken.arguments.arguments))
     return Recipe(taken.op, arguments, taken.config, taken.target, placement, tuple(states),
-                  tuple(variables), taken.axes, kept_lowerings.installed_directory())
+                  tuple(variables), taken.axes, kept_lowerings.installed_directory(), tuple(binds))
 
 
 class _Unpicklable(Exception):
@@ -562,10 +600,10 @@ class _Placed:
     id: int
 
 
-def _kept(held: list, named: tuple, value, placed: frozenset) -> None:
+def _kept(held: list, named: tuple, value, placed: frozenset) -> bool:
     """`value` pickled into `held` beside its name, one of the launch's placement's own devices (`placed`)
     by its id (`_Placed`), or left out, told (`left out`): a state its kernels' keys read then keys them apart
-    from this process's, which reads none of them (`kept_lowerings.SHIPPED`)."""
+    from this process's, which reads none of them (`kept_lowerings.SHIPPED`). Whether it is kept."""
     if isinstance(value, jax.Device) and value in placed:
         value = _Placed(value.id)
     try:
@@ -573,6 +611,8 @@ def _kept(held: list, named: tuple, value, placed: frozenset) -> None:
     except _Unpicklable as left:
         _told("left out")
         _log.debug("a shipped launch's state is left out: %s", str(left))
+        return False
+    return True
 
 
 _NAMED: dict[contextvars.ContextVar, tuple[str, str]] = {}
@@ -637,7 +677,10 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
         with contextlib.ExitStack() as stack:
             stack.enter_context(nn.logical_axis_rules(recipe.axes))
             for kind, name, held in recipe.states:
-                stack.enter_context(states[kind, name](_unplaced(pickle.loads(held), devices)))
+                value = _unplaced(pickle.loads(held), devices)
+                if isinstance(value, _Binding):
+                    value = _bound_here((kind, name), value)
+                stack.enter_context(states[kind, name](value))
             # The recipe's target in its parent's modes (a compile ahead's, portable), its assumption kept
             # where it holds it; with none, assumed: a worker's own devices are its CPU's (`_ON_THE_CPU`),
             # never read for the target its parent lowered for.

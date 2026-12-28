@@ -15,8 +15,10 @@ import jax.numpy as jnp
 from dew._hashing import fmix32
 
 from .common import (
+    SCHEMA,
     AttrInput,
     Work,
+    _dtype_tag,
     _emit,
     _emit_working,
     _first_split,
@@ -24,6 +26,7 @@ from .common import (
     _silu_f32,
     _take_optional,
     bounded_products_work,
+    formed_accurate,
 )
 
 
@@ -59,9 +62,9 @@ def _present(fields: tuple) -> tuple[jax.Array, ...]:
 class Spans(NamedTuple):
     """Which keys each query sees beside the static mask (`rime.attention`'s `spans`): per batch row and
     query, the `runs` intervals `[start, end)` (int32 `[B, Sq]`, or `[B, Sq, runs]`), a key seen in any of
-    them; with `query_ids` and `key_ids` (int32 `[B, Sq]`, `[B, Skv]` or the blockwise walk's
-    `[B, Hq, Skv]`), the document id a key has to share;
-    with `bits` (int32 `[B, ceil(Skv / 32), Sq]`), the packed words whose bit `k % 32` of word `k // 32` a
+    them. Matching `query_ids` and `key_ids` restrict it to its document. Query ids are int32
+    `[B, Sq]` and key ids are int32 `[B, Skv]` or `[B, Hq or 1, Skv]` for per-query-head validity.
+    The `bits` (int32 `[B, ceil(Skv / 32), Sq]`) are packed words whose bit `k % 32` of word `k // 32` a
     key has to have set."""
 
     start: jax.Array
@@ -152,8 +155,8 @@ def band_dense(values: jax.Array, origins: jax.Array, keys: jax.Array) -> jax.Ar
     return jnp.where(((column >= 0) & (column < width))[:, None], taken, jnp.zeros((), values.dtype))
 
 
-DROP_DOMAIN = 0x6A09E667
-"""The domain a dropout mask's hash starts from (Dew's `Draw`, Rime's launch alike)."""
+DROP_DOMAIN = SCHEMA["dropout_domain"]
+"""The domain a dropout mask's hash starts from (Dew's `Draw`, Rime's launch alike: Rime's schema's)."""
 
 
 class Dropping(NamedTuple):
@@ -186,7 +189,7 @@ class Dropping(NamedTuple):
                      word(at_query)[None, None, :]):
             hashed = fmix32(hashed ^ word(part))
         bits = fmix32(hashed[..., None] ^ word(at_key)[None, None, None, :])
-        kept = bits >= jnp.uint32(int(self.rate * 2 ** 32))
+        kept = bits >= jnp.uint32(int(self.rate * SCHEMA["dropout_threshold_scale"]))
         return jnp.where(kept, jnp.float32(1.0 / (1.0 - self.rate)), jnp.float32(0.0))
 
 
@@ -765,8 +768,8 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
                     query_scales: bool = False, key_scales: bool = False, rounds: float | None = None,
                     gate: str | None = None, output_scale: float | None = None, keeps_ungated: bool = False,
                     keeps_prologued: bool = False, deterministic: bool = False, uses_pdl: bool = False,
-                    delta_form: str | None = None, precision: str = "default",
-                    **prologue: AttrInput) -> tuple[jax.Array, ...]:
+                    delta_form: str | None = None, precision: str = "default", output_only: bool = False,
+                    output_dtype: str | None = None, **prologue: AttrInput) -> tuple[jax.Array, ...]:
     """`rime.attention`'s own arithmetic over its operands as its attributes order them, in XLA: what a host
     lowering no Rime composite runs, and the meaning a Rime launch holds to. A forward returns its output, its
     base-2 log-sum-exp and that's tail; a delta and a backward take the tail after the log-sum-exp. A
@@ -777,7 +780,8 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
     query prologue's operands follow every other input, as a backward's rotary angles do (the bias
     gradients' storage after them); a backward and a delta take the prologued queries and keys in their
     places. Its products at the launch's `precision` (`_at_its_precision`)."""
-    del accurate, uses_pdl, runs, precision
+    # The portable delta uses the same score products as the backward, including single-key rows.
+    del accurate, uses_pdl, runs, precision, output_only
     forward = direction in ("forward", "fwd")
     in_key = values == "key"
     q, k = operands[0], operands[1]
@@ -831,6 +835,10 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
     if reverse is None:
         out, lse, tail = _surface_forward_f32(walk, sinks=sink, carried=carried)
         found = _gated(out, gated) if gated is not None else out
+        if output_dtype is not None:
+            # A narrow output (`output_dtype`, the queries' 16-bit dtype): stored rounded once, as the launch
+            # stores it, the kept ungated output alike.
+            found, out = found.astype(q.dtype), out.astype(q.dtype)
         return (_laid(found, layout), _stats(lse, layout), _stats(tail, layout),
                 *((_laid(out, layout),) if gated is not None and keeps_ungated else ()),
                 *((_laid(qs, layout),) if prologued is not None and keeps_prologued else ()))
@@ -1006,13 +1014,14 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
                       rounds: float | None = None, gate: Gate | None = None, keeps_ungated: bool = False,
                       prologue: Prologue | None = None, keeps_prologued: bool = False,
                       precision: str = "default", uses_pdl: bool = False, reads: int | None = None,
-                      reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
+                      reached: tuple[int, int] | None = None, rounded: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s forward over `layout`'s Q, K and V (`bshd` `[B, S, H, D]`, `bhsd`
     `[B * H, S, D]`, `heads` of Q's rows a batch row), V the leading `value_dim` columns of K where `v` is
-    None: the f32 output in V's width and the softmax's base-2 log-sum-exp in the statistics' layout
-    (`[B, Hq, Sq]`, bhsd's `[B * Hq, Sq]`). `spans` the keys each query sees beside `mask`; `bias` added to
-    each capped logit, a hidden key's `fill` where given; `dropout` within the probabilities' product with
-    the values; `sinks` a logit a query head (`[Hq]`) or a query and head (`[B, Sq, Hq]`) of no value,
+    None: the output in V's width, f32 or stored narrow where `rounded` (`_narrow_output`), and the softmax's
+    base-2 log-sum-exp in the statistics' layout (`[B, Hq, Sq]`, bhsd's `[B * Hq, Sq]`). `spans` the keys
+    each query sees beside `mask`; `bias` added to each capped logit, a hidden key's `fill` where given;
+    `dropout` within the probabilities' product with the values; `sinks` a logit a query head (`[Hq]`) or a
+    query and head (`[B, Sq, Hq]`) of no value,
     `carried` the softmax's state before its first key. It returns the log-sum-exp's tail third (`lse_tail`,
     in its layout): the part of log2 of a row's total its f32 log-sum-exp dropped, which a row of fills alone
     holds whole, and which its delta and backward take. A quantized call (A3) multiplies each
@@ -1024,7 +1033,8 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
     returns the softmax's ungated output (`keeps_ungated`) and then the prologued queries
     (`keeps_prologued`) after the rest. Its products at `precision`: TF32's at the default, an fp32 call's,
     IEEE fp32's accuracy at the highest (its fp32 operands split into TF32 parts). Without a fill, `reads`
-    bounds the keys per query and `reached` bounds the keys on either side of it (`_SurfaceWork`)."""
+    bounds the keys per query and `reached` bounds the keys on either side of it (`_SurfaceWork`). `rounded`
+    where its caller rounds the output to the queries' dtype as it returns it and no backward reads it."""
     if (v is None) != (value_dim is not None):
         raise ValueError("values from the keys' leading columns take their width (`value_dim`), and V none")
     if sinks is not None and carried is not None:
@@ -1044,12 +1054,32 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
         keeps_prologued=True if prologue is not None and prologue.operands() and keeps_prologued else None,
         **({} if prologue is None else prologue.attributes()),
         sinks=None if sinks is None else ("head" if sinks.ndim == 1 else "query"), initial=initial,
+        output_dtype=_narrow_output(q, rounded=rounded, accurate=accurate),
         query_scales=True if query_scales is not None else None,
         key_scales=True if key_scales is not None else None, rounds=None if rounds is None else float(rounds),
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
                               softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
                               value_dim=value_dim, accurate=accurate, precision=precision,
                               uses_pdl=uses_pdl))
+
+
+def stored_output_dtype(q: jax.Array, *, rounded: bool, accurate: bool | None = None) -> jnp.dtype:
+    """The dtype `attention_surface` returns its output in: the queries' where it stores it narrow
+    (`_narrow_output`), else f32."""
+    return jnp.dtype(q.dtype if _narrow_output(q, rounded=rounded, accurate=accurate) else jnp.float32)
+
+
+def _narrow_output(q: jax.Array, *, rounded: bool, accurate: bool | None) -> str | None:
+    """The dtype a forward stores its output in (`rime.attention`'s `output_dtype`): the queries' own where
+    they are 16-bit, its caller rounds the output to them and nothing else reads it (`rounded`), and the
+    launch's forms (`formed_accurate`) are fast, so no pass rounds an fp32 output after the launch. None
+    (fp32) otherwise: the accurate forms keep the output their walk sums, and a backward's delta reads the
+    output its walk sums, whose bf16 rounding would sit in each row's `D` against products near it."""
+    dtype = jnp.dtype(q.dtype)
+    if (not rounded or formed_accurate(accurate)
+            or dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))):
+        return None
+    return _dtype_tag(dtype)
 
 
 def _gate_attributes(gate: Gate | None) -> dict:
@@ -1123,6 +1153,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
                                bias: Bias | None = None, fill: float | None = None,
                                dropout: Dropping | None = None, value_dim: int | None = None,
                                heads: int = 1, dq_only: bool = False, accurate: bool | None = None,
+                               output_only: bool = False,
                                rotary: Rotary | None = None, deterministic: bool = False,
                                precision: str = "default", uses_pdl: bool = False, reads: int | None = None,
                                reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
@@ -1134,7 +1165,9 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
     prologued queries and keys, whose gradients `rotary` rotates back to before their rotations, and a gated
     call's `dout` the delta's `dO_eff`. A `deterministic` call, or one rotating its queries' gradient back,
     writes that gradient whole in a pass of its own (Rime's two passes); any other sums it into a zero
-    operand (`_dq_summed`). `reads` and `reached` as `attention_surface`'s."""
+    operand (`_dq_summed`). `output_only` certifies that only the output contributes a cotangent
+    and all softmax mass comes from these keys, without sinks, prior state or a mask fill. Then
+    a row with a single visible key has exactly zero score derivative."""
     terms = () if bias is None else bias.terms
     turned = rotary is not None and rotary.query_angles is not None
     summed = _dq_summed(deterministic, turned)
@@ -1144,7 +1177,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
            *(jnp.zeros(term.shape, jnp.float32) for term in terms)]
     return tuple(_emit_working(
         "rime.attention", _surface_decomp, _SurfaceWork(reads, reached), *ops, direction="backward",
-        grads="dq" if dq_only else None,
+        grads="dq" if dq_only else None, output_only=True if output_only else None,
         bias_grads=True if bias is not None else None, deterministic=True if deterministic else None,
         **({} if rotary is None else rotary.attributes()),
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,

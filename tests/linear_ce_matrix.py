@@ -123,6 +123,14 @@ def _truth(hidden, head, targets, bias, cotangent, partition):
     return loss, log_z, pull((jnp.asarray(cotangent, jnp.float64), jnp.asarray(partition, jnp.float64)))
 
 
+def _assert_linear_ce_routes(routes) -> None:
+    """Assert that each arm ran its named `linear_ce` kernel (`rime` and `xla`) and no unchosen family."""
+    ce = {(found.forced, found.kernel) for found in routes if found.choice == "linear_ce"}
+    unnamed = sorted({(found.choice, found.kernel) for found in routes
+                      if found.choice not in CHOICES and found.kernel != "xla"})
+    assert ce == {("rime", "rime"), ("xla", "xla")} and not unnamed, (sorted(ce), unnamed)
+
+
 @matrix_cell("linear_ce", CASES)
 def a_linear_ce_loss_is_on_par(case: tuple[str, ...]) -> None:
     """The LM loss of `case` on its GPU through Rime's fused linear cross-entropy, its losses, log partitions
@@ -134,9 +142,33 @@ def a_linear_ce_loss_is_on_par(case: tuple[str, ...]) -> None:
     with generation.routes() as routes:
         assert_as_exact(jax.jit(_step("rime")), jax.jit(_step("xla")), draw, "-".join(case), seeds=SEEDS,
                         truth_fn=_truth)
-    # The gate's own call's routes: each arm's loss ran the kernel it named (`Route.forced`), Rime's `rime`
-    # and the reference's `xla`, and every other choice XLA.
-    ce = {(found.forced, found.kernel) for found in routes if found.choice == "linear_ce"}
-    unnamed = sorted({(found.choice, found.kernel) for found in routes
-                      if found.choice not in CHOICES and found.kernel != "xla"})
-    assert ce == {("rime", "rime"), ("xla", "xla")} and not unnamed, (sorted(ce), unnamed)
+    _assert_linear_ce_routes(routes)
+
+
+def a_vocabulary_split_linear_ce_loss_is_on_par() -> None:
+    """Two-way FSDP vocabulary-split (`chunked._vocabulary_split`, row 20044) fused linear cross-entropy
+    with column bias: Rime's `linear_ce` + `linear_ce_merge` + `head_tile_gradients` GEMMs per shard on par
+    with the chunked XLA program (check 1), from the float64 dense-logits truth."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from reference_error import as_given
+
+    from dew.distributed.placement import MeshSpec
+
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec("fsdp"))
+    draw = functools.partial(_operands, {"bias": "bias"})
+
+    def sharded_step(kernel: str):
+        step = jax.jit(_step(kernel))
+
+        @as_given
+        def run(*operands):
+            with jax.set_mesh(mesh):
+                return step(*(jax.device_put(op, split) for op in operands))
+
+        return run
+
+    with generation.routes() as routes:
+        assert_as_exact(sharded_step("rime"), sharded_step("xla"), draw,
+                        "vocabulary-split-linear-ce-bias", seeds=SEEDS, truth_fn=_truth)
+    _assert_linear_ce_routes(routes)

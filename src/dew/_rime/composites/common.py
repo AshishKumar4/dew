@@ -32,13 +32,13 @@ type CompositeOut = jax.Array | tuple[jax.Array, ...]
 
 _log = logging.getLogger(__name__)
 
-COMPOSITE_VERSION: int = 1
-DEFAULT_SCAN_THREADS: int = 256
-SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
-
 SCHEMA = _rime.xla_composite_schema()
-"""Rime's statement of every composite it lowers (`rime.xla_composite_schema`): each one's attributes among
-it, which Dew reads here rather than stating its own."""
+"""Rime's statement of every composite it lowers (`rime.xla_composite_schema`), the one statement of each
+wire fact: each composite's attributes, the version, the dtype tags, a scan's default threads and items each,
+a recurrence chunk's dimension quantum and attention dropout's hash domain and threshold scale. Dew reads
+them here and states none of its own."""
+
+COMPOSITE_VERSION: int = SCHEMA["version"]
 
 FORMED: frozenset[str] = frozenset(
     name for name, composite in SCHEMA["composites"].items()
@@ -420,8 +420,7 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         from dew.nn.sharding import varying_like
 
         tree, typed = _results_of(decomposition, tuple(sorted(clean.items())), _types(args))
-        return jax.tree.unflatten(tree, [varying_like(lax.full(output.shape, 0, output.dtype), *args)
-                                         for output in typed])
+        return jax.tree.unflatten(tree, [varying_like(_placeholder(output), *args) for output in typed])
     if _MEANING.get():
         return decomposition(*args, **clean)
     composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
@@ -510,8 +509,22 @@ def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[s
 
 
 def _types(operands: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
-    """A composite's operands as its plan and its results are keyed by them: each one's shape and dtype."""
-    return tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands)
+    """A composite's operands as its plan and its results are keyed by them: each one's shape, dtype and weak
+    type alone (`_unplaced`)."""
+    return tuple(_unplaced(jax.typeof(operand) if isinstance(operand, _ARRAYS) else operand)
+                 for operand in operands)
+
+
+def _placeholder(output: jax.ShapeDtypeStruct) -> jax.Array:
+    """A probe's value of `output`'s type, its weak type among it, so the launch glue around it promotes as
+    the program's own output does (`_emitted` within `planned`)."""
+    from jax._src.lax.lax import _convert_element_type
+
+    zeros = lax.full(output.shape, 0, output.dtype)
+    if not output.weak_type:
+        return zeros
+    # `jnp.asarray` keeps the weak type of what it is handed and types it an Array.
+    return jnp.asarray(_convert_element_type(zeros, output.dtype, weak_type=True))
 
 
 _Typed = tuple[jax.tree_util.PyTreeDef, tuple[jax.ShapeDtypeStruct, ...]]
@@ -676,40 +689,48 @@ _IO_DTYPE_TAGS: dict[jnp.dtype, str] = {
 
 _DTYPE_TAGS: dict[jnp.dtype, str] = {
     **_IO_DTYPE_TAGS,
-    jnp.dtype(jnp.float8_e4m3fn): "f8_e4m3fn",
+    jnp.dtype(jnp.float8_e4m3fn): "f8e4m3fn",
     jnp.dtype(jnp.uint8): "u8",
 }
+"""Each dtype a composite states by Rime's wire tag (`SCHEMA["dtype_tags"]`, XLA's element type names), and
+the one table `_dtype_from_tag` reads back."""
+
+_FORMAT_STORAGE: dict[str, jnp.dtype] = {"mxfp8": jnp.dtype(jnp.float8_e4m3fn), "nvfp4": jnp.dtype(jnp.uint8)}
+"""The dtype a block format's stored codes take, an output Rime states by the format's name."""
+
+_TAGGED: dict[str, jnp.dtype] = {**{tag: dtype for dtype, tag in _DTYPE_TAGS.items()}, **_FORMAT_STORAGE}
+"""The dtype each wire tag or block format's name states (`_dtype_from_tag`)."""
 
 
 def _dtype_tag(dtype: jnp.dtype) -> str:
     dt = jnp.dtype(dtype)
     tag = _DTYPE_TAGS.get(dt)
-    if tag is None:
+    if tag is None or tag not in SCHEMA["dtype_tags"]:
         raise ValueError(f"Unsupported Rime dtype tag for {dt}")
     return tag
 
 
-def _formed(name: str, attrs: Mapping[str, AttrInput]) -> Mapping[str, AttrInput]:
-    """`attrs` with composite `name`'s forms stated where it takes them (`FORMED`): its emitter's `accurate`
-    where it states one, else the run's (`generation.numerics`), the one statement its launch, its plan and
-    its meaning read, so no emitter or caller states the run's forms of its own."""
-    if name not in FORMED or attrs.get("accurate") is not None:
-        return attrs
+def formed_accurate(accurate: bool | None) -> bool:
+    """The forms a launch takes: its emitter's `accurate` where it states one, else the run's
+    (`generation.numerics`)."""
+    if accurate is not None:
+        return accurate
     from dew.nn.kernels import generation
 
-    return {**attrs, "accurate": generation.numerics().accurate}
+    return generation.numerics().accurate
+
+
+def _formed(name: str, attrs: Mapping[str, AttrInput]) -> Mapping[str, AttrInput]:
+    """`attrs` with composite `name`'s forms stated where it takes them (`FORMED`, `formed_accurate`), the one
+    statement its launch, its plan and its meaning read, so no emitter or caller states the run's forms of its
+    own."""
+    if name not in FORMED or attrs.get("accurate") is not None:
+        return attrs
+    return {**attrs, "accurate": formed_accurate(None)}
 
 
 def _dtype_from_tag(tag: str) -> jnp.dtype:
-    table = {
-        "bf16": jnp.bfloat16,
-        "f16": jnp.float16,
-        "f32": jnp.float32,
-        "f8_e4m3fn": jnp.float8_e4m3fn,
-        "mxfp8": jnp.float8_e4m3fn,
-        "u8": jnp.uint8,
-        "nvfp4": jnp.uint8,
-    }
-    if tag not in table:
+    """The dtype a wire tag or a block format's name states (`_TAGGED`)."""
+    if tag not in _TAGGED:
         raise ValueError(f"Unsupported Rime dtype tag: {tag!r}")
-    return jnp.dtype(table[tag])
+    return _TAGGED[tag]

@@ -335,15 +335,17 @@ def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
         pool.released()
 
 
-def _recipe(mesh, arguments=None, states=()) -> lowering_workers.Recipe:
-    """The recipe of a launch shipped with `arguments` and the trace `states` on `mesh`
-    (`lowering_workers._recipe`)."""
+def _recipe(mesh, arguments=None, states=(), context=None, bound=None) -> lowering_workers.Recipe:
+    """The recipe of a launch shipped with `arguments`, the trace `states` and the context variables of
+    `context` (none where not given) on `mesh` to a worker holding the bound tables `bound` records (none
+    where not given; `lowering_workers._recipe`)."""
     import contextvars
 
     return lowering_workers._recipe(lowering_workers._Taken(
         op=None, arguments=types.SimpleNamespace(arguments=dict(arguments or {})), config=None,
         target=None, placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
-        states=states, context=contextvars.Context(), axes=()))
+        states=states, context=contextvars.Context() if context is None else context, axes=()),
+        {} if bound is None else bound)
 
 
 def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_of_the_same_id():
@@ -366,6 +368,70 @@ def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_
 
     assert carried(gpu) == [lowering_workers._Placed(gpu.id)]
     assert carried(cpu) == []
+
+
+def test_a_recipe_under_a_runs_bound_tables_names_its_kernels_in_its_worker_as_its_parent_does():
+    """Launches shipped from within a run's bound tables (`sharding.boxed`, a parameter's axes and an expert
+    bank's dispatch) carry them in their recipes (`lowering_workers._recipe`): whole to a worker holding
+    another, by their digests alone to one holding them, whose recipe is then one size however large the
+    tables (`_Binding`), the worker holding the last tables it took whole, those before dropped. Entering a
+    recipe's states and variables as `_lowered` does, the worker reads the axes and the dispatch its parent
+    bound and names its kernels as its parent did (`options.kernel_context`): the axes are part of that
+    name, the dispatch no part. A table a recipe left out named each of the worker's kernels apart."""
+    import contextvars
+    import pickle
+
+    from jax._src import config as jax_config
+
+    from dew import _cache
+    from dew.nn import sharding
+    from dew.nn.kernels import options
+
+    (gpu,) = generation.compile_only_gpus("sm90", 1)
+    mesh, devices = jax.sharding.Mesh(np.array([gpu]), ("data",)), {gpu.id: gpu}
+    bank = ("params", "layers_0", "moe", "wi")
+    many = {("params", f"layers_{layer}", "mlp", "kernel"): ("embed", "mlp") for layer in range(4096)}
+    dews = [state for state, _ in _cache.trace_states() if not isinstance(state, jax_config.State)]
+    boxes, dispatch = (("dew", dews.index(context.context)) for context in (_cache.BOXED, _cache.DISPATCHED))
+    ambient, bound = contextvars.copy_context(), {}
+
+    def shipped(table):
+        with sharding.boxed({bank: ("embed", "mlp"), **table}, {bank: "exchange"}):
+            recipe = _recipe(mesh, states=tuple(_cache.trace_states()), context=contextvars.copy_context(),
+                             bound=bound)
+            # As `_sent` records the worker's taking it.
+            bound.update(recipe.bound)
+            return options.kernel_context().key, _cache.BOXED.context.value.digest, recipe
+
+    def unpickled(held):
+        return lowering_workers._unplaced(pickle.loads(held), devices)
+
+    def worker(recipe, states):
+        for module, attribute, held in recipe.variables:
+            lowering_workers._variable(module, attribute).set(unpickled(held))
+        entered = lowering_workers._states()
+        with contextlib.ExitStack() as stack:
+            for kind, name, held in states:
+                value = unpickled(held)
+                if isinstance(value, lowering_workers._Binding):
+                    value = lowering_workers._bound_here((kind, name), value)
+                stack.enter_context(entered[kind, name](value))
+            keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+            return options.kernel_context().key, sharding.boxed_at(bank), sharding.declared_dispatch(keys)
+
+    sizes, digests = {}, {}
+    for name, table in (("few", {}), ("many", many)):
+        parent, digests[name], whole = shipped(table)
+        assert options.kernel_context().key != parent
+        _, _, again = shipped(table)
+        for recipe in (whole, again):
+            assert ambient.copy().run(worker, recipe, recipe.states) == (parent, ("embed", "mlp"), "exchange")
+        undispatched = [held for held in again.states if tuple(held[:2]) != dispatch]
+        assert ambient.copy().run(worker, again, undispatched)[0] == parent
+        sizes[name] = len(pickle.dumps(whole)), len(pickle.dumps(again))
+    assert sizes["many"][1] == sizes["few"][1] < sizes["few"][0] < sizes["many"][0]
+    assert lowering_workers._BOUND[boxes].digest == digests["many"] != digests["few"]
+    assert digests["few"] not in {held.digest for held in lowering_workers._BOUND.values()}
 
 
 def test_a_recipe_carries_a_launchs_host_constants_as_themselves_and_its_arrays_by_their_types():
