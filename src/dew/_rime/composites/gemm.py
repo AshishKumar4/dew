@@ -293,8 +293,9 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
                  has_b_tensor_scale: bool = False, has_b_column_scales: bool = False,
                  has_out_tensor_scale_buf: bool = False, hook: str | None = None,
                  prologue_a: str | None = None, prologue_b: str | None = None,
-                 prologue_b_packing: str | None = None, requested_splits: int = 0) -> CompositeOut:
-    del persistent, uses_clc, uses_pdl, requested_splits
+                 prologue_b_packing: str | None = None, requested_splits: int = 0,
+                 explicit: bool = False) -> CompositeOut:
+    del persistent, uses_clc, uses_pdl, requested_splits, explicit
     past = b_parts - 1
     b_in = (jnp.concatenate([operands[1], operands[2]], axis=1 if b_layout == "kn" else 0)
             if b_parts == 2 else operands[1])
@@ -338,13 +339,16 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = N
          out_tensor_scale: float | None = None, has_a_tensor_scale: bool = False,
          has_b_tensor_scale: bool = False, has_b_column_scales: bool = False,
          has_out_tensor_scale_buf: bool = False, hook: str | None = None, prologue_a: str | None = None,
-         prologue_b: str | None = None, prologue_b_packing: str | None = None) -> CompositeOut:
+         prologue_b: str | None = None, prologue_b_packing: str | None = None,
+         explicit: bool = False) -> CompositeOut:
     """Emit `rime.gemm` for `A[M, K] @ B[N, K]^T` (`b_layout='nk'`) or `A[M, K] @ B[K, N]` (`'kn'`): when
     `b1` is given (`b_parts=2`), `b` and `b1` are the two halves of a gated B side by side; its element
     programs (`dew._rime.hooks.program`'s canonical texts) `hook` at each element of its output, its further
     outputs its results past the first, and `prologue_a`/`prologue_b` at each element of A or B, which lie as
     their own types, or B packed in words as `prologue_b_packing` states (`packing`); each program's sides
-    its operands after the product's own, in that order. Its depth's parts are `_parts_asked`'s."""
+    its operands after the product's own, in that order. Its depth's parts are `_parts_asked`'s. `explicit`
+    keeps a plain product on Rime where Rime leaves it to XLA: a bf16 one alone in its launch, on an A100, an
+    A10, a B200 or a B300."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     out_tag = (output_dtype if isinstance(output_dtype, str)
@@ -364,7 +368,7 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = N
         has_b_column_scales=(True if has_b_column_scales else None),
         has_out_tensor_scale_buf=(True if has_out_tensor_scale_buf else None),
         hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
-        requested_splits=_parts_asked(),
+        requested_splits=_parts_asked(), explicit=(True if explicit else None),
     )
 
 
