@@ -29,10 +29,10 @@ def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, 
     keys and prologues as both sources take them; else None, the call's keys and prologues as given, this
     first pass's call publishing its own: its keys and values as its kernel reads them, the key prologue its
     launch applies to them (`PassKV.prologue`), each key's place `[B, S]` and document. Where both sources'
-    keys take one prologue's arithmetic in the launch, that prologue runs over both laid one after the
-    other, each at its own angles; where they stand apart (one call's keys rotated, the other's to be, as
-    a call's route takes them), each source's keys take their own prologue before it, the queries' still
-    the launch's."""
+    keys take one rotation alone in the launch (normed before it), that rotation runs over both laid one
+    after the other, each at its own angles; where their prologues stand apart (one call's keys rotated, the
+    other's to be, as a call's route takes them; a norm's weight of each call's own), each source's keys
+    take their own prologue before it, the queries' still the launch's."""
     own = None if prologues is None or prologues[1].fn is None else prologues[1]
     if name not in kv_store:
         rows, length = key.shape[:2]
@@ -43,11 +43,12 @@ def passed(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places, 
     first = shared.prologue
     if first is None and own is None:
         return shared, key, prologues
-    if prologues is not None and first is not None and own is not None and first.fn == own.fn:
-        *weights, cos, sin = own.sides
-        angles = (dataclasses.replace(side, value=_laid_after(early.value, side.value))
-                  for early, side in zip(first.sides[-2:], (cos, sin), strict=True))
-        return shared, key, (prologues[0], Hook(own.fn, (*weights, *angles)))
+    if (prologues is not None and first is not None and own is not None and first.fn == own.fn
+            and len(first.sides) == len(own.sides) == 2):
+        # Each a rotation alone (its keys normed before it), its operands each source's own angles.
+        return shared, key, (prologues[0], Hook(own.fn, tuple(
+            dataclasses.replace(side, value=_laid_after(early.value, side.value))
+            for early, side in zip(first.sides, own.sides, strict=True))))
     shared = shared._replace(prologue=None, keys=shared.keys if first is None else prologued(
         shared.keys, first.fn, first.sides))
     key = key if own is None else prologued(key, own.fn, own.sides)

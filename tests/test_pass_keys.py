@@ -392,8 +392,8 @@ def test_a_later_pass_reads_its_first_passs_keys_at_the_first_passs_angles():
 def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_exchange(axes, heads):
     """A packed, gated call over two sources and its pullback compiled for an sm103 mesh splitting its
     sequence (either exchange): each source runs on Rime launches of its own, each gating its own output
-    (`attention_rime.attend_apart`), and after partitioning no native call of the step reads both sources'
-    keys or values joined."""
+    (`attention_rime.attend_apart`); after partitioning the step's native attention calls, forward and back,
+    each read one source's queries and keys, and none both sources' keys or values joined."""
     from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels.hooks import Hook, Kind, Side
@@ -427,9 +427,14 @@ def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_
     (module,) = hlo.compiled_modules(lowered.compile())
     found = list(hlo.instructions(module))
     shapes = {(op.computation, op.name): tuple(op.proto.shape.dimensions) for op in found}
-    kernels = [op for op in found if op.custom_call_target == "__rime$kernel"]
-    read = [shapes[op.computation, name] for op in kernels for name in op.operands]
-    assert kernels and not any(len(dims) == 4 and dims[1] == 2 * LENGTH for dims in read), read
+    read = [[shapes[op.computation, name] for name in op.operands] for op in found
+            if op.custom_call_target == "__rime$kernel"]
+    # An attention launch's queries and keys, each `[B, keys or queries, heads, 32]`: a source's alone.
+    sourced = [operands for operands in read
+               if sum(len(dims) == 4 and dims[1] == LENGTH and dims[3] == 32 for dims in operands) >= 2]
+    joined = [operands for operands in read if any(len(dims) == 4 and dims[1] == 2 * LENGTH
+                                                    for dims in operands)]
+    assert len(sourced) >= 4 and not joined, (sourced, joined)
 
 
 @pytest.mark.parametrize("masked", ["first", "later"])

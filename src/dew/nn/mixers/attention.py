@@ -887,9 +887,11 @@ class CausalSelfAttention(nn.Module):
         return (constrain(read(query, q_weight, inverse=of_query), HEADS),
                 constrain(kept_rows(key, k_weight, inverse=of_key), KV_HEADS))
 
-    def _prologues(self, query, key, freqs_cos, freqs_sin, tokens: int
+    def _prologues(self, query, key, freqs_cos, freqs_sin, tokens: int, *, shared: bool = False
                    ) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook]]:
-        """Build query/key rotation prologues, folding per-head RMSNorm where `RMSNorm.rows` supports it."""
+        """Build query/key rotation prologues, folding per-head RMSNorm where `RMSNorm.rows` supports it; keys
+        a loop's passes share (`shared`) normed before it, their prologue their rotation alone, which a later
+        pass's runs over both passes' keys (`pass_keys.passed`)."""
         width = self.ctx.head_dim
         ratio = None if self.ctx.attention_scale is None else self.ctx.attention_scale * math.sqrt(width)
         hooks = []
@@ -898,7 +900,7 @@ class CausalSelfAttention(nn.Module):
             if self.ctx.qk_norm:
                 module = getattr(self, norm)
                 weight = module.weight(width)
-                rows = module.rows(heads.dtype, weight, axes)
+                rows = None if shared and axes == KV_HEADS else module.rows(heads.dtype, weight, axes)
                 if rows is None:
                     heads, weight = constrain(module(heads, axes=axes), axes), None
             hooks.append((heads, rotation_prologue(freqs_cos, freqs_sin, width, tokens, norm=rows,
@@ -1170,7 +1172,9 @@ class CausalSelfAttention(nn.Module):
         prologues = freqs_cos = freqs_sin = None
         if deferred:
             freqs_cos, freqs_sin = self._rotary_angles(rotary_positions, query, tokens, places)
-            query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin, query.shape[1])
+            shared = kv_store is not None and self.ctx.pass_kv is not None
+            query, key, prologues = self._prologues(query, key, freqs_cos, freqs_sin, query.shape[1],
+                                                    shared=shared)
         else:
             ratio = (None if self.ctx.attention_scale is None
                      else self.ctx.attention_scale * math.sqrt(self.ctx.head_dim))
