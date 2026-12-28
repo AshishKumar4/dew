@@ -253,6 +253,34 @@ def test_a_programs_modules_are_read_once_within_a_plans_block_and_kept_by_none_
     assert hlo.compiled_modules(compiled) is not hlo.compiled_modules(compiled)
 
 
+def test_a_plans_count_records_its_rung_once_done_and_holds_no_program_past_its_caller(tmp_path):
+    """A plan's FLOP count runs behind its asker (`instrumentation.counting`), the plan's rung record taking
+    it once it is done (`rungs.kept_counted`, the write registered while the count is pending, as a run's
+    first steps begin), and neither the count nor that write holds the program past its caller, the count
+    held by the program's weak key (row 20727's review: a write that held the program kept it, and every
+    program a fit let go, for the process's life)."""
+    import weakref
+    from concurrent import futures
+
+    from dew import _cache
+    from dew._coordination import work_finished
+    from dew.training import rungs
+
+    compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
+    pending: futures.Future[StepFlops | None] = futures.Future()
+    record, named = tmp_path / "rung.json", rungs.fingerprint(compiled)
+    written = rungs.kept_counted(record, {"step": "x @ x"}, None, {"split": 1}, named, pending)
+    assert not written.done() and not record.exists()
+    pending.set_result(rungs.plan_flops(None, compiled, named).result())
+    written.result()
+    assert _cache.read_kept(record)["rung"]["flops"][:3] == [named, 128.0, 128.0]
+    program = weakref.ref(compiled)
+    del compiled
+    work_finished()
+    gc.collect()
+    assert program() is None
+
+
 def test_making_programs_counts_each_moment_once_and_the_compiles_of_a_batch_side_by_side():
     """What making a program takes (`compiles.made`): JAX's work on it, a trace within another a part of it,
     and where its compile is read from JAX's persistent cache, what that saved; or, where an earlier process
