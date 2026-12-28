@@ -594,8 +594,8 @@ def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, sp
         sm, rows, queries, cache.length, heads, cache.kv_heads, head_dim, cache.width,
         jnp.dtype(query.dtype).name, cache.page_size, softcap=softcap is not None, sinks=sinks is not None,
         ids=visible is not None and visible.query_ids is not None)
-    given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision}
-    given = {**given, "sinks": sinks, "carried": carried}
+    given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision,
+             "sinks": sinks, "carried": carried}
     if splits == 1:
         return composites.attention_decode_direct(query, cache, lengths, **given)[0]
     return composites.attention_decode_split(query, cache, lengths, splits=splits, **given)

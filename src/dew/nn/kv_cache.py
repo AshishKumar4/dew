@@ -1568,9 +1568,8 @@ class KVStore:
                carried: composites.Carried | None = None) -> jax.Array:
         """Attend one query per row `[rows, heads, head_dim]` to the first `lengths` slots of that row,
         from `starts` `[rows]` where given (a window's first slot, which the GPU's kernel reads), with
-        `sinks` `[heads]` where the layer has them (the GPU's kernel applies them), from a `carried` state
-        where given (`composites.Carried`, `[rows, heads, 1]` statistics and `[rows, 1, heads, Dv]` values:
-        keys read elsewhere, Rime's decode starting from them, `rime_paged`).
+        `sinks` `[heads]` where the layer has them (the GPU's kernel applies them), from a `carried` state of
+        keys read elsewhere (`composites.Carried`, Rime's decode starting from it, `rime_paged`).
 
         Given `at` `[rows, S, K]`, each row has S queries (`query` and `lengths` `[rows * S, ...]`), each of
         its own keys: the first `lengths` of its slots `at`, in their order (a sparse layer's kept keys,
@@ -1590,7 +1589,7 @@ class KVStore:
             # then a quantized pool's scales.
             starts = extras[0] if given else None
             sinks = extras[len(given)] if sunk else None
-            state = composites.Carried(*extras[len(given) + len(sunk):][:3]) if carried is not None else None
+            state = composites.Carried(*extras[held]) if carried is not None else None
             if kernel == 'rime':
                 pair = ScalePair(*extras[-2:]) if dequantizes else None
                 if paged:
@@ -1626,11 +1625,12 @@ class KVStore:
                              for leaves in (pools, scales))
         # An inactive row reads one slot, so its unused output stays finite: worked out here, which a scan of
         # layers does once (`programs.hoisted`), not in the call that reads a layer's own keys.
-        # A carried state's statistics lie as the queries do, its values each query's own heads.
+        # A carried state's statistics lie as the queries do, its values each query's own heads (`held`).
         state = () if carried is None else (carried.m, carried.total, carried.acc)
+        held = slice(len(given) + len(sunk), len(given) + len(sunk) + len(state))
         rows, heads = specs.queries[:2]
         placed = (*(specs.rows,) * (2 + len(given)), *(specs.heads,) * len(sunk),
-                  *(specs.queries,) * (len(state) and 2), *(P(rows, None, heads, None),) * (len(state) and 1),
+                  *((specs.queries, specs.queries, P(rows, None, heads, None)) if state else ()),
                   *(specs.scales,) * len(scales))
         return manual_map(local, (specs.queries, specs.pools, specs.pools, *placed), specs.queries)(
             query, *pools, jnp.maximum(lengths, 1), table, *given, *sunk, *state, *scales)
