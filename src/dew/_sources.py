@@ -10,6 +10,7 @@ import csv
 import dataclasses
 import enum
 import functools
+import gc
 import importlib.metadata
 import inspect
 import site
@@ -236,11 +237,28 @@ _ABC_STATE = type(vars(abc.ABC)["_abc_impl"])
 statement of the user's code holds (`members`)."""
 
 
-_ANNOTATIONS = frozenset({"__annotate__", "__annotate_func__", "__annotations_cache__"})
-"""The entries Python 3.14 keeps in a class for its annotations (PEP 649): the function its compiler makes
-of them, which closes over the class's namespace, and the dict it caches, machinery as Python 3.12's
-`__annotations__` was (`members`); a generated field's annotation its description states
-(`generated_fields`)."""
+def _annotations_kept(held, name: str, member) -> bool:
+    """Whether `held`'s entry `name` is Python 3.14's own keeping of its annotations (PEP 649), machinery as
+    Python 3.12's `__annotations__` was (`members`): the dict it caches them in, or the function its
+    compiler made of the class body's annotations, an annotation scope, which a generated field's
+    description states (`generated_fields`). That function is known by where it came from: the class's
+    creation (`type.__new__`) fills the cell its scope reads the class's names through (`__classdict__`)
+    with the class's own namespace and writes the scope into it (`__annotate_func__`), which a class a
+    generator made again from it (`slots=True`) holds as it is. A provider a user set in its place
+    (`type.__annotate__`'s setter), whatever names its closure reads, is the user's code, which a step
+    reading the class's annotations reaches, and stays a member (row 20957: skipped by name, a user's
+    provider was dropped)."""
+    if name == "__annotations_cache__":
+        return True
+    if (name not in ("__annotate__", "__annotate_func__") or not isinstance(held, type)
+            or not isinstance(member, types.FunctionType)):
+        return False
+    cells = dict(zip(member.__code__.co_freevars, member.__closure__ or (), strict=True))
+    if "__classdict__" not in cells:
+        return False
+    # The namespace its scope's cell holds (an empty cell, none), which its class's creation wrote it into.
+    return any(type(namespace) is dict and namespace.get("__annotate_func__") is member
+               for namespace in gc.get_referents(cells["__classdict__"]))
 
 
 def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]:
@@ -248,7 +266,7 @@ def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]
     descriptor wraps (`wrapped`), anything else as itself. Of Python's own entries (`__dict__`, `__doc__`,
     `__annotations__`) only the methods the user wrote (`__call__`), which a call runs; the rest are its
     machinery's, the methods a dataclass makes among them, which the class's description states, its
-    annotations' (`_ANNOTATIONS`), the
+    annotations' (`_annotations_kept`), the
     state `abc.ABCMeta` writes into every class it makes (`_ABC_STATE`), a Grain transform's among them, the
     descriptor Python makes for each of a class's own slots (mangled or not), and a generated field's
     default where the class attribute still holds it, which `generated_fields` states with its factory:
@@ -261,7 +279,7 @@ def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]
     for name, member in sorted(vars(held).items()):
         member = wrapped(member)
         if ((name.startswith("__") and name.endswith("__") and not hand_written(member, own))
-                or name in _ANNOTATIONS or isinstance(member, _ABC_STATE)
+                or _annotations_kept(held, name, member) or isinstance(member, _ABC_STATE)
                 or (name in defaults and member is defaults[name])
                 or (isinstance(member, types.MemberDescriptorType) and member.__objclass__ is held)):
             continue
