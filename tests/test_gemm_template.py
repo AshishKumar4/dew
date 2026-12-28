@@ -448,7 +448,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
     def ref_loss(x_, dy_, g_):
         dw = _kernel_gradient(x_, dy_, SIZES)
         out = (dw * g_[:, None, None]).astype(jnp.float32)
-        weights = jnp.arange(1, out.size + 1, dtype=jnp.float32).reshape(out.shape) * 1e-3
+        weights = ((jnp.arange(out.size, dtype=jnp.float32) % 9) - 4.0).reshape(out.shape) * 0.125
         return jnp.sum(out * weights), out
 
     (_, want_out), want_grads = jax.value_and_grad(
@@ -463,7 +463,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
 
     def sharded_loss(x_, dy_, g_):
         out = sharded_run(x_, dy_, g_)
-        weights = jnp.arange(1, out.size + 1, dtype=jnp.float32).reshape(out.shape) * 1e-3
+        weights = ((jnp.arange(out.size, dtype=jnp.float32) % 9) - 4.0).reshape(out.shape) * 0.125
         return jnp.sum(out * weights), out
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
@@ -482,7 +482,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
     for idx, (got_g, want_g) in enumerate(zip(got_grads, want_grads, strict=True)):
         got_2d = got_g[:, None] if got_g.ndim == 1 else got_g
         want_2d = want_g[:, None] if want_g.ndim == 1 else want_g
-        assert_rows_near(got_2d, want_2d, f"sharded_gemm_t_grad_{idx}", scaled=1e-3)
+        assert_rows_near(got_2d, want_2d, f"sharded_gemm_t_grad_{idx}", scaled=1e-4)
 
     # Native `sm103` compile-only executable keeps the fused `rime.grouped_tgmm` kernel per shard
     # with zero post-GSPMD `all-gather`.

@@ -117,11 +117,14 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
         def loss_native(b_, x_, w_, c_):
             return jnp.sum(fwd(x_, w_, b_).astype(jnp.float32) * c_)
 
-        bwd_fn = jax.grad(loss_native, argnums=(0, 1, 2))
-        bwd_shapes = tuple(a.shape for a in jax.eval_shape(bwd_fn, bs, xs, w_sds, cs))
+        bwd_fn = jax.value_and_grad(loss_native, argnums=(0, 1, 2))
+        val_sds, grad_sds = jax.eval_shape(bwd_fn, bs, xs, w_sds, cs)
+        assert val_sds.shape == (), val_sds
+        bwd_shapes = tuple(a.shape for a in grad_sds)
         assert bwd_shapes == (bs.shape, xs.shape, w_sds.shape), bwd_shapes
         low_bwd = jax.jit(bwd_fn).lower(bs, xs, w_sds, cs)
         bwd_launches = reached_operations(low_bwd, rime_launch)
+        bwd_hooks = reached_operations(low_bwd, hook_attrs)
         if mapped_w:
             assert {"rime.grouped_gmm", "rime.batched_gemm", "rime.grouped_tgmm"} <= set(bwd_launches), (
                 mapped_w, mapped_bias, bwd_launches,
@@ -129,6 +132,7 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
         else:
             assert bwd_launches.count("rime.gemm") >= 2, (mapped_w, mapped_bias, bwd_launches)
             assert "rime.grouped_tgmm" in bwd_launches, (mapped_w, mapped_bias, bwd_launches)
+        assert any("hook" in attrs for attrs in bwd_hooks), (mapped_w, mapped_bias, bwd_hooks)
         (bwd_mod,) = hlo.compiled_modules(low_bwd.compile())
         bwd_rime = sum(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(bwd_mod))
         assert bwd_rime >= 3, (mapped_w, mapped_bias, bwd_rime)
