@@ -347,7 +347,9 @@ def test_a_closure_is_kept_beside_the_compilation_cache_and_an_unwritable_one_ke
     refused = fresh(KEPT, platforms="cpu", cache_dir=refusing, variables=OWN)
     assert len(first["kept"]) == 1 and first["logged"] == [] and again == first
     assert refused["digest"] == first["digest"]
-    assert len(refused["logged"]) == 1 and "not kept" in refused["logged"][0], refused
+    assert len(refused["logged"]) == 1, refused
+    assert [path.name for path in refusing.iterdir()] == ["dew-code"], refused
+    assert (refusing / "dew-code").read_text() == "a file, no directory", refused
 
 
 SHARED = """
