@@ -22,6 +22,7 @@ from dew.nn.mixer_base import PassKV
 from dew.nn.visibility import window_sides
 
 if TYPE_CHECKING:
+    from dew.nn.inputs import AttentionMetadata
     from dew.nn.mixers.attention import _Masking
 
 
@@ -95,6 +96,17 @@ def joined(shared: PassKV, key: jax.Array, value: jax.Array, key_places) -> Sour
     return Sources(jnp.concatenate([shared.keys, key], axis=-3),
                    jnp.concatenate([shared.values, value], axis=-3),
                    jnp.concatenate([shared.key_places, jnp.broadcast_to(key_places, (rows, keys))], axis=-1))
+
+
+def real_tokens(metadata: AttentionMetadata | None, segment_ids) -> jax.Array | None:
+    """A call's tokens' own validity `[B, S]`, from its coordinates' validity and its packed documents (an id
+    of 0 a padding slot's, `counted_places`), before a caller's key validity or mask narrows what it shows or
+    replaces its documents: what a later pass's windows count, on either branch (`sources`, `windowed`);
+    None where every slot is real."""
+    valid = None if metadata is None or metadata.valid is None else jnp.asarray(metadata.valid, bool)
+    ids = (None if segment_ids is None or isinstance(segment_ids, CrossDocuments)
+           else jnp.asarray(segment_ids) != 0)
+    return ids if valid is None else valid if ids is None else valid & ids
 
 
 def counted(real: jax.Array) -> jax.Array:

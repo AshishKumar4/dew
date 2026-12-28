@@ -1499,11 +1499,11 @@ class CausalSelfAttention(nn.Module):
         cached = isinstance(documents, CrossDocuments)
         if (cached or groups != _Groups()) and chosen_attention() != 'auto':
             implementation = masked()
-        valid = real = prefix_valid
+        valid, real = prefix_valid, pass_keys.real_tokens(attention_metadata, segment_ids)
         if (prefix is None and not cached and attention_metadata is not None
                 and (decode or (attention_metadata.valid is not None
                                 and not self._causal_implies_right_padding(attention_metadata, causal)))):
-            valid = real = None if decode else attention_metadata.valid
+            valid = None if decode else attention_metadata.valid
             if decode or chosen_attention() != 'auto':
                 implementation = masked()
         anchor = None
