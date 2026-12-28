@@ -509,6 +509,34 @@ def test_a_norm_activation_reused_across_numerics_takes_each_runs_own_programs()
         np.testing.assert_array_equal(one, other, strict=True)
 
 
+_GAIN = [2.0]
+
+
+def test_a_norm_activation_reading_a_fact_is_translated_again_where_it_answers_otherwise():
+    """An activation after the norm whose arithmetic a declared fact chooses (`_facts.traced_fact`, as a
+    model's quantization rule is): its kept epilogue programs hold where the fact answers as when they were
+    made, are made again where it answers otherwise, and a trace taking them reads the fact as their making
+    did (`hooks.DerivedOnce`, `dew._cache.holding`)."""
+    from dew import _facts
+    from dew._rime import rows_dispatch
+
+    @_facts.traced_fact
+    def gain() -> float:
+        return _GAIN[0]
+
+    def scaled(y):
+        return y * gain()
+
+    _GAIN[0] = 2.0
+    first = rows_dispatch.epilogue_programs(scaled, shape=(2, 3, 31))
+    _GAIN[0] = 3.0
+    second = rows_dispatch.epilogue_programs(scaled, shape=(2, 3, 31))
+    with _facts.recording() as reads:
+        again = rows_dispatch.epilogue_programs(scaled, shape=(2, 3, 31))
+    assert first.programs is not None and first != second and again == second
+    assert any(question[0].endswith(".gain") for question in reads), reads
+
+
 def test_a_norm_activations_kept_programs_hold_no_activation_alive():
     """A static activation's epilogue programs kept for its next norm (`rows_dispatch._ANALYSED`) hold no
     reference to it: a closure made for one norm and dropped is collected."""

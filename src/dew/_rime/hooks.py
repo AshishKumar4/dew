@@ -10,6 +10,7 @@ them). A function that reads anything else (a reduction, a product, a slice acro
 has no program: `Untranslatable` names what it read, and its call keeps XLA's route for it, reported where its
 route is chosen."""
 
+import collections
 import dataclasses
 import functools
 import math
@@ -229,28 +230,26 @@ class _LiftedCall:
 
 
 class DerivedOnce[T]:
-    """What a caller derived of a hook at each domain (its programs, its verdict), kept while the hook lives
-    where its identity names it (a function or a partial, its code and closure its own) and held apart from
-    it: a value is detached data (texts, reasons), never the hook, a trace's operand or an exception whose
-    traceback reaches either, so holding it keeps nothing alive. A domain names everything the derivation
-    read beside the hook (its shapes, dtypes and trace context, `options.trace_context`)."""
+    """What a caller derives of a hook at each domain (its programs, its verdict), made once and held while
+    the hook lives where its identity names it (a function or a partial, its code and closure its own),
+    by the domain beside this trace's context, its facts apart (`options.trace_context`), and validated and
+    replayed by the facts its making read (`dew._cache.holding`: a model's quantization rule, which a hook
+    may read, among them). A value is detached data (texts, reasons), never the hook, a trace's operand or an
+    exception whose traceback reaches either, so holding it keeps nothing alive; a hook its value names
+    (its type's own hash) is derived at each call."""
 
-    def __init__(self) -> None:
-        self._held: weakref.WeakKeyDictionary[Callable, dict[Hashable, T]] = weakref.WeakKeyDictionary()
+    def __init__(self, held: int) -> None:
+        self._held: weakref.WeakKeyDictionary[Callable, collections.OrderedDict] = weakref.WeakKeyDictionary()
+        self._bound = held
 
-    @staticmethod
-    def _named(fn: Callable) -> bool:
-        return type(fn).__hash__ is object.__hash__ and getattr(type(fn), "__weakrefoffset__", 0) != 0
+    def __call__(self, fn: Callable, domain: Hashable, make: Callable[[], T]) -> T:
+        from dew import _cache
+        from dew.nn.kernels import options
 
-    def get(self, fn: Callable, domain: Hashable) -> T | None:
-        """What was derived of `fn` at `domain`, None where nothing was or `fn` is no hook its identity
-        names."""
-        return self._held.get(fn, {}).get(domain) if self._named(fn) else None
-
-    def keep(self, fn: Callable, domain: Hashable, value: T) -> None:
-        """Hold `value`, derived of `fn` at `domain`, where `fn` is a hook its identity names."""
-        if self._named(fn):
-            self._held.setdefault(fn, {})[domain] = value
+        if type(fn).__hash__ is not object.__hash__ or getattr(type(fn), "__weakrefoffset__", 0) == 0:
+            return make()
+        held = self._held.setdefault(fn, collections.OrderedDict())
+        return _cache.holding(held, (domain, options.trace_context(facts_apart=True)), make, self._bound)
 
 
 class Lifted(NamedTuple):

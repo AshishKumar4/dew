@@ -263,26 +263,20 @@ def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept
     return codes, formats.laid_scales(scales, tiled, whole_tiles), *values
 
 
-_GATED: _rime_hooks.DerivedOnce[tuple[str | None, str | None]] = _rime_hooks.DerivedOnce()
-"""Each gated activation its identity names translated at each domain and trace context (`gated_program`):
-its program's text, or why none, never the exception that said so."""
+_GATED: _rime_hooks.DerivedOnce[tuple[str | None, str | None]] = _rime_hooks.DerivedOnce(16)
+"""Each gated activation its identity names translated at each domain (`gated_program`): its program's
+text, or why none, never the exception that said so."""
 
 
 def gated_program(activation, out_dtype, shape: tuple[int, ...]) -> str | ValueError:
     """The gated activation's element program over the joined product's halves, bound on its real logical
     domain `shape` so a shape-dependent activation reads the real half-width: each half's fp32 tile cast to
-    `out_dtype`, the activation, its value cast to `out_dtype` again, traced once under this trace's context
-    (`hooks.program_of`), the graph its captures are read from too, and once for an activation its identity
-    names (`_GATED`); where none of Rime's states it, why (`hooks.Untranslatable`)."""
-    from dew.nn.kernels import options
-
-    dtype = jnp.dtype(out_dtype)
-    domain = (dtype, tuple(int(d) for d in shape), options.trace_context())
-    if (held := _GATED.get(activation, domain)) is None:
-        held = _gated_verdict(activation, dtype, domain[1])
-        if held != (None, _GATED_DYNAMIC):
-            _GATED.keep(activation, domain, held)
-    text, refusal = held
+    `out_dtype`, the activation, its value cast to `out_dtype` again, traced once (`hooks.program_of`), the
+    graph its captures are read from too, and once for an activation its identity names at each domain,
+    context and the facts its trace read (`_GATED`); where none of Rime's states it, why
+    (`hooks.Untranslatable`)."""
+    dtype, domain = jnp.dtype(out_dtype), tuple(int(d) for d in shape)
+    text, refusal = _GATED(activation, (dtype, domain), lambda: _gated_verdict(activation, dtype, domain))
     return _rime_hooks.Untranslatable(refusal) if text is None else text
 
 

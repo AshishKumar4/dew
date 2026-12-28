@@ -424,9 +424,19 @@ def _paired(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, ...], dtype)
         jax.ShapeDtypeStruct(shape, dtype))
 
 
-_ANALYSED: hooks.DerivedOnce[Epilogue] = hooks.DerivedOnce()
-"""Each static norm activation its identity names, its epilogue programs (or their absence) at each domain
-and trace context (`analyze_activation`)."""
+_ANALYSED: hooks.DerivedOnce[Epilogue | None] = hooks.DerivedOnce(16)
+"""Each norm activation its identity names, its epilogue programs (or why none; None where it captures a
+dynamic operand) at each domain (`analyze_activation`)."""
+
+
+def _static_epilogue(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, ...], dtype,
+                     with_epilogue: bool) -> Epilogue | None:
+    """`fn`'s epilogue (`_translated`, where asked) from one trace of it and its slope (`_paired`); None
+    where that trace captures a dynamic operand, which `analyze_activation` lifts."""
+    paired = _paired(fn, shape, dtype)
+    if any(hooks.is_dynamic_capture(const) for const in paired.consts):
+        return None
+    return _translated(paired, shape) if with_epilogue else Epilogue(None, None)
 
 
 def analyze_activation(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, ...],
@@ -435,22 +445,17 @@ def analyze_activation(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, .
     """Analyze a norm activation once on its real `(shape, dtype)` domain under this trace's context: it and
     its slope traced together (`_paired`), its dynamic captures lifted (`hooks.lift_captures`, its
     derivative's among them) where it holds any, else (when `with_epilogue`) its static fp32 element
-    programs translated from that graph. A static activation its identity names is analysed once at each
-    domain and context (`_ANALYSED`: a run's numerics, which an activation's slope may read, among them)."""
-    from dew.nn.kernels import options
-
+    programs translated from that graph. An activation its identity names is analysed once at each domain,
+    context and the facts its trace read (`_ANALYSED`: a run's numerics, which an activation's slope may
+    read, and a model's quantization rule among them)."""
     shape, dtype = tuple(int(size) for size in shape), jnp.dtype(dtype)
-    domain = (shape, dtype, with_epilogue, options.trace_context())
-    if (held := _ANALYSED.get(fn, domain)) is not None:
-        return ActivationAnalysis(fn, (), held)
-    paired = _paired(fn, shape, dtype)
-    if any(hooks.is_dynamic_capture(const) for const in paired.consts):
-        lifted = hooks.lift_captures(fn, (jax.ShapeDtypeStruct(shape, dtype),), with_jvp=True)
-        return ActivationAnalysis(lifted.fn, lifted.operands,
-                                  Epilogue(None, DYNAMIC_ACTIVATION if with_epilogue else None))
-    epilogue = _translated(paired, shape) if with_epilogue else Epilogue(None, None)
-    _ANALYSED.keep(fn, domain, epilogue)
-    return ActivationAnalysis(fn, (), epilogue)
+    epilogue = _ANALYSED(fn, (shape, dtype, with_epilogue),
+                         lambda: _static_epilogue(fn, shape, dtype, with_epilogue))
+    if epilogue is not None:
+        return ActivationAnalysis(fn, (), epilogue)
+    lifted = hooks.lift_captures(fn, (jax.ShapeDtypeStruct(shape, dtype),), with_jvp=True)
+    return ActivationAnalysis(lifted.fn, lifted.operands,
+                              Epilogue(None, DYNAMIC_ACTIVATION if with_epilogue else None))
 
 
 def epilogue_programs(fn: Callable[[jax.Array], jax.Array], *, shape: tuple[int, ...]) -> Epilogue:
