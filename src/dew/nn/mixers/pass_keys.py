@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.layout import prefix_sum
-from dew.nn.attention import AttentionImpl, chosen_attention
+from dew.nn.attention import AttentionImpl
 from dew.nn.attention_masks import KeyBits, visibility_mask
 from dew.nn.documents import CrossDocuments, document_begins
 from dew.nn.kernels.hooks import NO_HOOK, Hook, prologued
@@ -223,6 +223,5 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
             implementation=mask_kernel(masking.query, laid.key, decode=False))
     laid = sources(shared, masking.key, masking.value, masking.key_places, documents=documents,
                    valid=masking.valid, real=real, runs=runs, window=masking.window, width=width)
-    implementation = (masking.implementation if chosen_attention() == 'auto'
-                      else mask_kernel(masking.query, laid.key, decode=False))
-    return masking._replace(**laid._asdict(), causal=False, window=None, implementation=implementation)
+    # The call's own request, its kernel reading both sources' runs or refusing them (`key_runs`).
+    return masking._replace(**laid._asdict(), causal=False, window=None)

@@ -2262,7 +2262,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         documents=None if segment_ids is None else 'cross' if cross else 'own',
         aligned=cross and (causal or sliding_window is not None), max_segments=max_segments,
         lengths=key_value_seq_lengths is not None, starts=key_value_seq_starts is not None,
-        blocks=grouped,
+        blocks=grouped, runs=key_runs is not None,
         spans_only=(grouped or key_valid is not None or key_runs is not None or query_slots is not None
                     or (places is not None and sliding_window is not None)),
         mask=mask is not None, bias=bias is not None,
