@@ -236,11 +236,19 @@ _ABC_STATE = type(vars(abc.ABC)["_abc_impl"])
 statement of the user's code holds (`members`)."""
 
 
+_ANNOTATIONS = frozenset({"__annotate__", "__annotate_func__", "__annotations_cache__"})
+"""The entries Python 3.14 keeps in a class for its annotations (PEP 649): the function its compiler makes
+of them, which closes over the class's namespace, and the dict it caches, machinery as Python 3.12's
+`__annotations__` was (`members`); a generated field's annotation its description states
+(`generated_fields`)."""
+
+
 def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]:
     """What a class or a module of the user's holds, by name, in order: a method as the function its
     descriptor wraps (`wrapped`), anything else as itself. Of Python's own entries (`__dict__`, `__doc__`,
     `__annotations__`) only the methods the user wrote (`__call__`), which a call runs; the rest are its
-    machinery's, the methods a dataclass makes among them, which the class's description states, the
+    machinery's, the methods a dataclass makes among them, which the class's description states, its
+    annotations' (`_ANNOTATIONS`), the
     state `abc.ABCMeta` writes into every class it makes (`_ABC_STATE`), a Grain transform's among them, the
     descriptor Python makes for each of a class's own slots (mangled or not), and a generated field's
     default where the class attribute still holds it, which `generated_fields` states with its factory:
@@ -253,7 +261,7 @@ def members(held, own: Callable[[str | None], bool] = own_source) -> list[tuple]
     for name, member in sorted(vars(held).items()):
         member = wrapped(member)
         if ((name.startswith("__") and name.endswith("__") and not hand_written(member, own))
-                or isinstance(member, _ABC_STATE)
+                or name in _ANNOTATIONS or isinstance(member, _ABC_STATE)
                 or (name in defaults and member is defaults[name])
                 or (isinstance(member, types.MemberDescriptorType) and member.__objclass__ is held)):
             continue
