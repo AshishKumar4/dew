@@ -332,8 +332,6 @@ def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wi
     the fp32 reference staging the contract's roundings (the column's scale `max |v| / 127.5`, its column
     `scale / 127.5`, the codes' product times it), against (1 + 2^-10) * (127 / 127.5)^2 in float64, never a
     bf16 rounding of it (2^-9 away); and the value's gradient is its cotangent, 1 + 2^-10, whole."""
-    from dew.nn.attention_quantized import PER_BOUND
-
     model = _quantized_attention(causal=True, sliding_window=1)
     query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
     wide = 1 + 2.0 ** -10
@@ -344,7 +342,7 @@ def test_a_quantized_call_of_wider_values_keeps_its_output_and_value_gradient_wi
         return (jnp.full((1, 16, 2, 64), wide, jnp.float32),)
 
     def staged(value):
-        column = value * jnp.float32(PER_BOUND) * jnp.float32(PER_BOUND)
+        column = value * jnp.float32(1 / 127.5) * jnp.float32(1 / 127.5)
         return jnp.float32(127 * 127) * column
 
     def exact(value):
