@@ -78,7 +78,7 @@ def test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints(tmp_path
             resumed.checkpoints.save_local(3, dataclasses.replace(restored, variables=poisoned), None)
     # A ranked weights-only save (a best's) whose optimizer state, which it does not write, holds a
     # non-finite value is refused alike: the writer checks the state whole before it selects the model it
-    # writes (`_Laid.held`), as training.md's checkpoints and resume state.
+    # writes (`stored_fields`), as training.md's checkpoints and resume state.
     moments = jax.tree.map(lambda leaf: jnp.full_like(leaf, jnp.nan)
                            if jnp.issubdtype(leaf.dtype, jnp.inexact) else leaf,
                            optax.adam(0.1).init(restored.variables))
@@ -343,7 +343,7 @@ def test_a_run_handed_a_state_inside_an_update_ends_at_that_updates_start_and_re
 
 @pytest.mark.parametrize("held", ["the update's start", "its window", "a window a commit emptied"])
 def test_a_step_an_earlier_dew_saved_inside_an_update_is_refused_exact_and_begun_again_relaxed(
-        tmp_path, held):
+        tmp_path, monkeypatch, held):
     """An earlier Dew saved a step inside an update too: as the weights its last update left with the data
     position the update began at, or with the window it had pooled so far. No resume continues that update:
     an exact one refuses the step by name, and a relaxed one begins the update again from the position saved,
@@ -351,11 +351,13 @@ def test_a_step_an_earlier_dew_saved_inside_an_update_is_refused_exact_and_begun
     decides, not that it holds one: a step the format before saved where a commit had emptied its window,
     kept whole with no occupancy of its own, resumes exactly. A placement of the step for training
     (`Trainer.place`) is admitted as a fit's resume is."""
-    from dew.checkpoints._laid import _Laid
+    import dew.checkpoints
 
-    class Whole(_Laid):
-        def held(self, state, *, weights_only: bool):
-            return state
+    def earlier(checkpoints: Checkpoints, step: int, state, **saved) -> None:
+        """`state` saved as an earlier Dew saved it, as it stood, its window too (`stored_fields`)."""
+        with monkeypatch.context() as patched:
+            patched.setattr(dew.checkpoints, "stored_fields", lambda state, *, weights_only: state)
+            checkpoints.save(step, state, **saved)
 
     def trainer(resume: str = "exact", **made):
         return make_trainer(tmp_path, accumulation=2, advanced=TrainerAdvanced(data_resume=resume), **made)
@@ -369,8 +371,8 @@ def test_a_step_an_earlier_dew_saved_inside_an_update_is_refused_exact_and_begun
         assert committed.window is not None
         emptied = dataclasses.replace(committed.window, fill=None)
         with trainer().checkpoints as checkpoints:
-            checkpoints.save(2, committed.with_window(emptied), saved=positioned(2), share=DataPartition(),
-                             _laid=Whole())
+            earlier(checkpoints, 2, committed.with_window(emptied), saved=positioned(2),
+                    share=DataPartition())
         resumed = trainer().fit(dataset(), steps=4, log_every=100)
         jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
         return
@@ -378,7 +380,7 @@ def test_a_step_an_earlier_dew_saved_inside_an_update_is_refused_exact_and_begun
     assert int(inside.window.fill) == 1
     with trainer().checkpoints as checkpoints:
         if held == "its window":
-            checkpoints.save(3, inside, saved=positioned(3), share=DataPartition(), _laid=Whole())
+            earlier(checkpoints, 3, inside, saved=positioned(3), share=DataPartition())
         else:
             checkpoints.save(3, inside.with_window(None), saved=positioned(2), share=DataPartition(),
                              control={"window_from": 2, "window_accumulation": 2})

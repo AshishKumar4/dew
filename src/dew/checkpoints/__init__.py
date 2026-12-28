@@ -81,7 +81,7 @@ from dew.checkpoints._handlers import (
     _local_types,
 )
 from dew.checkpoints._integrity import _digest, digest_paths
-from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
+from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot, laid_out, stored_fields
 from dew.checkpoints._legacy import (
     Migration,
     _paths,
@@ -591,12 +591,12 @@ def _filled(template, restored: dict, step: int):
     if (not isinstance(template.window_size, jax.ShapeDtypeStruct)
             and int(restored["window_size"]) != int(template.window_size)):
         raise ValueError("checkpoint accumulation window_size differs from this run")
-    from dew.state import CHECKPOINTED, OPTIONAL
+    from dew.state import CHECKPOINTED, LAID, OPTIONAL
     # A field no checkpoint holds (the narrow copies) starts over: the
     # template's are of its own parameters, not the restored ones. An optional one the checkpoint
-    # holds none of is None (`OPTIONAL`).
+    # holds none of is None (`OPTIONAL`). The state is read onto the template's form, which it keeps (`LAID`).
     started = {field.name: field.default for field in dataclasses.fields(template)
-               if field.name not in CHECKPOINTED}
+               if field.name not in CHECKPOINTED and field.name not in LAID}
     return template.replace(**restored, **started,
                             **{name: None for name in OPTIONAL if name not in restored})
 
@@ -1355,11 +1355,11 @@ class Checkpoints:
         """Write `state` under `step`, asynchronously, a train state with its rollout's tree of arrays where
         it holds one (`rollout`), which `rollout_state` reads back, and the run holding `tokenizer`, where
         given, the one the step's inference declaration (`artifact`) states the files of, before the step is
-        written (`dew.inference.tasks.hold_sources`): a committed step's tokenizer is in its run. A run's
-        trainer states how it laid the state out (`_Laid`): a pipeline's rows held apart are written each
-        array on part of the pool by the processes holding it, each leaf one global array placed alike on
-        every process, never a value each process holds of its own under one name, which Orbax refuses as
-        host-local.
+        written (`dew.inference.tasks.hold_sources`): a committed step's tokenizer is in its run. A train
+        state's form (`TrainState.form`), however its save is reached, writes its stacked runs as their
+        layers, a pipeline's rows each array on part of the pool by the processes holding it, each leaf one
+        global array placed alike on every process (never a value each process holds of its own under one
+        name, which Orbax refuses as host-local), and its host tables as held, their own rows recorded.
 
         `state` is a run's `TrainState`, or a mapping of arrays in its place for a state that is not a
         training run's, such as a simulation's, which has no optimizer, average or loss scale. `boxed` is the
@@ -1396,8 +1396,11 @@ class Checkpoints:
                                  "which a train state's save records")
             snapshot = _Snapshot(_stored(dict(state)))
             self._writing = need(snapshot.tree)
+            rows, apart = NO_TABLES, False
         else:
             snapshot = self._stage_item(step, state, saved, share, rollout, _laid, weights_only=weights_only)
+            # The form the state is held in, its own (`TrainState.form`), however its save was reached.
+            rows, apart = laid_out(state)
         persistent = self._open()
         # The save in flight before it settled first (`_room.landed`), as Orbax's own save would raise its
         # failure where it waits for it.
@@ -1411,9 +1414,7 @@ class Checkpoints:
             # A run's trainer hands its objective's tokenizer (`Trainer`); a direct save holds none.
             self._hold(artifact, tokenizer)
             profiles = None if weights_only else _profiles_at(snapshot.tree)
-            held, frozen, paths = self._frozen(
-                snapshot.tree, _laid.held_apart, frozen_ema=_laid.frozen_ema,
-                rows=NO_TABLES if _laid.staging is None else _laid.staging.tables)
+            held, frozen, paths = self._frozen(snapshot.tree, apart, frozen_ema=_laid.frozen_ema, rows=rows)
             state_tree, deltas, profile_deltas = (
                 _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded)
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
@@ -1427,8 +1428,8 @@ class Checkpoints:
         identity = _save or generation()
         enc = DELTA_ENCODING if (deltas or profile_deltas) else None
         custom = {**step_record(state_tree, deltas, _laid, control, artifact, identity,
-                                profile_deltas=profile_deltas, delta_encoding=enc,
-                                full_tree=snapshot.tree),
+                                profile_deltas=profile_deltas, delta_encoding=enc, full_tree=snapshot.tree,
+                                tables=rows),
                   "profiles": profile_metadata, "rankings": rules,
                   "primary": primary or (rankings[0].metric if rankings else None),
                   "weights_only": weights_only, "frozen": frozen, "tree": isinstance(state, Mapping),
@@ -1440,7 +1441,7 @@ class Checkpoints:
         held, self._provisional = self._provisional, step if provisional else None
         try:
             with region("checkpoint.submit"), self._storage():
-                self._submit(persistent, step, payloads, scores, custom, _laid.held_apart)
+                self._submit(persistent, step, payloads, scores, custom, apart)
         except BaseException:
             self._staged.pop(step)
             self._provisional = held
@@ -1824,6 +1825,7 @@ class Checkpoints:
         held to (`_check_placement`). A non-finite state is refused before the previous local step is touched
         (`refuse_non_finite`): a local copy is the one a restarted node reads first."""
         snapshot = self._stage_item(step, state, saved, share, rollout, _laid)
+        rows, apart = laid_out(state)
         written = placement(snapshot.tree)
         grids = Grid.each({name: leaf for name, leaf in snapshot.tree.items() if name != 'position'})
         coded, deltas, profile_deltas = snapshot.encoded
@@ -1843,12 +1845,12 @@ class Checkpoints:
         with region("checkpoint.submit_local"):
             local.save(
                 step,
-                args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, _laid.held_apart)),
+                args=ocp.args.PyTreeSave(state_tree, save_args=save_args(state_tree, apart)),
                 force=True,
                 custom_metadata={
                     **step_record(state_tree, deltas, _laid, control, artifact, identity,
-                                  profile_deltas=profile_deltas, delta_encoding=enc,
-                                  full_tree=snapshot.tree),
+                                  profile_deltas=profile_deltas, delta_encoding=enc, full_tree=snapshot.tree,
+                                  tables=rows),
                     "profiles": profile_metadata,
                     "processes": jax.process_count(),
                     "placement": written,
@@ -1871,7 +1873,7 @@ class Checkpoints:
         if weights_only and rollout is not None:
             raise ValueError("a weights-only snapshot resumes nothing, so it holds no rollout's state")
         refuse_non_finite(state, step, lambda: self.latest)
-        state = laid.held(state, weights_only=weights_only)
+        state = stored_fields(state, weights_only=weights_only)
         state_tree = {name: _stored(getattr(state, name)) for name in held_fields(weights_only=weights_only)}
         if rollout is not None:
             state_tree['rollout'] = _stored(dict(rollout))

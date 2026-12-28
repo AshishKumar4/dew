@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
     from dew.checkpoints._laid import _Laid
     from dew.data.dataset import DataPartition
+    from dew.distributed.held_rows import HeldRows
 
 
 # These counters identify the progress of the saved arrays. A later evaluation can change its stop
@@ -137,18 +138,17 @@ def saved_under(checkpoints: Checkpoints, step: int, key: str) -> JSON:
 def step_record(tree: Mapping[str, object], deltas: Mapping[str, list[str]], laid: _Laid,
                 control: dict | None, artifact: JSON, identity: str, *,
                 profile_deltas: Mapping[str, list[str]] | None = None,
-                delta_encoding: str | None = None, full_tree: Mapping) -> dict:
+                delta_encoding: str | None = None, full_tree: Mapping, tables: HeldRows) -> dict:
     """Metadata shared by both tiers. The control snapshot belongs to this exact update. Record the
-    writer's environment when the step carries a cursor, so data resume can explain a mismatch."""
+    writer's environment when the step carries a cursor, so data resume can explain a mismatch, and each
+    host table's own rows, which the state's form (`tables`) holds padded past (row 19475)."""
     from dew.checkpoints._packed import packed_fields
     from dew.data.plan import running_environment
 
     return {"deltas": dict(deltas), "control": copy.deepcopy(control or {}), "rung": laid.rung,
             "packed": packed_fields(full_tree),
             "artifact": artifact, "training": laid.training, "boxed": boxed_record(laid.boxed),
-            # Each host table's own rows, which its placement holds padded past (row 19475).
-            **({"held": laid.staging.tables.record()}
-               if laid.staging is not None and laid.staging.tables.entries else {}),
+            **({"held": tables.record()} if tables.entries else {}),
             "keys": key_record(tree), "save": identity,
             **({"profile_deltas": dict(profile_deltas)} if profile_deltas else {}),
             **({"delta_encoding": delta_encoding} if delta_encoding is not None else {}),

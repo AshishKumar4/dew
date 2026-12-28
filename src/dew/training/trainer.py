@@ -529,8 +529,8 @@ class Trainer(Generic[Loss, Effects]):
     @in_trainer_scope
     def stored(self, state: TrainState) -> TrainState:
         """`state` with a stage-local run's layers on `layers_N`, whole on every stage, every mirror alike,
-        each host table at its own rows: for a reader by layer name (an export), each layer on each device."""
-        return self._staging.tables.trimmed(self._staging.stored(state))
+        each host table at its own rows, as its own form says (`TrainState.form`): for an export."""
+        return state if state.form is None else state.form.stored(state)
 
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
@@ -546,7 +546,7 @@ class Trainer(Generic[Loss, Effects]):
             state = self.initial_state(initializer, key)
             state = dataclasses.replace(state, variables=banked_frozen(
                 self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
-            return self._staging.tables.padded(self._staging.state(state, self._staging.staged))
+            return self._staging.laid(self._staging.state(state, self._staging.staged))
 
     @property
     def key(self) -> jax.Array:
@@ -1057,7 +1057,7 @@ class Trainer(Generic[Loss, Effects]):
         run.warmed = rung
         if self.checkpoints is not None:
             began = time.perf_counter()
-            admitting(self.device_mesh, "checkpoint programs", lambda: saved_programs(self, shapes_of(state)))
+            admitting(self.device_mesh, "checkpoint programs", lambda: saved_programs(shapes_of(state)))
             run.other += time.perf_counter() - began
         background = (jax.process_count() == 1 and self.rollout is None
                       and active_profile() is None and not self.phase_passes.phased
@@ -1333,7 +1333,7 @@ class Trainer(Generic[Loss, Effects]):
                 if run.preempted is not None:
                     raise Preempted(run.preempted)
                 returned = (trained if self._staging.stages > 1 else
-                            self._staging.stored(trained, consumed=True))
+                            self._staging.unstacked(trained, consumed=True))
                 if self.phase_passes.sampled is not None:
                     self._pass_draws.bind(returned, run.passes_words)
                 if after is not None:

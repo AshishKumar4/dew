@@ -2485,11 +2485,11 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
     returned = together(compiled_output_shapes(planned.executable)[0], frozen)
     with _collected(programs, _arguments):
         if trainer.checkpoints is not None:
-            saved_programs(trainer, returned)
+            saved_programs(returned)
         returned = dataclasses.replace(returned, compute=None)
         if trainer._staging.stages == 1:
             # One stage's fit unstacks its returned state onto its stored layers (`Trainer.fit`, row 7322).
-            returned = trainer._staging.stored(returned, consumed=True)
+            returned = trainer._staging.unstacked(returned, consumed=True)
     if plan is not None:
         if plan.after_programs is not None:
             with _collected(programs, _weights_among(trainer.objective._pipeline_weights(returned, None))):
