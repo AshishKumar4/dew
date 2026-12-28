@@ -1108,7 +1108,7 @@ class CausalSelfAttention(nn.Module):
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
         shared, key, prologues = self._pass_keys(kv_store, key, value, counted, segment_ids, prologues,
-                                                 decode, append, prefix)
+                                                 decode, append, prefix, attention_metadata)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
@@ -1568,7 +1568,7 @@ class CausalSelfAttention(nn.Module):
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
 
     def _pass_keys(self, kv_store: dict | None, key, value, places, documents, prologues, decode: bool,
-                   append, prefix) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
+                   append, prefix, metadata) -> tuple[PassKV | None, jax.Array, tuple[Hook, Hook] | None]:
         """A looped block's first pass's publication (`MixerContext.pass_kv`, `pass_keys.passed`) where this
         call is a later pass's, read beside its own keys (`pass_keys.sourced`), with the call's keys and
         prologues as both take them; else None, a first's."""
@@ -1578,7 +1578,7 @@ class CausalSelfAttention(nn.Module):
         if decode or append is not None or prefix is not None or self.qsa is not None:
             raise ValueError(f"{self.name}: a later pass reads its first pass's keys (`pass_kv`) in an "
                              "uncached call of a layer choosing no keys of its own (QSA's)")
-        return pass_keys.passed(kv_store, name, key, value, places, documents, prologues)
+        return pass_keys.passed(kv_store, name, key, value, places, documents, prologues, metadata)
 
     def _pass_kept[Chosen](self, kv_store: dict | None, choose: Callable[[], Chosen]) -> Chosen:
         """The keys a QSA call's queries read (`Kept`, `_mixed_kept`): what its indexer chooses (`choose`),

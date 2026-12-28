@@ -217,6 +217,106 @@ def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
                     "a later pass's windows across a padding hole", seeds=FEWEST_SEEDS)
 
 
+@pytest.mark.parametrize("pairwise", [False, True], ids=["its runs", "a caller's mask"])
+def test_a_later_pass_reads_none_of_the_keys_its_first_pass_hid(pairwise):
+    """A first pass whose call hides its middle key (`key_valid` [True, False, True]) publishes that
+    validity with its keys (`PassKV.valid`): a later pass of window 0 whose call hides none reads its first
+    pass's prefix but that key, on its runs or under a caller's mask (`pass_keys.sources`, `windowed`),
+    computing, as exactly, and differentiating, the hidden key's value taking no gradient, as the dense
+    oracle over both passes whose mask hides it from the second half's queries."""
+    length = 3
+    index, places = np.arange(length), np.arange(length)[None]
+    hidden = np.array([[True, False, True]])
+    causal = np.broadcast_to(index[:, None] >= index[None, :], (1, length, length))
+    layer = CausalSelfAttention(ctx=MixerContext(
+        emb_features=FEATURES, num_heads=4, num_kv_heads=2, head_dim=16, max_seq_len=2 * length,
+        pass_kv=NAME, pass_kv_window=0))
+    held = coordinates(segments=jnp.ones((1, length), jnp.int32), positions=jnp.asarray(places))
+    first_call = AttentionMetadata(coordinates=held, key_valid=jnp.asarray(hidden))
+    later_call = (AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(places)),
+                                    pairwise_mask=jnp.asarray(causal))
+                  if pairwise else AttentionMetadata(coordinates=held))
+
+    def passes(variables, first, later):
+        store = {}
+        layer.apply(variables, first, MixerCall(metadata=first_call, kv_store=store))
+        return layer.apply(variables, later, MixerCall(metadata=later_call, kv_store=store))
+
+    plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None))
+    own = causal & (index[:, None] == index[None, :])
+    mask = np.concatenate([np.concatenate([causal, np.zeros_like(causal)], -1),
+                           np.concatenate([causal & hidden[:, None, :], own], -1)], axis=1)
+    laid = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1))),
+                             pairwise_mask=jnp.asarray(mask),
+                             rotary_positions=jnp.asarray(np.concatenate([places] * 2, 1)))
+
+    def joined(variables, first, later):
+        both = jnp.concatenate([first, later], axis=1)
+        return plain.apply(variables, both, MixerCall(metadata=laid))[:, length:]
+
+    variables = layer.init(jax.random.key(0), jnp.zeros((1, length, FEATURES)))
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        drawn = jax.tree.map(lambda leaf, at: jax.random.normal(at, leaf.shape, leaf.dtype) * 0.2,
+                             variables, _keyed(variables, keys[0]))
+        first, later = (jax.random.normal(at, (1, length, FEATURES)) for at in keys[1:3])
+        return drawn, first, later, jax.random.normal(keys[3], (1, length, FEATURES))
+
+    assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(joined)), draw,
+                    "a later pass past the keys its first pass hid", seeds=FEWEST_SEEDS)
+
+
+def _later_under_cudnn(later: AttentionMetadata | None):
+    """An uncached two-pass layer of a later window of two in bf16, its first pass run as its run chooses,
+    its later pass (under `later`) within a run naming cuDNN (`generation.chosen`), traced for an H100: the
+    later pass's attention routes, or the kernel the host cannot lower it on (`Unlowerable`: cuDNN's on a
+    host with no GPU, which its route named)."""
+    from dew.nn.kernels.selection import Unlowerable
+
+    layer = _layer(2, dtype=jnp.bfloat16)
+    inputs = jax.ShapeDtypeStruct((ROWS, LENGTH, FEATURES), jnp.bfloat16)
+    variables = jax.eval_shape(layer.init, jax.random.key(0), inputs)
+
+    def run(variables, first, second):
+        store = {}
+        layer.apply(variables, first, MixerCall(kv_store=store))
+        with generation.chosen(attention="cudnn"), generation.routes() as routes:
+            try:
+                layer.apply(variables, second, MixerCall(metadata=later, kv_store=store))
+            except Unlowerable as refused:
+                return [refused.kernel]
+        return [route.kernel for route in routes if route.choice == generation.Choice.ATTENTION]
+
+    with generation.assumed("sm90"):
+        taken: list = []
+        jax.eval_shape(lambda *arguments: taken.extend(run(*arguments)), variables, inputs, inputs)
+    return taken
+
+
+def test_a_later_pass_naming_cudnn_is_refused_its_two_sources_runs_never_routed_elsewhere():
+    """A later pass over its two sources' runs within a run naming cuDNN keeps the request
+    (`pass_keys.sourced`), which cuDNN reads none of: refused by that requirement (`key_runs`), never handed
+    to another kernel as a route of its own."""
+    from dew.nn.kernels.selection import KernelRefused
+
+    with pytest.raises(KernelRefused) as refused:
+        _later_under_cudnn(None)
+    assert refused.value.first.code == "key_runs", refused.value
+
+
+def test_a_later_pass_under_a_callers_mask_naming_cudnn_runs_its_mask_on_cudnn():
+    """A later pass whose call states its visibility as a caller's pairwise mask, within a run naming cuDNN:
+    it reads both sources under the mask built over them (`pass_keys.windowed`), which the named cuDNN runs
+    as its dense bias (`attention.kernel_for_materialized_mask`), its attention routed to cuDNN, never xla
+    in its place."""
+    places = jnp.asarray(_places(SEGMENTS))
+    later = AttentionMetadata(coordinates=coordinates(positions=places),
+                              pairwise_mask=jnp.asarray(_visible(None)))
+    taken = _later_under_cudnn(later)
+    assert taken and set(taken) == {"cudnn"}, taken
+
+
 def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_source():
     """A later pass of a layer reading bidirectional blocks (`block_groups`, a block's tokens each seeing
     the block whole): its first pass's keys are those of its causal prefix and its own pass's those of its
@@ -333,10 +433,11 @@ def test_a_decode_step_carried_from_another_caches_keys_reads_both_as_one():
                     seeds=FEWEST_SEEDS, truth_fn=truth)
 
 
-def _sourced(seed, rows: int = 2, heads: int = 4):
+def _sourced(seed, rows: int = 2, heads: int = 4, gated: bool = False):
     """A draw of a later pass's call over its two sources laid one after the other (`pass_keys.sources`):
-    its queries, keys, values, runs and documents, and its output's cotangent."""
-    keys = jax.random.split(jax.random.key(seed), 6)
+    its queries, keys, values, runs and documents, its output gate's logits where `gated` (each slot's
+    own), and its output's cotangent."""
+    keys = jax.random.split(jax.random.key(seed), 7)
     query = jax.random.normal(keys[0], (rows, LENGTH, heads, 32))
     first, first_values, own, own_values = (jax.random.normal(at, (rows, LENGTH, 2, 32)) for at in keys[1:5])
     documents = jnp.asarray(np.resize(SEGMENTS, (rows, LENGTH)))
@@ -345,16 +446,29 @@ def _sourced(seed, rows: int = 2, heads: int = 4):
                              documents=documents, valid=None, real=documents != 0, runs=None, window=None,
                              width=2)
     assert laid.runs is not None and laid.documents is not None and laid.sources == LENGTH
-    return query, laid.key, laid.value, laid.runs, laid.documents, jax.random.normal(keys[5], query.shape)
+    gate = (jax.random.normal(keys[6], (*query.shape[:-1], 32)),) if gated else ()
+    return query, laid.key, laid.value, laid.runs, laid.documents, *gate, jax.random.normal(keys[5],
+                                                                                            query.shape)
 
 
-def _pulled(implementation: str, *, apart: bool, **call):
-    """The call over both sources on `implementation`, each on a launch of its own where `apart`, with
-    its gradients."""
-    def run(query, key, value, runs, documents, cotangent):
-        return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
+def _pulled(implementation: str, *, apart: bool, gated: bool = False, **call):
+    """The call over both sources on `implementation`, each on a launch of its own where `apart`, its
+    output gated by a sigmoid of its draw's gate logits where `gated`, with its gradients, the gate's
+    among them."""
+    from dew.nn.kernels.hooks import Hook, Kind, Side
+    from dew.nn.mixers.attention import _gate_of
+
+    def attended(q, k, v, runs, documents, *gate):
+        hook = Hook(_gate_of("sigmoid"), (Side(gate[0], Kind.OUTPUT),)) if gate else None
+        return attention.scaled_dot_product_attention(
             q, k, v, key_runs=runs, segment_ids=documents, implementation=implementation,
-            key_sources=LENGTH if apart else None, **call))(query, key, value, cotangent)
+            key_sources=LENGTH if apart else None, output_hook=hook, **call)
+
+    def run(query, key, value, runs, documents, *rest):
+        *gate, cotangent = rest
+        assert len(gate) == int(gated)
+        return with_gradients(lambda q, k, v, *g: attended(q, k, v, runs, documents, *g))(
+            query, key, value, *gate, cotangent)
     return run
 
 
@@ -452,21 +566,24 @@ def test_rimes_two_sources_of_a_causal_window_read_each_querys_own_key():
                     truth_fn=pulled("reference", apart=False))
 
 
+@pytest.mark.parametrize("gated", [False, True], ids=["ungated", "a nonconstant gate"])
 @pytest.mark.parametrize("exchange", [pytest.param("all-to-all", marks=pytest.mark.mesh(devices=2)),
                                       pytest.param("gather", marks=pytest.mark.mesh(devices=8))])
-def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
+def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange, gated):
     """A packed call over two sources on a mesh splitting its sequence (either exchange): each shard's
     kernel holds every key in its order and its queries' own runs and documents (the gather's, whose
     queries read nothing at a slot among the keys, `attention_parallel.visibility_refused`), so it still
     reads each source on a launch of its own, as many keys as the source holds, and computes and
-    differentiates as the call on one device does."""
+    differentiates as the call on one device does, and as the reference over both joined; its output gated
+    by each slot's own gate logits where given, applied past the exchange, the gate's pullback among
+    them."""
     from dew.training import MeshSpec
 
     axes, heads = ({"sequence": 2}, 4) if exchange == "all-to-all" else (
         {"fsdp": 2, "tensor": 2, "sequence": 2}, 6)
     rows = axes.get("fsdp", 1)
     mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
-    traced = jax.jit(_pulled("rime", apart=True))
+    traced = jax.jit(_pulled("rime", apart=True, gated=gated))
 
     def on_the_mesh(*arguments):
         # The mesh set around the jitted call, never inside a trace (JAX's `set_mesh` refuses one).
@@ -474,16 +591,16 @@ def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
             return traced(*arguments)
 
     def draw(seed):
-        return _sourced(seed, rows=rows, heads=heads)
+        return _sourced(seed, rows=rows, heads=heads, gated=gated)
 
     with jax.set_mesh(mesh):
         read = [aval.shape[1] for each in equations(jax.make_jaxpr(traced)(*draw(0)).jaxpr)
                 if each.primitive.name == "composite" and each.params["name"] == "rime.attention"
                 and isinstance(aval := each.invars[1].aval, ShapedArray)]
     assert read and set(read) == {LENGTH}, read
-    assert_as_exact(as_given(on_the_mesh), jax.jit(_pulled("rime", apart=True)), draw,
+    assert_as_exact(as_given(on_the_mesh), jax.jit(_pulled("rime", apart=True, gated=gated)), draw,
                     f"two sources apart through the {exchange}", seeds=FEWEST_SEEDS,
-                    truth_fn=_pulled("reference", apart=False))
+                    truth_fn=_pulled("reference", apart=False, gated=gated))
 
 
 def test_a_later_pass_reads_its_first_passs_keys_at_the_first_passs_angles():
