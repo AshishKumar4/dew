@@ -234,8 +234,11 @@ def hooked_program(body) -> tuple[str, bool]:
     if not opaque:
         return digest, True
     # Its parts held by identity named by it, each held here while the body is (`_PROGRAMS`), so no other
-    # body's parts take their ids: a local kernel never shares another's lowering in this process.
-    return hashlib.sha256(f"{digest} {[id(part) for part in opaque]}".encode()).hexdigest(), False
+    # body's parts take their ids: a local kernel never shares another's lowering in this process. A body
+    # held whole (`_local`) is named by its own id, read here alone: the entry holds it weakly, never in
+    # its value, so it and its constants go with their last user.
+    ids = [id(body) if part is _WHOLE else id(part) for part in opaque]
+    return hashlib.sha256(f"{digest} {ids}".encode()).hexdigest(), False
 
 
 def _hook_key(body) -> tuple[str, Sequence[object]]:
@@ -271,12 +274,17 @@ def _hook_key(body) -> tuple[str, Sequence[object]]:
     return digest, opaque
 
 
+_WHOLE = object()
+"""A local body's marker among its parts (`_local`): the body itself by identity, which `hooked_program`
+names by the id of the body it is asked of, so no entry's value holds its own key."""
+
+
 def _local(body, why: str, eqn) -> tuple[str, Sequence[object]]:
-    """`_hook_key`'s key of a body no process keys, its parts and itself held by identity, logged with why and
-    the equation that makes it so."""
+    """`_hook_key`'s key of a body no process keys, its parts and itself held by identity (`_WHOLE`), logged
+    with why and the equation that makes it so."""
     _log.debug("A hook's kernel is local: %s (%s, %s)", why, eqn.primitive.name, eqn.source_info.name_stack)
     digest, opaque = _rime.canonical_parameter_key(body, domain=_DOMAIN, sized=False, placed=False)
-    return digest, (*opaque, body)
+    return digest, (*opaque, _WHOLE)
 
 
 def _held_at(body, value) -> str:
