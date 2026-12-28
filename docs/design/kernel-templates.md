@@ -377,7 +377,7 @@ isolated when workers compile different placements and precision policies concur
 
 ## 9. One owner per math, and the deletions
 
-- **The portable CPU and TPU path is the algebra, run by a plain-JAX reference mainloop,** not a second implementation. Each template exposes it as one public `xla_mainloop(config)`, held to check 1 as every mainloop is (§6). Check 2 holds the native kernels as built: a GEMM's output element by element within its exact products, summed as the tensor cores sum them and rounded once into the output (`tests/native_certificates.py`), and the recurrence template's launches record by record against its step (`tests/recurrence_witness.py`); attention's are Rime's own gates. Tests hold every template to independent oracles:
+- **The portable CPU and TPU path is the algebra, run by a plain-JAX reference mainloop,** not a second implementation. Each template exposes it as one public `xla_mainloop(config)`, held to check 1 as every mainloop is (§6). Check 2 holds the native kernels as built: a GEMM's output element by element within its exact products, summed as the tensor cores sum them and rounded once into the output (`tests/native_certificates.py`); the recurrence's and attention's launches are Rime's, held by Rime's own gates. Tests hold every template to independent oracles:
   - naive softmax attention;
   - the token-by-token recurrence update;
   - `jnp.dot` at float64;
