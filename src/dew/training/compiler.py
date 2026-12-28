@@ -21,7 +21,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import _facts
 from dew._cache import Carried, untraced
 from dew._cleanup import attempted
-from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
+from dew._coordination import agreed, agreed_count, agreed_values, from_every_process, interrupts_held
 from dew._devices import cuda_lowering, deviceless
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
@@ -1628,9 +1628,11 @@ class StepCompiler[L, E](Ladder[L, E]):
 
         def kept() -> None:
             keep()
-            written = kept_steps.keep(name, packaged, mesh, reads, asked=asked if first else name)
-            if written is not None:
-                self._keeps.append(written)
+            # Handed to the drain as its thread begins (`_keep_rung`).
+            with interrupts_held():
+                written = kept_steps.keep(name, packaged, mesh, reads, asked=asked if first else name)
+                if written is not None:
+                    self._keeps.append(written)
         return kept
 
     def _counting(self, recorded: JSON, executable: jax.stages.Compiled, named: str | None
@@ -1638,8 +1640,10 @@ class StepCompiler[L, E](Ladder[L, E]):
         """The FLOP count of a plan's step (`plan_flops`), waited for at the end of the run it is planned for
         (`steps_kept`) from the moment it begins, whether the run takes the plan or not: a provisional plan
         searched again or abandoned, or one whose recording raised, leaves no count running past the run."""
-        flops = plan_flops(recorded, executable, named)
-        self._keeps.append(flops)
+        # Handed to the drain as it begins (`_keep_rung`).
+        with interrupts_held():
+            flops = plan_flops(recorded, executable, named)
+            self._keeps.append(flops)
         return flops
 
     def _rung_kept(self, record_path: Path | None, key: Mapping[str, JSON], recorded: JSON,
@@ -1650,7 +1654,15 @@ class StepCompiler[L, E](Ladder[L, E]):
         waited for at its end beside the steps it keeps (`steps_kept`)."""
         if record_path is None:
             return lambda: None
-        return lambda: self._keeps.append(kept_counted(record_path, key, recorded, rung, named, flops))
+        return functools.partial(self._keep_rung, record_path, key, recorded, rung, named, flops)
+
+    def _keep_rung(self, record_path: Path, key: Mapping[str, JSON], recorded: JSON, rung: dict[str, JSON],
+                   named: str | None, flops: futures.Future[StepFlops | None]) -> None:
+        """`kept_counted`'s write, handed to the run's drain (`steps_kept`) as it is registered, interrupts
+        held (`interrupts_held`): one landing between left the drain waiting on the count alone, the run
+        unwinding while its record was written and its failure lost (row 20811's review)."""
+        with interrupts_held():
+            self._keeps.append(kept_counted(record_path, key, recorded, rung, named, flops))
 
     def steps_kept(self) -> None:
         """Wait for every step kept for the run's next process to be written or to fail, and every plan's

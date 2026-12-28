@@ -14,6 +14,7 @@ the second (78.4 ms, docs/performance.md).
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib.metadata
 import logging
 import os
@@ -30,7 +31,7 @@ from jax.sharding import Mesh
 
 from dew import _cache
 from dew._code import Unscoped, reached, scoped_code, stated_class
-from dew._coordination import agreed_values, interrupts_held
+from dew._coordination import agreed_values, begun_behind, interrupts_held
 from dew._devices import FRACTIONS, device_memory, fraction_name
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
@@ -298,7 +299,9 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
     run's first steps do not wait for. A read of `path` in this process (`recorded_rung`) waits for it;
     its failure, the count's among it, is the future's. The write the count runs once done holds no
     executable: a count is held by its executable's weak key (`instrumentation.counting`), and one its
-    callback held would never go."""
+    callback held would never go. Written behind whoever ends the count, or hands on one already done
+    (`begun_behind`, which the process's end waits for), so none writes as it hands the record on: a compile
+    hands it to its drain with interrupts held (`StepCompiler._keep_rung`)."""
     written: futures.Future[None] = futures.Future()
     # Running as its readers take it, so none cancels the write the others wait for.
     written.set_running_or_notify_cancel()
@@ -312,12 +315,24 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
             if before is not None or recorded != chosen:
                 keep_rung(path, key, chosen)
         except BaseException as failed:
-            written.set_exception(failed)
+            ended(failed)
         else:
+            ended(None)
+
+    def ended(failed: BaseException | None) -> None:
+        if failed is None:
             written.set_result(None)
+        else:
+            written.set_exception(failed)
         with _WRITING_HELD:
             if _WRITING.get(path) is written:
                 del _WRITING[path]
+
+    def taken(counted: futures.Future[StepFlops | None]) -> None:
+        try:
+            begun_behind(functools.partial(write, counted), name="dew-rung-write", waiting=_waited)
+        except BaseException as failed:
+            ended(failed)
 
     # Registered and its write begun on the count, or neither: an interrupt landing between would leave a
     # write nothing ends, which the next read of `path` waits on (`recorded_rung`).
@@ -325,11 +340,15 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
         with _WRITING_HELD:
             before, _WRITING[path] = _WRITING.get(path), written
         if before is None:
-            flops.add_done_callback(write)
+            flops.add_done_callback(taken)
         else:
             # Once the write registered before it is done, so the plan kept last is the record.
-            before.add_done_callback(lambda _: flops.add_done_callback(write))
+            before.add_done_callback(lambda _: flops.add_done_callback(taken))
     return written
+
+
+def _waited() -> None:
+    _log.info("the process's end waits for a rung record's write")
 
 
 _WRITING: dict[Path, futures.Future[None]] = {}
