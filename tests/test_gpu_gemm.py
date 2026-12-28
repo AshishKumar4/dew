@@ -326,6 +326,15 @@ def test_the_linear_ce_matrix_holds_on_this_gpu():
     run_cells(kernel_matrix.cells_on("linear_ce", "gpu"))
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.generations("sm80", "sm90", "sm100")
+def test_a_vocabulary_split_linear_ce_loss_holds_on_two_gpus():
+    """Two-way FSDP vocabulary-split fused linear cross-entropy on Rime on par with chunked XLA."""
+    import linear_ce_matrix
+
+    linear_ce_matrix.a_vocabulary_split_linear_ce_loss_is_on_par()
+
+
 def test_an_adapted_products_factor_gradients_hold_fp32_under_a_bf16_preset():
     """`low_rank._kept`, against the preset a GPU's dot takes: bf16 rounds `1 + 2**-20` to 1 (row 12394).
     NumPy operands, gradient an arm (`ahead_arm`), so a GPU tier part's prepare compiles it (row 12663)."""

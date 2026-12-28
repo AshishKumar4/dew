@@ -239,10 +239,10 @@ def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callab
         lhs_b, rhs_b, sizes_b, pro_b, epi_b, paired_b, *_ = in_batched
         from dew.nn.kernels import generation, selection
 
-        forced_xla = selection.forced(generation.Choice.GROUPED_MATMUL) == 'xla'
+        portable_only = selection.forced(generation.Choice.GROUPED_MATMUL) == 'xla' or generation.draws()
         batched_w = bool(rhs_b) or (paired is not None and bool(paired_b))
         if (dense and not sizes_b and not named and first is None and gather is None
-                and scatter is None and not beside and not (batched_w and forced_xla)):
+                and scatter is None and not beside and not (batched_w and portable_only)):
             if (native_batched is not None and rhs_b and paired is None
                     and prologue is None and epilogue is None):
                 lhs_3d = lhs if lhs_b else jnp.broadcast_to(lhs[None], (axis_size, *lhs.shape))

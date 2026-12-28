@@ -36,7 +36,7 @@ def _block_max(acc: jax.Array, block: int) -> jax.Array:
 class BlockCodec:
     """A recipe's quantizing epilogue (`encode`): each row's each `block` columns their own codes and scale
     (an entry's own where `block` is 1), so a launch's fragment of whole blocks computes that fragment of
-    its whole program and binds it as it is (`locality.bound`, `rows_local`), its inline-PTX encode no
+    its whole program (`locality.local_hook`, `rows_local`), its inline-PTX encode no
     restriction traces."""
 
     encode: Callable

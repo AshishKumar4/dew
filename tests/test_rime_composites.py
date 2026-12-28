@@ -1762,12 +1762,19 @@ def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
         plain_lowered = jax.jit(plain_fn).lower(a_spec, b_spec)
         shared_lowered = jax.jit(shared_bias_fn).lower(a_spec, b0_spec)
         mapped_lowered = jax.jit(mapped_bias_fn).lower(a_spec, b_spec, bias_each_spec)
+        with generation.drawing():
+            drawing_lowered = jax.jit(plain_fn).lower(a_spec, b_spec)
+            drawing_mapped = jax.jit(mapped_bias_fn).lower(a_spec, b_spec, bias_each_spec)
     def rime_names(lowered):
         return {call.name.split("__")[0] for call in kernel_calls(lowered) if call.kind == "rime"}
 
     assert "batched_gemm" in rime_names(plain_lowered)
     assert "gemm" in rime_names(shared_lowered)
     assert "grouped_gmm" in rime_names(mapped_lowered)
+    assert not rime_names(drawing_lowered) and not rime_names(drawing_mapped), (
+        f"model drawing must take portable path for vmapped GEMM, got "
+        f"{rime_names(drawing_lowered)} / {rime_names(drawing_mapped)}"
+    )
 
     with generation.assumed("sm90", interpreted=True):
         got_plain = plain_fn(a, b)

@@ -88,8 +88,8 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     on both, a depth row's scale on the rows), and the rows' every other dimension, their prologue's sides,
     their tables (`gather`'s), the group sizes and every other side whole. Each device's cells are its own
     launch over the rows whole, its gradient's cells split as theirs are (each cell its own: no sum across
-    them, row 17944), its epilogue bound first on the call's whole logical domain as Mosaic GPU's launch binds
-    it (`_bound_whole`), so a hook reading its domain (an update scaled by the gradient's width, or by its
+    them, row 17944), its epilogue translated once on the call's whole logical domain (`_bound_whole`,
+    `LogicalProgram`), so a hook reading its domain (an update scaled by the gradient's width, or by its
     depth: a prologue's ranges' one) reads the call's, not a device's; `prologue`, the call's prologue, its
     sides and their axes. The split read from the operands' types, the Explicit axes': a mesh's Auto axes the
     map holds manual too, every operand replicated over them (a data axis beside an Explicit tensor one, row
@@ -98,9 +98,9 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     where it computes each device's share of them from that share alone (`_prologue_follows`: a cast, a
     scale a column, declared column-local), its sides along them split alike. None where no such
     split holds (the call whole, its contracted rows or tables split, another split; a prologue reading the
-    rows' columns whole) or no cell computes the bound epilogue, or a device's columns hold no whole cells
-    of it (`locality.cell_columns`: a hook needing its whole output, or one reading 32-column blocks split at
-    48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
+    rows' columns whole) or no cell computes the translated logical hook, or a device's columns hold no whole
+    cells of it (`locality.local_hook`: a hook needing its whole output, or one reading 32-column blocks
+    split at 48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
     (`launched_whole`)."""
     from dew.nn.sharding import typed_mesh
 
@@ -214,7 +214,7 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
             if lhs.shape[-1] % (shards['rows'] * depth_unit):
                 return None
         if epilogue is not None:
-            if held.handed is not None or held.epilogue is None:
+            if held.epilogue is None:
                 return None
             found_ep = local_hook(
                 held.epilogue, epilogue_arrays, epilogue_axes, ('rows', 'columns'),
