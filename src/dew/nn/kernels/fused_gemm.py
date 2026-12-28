@@ -12,10 +12,10 @@ import jax.numpy as jnp
 from jax.extend import core as jax_core
 
 from dew._rime import facts as cost, op_work, pricing
-from dew.nn.kernels import generation, grouped_matmul, targets
+from dew.nn.kernels import grouped_matmul, targets
 from dew.nn.kernels._gemm import quantized
 from dew.nn.kernels.generation import INHERENT, Choice
-from dew.nn.kernels.selection import Kernel, Op, Refusal, Requirement, analysed, decided
+from dew.nn.kernels.selection import Kernel, Op, Refusal, Requirement, analysed
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,21 +94,29 @@ class StoredLaunch:
 @dataclasses.dataclass(frozen=True, eq=False)
 class StoredConsumer:
     """A projection's consumer stored in its launch (`projections.planned_squares`: its rows' sums of squares,
-    for the RMS norm after it) as `EPILOGUE`'s kernels read it: what of the projection's own `form` the stage
-    cannot take (a quantization recipe or a recipe's chain, rows no device holds whole, a bias no epilogue
-    takes, one GEMM standing in for no projection's own call, a caller reading its original arrays), or of
-    the edge between them (rows changed before the norm, a norm taking no sums), `form_refused`'s, else the
-    launch it plans (`planned`), the other None, the launch's requirements a planned launch's alone."""
+    for the RMS norm after it) as `EPILOGUE`'s kernels read it, each fact apart, so a call naming the stage
+    fused reads every one that refuses it (`selection.KernelRefused.refusals`): whether the norm reads the
+    projection's own rows, none changed between them (`direct`), and takes their sum of squares in place of
+    them (`summed`); whether a caller reads either's original arrays (`observed`); what of the projection's
+    own `form` the stage cannot take (a quantization recipe or a recipe's chain, rows no device holds whole, a
+    bias no epilogue takes, one GEMM standing in for no projection's own call); the launch it plans
+    (`planned`), None where one of those already refuses it; and whether the call names the product portable
+    (`portable`), whose launch is none to plan."""
 
-    form: Refusal | None
-    planned: StoredLaunch | None
+    direct: bool = True
+    summed: bool = True
+    observed: bool = False
+    form: Refusal | None = None
+    planned: StoredLaunch | None = None
+    portable: bool = dataclasses.field(default_factory=grouped_matmul.names_portable)
 
 
 def _of_launch(requirement: Requirement[StoredLaunch]) -> Requirement[StoredConsumer]:
     """`requirement` of a consumer's planned launch (`StoredConsumer.planned`), which one planning none
     meets."""
     return analysed(requirement.code,
-                    lambda case: None if case.planned is None else requirement.analysis(case.planned),
+                    lambda case: (None if case.planned is None or case.portable
+                                  else requirement.analysis(case.planned)),
                     requirement.row, requirement.kind)
 
 
@@ -129,22 +137,19 @@ LAUNCH_SUPPORTS: tuple[Requirement[StoredLaunch], ...] = (
 """What the stored stage needs of the launch a projection plans (`StoredLaunch`)."""
 
 EPILOGUE: Op[StoredConsumer] = Op(Choice.GEMM_EPILOGUE, (
-    Kernel('fused', (analysed('projection', lambda case: case.form, INHERENT),
-                     *map(_of_launch, LAUNCH_SUPPORTS)), rime=True),
-    Kernel('xla', (), generic=True, portable=True)))
+    Kernel('fused', (
+        analysed('stage', lambda case: grouped_matmul.PORTABLE_STAGE if case.portable else None, INHERENT),
+        Requirement('producer', lambda case: case.direct,
+                    "the norm after the sublayer reads no projection's own rows", INHERENT),
+        Requirement('consumer', lambda case: case.summed,
+                    "the norm after the projection takes no sum of squares in place of its rows", INHERENT),
+        Requirement('observed', lambda case: not case.observed,
+                    "a captured or intercepted projection or norm reads its original arrays", INHERENT),
+        analysed('projection', lambda case: case.form, INHERENT),
+        *map(_of_launch, LAUNCH_SUPPORTS)), rime=True),
+    Kernel('xla', (), generic=True, portable=True)),
+    named_from={(Choice.GROUPED_MATMUL, 'xla'): 'xla'})
 """The epilogue's selector: a projection's stated consumer in the launch's epilogue, else after the product
-in XLA. The kernel is Rime's grouped GEMM (`grouped_matmul.RIME`), the one whose hooks a stage runs in,
-wherever Rime's plugin or XLA compiles the program; one named takes every call or refuses it
-(`selection.KernelRefused`), never falls back."""
-
-
-def stage_route(op: Op[StoredConsumer], stage: StoredConsumer) -> generation.Route:
-    """`op`'s route for `stage`, reported nowhere (`selection.decided`): an explicit portable product takes
-    its stage with it (`grouped_matmul.stage_choice`)."""
-    return decided(op, stage, named=grouped_matmul.stage_choice(op.choice))
-
-
-def form_refused(form: Refusal) -> generation.Route:
-    """`EPILOGUE`'s route for a stored consumer whose projection's own `form` it cannot take and which plans
-    no launch (`StoredConsumer`): XLA's, a stage named fused refused."""
-    return stage_route(EPILOGUE, StoredConsumer(form, None))
+in XLA, where a product named portable takes it. The kernel is Rime's grouped GEMM (`grouped_matmul.RIME`),
+the one whose hooks a stage runs in, wherever Rime's plugin or XLA compiles the program; one named takes every
+call or refuses it (`selection.KernelRefused`), never falls back."""
