@@ -226,7 +226,8 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
             spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
             dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
             gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
-            precision=statics.precision, reads=statics.reads, reached=statics.reached)
+            precision=statics.precision, reads=statics.reads, reached=statics.reached,
+            rounded=statics.rounded and not kept)
     out, lse2, tail = found[0], found[1], found[2]
     rest = list(found[3:])
     ungated = rest.pop(0) if kept and statics.gate is not None else out

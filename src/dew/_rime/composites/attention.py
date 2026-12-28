@@ -17,9 +17,9 @@ from dew._hashing import fmix32
 from .common import (
     AttrInput,
     Work,
+    _dtype_tag,
     _emit,
     _emit_working,
-    _dtype_tag,
     _first_split,
     _logistic_f32,
     _silu_f32,
@@ -1013,13 +1013,14 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
                       rounds: float | None = None, gate: Gate | None = None, keeps_ungated: bool = False,
                       prologue: Prologue | None = None, keeps_prologued: bool = False,
                       precision: str = "default", uses_pdl: bool = False, reads: int | None = None,
-                      reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
+                      reached: tuple[int, int] | None = None, rounded: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s forward over `layout`'s Q, K and V (`bshd` `[B, S, H, D]`, `bhsd`
     `[B * H, S, D]`, `heads` of Q's rows a batch row), V the leading `value_dim` columns of K where `v` is
-    None: the f32 output in V's width and the softmax's base-2 log-sum-exp in the statistics' layout
-    (`[B, Hq, Sq]`, bhsd's `[B * Hq, Sq]`). `spans` the keys each query sees beside `mask`; `bias` added to
-    each capped logit, a hidden key's `fill` where given; `dropout` within the probabilities' product with
-    the values; `sinks` a logit a query head (`[Hq]`) or a query and head (`[B, Sq, Hq]`) of no value,
+    None: the output in V's width, f32 or stored narrow where `rounded` (`_narrow_output`), and the softmax's
+    base-2 log-sum-exp in the statistics' layout (`[B, Hq, Sq]`, bhsd's `[B * Hq, Sq]`). `spans` the keys
+    each query sees beside `mask`; `bias` added to each capped logit, a hidden key's `fill` where given;
+    `dropout` within the probabilities' product with the values; `sinks` a logit a query head (`[Hq]`) or a
+    query and head (`[B, Sq, Hq]`) of no value,
     `carried` the softmax's state before its first key. It returns the log-sum-exp's tail third (`lse_tail`,
     in its layout): the part of log2 of a row's total its f32 log-sum-exp dropped, which a row of fills alone
     holds whole, and which its delta and backward take. A quantized call (A3) multiplies each
@@ -1031,7 +1032,8 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
     returns the softmax's ungated output (`keeps_ungated`) and then the prologued queries
     (`keeps_prologued`) after the rest. Its products at `precision`: TF32's at the default, an fp32 call's,
     IEEE fp32's accuracy at the highest (its fp32 operands split into TF32 parts). Without a fill, `reads`
-    bounds the keys per query and `reached` bounds the keys on either side of it (`_SurfaceWork`)."""
+    bounds the keys per query and `reached` bounds the keys on either side of it (`_SurfaceWork`). `rounded`
+    where its caller rounds the output to the queries' dtype as it returns it and no backward reads it."""
     if (v is None) != (value_dim is not None):
         raise ValueError("values from the keys' leading columns take their width (`value_dim`), and V none")
     if sinks is not None and carried is not None:
@@ -1051,7 +1053,7 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
         keeps_prologued=True if prologue is not None and prologue.operands() and keeps_prologued else None,
         **({} if prologue is None else prologue.attributes()),
         sinks=None if sinks is None else ("head" if sinks.ndim == 1 else "query"), initial=initial,
-        output_dtype=None if carried is not None else _narrow_output(q, accurate=accurate),
+        output_dtype=_narrow_output(q, rounded=rounded, accurate=accurate),
         query_scales=True if query_scales is not None else None,
         key_scales=True if key_scales is not None else None, rounds=None if rounds is None else float(rounds),
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
@@ -1060,13 +1062,15 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
                               uses_pdl=uses_pdl))
 
 
-def _narrow_output(q: jax.Array, *, accurate: bool | None) -> str | None:
-    """The dtype a prefill forward stores its output in (`rime.attention`'s `output_dtype`): the queries' own
-    where they are 16-bit and the launch's forms (`formed_accurate`) fast, so no pass rounds an fp32 output
-    after the launch; none (fp32) under the accurate forms, which keep the output their walk sums, and for a
-    call carrying a state into the next (its caller's), whose output the next call reads before any rounding."""
+def _narrow_output(q: jax.Array, *, rounded: bool, accurate: bool | None) -> str | None:
+    """The dtype a forward stores its output in (`rime.attention`'s `output_dtype`): the queries' own where
+    they are 16-bit, its caller rounds the output to them and nothing else reads it (`rounded`), and the
+    launch's forms (`formed_accurate`) are fast, so no pass rounds an fp32 output after the launch. None
+    (fp32) otherwise: the accurate forms keep the output their walk sums, and a backward's delta reads the
+    output its walk sums, whose bf16 rounding would sit in each row's `D` against products near it."""
     dtype = jnp.dtype(q.dtype)
-    if formed_accurate(accurate) or dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)):
+    if (not rounded or formed_accurate(accurate)
+            or dtype not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))):
         return None
     return _dtype_tag(dtype)
 

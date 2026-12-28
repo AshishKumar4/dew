@@ -537,9 +537,9 @@ def test_one_visible_key_can_still_have_a_score_gradient():
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
 def test_a_call_on_rimes_launch_states_its_runs_forms_forward_and_back(forms):
-    """A run's forms and a static causal window stay in every phase of a call on Rime's launch, and its 16-bit
-    forward stores its output in the queries' dtype under the fast forms alone: the accurate ones keep the
-    fp32 output their walk sums."""
+    """A run's forms and a static causal window stay in every phase of a call on Rime's launch. Its 16-bit
+    forward stores its output in the queries' dtype under the fast forms where no backward reads it; the
+    accurate forms and a delta keep the fp32 output their walk sums."""
     from dew.nn.numerics import Numerics
 
     def loss(query, key, value):
@@ -550,11 +550,12 @@ def test_a_call_on_rimes_launch_states_its_runs_forms_forward_and_back(forms):
     draw = jax.random.normal(jax.random.key(0), (3, 1, 16, 2, 16)).astype(jnp.bfloat16)
     with generation.run_precision(Numerics(forms=forms)):
         stated = _composites(jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(*draw))
+        alone = _composites(jax.make_jaxpr(loss)(*draw))
     assert {each["direction"] for each in stated} >= {"forward", "delta", "backward"}, stated
     assert all(each["accurate"] == (forms == "accurate") for each in stated), stated
     assert all(each.get("window_size") == 7 and not each.get("spans") for each in stated), stated
-    stored = {each.get("output_dtype") for each in stated if each["direction"] == "forward"}
-    assert stored == ({None} if forms == "accurate" else {"bf16"}), stated
+    assert not any(each.get("output_dtype") for each in stated), stated
+    assert [each.get("output_dtype") for each in alone] == [None if forms == "accurate" else "bf16"], alone
 
 
 def _doubled(tile, positions):

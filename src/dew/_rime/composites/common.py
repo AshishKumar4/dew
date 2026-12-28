@@ -703,9 +703,9 @@ def _formed(name: str, attrs: Mapping[str, AttrInput]) -> Mapping[str, AttrInput
     """`attrs` with composite `name`'s forms stated where it takes them (`FORMED`, `formed_accurate`), the one
     statement its launch, its plan and its meaning read, so no emitter or caller states the run's forms of its
     own."""
-    if name not in FORMED:
+    if name not in FORMED or attrs.get("accurate") is not None:
         return attrs
-    return {**attrs, "accurate": formed_accurate(attrs.get("accurate"))}
+    return {**attrs, "accurate": formed_accurate(None)}
 
 
 def _dtype_from_tag(tag: str) -> jnp.dtype:
