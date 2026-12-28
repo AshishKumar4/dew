@@ -37,7 +37,8 @@ def held(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places,
 class Sources(NamedTuple):
     """A later pass's keys, values and their places laid as its two sources one after the other, the
     first pass's first, and, where `sources` states them, each source's runs `[B, S, 2R, 2]`, the keys'
-    documents (`CrossDocuments`) and validity."""
+    documents (`CrossDocuments`) and validity, and the first source's keys (`sources`), every run within
+    one."""
 
     key: jax.Array
     value: jax.Array
@@ -45,6 +46,7 @@ class Sources(NamedTuple):
     runs: jax.Array | None = None
     documents: CrossDocuments | None = None
     valid: jax.Array | None = None
+    sources: int | None = None
 
 
 def joined(shared: PassKV, key: jax.Array, value: jax.Array, key_places) -> Sources:
@@ -79,7 +81,7 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
                                axis=-2)
     ids = None if documents is None else CrossDocuments(documents, jnp.concatenate(
         [documents if shared.documents is None else shared.documents, documents], axis=-1))
-    return laid._replace(runs=both, documents=ids,
+    return laid._replace(runs=both, documents=ids, sources=first,
                          valid=None if valid is None else jnp.concatenate([valid, valid], axis=-1))
 
 

@@ -163,7 +163,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
            gate: composites.Gate | None = None, prologue: composites.Prologue | None = None,
            key_angles: tuple[jax.Array, jax.Array] | None = None,
            key_rope: tuple[str, str] = ("half", "leading"),
-           precision: str = "default", rounded: bool = False) -> tuple[jax.Array, jax.Array]:
+           precision: str = "default", rounded: bool = False,
+           carried: composites.Carried | None = None) -> tuple[jax.Array, jax.Array]:
     """A call on Rime's launch over bshd `[B, S, H, D]` operands (`value` None where the values are the
     keys' leading `value_dim` columns): its output `[B, Q, H, Dv]` (f32, or the queries' 16-bit dtype where
     the launch stores it so, `stored_output_dtype`) and its softmax's natural log-sum-exp `[B, H, Q]`, each
@@ -175,7 +176,10 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     products at `precision` (`attention.products_precision`), forward and backward. `rounded` where its
     caller rounds the output to the queries' dtype
     as it returns it, nothing between (`dew.nn.attention.rime_attention`'s cast), so its cotangent reaches the
-    launch in that dtype, which a 16-bit call's launches take."""
+    launch in that dtype, which a 16-bit call's launches take. `carried` is the softmax's state before its
+    first key (`composites.Carried`: another call's over keys before these, its log-sum-exp its maximum, a
+    total of one and its output its values' sum where it carries no sinks of its own), differentiable as
+    the rest: the call is then one softmax over both calls' keys, its sinks the first's alone."""
     mask, window, held = rime_spans(spans)
     statics = Statics(mask, window, float(query.shape[-1] ** -0.5 if scale is None else scale), softcap, fill,
                       None if bias is None else bias.form, value_dim, spans.excluded,
@@ -191,7 +195,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
                   (None if prologue is None else prologue.angles, key_angles))
     terms = () if bias is None else bias.terms
     out, lse = _route(statics)(query, key, value, None if gate is None else gate.values, terms, sinks,
-                               None if prologue is None else prologue.norm, parts)
+                               None if prologue is None else prologue.norm, carried, parts)
     if not statics.excluded:
         # A row of no mass reads NaN where the call hides no key, as jax.nn's softmax reads it: its value and
         # its derivative, its zeros over a NaN.
@@ -215,7 +219,8 @@ def _rotated_keys(statics: Statics, key: jax.Array, parts: Parts) -> jax.Array:
     return composites.Prologue(angles=parts.angles[1], rope=rope, span=span).applied(key)
 
 
-def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts: Parts, *, kept: bool):
+def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, carried, parts: Parts, *,
+            kept: bool):
     """The forward's launch over its keys as given (rotated): its output, natural log-sum-exp, base-2
     log-sum-exp and that's tail, and where it is `kept` for a backward its ungated output (the output
     itself without a gate) and its prologued queries (the queries themselves without a prologue)."""
@@ -225,7 +230,7 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
             query, key, value, scale=statics.scale, mask=statics.mask, window_size=statics.window_size,
             softcap=statics.softcap,
             spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
-            dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
+            dropout=parts.dropping(statics), sinks=sinks, carried=carried, value_dim=statics.value_dim,
             gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
             precision=statics.precision, reads=statics.reads, reached=statics.reached,
             rounded=statics.rounded and not kept)
@@ -242,10 +247,10 @@ def _route(statics: Statics) -> Callable:
     reverse the launch's own backward (`_attend_backward`), each gradient at the leaves a reverse pass
     differentiates (`live`); its forward mode and every higher order the call's meaning, the same launch,
     whose composites' tangents are their decompositions' (`composites.common._emit`)."""
-    def forward(query, key, value, gate, terms, sinks, norm, parts):
+    def forward(query, key, value, gate, terms, sinks, norm, carried, parts):
         keys = _rotated_keys(statics, key, parts)
         out, lse, lse2, tail, ungated, prologued = _launch(statics, query, keys, value, gate, terms, sinks,
-                                                           norm, parts, kept=True)
+                                                           norm, carried, parts, kept=True)
         # What the launch formed that its backward reads, named for a rung to keep beside the context
         # (`Residual.ATTENTION_KEPT`, `attention._named_context`): kept, the backward replays no launch.
         formed = [out, lse2, tail, *([ungated] if statics.gate is not None else []),
@@ -254,14 +259,15 @@ def _route(statics: Statics) -> Callable:
         ungated = rest.pop(0) if statics.gate is not None else out
         prologued = rest.pop(0) if statics.prologue is not None else query
         lse = lse2 / jnp.float32(LOG2E)
-        residuals = (query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail)
+        residuals = (query, prologued, keys, value, gate, terms, sinks, norm, carried, parts, ungated, lse2,
+                     tail)
         # Its value in the dtype its meaning's returns (`value_of`, whose launch stores it narrow where the
         # call is rounded), its delta reading the f32 output kept above.
         return (out.astype(stored_output_dtype(query, rounded=statics.rounded)), lse), residuals
 
-    def value_of(query, key, value, gate, terms, sinks, norm, parts):
+    def value_of(query, key, value, gate, terms, sinks, norm, carried, parts):
         keys = _rotated_keys(statics, key, parts)
-        return _launch(statics, query, keys, value, gate, terms, sinks, norm, parts, kept=False)[:2]
+        return _launch(statics, query, keys, value, gate, terms, sinks, norm, carried, parts, kept=False)[:2]
 
     def pulled(saved, operands, cotangents, live):
         if statics.meaning:
@@ -294,12 +300,13 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     from the base-2 log-sum-exp and that's tail and that `D`, the
     keys and any compatible queries rotated back in it (`Parts.rotary`); the
     queries' then pulled back through the rest of their prologue (`_query_pulled`), and a sink's gradient
-    formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
-    query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals
+    formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate, as a
+    carried state's is."""
+    query, prologued, keys, value, gate, terms, sinks, norm, carried, parts, ungated, lse2, tail = residuals
     dout, dlse = cotangents
     # Only this full attention call knows whether the normalizer has another contributor.
     # An unused LSE has a symbolic zero. A supplied cotangent can be nonzero even at one key.
-    output_only = dlse is None and sinks is None and statics.fill is None
+    output_only = dlse is None and sinks is None and carried is None and statics.fill is None
     if dout is None:
         dout = zero_cotangent(ungated)
     # A caller that rounds the output already hands back a cotangent of that dtype.
@@ -313,12 +320,13 @@ def _attend_backward(statics: Statics, residuals, cotangents):
              "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested(),
              "precision": statics.precision, "reads": statics.reads, "reached": statics.reached}
     gated = parts.gate(statics, gate)
-    # A row a sink dominates holds a `dP - D` all but zero, which the output's rounding would swamp: its `D`
-    # is its keys' weights' (the products form), as a dropping call's is.
+    # A row a sink or a carried state dominates holds a `dP - D` all but zero, which the output's rounding
+    # would swamp: its `D` is its keys' weights' (the products form), a carried state's values' share among
+    # its terms, as a dropping call's is.
     delta, *through = composites.attention_surface_delta(
         prologued, keys, value, dout, ungated, lse2, tail,
         dlse=None if dlse is None else dlse.astype(jnp.float32) / jnp.float32(LOG2E),
-        gate=gated, products=sinks is not None, **given)
+        gate=gated, products=sinks is not None or carried is not None, carried=carried, **given)
     effective, dgate = through if gated is not None else (dout, None)
     rotary = parts.rotary(statics)
     found = composites.attention_surface_backward(prologued, keys, value, effective, lse2, tail, delta,
@@ -328,11 +336,15 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     dv = None if value is None else found[2].astype(value.dtype)
     dterms = tuple(each.astype(term.dtype) for each, term in zip(found[len(found) - len(terms):], terms,
                                                                   strict=True))
-    dsinks = None
+    dsinks = dcarried = None
     if sinks is not None:
         (dsinks,) = composites.initial_gradients(effective, delta, lse2, tail, sinks=sinks)
         dsinks = dsinks.astype(sinks.dtype)
-    return dq.astype(query.dtype), dk, dv, dgate, dterms, dsinks, dnorm, None
+    if carried is not None:
+        dcarried = type(carried)(*(each.astype(part.dtype) for each, part in zip(
+            composites.initial_gradients(effective, delta, lse2, tail, carried=carried),
+            carried, strict=False)))
+    return dq.astype(query.dtype), dk, dv, dgate, dterms, dsinks, dnorm, dcarried, None
 
 
 def _query_pulled(statics: Statics, parts: Parts, query: jax.Array, norm: jax.Array | None, found: jax.Array,
@@ -478,7 +490,7 @@ def furthest(ends: jax.Array) -> jax.Array:
 def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
            reach: jax.Array | None = None, sinks: jax.Array | None = None, softcap: float | None = None,
            scale: float | None = None, precision: jax.lax.PrecisionLike = None,
-           bias: composites.Bias | None = None) -> jax.Array:
+           bias: composites.Bias | None = None, carried: composites.Carried | None = None) -> jax.Array:
     """A decode step on Rime's launches: `query` `[B, T, H, D]` over each batch row's keys of `cache`
     (`composites.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans` (`KeySpans`,
     each query's interval as the step aligns it), from the layer's `sinks` (a head's `[H]`, or each query's
@@ -490,16 +502,18 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     no GPU runs the direct launch's meaning, which walks the keys once whatever the count. Its products at
     the call's `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
     `attention.products_precision`, at the highest, TF32's at the default), its launches' and their meaning's
-    and its planner's probe alike."""
+    and its planner's probe alike. `carried` is its softmax's state before its first key (`attend`'s): a
+    step over another cache's keys before these, its walk one softmax over both."""
     from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), query, cache, spans, reach=reach, sinks=sinks, bias=bias, softcap=softcap,
-                    scale=scale, precision=products_precision(query.dtype, precision))
+                    scale=scale, precision=products_precision(query.dtype, precision), carried=carried)
 
 
 def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
              sinks: jax.Array | None, softcap: float | None, scale: float | None, precision: str,
-             reach: jax.Array | None = None, bias: composites.Bias | None = None) -> jax.Array:
+             reach: jax.Array | None = None, bias: composites.Bias | None = None,
+             carried: composites.Carried | None = None) -> jax.Array:
     """`decode`'s launches for `sm` (none for a host targeting no GPU), in the run's forms, their products at
     `precision`."""
     held = spans.per_query()
@@ -517,7 +531,8 @@ def _decoded(sm: str | None, query: jax.Array, cache: composites.DecodeCache, sp
         sm, rows, queries, cache.length, heads, cache.kv_heads, head_dim, cache.width,
         jnp.dtype(query.dtype).name, cache.page_size, softcap=softcap is not None, sinks=sinks is not None,
         ids=visible is not None and visible.query_ids is not None)
-    given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision}
+    given = {"scale": scale, "spans": visible, "bias": bias, "softcap": softcap, "precision": precision,
+             "carried": carried}
     if splits == 1:
         return composites.attention_decode_direct(query, cache, lengths, sinks=sinks, **given)[0]
     return composites.attention_decode_split(query, cache, lengths, splits=splits, sinks=sinks, **given)

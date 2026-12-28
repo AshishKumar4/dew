@@ -1437,24 +1437,25 @@ def _split_kv(operands: Sequence[jax.Array], splits: int,
 
 def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
                            splits: int, spans: Spans | None = None, bias: Bias | None = None,
-                           sinks: jax.Array | None = None,
+                           sinks: jax.Array | None = None, carried: Carried | None = None,
                            softcap: float | None = None, accurate: bool | None = None,
                            precision: str = "default", uses_pdl: bool = False) -> jax.Array:
     """A decode step of `q` `[B, T, H, D]` over each batch row's first `kv_lens` keys of its `cache` in
-    `splits` launches (`attention_decode_split_kv`) and their merge folding the `sinks`
-    (`attention_decode_merge`): `[B, T, H, Dv]` in `q`'s dtype. Its derivative is the direct walk's
-    (`_decode_decomp` of every key at once), of the one function the launches compute: the merge weighs its
-    partials at their base-2 log-sum-exps, each rounded once, which holds its value to the launches'
-    accuracy but took a sink's tangent (`-out p_sink`, its weight's gap from those anchors) to three times
-    an fp32 reference's error from float64, whatever the splits."""
+    `splits` launches (`attention_decode_split_kv`) and their merge folding the `sinks` and a `carried`
+    state (`attention_decode_merge`, `attention_decode_direct`'s layouts): `[B, T, H, Dv]` in `q`'s dtype.
+    Its derivative is the direct walk's (`_decode_decomp` of every key at once), of the one function the
+    launches compute: the merge weighs its partials at their base-2 log-sum-exps, each rounded once, which
+    holds its value to the launches' accuracy but took a sink's tangent (`-out p_sink`, its weight's gap
+    from those anchors) to three times an fp32 reference's error from float64, whatever the splits."""
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
 
-    given = {"scale": scale, "spans": spans, "bias": bias, "carried": None, "softcap": softcap,
-             "accurate": accurate, "precision": precision, "uses_pdl": uses_pdl}
-    split_attrs = _decode_attributes(cache, sinks=None, **given)
+    given = {"scale": scale, "spans": spans, "bias": bias, "softcap": softcap, "accurate": accurate,
+             "precision": precision, "uses_pdl": uses_pdl}
+    split_attrs = _decode_attributes(cache, sinks=None, carried=None, **given)
     # The attributes the composite states, its unset ones left at the decomposition's defaults.
-    whole = {name: value for name, value in _decode_attributes(cache, sinks=sinks, **given).items()
+    whole = {name: value for name, value in _decode_attributes(cache, sinks=sinks, carried=carried,
+                                                               **given).items()
              if value is not None}
     inputs = _decode_operands(q, kv_lens, cache, spans, bias, None, None)
     count = len(inputs)
@@ -1464,10 +1465,11 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
         query = operands[0]
         rows, queries, heads, _ = query.shape
         partials, sums = _split_kv(operands[:count], splits, split_attrs)
-        merged, _ = attention_decode_merge(partials, sums, out_dtype=query.dtype,
-                                           sinks=operands[count] if len(operands) > count else None,
-                                           accurate=accurate,
-                                           uses_pdl=uses_pdl)
+        held = list(operands[count:])
+        sink = held.pop(0) if sinks is not None else None
+        merged, _ = attention_decode_merge(partials, sums, out_dtype=query.dtype, sinks=sink,
+                                           carried=None if carried is None else type(carried)(*held),
+                                           accurate=accurate, uses_pdl=uses_pdl)
         return jnp.swapaxes(merged.reshape(rows, heads, queries, -1), 1, 2)
 
     def walked(*operands: jax.Array) -> jax.Array:
@@ -1479,7 +1481,7 @@ def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array,
 
     declared = contracted("test_the_paged_decode_kernel_holds_every_order")(
         declared_tangent(KernelGlue(), launched, tangent))
-    return declared(*inputs, *_present((sinks,)))
+    return declared(*inputs, *_present((sinks,)), *(() if carried is None else _present(carried)))
 
 
 def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array, *rest: jax.Array,

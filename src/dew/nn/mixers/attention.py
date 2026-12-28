@@ -429,6 +429,9 @@ class _Masking(NamedTuple):
     keys, `_kept_read`)."""
     listed: bool = False
     """Whether a cached call reads its rows' keys where they lie, as a mixed step's rows (`_lists`)."""
+    sources: int | None = None
+    """How many of `key`, the first, lie in a source of their own (a looped block's first pass's,
+    `pass_keys.sources`), every run within one (`scaled_dot_product_attention`'s `key_sources`)."""
 
     def within(self, slots: int) -> _Masking:
         """A cached call over its cache's first `slots` slots alone, where its rows' keys lie
@@ -1960,7 +1963,7 @@ class CausalSelfAttention(nn.Module):
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
         output_hook = self._gated_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
-         key_places, groups, valid, runs, query_places, query_slots, reads, kept, listed) = masking
+         key_places, groups, valid, runs, query_places, query_slots, reads, kept, listed, sources) = masking
         if kept is not None:
             return self._kept_read(append.store, query, kept, reads, sinks, gate)
         if listed:
@@ -2027,7 +2030,7 @@ class CausalSelfAttention(nn.Module):
             softcap=self.ctx.attn_logit_softcap, segment_ids=documents, block_groups=blocks,
             image_groups=images, key_valid=valid, key_runs=runs, places=held, query_slots=query_slots,
             query_prologue=query_prologue, key_prologue=key_prologue, output_hook=output_hook,
-            context_named=True, **extra)
+            context_named=True, key_sources=sources, **extra)
 
     def _decode_step(self, store: KVStore, query_step: jax.Array,
                      dense_kv: tuple[jax.Array, jax.Array] | Callable[[], tuple[jax.Array, jax.Array]],
