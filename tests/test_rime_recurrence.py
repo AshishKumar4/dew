@@ -702,6 +702,24 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
     _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
+def test_the_normalized_walks_meaning_gives_each_frame_to_the_key_the_walk_gives_it():
+    """The walk's meaning (`composites.wkv4_meaning`) ages each frame from the key that won it, rounded once
+    (`fma(age, decay, key)`), as Rime's walk does: at a decay of -1, a frame two tokens from its key
+    (0.125 + 5 * 2^-26) stays its key's against a last key of -1.875, which two additions would tie and
+    hand the frame. The last frame's cotangent reaches that key and the decay by its age alone."""
+    key = np.zeros((1, 6, 1), np.float32)
+    key[0, 3:, 0] = [np.uint32(0x3E000005).view(np.float32), -2.0, -1.875]
+    state = jnp.asarray([[[0.0], [0.0], [-np.inf]]], jnp.float32)
+
+    def top(key, decay):
+        return composites.wkv4_meaning(key, jnp.zeros_like(key), decay, jnp.zeros((1,), jnp.float32), state,
+                                       None, span_tokens=1)[1][0, 2, 0]
+
+    dk, ddecay = jax.grad(top, argnums=(0, 1))(jnp.asarray(key), jnp.full((1,), -1.0, jnp.float32))
+    np.testing.assert_array_equal(dk[0, :, 0], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    np.testing.assert_array_equal(ddecay, [2.0])
+
+
 @COMPILES_ON_CPU
 def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     """A packed RWKV4 step with bf16 keys and fp32 values. Keep three fp32 carry components per turn,
