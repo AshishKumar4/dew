@@ -174,6 +174,29 @@ def test_a_trees_peak_counts_where_its_own_tool_states_the_parts_of_it(gate, tmp
         == (3.0, 9.0, None)
 
 
+def test_a_results_peaks_are_judged_again_only_where_it_says_what_they_are_of(gate, tmp_path, capsys):
+    """`report` reads a run's results again: one that names its peaks' basis has them judged, and one from
+    before, whose peaks on Rime's plugin were the arrays' alone, has its times judged and its peaks
+    unmeasured."""
+    rows = [gate.Row("step lm-dense 4x1024", "ms", "benchmark_step.py"),
+            gate.Row("peak step lm-dense 4x1024", "GiB", "benchmark_step.py")]
+
+    def states(**basis: str) -> list[str]:
+        taken = {arm: [{rows[0].name: 3.0 + round_ / 100, rows[1].name: 6.0} for round_ in range(8)]
+                 for arm in gate.ARMS}
+        results, verdicts = tmp_path / "gate.json", tmp_path / "verdicts.json"
+        results.write_text(json.dumps({"base": "b", "head": "h", "rounds": 8, "samples": taken,
+                                       "rows": [row.__dict__ for row in rows], **basis}))
+        gate.report(types.SimpleNamespace(results=str(results), verdicts=str(verdicts), claim=False))
+        capsys.readouterr()
+        said = json.loads(verdicts.read_text())
+        return [said[row.name]["state"] for row in rows]
+
+    timed, peak = states(peaks=gate.PEAK_BASIS)
+    assert timed == peak and timed not in gate.UNQUALIFIED
+    assert states() == [timed, "incomplete"] == states(peaks="another")
+
+
 def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path):
     tool = load("benchmark_attention")
     config = tool.BenchmarkConfig(implementations=("rime",), batch_size=1, heads=2, kv_groups=2,

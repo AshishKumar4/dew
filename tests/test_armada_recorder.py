@@ -407,8 +407,14 @@ def test_a_process_ending_1_after_its_tests_passed_is_red(ci, tmp_path, monkeypa
                                       "def pytest_sessionfinish(session):\n    os._exit(1)\n", **PASSING})
     interpreter(tmp_path, "3.12")
     ci.task("3.12", ["tests/test_a.py", "tests/test_b.py"], "", tmp_path / "verdict.json", 600.0)
-    rows = json.loads((tmp_path / "verdict.json").read_text())["rows"]
-    assert [row["exitCode"] for row in rows] == [1] * 2
+    rows = {row["name"]: row for row in json.loads((tmp_path / "verdict.json").read_text())["rows"]}
+    assert set(rows) == {"3.12:tests/test_a.py", "3.12:tests/test_b.py"}
+    for name, row in rows.items():
+        file = name.removeprefix("3.12:")
+        # Its one test reported and passed, and the row red for its process alone.
+        assert set(row["tests"]) == {f"{file}::{Path(file).stem}"}, row
+        assert row["skipped"] == [] == row["failed"], row
+        assert row["exitCode"] == 1 and "first_failure" not in row and row.get("kind") != "stale", row
 
 
 @pytest.mark.parametrize("together", [True, False], ids=["one process", "a process a file"])

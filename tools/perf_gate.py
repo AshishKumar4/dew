@@ -190,6 +190,9 @@ class Probe:
 
 
 GIB = 2 ** 30
+PEAK_BASIS = "all each device's client held at once"
+"""What a run's results say its peak rows are (`peak`), which `report` asks of results it reads again:
+those that say nothing are from before, a peak on Rime's plugin the arrays' alone."""
 
 
 def peak(record: dict) -> float | None:
@@ -494,7 +497,7 @@ def run(args: argparse.Namespace) -> int:
     arms = arms_of(base, head, base_path, head_path)
     results = {"base": base, "head": head, "alone": f"{base}{ALONE}", "rounds": args.rounds,
                "rows": [row.__dict__ for row in rows], "samples": {arm: [] for arm in ARMS}, "orders": [],
-               "claim": claiming, "head settings": settings, "lock": lock,
+               "claim": claiming, "head settings": settings, "lock": lock, "peaks": PEAK_BASIS,
                "environments": {name: str(python.parent.parent) for name, python in pythons.items()},
                "seconds": {"first round": 0.0, "later rounds": 0.0}}
     beside = Path(args.out).resolve().parent
@@ -883,7 +886,10 @@ def report(args: argparse.Namespace) -> int:
                       if claimed(row) and row.name not in included)
     for spec in results["rows"]:
         row = Row(**spec)
-        state, numbers = verdict(row, *([sample.get(row.name) for sample in samples[arm]] for arm in ARMS))
+        # A peak of another basis is none: its row is unmeasured, the run's times judged as they are.
+        comparable = row.unit != "GiB" or results.get("peaks") == PEAK_BASIS
+        state, numbers = verdict(row, *(
+            [sample.get(row.name) if comparable else None for sample in samples[arm]] for arm in ARMS))
         # A compile's plans, each arm's selected configurations, beside its verdict: why its planning moved.
         selected = {arm: [plans[row.name] for plans in results.get("plans", {}).get(arm, [])
                           if row.name in plans] for arm in ARMS}

@@ -497,20 +497,21 @@ def jax_arms(name: str, shape: Shape, warmup: int, repeats: int, only: str) -> l
                 # process's stderr: raised past the row, a measured forward went unwritten.
                 traceback.print_exc()
                 row.update({part: None, 'failed_stage': part, 'error': _failure(error)})
-                row[part.replace('_ms', '_peak_mb')] = _jax_peak()
+                row.update(_jax_peak(part.removesuffix('_ms')))
                 break
-            row[part.replace('_ms', '_peak_mb')] = _jax_peak()
+            row.update(_jax_peak(part.removesuffix('_ms')))
     return rows
 
 
-def _jax_peak() -> float | None:
-    """The process's peak device memory so far in MB (None where the device states none)."""
-    import jax
+def _jax_peak(part: str) -> dict[str, float | None]:
+    """The process's peak device memory so far and that peak's parts (`peak_memory.Peaks.row`), of the
+    largest of its devices, as `part`'s fields in MB; None each that a device does not state."""
+    import peak_memory
 
-    from dew._devices import device_peak
-
-    peak = device_peak(jax.devices()[0])
-    return None if peak is None else peak / 2 ** 20
+    row = peak_memory.local().row()
+    return {f'{part}_{field}_mb': None if held is None else held / 2 ** 20
+            for field, held in (('peak', row['peak_device_bytes']), ('peak_in_use', row['peak_in_use_bytes']),
+                                ('peak_reserved', row['peak_reserved_bytes']))}
 
 
 def _failure(error: BaseException) -> str:
