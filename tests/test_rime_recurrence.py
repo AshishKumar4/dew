@@ -705,22 +705,22 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
 @pytest.mark.parametrize("kernel", ["rime", "xla"])
 def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
     """RWKV4 from fla's empty carry (three parts) over two near ties, each frame's key decided by rounded
-    comparisons in turn as Rime's walk decides it, whole or split before the last token, the second call
+    comparisons in turn as Rime's walk decides it, whole or split after the fourth token, the second call
     taking up the first's carry (four parts). Half the channels at a decay of -1: two tokens from its key
-    (0.125 + 5 * 2^-26) the frame stays that key's against a last key of -1.875, as one rounding of
+    (0.125 + 5 * 2^-26) the frame stays that key's against a key of -1.875, as one rounding of
     `fma(age, decay, key)` gives it and two would not. The other half at a decay of -5u/8 (u = 2^-24) over
     keys 1, 1 - u and 1 - 2u: each key ties the frame it meets and takes it, where a tree of spans weighing 1
-    against the last two's winner keeps 1. Both end as the whole walk does: the frame's key and age bit for
-    bit, its outputs and every gradient, the last frame's cotangent reaching the key that won it. On Rime's
-    walk (its composites' meaning off a GPU) and on the portable route."""
+    against the last two's winner, paired, keeps 1. Both end as the whole walk does: the frame's key and age
+    bit for bit, its outputs and every gradient, the last frame's cotangent reaching the key that won it. On
+    Rime's walk (its composites' meaning off a GPU) and on the portable route."""
     from dew.nn.kernels import generation
     from dew.nn.kernels.rwkv4 import wkv4
 
     channels, half, u = 128, 64, 2.0**-24
     keys = np.zeros((1, 6, channels), np.float32)
     near = np.uint32(0x3E000005).view(np.float32)
-    keys[0, 3:, :half] = np.asarray([near, -2.0, -1.875], np.float32)[:, None]
-    keys[0, :, half:] = np.asarray([-100.0, -100.0, -100.0, 1.0, 1.0 - u, 1.0 - 2 * u], np.float32)[:, None]
+    keys[0, 2:, :half] = np.asarray([near, -2.0, -1.875, -100.0], np.float32)[:, None]
+    keys[0, :, half:] = np.asarray([-100.0, -100.0, 1.0, 1.0 - u, 1.0 - 2 * u, -100.0], np.float32)[:, None]
     values = np.linspace(-1.0, 1.0, keys.size, dtype=np.float32).reshape(keys.shape)
     time_decay = np.zeros((channels,), np.float32)
     time_decay[half:] = np.log(5 * u / 8)
@@ -735,8 +735,8 @@ def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
 
     def split(time_decay, time_first, key, value):
         with generation.assumed("sm90"), generation.chosen(wkv4=kernel):
-            head, carry = wkv4(time_decay, time_first, key[:, :5], value[:, :5], empty)
-            tail, final = wkv4(time_decay, time_first, key[:, 5:], value[:, 5:], carry)
+            head, carry = wkv4(time_decay, time_first, key[:, :4], value[:, :4], empty)
+            tail, final = wkv4(time_decay, time_first, key[:, 4:], value[:, 4:], carry)
         return jnp.concatenate([head, tail], axis=1), final
 
     def read(walk):
@@ -748,8 +748,8 @@ def test_a_wkv4_walk_taken_up_from_its_carry_goes_on_as_the_whole_walk(kernel):
     def frame_key(walk):
         return jax.jit(jax.grad(lambda key: jnp.sum(walk(*operands[:2], key, operands[3])[1][:, 2])))
 
-    # The first half's frame is the fourth token's key two tokens on, the second half's the last token's.
-    won = np.where(np.arange(channels) < half, 3, 5)
+    # The first half's frame is the third token's key three tokens on, the second half's the fifth's one on.
+    won = np.where(np.arange(channels) < half, 2, 4)
     (out, final), (taken_up, carried) = jax.jit(whole)(*operands), jax.jit(split)(*operands)
     for carry in (final, carried):
         np.testing.assert_array_equal(carry[0, 2], keys[0, won, np.arange(channels)])
