@@ -1290,8 +1290,8 @@ def _named_step(rows: int, depth: int, width: int, *, transposed: bool = True):
 ])
 def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
         request, rows, width, depth, deterministic):
-    """A draw's product runs in one GEMM. A deep projection's sums its depth in one part, or in several
-    where an atomic sum is allowed, or takes a split GEMV and its fixed-order merge, whichever Rime's
+    """A draw's product named on Rime runs in one GEMM. A deep projection's sums its depth in one part, or in
+    several where an atomic sum is allowed, or takes a split GEMV and its fixed-order merge, whichever Rime's
     quotes price lower. Check Rime's admission, storage and product together.
     """
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
@@ -1309,7 +1309,8 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
     on_gpu = NamedSharding(mesh, PartitionSpec())
     specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16, sharding=on_gpu),
              jax.ShapeDtypeStruct((width, depth), jnp.bfloat16, sharding=on_gpu))
-    with compiling_for("sm103", mesh), moe.inference_exchanges(), generation.routes() as routes:
+    with (compiling_for("sm103", mesh), moe.inference_exchanges(), generation.chosen(grouped_matmul="rime"),
+          generation.routes() as routes):
         lowered = jax.jit(step).lower(*specs)
         compiled = lowered.compile()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
