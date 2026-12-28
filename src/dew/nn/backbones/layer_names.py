@@ -593,31 +593,26 @@ def _staged(view, collection: str, stack: RowStack, node):
 def held_at(model, variables: Variables) -> Callable[[tuple[str, ...]], tuple[str, ...]] | None:
     """Where `variables`, a store `scanned_store` stacked on one stage, holds a stored layer's module path
     in `params`: `layers_5/attn` as `stages/layers_4_7/layers_1/attn` (a periodic run's position) or
-    `stages/layers_4_7/attn`, a decoder's below its namespace, a layer no run stacks where it is, as some
-    collection's own keys say (`StackView.run_at`: layers that read alike may lie apart, row 20398); the map a
-    reader of its layers' paths (a projection group, `dew.nn.projections`) takes back to the store. None for
-    a store held a layer at a time or over a pipeline's stages, and for one that holds some of a run's
-    layers in another collection on their stored layers, where no one path holds a layer."""
-    if not isinstance(model, StagedStacks) or not stacked_by_stage(variables.get('params', {})) or (
-            stage_count(variables) != 1):
+    `stages/layers_4_7/attn`, a decoder's below its namespace, a layer no run stacks where it is, as the
+    parameters' own keys say (`StackView.run_at`: layers that read alike may lie apart, row 20398); the map a
+    reader of its layers' paths (a projection group, `dew.nn.projections`) takes back to the store. Read off
+    the parameters alone, which hold every projection group: a decode's cache, held a layer at a time under
+    the plain scan, places no parameter (row 20859: it hid a periodic run's positions, so a packed group
+    served the base and bypassed its adapter). None for a store held a layer at a time or over a pipeline's
+    stages."""
+    params = {'params': variables.get('params', {})}
+    if not isinstance(model, StagedStacks) or not stacked_by_stage(params['params']) or (
+            stage_count(params) != 1):
         return None
-    homes = [(site, [node for tree in variables.values()
-                     if isinstance(node := _below(tree, site.namespace), Mapping)])
-             for site in model.stage_sites(variables, 1) if not site.root]
-
-    def run_of(site, nodes: Sequence[Mapping], layer: str) -> tuple[str, ...] | None:
-        return next((at[0] for node in nodes if (at := site.view.run_at(node, layer)) is not None), None)
-
-    if any('stages' not in node and any(run_of(site, nodes, name) is not None for name in node)
-           for site, nodes in homes for node in nodes):
-        return None
+    homes = [(site, _below(params['params'], site.namespace)) for site in model.stage_sites(params, 1)
+             if not site.root]
 
     def held(path: tuple[str, ...]) -> tuple[str, ...]:
-        for site, nodes in homes:
+        for site, node in homes:
             depth = len(site.namespace)
-            if path[:depth] == site.namespace and len(path) > depth and (
-                    run := run_of(site, nodes, path[depth])) is not None:
-                return (*path[:depth], *run, *path[depth + 1:])
+            if path[:depth] == site.namespace and len(path) > depth and isinstance(node, Mapping) and (
+                    at := site.view.run_at(node, path[depth])) is not None:
+                return (*path[:depth], *at[0], *path[depth + 1:])
         return path
     return held
 
