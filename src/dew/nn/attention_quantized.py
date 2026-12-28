@@ -21,9 +21,15 @@ from .attention_rime import rime_spans
 
 @traced_fact
 def owner():
-    """Active Qwix `dot_general` rule at the calling module, or None."""
-    if not products_quantized():
-        return None
+    """Active Qwix `dot_general` rule at the calling module, or None: Qwix's rule read through a fact of its
+    own (`qwix_rule`), which no restored context sets (`dew._cache.Carried.restored`)."""
+    return qwix_rule() if products_quantized() else None
+
+
+@traced_fact
+def qwix_rule():
+    """Qwix's `dot_general` rule at the calling module (`qwix.pallas.get_current_rule`), None where none
+    matches."""
     from qwix import pallas as qwix_pallas
 
     return qwix_pallas.get_current_rule("dot_general")

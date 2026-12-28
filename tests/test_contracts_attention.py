@@ -646,7 +646,9 @@ def test_a_call_on_rimes_launch_states_its_calls_forms_forward_and_back(staged, 
     """Every phase of a call on Rime's launch (forward, delta, backward) states the forms its call stood
     in, its static causal window among its attributes, however its derivative is traced: at once, or past
     a checkpoint's or a loop's body, whose call stands in forms of its own under the other forms outside
-    it, and whose rules JAX traces after the body's block has closed."""
+    it, and whose rules JAX traces after the body's block has closed. Its 16-bit forward stores its output
+    in the queries' dtype under the fast forms where no backward reads it; the accurate forms and a delta
+    keep the fp32 output their walk sums."""
     from dew.nn.numerics import Numerics
 
     def attended(query, key, value):
@@ -666,9 +668,12 @@ def test_a_call_on_rimes_launch_states_its_calls_forms_forward_and_back(staged, 
     draw = jax.random.normal(jax.random.key(0), (3, 1, 16, 2, 16)).astype(jnp.bfloat16)
     with generation.run_precision(Numerics(forms="fast" if inner == "accurate" else "accurate")):
         stated = _composites(jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(*draw))
+        alone = _composites(jax.make_jaxpr(loss)(*draw))
     assert {each["direction"] for each in stated} >= {"forward", "delta", "backward"}, stated
     assert all(each["accurate"] == (inner == "accurate") for each in stated), stated
     assert all(each.get("window_size") == 7 and not each.get("spans") for each in stated), stated
+    assert not any(each.get("output_dtype") for each in stated), stated
+    assert [each.get("output_dtype") for each in alone] == [None if inner == "accurate" else "bf16"], alone
 
 
 def _doubled(tile, positions):

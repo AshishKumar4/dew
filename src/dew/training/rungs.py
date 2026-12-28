@@ -30,7 +30,7 @@ from jax.sharding import Mesh
 
 from dew import _cache
 from dew._code import Unscoped, reached, scoped_code, stated_class
-from dew._coordination import agreed_values
+from dew._coordination import agreed_values, interrupts_held
 from dew._devices import FRACTIONS, device_memory, fraction_name
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
@@ -302,8 +302,7 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
     written: futures.Future[None] = futures.Future()
     # Running as its readers take it, so none cancels the write the others wait for.
     written.set_running_or_notify_cancel()
-    with _WRITING_HELD:
-        before, _WRITING[path] = _WRITING.get(path), written
+    before: futures.Future[None] | None = None
 
     def write(counted: futures.Future[StepFlops | None]) -> None:
         try:
@@ -320,11 +319,16 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
             if _WRITING.get(path) is written:
                 del _WRITING[path]
 
-    if before is None:
-        flops.add_done_callback(write)
-    else:
-        # Once the write registered before it is done, so the plan kept last is the record.
-        before.add_done_callback(lambda _: flops.add_done_callback(write))
+    # Registered and its write begun on the count, or neither: an interrupt landing between would leave a
+    # write nothing ends, which the next read of `path` waits on (`recorded_rung`).
+    with interrupts_held():
+        with _WRITING_HELD:
+            before, _WRITING[path] = _WRITING.get(path), written
+        if before is None:
+            flops.add_done_callback(write)
+        else:
+            # Once the write registered before it is done, so the plan kept last is the record.
+            before.add_done_callback(lambda _: flops.add_done_callback(write))
     return written
 
 
