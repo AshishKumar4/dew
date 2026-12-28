@@ -461,6 +461,120 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
             SEEDS[(2, 3, 31)])
 
 
+def test_a_norm_activation_is_traced_once_for_its_program_and_its_slope():
+    """An activation after the norm runs its body once for both its epilogue programs: it and its slope traced
+    together, each program translated from that one graph (`rows_dispatch.epilogue_programs`); and a second
+    norm over rows of the same domain asks it again tracing nothing."""
+    from dew._rime import rows_dispatch
+
+    bodies = []
+
+    def counted(y):
+        bodies.append(y.shape)
+        return y * jax.nn.sigmoid(y)
+
+    first = rows_dispatch.epilogue_programs(counted, shape=(2, 3, 31))
+    again = rows_dispatch.epilogue_programs(counted, shape=(2, 3, 31))
+    assert first.programs is not None and again == first
+    assert bodies == [(2, 3, 31)]
+
+
+def test_a_norm_activation_reused_across_numerics_takes_each_runs_own_programs():
+    """Dew's silu after the norm under the fast forms, then the same callable under the accurate ones,
+    whose logistic's slope its numerics state: the second norm reads the accurate forms' epilogue programs
+    (`rows_dispatch.analyze_activation`, kept by the trace's context), so its output and gradients are
+    those of a callable the first never saw."""
+    from dew._rime import rows_dispatch
+    from dew.nn import activations
+    from dew.nn.numerics import Numerics
+
+    shape = (2, 3, 31)
+    x = jnp.asarray(np.random.default_rng(20848).standard_normal(shape), jnp.float32)
+    scale = jnp.ones(shape[-1:], jnp.float32)
+
+    def pulled(activation):
+        def normed(x, scale):
+            return norms.stream_rms_normalized(x, None, scale, 1e-6, x.dtype, scale_offset=False,
+                                               scale_after_cast=False, fp32_statistics=True,
+                                               implementation="rime", activation=activation)[1]
+        out, pull = jax.vjp(normed, x, scale)
+        return out, *pull(jnp.ones_like(out))
+
+    with generation.run_precision(Numerics(forms="fast")):
+        fast = rows_dispatch.epilogue_programs(activations.silu, shape=shape)
+        pulled(activations.silu)
+    with generation.run_precision(Numerics(forms="accurate")):
+        assert rows_dispatch.epilogue_programs(activations.silu, shape=shape) != fast
+        reused, fresh = pulled(activations.silu), pulled(lambda y: activations.silu(y))
+    for one, other in zip(reused, fresh, strict=True):
+        np.testing.assert_array_equal(one, other, strict=True)
+
+
+_GAIN = [2.0]
+
+
+def test_a_norm_activation_reading_a_fact_is_translated_again_where_it_answers_otherwise():
+    """An activation after the norm whose arithmetic a declared fact chooses (`_facts.traced_fact`, as a
+    model's quantization rule is): its kept epilogue programs hold where the fact answers as when they were
+    made, are made again where it answers otherwise, and a trace taking them reads the fact as their making
+    did (`hooks.DerivedOnce`, `dew._cache.holding`)."""
+    from dew import _facts
+    from dew._rime import rows_dispatch
+
+    @_facts.traced_fact
+    def gain() -> float:
+        return _GAIN[0]
+
+    def scaled(y):
+        return y * gain()
+
+    _GAIN[0] = 2.0
+    first = rows_dispatch.epilogue_programs(scaled, shape=(2, 3, 31))
+    _GAIN[0] = 3.0
+    second = rows_dispatch.epilogue_programs(scaled, shape=(2, 3, 31))
+    with _facts.recording() as reads:
+        again = rows_dispatch.epilogue_programs(scaled, shape=(2, 3, 31))
+    assert first.programs is not None and first != second and again == second
+    assert any(question[0].endswith(".gain") for question in reads), reads
+
+
+def test_a_norm_activations_kept_programs_hold_no_activation_alive():
+    """A static activation's epilogue programs kept for its next norm (`rows_dispatch._ANALYSED`) hold no
+    reference to it: a closure made for one norm and dropped is collected."""
+    import gc
+    import weakref
+
+    from dew._rime import rows_dispatch
+
+    def made(gain):
+        return lambda y: y * gain
+
+    activation = made(0.5)
+    held = weakref.ref(activation)
+    assert rows_dispatch.epilogue_programs(activation, shape=(2, 3, 31)).programs is not None
+    del activation
+    gc.collect()
+    assert held() is None
+
+
+class _Alike(functools.partial):
+    """A partial whose equality is its own (every one alike), so it has no hash."""
+
+    def __eq__(self, other):
+        return isinstance(other, _Alike)
+
+
+def test_a_norm_activation_of_its_own_equality_is_translated_for_itself():
+    """An activation whose type states its own equality (a partial's subclass, every one equal and none
+    hashed) is no identity a kept program is held by (`hooks.DerivedOnce`): it runs, and each is translated
+    for itself, never another's program."""
+    from dew._rime import rows_dispatch
+
+    halved, doubled = _Alike(jnp.multiply, 0.5), _Alike(jnp.multiply, 2.0)
+    programs = [rows_dispatch.epilogue_programs(each, shape=(2, 3, 31)) for each in (halved, doubled)]
+    assert programs[0].programs is not None and programs[0] != programs[1]
+
+
 @pytest.mark.parametrize("width", [31, 1000])
 def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
     """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused

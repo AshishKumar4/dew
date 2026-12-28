@@ -161,6 +161,7 @@ def local_hook(
     the logical domain through `dew._rime.hooks.program` so whole-domain constants are baked in."""
     from dew._rime import hooks as rime_hooks
 
+    from . import sides as hook_sides
     from .hooks import local_unit
     from .quantized import QuantizedRows
 
@@ -179,14 +180,16 @@ def local_hook(
     for side, axes in zip(sides, side_axes, strict=True):
         # XLA `transposed_mainloop` hands prologues repeated block/group sides (`sides.rows`); keep whole
         # planning for undeclared prologues with sides outside `(rows, depth)`.
-        if is_prologue and any(ax not in tile_axes for ax in axes):
+        if is_prologue:
+            if any(ax not in tile_axes for ax in axes):
+                return None
+            dims = tuple(shape[0] if ax == row_name else shape[1] for ax in axes)
+            tile_sides.append((jax.ShapeDtypeStruct(dims, side.dtype), tuple(axes)))
+            continue
+        if any(ax not in hook_sides.GRADIENT_AXES for ax in axes):
             return None
-        # Strip `'groups'` when translating a per-group epilogue (`gradient_epilogue` vmaps over groups).
-        stripped = tuple(ax for ax in axes if ax != "groups")
-        if any(ax not in tile_axes for ax in stripped):
-            return None
-        dims = tuple(shape[0] if ax == row_name else shape[1] for ax in stripped)
-        tile_sides.append((jax.ShapeDtypeStruct(dims, side.dtype), stripped))
+        desc = hook_sides.gradient_side(axes)
+        tile_sides.append((desc.tile_struct(shape, side.dtype), desc.backing_axes))
     try:
         prog = rime_hooks.program(
             hook, 1, tile_sides, tile_axes, jnp.dtype(in_dtype), (jnp.dtype(out_dtype),), tile=shape,

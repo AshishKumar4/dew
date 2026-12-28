@@ -1219,11 +1219,14 @@ def test_a_greedy_openai_request_takes_the_truncations_its_argmax_never_runs():
 
     from dew.inference.clients import OpenAICompletion, _ollama_budget
     from dew.interop.generation_config import generation_config_of
+    from dew.sampling.strategies import Sample
 
     headed = Sampling(temperature=0.0, head=4)
     with OpenAI(api_key="test") as client:
         completion = OpenAICompletion("a-model", client=client, provider="openai")
-        fields = completion._parameters({"sampling": Sampling(temperature=0.0, top_k=5, min_p=0.1)})
+        # A plain draw's strategy, named as the client passes it to the policy's active controls.
+        greedy = Sampling(strategy=Sample(), temperature=0.0, top_k=5, min_p=0.1)
+        fields = completion._parameters({"sampling": greedy})
         assert fields["temperature"] == 0.0 and not {"top_k", "min_p", "extra_body"} & fields.keys()
         for refused in (Sampling(temperature=1.0, top_k=5),
                         Sampling(temperature=0.0, repetition_penalty=1.2), headed):

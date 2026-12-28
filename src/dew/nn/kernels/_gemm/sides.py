@@ -3,7 +3,8 @@ the launch axes its hook's operands follow (`split`), read at each row by XLA's 
 its dimensions of one for a launch (`launchable`), or taken as an output's tiles (`finished`); a kernel
 gradient's epilogue's over its gradient (`gradient_sides`, `gradient_epilogue`)."""
 
-from collections.abc import Callable
+import dataclasses
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -232,6 +233,27 @@ GRADIENT_AXES = (GROUPS, 'rows', 'columns')
 """A kernel gradient's axes (`gemm.gemm_t`'s `[groups, depth, width]`), its depth its launch's tile's rows."""
 
 
+@dataclasses.dataclass(frozen=True)
+class GradientSideDescriptor:
+    """One `gemm_t` epilogue side's callback tile layout and backing-buffer axes (`GRADIENT_AXES`),
+    shared across type inference, portable evaluation, shard locality, and native store."""
+
+    backing_axes: tuple[str, ...]
+    tile_dims: tuple[int, ...]
+
+    def tile_shape(self, tile: tuple[int, int]) -> tuple[int, ...]:
+        return tuple(tile[dim] for dim in self.tile_dims)
+
+    def tile_struct(self, tile: tuple[int, int], dtype) -> jax.ShapeDtypeStruct:
+        return jax.ShapeDtypeStruct(self.tile_shape(tile), dtype)
+
+
+def gradient_side(axes: Sequence[str | None]) -> GradientSideDescriptor:
+    """Derive callback tile dimensions and backing-buffer axes for one `gemm_t` epilogue side."""
+    backing = tuple(axis for axis in axes if axis is not None)
+    return GradientSideDescriptor(backing, tile_dims(backing))
+
+
 def gradient_sides(sides: tuple[Side, ...]) -> tuple[tuple, tuple]:
     """A kernel gradient's epilogue's side operands (`gemm.gemm_t`'s `Hook` sides, each on some of
     `GRADIENT_AXES` in their order, a dimension each, as `mosaic_tgmm.tgmm` reads its tile's): their arrays
@@ -258,9 +280,10 @@ def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) 
     placed = explicit_placement(jax.typeof(sums))
     laid = []
     for array, axes in zip(arrays, axes_of, strict=True):
-        dims = (0, *(1 + dim for dim in tile_dims(axes)))
+        desc = gradient_side(axes)
+        dims = (0, *(1 + dim for dim in desc.tile_dims))
         shape = tuple(sums.shape[dim] for dim in dims)
-        source = tuple(dims.index(GRADIENT_AXES.index(axis)) for axis in axes)
+        source = tuple(dims.index(GRADIENT_AXES.index(axis)) for axis in desc.backing_axes)
         side = jax.lax.broadcast_in_dim(array, shape, source)
         if placed is not None:
             entries = spec_partitions(placed.spec, sums.ndim)
@@ -275,7 +298,7 @@ def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
     """The shape a kernel gradient's epilogue side on `axes` takes at a `tile` `[rows, columns]` of its
     gradient, as every launch and XLA's program hand it (`gradient_epilogue`): a tile, a row's value a row,
     or a column's a column (row 17735)."""
-    return tuple(tile[dim] for dim in tile_dims(axes))
+    return gradient_side(axes).tile_shape(tile)
 
 
 def tile_dims(axes: tuple) -> tuple[int, ...]:

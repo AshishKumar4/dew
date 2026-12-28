@@ -36,10 +36,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import peak_memory
 from benchmark_cases import LM_DENSE, LM_MOE, Case, grouped_operands, routed
 from benchmark_models import build_trainer, compiled_step, timed_steps
 
-from dew._devices import device_peak
 from dew._records import integer, record
 from dew.nn.kernels import generation, grouped_matmul
 from dew.nn.kernels.options import program
@@ -54,10 +54,6 @@ def timed(function, arguments, repeats: int) -> dict[str, float]:
     measured = np.asarray(samples(function, *arguments, warmup=5, repeats=repeats)) * 1e3
     return {"mean_ms": float(np.mean(measured)), "min_ms": float(np.min(measured)),
             "median_ms": float(np.median(measured))}
-
-
-def peak_bytes() -> int | None:
-    return device_peak(jax.local_devices()[0])
 
 
 ROUTINGS = 16
@@ -265,8 +261,8 @@ def main(argv: list[str] | None = None) -> None:
                      help="a directory for a dew.Profiler trace of three steady-state steps")
     args = parser.parse_args(argv)
     result = {"projection": projection, "adam": adam, "step": step}[args.mode](args)
-    result.update(device_kind=jax.devices()[0].device_kind, jax=jax.__version__,
-                  peak_bytes=peak_bytes())
+    # Every device the mode ran on: a step's mesh spans them all.
+    result.update(device_kind=jax.devices()[0].device_kind, jax=jax.__version__, **peak_memory.local().row())
     print(json.dumps(result))
 
 

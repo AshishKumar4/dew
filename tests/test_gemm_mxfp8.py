@@ -1013,6 +1013,71 @@ def gated_quantizations(program) -> int:
     return sum(any(key == "prologue" for key, _, _ in params["attributes"]) for params in quantizations)
 
 
+def test_a_gated_activation_is_traced_once_at_each_domain():
+    """A gated activation's element program reads its captures and translates from one trace of it
+    (`mx_quantize.gated_program`), once at each domain: asked again at the same half-width it traces
+    nothing, at another it traces once more."""
+    from dew.nn.kernels import mx_quantize
+
+    bodies = []
+
+    def counted(gate, up):
+        bodies.append(gate.shape)
+        return gate * up
+
+    first = mx_quantize.gated_program(counted, jnp.bfloat16, (256, 128))
+    again = mx_quantize.gated_program(counted, jnp.bfloat16, (256, 128))
+    wider = mx_quantize.gated_program(counted, jnp.bfloat16, (256, 256))
+    assert isinstance(first, str) and isinstance(wider, str) and again == first
+    assert bodies == [(256, 128), (256, 256)]
+
+
+_GAIN = [2.0]
+
+
+def test_a_gated_activation_reading_a_fact_is_translated_again_where_it_answers_otherwise():
+    """A gated activation whose arithmetic a declared fact chooses (`_facts.traced_fact`, as a model's
+    quantization rule is): its kept program holds where the fact answers as when it was made, is made again
+    where it answers otherwise, and a trace taking it reads the fact as its making did (`mx_quantize._GATED`,
+    `dew._cache.holding`)."""
+    from dew import _facts
+    from dew.nn.kernels import mx_quantize
+
+    @_facts.traced_fact
+    def gain() -> float:
+        return _GAIN[0]
+
+    def scaled(gate, up):
+        return gate * up * gain()
+
+    _GAIN[0] = 2.0
+    first = mx_quantize.gated_program(scaled, jnp.bfloat16, (256, 128))
+    _GAIN[0] = 3.0
+    second = mx_quantize.gated_program(scaled, jnp.bfloat16, (256, 128))
+    with _facts.recording() as reads:
+        again = mx_quantize.gated_program(scaled, jnp.bfloat16, (256, 128))
+    assert isinstance(first, str) and first != second and again == second
+    assert any(question[0].endswith(".gain") for question in reads), reads
+
+
+def test_a_gated_activations_kept_program_holds_no_activation_alive():
+    """A gated activation's program or refusal kept for its next quantization (`mx_quantize._GATED`) holds no
+    reference to it, a refusal's exception among it: a closure made for one call and dropped is collected,
+    whether Rime's element programs state it or not."""
+    import gc
+    import weakref
+
+    from dew.nn.kernels import mx_quantize
+
+    for stated in (True, False):
+        made = (lambda gate, up: gate * up) if stated else (lambda gate, up: jnp.sort(gate, axis=-1) * up)
+        held = weakref.ref(made)
+        mx_quantize.gated_program(made, jnp.bfloat16, (256, 128))
+        del made
+        gc.collect()
+        assert held() is None
+
+
 def test_a_gated_mx_quantize_binds_its_activation_on_the_real_logical_domain():
     """A gated MXFP8 quantization binds its activation on the real logical half-width (not the [2, 3] probe),
     shares one normalized descriptor between admission and emission, handles unhashable callables, and

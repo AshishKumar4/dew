@@ -385,7 +385,7 @@ def first_ready(ready: Callable[[], bool], changed: threading.Event, *, phase: s
     otherwise, where a peer that went on would meet the failed one at nothing after (row 19778). As patient as
     an agreement (`agreement_patience`), and told as `phase`'s once past the first of `watched_seconds`."""
     client, key = _client(), f"dew/ready/{_place()}"
-    heard: concurrent.futures.Future[str] = concurrent.futures.Future()
+    heard: Produced[str] = Produced()
 
     def listen() -> None:
         try:
@@ -936,28 +936,32 @@ def interrupts_held() -> Iterator[None]:
             (interrupts.program if outermost else interrupts)(signal.SIGINT, hold.arrived[0])
 
 
-@contextlib.contextmanager
-def interrupts_let() -> Iterator[None]:
-    """Within a block the innermost hold encloses (`interrupts_held`), interrupts land as they would outside
-    it, handed to the handler the holds set aside, what arrived before it among them as the block begins,
-    and held again as the block ends, however it ends: the hold's one handler switched, never swapped. So an
-    operation that owns what it begins (a build's drain, `StepCompiler.steps_kept_after` of
+def interrupts_let[T](work: Callable[[], T]) -> T:
+    """`work()`, called within a block the innermost hold encloses (`interrupts_held`), interrupts landing in
+    it as they would outside it, handed to the handler the holds set aside, what any of them kept before it
+    among them as it begins, and held again as its call returns or raises: the hold's one handler switched,
+    never swapped. So an operation that owns what it begins (a build's drain, `StepCompiler.kept_after` of
     `dew.training.compiler`) holds interrupts from before it begins anything and lets them in for its work
     alone: one lands in the work, or past the drain, never between, where it would leave the work to the
-    next operation's drain."""
+    next operation's drain. A call, not a block: a block's exit is a call of its own, as it begins one
+    landing still let in, raised there before the block's own code runs again (row 20855: a generator's
+    block, its exit begun, skipped its drain, and the interrupt's traceback kept the suspended drain)."""
     main = threading.current_thread() is threading.main_thread()
     standing = signal.getsignal(signal.SIGINT) if main else None
     if not isinstance(standing, _Interrupts) or not standing.holds:
-        yield
-        return
+        return work()
     hold = standing.holds[-1]
+    # An attribute's store calls nothing, so no interrupt lands before the protected call begins.
     hold.forwarding = True
     try:
-        if hold.arrived:
-            frame = hold.arrived[0]
-            hold.arrived.clear()
-            standing.program(signal.SIGINT, frame)
-        yield
+        # What any enclosing hold kept lands here, the first point any of them lets one in, as one arriving
+        # now would: kept by the outer one alone, it waited for it to end, the work blocked till then (the
+        # review of row 20854's head: a compile interrupted as it took its slot waited for another's).
+        if arrived := [frame for each in standing.holds for frame in each.arrived]:
+            for each in standing.holds:
+                each.arrived.clear()
+            standing.program(signal.SIGINT, arrived[0])
+        return work()
     finally:
         hold.forwarding = False
 
@@ -988,26 +992,132 @@ class _Hold:
     forwarding: bool = False
 
 
-def outcome[T](future: concurrent.futures.Future[T]) -> T:
-    """`future`'s result once it has ended (`ended`), read with interrupts held (`interrupts_held`): reading
-    takes the future's condition by a `with` statement, which from Python 3.14 an interrupt can leave
-    taken."""
-    ended(future)
-    with interrupts_held():
-        return future.result()
+class Produced[T](concurrent.futures.Future[T]):
+    """A future work on another thread ends (`produced`, a count's, a write's, a compile's) and the main
+    thread may read: each of its calls safe as an interrupt lands (`interrupts_held`), and its end noticed
+    whatever its callbacks do.
+
+    Each call of a reader's taking the future's condition takes it with interrupts held, as a producer on
+    the main thread ends one (`settled`, or under a hold of its own): from Python 3.14 a `with`
+    statement's lock is taken by a call past which Python runs a signal's handler before the block's exit is
+    armed, and one landing there leaves the condition taken, so the thread ending the future, and the
+    process's end with it, waits for ever. A wait for its end (`ended`, `result`, `exception`) waits on a
+    gate of its own, an interrupt landing in it as in any other wait, the gates let go by the future's first
+    callback, registered as it is made, before anything else can register one (`_End`): a callback
+    registered before a wait, waiting itself on what the waiting thread does next, holds no wait (row
+    20857: a gate registered at the wait, after such a callback, was never let go)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._end = _End()
+        with interrupts_held():
+            super().add_done_callback(self._end.ended)
+
+    def ended(self, timeout: float | None = None) -> bool:
+        """Wait for its end, or `timeout` seconds; whether it has ended."""
+        return self._end.waited(timeout)
+
+    def result(self, timeout: float | None = None) -> T:
+        self.ended(timeout)
+        with interrupts_held():
+            return super().result(0)
+
+    def exception(self, timeout: float | None = None) -> BaseException | None:
+        self.ended(timeout)
+        with interrupts_held():
+            return super().exception(0)
+
+    def done(self) -> bool:
+        with interrupts_held():
+            return super().done()
+
+    def running(self) -> bool:
+        with interrupts_held():
+            return super().running()
+
+    def cancelled(self) -> bool:
+        with interrupts_held():
+            return super().cancelled()
+
+    def cancel(self) -> bool:
+        with interrupts_held():
+            return super().cancel()
+
+    def add_done_callback(self, fn) -> None:
+        with interrupts_held():
+            super().add_done_callback(fn)
+
+    @classmethod
+    def started(cls) -> Produced[T]:
+        """One running as its readers take it, so none cancels the work the others wait for."""
+        made = cls()
+        with interrupts_held():
+            made.set_running_or_notify_cancel()
+        return made
+
+    @classmethod
+    def settled(cls, value: T) -> Produced[T]:
+        """One already ended with `value`."""
+        made = cls.started()
+        with interrupts_held():
+            made.set_result(value)
+        return made
 
 
-def ended(future: concurrent.futures.Future) -> None:
-    """Wait for `future` to end on a lock its end lets go, an interrupt landing in the wait as in any other,
-    never as it takes the future's condition: `concurrent.futures.wait` and `Future.result` take it before the
-    statement that lets it go is armed (`_AcquireFutures.__enter__`, and from Python 3.14 a `with`), so one
-    landing there leaves it taken, and the thread that would end the future, the process's end with it,
-    waits for ever. Its callback is registered with interrupts held (`interrupts_held`), for the same."""
-    gate = threading.Lock()
-    gate.acquire()
+class _End:
+    """Whether a future has ended (`Produced`), and the gate of each wait for it, let go as it ends."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.done = False
+        self.gates: list[threading.Lock] = []
+
+    def ended(self, _: concurrent.futures.Future) -> None:
+        with interrupts_held(), self.lock:
+            self.done = True
+            gates, self.gates = self.gates, []
+        for gate in gates:
+            gate.release()
+
+    def waited(self, timeout: float | None) -> bool:
+        """Wait on a gate of this wait's own until the future ends, or `timeout` seconds; whether it ended. A
+        wait an interrupt or the time ends leaves its gate to the end, which lets it go unread."""
+        gate = threading.Lock()
+        gate.acquire()
+        with interrupts_held(), self.lock:
+            if self.done:
+                return True
+            self.gates.append(gate)
+        return gate.acquire(timeout=-1 if timeout is None else timeout)
+
+
+def produced[T](pool: concurrent.futures.Executor, work: Callable[[], T]) -> Produced[T]:
+    """`work()` run by `pool`, its outcome its future's (`Produced`), which a reader on the main thread waits
+    on as an interrupt lands, a cancel before it runs never running it; submitted with interrupts held, as
+    the pool takes its lock by a `with` statement, so none leaves it taken. A submission the pool refuses
+    ends the future with its refusal, then raises it; one it took is its worker's alone to end."""
+    made: Produced[T] = Produced()
+
+    def run() -> None:
+        if not made.set_running_or_notify_cancel():
+            return
+        try:
+            outcome = work()
+        except BaseException as error:
+            made.set_exception(error)
+        else:
+            made.set_result(outcome)
+
     with interrupts_held():
-        future.add_done_callback(lambda _: gate.release())
-    gate.acquire()
+        # Within the hold, what the except takes is the pool's refusal alone: an interrupt arriving meanwhile
+        # is handed on past it, the work submitted then the pool's to end.
+        try:
+            pool.submit(run)
+        except BaseException as refused:
+            made.set_running_or_notify_cancel()
+            made.set_exception(refused)
+            raise
+    return made
 
 
 _BEGINNING = threading.Lock()

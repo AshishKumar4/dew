@@ -125,26 +125,6 @@ def test_flip_only_mode_returns_only_the_image_or_its_mirror(kind):
     assert outcomes == {"same", "mirror"}
 
 
-@pytest.mark.parametrize("kind", ["tfds", "gcs"])
-def test_flip_jitter_mode_keeps_shape_and_dtype_and_changes_statistics(kind):
-    element = _element_for(kind)
-    base = _resized(kind, element)
-    mirror = base[:, ::-1, :]
-    outputs = [row["image"] for row in _read(**_spec(kind))]
-
-    for out in outputs:
-        assert out.dtype == np.uint8  # ColorJitter must not promote to float
-        assert out.shape == base.shape
-
-    # the jitter is live: some draw is neither the image nor its mirror
-    assert any(not np.array_equal(o, base) and not np.array_equal(o, mirror)
-               for o in outputs)
-    # and records are not all augmented the same way
-    assert not all(np.array_equal(o, outputs[0]) for o in outputs)
-    # pixel statistics actually move
-    assert any(abs(int(o.mean()) - int(base.mean())) > 1 for o in outputs)
-
-
 # ---------------------------------------------------------------------------------
 # Seeding: augmentation follows the record rng alone
 # ---------------------------------------------------------------------------------

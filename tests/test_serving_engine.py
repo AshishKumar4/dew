@@ -713,10 +713,12 @@ def test_a_thread_that_serves_is_given_pythons_lock_soon_while_programs_compile_
     waits; once the last ends, failed or not, at the interpreter's own interval again (row 19819)."""
     from dew.inference.engine import compiled_behind
 
-    own, ends, held = sys.getswitchinterval(), (threading.Event(), threading.Event()), []
+    own, held = sys.getswitchinterval(), []
+    begun, ends = (threading.Event(), threading.Event()), (threading.Event(), threading.Event())
 
-    def compiling(end, failure=None):
+    def compiling(began, end, failure=None):
         held.append(sys.getswitchinterval())
+        began.set()
         assert end.wait(60)
         if failure is not None:
             raise failure
@@ -724,7 +726,9 @@ def test_a_thread_that_serves_is_given_pythons_lock_soon_while_programs_compile_
     sys.setswitchinterval(0.003)
     try:
         works = [compiled_behind(contextlib.nullcontext, functools.partial(compiling, *asked), name="behind")
-                 for asked in ((ends[0],), (ends[1], ValueError("no such program")))]
+                 for asked in ((begun[0], ends[0]), (begun[1], ends[1], ValueError("no such program")))]
+        # Both compiles under way, each on its own thread, before the caller reads the interval.
+        assert all(began.wait(60) for began in begun)
         for end, (thread, outcome) in zip(ends, works, strict=True):
             assert sys.getswitchinterval() <= 1e-4
             end.set()

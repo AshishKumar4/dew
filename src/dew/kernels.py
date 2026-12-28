@@ -40,7 +40,7 @@ class Kernels:
     attention: Literal['blockwise', 'cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'reference',
                        'rime', 'tpu', 'triton', 'xla'] | None = None
     blockwise_fp8: Literal['rime', 'rime_sums', 'xla'] | None = None
-    decode: Literal['cudnn', 'reference', 'rime', 'xla'] | None = None
+    decode: Literal['blockwise', 'cudnn', 'reference', 'rime', 'xla'] | None = None
     delta_decode: Literal['fused', 'rime', 'xla'] | None = None
     delta_gates: Literal['apart', 'joined'] | None = None
     diagonal_scan: Literal['rime', 'xla'] | None = None

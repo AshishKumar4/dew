@@ -950,6 +950,30 @@ def test_a_one_stage_residual_read_loop_holds_its_alike_sub_blocks_stacked_and_r
 
 
 @pytest.mark.usefixtures("scanned_stacks")
+def test_a_state_a_period_stacked_run_hands_a_dropout_fit_trains_as_its_stored_form_does():
+    """A one-stage state of a residual-read loop held stacked at its period (`Trainer.place`'s), handed to a
+    fit of the same model under dropout, whose store holds each layer apart, is read back by the form it
+    was held in (`StageLocal.received`, `HeldForm.unstacked`): its first update is the one the same fit
+    takes from the state stored explicitly (`Trainer.stored`) (row 20833: the fit read it by its own sites,
+    found no run to undo the donor's `layers_0_3` by, and laid its own form over the donor's bank)."""
+    plain = residual_looped(core_read=False, steps=2)
+    dropped = residual_looped(core_read=False, steps=2, dropout_rate=0.1)
+    variables = nn.unbox(plain.init(jax.random.key(0), jnp.zeros((1, SEQ), jnp.int32)))
+    donor = trainer(plain, ADAM, MeshSpec(), 1, variables=variables, ema=None)
+    held, _, _ = _placed(donor)
+    assert set(held.variables["params"]["stages"]["layers_0_3"]) == {"layers_0", "layers_1"}
+    # A fit donates the state it is handed, so the stored one is read off a copy of its own.
+    stored = donor.stored(jax.tree.map(
+        lambda leaf: jnp.array(leaf, copy=True) if isinstance(leaf, jax.Array) else leaf, held))
+    handed, normalized = (trainer(dropped, ADAM, MeshSpec(), 1, variables=variables, ema=None).fit(
+        stream(), steps=1, log_every=1, state=state) for state in (held, stored))
+    assert int(handed.step) == int(normalized.step) == 1
+    assert "stages" not in handed.variables["params"]
+    jax.tree.map(np.testing.assert_array_equal, *map(jax.device_get, (handed.variables["params"],
+                                                                       normalized.variables["params"])))
+
+
+@pytest.mark.usefixtures("scanned_stacks")
 def test_a_one_stage_residual_read_loop_holds_its_layers_as_every_pass_of_it_reads_them():
     """A one-stage stage-local residual-read loop whose passes read its sub-blocks apart lays its store out
     as they read it, decided by what holds alike where the store is laid out and in each pass

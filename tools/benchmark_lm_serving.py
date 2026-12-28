@@ -306,7 +306,7 @@ def dew_points(args):
         compiles.__exit__()
         if args.in_process_peak:
             point.update(peak_memory.Peaks().row())
-            point["process_peak_device_bytes"] = peak_memory.local().row()["peak_device_bytes"]
+            point.update({f"process_{field}": held for field, held in peak_memory.local().row().items()})
         if args.rate:
             opened = prompts_for(slots, args.requests or 6 * slots, args)
             given = budgets_for(slots, len(opened), args)

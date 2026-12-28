@@ -803,18 +803,62 @@ def placed_stack(rows: Sequence[jax.Array], sharding: NamedSharding,
     pool's fit placed, whose shards no one host holds), stacked where they lie on leading axes of `shape`
     (one of their count where None): one program at the bank's `sharding`, each device stacking the rows'
     shards it holds. Rows a run placed on another mesh than the bank's (a teacher trained on another device
-    than the fit it seeds, or its devices in another order) move onto the bank's first, each as the bank holds
-    its row in the rows' own memory (`drop_leading`), through the one placement every array takes
-    (`dew.distributed.host.place_leaf`), as one program takes its operands on one mesh alone."""
-    from dew.nn.sharding import drop_leading
-
+    than the fit it seeds, or its devices in another order) are assembled apart (`_assembled_stack`), each
+    moving onto the devices that hold its row of the bank alone."""
     shape = (len(rows),) if shape is None else shape
     if any(not isinstance(row.sharding, NamedSharding) or row.sharding.mesh != sharding.mesh for row in rows):
-        from dew.distributed.host import place_leaf
-
-        lying = drop_leading(sharding, len(shape), memory_kind=rows[0].sharding.memory_kind)
-        rows = [place_leaf(row, lying) for row in rows]
+        return _assembled_stack(rows, sharding, shape)
     return owned_program(functools.partial(_stacked, shape=shape), out_shardings=sharding)(*rows)
+
+
+def _assembled_stack(rows: Sequence[jax.Array], sharding: NamedSharding,
+                     shape: tuple[int, ...]) -> jax.Array:
+    """`rows` from another mesh stacked into the bank `sharding` places, its leading axes `shape`: each row
+    laid on the devices holding its part of the bank alone (`owned_row`: a stage's, where `stage` splits the
+    bank), each device then stacking the shards of the rows it holds, the bank those pieces
+    (`make_array_from_single_device_arrays`). A row moved onto the whole mesh, its leading partition
+    dropped, took every stage's memory for each stage's rows."""
+    whole = (*shape, *rows[0].shape)
+    order = np.arange(len(rows)).reshape(shape)
+    placed = [owned_row(row, number, sharding, shape) for number, row in enumerate(rows)]
+    indices = sharding.devices_indices_map(whole)
+
+    def piece(device):
+        # Stacked on the device, then laid in the bank's own memory there (a host bank's rows from devices).
+        owned = order[indices[device][:len(shape)]]
+        shards = [next(shard.data for shard in placed[int(row)].addressable_shards if shard.device == device)
+                  for row in owned.reshape(-1)]
+        stacked = jnp.stack(shards).reshape((*owned.shape, *shards[0].shape))
+        return jax.device_put(stacked, make_single_device_sharding(device, memory_kind=sharding.memory_kind))
+
+    # Each piece on one device, outside the caller's mesh, which refuses an array on devices it holds not.
+    with jax.set_mesh(None):
+        pieces = [piece(device) for device in sharding.addressable_devices]
+    return jax.make_array_from_single_device_arrays(whole, sharding, pieces, dtype=rows[0].dtype)
+
+
+def owned_row(row: jax.Array, number: int, target: NamedSharding, shape: tuple[int, ...]) -> jax.Array:
+    """`row`, row `number` of a bank of leading `shape` at `target`, laid in its own memory on the devices
+    that hold its part of the bank alone, as the bank lays its rows (`drop_leading`): the bank's mesh at the
+    block of each leading axis its place falls in, so a bank stacked by stage moves a row to its own stage's
+    devices only, where each holds the part of it its shard of the bank reads (`StackedRows.read`)."""
+    from dew.distributed.host import place_leaf
+    from dew.mesh import spec_partitions
+    from dew.nn.sharding import drop_leading
+
+    mesh = target.mesh
+    assert isinstance(mesh, Mesh), "a bank is placed on a mesh of devices"
+    devices = mesh.devices
+    for place, size, part in zip(np.unravel_index(number, shape), shape,
+                                 spec_partitions(target.spec, len(shape))[:len(shape)], strict=True):
+        axes = () if part is None else part if isinstance(part, tuple) else (part,)
+        sizes = [mesh.shape[axis] for axis in axes]
+        block = int(place) // (size // math.prod(sizes))
+        for axis, at in zip(axes, np.unravel_index(block, sizes), strict=True):
+            devices = np.take(devices, [at], axis=mesh.axis_names.index(axis))
+    owning = Mesh(devices, mesh.axis_names, axis_types=mesh.axis_types)
+    laid = drop_leading(NamedSharding(owning, target.spec), len(shape), memory_kind=row.sharding.memory_kind)
+    return row if row.sharding.is_equivalent_to(laid, row.ndim) else place_leaf(row, laid)
 
 
 def _stacked(*rows: jax.Array, shape: tuple[int, ...]) -> jax.Array:

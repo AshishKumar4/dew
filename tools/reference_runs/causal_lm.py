@@ -364,9 +364,10 @@ def train_dew(root: Path, run: Run) -> None:
     storage = {"copy_elements": sum(x.size for x in copies),
                "copy_dtypes": sorted({x.dtype.name for x in copies}),
                "gradient_norm_dtype": norms[-1].dtype.name}
-    record = run.record("dew", pack, weights, device.device_kind, window.whole_peak_allocated,
+    record = run.record("dew", pack, weights, device.device_kind, window.whole_peak["peak_device_bytes"],
                         elapsed, np.asarray(losses), np.asarray(norms), work, {"jax": jax.__version__},
                         precision, storage)
+    record.update({part: window.whole_peak[part] for part in ("peak_in_use_bytes", "peak_reserved_bytes")})
     common.attach_xplane_profile(record, trace, run.profile)
     common.write_record(root / "dew.json", record)
 
