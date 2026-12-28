@@ -60,7 +60,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Data
 
 - P0 findings. [16800]
-- The saved data plan as recorded rules, one last version, and the resume modes. [20836]
+- The saved data plan as recorded rules, one last version, and the resume modes. [20836, 20997]
 - P1 findings. [16021]
 - Training and serving efficiency. [5292]
 - The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
@@ -90,7 +90,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - Final post18 native wheels and Python correction. [19945]
-- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20641, 20973, 20975]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469]
 - Dew's CI, test cache and compile-ahead tests. [11756, 14356]
