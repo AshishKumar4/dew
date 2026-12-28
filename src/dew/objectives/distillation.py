@@ -259,6 +259,27 @@ def _beside(tree: Variables, leaves: Variables) -> Variables:
     return {**tree, "params": merge(tree.get("params", {}), leaves)}
 
 
+def _rooted(sites: Sequence[DecoderBank]) -> tuple[DecoderBank, ...]:
+    """The teacher's `sites` over its own tree, seen from the run's variables (`DecoderBank.root`)."""
+    return tuple(replace(site, root=(TEACHER, *site.root)) for site in sites)
+
+
+def _on_stages[L, E](objective: Objective[L, E], variables: Variables, stages: int) -> Variables:
+    """`variables`, a tree of `objective`'s on its stored layers, some leaves the rows of runs held stacked by
+    stage (`StoredRow`), its own or another tree's, as a pipeline over `stages` stages reads it: each run its
+    stages repeat (`Objective.stage_sites`) stacked by stage, a leaf every row of which is its row of one bank
+    in its order the bank itself (`whole_bank`), each stage's rows on that stage's devices, so no second copy
+    of them is made nor any gathered onto another stage's; and a row no run stacks read where it lies."""
+    from dew.nn.backbones.layer_names import materialized, stacked_rows, staged_runs
+
+    def stack(rows: Sequence, shape: tuple[int, ...]):
+        held = whole_bank(rows, shape)
+        return stacked_rows(materialized(list(rows)), shape) if held is None else held
+
+    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
+    return materialized(staged_runs(objective.stage_sites(shapes, stages), variables, stack=stack))
+
+
 def _site_of(sites: Sequence[DecoderBank], path: tuple[str, ...]) -> DecoderBank | None:
     """The stack of `sites` whose layers hold the leaf at `path` (a layer's, below the stack's namespace)."""
     return next((site for site in sites if path[:len(site.namespace)] == site.namespace
@@ -841,7 +862,13 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
     def _shared_leaves(self, params: Variables) -> Variables:
         """The `shared_frozen` leaves at their paths, by reference, each read where the student's tree holds
         it: at its path (`_shared_leaf`), or in a run's bank (a placed run's, a host step's snapshot), its row
-        read where it lies (`_student_row`)."""
+        read where it lies (`_student_row`). A tree whose runs a pipeline holds stacked by stage is read on
+        its stored layers (`_stored`), each a row of its stage's (`StoredRow`): a bank's plan is one stage's,
+        which finds none of them (row 20966)."""
+        from dew.nn.backbones.layer_names import stage_count
+
+        if stage_count(params) > 1:
+            params = _stored(self.student, self.student_variables(params)) or {}
         leaves: dict[tuple[str, ...], object] = {}
         sites: tuple[DecoderBank, ...] | None = None
         for path in self.shared_frozen:
@@ -855,28 +882,37 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             leaves[path] = leaf
         return unflatten_dict(leaves)
 
-    def _teacher_sites(self, teacher: Variables, shared: Variables) -> tuple[DecoderBank, ...]:
+    def _teacher_sites(self, teacher: Variables, shared: Variables, stages: int = 1
+                       ) -> tuple[DecoderBank, ...]:
         """The teacher's stacks over its own tree beside the student's leaves it reads (`shared`,
         `_shared_leaves`), each by its layer's shape: one plan of its runs for the banks a host layout makes
-        of its tree and for its step's join of them (`_teacher_variables`)."""
+        of its tree and for its step's join of them (`_teacher_variables`), or over more `stages` than one for
+        the runs a pipeline's state stacks by stage."""
         shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), shared,
                               is_leaf=bank_row)
+        if stages > 1:
+            return self.teacher.stage_sites(_beside(teacher, shapes), stages)
         with _teacher_scanned():
             return self.teacher.bank_sites(_beside(teacher, shapes))
 
     def _teacher_variables(self, params: Variables) -> Variables:
         """The teacher's variables as its step's model reads them, its `shared_frozen` leaves the student's
-        own (`_shared_leaves`): each at its path, or where the teacher's layers are fetched from host memory,
-        in the run its scan fetches the layer in (`_teacher_sites`, `StackView.run_of`), whatever its own tree
-        holds of that run (`_joined_run`): stacked from the layers' paths, the run would be a second bank of
-        them (row 19304). Read as values: a frozen row a host step's snapshot stacks beside its run's moving
-        rows lies in a bank its pullback differentiates, which the teacher trains none of."""
-        from dew.nn.backbones.layer_names import holds_banks
+        own (`_shared_leaves`): each at its path; where a pipeline's state stacks the two models' runs by
+        stage, both read on their stored layers in the runs the teacher's reads (`_on_stages`); or where the
+        teacher's layers are fetched from host memory, in the run its scan fetches the layer in
+        (`_teacher_sites`, `StackView.run_of`), whatever its own tree holds of that run (`_joined_run`):
+        stacked from the layers' paths, the run would be a second bank of them (row 19304). Read as values: a
+        frozen row a host step's snapshot stacks beside its run's moving rows lies in a bank its pullback
+        differentiates, which the teacher trains none of."""
+        from dew.nn.backbones.layer_names import holds_banks, stage_count
 
         teacher = params[TEACHER]
         if not self.shared_frozen:
             return teacher
-        shared = self._shared_leaves(jax.lax.stop_gradient(self.student_variables(params)))
+        student = jax.lax.stop_gradient(self.student_variables(params))
+        shared = self._shared_leaves(student)
+        if (stages := stage_count(params)) > 1:
+            return _on_stages(self.teacher, _beside(_stored(self.teacher, teacher) or {}, shared), stages)
         if not (on_host((teacher, shared)) or holds_banks(teacher.get("params"))):
             return _beside(teacher, held_read(shared))
         sites = self._teacher_sites(teacher, shared)
@@ -981,16 +1017,21 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         the teacher's layers reach the device one at a time as its scan reads them; none of a model whose
         tree `store` holds none of (a held tree's, `Objective.held_variables`, of a model drawn afresh)."""
         teacher, student = store.get(TEACHER, {}), self.student_variables(store)
-        teacher_sites = () if "params" not in teacher else tuple(
-            replace(site, root=(TEACHER, *site.root))
-            for site in self._teacher_sites(teacher, self._shared_leaves(store)))
+        teacher_sites = () if "params" not in teacher else _rooted(
+            self._teacher_sites(teacher, self._shared_leaves(store)))
         return (*(self.student.bank_sites(student) if student else ()), *teacher_sites)
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """The student's runs a pipeline over `stages` stacks (`Objective.stage_sites`), which its tree,
-        the run's without the teacher and the projections, holds where the run's does: the teacher reads
-        no update, whose layers stay whole."""
-        return self.student.stage_sites(self.student_variables(store), stages)
+        the run's without the teacher and the projections, holds where the run's does, and the frozen
+        teacher's below its collection (`DecoderBank.root`), planned over the leaves it shares too: each
+        stage's devices hold that stage's layers of both. On one stage the teacher's runs are banks
+        (`bank_sites`)."""
+        student = self.student.stage_sites(self.student_variables(store), stages)
+        teacher = store.get(TEACHER, {})
+        if stages == 1 or "params" not in teacher:
+            return student
+        return (*student, *_rooted(self._teacher_sites(teacher, self._shared_leaves(store), stages)))
 
     def student_variables(self, params: Variables) -> Variables:
         """Return the student's own tree, without the teacher or the feature projections.

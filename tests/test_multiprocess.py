@@ -843,14 +843,26 @@ def test_a_pipeline_whose_stages_are_each_one_processs_checkpoints_and_resumes(t
     its local tier and resumes from it, then from its persistent tier, each stage writing its own rows; and
     the persistent checkpoint, the plain per-layer one with its frozen scalar a layer, resumes in this one
     process on one stage (row 10780: each rank read each stage's finite flag, and Orbax refused each
-    stage's rows as host-local)."""
+    stage's rows as host-local). The other way, a distillation one device left, its teacher stored banked,
+    goes on over the pool's stages, each process reading its own stage's layers of it (row 20966); and a
+    frozen bank saved in float64, which a process with x64 off reads on its host, is cast onto its own."""
+    import jax
+    from stage_save_worker import distilled, wide_run
     from test_stage_local import ADAM, decoder, stream, trainer
 
     from dew.checkpoints import Checkpoints
     from dew.training import MeshSpec
 
+    distilled(MeshSpec().build(jax.devices()[:1]), tmp_path / "one device", 1)
+    wide_run(tmp_path / "wide")
     pool = run_pool("stage_save", tmp_path / "pool", 2, devices=2, run_dir=tmp_path / "run",
-                    local_dir=tmp_path / "local", script=Path(__file__).with_name("stage_save_worker.py"))
+                    local_dir=tmp_path / "local", one_device=tmp_path / "one device",
+                    script=Path(__file__).with_name("stage_save_worker.py"))
+    assert [report["went_on"] for report in pool] == [[2, True]] * 2, pool
+    # Both processes hold the layer both stages run, and each the two its own stage does.
+    held = [[2, 2, 2, 0, 0], [2, 0, 0, 2, 2]]
+    assert [report["wide"] for report in pool] == [[["float32", count, True] for count in counts]
+                                                   for counts in held], pool
     assert [report["finite"] for report in pool] == [[True, False]] * 2, pool
     # A scalar on the second stage and a vector on the first, written and read back by the processes that
     # hold them, the other making each with no shard; read by unmodified Orbax, each array's sharding record

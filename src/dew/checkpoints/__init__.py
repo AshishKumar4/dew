@@ -72,6 +72,7 @@ from dew._files import is_uri, write_atomically
 from dew._records import JSON, duration, json_value, record, share
 from dew.batch import PARAMETER_ROOTS, Variables
 from dew.checkpoints import _host, _planes
+from dew.checkpoints._bank_rows import BankRows, RowsRestore
 from dew.checkpoints._handlers import (
     CODEC,
     ORDERED_DIRECTORIES,
@@ -404,6 +405,8 @@ def _read(want, dtype) -> ocp.ArrayRestoreArgs:
         return ocp.ArrayRestoreArgs(sharding=getattr(want, 'sharding', None))
     if want is None or jax.dtypes.canonicalize_dtype(dtype) != np.dtype(dtype):
         return ocp.ArrayRestoreArgs(restore_type=np.ndarray)
+    if isinstance(want, BankRows):
+        return RowsRestore.of(want, dtype)
     return ocp.ArrayRestoreArgs(sharding=getattr(want, 'sharding', None), dtype=dtype,
                                 global_shape=getattr(want, 'shape', None), strict=False)
 
@@ -421,14 +424,14 @@ def _keyed(leaf, want, keys: Mapping[str, str]):
 
 
 def _placed(tree, template, keys: Mapping[str, str]):
-    """`tree`'s read leaves as `template` holds them, in its dtypes and
-    placements. A concrete template leaf the checkpoint lacks comes back
-    itself, and a key as a key of the implementation its step records (`_keyed`)."""
+    """`tree`'s read leaves as `template` holds them, in its dtypes and placements. A concrete template leaf
+    the checkpoint lacks comes back itself, a key as one of the implementation its step records (`_keyed`)."""
     def placed(leaf, want):
         if jnp.issubdtype(want.dtype, jax.dtypes.prng_key):
             return _keyed(leaf, want, keys)
-        if leaf is want or (isinstance(leaf, jax.Array) and leaf.dtype == want.dtype):
-            return leaf
+        if leaf is want or isinstance(want, BankRows) or (
+                isinstance(leaf, jax.Array) and leaf.dtype == want.dtype):
+            return leaf  # A staged bank as it is read: its rows are cast and laid by `rows_of`.
         sharding = getattr(want, 'sharding', None)
         if isinstance(leaf, np.ndarray) and sharding is not None:
             # A host leaf cast on the host and put where it is wanted, no other device holding it on the way.
@@ -1646,32 +1649,30 @@ class Checkpoints:
                 # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
                 template = (None if templates is None or name not in templates
                             else _stored_template(templates[name], stored))
-                # A frozen model's runs this run holds banked that an earlier Dew stored on their layers, read
-                # over their layers and stacked (`banked_read`), as a local step's inline trees are.
+                # A frozen model's runs the store holds on their layers and this run banked, or the reverse,
+                # read as the store holds them (`banked_read`), as a local step's inline trees are.
                 template, stack = banked_read(template, stored)
                 # A collection an earlier Dew wrote otherwise (a loop memory's tables under other names, a
                 # clock's of a row a knot), asked as the store holds it and handed back as the template holds
                 # it (rows 17203, 17181).
                 legacy = Migration({}, {}, {}) if template is None else migration(template, stored)
                 template = None if template is None else asked(template, legacy)
-                # A template may ask for part of the collection, as a bank reader does
-                # one layer of a frozen base; the part is read through the same partial
-                # restore a step's own leaves take, and only a whole read can check the
-                # content against the digest the step recorded.
-                # By its leaves' paths: Orbax's metadata holds a tuple's elements in a list
-                # (`orbax.checkpoint.tree.serialize_tree`), the same leaves at the same paths.
-                whole = True
-                written = stored
+                # A template may ask for part of the collection, one layer of a frozen base, say; the part is
+                # read through the same partial restore a step's own leaves take, and only a whole read can
+                # check the content against the digest the step recorded, a bank's by its stages' rows.
+                # By paths, as Orbax's metadata lists a tuple's elements (`ocp.tree.serialize_tree`).
+                whole, written, banks = True, stored, {}
                 if template is not None:
                     requested, source = ocp.tree.to_flat_dict(template), ocp.tree.to_flat_dict(stored)
                     _refuse_lacking({"/".join(key) for key in requested.keys() - source.keys()},
                                      f"{path} ({name})")
                     whole = requested.keys() == source.keys()
+                    banks = {key: want for key, want in requested.items()
+                             if isinstance(want, BankRows) and not on_host}
                     check_packed(template, custom, root=(*owner, name))
                     with HeldRows.read().under((name,)).reading():
                         _refuse_reshaped(template, stored, f"{path} ({name})")
-                    # Read into the template's containers: a sown collection's tuples (Flax's `sow`), which
-                    # the metadata lists.
+                    # Read into the template's containers: a sown collection's tuples (Flax's `sow`).
                     stored = ocp.tree.from_flat_dict({key: source[key] for key in requested}, target=template)
                 restore_args = (
                     jax.tree.map(lambda meta: _read(None, meta.dtype), stored) if template is None or on_host
@@ -1684,7 +1685,7 @@ class Checkpoints:
                     before = tree if paths is not None or template is None else digest_records(tree, written)
                     direct = template is None or on_host or not tables.entries
                     recorded = tables.source if direct and tables.source is not None else tables
-                    found = _digest(before, recorded, paths=paths)
+                    found = _digest(before, recorded, paths=paths, banks=banks)
                     if found != digest.split("-", 1)[0]:
                         raise ValueError(f"{path} holds content with digest {found}, not the {digest} the "
                                          f"step recorded for its {name} collection")

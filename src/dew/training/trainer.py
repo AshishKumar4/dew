@@ -68,6 +68,7 @@ from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, d
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes
+from dew.nn.backbones.layer_names import restacking
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
 from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
@@ -536,17 +537,16 @@ class Trainer(Generic[Loss, Effects]):
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
         """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`), a
-        frozen model's runs banked (`execution.held_banks`'s, a drawn one's stacked here): the state built
-        first, so the layout reads the shapes its draw recorded (`Objective.drawn_shapes`). A run the held
-        tree hands stacked as the state keeps it (`execution.staged_held`), which the draw reads on its
-        layers, is stacked back as the very operand (`restacking`), which the start's donation takes over."""
-        from dew.nn.backbones.layer_names import restacking
+        frozen model's runs on one stage banked (`execution.held_banks`): built first, so the layout reads the
+        shapes its draw recorded. A run held stacked as the state keeps it (`execution.staged_held`), read on
+        its layers by the draw, is stacked back as the operand (`restacking`) the start's donation takes."""
         from dew.training.execution import banked_frozen
 
         with restacking():
             state = self.initial_state(initializer, key)
-            state = dataclasses.replace(state, variables=banked_frozen(
-                self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
+            if self._staging.stages == 1:
+                state = dataclasses.replace(state, variables=banked_frozen(
+                    self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
             return self._staging.laid(self._staging.state(state, self._staging.staged))
 
     @property

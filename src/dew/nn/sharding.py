@@ -244,16 +244,19 @@ def stacked_layers(path: tuple) -> tuple[tuple[tuple, ...], int] | None:
     its leading dimensions stack them, where `path` is a stage-local run's under the sites in
     context (`held_by_stage`), a pipeline's or one stage's scan's, a periodic run's by position
     (`StackView.staged_layers`): a parameter's, or a mirror's of one (an optimizer's moment, an
-    average), whose path ends in the parameter's. None for any other leaf, whose rule reads it as
-    it is."""
+    average), whose path ends in the parameter's; a nested model's under its own site, below its root
+    (`DecoderBank.root`). None for any other leaf, whose rule reads it as it is."""
+    sites = sorted(stage_sites(), key=lambda site: len(site.root), reverse=True)
     for index, entry in enumerate(path[:-1]):
         if not (isinstance(entry, jax.tree_util.DictKey) and entry.key == 'stages'):
             continue
         before = tuple(key.key for key in path[:index] if isinstance(key, jax.tree_util.DictKey))
         inside = tuple(key.key for key in path[index + 1:-1] if isinstance(key, jax.tree_util.DictKey))
-        for site in stage_sites():
-            held = site.view.staged_layers(inside)
-            if held is None or before[len(before) - len(site.namespace):] != site.namespace:
+        for site in sites:
+            held, depth = site.view.staged_layers(inside), len(before) - len(site.namespace)
+            if held is None or before[depth:] != site.namespace:
+                continue
+            if site.root and before[:depth][-len(site.root) - 1:-1] != site.root:
                 continue
             layers, stacked, named = held
             paths = tuple((*path[:index], jax.tree_util.DictKey(layer), *path[index + 1 + named:])
