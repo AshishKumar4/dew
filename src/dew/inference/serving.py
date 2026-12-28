@@ -1132,7 +1132,7 @@ class Server:
             held = reloaded(packed, self.variables, borrowed=borrowed, pooled=self.programs.pooled)
             # The tables of the weights, derived where they are placed: a reload that fails deriving them
             # leaves every process on the weights and tables it served.
-            derived = self.programs.made(held)
+            derived = self.programs.derived(held)
             return held, derived, None if self.programs.apart is None else self.programs.apart.copied(held)
 
         (served, derived, copied), _ = self.programs.agreed("reloaded weights", placed, lambda _: None)

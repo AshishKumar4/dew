@@ -278,7 +278,7 @@ def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
     assert sorted(map(sorted, links)) == [[0, 2, 4, 6], [1, 3, 5, 7]]
 
     def priced(*groups: tuple[int, ...]) -> bool:
-        return within(WeightGather("forward", 64, 1.0, False, groups), links, mesh.size)
+        return within(WeightGather("forward", 64, 1.0, hidden=False, groups=groups), links, mesh.size)
 
     assert priced((0, 2, 4, 6), (1, 3, 5, 7)) and priced((0, 4), (2, 6), (1, 5), (3, 7))
     assert not priced((0, 1), (2, 3), (4, 5), (6, 7)) and not priced()

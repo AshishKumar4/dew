@@ -1786,8 +1786,9 @@ def _looped(computations: Mapping[str, _Computation], caller: _Computation, loop
         instruction = body.instructions.get(root.operands[element])
         while instruction is not None and instruction.op in ("bitcast", "copy") and instruction.operands:
             instruction = body.instructions.get(instruction.operands[0])
-        held = None if instruction is None or instruction.op != "get-tuple-element" else (
-            body.instructions.get(instruction.operands[0]))
+        if instruction is None or instruction.op != "get-tuple-element":
+            return False
+        held = body.instructions.get(instruction.operands[0])
         return held is not None and held.op == "parameter" and instruction.tuple_index == element
 
     return lambda number, element: element is not None and kept(element) and entering(number, element)

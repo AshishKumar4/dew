@@ -141,8 +141,8 @@ class Programs:
         """What the served model derives of its weights alone for its drafts (`serving.drafted_tables`), None
         where its policy drafts by none."""
         self.tables: Variables = {}
-        """The tables it derived of the weights served now (`fitted`, `made`), handed every call beside them
-        (`Server._handed`)."""
+        """The tables it derived of the weights served now (`fitted`, `derived`), handed every call beside
+        them (`Server._handed`)."""
         self.slots, self.pad_id, self.head = slots, pad_id, head
         self.transforms, self.stopping, self.grammar = transforms, stopping, grammar
         self.progress = progress
@@ -323,7 +323,7 @@ class Programs:
             opened, model, pad_id=self.pad_id, slots=self.slots, capacity=self.sizes.capacity,
             plan=self.rows.placement.plan, impl=self.prng, types=self.types), weights)
 
-    def made(self, weights: Variables) -> Variables:
+    def derived(self, weights: Variables) -> Variables:
         """The tables the served model derives of `weights` for its drafts (`tables`), made and held before
         they are returned, so a failure to make them is this call's; none where its policy drafts by none."""
         if self._derive is None:
@@ -342,7 +342,7 @@ class Programs:
         # stops every process there), so the room the pool is sized by is what they leave; no round where
         # the policy drafts by none.
         if self._derive is not None:
-            self.tables = self.agreed("served tables", lambda: self.made(weights), lambda _: None)[0]
+            self.tables = self.agreed("served tables", lambda: self.derived(weights), lambda _: None)[0]
         rows, shapes = self.rows, self.shapes(model, weights)
         rows.check(shapes.decoder)
         if not isinstance(rows, PagedRows) or rows.named or not isinstance(model, Layered):
