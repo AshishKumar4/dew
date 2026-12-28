@@ -404,11 +404,14 @@ def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_
     query, key, value, runs, documents, cotangent = _sourced(0, rows=rows, heads=heads)
     gate = jnp.ones(query.shape[:-1] + (32,))
 
+    def call(query, key, value, runs, documents, gate):
+        return attention.scaled_dot_product_attention(
+            query, key, value, key_runs=runs, segment_ids=documents, implementation="rime",
+            key_sources=LENGTH, output_hook=Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),)))
+
     def pulled(query, key, value, runs, documents, gate, cotangent):
-        hook = Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),))
-        return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
-            q, k, v, key_runs=runs, segment_ids=documents, implementation="rime", key_sources=LENGTH,
-            output_hook=hook))(query, key, value, cotangent)
+        return with_gradients(lambda q, k, v: call(q, k, v, runs, documents, gate))(query, key, value,
+                                                                                  cotangent)
 
     def abstract(leaf):
         return jax.ShapeDtypeStruct(leaf.shape, jnp.bfloat16 if leaf.dtype == jnp.float32 else leaf.dtype)
@@ -424,16 +427,24 @@ def test_a_gated_packed_call_over_two_sources_compiles_apart_through_a_sequence_
     gates = {dict((name, leaves[0]) for name, leaves, _ in each.params["attributes"]).get("gate")
              for each in forward}
     assert len(forward) == 2 and gates == {"sigmoid"}, gates
-    (module,) = hlo.compiled_modules(lowered.compile())
-    found = list(hlo.instructions(module))
-    shapes = {(op.computation, op.name): tuple(op.proto.shape.dimensions) for op in found}
-    read = [[shapes[op.computation, name] for name in op.operands] for op in found
-            if op.custom_call_target == "__rime$kernel"]
-    # An attention launch's queries and keys, each `[B, keys or queries, heads, 32]`: a source's alone.
-    sourced = [operands for operands in read
-               if sum(len(dims) == 4 and dims[1] == LENGTH and dims[3] == 32 for dims in operands) >= 2]
-    joined = [operands for operands in read if any(len(dims) == 4 and dims[1] == 2 * LENGTH
-                                                    for dims in operands)]
+    def native(compiled) -> tuple[list, list]:
+        """The partitioned Rime calls reading a source's keys and values (each `[B, 12, heads, 32]`), and
+        those reading both sources' joined."""
+        (module,) = hlo.compiled_modules(compiled)
+        found = list(hlo.instructions(module))
+        shapes = {(op.computation, op.name): tuple(op.proto.shape.dimensions) for op in found}
+        read = [[shapes[op.computation, name] for name in op.operands] for op in found
+                if op.custom_call_target == "__rime$kernel"]
+        return ([operands for operands in read
+                 if sum(len(dims) == 4 and dims[1] == LENGTH and dims[3] == 32 for dims in operands) >= 2],
+                [operands for operands in read if any(len(dims) == 4 and dims[1] == 2 * LENGTH
+                                                      for dims in operands)])
+
+    # The forward alone: one native launch a source. With its pullback: each source's delta and backward.
+    forward_sourced, forward_joined = native(lowered_for(call, arguments[:-1], "sm103", Expected(
+        axes, (None,) * 6, frozenset())).compile())
+    sourced, joined = native(lowered.compile())
+    assert len(forward_sourced) == 2 and not forward_joined, (forward_sourced, forward_joined)
     assert len(sourced) >= 4 and not joined, (sourced, joined)
 
 
