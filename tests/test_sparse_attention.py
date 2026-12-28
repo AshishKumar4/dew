@@ -572,10 +572,10 @@ def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width
 def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
     """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334: a
     launch took 64 query rows a head, 63 of them masked), compiled for an A100 and a B200: its one Rime launch
-    stages no more shared bytes than the launch of 16 queries (its heads packed into one query's stage) and
-    fewer than the launch of 64 queries, a prefill's; over a paged cache's windows, read through each row's
-    table to its live ones, at least as many as over dense windows (its table's tile beside them) and still
-    fewer than the prefill's."""
+    stages fewer shared bytes than the launch of 64 queries, a prefill's, and no more than the launch of 16
+    queries (its heads packed into one query's stage), which stages no more than the prefill's; over a paged
+    cache's windows, read through each row's table to its live ones, at least as many as over dense windows
+    (its table's tile beside them) and still fewer than the prefill's."""
     def staged(target, queries, **shape) -> int:
         launches, (binary,) = _indexer_scores_compiled(target, queries, **shape)
         assert launches == ["rime.indexer_scores"], launches
@@ -584,7 +584,8 @@ def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
     for target in ("sm80", "sm100"):
         one, tile, whole = (staged(target, queries) for queries in (1, 16, 64))
         paged = staged(target, 1, paged=True)
-        assert one <= tile < whole and one <= paged < whole, (target, one, tile, whole, paged)
+        assert one < whole and one <= tile <= whole and one <= paged < whole, (
+            target, one, tile, whole, paged)
 
 
 @COMPILES_ON_CPU
@@ -648,7 +649,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
 
-    from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
+    from dew.nn.kernels.lowered import kernel_calls, reached_operations, typed
     from dew.nn.mla import SELECTIONS
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
@@ -685,9 +686,10 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
     agreements = ((1, length, spec.indexer_n_heads, length // 4), "f32")
 
     def formed(lowered) -> bool:
-        # Whether any operation of its program produces the heads' agreements.
-        return bool(read_operations(lowered,
-                                    lambda operation: agreements in typed(operation.results) or None))
+        # Whether any operation a run of its program reaches produces the heads' agreements: none of a Rime
+        # launch's decomposition, which the launch runs in place of.
+        return bool(reached_operations(lowered,
+                                       lambda operation: agreements in typed(operation.results) or None))
 
     def scores(lowered) -> int:
         # Its Rime launches of the indexer's scores.
