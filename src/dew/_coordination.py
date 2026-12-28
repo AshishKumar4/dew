@@ -815,18 +815,30 @@ os.register_at_fork(after_in_child=_WORKING.clear)  # A child has none of its pa
 
 
 def _wait_for_work() -> None:
-    """Wait for each thread of `_WORKING`, the last asked first, the rest where one's wait raises too."""
-    # As they are now, read while no work begins (`_BEGINNING`), and waited for past it: a thread that ends
-    # meanwhile withdraws its own.
-    with _BEGINNING:
-        if not (waits := list(_WORKING)):
-            return
-        finish = waits[-1]
-        _WORKING.pop(finish, None)
-    try:
-        finish()
-    finally:
-        _wait_for_work()
+    """Wait for each thread of `_WORKING` (`_drained`), interrupts held for the whole wait (`interrupts_held`)
+    and handed on once no work is left: the process's end has to wait for every one, and a thread it let go
+    would run on into its teardown. One landing before the hold takes hold leaves every thread registered,
+    for the next of the hooks that call this to wait for."""
+    with interrupts_held():
+        _drained()
+
+
+def _drained() -> None:
+    """Wait for each thread of `_WORKING`, the last asked first, every one even where a wait raises, the first
+    such failure raised once none is left: each thread withdraws its own as it ends."""
+    failed: BaseException | None = None
+    while True:
+        # As they are now, read while no work begins (`_BEGINNING`), and waited for past it.
+        with _BEGINNING:
+            waits = list(_WORKING)
+        if not waits:
+            break
+        try:
+            waits[-1]()
+        except BaseException as error:
+            failed = failed or error
+    if failed is not None:
+        raise failed
 
 
 # Python calls these hooks as its main thread ends, the last registered first, before it waits for the threads
@@ -883,7 +895,10 @@ def interrupts_held() -> Iterator[None]:
     for another thread and what it starts to end that (a count's future and its thread,
     `dew.telemetry.instrumentation.counting`; a rung record's pending write and what writes it,
     `dew.training.rungs.kept_counted`; a thread's start and its registration, `begun_behind`) stands whole
-    or not at all, never a future nothing ends or a wait nothing wakes. A block inside another keeps what
+    or not at all, never a future nothing ends or a wait nothing wakes. A lock the main thread takes with
+    `with` is taken so too (`_BEGINNING`, a rung record's `_WRITING_HELD`): from Python 3.14 the statement
+    calls the lock's `__enter__` as a call, past which Python runs a signal's handler before the block's exit
+    is armed, and an interrupt landing there leaves the lock held for ever. A block inside another keeps what
     arrives for the outer one, whose handler it holds."""
     interrupting = (signal.getsignal(signal.SIGINT)
                     if threading.current_thread() is threading.main_thread() else None)
@@ -918,15 +933,13 @@ os.register_at_fork(after_in_child=_begin_anew)
 def work_finished() -> None:
     """Wait for every thread the program's end would (`begun_behind`), the last begun first, those begun
     meanwhile among them, without the notice each gives there."""
-    # As they are now, as `_wait_for_work` takes them, each joined past `_BEGINNING`: a thread that ends
-    # meanwhile withdraws its own.
+    # As they are now, as `_wait_for_work` takes them, each joined past `_BEGINNING`, where it withdraws its
+    # own as it ends: a wait an interrupt ends leaves it for the program's end to wait for.
     while True:
-        with _BEGINNING:
-            if not (waits := list(_WORKING.items())):
+        with interrupts_held(), _BEGINNING:
+            if not (threads := list(_WORKING.values())):
                 return
-            finish, thread = waits[-1]
-            _WORKING.pop(finish, None)
-        thread.join()
+        threads[-1].join()
 
 
 @contextlib.contextmanager
@@ -934,17 +947,21 @@ def work_held() -> Iterator[None]:
     """Within the block, no work runs behind: what had begun has ended (`work_finished`) and none begins until
     the block ends (`begun_behind` waits for it). A test file's release of what JAX holds
     (`jax.clear_caches`), which such work still tracing adds to as it walks it ("dictionary changed size
-    during iteration"). Never joined while held: work that begins more as it ends is waited for first."""
-    while True:
-        work_finished()
-        _BEGINNING.acquire()
-        if not _WORKING:
-            break
-        _BEGINNING.release()
+    during iteration"). Never joined while held: work that begins more as it ends is waited for first. Taken
+    with interrupts held (`interrupts_held`), so none leaves it taken past the block."""
+    held = False
     try:
+        while not held:
+            work_finished()
+            with interrupts_held():
+                _BEGINNING.acquire()
+                held = not _WORKING
+                if not held:
+                    _BEGINNING.release()
         yield
     finally:
-        _BEGINNING.release()
+        if held:
+            _BEGINNING.release()
 
 
 def end_pool_on_failure(grace: float | None = None) -> None:
