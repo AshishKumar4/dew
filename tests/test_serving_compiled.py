@@ -133,17 +133,17 @@ def _table_reads(compiled, pages: int, *, codes: str | None = None, split: bool 
 
 
 @pytest.mark.parametrize("target, width, mesh, admitting, items", [
-    ("sm90", 128, None, True, [4, 4]), ("sm100", 128, None, True, [4, 4]),
-    ("sm103", 128, None, True, [4, 4]),
+    ("sm90", 128, None, True, [4, 4]), ("sm100", 128, None, True, [2, 4]),
+    ("sm103", 128, None, True, [2, 4]),
     pytest.param("sm90", 96, "tensor", True, [2, 4], marks=pytest.mark.mesh(devices=4)),
     pytest.param("sm90", 96, "tensor", False, [2], marks=pytest.mark.mesh(devices=4))])
 def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(
         target, width, mesh, admitting, items):
     """With 16-key pages one launch reads the decoding rows, as a step that admits none does, and another the
-    four tiles of a 128-token prompt (32 queries each): beside them each row's one query took a tile, whose
-    padding the step wrote and read. Each shard sees its two rows and, on admission, the prompt. Width 96
-    exercises uneven slots. Only one token per slot reaches the vocabulary head, the prompt's end replacing
-    its slot."""
+    tiles of a 128-token prompt (32 queries each, 64 on Blackwell, whose decode of several queries takes 256
+    rows): beside them each row's one query took a tile, whose padding the step wrote and read. Each shard
+    sees its two rows and, on admission, the prompt. Width 96 exercises uneven slots. Only one token per slot
+    reaches the vocabulary head, the prompt's end replacing its slot."""
     model = wide_decoder(vocab_size=640, emb_features=1024, head_dim=width, max_seq_len=1024)
     server = bf16_server(model, 4, mesh=mesh, capacity=1024, admission=2,
                          cache=PagedKV(page_size=16, prefix_cache=True))
@@ -373,7 +373,7 @@ def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer
     assert _table_reads(step_compiled(server, "sm80"), 1024 // 64) == [1, 2]
 
 
-@pytest.mark.parametrize("target, items", [("sm80", [4, 8]), ("sm90", [4, 4]), ("sm100", [4, 4])])
+@pytest.mark.parametrize("target, items", [("sm80", [4, 8]), ("sm90", [4, 4]), ("sm100", [2, 4])])
 @pytest.mark.parametrize("heads, kv_heads", [(8, 2), (16, 4)])
 def test_a_servers_admitting_step_of_narrow_heads_over_short_pages_reads_the_pool_through_its_table(
         target, items, heads, kv_heads):

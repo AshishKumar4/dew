@@ -18,7 +18,6 @@ import numpy as np
 from jax._src import ad_util, core
 from jax.extend import core as jcore
 
-from dew import _cache
 from dew._records import scoped
 from dew.nn.derived import _generated
 
@@ -261,42 +260,40 @@ def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "
 
 def derived_rule(primal: Callable, name: str | Callable[..., str], *, layout: str = "elementwise",
                  axes: Callable[..., int | Sequence[int] | None] | None = None) -> Callable:
-    """The tangent rule (`jax.custom_jvp.defjvp`'s, `(numerics, *fixed, primals, directions)`) the engine
-    derived for `primal`, the declared function itself (its value read through its own declaration, so a
-    second order differentiates the rule again, never the value's implementation, whose own derivative
-    overflows where it does not: `1 / (1 + e^-x)` past `e^-x`'s range), as the binder binds it
-    (`dew.nn.derivatives.bind`): `tools.algebra.tangent_cases`' declaration `name` (or `name(*fixed)`, of the
-    values of the primal's static arguments), its value `primal`'s and its tangent the generated form for
-    the numerics its first static argument holds, those in force where the primal was called (`numerics`),
-    the rule run under them (its form theirs, and each call it makes, a logistic's in a softplus's form,
+    """The tangent rule (`jax.custom_jvp.defjvp`'s, `(*fixed, primals, directions)`) the engine derived for
+    `primal`, the declared function itself (its value read through its own declaration, so a second order
+    differentiates the rule again, never the value's implementation, whose own derivative overflows where it
+    does not: `1 / (1 + e^-x)` past `e^-x`'s range), as the binder binds it (`dew.nn.derivatives.bind`):
+    `tools.algebra.tangent_cases`' declaration `name` (or `name(*fixed)`, of the values of the primal's
+    static arguments), its value `primal`'s and its tangent the generated form for the run's numerics where
+    it runs (`policy`), those its call stood in (the binder runs every declared rule under the context its
+    call stood in, `dew.nn.derivatives._InContext`; each call it makes, a logistic's in a softplus's form,
     bound under them too), over its operands laid out in `layout` (`tangent`), a rows layout reducing
     `axes(*fixed)` (every axis where None)."""
     def rule(*arguments):
         *fixed, primals, directions = arguments
-        bound, *rest = fixed
-        with _cache.NUMERICS(bound):
-            value = primal(*fixed, *primals)
-            named = name(*rest) if callable(name) else name
-            reduced = None if axes is None else axes(*rest)
-            chosen = policy()
-            if not any(_narrow(operand) for operand in primals):
-                return value, tangent(named, layout, primals, directions, value, axes=reduced, chosen=chosen)
-            # A narrower float's tangent worked in float32, its value the primal's there (its narrow value,
-            # rounded, is no float32 value a form reads), rounded once to the value's dtype. Recompute
-            # elementwise widened slopes on the backward side rather than saving an fp32 slope residual
-            # across forward->backward when the narrower primal is half its size (or already saved).
-            dtypes = jax.tree.map(lambda leaf: leaf.dtype, value)
+        value = primal(*fixed, *primals)
+        named = name(*fixed) if callable(name) else name
+        reduced = None if axes is None else axes(*fixed)
+        chosen = policy()
+        if not any(_narrow(operand) for operand in primals):
+            return value, tangent(named, layout, primals, directions, value, axes=reduced, chosen=chosen)
+        # A narrower float's tangent worked in float32, its value the primal's there (its narrow value,
+        # rounded, is no float32 value a form reads), rounded once to the value's dtype. Recompute
+        # elementwise widened slopes on the backward side rather than saving an fp32 slope residual
+        # across forward->backward when the narrower primal is half its size (or already saved).
+        dtypes = jax.tree.map(lambda leaf: leaf.dtype, value)
 
-            def narrow_tangent(ps, ds):
-                wide, along = (tuple(map(_widened, operands)) for operands in (ps, ds))
-                worked = primal(*fixed, *wide)
-                found = tangent(named, layout, wide, along, worked, axes=reduced, chosen=chosen)
-                return jax.tree.map(lambda leaf, dtype: leaf.astype(dtype), found, dtypes)
+        def narrow_tangent(ps, ds):
+            wide, along = (tuple(map(_widened, operands)) for operands in (ps, ds))
+            worked = primal(*fixed, *wide)
+            found = tangent(named, layout, wide, along, worked, axes=reduced, chosen=chosen)
+            return jax.tree.map(lambda leaf, dtype: leaf.astype(dtype), found, dtypes)
 
-            if layout == "elementwise":
-                return value, jax.checkpoint(
-                    narrow_tangent, policy=jax.checkpoint_policies.nothing_saveable)(primals, directions)
-            return value, narrow_tangent(primals, directions)
+        if layout == "elementwise":
+            return value, jax.checkpoint(
+                narrow_tangent, policy=jax.checkpoint_policies.nothing_saveable)(primals, directions)
+        return value, narrow_tangent(primals, directions)
 
     return rule
 
@@ -421,8 +418,8 @@ def policy() -> str:
 
 
 def numerics():
-    """The run's numerics in effect (`dew.nn.kernels.generation.numerics`), which a derived tangent's
-    primal binds where it is called (`derived`)."""
+    """The run's numerics in effect (`dew.nn.kernels.generation.numerics`), whose forms a derived tangent's
+    rule takes (`policy`), those its call stood in (`derived_rule`)."""
     from dew.nn.kernels import generation
 
     return generation.numerics()

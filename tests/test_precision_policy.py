@@ -24,7 +24,6 @@ from dew.nn.float_bits import (
     binade_of,
     exact_power2,
     float_bits,
-    next_up,
     raised_exactly,
     raw_fields,
     widened_exactly,
@@ -1265,7 +1264,6 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
         # A 16-bit call's rounded numbers are its intermediates', mamba_ssm's and fla's, its products whole
         # at any precision: the run's fast forms take them at 'highest' too, and its accurate ones never.
         assert recurrence_chunk.fast_rounding(jnp.bfloat16)
-        assert recurrence_chunk.chunk_rounding(delta=True, dtype=jnp.bfloat16)
     with generation.run_precision(Numerics("32-true", forms="accurate", matmul="default")):
         assert not recurrence_chunk.fast_rounding(jnp.bfloat16)
         # Where CUDA Triton runs the ports (and Rime's launches), their fp32 products are TF32; off one they
@@ -1815,23 +1813,6 @@ def test_a_signed_quiet_nan_is_the_formats_own_however_it_is_formed(dtype):
     np.testing.assert_array_equal(formed.view(word), canonical.view(word))
     scales = np.asarray(bits.scales_decoded(jnp.asarray([0x7F, 0xFF], jnp.uint32)))
     np.testing.assert_array_equal(scales.view(np.uint32), np.asarray([0x7FC00000, 0xFFC00000], np.uint32))
-
-
-@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16, np.float16])
-def test_a_values_next_up_is_numpys_nextafter_toward_infinity(dtype):
-    """`next_up` steps every value as NumPy's nextafter toward +inf does (ml_dtypes' for bfloat16): each zero
-    to the least subnormal, a subnormal of either sign, the largest finite to +inf, -inf to the lowest finite,
-    a NaN and +inf kept."""
-    limits = jnp.finfo(dtype)
-    tiny = float(limits.smallest_subnormal)
-    values = np.asarray([0.0, -0.0, 1.0, -1.0, 1.5, -2.5, float(limits.max), -float(limits.max), np.inf,
-                         -np.inf, np.nan, tiny, -tiny, 3 * tiny, -3 * tiny], dtype)
-    got = np.asarray(jax.jit(next_up)(jnp.asarray(values)))
-    expected = np.nextafter(values, np.asarray(np.inf, dtype))
-    width = np.dtype(f"uint{8 * np.dtype(dtype).itemsize}")
-    np.testing.assert_array_equal(np.isnan(got), np.isnan(expected))
-    kept = ~np.isnan(expected)
-    np.testing.assert_array_equal(got[kept].view(width), expected[kept].view(width))
 
 
 def test_a_runs_matmul_precision_takes_every_level_jax_names():

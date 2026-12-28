@@ -295,11 +295,10 @@ def oracle(hooks: recurrence.Hooks, dtype) -> str | None:
     """A cell's independent oracle at `dtype` (testing.md): its form's release (`release`) where the run's
     declaration admits that release's products for the dtype (`recurrence_chunk.upstream_precision`: fp32's
     TF32 at no more than the default) and its route takes the release's numbers (a simple GLA's under the
-    fast forms alone, `recurrence_chunk.chunk_rounding`), else None, the recurrence a token at a time: no run
+    fast forms alone, `recurrence_chunk.fast_rounding`), else None, the recurrence a token at a time: no run
     of the release computes the call's numbers there."""
     found = release(hooks)
-    taken = hooks.delta or hooks.rated or recurrence_chunk.chunk_rounding(delta=False, dtype=dtype,
-                                                                          released=True)
+    taken = hooks.delta or hooks.rated or recurrence_chunk.fast_rounding(dtype)
     return found if found is not None and taken and recurrence_chunk.upstream_precision(dtype) else None
 
 
