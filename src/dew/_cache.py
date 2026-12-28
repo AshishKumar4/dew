@@ -1442,6 +1442,13 @@ read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): 
 rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
 stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
 
+WORKSPACE = _fact_context(None, priced=False)
+"""The bytes one device holds for a program's temporaries as its caller admits it: a server's steps' room,
+what its pool leaves its devices (`dew.inference.serving_room.pages_held`, agreed among its processes); None
+where a call runs on its own, which sizes its scratch by its device's memory beside its own operands
+(`dew.nn.qsa`'s ranking passes). Read through a fact of its value (`FactContext`), so a program reading none
+of it holds under every value; registered after `STAGE_SITES` so existing labels never shift."""
+
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX
 keys its trace caches on their values' identities so a cached trace records again, and the program is the

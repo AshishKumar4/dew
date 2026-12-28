@@ -93,6 +93,7 @@ from dew.inference.serving_room import (
     pages_held,
     placed_after,
     stand_in,
+    steps_room,
 )
 from dew.inference.serving_rows import (
     PagedRows,
@@ -192,6 +193,10 @@ class Programs:
         """The stream its compiles behind the steps agree in, over several processes (`call_ahead`)."""
         self.calls: dict[tuple[Placement, AdmittedSize | None], Call] = {}
         """Each kind of call the steps have made, its admission as shapes."""
+        self.workspace: int | None = None
+        """The bytes its devices hold for its steps' temporaries beside its state, the least of every
+        process's (`fitted`: `pages_held`, `steps_room`), which every step traces under (`context`,
+        `dew._cache.WORKSPACE`); None before `fitted` sizes it, while its states' types alone are traced."""
         with self.context():
             blank = self.blank(AdmittedSize(sizes.share, Piece(1)))
             self.types = admitted_types(model, variables, pad_id, blank, self.rows.placement, progress)
@@ -215,7 +220,7 @@ class Programs:
               placing(None if self.mesh is None else FORWARD),
               contextlib.nullcontext() if self.precision is None
               else generation.run_precision(self.precision),
-              jax.default_prng_impl(self.prng)):
+              jax.default_prng_impl(self.prng), _cache.WORKSPACE(self.workspace)):
             yield
 
     def agreed[T](self, phase: str, operation: Callable[[], T],
@@ -325,22 +330,28 @@ class Programs:
         of 2,048 slots (row 20303)."""
         rows, shapes = self.rows, self.shapes(model, weights)
         rows.check(shapes.decoder)
-        if not isinstance(rows, PagedRows) or rows.named or not isinstance(model, Layered):
-            return model, shapes
+        offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
         placed = jax.tree.map(
             lambda leaf, lie: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=lie), shapes,
-            state_shardings(self.mesh, shapes, offloaded=model.kv_cache.offloaded))
+            state_shardings(self.mesh, shapes, offloaded=offloaded))
+        devices = list(self.landing.addressable_devices)
+        # What each process may take of its host, among the server's others there.
+        share = share_among(*self.agreed("a server's hosts", sharing_key, dict))
+        host = host_resources(share=share)[1]
+        if not isinstance(rows, PagedRows) or rows.named or not isinstance(model, Layered):
+            _, said = self.agreed("a server's steps' room",
+                                  lambda: steps_room(devices, host=host, state=placed), int)
+            self.workspace = min(said)
+            return model, shapes
         pooled = pooled_in(placed.decoder.cache)
         pool = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(placed.decoder.cache)
                 if pooled(path)]
         # The states its rows' prefixes leave are kept beside the rows' own (row 20331).
         kept = state_store(placed.decoder, rows.states * self.groups) if rows.stateful else None
-        # What each process may take of its host, among the server's others there.
-        share = share_among(*self.agreed("a server's hosts", sharing_key, dict))
         _, said = self.agreed("a server's pool", lambda: pages_held(
-            list(self.landing.addressable_devices), rows.count, host=host_resources(share=share)[1],
-            pool=pool, state=(placed, kept)), int)
-        if (count := min(said)) == rows.count:
+            devices, rows.count, host=host, pool=pool, state=(placed, kept)), list)
+        count, self.workspace = (min(each) for each in zip(*said, strict=True))
+        if count == rows.count:
             return model, shapes
         _log.info("a server's pool holds %d pages a group of rows, what its devices have room for, of the %d "
                   "its rows could come to", count, rows.count)

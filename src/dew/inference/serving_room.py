@@ -48,15 +48,11 @@ def least_spare(devices: Sequence[Device]) -> int:
     return min(available(held, unclaimed(device, held)) for device, held in zip(devices, memory, strict=True))
 
 
-def pages_held(devices: Sequence[Device], most: int, *, host: int, pool, state) -> int:
-    """The pages a pool on each of `devices` holds for as long as its server lives: the `most` its rows could
-    come to, or as many as fit where that is fewer. `pool` is the pool laid at the most (`laid`), and `state`
-    all a server places beside its weights, the pool among it: trees of arrays or of placed shapes. The pool
-    takes two thirds at most of the room that the rest of the state and its null page leave, the last third
-    the steps' (row 20318). A device's room is what its allocator has to give; its host's, the device's part
-    of the `host` bytes this process may take of it, in which everything lies for a device that states no
-    memory (a CPU's). Devices with no such room for one page, or none for the state beside it, are
-    refused."""
+def _rooms(devices: Sequence[Device], host: int, pool, state) -> list[tuple[int, int, int]]:
+    """Each room a server's state lies in, with the bytes `pool` and `state` take of it (`pages_held`'s
+    terms): its devices' (what each allocator has to give, the least) and its host's (the device's part of
+    the `host` bytes this process may take of it) where its devices state their memory, else its host's
+    alone, in which everything lies (a CPU's)."""
     def lying(tree) -> tuple[int, int]:
         """The bytes of `tree` on a device and in its host's memory."""
         near = placed_bytes(tree, memory="device")
@@ -65,9 +61,28 @@ def pages_held(devices: Sequence[Device], most: int, *, host: int, pool, state) 
     host //= len(devices)
     pages, every = lying(pool), lying(state)
     if stated([device_memory(device) for device in devices]):
-        rooms = [(least_spare(devices), pages[0], every[0]), (host, pages[1], every[1])]
-    else:
-        rooms = [(host, sum(pages), sum(every))]
+        return [(least_spare(devices), pages[0], every[0]), (host, pages[1], every[1])]
+    return [(host, sum(pages), sum(every))]
+
+
+def steps_room(devices: Sequence[Device], *, host: int, state) -> int:
+    """The bytes `devices` hold for a server's steps' temporaries beside its `state` (trees of arrays or of
+    placed shapes) where it sizes no pool to them (`pages_held`'s): its first room's (`_rooms`) less the
+    state."""
+    room, _, taken = _rooms(devices, host, (), state)[0]
+    return room - taken
+
+
+def pages_held(devices: Sequence[Device], most: int, *, host: int, pool, state) -> tuple[int, int]:
+    """The pages a pool on each of `devices` holds for as long as its server lives: the `most` its rows could
+    come to, or as many as fit where that is fewer; and the bytes its devices hold for the steps' temporaries
+    beside it, its first room's (`_rooms`: its devices' where they state their memory) less the rest of the
+    state and the pool at those pages, the steps' workspace (`dew._cache.WORKSPACE`). `pool` is the pool laid
+    at the most (`laid`), and `state` all a server places beside its weights, the pool among it: trees of
+    arrays or of placed shapes. The pool takes two thirds at most of the room that the rest of the state and
+    its null page leave, the last third the steps' (row 20318). Devices with no such room for one page, or
+    none for the state beside it, are refused."""
+    rooms = _rooms(devices, host, pool, state)
     held = most
     for room, whole, taken in rooms:
         page = whole // laid(most)
@@ -77,7 +92,9 @@ def pages_held(devices: Sequence[Device], most: int, *, host: int, pool, state) 
         if left < 0 or held < 1:
             raise ValueError(f"a server's pool has no room for a page of {page} bytes and the steps over it: "
                              f"of {room} bytes beside the weights, the rest of its state leaves {left}")
-    return held
+    room, whole, taken = rooms[0]
+    page = whole // laid(most)
+    return held, room - (taken - page * most) - page * held
 
 
 def placed_after(executable: jax.stages.Compiled | None, sent: int) -> Terms:

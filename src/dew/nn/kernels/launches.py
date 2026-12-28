@@ -170,6 +170,41 @@ def priced_trace(function: Callable, *operands, **keywords) -> jax_core.Jaxpr:
         return jax.make_jaxpr(function)(*operands, **keywords)
 
 
+def mixed_seconds(asked, function: Callable, *operands) -> float | None:
+    """`function`'s seconds at `operands` on the GPU a call is chosen for, as its routes trace it: its Rime
+    launches as Rime's planner quotes them (`composites.quote`, `asked` its key), the XLA work around them as
+    Rime prices XLA's fused schedule (`dew._rime.pricing.segments_priced`); None where no GPU is targeted, a
+    launch is declined or unpriced, or any XLA work is. What a caller weighing ways to run one computation
+    (a ranking's pass widths, `dew.nn.qsa`) reads of each."""
+    from dew._rime import composites, pricing, rows_dispatch
+
+    sm = rows_dispatch.target_sm()
+    if sm is None:
+        return None
+    target = generation.gpu_target()
+    flat = pricing.flattened_live(priced_trace(function, *operands).jaxpr, _opened_for_pricing)
+    if flat is None:
+        return None
+    launched = 0.0
+    if any(programs.is_rime_composite(equation) for equation in flat.eqns):
+        quoted = composites.quote(sm, asked, function, *operands)
+        if quoted.reason is not None or quoted.seconds is None:
+            return None
+        launched = quoted.seconds
+    around = pricing.segments_priced(flat, target, _opened_for_pricing, programs.is_rime_composite)
+    return None if around is None else launched + around[0]
+
+
+def _opened_for_pricing(equation: jax_core.JaxprEqn):
+    """A traced call opened for pricing (`programs.flattened`): a Rime launch kept opaque, a high-level op
+    expanded, any other call opened (`programs._called_opening`)."""
+    if programs.is_rime_composite(equation):
+        return None
+    if (expanded := programs.high_expansion(equation)) is not None:
+        return expanded, expanded.consts, [v for v in equation.invars if programs.computed(v)], None
+    return programs._called_opening(equation)
+
+
 def _held(launch: Callable, name: str) -> Callable:
     """`launch`, each call raising unless run per shard (`per_shard`), the refusal naming it `name`, and
     staged under any enclosing compile-time evaluation, as its body is (`tracing_body`): run eagerly there,
