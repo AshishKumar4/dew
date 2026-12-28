@@ -1473,11 +1473,15 @@ class _StageRowPlan(NamedTuple):
     lead_spec: jax.sharding.PartitionSpec
     out_spec: jax.sharding.PartitionSpec
     lead_axes: tuple[str, ...]
+    host: bool
+    """Whether the stack lies in host memory, its row sliced there and fetched alone (`fetched_at`)."""
 
 
 def _take_stage_row(stacked: jax.Array, indices: jax.Array, plan: _StageRowPlan) -> jax.Array:
     """Select a single indexed row across Explicit split leading axes inside one option-aware
     `options.program`, passing normalized indices as a dynamic operand so repeated row reads compile once."""
+    from dew.nn.host_memory import fetched_at
+
     def take_one(local, positions):
         owns = jnp.ones((), dtype=bool)
         local_offsets: list[jax.Array] = []
@@ -1492,9 +1496,19 @@ def _take_stage_row(stacked: jax.Array, indices: jax.Array, plan: _StageRowPlan)
             start = rank * local_dim
             owns = owns & (pos >= start) & (pos < start + local_dim)
             local_offsets.append(jnp.clip(pos - start, 0, local_dim - 1))
-        inner_mesh = jax.sharding.get_abstract_mesh()
-        inner_out = jax.sharding.NamedSharding(inner_mesh, plan.out_spec)
-        row = local.at[tuple(local_offsets)].get(out_sharding=inner_out)
+        if plan.host:
+            # Fetched by its owner alone: another shard's transfer would bring a row it does not hold, a
+            # shared one a reader pruned among them (the review of row 20984's head: every shard fetched
+            # its clipped row, the owner's kept). The rest contribute zeros (`_broadcast_owned_bits`).
+            def fetch():
+                return fetched_at(local, tuple(local_offsets), tuple(range(len(local_offsets))))
+
+            fetched = jax.eval_shape(fetch)
+            row = jax.lax.cond(owns, fetch, lambda: jnp.zeros(fetched.shape, fetched.dtype,
+                                                             out_sharding=fetched.sharding))
+        else:
+            inner_out = jax.sharding.NamedSharding(jax.sharding.get_abstract_mesh(), plan.out_spec)
+            row = local.at[tuple(local_offsets)].get(out_sharding=inner_out)
         return _broadcast_owned_bits(row, owns, plan.lead_axes)
 
     return jax.shard_map(
@@ -1516,21 +1530,21 @@ def leading_row(stacked, index: tuple[int, ...]):
     from dew.nn.host_memory import fetched_at, on_host
     from dew.nn.kernels.options import program
 
-    if isinstance(stacked, jax.Array) and on_host(stacked):
-        # A gather uses device indices. Slice just this entry before moving it out of host memory.
+    # A host array's row is sliced there and fetched alone, as a gather would use device indices; where an
+    # Explicit axis splits its leading axes, on its owning shard as a device array's is (row 20984).
+    host = isinstance(stacked, jax.Array) and on_host(stacked)
+    placed = isinstance(stacked, jax.Array) and explicit_spec(stacked) is not None
+    raw = explicit_placement(jax.typeof(stacked)) if placed else None
+    exp = frozenset() if raw is None else frozenset(raw.mesh.explicit_axes) - frozenset(raw.mesh.manual_axes)
+    leading = () if raw is None else spec_partitions(raw.spec, stacked.ndim)[:len(index)]
+    lead_parts_exp = tuple(tuple(a for a in mesh_axes(entry) if a in exp) for entry in leading)
+    lead_axes = tuple(a for axes in lead_parts_exp for a in axes)
+    if host and not lead_axes:
         with typed_mesh(stacked):
             return program(fetched_at, static_argnums=(2,))(stacked, index, tuple(range(len(index))))
-    placed = explicit_spec(stacked) if isinstance(stacked, jax.Array) else None
-    if placed is None:
+    if raw is None:
         return stacked[index]
-    raw = explicit_placement(jax.typeof(stacked))
-    assert raw is not None
     out_sharding = drop_leading(raw, len(index))
-    parts = spec_partitions(raw.spec, stacked.ndim)
-    lead_parts = parts[:len(index)]
-    exp = frozenset(raw.mesh.explicit_axes) - frozenset(raw.mesh.manual_axes)
-    lead_parts_exp = tuple(tuple(a for a in mesh_axes(entry) if a in exp) for entry in lead_parts)
-    lead_axes = tuple(a for axes in lead_parts_exp for a in axes)
     if not lead_axes:
         return stacked.at[index].get(out_sharding=out_sharding)
     lead_spec = jax.sharding.PartitionSpec(
@@ -1540,7 +1554,7 @@ def leading_row(stacked, index: tuple[int, ...]):
     normalized = jnp.asarray([pos % stacked.shape[dim] for dim, pos in enumerate(index)], dtype=jnp.int32)
     plan = _StageRowPlan(
         raw.mesh, tuple(stacked.shape[:len(index)]), lead_parts_exp, lead_spec,
-        out_sharding.spec, lead_axes,
+        out_sharding.spec, lead_axes, host,
     )
     with typed_mesh(stacked):
         return program(_take_stage_row, static_argnums=(2,))(stacked, normalized, plan)
