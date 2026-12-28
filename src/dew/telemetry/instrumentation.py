@@ -1510,22 +1510,29 @@ def _waiting() -> None:
 
 
 def _count_into(compiled: jax.stages.Compiled, held: Future[StepFlops | None]) -> None:
-    """`compiled`'s count (`hlo_flops`) into `held`, or the error that ended it (`_failed`)."""
+    """`compiled`'s count (`hlo_flops`) into `held`, or the error that ended it (`_failed`): where an
+    interrupt landing as its start settled failed `held` first (`counting`, `dew._coordination.begun_behind`),
+    its askers have that failure and the count ends nothing."""
     try:
         flops = hlo_flops(compiled)
     except BaseException as failed:
         _failed(compiled, held, failed)
     else:
-        held.set_result(flops)
+        with _COUNTING:
+            if not held.done():
+                held.set_result(flops)
 
 
 def _failed(compiled: jax.stages.Compiled, held: Future[StepFlops | None], failed: BaseException) -> None:
-    """`held`, `compiled`'s count, ended by `failed`, and let go of: the error's traceback holds `compiled`,
-    which its weak key would then never free, and a later ask counts again."""
+    """`held`, `compiled`'s count, ended by `failed` unless its count ended it first (`_count_into`), and let
+    go of: the error's traceback holds `compiled`, which its weak key would then never free, and a later ask
+    counts again."""
     with _COUNTING:
+        if held.done():
+            return
         if _COUNTED.get(compiled) is held:
             del _COUNTED[compiled]
-    held.set_exception(failed)
+        held.set_exception(failed)
 
 
 _COUNTED: weakref.WeakKeyDictionary[jax.stages.Compiled, Future[StepFlops | None]] = (

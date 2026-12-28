@@ -432,6 +432,59 @@ def test_a_count_whose_start_is_interrupted_once_its_thread_runs_counts_nothing_
     assert later is not None and later.model == 128.0
 
 
+def test_an_interrupt_at_each_call_of_a_counts_start_ends_its_count_once_and_leaves_no_work_waiting(
+        monkeypatch):
+    """An interrupt landing at each call a FLOP count's start makes, where Python takes a signal (as the call
+    begins, or as a builtin's returns), ends the count's future once, its thread raising nothing, leaves no
+    work the process's end would wait on for ever, and a later ask counts anew (row 20799: one landing inside
+    the event that told the count's thread its start had settled left that thread asleep, and the process's
+    end waiting for it)."""
+    import sys
+    import types
+
+    from dew._coordination import begun_behind, work_finished
+    from dew.telemetry.instrumentation import counting
+
+    class Interrupted(BaseException):
+        """A signal's `KeyboardInterrupt`."""
+
+    raised: list[threading.ExceptHookArgs] = []
+    monkeypatch.setattr(threading, "excepthook", raised.append)
+    landing = calls = 0
+
+    def interrupting(frame: types.FrameType, event: str, _: object) -> None:
+        nonlocal calls
+        caller = frame.f_back if event == "call" else frame
+        if event in ("call", "c_return") and caller is not None and caller.f_code is begun_behind.__code__:
+            calls += 1
+            if calls == landing + 1:
+                raise Interrupted
+
+    while True:
+        compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
+        calls = 0
+        sys.setprofile(interrupting)
+        try:
+            counting(compiled)
+        except Interrupted:
+            interrupted = True
+        else:
+            interrupted = False
+        finally:
+            sys.setprofile(None)
+        assert interrupted == (calls > landing)
+        waited = threading.Thread(target=work_finished, daemon=True)
+        waited.start()
+        waited.join(60)
+        assert not waited.is_alive(), f"an interrupt at the start's call {landing} left work waiting for ever"
+        later = counting(compiled).result(timeout=60)
+        assert later is not None and later.model == 128.0
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1 and not raised
+
+
 def test_xlas_message_classes_outlive_a_collection_nothing_else_holds_them_across():
     """Each message class of XLA's schema (`hlo.schema`), a sub-message's no reader asks for by its name
     among them, lives through a collection nothing else holds it across, as long as the schema: protobuf's

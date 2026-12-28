@@ -842,17 +842,20 @@ def begun_behind(run: Callable[[], None], *, name: str, waiting: Callable[[], No
     inside jaxlib (`stop_at_exit` says why none may be left there): the program's end waits for it, calling
     `waiting` as it begins to, before Python closes the process's thread pools, which that work may use
     (`_wait_for_work`); a test file's release waits for it too (`work_held`). It withdraws itself as it
-    ends, and is registered and started at once, never while a release holds work (`_BEGINNING`), so every
-    thread a wait finds has started. It runs `run` only once its start is settled: a start that raised once
-    its thread was running (an interrupt as `Thread.start` waits for it) withdraws it, and it ends running
-    nothing, as a thread that never started does."""
-    settled = threading.Event()
-    withdrawn = False
+    ends, and is registered once started, never while a release holds work (`_BEGINNING`), so every thread a
+    wait finds has started. Its start is settled under `_BEGINNING` and read there, so the release that lets
+    the thread read it is the only signal between them, and no interrupt between a signal's flag and its
+    wake leaves the thread waiting for ever: a start that raised (an interrupt as `Thread.start` waits for
+    its thread) leaves it unregistered, ending without running `run`, as a thread that never started does.
+    An interrupt that lands once the start settles, as the release returns, finds `run` begun: whoever
+    ends what it ends meets its own end there (`dew.telemetry.instrumentation._count_into`)."""
+    started = False
 
     def work() -> None:
-        settled.wait()
+        with _BEGINNING:
+            settled = started
         try:
-            if not withdrawn:
+            if settled:
                 run()
         finally:
             _WORKING.pop(finish, None)
@@ -866,17 +869,9 @@ def begun_behind(run: Callable[[], None], *, name: str, waiting: Callable[[], No
             thread.join()
 
     with _BEGINNING:
+        thread.start()
         _WORKING[finish] = thread
-        try:
-            thread.start()
-        except BaseException:
-            # No work to wait for: a thread that never started, which the process's end would join and fail
-            # on, or one that ends running nothing.
-            withdrawn = True
-            _WORKING.pop(finish, None)
-            raise
-        finally:
-            settled.set()
+        started = True
     return thread
 
 
