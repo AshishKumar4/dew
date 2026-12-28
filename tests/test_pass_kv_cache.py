@@ -8,12 +8,18 @@ import numpy as np
 import pytest
 from model_support import allocated_cache, called_outputs, decode_steps, model_draw
 from reference_error import FEWEST_SEEDS, assert_as_exact, dew_path
+from test_cache_opening import assert_opens_as_it_decodes
 from test_loop import VOCAB, tiny
 
-from dew.nn import kv_cache
+from dew._rime import composites
+from dew.nn import attention_rime, kv_cache, kv_rings
+from dew.nn.attention_masks import spans as key_spans
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.kv_cache import STAGED, KVCache
+from dew.nn.mixers import AttentionMixer
+from dew.nn.mixers.parallel import ParallelBranch, ParallelMixer
 from dew.nn.staged_steps import committed
+from dew.registry import mixers
 
 ROWS, LENGTH, PROMPT = 2, 12, 4
 
@@ -132,3 +138,141 @@ def test_a_later_passs_cache_holds_its_windows_places_alone():
     assert set(short) == set(long) and first < set(short)
     assert all(long[name] == short[name] for name in set(short) - first), (short, long)
     assert all(long[name] > short[name] for name in first), (short, long)
+
+
+def _cached_calls(model, calls, **given):
+    """`model`'s cached calls (`_calls`) of each `(lo, hi)` of its tokens, `given` its call's other fields
+    over the whole row (`attention_mask`, `block_groups`), each call's own of them."""
+    made = jax.jit(lambda variables, rows: allocated_cache(model, variables, rows), static_argnums=1)
+
+    @jax.jit
+    def step(variables, cache, ids, fields):
+        logits, held = model.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"],
+                                   **fields)
+        return logits, held["cache"]
+
+    def run(variables, ids):
+        cache, outputs = made(variables, ids.shape[0]), []
+        for lo, hi in calls:
+            fields = {name: field[:, lo:hi] for name, field in given.items()}
+            logits, cache = step(variables, cache, ids[:, lo:hi], fields)
+            outputs.append(logits)
+        return jnp.concatenate(outputs, axis=1)
+
+    return run
+
+
+def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole():
+    """A row `[1, 0, 1]` (its middle token padding): its last token's own keys of a window of one are its
+    own and the row's first token's, the cache's places counting real tokens alone, as its uncached call's
+    windows count them (`pass_keys.real_tokens`): the last token's logits on par (check 1)."""
+    looped = _looped(1)
+    mask = jnp.asarray([[1, 0, 1]] * ROWS)
+    cached = _cached_calls(looped, [(0, 3)], attention_mask=mask)
+    forward = jax.jit(lambda variables, ids, model=looped: model.apply(variables, ids, attention_mask=mask))
+    wide = jax.jit(lambda variables, ids: looped.clone(dtype=jnp.float64).apply(variables, ids,
+                                                                                attention_mask=mask))
+    assert_as_exact(lambda variables, ids: cached(variables, ids)[:, -1],
+                    dew_path(lambda variables, ids: forward(variables, ids)[:, -1]),
+                    model_draw(looped, (ROWS, 3), VOCAB), "a later pass's window across a padding hole",
+                    seeds=FEWEST_SEEDS, truth_fn=lambda variables, ids: wide(variables, ids)[:, -1])
+
+
+SHARED = {"a sharer and its provider in the block": {"num_layers": 2, "kv_shared_layers": (1,)},
+          "a sharer in the block of a provider before it": {"num_layers": 3, "kv_shared_layers": (1, 2),
+                                                             "layers": (1, 3)},
+          "a layer after the block sharing a provider in it": {"num_layers": 4, "kv_shared_layers": (3,),
+                                                               "layers": (1, 3)}}
+"""Where a looped block's layers share keys over a cache: a provider and its sharer both later passes'; a
+sharer of a provider every pass reads alike, both sources then its keys; a provider whose later passes'
+keys a layer after the block reads whole, as the last pass left them."""
+
+
+def _shared(case: str):
+    fields = dict(SHARED[case])
+    layers = fields.pop("layers", None)
+    return tiny(dtype="float32", loop=Loop(3, step_norm=False, pass_kv_window=2, layers=layers), **fields)
+
+
+@pytest.mark.parametrize("case", list(SHARED))
+def test_a_loops_shared_keys_decode_as_their_uncached_calls_read_them(case):
+    """A layer sharing another's keys reads, in a later pass, its provider's first pass's beside its own of
+    its window (`pass_keys.shared_window`), and a layer after the block its provider's last pass's whole
+    (`kv_rings.Reading.own`): each step's logits on par with the uncached forward's (check 1)."""
+    looped = _shared(case)
+    split = CALLS["a token at a time"]
+    assert_as_exact(_calls(looped, split), dew_path(_uncached(looped, split)),
+                    model_draw(looped, (ROWS, LENGTH), VOCAB), f"shared keys over a cache: {case}",
+                    seeds=FEWEST_SEEDS, truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
+
+
+def test_a_later_passs_prefill_under_bidirectional_blocks_reads_no_later_key_of_either_source():
+    """A prefill of blocks a layer reads bidirectionally (`block_groups`): a later pass reads its first
+    pass's store of each query's causal prefix alone, no later key of its block (`pass_keys.cached`), as
+    its uncached call does (`pass_keys.windowed`): its logits on par (check 1)."""
+    looped = _looped(2, mixer=mixers.build("attention", bidirectional_blocks=True))
+    blocks = jnp.asarray(np.arange(LENGTH)[None, :] // 4 + 1).repeat(ROWS, axis=0)
+    split = [(0, 8), (8, LENGTH)]
+    forward = jax.jit(lambda variables, ids, groups: looped.apply(variables, ids, block_groups=groups))
+
+    def uncached(variables, ids):
+        return called_outputs(lambda length: forward(variables, ids[:, :length], blocks[:, :length]), split)
+
+    wide = looped.clone(dtype=jnp.float64)
+    assert_as_exact(_cached_calls(looped, split, block_groups=blocks), dew_path(uncached),
+                    model_draw(looped, (ROWS, LENGTH), VOCAB),
+                    "a later pass's prefill under bidirectional blocks", seeds=FEWEST_SEEDS,
+                    truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids, block_groups=blocks)))
+
+
+@pytest.mark.parametrize("case", ["rings", *SHARED])
+def test_a_loops_cache_opens_as_its_later_passes_decode_it(case):
+    """A decode over no cache opens each later pass's cache as its role is, a ring or a sharer's provider's
+    store whole, before any entry of its own holds (`kv_rings.in_later_pass`): the cache `init_cache`
+    opens, a decode over none, a prefill and a step leave alike (`assert_opens_as_it_decodes`)."""
+    looped = _looped(2) if case == "rings" else _shared(case)
+    variables, _ = model_draw(looped, (ROWS, PROMPT), VOCAB)(0)
+    assert_opens_as_it_decodes(looped, variables)
+
+
+def test_a_loops_branch_named_as_a_first_pass_keeps_its_cache():
+    """A looped layer's parallel branch named `first_pass`, in a loop reading no first pass's keys: its cache
+    is its own, no first pass's store shown beside it (`kv_rings.with_first`): its decode on par with its
+    uncached forward (check 1)."""
+    branch = ParallelMixer(branches=(ParallelBranch(kv_rings.FIRST_PASS, AttentionMixer(), 1.0, 1.0),
+                                     ParallelBranch("second", AttentionMixer(), 1.0, 1.0)))
+    looped = tiny(dtype="float32", mixer=branch, loop=Loop(3, step_norm=False))
+    split = CALLS["a token at a time"]
+    assert_as_exact(_calls(looped, split), dew_path(_uncached(looped, split)),
+                    model_draw(looped, (ROWS, LENGTH), VOCAB), "a branch named as a first pass",
+                    seeds=FEWEST_SEEDS, truth_fn=jax.jit(looped.clone(dtype=jnp.float64).apply))
+
+
+def test_rimes_decode_from_a_carried_state_is_the_carried_meaning():
+    """Rime's decode from a carried state (`attention_rime.decode`'s `carried`, the direct launch's meaning
+    on a host) computes what the store's rows from that state mean (`kv_rings.carried_attention`): the
+    softmax over the carried keys and the cache's, merged (check 1)."""
+    rows, heads, kv_heads, width, capacity = 2, 4, 2, 16, 12
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 6)
+        query = jax.random.normal(keys[0], (rows, heads, width), jnp.bfloat16)
+        cache = [jax.random.normal(key, (rows, capacity, kv_heads, width), jnp.bfloat16)
+                 for key in keys[1:3]]
+        lengths = jnp.asarray([capacity - 3, capacity])
+        carried = (jax.random.normal(keys[3], (rows, heads, 1)),
+                   jnp.exp(jax.random.normal(keys[4], (rows, heads, 1))),
+                   jax.random.normal(keys[5], (rows, 1, heads, width)))
+        return query, *cache, lengths, carried
+
+    def rime(query, key, value, lengths, carried):
+        spans = key_spans(1, capacity, rows, lengths=lengths)
+        return attention_rime.decode(query[:, None], composites.DecodeCache(key, value), spans,
+                                     carried=composites.Carried(*carried))[:, 0]
+
+    def meaning(query, key, value, lengths, carried):
+        return kv_rings.carried_attention(query, key, value, lengths, None, None,
+                                          composites.Carried(*carried))
+
+    assert_as_exact(jax.jit(rime), dew_path(jax.jit(meaning)), draw, "Rime's decode from a carried state",
+                    seeds=FEWEST_SEEDS)
