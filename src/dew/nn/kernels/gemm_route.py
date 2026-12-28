@@ -99,8 +99,8 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     scale a column, declared column-local), its sides along them split alike. None where no such
     split holds (the call whole, its contracted rows or tables split, another split; a prologue reading the
     rows' columns whole) or no cell computes the translated logical hook, or a device's columns hold no whole
-    cells of it (`locality.local_hook`: a hook needing its whole output, or one reading 32-column blocks split at
-    48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
+    cells of it (`locality.local_hook`: a hook needing its whole output, or one reading 32-column blocks
+    split at 48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
     (`launched_whole`)."""
     from dew.nn.sharding import typed_mesh
 
