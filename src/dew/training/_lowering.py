@@ -170,15 +170,16 @@ of each, which a later export into the same directory retires with it (`_foreign
 
 
 def _foreign(written: Entries, held: Entries, directory: Path) -> set[Path]:
-    """What an earlier export at `directory` holds that `Lowered.write` neither writes, as the same kind of
-    entry, nor owns: the programs the earlier export's record names (`PROGRAMS_FILE`) and that record are its
-    own, which it replaces or retires; anything else is foreign, a program file no record names among it (a
-    suffix names a format, not its writer: one an export before records were written left, or another's),
-    which a later export does not take away (row 20842's review)."""
-    owned = ({Path(PROGRAMS_FILE), *map(Path, _exported(directory / PROGRAMS_FILE))}
-             if held.get(Path(PROGRAMS_FILE)) == "file" else set())
-    return {entry for entry, kind in held.items()
-            if written.get(entry) != kind and not (kind == "file" and entry in owned)}
+    """What an earlier export at `directory` holds that `Lowered.write` does not own: where it holds an
+    export's record (`PROGRAMS_FILE`), everything but the programs it names and the record, a file of the
+    name the new export writes among it, which it would overwrite (row 20842's review: a suffix, or a name a
+    later export writes, names no writer, and another's bytecode was taken away); where it holds none (an
+    export before records were written), what the new export does not write, as the same kind of entry. A
+    program file no record names refuses the export, as anything else does."""
+    if held.get(Path(PROGRAMS_FILE)) == "file":
+        owned = {Path(PROGRAMS_FILE), *map(Path, _exported(directory / PROGRAMS_FILE))}
+        return {entry for entry, kind in held.items() if not (kind == "file" and entry in owned)}
+    return {entry for entry, kind in held.items() if written.get(entry) != kind}
 
 
 def _exported(path: Path) -> tuple[str, ...]:

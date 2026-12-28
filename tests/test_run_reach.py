@@ -154,10 +154,11 @@ def test_a_run_lowered_for_a_gpu_writes_its_step_as_its_pjrt_client_takes_it(tmp
 def test_a_lowerings_export_replaces_an_earlier_one_whole_and_refuses_a_directory_holding_more(tmp_path):
     """A lowering's export (`Lowered.write`) where an earlier one was published replaces it whole: a host
     step's companion programs its device step does not write are gone with it, and every process's paths are
-    the published ones; a directory holding a program file no export recorded as its own (another's, or one
-    an export before records were written left) is refused, left as it was (row 20842: each file was
-    rewritten in place, an earlier export's others left beside the new ones; its review: a suffix names no
-    writer, and another's bytecode was taken away with the earlier export)."""
+    the published ones; a directory holding a program file no export recorded as its own (another's, of a
+    name the export writes, or one an export before records were written left) is refused, left as it was
+    (row 20842: each file was rewritten in place, an earlier export's others left beside the new ones; its
+    review: a suffix, or a name the export writes, names no writer, and another's bytecode was lost).
+    """
     x = jnp.ones(4)
     host = Lowered("sm90", [("update", jax.jit(lambda v: v + 1).lower(x)),
                             ("step", jax.jit(lambda v: v * 2).lower(x)),
@@ -172,15 +173,14 @@ def test_a_lowerings_export_replaces_an_earlier_one_whole_and_refuses_a_director
     assert host.write(directory) == [directory / name for name in named]
     assert device.write(directory) == [directory / "step.mlirbc"]
     assert sorted(held()) == ["programs.json", "step.mlirbc"]
-    (directory / "mine.mlirbc").write_bytes(held()["step.mlirbc"])
+    # Another's program of the name the host step's export writes, which no record names.
+    (directory / "update.mlirbc").write_bytes(held()["step.mlirbc"])
     before = held()
     with pytest.raises(FileExistsError):
         host.write(directory)
     assert held() == before
     # An export before records were written: what this one writes it replaces, and nothing else.
-    (directory / "mine.mlirbc").unlink()
     (directory / "programs.json").unlink()
-    (directory / "update.mlirbc").write_bytes(before["step.mlirbc"])
     before = held()
     with pytest.raises(FileExistsError):
         device.write(directory)
