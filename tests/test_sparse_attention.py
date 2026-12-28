@@ -629,6 +629,38 @@ def test_an_indexers_scores_compile_within_one_memory_at_any_count_of_heads(targ
                for binary in binaries.values()), binaries
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("paged", [False, True], ids=["shared keys", "each lane's own pool"])
+def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(paged):
+    """`summed_agreements` mapped over two lanes (`jax.vmap`: bf16 queries `[2, 1, 4096, 8, 64]` over keys
+    `[2, 1, 1024, 64]`, or over a paged cache whose pool each lane holds its own, read through each row's
+    table to its live windows), lowered for an H100: one Rime launch over both lanes' rows
+    (`sparse_selection._folded`, each lane's table moved to its own pages), never the decomposition a
+    composite's map evaluates past one lane."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls, reached_operations, rime_launch
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.sparse_selection import summed_agreements
+
+    query = jax.ShapeDtypeStruct((2, 1, 4096, 8, 64), jnp.bfloat16)
+    if paged:
+        def scored(query, pool, table, live):
+            return summed_agreements(query, PagedEntries(pool, table, 4, 64), 0.125, live=live)
+
+        held = (jax.ShapeDtypeStruct((2, 80, 16, 64), jnp.bfloat16),
+                jax.ShapeDtypeStruct((2, 1, 64), jnp.int32), jax.ShapeDtypeStruct((2, 1), jnp.int32))
+    else:
+        def scored(query, keys):
+            return summed_agreements(query, keys, 0.125)
+
+        held = (jax.ShapeDtypeStruct((2, 1, 1024, 64), jnp.bfloat16),)
+    lowered = lowered_for(jax.vmap(scored), (query, *held), "sm90")
+    assert reached_operations(lowered, rime_launch) == ["rime.indexer_scores"], lowered
+    (call,) = [each for each in kernel_calls(lowered, unrun=True) if each.name.startswith("indexer_scores")]
+    assert [shape for shape, _ in call.signature[1]] == [(2, 4096, 1024)], call
+
+
 def test_a_qsa_models_draw_of_its_variables_stages_no_launch():
     """A language-model objective's draw of a bf16 QSA decoder's variables (its `init` under
     `generation.drawing`, as a trainer draws them), its 32 tokens past its two kept windows of two, so its
