@@ -139,9 +139,8 @@ def keep(name: str, step: Callable[[], AheadOfTime | None], mesh: Mesh, reads: F
         if asked != name:
             put(f"dew-start-{asked}", name.encode())
 
-    written: Produced[None] = Produced()
     # Running as its readers take it, so none cancels the write the others wait for.
-    written.set_running_or_notify_cancel()
+    written: Produced[None] = Produced.started()
 
     def run() -> None:
         try:

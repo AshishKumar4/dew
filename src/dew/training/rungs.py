@@ -20,6 +20,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from concurrent import futures
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
@@ -273,9 +274,7 @@ def plan_flops(recorded: JSON, executable: jax.stages.Compiled, named: str | Non
     counted = record(recorded, 'recorded plan').get('flops') if recorded is not None else None
     if (named is not None and isinstance(counted, list)
             and len(counted) == 1 + len(dataclasses.fields(StepFlops)) and counted[0] == named):
-        held: Produced[StepFlops | None] = Produced()
-        held.set_result(StepFlops(*counted[1:]))
-        return held
+        return Produced.settled(StepFlops(*counted[1:]))
     return counting(executable)
 
 
@@ -301,12 +300,11 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
     callback held would never go. Written behind whoever ends the count, or hands on one already done
     (`begun_behind`, which the process's end waits for), so none writes as it hands the record on: a compile
     hands it to its drain with interrupts held (`StepCompiler._keep_rung`)."""
-    written: Produced[None] = Produced()
     # Running as its readers take it, so none cancels the write the others wait for.
-    written.set_running_or_notify_cancel()
+    written: Produced[None] = Produced.started()
     before: Produced[None] | None = None
 
-    def write(counted: Produced[StepFlops | None]) -> None:
+    def write(counted: futures.Future[StepFlops | None]) -> None:
         try:
             flops = counted.result()
             chosen = {**rung, 'flops': None if flops is None else [named, *dataclasses.astuple(flops)]}
@@ -327,7 +325,7 @@ def kept_counted(path: Path, key: Mapping[str, JSON], recorded: JSON, rung: Mapp
             if _WRITING.get(path) is written:
                 del _WRITING[path]
 
-    def taken(counted: Produced[StepFlops | None]) -> None:
+    def taken(counted: futures.Future[StepFlops | None]) -> None:
         try:
             begun_behind(functools.partial(write, counted), name="dew-rung-write", waiting=_waited)
         except BaseException as failed:

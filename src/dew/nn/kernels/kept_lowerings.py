@@ -358,7 +358,7 @@ class PallasLowerings:
         name = caller or request.name
         if (named := self.identity(name)) is not None:
             return named
-        with refusals._GUARD:
+        with refusals.guarded():
             if kernel_names.launched(name):
                 return None
         body = body_identity(request)

@@ -28,7 +28,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import sdy, stablehlo
 
 from dew import _cache, _records, communicators
-from dew._coordination import Produced, interrupts_held, produced
+from dew._coordination import Produced, interrupts_held, interrupts_let, produced
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
 from dew.nn.kernels import generation, refusals, targets
 from dew.telemetry import hlo
@@ -451,8 +451,9 @@ def untuned(code: str, payloads: Mapping[str, bytes]) -> bool:
     return code == "NOT_FOUND" and AUTOTUNE_CACHE_REQUIRED in payloads
 
 
-_CHANGED = threading.Condition()
-"""Held to read or change who holds a compile slot (`CompileSlots`), and what a step waits on (`Behind`)."""
+_CHANGED = threading.RLock()
+"""Held to read or change who holds a compile slot (`CompileSlots`), and what a step waits on (`Behind`),
+each change letting go the waits for a slot (`_woken`)."""
 
 
 class Behind[T](Produced[T]):
@@ -472,7 +473,7 @@ class Behind[T](Produced[T]):
             if not self.done():
                 with _CHANGED:
                     self.awaited = True
-                    _CHANGED.notify_all()
+                    _woken()
                 if (within := self.within()) is not None:
                     within._waited_on()
 
@@ -513,35 +514,67 @@ class CompileSlots:
 
     @contextlib.contextmanager
     def held(self) -> Iterator[None]:
-        """A slot held for the block, as its kind may take one: behind the steps within `behind`."""
+        """A slot held for the block, as its kind may take one: behind the steps within `behind`. Taken and
+        given back with interrupts held, a wait for one blocked on a gate of its own alone (`_waited_for`)."""
         leaves = _BEHIND.get()
-        with _CHANGED:
-            # One compile fits on every host. Read the quota only when another compile wants its slot.
-            if self._waited + self._behind == self._slots and self._capacity is not None:
-                self._slots, self._capacity = self._capacity(), None
-            if leaves is not None:
-                _CHANGED.wait_for(lambda: leaves.awaited or (
-                    self._waited + self._behind < self._slots and self._waiting == 0))
-            behind = leaves is not None and not leaves.awaited
-            if behind:
-                self._behind += 1
-            else:
-                self._waiting += 1
-                try:
-                    _CHANGED.wait_for(lambda: self._waited < self._slots)
-                finally:
-                    self._waiting -= 1
-                self._waited += 1
-            _CHANGED.notify_all()
-        try:
-            yield
-        finally:
+        with interrupts_held():
             with _CHANGED:
+                # One compile fits on every host. Read the quota only when another compile wants its slot.
+                if self._waited + self._behind == self._slots and self._capacity is not None:
+                    self._slots, self._capacity = self._capacity(), None
+                if leaves is not None:
+                    _waited_for(lambda: leaves.awaited or (
+                        self._waited + self._behind < self._slots and self._waiting == 0))
+                behind = leaves is not None and not leaves.awaited
                 if behind:
-                    self._behind -= 1
+                    self._behind += 1
                 else:
-                    self._waited -= 1
-                _CHANGED.notify_all()
+                    self._waiting += 1
+                    try:
+                        _waited_for(lambda: self._waited < self._slots)
+                    finally:
+                        self._waiting -= 1
+                    self._waited += 1
+                _woken()
+            try:
+                yield
+            finally:
+                with _CHANGED:
+                    if behind:
+                        self._behind -= 1
+                    else:
+                        self._waited -= 1
+                    _woken()
+
+
+_GATES: list[threading.Lock] = []
+"""The gate each wait for a compile slot blocks on (`_waited_for`), let go at each change (`_woken`), both
+holding `_CHANGED`."""
+
+
+def _woken() -> None:
+    """Every slot wait's gate let go, each wait to look again; called holding `_CHANGED`."""
+    for gate in _GATES:
+        gate.release()
+    _GATES.clear()
+
+
+def _waited_for(ready: Callable[[], bool]) -> None:
+    """Wait, holding `_CHANGED`, until `ready()`: blocked on a gate of its own with `_CHANGED` let go, and
+    interrupts let in (`interrupts_let`) there alone, never as the lock is handed off, which
+    `Condition.wait` arms its restoring only past (the review of row 20854's head: one landing there left
+    `_CHANGED` let go, and its block's end raised for a lock it no longer held). A wait an interrupt ends
+    leaves its gate to the next change, which lets it go unread."""
+    with interrupts_held():
+        while not ready():
+            gate = threading.Lock()
+            gate.acquire()
+            _GATES.append(gate)
+            _CHANGED.release()
+            try:
+                interrupts_let(gate.acquire)
+            finally:
+                _CHANGED.acquire()
 
 
 _COMPILE_SLOTS = CompileSlots(compile_threads)
@@ -571,15 +604,21 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
         slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held()
         try:
             with refusals_told(devices_of(lowered) or ()), slot, _IN_FLIGHT.compiling(lowered, compiled_with):
-                compiled = _for_links(lowered).compile(_applied(lowered, compiled_with))
+                compiled = interrupts_let(
+                    lambda: _for_links(lowered).compile(_applied(lowered, compiled_with)))
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, error.payloads):
                 raise Untuned(str(error), lowered) from error
             raise
         return compiled
 
+    # Its slot, its record in flight and its executable's reservation taken and given back with interrupts
+    # held, XLA's compile and the waits for a slot or another's compile let in (`interrupts_let`): one
+    # landing as a lock was taken, or between a reservation and what ends it, would leave it for every later
+    # compile to wait on (the review of row 20854's head).
     held = _COMPILED_ONCE.get()
-    return compile() if held is None else held.compiled(held.key(lowered, compiled_with), compile)
+    with interrupts_held():
+        return compile() if held is None else held.compiled(held.key(lowered, compiled_with), compile)
 
 
 RIME_LINKS = "rime.links"
@@ -662,25 +701,26 @@ class CompiledOnce:
     def compiled(self, key: Hashable, compile: Callable[[], jax.stages.Compiled]) -> jax.stages.Compiled:
         """The executable of the program `key` names: the one compiled or compiling already (its result or
         its exception), or `compile`'s, reserved before it runs; a refused compile is not held."""
-        with self.lock:
-            pending = self.held.get(key)
-            if mine := pending is None:
-                pending = self.held[key] = Produced()
-        if not mine:
-            return pending.result()
-        try:
-            compiled = compile()
-        except BaseException as refused:
+        with interrupts_held():
             with self.lock:
-                if self.held.get(key) is pending:
-                    del self.held[key]
-            pending.set_exception(refused)
-            raise
-        pending.set_result(compiled)
-        return compiled
+                pending = self.held.get(key)
+                if mine := pending is None:
+                    pending = self.held[key] = Produced()
+            if not mine:
+                return interrupts_let(pending.result)
+            try:
+                compiled = compile()
+            except BaseException as refused:
+                with self.lock:
+                    if self.held.get(key) is pending:
+                        del self.held[key]
+                pending.set_exception(refused)
+                raise
+            pending.set_result(compiled)
+            return compiled
 
     def released(self) -> None:
-        with self.lock:
+        with interrupts_held(), self.lock:
             self.held.clear()
 
 
@@ -983,13 +1023,17 @@ def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
     if contexts is None:
         contexts = (_cache.carried(),) * len(sources)
 
-    def run(source, enter):
-        with enter(), _facts.detached():
-            return compile_one(source)
+    def run(source: S, enter: Enter) -> Callable[[], R]:
+        context = contextvars.copy_context()
+
+        def compiled() -> R:
+            with enter(), _facts.detached():
+                return compile_one(source)
+
+        return lambda: context.run(compiled)
 
     with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        return [produced(pool, functools.partial(contextvars.copy_context().run, run, source, enter))
-                for source, enter in zip(sources, contexts, strict=True)]
+        return [produced(pool, run(source, enter)) for source, enter in zip(sources, contexts, strict=True)]
 
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:

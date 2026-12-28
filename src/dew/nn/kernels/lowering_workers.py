@@ -27,6 +27,7 @@ import numpy as np
 from jax._src.core import ManualAxisType
 
 from dew import _cache, _isolated, _pool, _records
+from dew._coordination import Produced, interrupts_held
 from dew.nn.kernels import compiling, generation, kept_lowerings
 from dew.telemetry.records import traceback_text
 
@@ -229,13 +230,13 @@ _TALLY_LOCK = threading.Lock()
 
 def _told(what: str, count: int = 1) -> None:
     jax.monitoring.record_event(_EVENTS + what)
-    with _TALLY_LOCK:
+    with interrupts_held(), _TALLY_LOCK:
         _TALLY[what] += count
 
 
 def tally() -> dict[str, int]:
     """This process's count of each `_EVENTS` outcome so far, and the most bytes a worker held (`peak`)."""
-    with _TALLY_LOCK:
+    with interrupts_held(), _TALLY_LOCK:
         return dict(_TALLY)
 
 
@@ -253,8 +254,9 @@ def shipped(op, arguments, config: Hashable, target,
         return None
     taken = _Taken(op, arguments, config, target, placement, _cache.trace_states(),
                    contextvars.copy_context(), nn.get_logical_axis_rules())
-    future: Future = Future()
-    future.set_running_or_notify_cancel()
+    # Running as its certification takes it, offered with interrupts held, as the workers' lock and queue
+    # take theirs (row 20854's review).
+    future: Produced = Produced.started()
     workers.offer(taken, future)
     _told("shipped")
     return future
@@ -282,7 +284,7 @@ _POOL_LOCK = threading.Lock()
 def _workers(asked: int) -> "_Workers | None":
     """This process's lowering workers, made at a block's `STARTING`th launch; None before, or once every
     worker it started has ended (`_Workers.ended`)."""
-    with _POOL_LOCK:
+    with interrupts_held(), _POOL_LOCK:
         if not _POOL and asked >= STARTING:
             _POOL.append(_Workers(_most()))
         return _POOL[0] if _POOL and not _POOL[0].ended else None
@@ -330,7 +332,7 @@ class _Workers:
     def offer(self, taken: _Taken, future: Future) -> None:
         """Queue `taken` for the next idle worker, starting one where none is and fewer than `most` are; one
         offered as the workers end (`released`, `_ended`) lowered here, its future resolved at once."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             if self.ended:
                 future.set_exception(NotLowered("its process's lowering workers ended"))
                 return
@@ -395,12 +397,12 @@ class _Workers:
     def _replaced(self) -> _isolated.Isolated | None:
         """A new worker in the place of the one this thread served, which ended; None where the workers end
         (`released`, before it starts or while it does) or none starts."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             if self.ended:
                 return None
         if (worker := self.started()) is None:
             return None
-        with self.lock:
+        with interrupts_held(), self.lock:
             if not self.ended:
                 self.workers[threading.current_thread()] = worker
                 return worker
@@ -411,24 +413,24 @@ class _Workers:
         """This thread and its worker counted no more, so a launch offered later may start another in their
         place (`offer`) and ending the workers finds none to kill (`released`); past the last, the workers
         have ended (`_ended`)."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             self.workers.pop(threading.current_thread(), None)
         self._ended()
 
     def _next(self) -> tuple[_Taken, Future] | None:
         """The next launch a worker's thread sends, counted idle as it waits for one (`offer`)."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             self.idle += 1
         try:
             return self.jobs.get()
         finally:
-            with self.lock:
+            with interrupts_held(), self.lock:
                 self.idle -= 1
 
     def _ended(self) -> None:
         """One worker's thread ended: past the last, the workers have ended and every launch still queued is
         lowered here."""
-        with self.lock:
+        with interrupts_held(), self.lock:
             self.serving -= 1
             if self.serving:
                 return
@@ -439,26 +441,30 @@ class _Workers:
                 job[1].set_exception(NotLowered("no lowering worker serves"))
 
     def released(self) -> None:
-        """End every worker (`dew.release`, exit), each past the launch it lowers, within `_ENDING` seconds,
-        one still lowering then killed: a later block's `STARTING`th launch starts them again."""
-        with _POOL_LOCK:
-            if self in _POOL:
-                _POOL.remove(self)
-        atexit.unregister(self.released)
-        with self.lock:
-            self.ended, threads = True, list(self.workers)
-            for _ in threads:
-                self.jobs.put(None)
-        ending = time.monotonic() + _ENDING
-        for thread in threads:
-            thread.join(max(0.0, ending - time.monotonic()))
-            if thread.is_alive():
-                # The worker it serves now, none where it retired since.
-                with self.lock:
-                    worker = self.workers.get(thread)
-                if worker is not None:
-                    worker.kill()
-                thread.join()
+        """End every worker (`dew.nn.kernels.options.release`, exit), each past the launch it lowers, within
+        `_ENDING` seconds, one still lowering then killed: a later block's `STARTING`th launch starts them
+        again. One transaction, held from interrupts whole: one landing past the pool's detaching left it
+        serving beside a second pool a later compile started, and one past its unregistering skipped the
+        kill of a worker still lowering (row 20854's review)."""
+        with interrupts_held():
+            with _POOL_LOCK:
+                if self in _POOL:
+                    _POOL.remove(self)
+            atexit.unregister(self.released)
+            with self.lock:
+                self.ended, threads = True, list(self.workers)
+                for _ in threads:
+                    self.jobs.put(None)
+            ending = time.monotonic() + _ENDING
+            for thread in threads:
+                thread.join(max(0.0, ending - time.monotonic()))
+                if thread.is_alive():
+                    # The worker it serves now, none where it retired since.
+                    with self.lock:
+                        worker = self.workers.get(thread)
+                    if worker is not None:
+                        worker.kill()
+                    thread.join()
 
 
 def _started() -> _isolated.Isolated | None:
@@ -486,12 +492,12 @@ def _sent(worker: _isolated.Isolated, taken: _Taken) -> Lowered:
     except (pickle.PicklingError, AttributeError, TypeError) as unpicklable:
         _told("unshipped")
         reason = f"a {type(taken.op).__name__} launch is lowered here, its recipe pickling not: {unpicklable}"
-        with _TALLY_LOCK:
+        with interrupts_held(), _TALLY_LOCK:
             said, _SAID[reason] = reason in _SAID, True
         _log.log(logging.DEBUG if said else logging.INFO, "%s", reason)
         raise NotLowered(reason) from unpicklable
     lowered: Lowered = worker.call(lowered_by_worker, recipe)
-    with _TALLY_LOCK:
+    with interrupts_held(), _TALLY_LOCK:
         _TALLY["peak"] = max(_TALLY["peak"], lowered.peak)
     if lowered.unkeyed:
         _told("unkeyed", len(lowered.unkeyed))
@@ -577,7 +583,7 @@ _SCANNED: list[int] = [0]
 def _variable_names() -> dict[contextvars.ContextVar, tuple[str, str]]:
     """Each context variable a module of `_PACKAGES` holds, by its module and name, which a worker reads it
     by (`_variable`): read again as modules load."""
-    with _NAMED_LOCK:
+    with interrupts_held(), _NAMED_LOCK:
         modules = dict(sys.modules)
         if len(modules) != _SCANNED[0]:
             for name, module in modules.items():

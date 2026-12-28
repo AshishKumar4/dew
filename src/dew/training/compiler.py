@@ -152,7 +152,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from dew._facts import Facts
-    from dew.nn.kernels.options import Compiling
+    from dew.nn.kernels.begun import Compiling
     from dew.training.ahead import AheadOfTime
     from dew.training.candidate import ProgramRole
     from dew.training.execution import HostExecution, HostPlan

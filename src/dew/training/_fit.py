@@ -94,7 +94,7 @@ from dew.training.selection import Best, HeldBest
 if TYPE_CHECKING:
     from concurrent.futures import Future
 
-    from dew.nn.kernels.options import Compiling
+    from dew.nn.kernels.begun import Compiling
     from dew.training._candidates import RunShape, StepSettings
     from dew.training.distributed import StartBuild
     from dew.training.phase_passes import PhasePasses
@@ -1843,7 +1843,7 @@ class Start:
         """Fill a fresh state's pinned buffers beside planning. Keep a pool's placement collectives
         in order with the planner's agreements and keep transfers out of live kernel timings.
         A resume has its own read already under way."""
-        from dew.nn.kernels.options import attempting
+        from dew.nn.kernels.begun import attempting
 
         if (self.resume is not None or step.tune_kernels or jax.process_count() > 1
                 or not any(s.memory_kind == "pinned_host" for s in jax.tree.leaves(self.shardings))):

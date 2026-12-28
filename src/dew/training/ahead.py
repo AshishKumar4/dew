@@ -33,8 +33,7 @@ plan each lighter rung the run's remat-first search passed over that fits, at th
 tools/benchmark_step.py times each on the GPUs, a case at its remat and head tile, a plan of s
 microbatches as its microbatch's rows accumulated s times (`accumulation`), the time it reports a
 microbatch's, s of them an update; and the run names the fastest by its model's remat, `--trainer.split`
-and `LMObjective.head_tile`. No run times plans itself.
-"""
+and `LMObjective.head_tile`. No run times plans itself."""
 
 from __future__ import annotations
 
@@ -78,6 +77,7 @@ from dew._records import JSON, boolean, record, scoped
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
 from dew.nn.kernels import compiling, options, refusals
+from dew.nn.kernels.begun import attempting
 from dew.nn.kernels.generation import (
     assumed,
     built_target,
@@ -89,7 +89,6 @@ from dew.nn.kernels.generation import (
 )
 from dew.nn.kernels.options import (
     OuterProgram,
-    attempting,
     collecting,
     compiled_output_shapes,
     owned_program,
@@ -2104,7 +2103,6 @@ def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: B
         with Ledger(None) as work, stepping_whole(), modules_held():
             return _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology,
                                   known=known, resume=resume), work
-
     ahead, work = trainer._compiler.kept_after(planned)
     parts = {"start": 0.}
     for event in work.programs:
