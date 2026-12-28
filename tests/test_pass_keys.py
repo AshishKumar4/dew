@@ -160,7 +160,8 @@ def test_a_later_pass_takes_its_bias_over_both_sources_as_the_joined_call_does(t
 def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
     """A row whose middle slot is padding (`valid` [True, False, True]), its one document running on across
     it ([1, 0, 1]), a later pass of window 1 in a layer of window 2: its last query reads its first pass's
-    prefix (within two real tokens; all a caller's mask shows) and its own pass's last two real tokens, slot
+    prefix (the layer's window: its own token and the real one before; all a caller's mask shows) and its
+    own pass's last two real tokens, slot
     0 among them, the padding opening no document and widening no window (`pass_keys.counted`,
     `document_begins`, `windowed`). Where the middle slot is a real token whose key the call hides
     (`key_valid` [True, False, True]), its windows count it still, its last query reading its own pass's
@@ -199,7 +200,7 @@ def test_a_later_passs_windows_count_real_tokens_across_a_padding_hole(case):
     plain = layer.clone(ctx=dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None,
                                                 sliding_window=None))
     # A caller's mask states what a query reads of its first pass's prefix, past the layer's own window.
-    prefixed = near if pairwise else near & (back <= 2)
+    prefixed = near if pairwise else near & (back < 2)
     mask = np.concatenate([np.concatenate([near, np.zeros_like(near)], -1),
                            np.concatenate([prefixed, near & (back <= 1)], -1)], axis=1)
     laid = AttentionMetadata(coordinates=coordinates(positions=jnp.asarray(np.concatenate([places] * 2, 1))),
@@ -348,7 +349,8 @@ def _sourced(seed, rows: int = 2, heads: int = 4):
     documents = jnp.asarray(np.resize(SEGMENTS, (rows, LENGTH)))
     places = jnp.asarray(np.resize(_places(SEGMENTS), (rows, LENGTH)))
     laid = pass_keys.sources(PassKV(first, first_values, places, documents), own, own_values, places,
-                             documents=documents, valid=None, runs=None, window=None, width=2)
+                             documents=documents, valid=None, real=documents != 0, runs=None, window=None,
+                             width=2)
     assert laid.runs is not None and laid.documents is not None and laid.sources == LENGTH
     return query, laid.key, laid.value, laid.runs, laid.documents, jax.random.normal(keys[5], query.shape)
 
