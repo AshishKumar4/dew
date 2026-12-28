@@ -132,7 +132,7 @@ def test_a_trace_under_the_runs_tables_keeps_its_portable_price_and_launch_conte
 def test_a_held_span_reading_the_rule_holds_a_program_for_each_sibling_it_answers(traces):
     """One marked span reading the quantized attention's rule (`attention_quantized.owner`), called from two
     siblings a quantized model's patterns tell apart (`Quantization(patterns=...)`), the plain one first: it
-    reads the rule through its fact, None for the plain one (`dew.quantization.qwix_rule`), so it holds a
+    reads the rule through its fact, None for the plain one (`dew.nn.precision.qwix_rule`), so it holds a
     program for each answer, the selected sibling's never the plain one's, each taken again."""
     pytest.importorskip("qwix")
     from flax import linen as nn

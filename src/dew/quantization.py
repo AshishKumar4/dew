@@ -103,7 +103,14 @@ from dew.nn.host_memory import fetched
 from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window, CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
-from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
+from dew.nn.precision import (
+    at_least_fp32,
+    exact_float32,
+    float32_einsum,
+    qwix_rule,
+    twice_scaled,
+    uncontracted,
+)
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
 from dew.nn.sharding import abstract, leading_row
@@ -328,16 +335,6 @@ class QuantizedTrace:
         policy's gradients quantize and round so (`Quantization.bwd_stochastic_rounding`)."""
         policy = self.policy
         return policy is None or (policy.bwd_qtype is not None and policy.bwd_stochastic_rounding is not None)
-
-
-@_facts.traced_fact
-def qwix_rule(op: str = "dot_general"):
-    """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`), None where none matches:
-    the one read of the rules a quantized model's own layers make (`dew.nn.attention_quantized.owner`),
-    unmatched as matched, which its method answers itself (`_keyed`)."""
-    from qwix import pallas as qwix_pallas
-
-    return qwix_pallas.get_current_rule(op)
 
 
 def _keyed[**Arguments, Result](method: Callable[Arguments, Result],

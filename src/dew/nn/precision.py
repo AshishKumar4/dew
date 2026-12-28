@@ -1135,6 +1135,16 @@ _REACHED = {jnp.einsum: ("einsum", "dot_general"), jnp.dot: ("dot", "dot_general
 `dot_general` (which every other contraction calls through)."""
 
 
+@_facts.traced_fact
+def qwix_rule(op: str = "dot_general"):
+    """Qwix's rule for `op` at the calling module (`qwix.pallas.get_current_rule`), None where none matches:
+    the one read of the rules a quantized model's own layers make (`dew.nn.attention_quantized.owner`),
+    unmatched as matched, which its method answers itself (`dew.quantization._keyed`)."""
+    from qwix import pallas as qwix_pallas
+
+    return qwix_pallas.get_current_rule(op)
+
+
 def _quantized(function: Callable) -> bool:
     """Whether Qwix quantizes the contraction `function` at the module calling it: under its interception of
     JAX's products (`_JAX_CODE` changed), a rule of its matching an op the contraction reaches, as Qwix's own
@@ -1143,8 +1153,6 @@ def _quantized(function: Callable) -> bool:
     kept-in-float parts compute as the unquantized model's."""
     if (jax.lax.dot_general.__code__, jnp.einsum.__code__) == _JAX_CODE:
         return False
-    from dew.quantization import qwix_rule
-
     return any(qwix_rule(op) is not None for op in _REACHED.get(function, ("dot_general",)))
 
 
