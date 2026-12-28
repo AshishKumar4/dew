@@ -1176,6 +1176,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
     heads in steps of 16."""
     import optax
     from flax import linen as nn
+    from kernel_compile import native_kernels
     from model_support import TINY_DECODER
     from test_frontier_composition import lowered_step
     from token_support import token_rows
@@ -1205,13 +1206,15 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
         for spec in (MeshSpec(), MeshSpec(stage=2)):
             with generation.chosen(layer_scan=scan_mode):
                 step_lowered = lowered_step(model, "sm103", 2, spec, 16)
-            # Each program launches the norm forward and its adjoint, and the products' kernel gradient,
-            # each by its own launch (`kernel_calls`' names), whatever its binaries' symbols.
-            launched = {call.name for call in kernel_calls(step_lowered) if call.kind == "rime"}
-            assert {"row_norm_fwd", "row_norm_bwd", "grouped_tgmm"} <= launched, (scan_mode, spec, launched)
             step_compiled = step_lowered.compile()
             rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]
-            assert rime_bins and all(b.frame == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
+            # Each compiled program runs the norm's forward and its adjoint and the products' kernel gradient
+            # as Rime's native launches (`native_kernels`), none inlined as its portable decomposition, every
+            # binary at frame zero.
+            native = native_kernels(rime_bins)
+            assert {"rime_rows_rmsnorm_fwd", "rime_rows_rmsnorm_bwd", "rime_tgmm"} <= native, (
+                scan_mode, spec, native)
+            assert all(b.frame == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
 
     _check_sm103_post35_native_contracts()
 

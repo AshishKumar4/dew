@@ -47,6 +47,17 @@ UNIQUIFIED = re.compile(r"__\d+$")
 """The suffix XLA gives a kernel name's later launches in a program (`recurrence_cumulated__1`)."""
 
 
+NATIVE_ENTRY = re.compile(r"_(?:bf16|f16|f32|f64)?_?[0-9a-f]{12}$")
+"""A compiled Rime entry's trailing operand dtype and digest, after its kernel's name and role."""
+
+
+def native_kernels(binaries: list[assembled.Binary]) -> set[str]:
+    """The Rime kernels a compiled program's native launches run (`assembled.binaries`), each entry's kernel
+    and role (`rime_rows_rmsnorm_bwd`) without its dtype and digest: which launches survived compilation,
+    beyond the composites the program lowered."""
+    return {NATIVE_ENTRY.sub("", binary.kernel) for binary in binaries if binary.kind == "rime"}
+
+
 def triton_kernel(operation: Callable, operand, name: str, *, interpret: bool = False):
     """One shape-preserving Triton launch for reading a program's kernels and binaries."""
     from jax.experimental import pallas as pl
