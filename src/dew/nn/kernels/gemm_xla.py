@@ -232,9 +232,14 @@ def gradient_cell_splits(
     names = ('rows', 'columns')
     if cell_only and any(len(product[name]) > 1 for name in names):
         return None
+    product_entries = tuple(
+        placed_once((next(iter(product[name]), None),), dim_reserved.get(name, ()))[0]
+        if dim_reserved is not None else next(iter(product[name]), None)
+        for name in names
+    )
     splits: dict[str, MeshAxes] = dict(zip(
         names,
-        placed_once(tuple(next(iter(product[name]), None) for name in names), reserved),
+        placed_once(product_entries, reserved),
         strict=True,
     ))
     used = set(reserved) | {axis for entry in splits.values() for axis in mesh_axes(entry)}
@@ -261,68 +266,63 @@ def gradient_cell_splits(
     return kept, splits, splitting
 
 
-def _transposed_placement(orig_lhs, orig_rhs, group_sizes, prologue_arrays: tuple, prologue_axes: tuple,
-                          epilogue_arrays: tuple, epilogue_axes: tuple):
-    """Derive one Explicit `(rows, columns)` split and mesh from the original `gemm_t` operands (matching
-    `gemm_route._kept_splits`) before gather/prologue transforms them."""
-    from dew.mesh import explicit_placement, mesh_axes, spec_partitions
+def _place_transposed(orig_lhs, orig_rhs, left, right, group_sizes, prologue_arrays: tuple,
+                      prologue_axes: tuple, epilogue_arrays: tuple, epilogue_axes: tuple):
+    """Derive one Explicit `(rows, columns)` cell placement from the original `gemm_t` operands (matching
+    `gemm_route._kept_splits`) constrained against the formed `(left, right)` contraction operands, then
+    align `(left, right)`'s free dimension so no duplicate-axis `PartitionSpec` is ever formed."""
+    from dew.mesh import explicit_placement, mesh_axes, spec_partitions, with_partitions
 
     operands = (orig_lhs, orig_rhs, group_sizes, *prologue_arrays, *epilogue_arrays)
-    placements = [None if op is None else explicit_placement(jax.typeof(op)) for op in operands]
-    mesh = next((p.mesh for p in placements if p is not None), None)
+    mesh = next((p.mesh for op in (left, right, *operands)
+                 if op is not None and (p := explicit_placement(jax.typeof(op))) is not None), None)
     if mesh is None:
         context = jax.sharding.get_abstract_mesh()
         if context.empty or not context.explicit_axes:
-            return None, None, None
-        return None, context, jax.sharding.NamedSharding(context, jax.sharding.PartitionSpec())
+            return left, right, None
+        return left, right, jax.sharding.NamedSharding(context, jax.sharding.PartitionSpec())
 
-    def _dim0_and_forbidden(placed, op):
-        if placed is None:
-            return frozenset(), frozenset()
-        explicit = set(placed.mesh.explicit_axes)
-        dim0 = frozenset(a for a in mesh_axes(spec_partitions(placed.spec, op.ndim)[0]) if a in explicit)
-        return dim0, dim0 | frozenset(placed.spec.unreduced) | frozenset(placed.spec.reduced)
+    explicit = set(mesh.explicit_axes)
 
-    l_dim0, l_forbid = _dim0_and_forbidden(placements[0], orig_lhs)
-    r_dim0, r_forbid = _dim0_and_forbidden(placements[1], orig_rhs)
+    def _formed_occupied(operand):
+        current = explicit_placement(jax.typeof(operand))
+        if current is None:
+            return None, frozenset(), frozenset()
+        dim0 = frozenset(
+            a for a in mesh_axes(spec_partitions(current.spec, operand.ndim)[0]) if a in explicit
+        )
+        return current, dim0, dim0 | frozenset(current.spec.unreduced) | frozenset(current.spec.reduced)
+
+    l_cur, l_dim0, l_occ = _formed_occupied(left)
+    r_cur, r_dim0, r_occ = _formed_occupied(right)
     found = gradient_cell_splits(
         operands, prologue_axes, 3 + len(prologue_arrays), epilogue_axes,
         reserved=l_dim0 & r_dim0,
-        dim_reserved={'rows': l_forbid, 'columns': r_forbid},
+        dim_reserved={'rows': l_occ, 'columns': r_occ},
         mesh=mesh,
     )
     assert found is not None
     _, splits, _ = found
-    return splits, mesh, jax.sharding.NamedSharding(
-        mesh, jax.sharding.PartitionSpec(None, splits['rows'], splits['columns']))
 
-
-def _apply_transposed_placement(left, right, splits, mesh, placed):
-    """Apply the pre-derived `(rows, columns)` cell split to the formed `(left, right)` contraction
-    operands and refine `placed` when a post-prologue width is not divisible by a side-claimed split."""
-    from dew.mesh import explicit_placement, mesh_axes, spec_partitions, with_partitions
-
-    if splits is None or mesh is None:
-        return left, right, placed
-
-    def _align_free(operand, split):
-        if split is None:
-            return operand, None
-        shards = math.prod(mesh.shape[axis] for axis in mesh_axes(split))
-        if operand.shape[1] % shards != 0:
-            return operand, None
-        current = explicit_placement(jax.typeof(operand))
+    def _align_free(operand, current, split):
+        if split is not None:
+            shards = math.prod(mesh.shape[axis] for axis in mesh_axes(split))
+            if operand.shape[1] % shards != 0:
+                split = None
         entries = (list(spec_partitions(current.spec, operand.ndim))
                    if current is not None else [None] * operand.ndim)
-        if mesh_axes(entries[1]) == mesh_axes(split):
+        cur_exp = tuple(a for a in mesh_axes(entries[1]) if a in explicit)
+        if cur_exp == mesh_axes(split):
             return operand, split
-        entries[1] = split
+        kept_non_exp = tuple(a for a in mesh_axes(entries[1]) if a not in explicit)
+        merged = (*kept_non_exp, *mesh_axes(split))
+        entries[1] = None if not merged else merged[0] if len(merged) == 1 else merged
         spec = (with_partitions(current.spec, tuple(entries))
                 if current is not None else jax.sharding.PartitionSpec(*entries))
         return jax.sharding.reshard(operand, jax.sharding.NamedSharding(mesh, spec)), split
 
-    left, row_split = _align_free(left, splits['rows'])
-    right, col_split = _align_free(right, splits['columns'])
+    left, row_split = _align_free(left, l_cur, splits['rows'])
+    right, col_split = _align_free(right, r_cur, splits['columns'])
     return left, right, jax.sharding.NamedSharding(
         mesh, jax.sharding.PartitionSpec(None, row_split, col_split))
 
@@ -334,11 +334,7 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     call's dense product a direct bf16 dot where its target takes one (`direct_bf16`, `direct_dtype`)."""
     from dew.mesh import spec_partitions
 
-    # Derive the cell placement ONCE from the original operands (identical to `gemm_route._kept_splits`)
-    # before gather/prologue can change `lhs`'s intermediate sharding (e.g. a replicated-output prologue).
-    splits, mesh, placed = _transposed_placement(
-        lhs, rhs, None if call.dense else group_sizes,
-        prologue_arrays, call.prologue_axes, epilogue_arrays, call.epilogue_axes)
+    orig_lhs, orig_rhs = lhs, rhs
     lhs, rhs = gathered((lhs, rhs), (None, None) if tables is None else tables)
     sizes = None if group_sizes is None else group_sizes.astype(jnp.int32)
     if call.prologue is not None:
@@ -359,13 +355,16 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
     # stage's) an unbatched operand, which ragged_dot's batching rule refuses. Summed in `wide` in their
     # own dtype: operands widened first made an sm120's 4096-token gate_up weight gradient an fp32
     # product, slower than the bf16 one exact in fp32. A sum over rows an Explicit axis splits lands whole
-    # (`_transposed_placement`), the depth and width placed identically to `cells_mapped` (from product
-    # operands first, then side-claimed splits on free axes). A dense call's is XLA's own dot, as the
-    # forward's (`xla_products.xla_dot`: one group's ragged dot ran an A100's gate_up weight gradient far
-    # behind the template's), each summed as `precision.accumulated` sums a contraction (XLA's own on a CPU,
-    # row 5448).
-    left, right, placed = _apply_transposed_placement(
-        lhs.astype(compute), rhs.astype(compute), splits, mesh, placed)
+    # (`_place_transposed`), the depth and width placed identically to `cells_mapped` (from original product
+    # operands first, then side-claimed splits on free axes, constrained against formed operands). A dense
+    # call's is XLA's own dot, as the forward's (`xla_products.xla_dot`: one group's ragged dot ran an A100's
+    # gate_up weight gradient far behind the template's), each summed as `precision.accumulated` sums a
+    # contraction (XLA's own on a CPU, row 5448).
+    left, right, placed = _place_transposed(
+        orig_lhs, orig_rhs, lhs.astype(compute), rhs.astype(compute),
+        None if call.dense else group_sizes,
+        prologue_arrays, call.prologue_axes, epilogue_arrays, call.epilogue_axes,
+    )
     if call.dense:
         target = (direct_dtype(left, 0, right, 0, call.out_dtype, precision, wide)
                   if direct_bf16 and call.epilogue is None else wide)
