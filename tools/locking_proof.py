@@ -60,12 +60,14 @@ def child(role: str, directory: Path) -> None:
             (directory / "releasing").write_text(repr(time.monotonic()))
         (directory / "released").touch()
     elif role == "publication":
-        from dew._files import _publication_lock, _publishing
+        from dew._files import _publication_lock
 
         lock = _publication_lock(directory / "release")
-        with _publishing(lock):
-            (directory / "held").touch()
-            waited(directory / "release-lock")
+        # Held as a publication's commit holds it (`_Swap.committed`).
+        locked(lock)
+        (directory / "held").touch()
+        waited(directory / "release-lock")
+        unlocked(lock)
         os.close(lock)
         (directory / "released").touch()
     elif role.startswith("publisher"):
@@ -73,9 +75,11 @@ def child(role: str, directory: Path) -> None:
 
         index = int(role.removeprefix("publisher"))
         waited(directory / "go")
-        with swapped(directory / "release", lambda written, held, release: set()) as staging:
+        def parts(staging: Path) -> None:
             for part in range(PARTS):
                 (staging / f"part{part}").write_text(f"{index}:{part}\n" * 512)
+
+        swapped(directory / "release", lambda written, held, release: set(), parts)
     elif role.startswith("writer"):
         index = int(role.removeprefix("writer"))
         with Unlocking(directory / "data.lock", "a+") as guard, \

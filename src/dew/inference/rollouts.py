@@ -797,9 +797,9 @@ class SafetensorsReload:
         # The pool's other processes read every tensor as the publisher does and write their small files to a
         # directory discarded, so none touches the live one the engine reads, every step of it agreed
         # (`pooled_destination`, as a saved run's export is).
-        with (reading_home("weight export", writes=publishes),
-              pooled_destination(self.directory, publishes=publishes) as destination):
-            agreed("weight export", lambda: published.save(destination))
+        with reading_home("weight export", writes=publishes):
+            pooled_destination(self.directory, lambda destination: agreed(
+                "weight export", lambda: published.save(destination)), publishes=publishes)
 
     def __call__(self, variables: Variables, version: int) -> None:
         self.write(variables)

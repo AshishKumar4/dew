@@ -1193,10 +1193,12 @@ def test_an_interrupt_at_each_point_of_a_schemas_first_read_leaves_it_free_to_re
 
 def test_an_interrupt_at_each_point_of_a_lowerings_export_leaves_the_earlier_or_the_later_whole(tmp_path):
     """An interrupt landing at each point of a lowering's export (`Lowered.write`, its publication through
-    `dew._files.swapped`) where an earlier one was leaves the directory the earlier export whole or the later
-    one whole, never a mix (row 20842: each file was rewritten in place, so an export cut short left the
-    earlier one's programs beside some of the later one's)."""
-    from dew import _files
+    `dew._files.swapped`, its probes and teardown among it) where an earlier one was leaves the directory the
+    earlier export whole or the later one whole, never a mix, and nothing of the export beside it: no
+    staging, no earlier tree, no descriptor open (row 20842: each file was rewritten in place, so an export
+    cut short left the earlier one's programs beside some of the later one's; row 20874: one landing as the
+    staging was made or torn down left it, or its lock's descriptor)."""
+    from dew import _files, _records
     from dew.training._lowering import Lowered
 
     def held(directory: pathlib.Path) -> dict[str, bytes]:
@@ -1207,14 +1209,22 @@ def test_an_interrupt_at_each_point_of_a_lowerings_export_leaves_the_earlier_or_
                                ("step", jax.jit(lambda v: v * 2).lower(x))])
     later = Lowered("sm90", [("step", jax.jit(lambda v: v - 1).lower(x)),
                              ("step", jax.jit(lambda v: v * 3).lower(x))])
+    def descriptors() -> set[str]:
+        return set(os.listdir("/proc/self/fd"))
+
     later.write(tmp_path / "later")
     whole = held(tmp_path / "later")
     landing = 0
     while True:
         directory = tmp_path / f"programs-{landing}"
         earlier.write(directory)
-        before = held(directory)
-        exporting = (Lowered.write, Lowered._published, inspect.unwrap(_files.swapped))
+        before, opened = held(directory), descriptors()
+        # The calls `swapped` defines among them (its write's scope), and the scope's own frame.
+        nested = [types.SimpleNamespace(__code__=code) for code in _files.swapped.__code__.co_consts
+                  if isinstance(code, types.CodeType)]
+        exporting = (Lowered.write, Lowered._published, _files.swapped, *nested, _records.scoped.__wrapped__,
+                     _files._Swap.prepared, _files._Swap.committed, _files._Swap.given_back,
+                     _files._made_mode, _files._keeps_folder_group, _files._removed)
         with an_interrupt_at(landing, *exporting) as calls:
             try:
                 later.write(directory)
@@ -1224,6 +1234,51 @@ def test_an_interrupt_at_each_point_of_a_lowerings_export_leaves_the_earlier_or_
                 interrupted = False
         assert interrupted == (calls[0] > landing)
         assert held(directory) in (before, whole), f"an interrupt at {landing} left {sorted(held(directory))}"
+        left = [path.name for path in tmp_path.iterdir() if path.is_dir() and path.name.startswith(".dew-")]
+        assert not left and descriptors() <= opened, f"an interrupt at {landing} left {left}"
+        # No staging named the destination's past the export (`published_counterpart`).
+        assert _files._STAGED.get() is None, f"an interrupt at {landing} left {_files._STAGED.get()}"
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_a_staged_write_publishes_it_whole_or_not_and_leaves_nothing_beside(
+        tmp_path):
+    """An interrupt landing at each point of a staged write (`dew._files.staged`: a tokenizer's cache, a
+    DDUF's unpacking), its mode's probe and its staging's making and removal among them, leaves the directory
+    written whole or absent, and nothing of the write beside it (row 20874's review: one landing past the
+    staging's or the probe's making, before its cleanup began, left a `.dew-*` folder beside the cache).
+    """
+    from dew import _files
+
+    def write(directory: pathlib.Path) -> None:
+        def written(staging: pathlib.Path) -> None:
+            (staging / "vocab.json").write_text("{}")
+            (staging / "merges.txt").write_text("")
+
+        _files.staged(directory, written)
+
+    # The staging's own frames among them: its making and publication, the calls `staged` defines.
+    nested = [types.SimpleNamespace(__code__=code) for code in _files.staged.__code__.co_consts
+              if isinstance(code, types.CodeType)]
+    writing = (write, _files.staged, *nested, _files._made_mode, _files._removed, _files.published)
+    landing = 0
+    while True:
+        directory = tmp_path / f"cache-{landing}"
+        with an_interrupt_at(landing, *writing) as calls:
+            try:
+                write(directory)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        written = sorted(path.name for path in directory.iterdir()) if directory.exists() else None
+        assert written in (None, ["merges.txt", "vocab.json"]), f"an interrupt at {landing} left {written}"
+        left = [path.name for path in tmp_path.iterdir() if path.name.startswith(".")]
+        assert not left, f"an interrupt at {landing} left {left}"
         if not interrupted:
             break
         landing += 1

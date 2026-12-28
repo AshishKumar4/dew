@@ -80,7 +80,7 @@ def converted(directory: Path, shards: Sequence[str]) -> Path:
     )
     weight_map: dict[str, str] = {}
     owner: dict[str, str] = {}
-    with staged(target) as written:
+    def shards_written(written: Path) -> None:
         for shard, output in zip(shards, outputs, strict=True):
             tensors = _state_dict(directory / shard)
             own(owner, tensors, shard, directory)
@@ -88,6 +88,8 @@ def converted(directory: Path, shards: Sequence[str]) -> Path:
             weight_map.update(dict.fromkeys(tensors, output))
         if len(shards) > 1:
             write_index(written, weight_map)
+
+    staged(target, shards_written)
     return target
 
 

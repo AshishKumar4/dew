@@ -966,9 +966,11 @@ def _hold(run: str, source: Callable[[], epath.Path], hashed: Mapping[str, str])
         copy_checked(source(), target, hashed)
         (target / HELD_FILES).write_text(json.dumps(hashed, sort_keys=True))
         return
-    with staged(Path(target)) as building:
+    def held(building: Path) -> None:
         copy_checked(source(), epath.Path(building), hashed)
         (epath.Path(building) / HELD_FILES).write_text(json.dumps(hashed, sort_keys=True))
+
+    staged(Path(target), held)
 
 
 def earlier_shapes(record: Mapping[str, object]) -> Mapping[str, object]:
