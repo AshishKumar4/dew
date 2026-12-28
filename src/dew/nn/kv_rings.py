@@ -20,6 +20,8 @@ from flax import linen as nn
 
 from dew import _cache
 from dew._records import scoped
+from dew._rime import composites
+from dew.nn import means
 from dew.nn.kv_cache import (
     CURSOR,
     DOCUMENTS,
@@ -206,3 +208,36 @@ def later_cache_of(module: nn.Module, rows: int) -> CacheSpec:
     """`module`'s decode cache for `rows` rows in a loop's later pass (`HoldsLaterCache`), else its own
     (`kv_cache.cache_of`)."""
     return module.later_cache_spec(rows) if isinstance(module, HoldsLaterCache) else cache_of(module, rows)
+
+
+def carried_attention(query, keys, values, lengths, starts, sinks, carried: composites.Carried, *,
+                      softcap=None) -> jax.Array:
+    """One query a row `[rows, heads, head_dim]` over its first `lengths` keys of `keys` and `values` `[rows,
+    capacity, kv_heads, ...]` from its `starts` where given, beside the layer's `sinks` `[heads]` where it
+    has them, from a `carried` state (`composites.Carried`: the softmax's before the first key, `[rows,
+    heads, 1]` natural statistics, `[rows, 1, heads, Dv]` values): the meaning Rime's decode computes from
+    that state (`kv_cache.rime_paged`), the keys' finished state, the sinks' and the carried one merged as
+    a split's merge joins them (`means.merged_state`)."""
+    heads, width = query.shape[1:]
+    groups = heads // keys.shape[2]
+    logits = jnp.einsum("rhd,rkhd->rhk", query.astype(jnp.float32),
+                        jnp.repeat(keys, groups, axis=2).astype(jnp.float32)) * jnp.float32(width ** -0.5)
+    if softcap is not None:
+        logits = softcap * jnp.tanh(logits / softcap)
+    index = jnp.arange(keys.shape[1])[None]
+    seen = (index < lengths[:, None]) & (True if starts is None else index >= starts[:, None])
+    logits = jnp.where(seen[:, None], logits, -jnp.inf)
+    anchor = jnp.max(logits, axis=-1)
+    weights = jnp.exp(logits - jnp.where(jnp.isfinite(anchor), anchor, 0.0)[..., None])
+    total = jnp.sum(weights, axis=-1)
+    own = means.finished(
+        jnp.einsum("rhk,rkhd->rhd", weights, jnp.repeat(values, groups, axis=2).astype(jnp.float32)), total)
+    earlier = means.finished(carried.acc[:, 0].astype(jnp.float32), carried.total[..., 0])
+    states = [(own, total, anchor), (earlier, carried.total[..., 0], carried.m[..., 0])]
+    if sinks is not None:
+        # A sink one more key of no value (`attention_sinks`).
+        sunk = jnp.broadcast_to(sinks.astype(jnp.float32), anchor.shape)
+        states.append((jnp.zeros_like(own), jnp.ones_like(anchor), sunk))
+    outputs, totals, anchors = (jnp.stack(each, axis=2) for each in zip(*states, strict=True))
+    return means.merged_state(outputs, totals.astype(jnp.float32), anchors.astype(jnp.float32), means.Units(),
+                              axis=2)[0].astype(query.dtype)

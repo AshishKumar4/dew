@@ -14,7 +14,7 @@ from dew.layout import document_firsts, prefix_max
 from dew.nn.precision import widened
 
 from .scatter import gather_positions
-from .sharding import row_shards, rows_put
+from .sharding import placed_alike, row_shards, rows_put
 from .visibility import visible
 
 
@@ -305,3 +305,31 @@ def document_means(values: jax.Array, segment_ids, valid) -> jax.Array:
     count = jnp.take_along_axis(counts, last, axis=1).reshape(weight.shape)
     means = whole / jnp.maximum(count, 1)
     return rows_put(jnp.zeros_like(means), (jnp.arange(batch)[:, None], order), means)
+
+
+def cached_documents(positions, kept, held) -> CrossDocuments:
+    """A multi-token cached call's documents: its tokens' at their slots `positions` `[B, S]` (-1 padding, 0)
+    of the cache's `kept` `[B, T]` (`kv_cache.DOCUMENTS`, the call's written: a call naming none continues
+    its row's last), and its keys' where `held` `[B, T]`, 0 past them, the call's documents numbered from 2
+    and the row's earlier ones all 1: ascending over a row's slots with its padding last, as a packed
+    sequences' kernel reads them (`CrossDocuments`), whether or not the call names its documents (row 17325:
+    an unnamed call's keys of earlier documents read as padding before its own), a row's documents bounded
+    by the call's (`cached_segments`, which FlashAttention's packed sequences need)."""
+    kept, held = placed_alike((kept, jnp.asarray(held, bool)))
+    slots = jnp.asarray(positions, jnp.int32).reshape(kept.shape[0], -1)
+    own = jnp.where(slots >= 0, gather_positions(kept, jnp.maximum(slots, 0), like=slots), 0)
+    # The call's documents numbered from 2 and every earlier one of its row 1: no query reads an earlier
+    # document, so its keys stay one document of their own, before the call's (ascending, padding last),
+    # and the call's row holds its own documents and one more (`cached_segments`).
+    first = jnp.min(jnp.where(own > 0, own, jnp.iinfo(jnp.int32).max), axis=-1, keepdims=True)
+
+    def numbered(ids):
+        return jnp.where(ids >= first, ids - first + 2, jnp.minimum(ids, 1))
+
+    return CrossDocuments(numbered(own), jnp.where(held, numbered(kept), 0))
+
+
+def cached_segments(calls: int | None) -> int | None:
+    """The documents a cached call's row holds (`cached_documents`) of a call of at most `calls` a row (one
+    where it names none): its own and its row's earlier ones, one; None where its own are unbounded."""
+    return None if calls is None else calls + 1

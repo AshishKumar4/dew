@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
+from dew._rime import composites
 from dew.nn.attention import AttentionImpl, chosen_attention
 from dew.nn.attention_masks import KeyBits, visibility_mask
 from dew.nn.documents import CrossDocuments, document_begins
@@ -264,17 +265,17 @@ def windowed(seen: jax.Array, width: int) -> jax.Array:
 
 
 def sourced(masking: _Masking, shared: PassKV | OwnWindow | None, width: int | None,
-            mask_kernel: Callable[..., AttentionImpl]) -> _Masking:
+            mask_kernel: Callable[..., AttentionImpl], softcap: float | None = None) -> _Masking:
     """`masking` of a looped block's later pass (its first pass's keys `shared`, or over a cache its own keys
     of its window beside its first pass's store, `cached`; itself where None), its queries reading one
     softmax over both sources (`sources`, its own keys' window `width`); a call whose visibility a pairwise
     mask, groups or slots state reads that mask over both (`windowed`), on the kernel a materialized mask
-    takes (`mask_kernel`)."""
+    takes (`mask_kernel`); a cached step's logits capped at `softcap` (`cached`)."""
     if shared is None:
         return masking
     width, runs, documents, groups = width or 0, masking.runs, masking.documents, masking.groups
     if isinstance(shared, OwnWindow):
-        return cached(masking, shared, width, mask_kernel)
+        return cached(masking, shared, width, mask_kernel, softcap)
     if (masking.mask is not None or groups.block_groups is not None or groups.image_groups is not None
             or masking.query_places is not None or masking.query_slots is not None
             or isinstance(runs, KeyBits) or isinstance(documents, CrossDocuments)):
@@ -288,14 +289,17 @@ def sourced(masking: _Masking, shared: PassKV | OwnWindow | None, width: int | N
     return masking._replace(**laid._asdict(), causal=False, window=None, implementation=implementation)
 
 
-def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[..., AttentionImpl]
-           ) -> _Masking:
+def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[..., AttentionImpl],
+           softcap: float | None) -> _Masking:
     """`masking` of a later pass's cached call over its first pass's store (`opened`), its queries reading one
     softmax over that store's keys of their causal prefix as their first pass's queries see them and their
     own keys of their window (`own`): those a query sees at their places in the store, the last `width + 1`
     places up to its own (a cache's places count a row's real tokens). A key of its own is the first pass's
     at the same place, of the same token, so it lies where that one does to every query (its document,
-    groups), its window aside."""
+    groups), its window aside. A step's query keeps its first pass's store's cursor and reads its own keys
+    as the softmax's state before that store's first key (`carried`): its decode reads the store where it
+    lies, the two sources apart (`_attended`'s plain step); any other call reads both laid one after the
+    other."""
     rows, queries, keys = own.keys.shape[0], masking.query.shape[1], masking.key.shape[-3]
     asked = own.places[:, -queries:]
     # The first pass's keys of the query's causal prefix alone, whatever later keys its blocks show it.
@@ -307,9 +311,28 @@ def cached(masking: _Masking, own: OwnWindow, width: int, mask_kernel: Callable[
     mine = mine & ((own.places >= 0)[:, None, :] & (back >= 0) & (back <= width))[:, None]
     places = jnp.broadcast_to(masking.key_places, (rows, keys))
     key = jnp.concatenate([masking.key, own.keys], axis=-3)
-    return _masked(masking, key, jnp.concatenate([masking.value, own.values], axis=-3),
+    laid = _masked(masking, key, jnp.concatenate([masking.value, own.values], axis=-3),
                    jnp.concatenate([places, jnp.take_along_axis(places, at, axis=-1)], axis=-1),
                    jnp.concatenate([seen, mine], axis=-1), mask_kernel(masking.query, key, decode=True))
+    return laid if queries > 1 else laid._replace(carried=carried(masking.query, own, mine, softcap))
+
+
+def carried(query: jax.Array, own: OwnWindow, seen: jax.Array, softcap: float | None) -> composites.Carried:
+    """A step's own keys of its window (`own`, those `seen` `[B, H or 1, 1, M]`) as the softmax's state
+    before its first pass's store's first key (`composites.Carried`): their largest logit (scaled and
+    capped as a decode scores them), their weights' sum and their weighed values, `[B, H, 1]` and `[B, 1,
+    H, Dv]`, which Rime's decode starts from (`attention_rime.decode`'s `carried`)."""
+    heads, width = query.shape[2:]
+    groups = heads // own.keys.shape[2]
+    logits = jnp.einsum("bqhd,bmhd->bhqm", query.astype(jnp.float32),
+                        jnp.repeat(own.keys, groups, axis=2).astype(jnp.float32)) * jnp.float32(width ** -0.5)
+    if softcap is not None:
+        logits = softcap * jnp.tanh(logits / softcap)
+    logits = jnp.where(seen, logits, -jnp.inf)
+    peak = jnp.max(logits, axis=-1)
+    weights = jnp.exp(logits - jnp.where(jnp.isfinite(peak), peak, 0.0)[..., None])
+    values = jnp.repeat(own.values, groups, axis=2).astype(jnp.float32)
+    return composites.Carried(peak, jnp.sum(weights, axis=-1), jnp.einsum("bhqm,bmhd->bqhd", weights, values))
 
 
 def _seen(masking: _Masking) -> jax.Array:
@@ -331,4 +354,4 @@ def _masked(masking: _Masking, key: jax.Array, value: jax.Array, key_places: jax
     return masking._replace(
         key=key, value=value, key_places=key_places, causal=False, window=None, mask=mask, documents=None,
         max_segments=None, valid=None, runs=None, groups=type(masking.groups)(), query_places=None,
-        query_slots=None, cursor=None, starts=None, implementation=implementation)
+        query_slots=None, implementation=implementation)

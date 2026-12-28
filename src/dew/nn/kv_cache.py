@@ -1494,14 +1494,16 @@ class KVStore:
 
     def case(self, query: jax.Array | jax.ShapeDtypeStruct, *, softcap: float | None, arithmetic: bool,
              named: str, sinks: jax.Array | jax.ShapeDtypeStruct | None, windowed: bool = False,
-             band_width: int | None = None, sources: bool = False, kept: int | None = None) -> PagedCase:
+             band_width: int | None = None, sources: bool = False, kept: int | None = None,
+             carried: bool = False) -> PagedCase:
         """The `PagedCase` of a query `[rows, heads, head_dim]`, a decode step's one a row, or `[rows, T,
         heads, head_dim]`, a work list's (`attend_rows`), over this pool, its values as wide as the pool
         stores them (`_value_width`), under the layer's `softcap`, its reference-only `arithmetic`
         (`dew.nn.attention.reference_only`) and its `AttentionImpl`, `named`, from its attention `sinks`, a
         head's or each query's own by their shape; a `windowed` step reads each row from its window's first
         key, and an optional relative bias scores `band_width` keys. A query reading `kept` slots of its own
-        (`decode`'s `at`) reads the pool in pages of one."""
+        (`decode`'s `at`) reads the pool in pages of one; one `carried` starts from a state of keys read
+        elsewhere (`decode`'s `carried`)."""
         rows, *several, heads, width = query.shape
         row_shards, head_shards = query_shards((rows, heads, width))
         return PagedCase(heads=heads, kv_heads=self.kv_heads, head_dim=self.head_dim,
@@ -1514,7 +1516,7 @@ class KVStore:
                          queries=math.prod(several), keys=self.keys_read if kept is None else kept,
                          windowed=windowed, sinks=sinks is not None,
                          query_sinks=sinks is not None and sinks.ndim > 1,
-                         band_width=band_width, sources=sources)
+                         band_width=band_width, sources=sources, carried=carried)
 
     def paged_kernel(
         self, query: jax.Array, *, softcap: float | None, arithmetic: bool, named: str,
@@ -1528,12 +1530,12 @@ class KVStore:
 
     def paged_route(
         self, query: jax.Array, *, softcap: float | None, arithmetic: bool, named: str,
-        sinks: jax.Array | None, windowed: bool = False, kept: int | None = None,
+        sinks: jax.Array | None, windowed: bool = False, kept: int | None = None, carried: bool = False,
     ) -> Route:
         """`paged_kernel`'s route, reported nowhere (`selection.decided`): a step's decision read ahead of
         it, which the step then runs and reports (`generation.published`)."""
         return decided(PAGED, self.case(query, softcap=softcap, arithmetic=arithmetic, named=named,
-                                        windowed=windowed, sinks=sinks, kept=kept))
+                                        windowed=windowed, sinks=sinks, kept=kept, carried=carried))
 
     @staticmethod
     def paged_of(route: Route) -> PagedKernel | None:
@@ -1562,10 +1564,13 @@ class KVStore:
 
     def decode(self, query: jax.Array, lengths: jax.Array, kernel: PagedKernel,
                softcap: float | None, starts: jax.Array | None = None,
-               sinks: jax.Array | None = None, at: jax.Array | None = None) -> jax.Array:
+               sinks: jax.Array | None = None, at: jax.Array | None = None,
+               carried: composites.Carried | None = None) -> jax.Array:
         """Attend one query per row `[rows, heads, head_dim]` to the first `lengths` slots of that row,
         from `starts` `[rows]` where given (a window's first slot, which the GPU's kernel reads), with
-        `sinks` `[heads]` where the layer has them (the GPU's kernel applies them).
+        `sinks` `[heads]` where the layer has them (the GPU's kernel applies them), from a `carried` state
+        where given (`composites.Carried`, `[rows, heads, 1]` statistics and `[rows, 1, heads, Dv]` values:
+        keys read elsewhere, Rime's decode starting from them, `rime_paged`).
 
         Given `at` `[rows, S, K]`, each row has S queries (`query` and `lengths` `[rows * S, ...]`), each of
         its own keys: the first `lengths` of its slots `at`, in their order (a sparse layer's kept keys,
@@ -1581,15 +1586,16 @@ class KVStore:
         page, as the tables then index the whole pool.
         """
         def local(query, key, value, lengths, table, *extras):
-            # The optional operands as `decode` gave them: the window's starts, the sinks, then a quantized
-            # pool's scales.
+            # The optional operands as `decode` gave them: the window's starts, the sinks, a carried state,
+            # then a quantized pool's scales.
             starts = extras[0] if given else None
             sinks = extras[len(given)] if sunk else None
+            state = composites.Carried(*extras[len(given) + len(sunk):][:3]) if carried is not None else None
             if kernel == 'rime':
                 pair = ScalePair(*extras[-2:]) if dequantizes else None
                 if paged:
-                    return rime_paged(softcap)(query, key, value, table, lengths, starts, sinks, pair)
-                return _rime_forward(query, key, value, None, lengths, starts, sinks, pair,
+                    return rime_paged(softcap)(query, key, value, table, lengths, starts, sinks, pair, state)
+                return _rime_forward(query, key, value, None, lengths, starts, sinks, pair, state,
                                      softcap=softcap)[0]
             from jax.experimental.pallas.ops.tpu.paged_attention import paged_attention
 
@@ -1620,10 +1626,14 @@ class KVStore:
                              for leaves in (pools, scales))
         # An inactive row reads one slot, so its unused output stays finite: worked out here, which a scan of
         # layers does once (`programs.hoisted`), not in the call that reads a layer's own keys.
+        # A carried state's statistics lie as the queries do, its values each query's own heads.
+        state = () if carried is None else (carried.m, carried.total, carried.acc)
+        rows, heads = specs.queries[:2]
         placed = (*(specs.rows,) * (2 + len(given)), *(specs.heads,) * len(sunk),
+                  *(specs.queries,) * (len(state) and 2), *(P(rows, None, heads, None),) * (len(state) and 1),
                   *(specs.scales,) * len(scales))
         return manual_map(local, (specs.queries, specs.pools, specs.pools, *placed), specs.queries)(
-            query, *pools, jnp.maximum(lengths, 1), table, *given, *sunk, *scales)
+            query, *pools, jnp.maximum(lengths, 1), table, *given, *sunk, *state, *scales)
 
 
 class ShardRead(NamedTuple):
@@ -1683,6 +1693,7 @@ class PagedCase:
     query_sinks: bool
     band_width: int | None = None
     sources: bool = False
+    carried: bool = False
     owned: bool = dataclasses.field(init=False, default_factory=_rule_owned)
 
 
@@ -1701,6 +1712,9 @@ FAST_FORM = Requirement[object]('form', lambda case: not generation.numerics().a
 TPU_LAYOUT: tuple[Requirement[PagedCase], ...] = (
     FAST_FORM,
     _OWNED,
+    Requirement('carried', lambda case: not case.carried,
+                "jax's TPU paged kernel starts from no carried state; the gathered rows take it",
+                row=INHERENT),
     Requirement('pages', lambda case: case.page_size is not None, "the cache keeps no pages", row=INHERENT),
     Requirement('quantized', lambda case: not case.quantized,
                 "the TPU kernel reads bf16 pages; quantized pools read through the gathered rows",
@@ -1748,7 +1762,7 @@ def _rime_declined(case: PagedCase, sm: str, *, listed: bool = False) -> str | N
         softcap=case.softcap is not None, sinks=case.sinks,
         spans=listed or case.windowed, sources=case.sources, quantized=case.quantized,
         query_sinks=case.query_sinks, precision=products_precision(case.dtype, None),
-        band_width=case.band_width)
+        band_width=case.band_width, carried=case.carried)
 
 
 
@@ -1772,13 +1786,15 @@ RIME_ROWS = rows_dispatch.rime_kernel(RIME_READS, functools.partial(_rime_declin
 """Rime's decode over a cache's rows as a serving step's work list (`KVStore.attend_rows`)."""
 
 RIME_PAGED = rows_dispatch.rime_kernel(
-    (Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
-                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
+    (Requirement('pages',
+                 lambda case: case.page_size is not None or case.quantized is not None or case.carried,
+                 "the cache keeps no pages, no codes and no carried state: the layer's attention reads it",
+                 row=INHERENT),
      *RIME_READS),
     _rime_declined, "paged decode")
-"""Rime's decode over the pages (`rime_paged`, a dense quantized cache's codes alike, `_rime_forward`): a
-GPU's paged step, its fast or accurate form the run's, its derivatives at every order the gathered
-attention's."""
+"""Rime's decode over the pages (`rime_paged`, a dense quantized cache's codes alike, `_rime_forward`), and a
+dense cache's rows from a carried state (keys read elsewhere, a loop's later pass's own window's): a GPU's
+paged step, its fast or accurate form the run's, its derivatives at every order the gathered attention's."""
 
 TPU_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
     Requirement('capability', lambda case: generation.backend() == 'tpu',
@@ -1833,18 +1849,23 @@ kernel (`TPU_PAGED_SUPPORTS`), else the gathered rows through the layer's attent
 
 
 def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=None,
-                        scales: ScalePair | None = None, *, softcap=None):
+                        scales: ScalePair | None = None, carried: composites.Carried | None = None, *,
+                        softcap=None):
     """The paged kernel's arithmetic over the gathered rows, through the attention dispatch: one query a
     row over the first `lengths` keys of its pages, from its `starts` where a window gives them, its
     scaled logits bounded by `softcap` where given, with the layer's `sinks` `[heads]` where it has them.
-    Dequantizes block-scaled pools when `scales` is supplied. Its backward is the paged kernel's
-    (`_paged_backward`)."""
+    Dequantizes block-scaled pools when `scales` is supplied, and starts from a `carried` state where given
+    (`carried_attention`). Its backward is the paged kernel's (`_paged_backward`)."""
     from dew.nn.attention import scaled_dot_product_attention
 
     keys, values = gather_pages(key, table, 1), gather_pages(value, table, 1)
     if scales is not None:
         keys = dequantize(keys, gather_pages(scales.keys, table, 1), query.dtype)
         values = dequantize(values, gather_pages(scales.values, table, 1), query.dtype)
+    if carried is not None:
+        from dew.nn.kv_rings import carried_attention
+
+        return carried_attention(query, keys, values, lengths, starts, sinks, carried, softcap=softcap)
     return scaled_dot_product_attention(query[:, None], keys, values, softcap=softcap, sinks=sinks,
                                         key_value_seq_lengths=lengths, key_value_seq_starts=starts)[:, 0]
 
@@ -1881,27 +1902,29 @@ def _paged(forward: Callable, softcap: float | None) -> Callable:
 
 
 def _rime_forward(query, key, value, table, lengths, starts=None, sinks=None,
-                  scales: ScalePair | None = None, *, softcap=None):
+                  scales: ScalePair | None = None, carried: composites.Carried | None = None, *,
+                  softcap=None):
     """Rime's decode over the pages (`attention_rime.decode`), or a dense cache's rows where `table` is None:
     one query a row over its keys from `starts` (a window's first, where given) to `lengths`, under the
     `softcap` and the `sinks` `[heads]` the layer has, a quantized pool's codes dequantized in the walk by
     `scales` (a paged pool's `[KV, P, page]` or block-32 `[KV, P, page, D / 32]`, a dense cache's
-    `[rows, KV, capacity]`)."""
+    `[rows, KV, capacity]`), from a `carried` state where given (`KVStore.decode`)."""
     from dew.nn import attention_rime
 
     cache = composites.DecodeCache(key, value, table=table,
                                    scales=None if scales is None else (scales.keys, scales.values))
     spans = key_spans(1, cache.length, query.shape[0], lengths=lengths, starts=starts)
-    return attention_rime.decode(query[:, None], cache, spans, sinks=sinks, softcap=softcap)[:, 0], ()
+    return attention_rime.decode(query[:, None], cache, spans, sinks=sinks, softcap=softcap,
+                                 carried=carried)[:, 0], ()
 
 
 @functools.cache
 def rime_paged(softcap: float | None):
     """Rime's decode over the pages (`_rime_forward`) under the layer's `softcap`, over `(query, key, value,
-    table, lengths, starts, sinks, scales)`, the last three None where the step has none; its derivatives at
-    every order the gathered attention's (`bind`'s stated reverse: reverse mode runs the backward of
-    whichever kernel the dispatch takes for it, forward mode the forward-mode path's tangent), the sinks'
-    among them."""
+    table, lengths, starts, sinks, scales, carried)`, the last four None where the step has none; its
+    derivatives at every order the gathered attention's (`bind`'s stated reverse: reverse mode runs the
+    backward of whichever kernel the dispatch takes for it, forward mode the forward-mode path's tangent),
+    the sinks' and a carried state's among them."""
     return _paged(_rime_forward, softcap)
 
 
