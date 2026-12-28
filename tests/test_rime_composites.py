@@ -1205,6 +1205,10 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites():
         for spec in (MeshSpec(), MeshSpec(stage=2)):
             with generation.chosen(layer_scan=scan_mode):
                 step_lowered = lowered_step(model, "sm103", 2, spec, 16)
+            # Each program launches the norm forward and its adjoint, and the products' kernel gradient,
+            # each by its own launch (`kernel_calls`' names), whatever its binaries' symbols.
+            launched = {call.name for call in kernel_calls(step_lowered) if call.kind == "rime"}
+            assert {"row_norm_fwd", "row_norm_bwd", "grouped_tgmm"} <= launched, (scan_mode, spec, launched)
             step_compiled = step_lowered.compile()
             rime_bins = [b for b in assembled.binaries(step_compiled) if b.kind == "rime"]
             assert rime_bins and all(b.frame == 0 for b in rime_bins), (scan_mode, spec, rime_bins)
@@ -1291,7 +1295,7 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
     from kernel_compile import compiling_for
 
     from dew.nn import moe
-    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels import assembled, gemm, generation
 
     request.getfixturevalue("with_deterministic_ops" if deterministic else "without_deterministic_ops")
 
@@ -1306,6 +1310,9 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(
         lowered = jax.jit(step).lower(*specs)
         compiled = lowered.compile()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
+    # The product the selector picked reaches a Rime launch, GEMM or GEMV, and its compiled binaries.
+    assert any(call.kind == "rime" for call in kernel_calls(lowered)), kernel_calls(lowered)
+    assert any(binary.kind == "rime" for binary in assembled.binaries(compiled)), assembled.binaries(compiled)
     # A matrix-sized array the step writes is the matrix copied: padded, transposed or merged.
     (module,) = hlo.compiled_modules(compiled)
     written = [each.name for each in hlo.instructions(module)

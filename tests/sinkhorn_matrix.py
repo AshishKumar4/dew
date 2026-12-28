@@ -9,6 +9,8 @@ What the route serves is read from the selector itself: the normalization traced
 generation with the kernel named, the route its choice reports the kernel.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -27,21 +29,33 @@ CHOICES = frozenset({"sinkhorn"})
 `sinkhorn` `rime` and every choice outside `CHOICES` at XLA."""
 KERNELS = {"sinkhorn": frozenset({"rime"})}
 """The kernels under test of each choice the cells run: Rime's Sinkhorn launch."""
+WIDE = ("sm90", 9, 20)
+"""A hyper-connection's mixing past eight streams on an H100, nine at twenty alternations
+(`HyperConnections(hc_mult=9, hc_sinkhorn_iters=20)`, rows 19446 and 19725), which its selector's own pick
+takes to Rime's launch (`a_wide_mixings_own_pick_is_on_par`)."""
 
 
-def portable(logits):
+def portable(logits, iters: int = ITERS):
     """The normalization as XLA computes it: the softmax plus `EPS`, then Sinkhorn's sums."""
-    return sinkhorn(jax.nn.softmax(logits) + EPS, iters=ITERS, eps=EPS)
+    return sinkhorn(jax.nn.softmax(logits) + EPS, iters=iters, eps=EPS)
 
 
-def _entry(kernel: str):
+@functools.cache
+def _portable_at(iters: int):
+    """`portable` at `iters` alternations, one function a count, the launch's meaning."""
+    return portable if iters == ITERS else functools.partial(portable, iters=iters)
+
+
+def _entry(kernel: str | None, iters: int = ITERS):
     """The normalization as its caller takes it, its selector asked (`norm_swiglu.sinkhorn_kernel`), `kernel`
-    named."""
+    named, or the selector's own pick where None."""
+    meaning = _portable_at(iters)
+
     def call(logits):
-        with generation.chosen(sinkhorn=kernel):
-            if norm_swiglu.sinkhorn_kernel("auto", logits, ITERS, EPS) == "rime":
-                return norm_swiglu.softmax_sinkhorn(logits, ITERS, EPS, portable)
-            return portable(logits)
+        with generation.chosen(**({} if kernel is None else {"sinkhorn": kernel})):
+            if norm_swiglu.sinkhorn_kernel("auto", logits, iters, EPS) == "rime":
+                return norm_swiglu.softmax_sinkhorn(logits, iters, EPS, meaning)
+            return meaning(logits)
     return call
 
 
@@ -94,4 +108,25 @@ def a_sinkhorn_normalized_softmax_is_on_par(case: tuple[str, ...]) -> None:
     with generation.routes() as routes:
         assert_as_exact(jax.jit(with_gradients(_entry("rime"))), jax.jit(with_gradients(_entry("xla"))),
                         draw, "-".join(case), seeds=32, truth_fn=truth)
+    ran_alone(routes, ("sinkhorn", "rime"), CHOICES)
+
+
+def a_wide_mixings_own_pick_is_on_par() -> None:
+    """A mixing of `WIDE`'s streams and alternations on its H100, no kernel named: the selector's own pick is
+    Rime's launch, and its forward and backward are on par with XLA's loop (check 1) from float64 truth."""
+    generation_name, size, iters = WIDE
+    shape = (*LEAD, size, size)
+
+    def draw(seed):
+        rng = np.random.default_rng(19446 + seed)
+        return (2.0 * rng.normal(size=shape)).astype(np.float32), rng.normal(size=shape).astype(np.float32)
+
+    def truth(logits, cotangent):
+        with jax.default_device(jax.devices("cpu")[0]):
+            return with_gradients(_portable_at(iters))(logits, cotangent)
+
+    with generation.routes() as routes:
+        assert_as_exact(jax.jit(with_gradients(_entry(None, iters))),
+                        jax.jit(with_gradients(_entry("xla", iters))), draw,
+                        f"{generation_name}: {size} streams, {iters} alternations", seeds=32, truth_fn=truth)
     ran_alone(routes, ("sinkhorn", "rime"), CHOICES)
