@@ -440,8 +440,9 @@ def test_a_count_whose_start_is_interrupted_once_its_thread_runs_counts_nothing_
 def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: threading.Event | None = None
                      ) -> Iterator[list[int]]:
     """A SIGINT raised at the `landing`-th event of `functions`' own frames, Python's own handler taking it,
-    where Python runs a signal's handler: as a call one makes begins, as a builtin one calls returns, and as
-    each of its lines begins, a loop's back edge among them. The events are counted in the list it gives, so
+    where Python runs a signal's handler: as a call one makes begins, as a builtin one calls begins (where
+    one pending runs, `signal.signal` among them) and returns, and as each of its lines begins, a loop's back
+    edge among them. The events are counted in the list it gives, so
     a block that saw no more than `landing` ran whole; `left` is set as a frame of the first of `functions`
     returns or raises."""
     codes = {function.__code__ for function in functions}
@@ -456,7 +457,7 @@ def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: thre
         if left is not None and event == "return" and frame.f_code is functions[0].__code__:
             left.set()
         caller = frame.f_back if event == "call" else frame
-        if event in ("call", "c_return") and caller is not None and caller.f_code in codes:
+        if event in ("call", "c_call", "c_return") and caller is not None and caller.f_code in codes:
             counted()
 
     def lined(frame: types.FrameType, event: str, _: object):
@@ -754,6 +755,35 @@ def test_an_interrupt_at_each_point_of_a_saves_compile_ahead_leaves_a_later_save
         _state_trees.ahead_done()
         published = _state_trees._AHEAD.get((jax.config.jax_compilation_cache_dir, key))
         assert published is not None, f"an interrupt at the save's {landing} left a later one none to compile"
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
+def test_an_interrupt_at_each_point_of_an_interrupt_hold_leaves_the_programs_handler_in_place():
+    """An interrupt landing at each point the outermost interrupt hold begins or ends (`interrupts_held`:
+    as it sets SIGINT's handler aside and as it hands it back, where CPython runs one pending by the handler
+    it replaces) is raised there or past the hold, and leaves the program's own handler in place (the review
+    of row 20823's head: one landing as the hold let go its last record ran Dew's handler with no hold to keep
+    it, which raised before the program's handler was back, so Dew's stayed, and asyncio's runner, finding
+    SIGINT's handler not Python's own, set up no cancellation of its task)."""
+    from dew._coordination import interrupts_held
+
+    landing = 0
+    while True:
+        with _an_interrupt_at(landing, inspect.unwrap(interrupts_held)) as calls:
+            program = signal.getsignal(signal.SIGINT)
+            try:
+                with interrupts_held():
+                    pass
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+            placed = signal.getsignal(signal.SIGINT)
+        assert placed is program, f"an interrupt at the hold's {landing} left {placed} in its handler's place"
+        assert interrupted == (calls[0] > landing)
         if not interrupted:
             break
         landing += 1

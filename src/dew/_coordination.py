@@ -919,11 +919,15 @@ def interrupts_held() -> Iterator[None]:
             signal.signal(signal.SIGINT, _caught)
         yield
     finally:
-        if hold in _HOLDS:
-            _HOLDS.remove(hold)
-        if not _HOLDS:
-            # An interrupt pending as the program's handler goes back is handed to it there (`_caught`).
-            signal.signal(signal.SIGINT, _SET_ASIDE[0])
+        try:
+            if _HOLDS == [hold]:
+                # The program's handler put back while this hold still keeps what arrives: CPython runs one
+                # pending as a handler changes by the handler it replaces (`_caught`), which keeps it here.
+                signal.signal(signal.SIGINT, _SET_ASIDE[0])
+        finally:
+            if hold in _HOLDS:
+                _HOLDS.remove(hold)
+        # Handed on past the hold: to the enclosing one, or to the program's handler, back in its place.
         if hold.arrived:
             _caught(signal.SIGINT, hold.arrived[0])
 
