@@ -15,7 +15,7 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
 from dew.nn.precision import float32_einsum, products_quantized
 
-from .attention_masks import KeySpans, dense
+from .attention_masks import KeySpans, by_key_head, dense
 from .attention_rime import rime_spans
 
 
@@ -135,7 +135,7 @@ def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     if (bias := scored.bias) is not None:
         logits = logits + bias.logits(bias.terms, jnp.arange(keys, dtype=jnp.int32))
     hidden = jnp.float32(-jnp.inf if scored.fill is None else scored.fill)
-    logits = jnp.where(dense(spans)[:, None], logits, hidden)
+    logits = jnp.where(by_key_head(dense, spans), logits, hidden)
     peak = jnp.max(logits, axis=-1, keepdims=True)
     weights = jnp.exp(logits - jnp.where(jnp.isfinite(peak), peak, 0.0))
     total = jnp.sum(weights, axis=-1, keepdims=True)

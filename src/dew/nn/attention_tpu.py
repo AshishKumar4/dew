@@ -145,18 +145,24 @@ def tpu_visibility(mask, key_valid, key_runs, *, filled, abstract=False):
     if isinstance(key_runs, KeyBits) and key_runs.bounded:
         # These columns were not part of the original clipping.
         key_runs = dataclasses.replace(key_runs, bounded=False)
+    # The mask's columns and the key validity, each `[B, H, K]` (`_headed`), meet; a head axis they share
+    # whole collapses to the `[B, K]` every head reads.
+    also = () if key_valid is None else _headed(np.shape(key_valid))
+    shape = np.broadcast_shapes((batch, heads, keys), also)
     if abstract:
-        also = () if key_valid is None else np.shape(key_valid)
-        rows, length = np.broadcast_shapes((batch, keys), also)
-        valid = jax.ShapeDtypeStruct((rows, length) if heads == 1 else (rows, heads, length), bool)
+        valid = jax.ShapeDtypeStruct(shape if shape[1] != 1 else (shape[0], shape[2]), bool)
     else:
-        columns = four_dimensional(jnp.asarray(mask, bool))[:, :, 0]
-        if heads == 1:
-            columns = columns[:, 0]
-        elif key_valid is not None:
-            key_valid = jnp.expand_dims(key_valid, -2)
-        valid = columns if key_valid is None else jnp.logical_and(key_valid, columns)
+        valid = four_dimensional(jnp.asarray(mask, bool))[:, :, 0]
+        if key_valid is not None:
+            valid = jnp.logical_and(valid, jnp.reshape(key_valid, also))
+        valid = valid[:, 0] if valid.shape[1] == 1 else valid
     return None, valid, key_runs, None
+
+
+def _headed(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """A key validity's shape as `[B, H, K]`: a shared `[K]` every row's and head's, a row's `[B, K]` every
+    head's, each query head's own `[B, H, K]` as it is."""
+    return {1: (1, 1, *shape), 2: (shape[0], 1, shape[1])}.get(len(shape), shape)
 
 
 def _query_gate(mask) -> bool:

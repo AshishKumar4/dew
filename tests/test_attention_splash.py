@@ -162,6 +162,24 @@ def test_splash_softcap_accepts_static_visibility():
         np.testing.assert_array_equal(run(**given), expected, strict=True)
 
 
+def test_splash_meets_a_column_mask_with_each_query_heads_key_validity():
+    """A column mask `[1, 1, 1, K]` meets a key validity of each query head's own `[B, H, K]` head by head
+    (`attention_tpu.tpu_visibility`), as the call is planned and as it runs: head h of four over uniform
+    weights sees its keys h and h + 64 within the mask's columns, not h + 96 past them, so its output is
+    their values' mean, h + 32, on the TPU kernel as on the reference."""
+    at = jnp.arange(128)
+    query, key = jnp.zeros((1, 128, 4, 64)), jnp.zeros((1, 128, 2, 64))
+    value = jnp.broadcast_to(at[None, :, None, None], key.shape).astype(jnp.float32)
+    heads = jnp.arange(4)[:, None]
+    valid = ((at == heads) | (at == heads + 64) | (at == heads + 96))[None]
+    mask = (at < 96)[None, None, None]
+    expected = jnp.broadcast_to((jnp.arange(4) + 32.0)[None, None, :, None], query.shape)
+    for implementation in ("tpu", "reference"):
+        out = jax.jit(lambda q, k, v, implementation=implementation: scaled_dot_product_attention(
+            q, k, v, implementation=implementation, key_valid=valid, mask=mask))(query, key, value)
+        np.testing.assert_array_equal(out, expected)
+
+
 def test_splash_counts_packed_windows_in_each_document():
     q = jnp.zeros((1, 128, 2, 64))
     slots = np.arange(128, dtype=np.int32)[None]
