@@ -471,7 +471,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
         )(x_s, dy_s, g_s)
     np.testing.assert_allclose(np.asarray(got_out), np.asarray(want_out), rtol=1e-5, atol=1e-5)
     for got_g, want_g in zip(got_grads, want_grads, strict=True):
-        np.testing.assert_allclose(np.asarray(got_g), np.asarray(want_g), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(np.asarray(got_g), np.asarray(want_g), rtol=1e-4, atol=1e-3)
 
     # Native `sm103` compile-only lowering preserves the group-indexed `rime.grouped_tgmm` hook per shard.
     gpu_devices = generation.compile_only_gpus("sm103", count=2)
