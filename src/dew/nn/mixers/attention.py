@@ -1149,7 +1149,7 @@ class CausalSelfAttention(nn.Module):
                                    and not (self.ctx.attention_dropout_rate and train)
                                    and self._lists(masking, append.store, attention_metadata))
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, in_turn,
-                                paired=reference is not None)
+                                paired=reference is not None, shared=shared)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
         # double: it is applied past their difference (`_referenced`).
         apart = self.exclusive_self_attention and own_value is not None
@@ -1205,12 +1205,11 @@ class CausalSelfAttention(nn.Module):
 
     def _logit_bias(self, x, masking: _Masking, positions, places, counted,
                     attention_metadata: AttentionMetadata | None, decode: bool, in_turn: bool, *,
-                    paired: bool = False):
-        """Combine ALiBi, caller position_bias, and optional relative bias; over a reference's paired heads
-        (`paired`) each head's bias its pair's (`paired_bias`). A relative bias alone is `RelativeTerms`,
-        whose form its route takes, where the call is one work list (`_lists`), or its queries, a decode
-        step's or ones `in_turn`, lie among more keys than a band holds and no QK-Clip maxima are sown, whose
-        probe writes every logit out."""
+                    paired: bool = False, shared: PassKV | None = None):
+        """ALiBi, the caller's position_bias and a relative bias, over a later pass's two sources where it
+        reads its first pass's keys (`shared`, `pass_keys.both`), a paired head's its pair's (`paired`). A
+        relative bias alone is `RelativeTerms` where the call is one work list (`_lists`), or its queries (a
+        decode step's, ones `in_turn`) lie among more keys than a band holds and no QK-Clip max is sown."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1218,6 +1217,7 @@ class CausalSelfAttention(nn.Module):
             if decode:
                 # Stated over the cache's slots, of which the call may read its rows' first alone.
                 position_bias = within_reach(position_bias, masking.key.shape[-3])
+            position_bias = pass_keys.both(position_bias, shared)
             bias = position_bias if bias is None else bias + position_bias
         if paired and bias is not None:
             bias = paired_bias(bias)
@@ -1226,8 +1226,8 @@ class CausalSelfAttention(nn.Module):
         batch, length, keys = x.shape[0], x.shape[1], masking.key.shape[-3]
         if decode:
             query_slots, key_slots = positions, jnp.arange(keys)
-        elif keys == length:
-            query_slots = key_slots = counted
+        elif keys == pass_keys.both(counted, shared).shape[-1]:
+            query_slots, key_slots = counted, pass_keys.both(counted, shared)
         else:
             raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
                              f"{keys} keys are not its {length} tokens")

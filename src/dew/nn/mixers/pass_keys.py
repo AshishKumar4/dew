@@ -62,6 +62,13 @@ def _laid_after(early: jax.Array, own: jax.Array) -> jax.Array:
     return jnp.concatenate([jnp.broadcast_to(each, (rows, *each.shape[1:])) for each in (early, own)], axis=1)
 
 
+def both(values: jax.Array, shared: PassKV | None) -> jax.Array:
+    """`values` stated over a call's own keys `[..., K]` (its position bias, its keys' slots) as a later pass
+    reads them over its two sources (`joined`): the first pass's keys, of the call's own tokens, then its own;
+    `values` themselves where the call reads its own keys alone (`shared` None)."""
+    return values if shared is None else jnp.concatenate([values, values], axis=-1)
+
+
 class Sources(NamedTuple):
     """A later pass's keys, values and their places laid as its two sources one after the other, the
     first pass's first, and, where `sources` states them, each source's runs `[B, S, 2R, 2]`, the keys'
