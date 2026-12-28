@@ -279,11 +279,12 @@ def selective_scan_bwd(x: jax.Array, dt: jax.Array, rates: jax.Array, b: jax.Arr
 
 def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.Array,
                  state: jax.Array, starts: jax.Array | None, *, span_tokens: int):
-    """FLA's recurrent RWKV4 in the state's precision. The carry before each turn is the backward's
-    checkpoint: its numerator and denominator, its frame's key and the tokens the frame has aged since that
-    key, a count's bits in the state's width (Rime's `wkv4::ENTERING`), so a replay ages each frame from its
-    key as the walk did. A reset discards all three components. A tie for the new frame belongs to the
-    key."""
+    """FLA's recurrent RWKV4 in the state's precision, each frame aged from the key that won it as Rime's
+    walk ages it: `fma(age, decay, key)`, rounded once, so a key wins the frame here where it wins it there.
+    The carry before each turn is the backward's checkpoint: its numerator and denominator, its frame's key
+    and the tokens the frame has aged since that key, a count's bits in the state's width (Rime's
+    `wkv4::ENTERING`), so a replay ages each frame from its key as the walk did. A reset discards all three
+    components. A tie for the new frame belongs to the key."""
     batch, length, _ = key.shape
     fresh = jnp.zeros((batch, length), bool) if starts is None else starts != 0
     tokens = tuple(jnp.swapaxes(part, 0, 1) for part in (key, value, fresh))
@@ -300,7 +301,8 @@ def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.
         tau = jnp.maximum(own, top)
         past, present = jnp.exp(top - tau), jnp.exp(own - tau)
         out = (past * alpha + present * v) / (past * beta + present)
-        aged = decay + top
+        rate = jnp.broadcast_to(decay, origin.shape).astype(state.dtype)
+        aged = jax.lax.fma((age + 1).astype(state.dtype), rate, origin)
         won = k >= aged
         frame = jnp.where(won, k, aged)
         kept, added = jnp.exp(aged - frame), jnp.exp(k - frame)
