@@ -377,7 +377,7 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     copy of the stream for the add to read back, each later pass's every layer, and the shift held across
     the layer another, which the add then wrote: twice the stream's bytes, twice over. A launch reading no
     stream (a constant the reverse of a scan keeps, of no operand) hands none on: no launch's span of the
-    step's forward reading the stream writes a float32 stream."""
+    step, forward or reverse, reading the stream writes a float32 stream."""
     from jax.core import ShapedArray
 
     from dew.nn.derivative_kinds import KernelGlue, marked_call_p
@@ -398,8 +398,9 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
         return any(isinstance(atom.aval, ShapedArray) and atom.aval.shape == stream
                    and atom.aval.dtype == dtype for atom in atoms)
 
-    # The step's forward: each launch's span (`derivative_kinds.KernelGlue`) reading the bf16 stream.
-    launches = [equation for equation in equations(jax.make_jaxpr(loss)(tree["params"]).jaxpr)
+    # The step, forward and reverse: each launch's span (`derivative_kinds.KernelGlue`) reading the bf16
+    # stream.
+    launches = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
                 if equation.primitive is marked_call_p and isinstance(equation.params["kind"], KernelGlue)
                 and streams(equation.invars, jnp.bfloat16)]
     assert launches
