@@ -500,6 +500,54 @@ def test_an_interrupt_at_each_call_of_a_counts_ask_ends_its_count_once_and_leave
     assert landing > 1 and not raised
 
 
+def test_an_interrupt_at_each_call_of_a_wait_for_work_leaves_later_work_free_to_begin(monkeypatch):
+    """An interrupt landing at each call a wait for the work begun behind makes (`work_finished`), a FLOP
+    count running there, leaves later work free to begin: a later count, begun on a thread of its own, ends
+    (row 20812: from Python 3.14 a `with` statement takes a lock by a call, past which Python runs a signal's
+    handler before the block's exit is armed, and one landing there left `_BEGINNING` taken, so every later
+    start, the next test's compile among them, and the process's end waited for ever)."""
+    from dew._coordination import work_finished
+    from dew.telemetry.instrumentation import counting
+
+    executable = jax.stages.Compiled.runtime_executable
+    released = threading.Event()
+
+    def held_back(program: jax.stages.Compiled):
+        if threading.current_thread().name == "dew-step-flops":
+            released.wait(60)
+        return executable(program)
+
+    taken: list[StepFlops | None] = []
+
+    def counted() -> None:
+        taken.append(counting(jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()).result(timeout=60))
+
+    monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", held_back)
+    landing = 0
+    while True:
+        released.clear()
+        counting(jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile())
+        threading.Timer(0.5, released.set).start()
+        with _an_interrupt_at(landing, work_finished) as calls:
+            try:
+                work_finished()
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        released.set()
+        assert interrupted == (calls[0] > landing)
+        later = threading.Thread(target=counted, daemon=True)
+        later.start()
+        later.join(60)
+        assert not later.is_alive(), f"an interrupt at the wait's call {landing} held every later start"
+        assert taken.pop() is not None
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
+
+
 def test_a_counts_reader_asking_for_it_again_as_it_ends_takes_it(monkeypatch):
     """A reader of a FLOP count called back as the count ends (`Future.add_done_callback`, registered while
     it runs) may ask for that count again, and takes it, the count ending its future past the lock its asks

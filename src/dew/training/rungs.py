@@ -243,7 +243,7 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
             return None, {}, None
         key, record_hex = built
         path = directory / f"{record_hex}.json"
-        with _WRITING_HELD:
+        with interrupts_held(), _WRITING_HELD:
             writing = _WRITING.get(path)
         if writing is not None:
             futures.wait([writing])
