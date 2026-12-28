@@ -405,10 +405,11 @@ def test_a_decode_step_carried_from_another_caches_keys_reads_both_as_one():
                     seeds=FEWEST_SEEDS, truth_fn=truth)
 
 
-def _sourced(seed, rows: int = 2, heads: int = 4):
+def _sourced(seed, rows: int = 2, heads: int = 4, gated: bool = False):
     """A draw of a later pass's call over its two sources laid one after the other (`pass_keys.sources`):
-    its queries, keys, values, runs and documents, and its output's cotangent."""
-    keys = jax.random.split(jax.random.key(seed), 6)
+    its queries, keys, values, runs and documents, its output gate's logits where `gated` (each slot's
+    own), and its output's cotangent."""
+    keys = jax.random.split(jax.random.key(seed), 7)
     query = jax.random.normal(keys[0], (rows, LENGTH, heads, 32))
     first, first_values, own, own_values = (jax.random.normal(at, (rows, LENGTH, 2, 32)) for at in keys[1:5])
     documents = jnp.asarray(np.resize(SEGMENTS, (rows, LENGTH)))
@@ -417,16 +418,29 @@ def _sourced(seed, rows: int = 2, heads: int = 4):
                              documents=documents, valid=None, real=documents != 0, runs=None, window=None,
                              width=2)
     assert laid.runs is not None and laid.documents is not None and laid.sources == LENGTH
-    return query, laid.key, laid.value, laid.runs, laid.documents, jax.random.normal(keys[5], query.shape)
+    gate = (jax.random.normal(keys[6], (*query.shape[:-1], 32)),) if gated else ()
+    return query, laid.key, laid.value, laid.runs, laid.documents, *gate, jax.random.normal(keys[5],
+                                                                                            query.shape)
 
 
-def _pulled(implementation: str, *, apart: bool, **call):
-    """The call over both sources on `implementation`, each on a launch of its own where `apart`, with
-    its gradients."""
-    def run(query, key, value, runs, documents, cotangent):
-        return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
+def _pulled(implementation: str, *, apart: bool, gated: bool = False, **call):
+    """The call over both sources on `implementation`, each on a launch of its own where `apart`, its
+    output gated by a sigmoid of its draw's gate logits where `gated`, with its gradients, the gate's
+    among them."""
+    from dew.nn.kernels.hooks import Hook, Kind, Side
+    from dew.nn.mixers.attention import _gate_of
+
+    def attended(q, k, v, runs, documents, *gate):
+        hook = Hook(_gate_of("sigmoid"), (Side(gate[0], Kind.OUTPUT),)) if gate else None
+        return attention.scaled_dot_product_attention(
             q, k, v, key_runs=runs, segment_ids=documents, implementation=implementation,
-            key_sources=LENGTH if apart else None, **call))(query, key, value, cotangent)
+            key_sources=LENGTH if apart else None, output_hook=hook, **call)
+
+    def run(query, key, value, runs, documents, *rest):
+        *gate, cotangent = rest
+        assert len(gate) == int(gated)
+        return with_gradients(lambda q, k, v, *g: attended(q, k, v, runs, documents, *g))(
+            query, key, value, *gate, cotangent)
     return run
 
 
@@ -524,21 +538,24 @@ def test_rimes_two_sources_of_a_causal_window_read_each_querys_own_key():
                     truth_fn=pulled("reference", apart=False))
 
 
+@pytest.mark.parametrize("gated", [False, True], ids=["ungated", "a nonconstant gate"])
 @pytest.mark.parametrize("exchange", [pytest.param("all-to-all", marks=pytest.mark.mesh(devices=2)),
                                       pytest.param("gather", marks=pytest.mark.mesh(devices=8))])
-def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
+def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange, gated):
     """A packed call over two sources on a mesh splitting its sequence (either exchange): each shard's
     kernel holds every key in its order and its queries' own runs and documents (the gather's, whose
     queries read nothing at a slot among the keys, `attention_parallel.visibility_refused`), so it still
     reads each source on a launch of its own, as many keys as the source holds, and computes and
-    differentiates as the call on one device does."""
+    differentiates as the call on one device does, and as the reference over both joined; its output gated
+    by each slot's own gate logits where given, applied past the exchange, the gate's pullback among
+    them."""
     from dew.training import MeshSpec
 
     axes, heads = ({"sequence": 2}, 4) if exchange == "all-to-all" else (
         {"fsdp": 2, "tensor": 2, "sequence": 2}, 6)
     rows = axes.get("fsdp", 1)
     mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
-    traced = jax.jit(_pulled("rime", apart=True))
+    traced = jax.jit(_pulled("rime", apart=True, gated=gated))
 
     def on_the_mesh(*arguments):
         # The mesh set around the jitted call, never inside a trace (JAX's `set_mesh` refuses one).
@@ -546,16 +563,16 @@ def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
             return traced(*arguments)
 
     def draw(seed):
-        return _sourced(seed, rows=rows, heads=heads)
+        return _sourced(seed, rows=rows, heads=heads, gated=gated)
 
     with jax.set_mesh(mesh):
         read = [aval.shape[1] for each in equations(jax.make_jaxpr(traced)(*draw(0)).jaxpr)
                 if each.primitive.name == "composite" and each.params["name"] == "rime.attention"
                 and isinstance(aval := each.invars[1].aval, ShapedArray)]
     assert read and set(read) == {LENGTH}, read
-    assert_as_exact(as_given(on_the_mesh), jax.jit(_pulled("rime", apart=True)), draw,
+    assert_as_exact(as_given(on_the_mesh), jax.jit(_pulled("rime", apart=True, gated=gated)), draw,
                     f"two sources apart through the {exchange}", seeds=FEWEST_SEEDS,
-                    truth_fn=_pulled("reference", apart=False))
+                    truth_fn=_pulled("reference", apart=False, gated=gated))
 
 
 def test_a_later_pass_reads_its_first_passs_keys_at_the_first_passs_angles():
