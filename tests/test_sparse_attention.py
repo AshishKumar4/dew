@@ -1062,6 +1062,8 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory():
     the assumed GPU's own memory (`qsa._planned`, `qsa._workspace`), so where it states room for passes of
     128 windows at most the program ranks the table in passes no wider, and computes, on this CPU, the
     slots its run on the GPU's whole memory does, bit for bit."""
+    from jax.core import ShapedArray
+
     from dew.nn import programs, qsa
     from dew.nn.kernels import generation
     from dew.nn.qsa import QSA, QSAIndexer, decode_slots
@@ -1086,8 +1088,8 @@ def test_a_ranking_interpreted_for_a_gpu_sizes_its_passes_by_that_gpus_memory():
     with generation.assumed(narrow, interpreted=True):
         program = jax.make_jaxpr(ranked)(query, blocks, start, place)
         passes = ranked(query, blocks, start, place)
-    widths = {var.aval.shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
-              if getattr(var.aval, "shape", ())[:2] == (2, 9) and len(var.aval.shape) == 3}
+    widths = {aval.shape[-1] for eqn in programs.equations(program.jaxpr) for var in eqn.outvars
+              if isinstance(aval := var.aval, ShapedArray) and aval.ndim == 3 and aval.shape[:2] == (2, 9)}
     assert widths and max(widths) <= 128 + kept, widths
     with generation.assumed(generation.gpu_target("sm90"), interpreted=True):
         whole = ranked(query, blocks, start, place)
@@ -1438,7 +1440,6 @@ def test_chunked_live_paged_qsa_selection_emits_winning_entries_without_full_tab
     spills beside Rime's `packed_slot_bits`."""
     from dew import _cache
     from dew.nn import qsa
-    from dew.nn.mla import SELECTIONS
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.qsa import QSA, QSAIndexer, _scores, decode_slots
     from dew.nn.sparse_selection import top_k_keys
@@ -1511,7 +1512,7 @@ def _ranked_within_room(spec, indexer, vars_idx, q_arr, paged, start, place, ref
     from dew.nn.sparse_selection import selected_bits
 
     blocks_paged, firsts_paged, owned_dense = paged
-    rows_n = place.shape[0]
+    rows_n, queries_n = place.shape
 
     (ref_chosen, ref_sc, ref_agr, ref_comp), ref_col = indexer.apply(
         vars_idx, q_arr, blocks_paged, owned_dense, start, place,
