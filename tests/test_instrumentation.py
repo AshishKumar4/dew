@@ -437,14 +437,15 @@ def test_a_count_whose_start_is_interrupted_once_its_thread_runs_counts_nothing_
 
 
 @contextlib.contextmanager
-def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: threading.Event | None = None
+def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: threading.Event | None = None,
+                     handler: Callable[[int, types.FrameType | None], object] = signal.default_int_handler
                      ) -> Iterator[list[int]]:
     """A SIGINT raised at the `landing`-th event of `functions`' own frames, Python's own handler taking it,
     where Python runs a signal's handler: as a call one makes begins, as a builtin one calls begins (where
     one pending runs, `signal.signal` among them) and returns, and as each of its lines begins, a loop's back
-    edge among them. The events are counted in the list it gives, so
-    a block that saw no more than `landing` ran whole; `left` is set as a frame of the first of `functions`
-    returns or raises."""
+    edge among them. The events are counted in the list it gives, so a block that saw no more than `landing`
+    ran whole; `left` is set as a frame of the first of `functions` returns or raises. The program's
+    handler is `handler` within the block, Python's own by default."""
     codes = {function.__code__ for function in functions}
     calls = [0]
 
@@ -468,7 +469,7 @@ def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: thre
     def traced(frame: types.FrameType, _event: str, _: object):
         return lined if frame.f_code in codes else None
 
-    handler, tracer = signal.signal(signal.SIGINT, signal.default_int_handler), sys.gettrace()
+    previous, tracer = signal.signal(signal.SIGINT, handler), sys.gettrace()
     sys.setprofile(interrupting)
     sys.settrace(traced)
     try:
@@ -476,7 +477,7 @@ def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: thre
     finally:
         sys.settrace(tracer)
         sys.setprofile(None)
-        signal.signal(signal.SIGINT, handler)
+        signal.signal(signal.SIGINT, previous)
 
 
 def test_an_interrupt_at_each_call_of_a_counts_ask_ends_its_count_once_and_leaves_no_work_waiting(
@@ -761,19 +762,33 @@ def test_an_interrupt_at_each_point_of_a_saves_compile_ahead_leaves_a_later_save
     assert landing > 1
 
 
-def test_an_interrupt_at_each_point_of_an_interrupt_hold_leaves_the_programs_handler_in_place():
+def test_an_interrupt_at_each_point_of_an_interrupt_hold_leaves_the_programs_handler_in_place_alone():
     """An interrupt landing at each point the outermost interrupt hold begins or ends (`interrupts_held`:
     as it sets SIGINT's handler aside and as it hands it back, where CPython runs one pending by the handler
-    it replaces) is raised there or past the hold, and leaves the program's own handler in place (the review
-    of row 20823's head: one landing as the hold let go its last record ran Dew's handler with no hold to keep
-    it, which raised before the program's handler was back, so Dew's stayed, and asyncio's runner, finding
-    SIGINT's handler not Python's own, set up no cancellation of its task)."""
+    it replaces) is raised there or past the hold, leaves the program's own handler in place, and leaves
+    nothing of Dew's holding that handler, however short its epilogue is cut (the review of row 20823's
+    head: one landing as the hold let go its last record raised before the program's handler was back, so
+    Dew's stayed, and asyncio's runner, finding SIGINT's handler not Python's own, set up no cancellation;
+    one landing past it skipped letting go the handler, and asyncio's, a partial of its task, held the
+    task's results)."""
+    import weakref
+
     from dew._coordination import interrupts_held
+
+    class Captured:
+        """What a program's handler holds (asyncio's runner: its task)."""
+
+    def raising(captured: Captured) -> Callable[[int, types.FrameType | None], None]:
+        def handler(_number: int, _frame: types.FrameType | None) -> None:
+            raise KeyboardInterrupt(type(captured).__name__)
+        return handler
 
     landing = 0
     while True:
-        with _an_interrupt_at(landing, inspect.unwrap(interrupts_held)) as calls:
-            program = signal.getsignal(signal.SIGINT)
+        captured = Captured()
+        held, program = weakref.ref(captured), raising(captured)
+        del captured
+        with _an_interrupt_at(landing, inspect.unwrap(interrupts_held), handler=program) as calls:
             try:
                 with interrupts_held():
                     pass
@@ -781,13 +796,50 @@ def test_an_interrupt_at_each_point_of_an_interrupt_hold_leaves_the_programs_han
                 interrupted = True
             else:
                 interrupted = False
-            placed = signal.getsignal(signal.SIGINT)
-        assert placed is program, f"an interrupt at the hold's {landing} left {placed} in its handler's place"
+            placed = signal.getsignal(signal.SIGINT) is program
+        assert placed, f"an interrupt at the hold's {landing} left another handler in the program's place"
         assert interrupted == (calls[0] > landing)
+        del program
+        gc.collect()
+        assert held() is None, f"an interrupt at the hold's {landing} left the program's handler held"
         if not interrupted:
             break
         landing += 1
     assert landing > 1
+
+
+def test_an_interrupt_hold_lets_go_the_programs_handler_as_it_ends():
+    """The outermost interrupt hold (`interrupts_held`) holds the program's own SIGINT handler no longer than
+    itself, however it ends (the review of row 20823's head: it kept the handler until a later hold, and
+    asyncio's runner's, a partial of its task's, kept the task and the results it held past the run)."""
+    import weakref
+
+    from dew._coordination import interrupts_held
+
+    class Captured:
+        """What a program's handler holds (asyncio's runner: its task)."""
+
+    def caught(captured: Captured) -> Callable[[int, types.FrameType | None], None]:
+        def handler(_number: int, _frame: types.FrameType | None) -> None:
+            raise KeyboardInterrupt(captured)
+        return handler
+
+    class Failed(RuntimeError):
+        """A block's own failure."""
+
+    for failing in (False, True):
+        captured = Captured()
+        held = weakref.ref(captured)
+        previous = signal.signal(signal.SIGINT, caught(captured))
+        try:
+            with contextlib.suppress(Failed), interrupts_held():
+                if failing:
+                    raise Failed
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        del captured
+        gc.collect()
+        assert held() is None, f"a hold {'that failed ' if failing else ''}kept the program's handler"
 
 
 def test_a_counts_reader_asking_for_it_again_as_it_ends_takes_it(monkeypatch):

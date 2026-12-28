@@ -900,36 +900,40 @@ def interrupts_held() -> Iterator[None]:
     `with` is taken so too (`_BEGINNING`, a rung record's `_WRITING_HELD`): from Python 3.14 the statement
     calls the lock's `__enter__` as a call, past which Python runs a signal's handler before the block's exit
     is armed, and an interrupt landing there leaves the lock held for ever. A block inside another keeps what
-    arrives for the outer one, the holds' one handler (`_caught`) routing it."""
+    arrives for the outer one, the holds' one handler (`_Interrupts`) routing it."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
     standing = signal.getsignal(signal.SIGINT)
-    if standing is not _caught:
-        if not callable(standing):
-            yield
-            return
-        _SET_ASIDE[:] = [standing]
+    if isinstance(standing, _Interrupts):
+        interrupts, outermost = standing, False
+    elif callable(standing):
+        # One handler for every hold, the outermost's: an inner hold, and a block it lets interrupts into
+        # (`interrupts_let`), only switches what it does, never the handler itself.
+        interrupts, outermost = _Interrupts(standing), True
+    else:
+        yield
+        return
     hold = _Hold()
     try:
-        _HOLDS.append(hold)
-        if standing is not _caught:
-            # One handler for every hold, the outermost's: an inner hold, and a block it lets interrupts
-            # into (`interrupts_let`), only switches what it does, never the handler itself.
-            signal.signal(signal.SIGINT, _caught)
+        interrupts.holds.append(hold)
+        if outermost:
+            signal.signal(signal.SIGINT, interrupts)
         yield
     finally:
         try:
-            if _HOLDS == [hold]:
+            if outermost:
                 # The program's handler put back while this hold still keeps what arrives: CPython runs one
-                # pending as a handler changes by the handler it replaces (`_caught`), which keeps it here.
-                signal.signal(signal.SIGINT, _SET_ASIDE[0])
+                # pending as a handler changes by the handler it replaces, which keeps it here. Put back, the
+                # holds' handler is held by this call alone, and the program's handler by it, however the
+                # rest of this ends.
+                signal.signal(signal.SIGINT, interrupts.program)
         finally:
-            if hold in _HOLDS:
-                _HOLDS.remove(hold)
+            if hold in interrupts.holds:
+                interrupts.holds.remove(hold)
         # Handed on past the hold: to the enclosing one, or to the program's handler, back in its place.
         if hold.arrived:
-            _caught(signal.SIGINT, hold.arrived[0])
+            (interrupts.program if outermost else interrupts)(signal.SIGINT, hold.arrived[0])
 
 
 @contextlib.contextmanager
@@ -941,28 +945,38 @@ def interrupts_let() -> Iterator[None]:
     `dew.training.compiler`) holds interrupts from before it begins anything and lets them in for its work
     alone: one lands in the work, or past the drain, never between, where it would leave the work to the
     next operation's drain."""
-    if threading.current_thread() is not threading.main_thread() or not _HOLDS:
+    main = threading.current_thread() is threading.main_thread()
+    standing = signal.getsignal(signal.SIGINT) if main else None
+    if not isinstance(standing, _Interrupts) or not standing.holds:
         yield
         return
-    hold = _HOLDS[-1]
+    hold = standing.holds[-1]
     hold.forwarding = True
     try:
         if hold.arrived:
             frame = hold.arrived[0]
             hold.arrived.clear()
-            _SET_ASIDE[0](signal.SIGINT, frame)
+            standing.program(signal.SIGINT, frame)
         yield
     finally:
         hold.forwarding = False
 
 
-def _caught(number: int, frame: types.FrameType | None) -> None:
-    """SIGINT's handler while any hold stands (`interrupts_held`): kept by the innermost hold, or handed to
-    the program's handler the holds set aside where none stands or the innermost lets interrupts in."""
-    if _HOLDS and not _HOLDS[-1].forwarding:
-        _HOLDS[-1].arrived.append(frame)
-    else:
-        _SET_ASIDE[0](number, frame)
+class _Interrupts:
+    """SIGINT's handler while any hold stands (`interrupts_held`), the holds' own, owning the program's
+    handler it stands in for and the holds, the innermost last: an interrupt is kept by the innermost hold,
+    or handed to the program's handler where the innermost lets them in (`interrupts_let`). Nothing else
+    holds it, so the program's handler is let go with it once put back."""
+
+    def __init__(self, program: Callable[[int, types.FrameType | None], object]):
+        self.program = program
+        self.holds: list[_Hold] = []
+
+    def __call__(self, number: int, frame: types.FrameType | None) -> None:
+        if self.holds and not self.holds[-1].forwarding:
+            self.holds[-1].arrived.append(frame)
+        else:
+            self.program(number, frame)
 
 
 @dataclasses.dataclass(eq=False)
@@ -972,12 +986,6 @@ class _Hold:
 
     arrived: list[types.FrameType | None] = dataclasses.field(default_factory=list)
     forwarding: bool = False
-
-
-_HOLDS: list[_Hold] = []
-"""The main thread's interrupt holds, the innermost last (`interrupts_held`, `interrupts_let`)."""
-_SET_ASIDE: list[Callable[[int, types.FrameType | None], object]] = []
-"""The program's own SIGINT handler while the holds' (`_caught`) stands in for it."""
 
 
 def outcome[T](future: concurrent.futures.Future[T]) -> T:
