@@ -32,6 +32,8 @@ from pathlib import Path
 
 import jax
 
+from dew._coordination import agreed
+from dew._files import Entries, swapped
 from dew._records import JSON, listed, record as read_record
 from dew.nn.kernels import generation, refusals, targets
 from dew.nn.kernels.generation import Route
@@ -158,6 +160,18 @@ class Routed:
         return kernel_report(found, lowered)
 
 
+PROGRAM_SUFFIX = ".mlirbc"
+"""A lowered program's file's suffix (`Lowered.write`): StableHLO bytecode."""
+
+
+def _foreign(written: Entries, held: Entries, directory: Path) -> set[Path]:
+    """What an earlier export at `directory` holds that `Lowered.write` neither writes, as the same kind of
+    entry, nor owns: any program it holds is an export's own (`PROGRAM_SUFFIX`, at the top), which it
+    replaces or retires; anything else is foreign."""
+    return {entry for entry, kind in held.items() if written.get(entry) != kind
+            and not (kind == "file" and entry.parent == Path() and entry.suffix == PROGRAM_SUFFIX)}
+
+
 class Lowered(SystemExit):
     """Raised by `Trainer.fit` under `lower_for` once the run's first step has lowered for its target.
 
@@ -183,21 +197,40 @@ class Lowered(SystemExit):
 
     def write(self, directory: Path) -> list[Path]:
         """Each of the step's programs as JAX hands it to its PJRT client, StableHLO bytecode with its CHLO
-        operations as lowered (a client legalizes them and serializes VHLO for a plugin), written to
+        operations as lowered (a client legalizes them and serializes VHLO for a plugin), published at
         `<directory>/<name>.mlirbc`, a name a host step's bodies call again numbered past its first
-        (`<name>-1.mlirbc`): what an offline compiler compiles for the target (`LowerFor.path`)."""
-        directory.mkdir(parents=True, exist_ok=True)
-        written, seen = [], Counter()
-        for name, lowered in self.programs:
-            module = lowered.compiler_ir("stablehlo")
-            assert module is not None, "a lowered program holds its StableHLO module"
-            held = io.BytesIO()
-            module.operation.write_bytecode(held)
+        (`<name>-1.mlirbc`): what an offline compiler compiles for the target (`LowerFor.path`). The paths,
+        on every process of a pool.
+
+        The programs are written whole into a directory beside `directory` and put in its place in one call
+        (`dew._files.swapped`), by the pool's first process alone, the others waiting on its outcome
+        (`agreed`): an earlier export's programs this one does not write go with it (a host step's
+        companions, where a device step's one replaces them), an export cut short leaves the earlier one
+        whole, and no two processes write one path. A `directory` holding anything an export neither writes
+        nor owns (`_foreign`: an entry not a program) is refused before anything is written, those named."""
+        named = self._named()
+        agreed("a lowering's export", lambda: self._published(directory, named))
+        return [directory / name for name in named]
+
+    def _published(self, directory: Path, named: Sequence[str]) -> None:
+        """`write`'s publication of the programs as `named`, made by the pool's first process alone."""
+        if jax.process_index():
+            return
+        with swapped(directory, _foreign) as staging:
+            for (_, lowered), name in zip(self.programs, named, strict=True):
+                module = lowered.compiler_ir("stablehlo")
+                assert module is not None, "a lowered program holds its StableHLO module"
+                held = io.BytesIO()
+                module.operation.write_bytecode(held)
+                (staging / name).write_bytes(held.getvalue())
+
+    def _named(self) -> list[str]:
+        """Each program's file name (`write`), a name called again numbered past its first."""
+        named, seen = [], Counter()
+        for name, _ in self.programs:
             again, seen[name] = seen[name], seen[name] + 1
-            path = directory / (f"{name}-{again}.mlirbc" if again else f"{name}.mlirbc")
-            path.write_bytes(held.getvalue())
-            written.append(path)
-        return written
+            named.append(f"{name}-{again}{PROGRAM_SUFFIX}" if again else f"{name}{PROGRAM_SUFFIX}")
+        return named
 
     @property
     def lowered(self) -> jax.stages.Lowered:

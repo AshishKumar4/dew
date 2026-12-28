@@ -13,6 +13,7 @@ import functools
 import json
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -148,6 +149,29 @@ def test_a_run_lowered_for_a_gpu_writes_its_step_as_its_pjrt_client_takes_it(tmp
             again, seen[name] = seen[name], seen[name] + 1
             written = tmp_path / "programs" / (f"{name}-{again}.mlirbc" if again else f"{name}.mlirbc")
             assert str(ir.Module.parse(written.read_bytes())) == str(lowered.compiler_ir("stablehlo"))
+
+
+def test_a_lowerings_export_replaces_an_earlier_one_whole_and_refuses_a_directory_holding_more(tmp_path):
+    """A lowering's export (`Lowered.write`) where an earlier one was published replaces it whole: a host
+    step's companion programs its device step does not write are gone with it, and every process's paths are
+    the published ones; a directory holding anything no export writes is refused, left as it was (row
+    20842: each file was rewritten in place, an earlier export's others left beside the new ones)."""
+    x = jnp.ones(4)
+    host = Lowered("sm90", [("update", jax.jit(lambda v: v + 1).lower(x)),
+                            ("step", jax.jit(lambda v: v * 2).lower(x)),
+                            ("step", jax.jit(lambda v: v * 3).lower(x))])
+    device = Lowered("sm90", [("step", jax.jit(lambda v: v - 1).lower(x))])
+    directory = tmp_path / "programs"
+    named = ("update.mlirbc", "step.mlirbc", "step-1.mlirbc")
+    assert host.write(directory) == [directory / name for name in named]
+    assert device.write(directory) == [directory / "step.mlirbc"]
+    assert [path.name for path in directory.iterdir()] == ["step.mlirbc"]
+    published = (directory / "step.mlirbc").read_bytes()
+    (directory / "notes.txt").write_text("mine")
+    with pytest.raises(FileExistsError):
+        host.write(directory)
+    assert sorted(path.name for path in directory.iterdir()) == ["notes.txt", "step.mlirbc"]
+    assert (directory / "step.mlirbc").read_bytes() == published
 
 
 @pytest.mark.mesh(devices=8)
