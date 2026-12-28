@@ -1405,6 +1405,7 @@ def _scaled_dot_product_attention_body(
         query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
         context_named: bool = False):
     value, in_key = _value_of(key, value)
+    _key_heads_checked(key_valid, query.shape[-2])
     # Retain shared axes before a sequence exchange or any device transfer.
     mask = compact_mask(mask)
     shards = sequence_shards()
@@ -1498,6 +1499,15 @@ def _filled_bits(mask, key_runs, fill: float | None, queries: int, keys: int):
         return mask, key_runs
     packed = visibility_mask(queries, keys, causal=False, sliding_window=None, key_runs=key_runs)
     return (packed if mask is None else jnp.logical_and(mask, packed)), None
+
+
+def _key_heads_checked(key_valid, heads: int) -> None:
+    """Refuse a key validity of each query head's own (`[B, h, K]`) whose h is neither one nor the call's
+    query `heads`, before any route or split: a mesh splitting the heads would hand each shard the whole
+    validity beside its own heads, which would read other heads' keys as theirs."""
+    if jnp.ndim(key_valid) == 3 and jnp.shape(key_valid)[1] not in (1, heads):
+        raise ValueError(f"key_valid of shape {jnp.shape(key_valid)} holds {jnp.shape(key_valid)[1]} heads "
+                         f"beside the call's {heads} query heads")
 
 
 def _fill_of(mask_fill, shards: int) -> float | None:
@@ -2345,7 +2355,7 @@ def _sequence_sharded(query, key, shards: int, *, causal, sliding_window, mask, 
     queries, keys = query.shape[-3], key.shape[-3]
     ids = {name: x for name, x in {"segment_ids": segment_ids, "key_value_seq_starts": starts,
                                    **spanned}.items() if x is not None}
-    check_rows(query.shape, {**ids, "key_value_seq_lengths": lengths})
+    check_rows(query.shape[0], {**ids, "key_value_seq_lengths": lengths})
     if ids and visibility_refused(query, key, shards, ids) is None:
         return causal, sliding_window, mask, lengths, False, ids
     if any(x is not None for x in spanned.values()):

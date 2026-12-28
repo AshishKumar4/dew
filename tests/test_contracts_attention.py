@@ -1,6 +1,7 @@
 """Float-range and nested-derivative contracts of attention seams (harness: `tests/contract_support.py`)."""
 
 
+import contextlib
 import dataclasses
 import functools
 
@@ -312,15 +313,18 @@ def test_each_query_heads_key_validity_splits_with_its_queries_through_a_sequenc
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_key_validity_of_other_heads_than_the_calls_is_refused_on_a_sequence_mesh():
+@pytest.mark.parametrize("axes", [{}, {"tensor": 2}, {"sequence": 2}])
+def test_a_key_validity_of_other_heads_than_the_calls_is_refused_wherever_it_runs(axes):
     """Two heads' key validity `[B, 2, K]` beside four query heads holds no head of its own for half of
-    them: the sequence exchange refuses it (`attention_parallel.check_rows`), as it does another batch's
-    rows, rather than read the two heads' masks on every shard's heads."""
+    them: the call refuses it before any route or split (`attention._key_heads_checked`), on one device as
+    on a mesh splitting the heads over tensor or the sequence, rather than read the two heads' masks on
+    every shard's heads."""
     from dew.training import MeshSpec
 
     query, key = jnp.zeros((1, 64, 4, 64), jnp.bfloat16), jnp.zeros((1, 64, 2, 64), jnp.bfloat16)
     valid = jnp.ones((1, 2, 64), bool)
-    with jax.set_mesh(MeshSpec(sequence=2).build(jax.devices()[:2])), pytest.raises(ValueError):
+    placed = jax.set_mesh(MeshSpec(**axes).build(jax.devices()[:2])) if axes else contextlib.nullcontext()
+    with placed, pytest.raises(ValueError):
         jax.eval_shape(lambda: attention.scaled_dot_product_attention(
             query, key, key, causal=True, key_valid=valid, implementation="rime"))
 

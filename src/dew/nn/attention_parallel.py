@@ -68,7 +68,7 @@ def sequence_parallel_attention(kernel, query, key, value, shards: int, *, causa
     reason: the all-to-all whole beside whole sequences, the gather its key-side ids whole beside the
     gathered keys and each striped query reading them at its slot; no dense mask is built.
     """
-    check_rows(query.shape, {**(visibility or {}), "key_value_seq_lengths": key_value_seq_lengths})
+    check_rows(query.shape[0], {**(visibility or {}), "key_value_seq_lengths": key_value_seq_lengths})
     masked = causal or sliding_window is not None or mask is not None or bool(visibility)
     if visibility and (reason := visibility_refused(query, key, shards, visibility)):
         raise LayoutRefused(f"{reason}, so its caller takes the visibility as a mask "
@@ -148,24 +148,19 @@ def _id_entries(name: str, rank: int, leaf, shape: tuple[int, ...], *, rows, hea
     return entries
 
 
-def check_rows(shape: tuple[int, ...], ids: dict) -> None:
+def check_rows(rows: int, ids: dict) -> None:
     """Refuse each of a split call's row-scoped `ids` (visibility ids and key lengths, by name) at its
-    batched rank (`BATCHED_RANKS`) whose leading length is neither one nor the batch's rows, and a key
-    validity of each query head's own whose heads are neither one nor the call's, its queries of `shape`
-    `[B, Q, H, D]`: replicated whole beside the exchange's split rows or heads, or folded into a mask before
-    it, each shard would read another's (e.g. `[2, Q, R, 2]` runs or two rows' documents or lengths beside
-    four, two heads' validity beside four). Once, before any fold or exchange:
-    `dew.nn.attention._sequence_sharded` and `sequence_parallel_attention`."""
-    rows, heads = shape[0], shape[2]
+    batched rank (`BATCHED_RANKS`) whose leading length is neither one nor the batch's `rows`: replicated
+    whole beside the exchange's split rows, or folded into a mask before it, each shard would read
+    another's (e.g. `[2, Q, R, 2]` runs or two rows' documents or lengths beside four). Once, before any fold
+    or exchange: `dew.nn.attention._sequence_sharded` and `sequence_parallel_attention`. A key validity's
+    heads the call checks wherever it runs (`dew.nn.attention._key_heads_checked`)."""
     for name, held in ids.items():
         rank = _batched_rank(name, held)
         for leaf in jax.tree.leaves(held):
             if jnp.ndim(leaf) == rank and leaf.shape[0] not in (1, rows):
                 raise ValueError(f"{name} of shape {leaf.shape} leads with {leaf.shape[0]} rows beside the "
                                  f"call's {rows}")
-            if _per_head(name, leaf) and leaf.shape[1] not in (1, heads):
-                raise ValueError(f"{name} of shape {leaf.shape} holds {leaf.shape[1]} heads beside the "
-                                 f"call's {heads} query heads")
 
 
 def _striped_visibility(visibility: dict, shards: int, queries, shape: tuple[int, ...]) -> dict:
