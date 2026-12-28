@@ -18,13 +18,13 @@ import queue
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew._coordination import Produced
 from dew.batch import CONSUMED_COUNT, TOKENS, TRAINING_FLOPS, Batch, ConsumedCount, Settled
 from dew.checkpoints._step_records import (
     COMMITTED_TOKENS,
@@ -898,14 +898,15 @@ class LogWriter:
     point every process reaches alike (`raise_failure`), where it agrees on it, never on these threads."""
 
     def __init__(self) -> None:
-        self._reads: queue.SimpleQueue[tuple[Callable[[], Any], Callable[[Any], None], Future, Future] | None]
+        self._reads: queue.SimpleQueue[
+            tuple[Callable[[], Any], Callable[[Any], None], Produced, Produced] | None]
         self._reads = queue.SimpleQueue()
-        self._reports: queue.SimpleQueue[tuple[Any, Callable[[Any], None], Future] | None]
+        self._reports: queue.SimpleQueue[tuple[Any, Callable[[Any], None], Produced] | None]
         self._reports = queue.SimpleQueue()
         self._threads: tuple[threading.Thread, ...] = ()
-        self._writes: collections.deque[tuple[Future, Callable[[], bool]]] = collections.deque()
+        self._writes: collections.deque[tuple[Produced, Callable[[], bool]]] = collections.deque()
         # Each read's verdict on its steps' finiteness, delivered apart from its report (row 9022).
-        self._verdicts: collections.deque[tuple[Future, Callable[[], bool]]] = collections.deque()
+        self._verdicts: collections.deque[tuple[Produced, Callable[[], bool]]] = collections.deque()
         self.unchecked = 0
         """Writes handed over since the loop last waited on every one: alike on every process."""
         self.since: float | None = None
@@ -928,7 +929,7 @@ class LogWriter:
                              threading.Thread(target=self._report, name="dew-log-reporter", daemon=True))
             for thread in self._threads:
                 thread.start()
-        written, verdict = Future(), Future()
+        written, verdict = Produced(), Produced()
         self._reads.put((read, report, written, verdict))
         self._writes.append((written, ready))
         self._verdicts.append((verdict, ready))
@@ -969,7 +970,7 @@ class LogWriter:
             self.unchecked = 0
 
     @staticmethod
-    def _settled(pending: collections.deque[tuple[Future, Callable[[], bool]]], *, wait: bool,
+    def _settled(pending: collections.deque[tuple[Produced, Callable[[], bool]]], *, wait: bool,
                  ready_only: bool, keep: int | None = None) -> None:
         """Raise the first failure among `pending`'s done futures, in order, and drop them: waiting for every
         one where `wait`, else for each but the newest `keep` where it states that many, only for one that

@@ -11,13 +11,12 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future
 from typing import TYPE_CHECKING
 
 import jax
 
 from dew import _facts
-from dew._coordination import spanned
+from dew._coordination import Produced, spanned
 from dew._facts import Facts
 from dew._records import JSON
 from dew.nn.kernels import generation, refusals, restarts
@@ -111,7 +110,7 @@ def packaged(step: jax.stages.Compiled, companions: Mapping[str, jax.stages.Comp
 
 
 def keep(name: str, step: Callable[[], AheadOfTime | None], mesh: Mesh, reads: Facts, *, asked: str
-         ) -> Future[None] | None:
+         ) -> Produced[None] | None:
     """Keep what `step` packages by `name`, which a start that asks by `asked` finds it by too, with the facts
     the traces of its search `reads` of the process, which that start asks again (`found`), but those it is
     admitted by (`_ADMITTED`). On a thread of its own, which the process waits for as it ends: a run
@@ -140,7 +139,7 @@ def keep(name: str, step: Callable[[], AheadOfTime | None], mesh: Mesh, reads: F
         if asked != name:
             put(f"dew-start-{asked}", name.encode())
 
-    written: Future[None] = Future()
+    written: Produced[None] = Produced()
     # Running as its readers take it, so none cancels the write the others wait for.
     written.set_running_or_notify_cancel()
 

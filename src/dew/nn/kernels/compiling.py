@@ -28,6 +28,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import sdy, stablehlo
 
 from dew import _cache, _records, communicators
+from dew._coordination import Produced, interrupts_held, produced
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
 from dew.nn.kernels import generation, refusals, targets
 from dew.telemetry import hlo
@@ -454,31 +455,30 @@ _CHANGED = threading.Condition()
 """Held to read or change who holds a compile slot (`CompileSlots`), and what a step waits on (`Behind`)."""
 
 
-class Behind[T](Future[T]):
-    """What work that no step waits on leaves (`behind`): once one waits on it, for its result or its
-    failure, the work's compiles are a step's own (`CompileSlots`), as are those of the work it is part of
-    (`within`, held while it runs by that work alone: a program holds its compile for the process, and must
-    not hold with it what a server's work left)."""
+class Behind[T](Produced[T]):
+    """What work that no step waits on leaves (`behind`): once one waits on it (`ended`, for its result or its
+    failure among them), the work's compiles are a step's own (`CompileSlots`), as are those of the work it
+    is part of (`within`, held while it runs by that work alone: a program holds its compile for the
+    process, and must not hold with it what a server's work left). Waited on as an interrupt lands
+    (`Produced`), its wait said before it blocks (row 20854)."""
 
     def __init__(self, within: "Behind | None" = None) -> None:
         super().__init__()
         self.awaited, self.within = False, (lambda: None) if within is None else weakref.ref(within)
 
     def _waited_on(self) -> None:
-        if not self.done():
-            with _CHANGED:
-                self.awaited = True
-                _CHANGED.notify_all()
-            if (within := self.within()) is not None:
-                within._waited_on()
+        # The waiting thread's, the main one among them: `_CHANGED` taken with interrupts held.
+        with interrupts_held():
+            if not self.done():
+                with _CHANGED:
+                    self.awaited = True
+                    _CHANGED.notify_all()
+                if (within := self.within()) is not None:
+                    within._waited_on()
 
-    def result(self, timeout: float | None = None) -> T:
+    def ended(self, timeout: float | None = None) -> bool:
         self._waited_on()
-        return super().result(timeout)
-
-    def exception(self, timeout: float | None = None) -> BaseException | None:
-        self._waited_on()
-        return super().exception(timeout)
+        return super().ended(timeout)
 
 
 _BEHIND: contextvars.ContextVar[Behind | None] = _cache.untraced(
@@ -647,7 +647,7 @@ class CompiledOnce:
     once among them (`compiled`)."""
 
     def __init__(self) -> None:
-        self.held: dict[Hashable, Future[jax.stages.Compiled]] = {}
+        self.held: dict[Hashable, Produced[jax.stages.Compiled]] = {}
         self.lock = threading.Lock()
 
     @staticmethod
@@ -665,7 +665,7 @@ class CompiledOnce:
         with self.lock:
             pending = self.held.get(key)
             if mine := pending is None:
-                pending = self.held[key] = Future()
+                pending = self.held[key] = Produced()
         if not mine:
             return pending.result()
         try:
@@ -971,7 +971,7 @@ def independent[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
 
 
 def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
-                    contexts: Sequence[Enter] | None = None) -> list[Future[R]]:
+                    contexts: Sequence[Enter] | None = None) -> list[Produced[R]]:
     """Submit under each source's JAX settings, or this thread's, and a copy of the caller's
     Python context. The tuner reads each candidate's failure separately."""
     from dew import _cache, _facts
@@ -988,7 +988,7 @@ def submitted[S, R](sources: Sequence[S], compile_one: Callable[[S], R], *,
             return compile_one(source)
 
     with ThreadPoolExecutor(min(len(sources), compile_threads()), thread_name_prefix="dew-compile") as pool:
-        return [pool.submit(contextvars.copy_context().run, run, source, enter)
+        return [produced(pool, functools.partial(contextvars.copy_context().run, run, source, enter))
                 for source, enter in zip(sources, contexts, strict=True)]
 
 

@@ -23,14 +23,13 @@ import re
 import threading
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
-from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 import numpy as np
 
-from dew._coordination import begun_behind, interrupts_held, outcome
+from dew._coordination import Produced, begun_behind, interrupts_held
 from dew.telemetry import hlo
 from dew.telemetry.compiles import (
     compilation_cache_counts as compilation_cache_counts,
@@ -1471,10 +1470,10 @@ def step_flops(compiled: jax.stages.Compiled) -> StepFlops | None:
     module contains a loop whose length neither XLA states nor its counter
     gives, since the count would then be the body's, not the run's. The count `counting` begins, waited for.
     """
-    return outcome(counting(compiled))
+    return counting(compiled).result()
 
 
-def counting(compiled: jax.stages.Compiled) -> Future[StepFlops | None]:
+def counting(compiled: jax.stages.Compiled) -> Produced[StepFlops | None]:
     """`step_flops(compiled)` counted on a thread of its own, begun at the first ask and held once an
     executable, as `compiled_memory` reads its analysis: a trainer's refits read their kept step's (PF03: its
     module walked again at each fit). A run's plan begins its step's as it takes the plan, and what reads the
@@ -1488,7 +1487,7 @@ def counting(compiled: jax.stages.Compiled) -> Future[StepFlops | None]:
             if held is not None:
                 return held
             # Running as its readers take it, so none cancels the count the others wait for.
-            held = _COUNTED[compiled] = Future()
+            held = _COUNTED[compiled] = Produced()
             held.set_running_or_notify_cancel()
         # In the asker's context, so a count asked within `hlo.modules_held` reads the modules its other
         # readers read; behind the asker as a compile is, which the process's end waits for, as it waits for
@@ -1511,7 +1510,7 @@ def _waiting() -> None:
     logging.getLogger(__name__).info("the process's end waits for a step's FLOP count")
 
 
-def _count_into(compiled: jax.stages.Compiled, held: Future[StepFlops | None]) -> None:
+def _count_into(compiled: jax.stages.Compiled, held: Produced[StepFlops | None]) -> None:
     """`compiled`'s count (`hlo_flops`) into `held`, or the error that ended it (`_failed`)."""
     try:
         flops = hlo_flops(compiled)
@@ -1521,7 +1520,7 @@ def _count_into(compiled: jax.stages.Compiled, held: Future[StepFlops | None]) -
         held.set_result(flops)
 
 
-def _failed(compiled: jax.stages.Compiled, held: Future[StepFlops | None], failed: BaseException) -> None:
+def _failed(compiled: jax.stages.Compiled, held: Produced[StepFlops | None], failed: BaseException) -> None:
     """`held`, `compiled`'s count, ended by `failed`, and let go of: the error's traceback holds `compiled`,
     which its weak key would then never free, and a later ask counts again. Ended past `_COUNTING`, as its
     count's are (`_count_into`): a future runs its readers' callbacks as it ends, and one asking for a count
@@ -1532,7 +1531,7 @@ def _failed(compiled: jax.stages.Compiled, held: Future[StepFlops | None], faile
     held.set_exception(failed)
 
 
-_COUNTED: weakref.WeakKeyDictionary[jax.stages.Compiled, Future[StepFlops | None]] = (
+_COUNTED: weakref.WeakKeyDictionary[jax.stages.Compiled, Produced[StepFlops | None]] = (
     weakref.WeakKeyDictionary())
 _COUNTING = threading.Lock()
 
@@ -1544,13 +1543,13 @@ class CountedFlops:
     with `bounded`, the program's hardware work the bound of its calls' (`StepFlops.bounded`: a step at its
     pass count's cap, `dew.training.compiler.DrawingStep`)."""
 
-    count: Future[StepFlops | None]
+    count: Produced[StepFlops | None]
     calls: int = 1
     bounded: bool = False
 
     def result(self) -> StepFlops | None:
         """These calls' FLOPs, their count waited for; None where it counted none."""
-        flops = outcome(self.count)
+        flops = self.count.result()
         if flops is None:
             return None
         flops = self.calls * flops

@@ -11,7 +11,6 @@ import json
 import logging
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from concurrent import futures
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
@@ -22,10 +21,10 @@ from dew import _facts
 from dew._cache import Carried, untraced
 from dew._cleanup import attempted
 from dew._coordination import (
+    Produced,
     agreed,
     agreed_count,
     agreed_values,
-    ended,
     from_every_process,
     interrupts_held,
     interrupts_let,
@@ -919,7 +918,7 @@ class _PretraceInfo(NamedTuple):
             staging_sites=self.staging_sites, split=split, rung=self.rung, examples=self.examples)
 
 
-type Kept = futures.Future[None] | futures.Future[StepFlops | None]
+type Kept = Produced[None] | Produced[StepFlops | None]
 """What a run's end waits for (`StepCompiler.steps_kept`): a kept step's or a rung record's write, or a plan's
 FLOP count."""
 
@@ -1335,7 +1334,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         self, stepping: Stepping[L, E], state: TrainState, batch: Batch, mesh: Mesh,
         candidates: Sequence[int], links: Mapping[str, Link], placed: Variables, *,
         unplaced: int | Restoring | None, consume: bool,
-    ) -> tuple[Planned, futures.Future[StepFlops | None], JSON, Validation, Callable[[], None]] | None:
+    ) -> tuple[Planned, Produced[StepFlops | None], JSON, Validation, Callable[[], None]] | None:
         """Probe pre-trace AOT admission without tracing loss or mutating the compiler rung on miss
         (rows 18790, 18791, 18878)."""
         settings = stepping.settings
@@ -1475,7 +1474,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # The start's own compile, begun beside the search (`begun`), ended: its scratch held in the
             # allocators no more, which a reading during it counts (row 11712's review).
             if begun is not None:
-                ended(begun.attempt)
+                begun.attempt.ended()
             devices = local_devices(mesh)
 
             def beyond(probe: Probe) -> bool:
@@ -1644,7 +1643,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         return kept
 
     def _counting(self, recorded: JSON, executable: jax.stages.Compiled, named: str | None
-                  ) -> futures.Future[StepFlops | None]:
+                  ) -> Produced[StepFlops | None]:
         """The FLOP count of a plan's step (`plan_flops`), waited for at the end of the run it is planned for
         (`steps_kept`) from the moment it begins, whether the run takes the plan or not: a provisional plan
         searched again or abandoned, or one whose recording raised, leaves no count running past the run."""
@@ -1655,7 +1654,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         return flops
 
     def _rung_kept(self, record_path: Path | None, key: Mapping[str, JSON], recorded: JSON,
-                   rung: dict[str, JSON], named: str | None, flops: futures.Future[StepFlops | None]
+                   rung: dict[str, JSON], named: str | None, flops: Produced[StepFlops | None]
                    ) -> Callable[[], None]:
         """What keeps the plan's `rung` with its step's FLOPs at `record_path` (`kept_counted`), called as a
         run takes the plan: written as their count is done, which a run's first steps do not wait for, and
@@ -1665,7 +1664,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         return functools.partial(self._keep_rung, record_path, key, recorded, rung, named, flops)
 
     def _keep_rung(self, record_path: Path, key: Mapping[str, JSON], recorded: JSON, rung: dict[str, JSON],
-                   named: str | None, flops: futures.Future[StepFlops | None]) -> None:
+                   named: str | None, flops: Produced[StepFlops | None]) -> None:
         """`kept_counted`'s write, handed to the run's drain (`steps_kept`) as it is registered, interrupts
         held (`interrupts_held`): one landing between left the drain waiting on the count alone, the run
         unwinding while its record was written and its failure lost (row 20811's review)."""
@@ -1692,31 +1691,27 @@ class StepCompiler[L, E](Ladder[L, E]):
 
     def drained[*Given, T](self, compile: Callable[[*Given], T], *given: *Given) -> T:
         """A public compile's step (`Trainer.compile`, `compile(*given)`) once what its plans began is done
-        (`steps_kept_after`: their FLOP counts, the steps and records they keep), a failure of theirs its
+        (`kept_after`: their FLOP counts, the steps and records they keep), a failure of theirs its
         own, none left for a later compile, fit or build; its outcome agreed by every process (`agreed`), so
         one whose drain failed alone is heard by its peers, not left to hang them at a first collective."""
-        def done() -> T:
-            with self.steps_kept_after():
-                return compile(*given)
+        return agreed("compile", lambda: self.kept_after(lambda: compile(*given)))
 
-        return agreed("compile", done)
-
-    @contextlib.contextmanager
-    def steps_kept_after(self) -> Iterator[None]:
-        """Within it a build (`dew.training.ahead.compile_ahead`, a public compile, a fit) whose end, failed
-        or not, waits for what its plans kept and counted (`steps_kept`): a failed build's own failure stays
+    def kept_after[T](self, build: Callable[[], T]) -> T:
+        """`build()`, a build (`dew.training.ahead.compile_ahead`, a public compile, a fit), its end, failed
+        or not, waiting for what its plans kept and counted (`steps_kept`): a failed build's own failure stays
         the one raised, theirs noted on it, and none is left to fail the trainer's next build. Interrupts are
-        held from before the build begins anything and let in for the build alone (`interrupts_let`), so one
-        lands in the build or past its drain, never between, where it would leave the build's work, and its
-        failure, to the next build's drain (row 20823)."""
+        held from before the build begins anything and let in for its call alone (`interrupts_let`), the
+        drain in this same frame, so one lands in the build or past its drain, never between, where it would
+        leave the build's work, and its failure, to the next build's drain (row 20823): a block's exit would
+        begin as a call still letting them in, raised there before its drain (row 20855)."""
         with interrupts_held():
             try:
-                with interrupts_let():
-                    yield
+                built = interrupts_let(build)
             except BaseException as failed:
                 attempted([("Kept step", self.steps_kept)], primary=failed)
                 raise
             self.steps_kept()
+            return built
 
     @contextlib.contextmanager
     def _kept(self, stepping: Stepping, state: TrainState, batch: Batch, candidates: Sequence[int]
@@ -1903,7 +1898,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                  mesh: Mesh, schedule: Schedule, resumed: JSON, trials: Trials | None,
                  frontier: bool, unplaced: int | Restoring | None, provisional: bool,
                  placed: Variables | None = None
-                 ) -> tuple[Planned, futures.Future[StepFlops | None], JSON, Validation, Callable[[], None]]:
+                 ) -> tuple[Planned, Produced[StepFlops | None], JSON, Validation, Callable[[], None]]:
         """Plan the step from its saved rung, report its FLOPs and validate the state it keeps."""
         settings = stepping.settings
         replicated = NamedSharding(mesh, P())
@@ -2108,7 +2103,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         record_path, key, recorded: JSON, frontier: bool, *,
         unplaced: int | Restoring | None = None, consume: bool = True, agreed_ready: bool = False,
         links: Mapping[str, Link] | None = None,
-    ) -> tuple[Planned, futures.Future[StepFlops | None], JSON, Validation, Callable[[], None]] | None:
+    ) -> tuple[Planned, Produced[StepFlops | None], JSON, Validation, Callable[[], None]] | None:
         """Load a validated `AheadOfTime` executable without tracing JAX, Rime, or Mosaic when its
         `pretrace_key` matches live inputs, topology, autotune state, links, examples budget, and rung
         (rows 18761, 18790, 18875, 18878, 18879)."""

@@ -7,8 +7,9 @@ the certified launches beside it, this module's lock always after that one."""
 
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple
+
+from dew._coordination import Produced
 
 if TYPE_CHECKING:
     from dew.nn.kernels.verdict_store import Verdict
@@ -24,7 +25,7 @@ class Lowering(NamedTuple):
     context, so whichever thread asks first runs it (`ran`); None for a certification in turn, its own
     caller's to run (`reserved`, `finished`)."""
 
-    future: Future[Result]
+    future: Produced[Result]
     work: Callable[[], Result] | None
 
 
@@ -40,7 +41,7 @@ def reserved(key: tuple, work: Callable[[], Result] | None = None) -> tuple[Lowe
     with _LOCK:
         if (found := _UNDER_WAY.get(key)) is not None:
             return found, False
-        made = _UNDER_WAY[key] = Lowering(Future(), work)
+        made = _UNDER_WAY[key] = Lowering(Produced(), work)
         if work is None:
             made.future.set_running_or_notify_cancel()
         return made, True
@@ -68,7 +69,7 @@ def finished(key: tuple, lowering: Lowering, work: Callable[[], Result]) -> None
         lowering.future.set_exception(error)
 
 
-def withdrawn(key: tuple, future: Future | None = None) -> None:
+def withdrawn(key: tuple, future: Produced | None = None) -> None:
     """`key`'s lowering under way (that of `future`, where given) no longer read: kept, found uncertified,
     failed, or left unsettled by its block."""
     with _LOCK:

@@ -1324,10 +1324,10 @@ class Trainer(Generic[Loss, Effects]):
             # One inventory from placement through return. Checkpoint saves and
             # the final stored state can use the same unstack executables.
             with self._taking():
-                # Its plans' work drained as its loop ends, its own (`steps_kept_after`), before it closes.
-                with exited(closing), self._compiler.steps_kept_after():
-                    with streaming.noting(self):
-                        trained = self._training_loop(plan, run, profiler, profile, scope, state)
+                # Its plans' work drained as its loop ends, its own (`kept_after`), before it closes.
+                with exited(closing), streaming.noting(self):
+                    trained = self._compiler.kept_after(
+                        lambda: self._training_loop(plan, run, profiler, profile, scope, state))
                     trained = dataclasses.replace(trained, compute=None)
                     if plan.restore_best and run.preempted is None:
                         trained = self._best_model(trained, run)

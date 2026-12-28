@@ -643,7 +643,7 @@ def start_compiling(start: StartBuild, initializer: Initializer, key: jax.ShapeD
     if program.keeps():
         return None
     with drawing():
-        return compiling(program, *arguments, key)
+        return compiling(program, *arguments, key).begin()
 
 
 def _start_shapes(start: StartBuild, initializer: Initializer, abstract: TrainState,

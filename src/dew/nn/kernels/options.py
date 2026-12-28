@@ -20,7 +20,6 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
-from concurrent.futures import Future
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, Protocol, TypedDict, Unpack
 
 import jax
@@ -41,6 +40,7 @@ from jax.sharding import (
 )
 
 from dew import _cache, _environment, _facts, _records, _stated, communicators
+from dew._coordination import Produced, begun_behind
 from dew._devices import deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._rime import facts as _rime_facts
@@ -513,7 +513,7 @@ class Compiling:
     program: Callable
     abstract: Hashable | None
     lowered: jax.stages.Lowered
-    attempt: Future
+    attempt: Produced
     offline: bool
     policy: tuple
     options_key: str = ""
@@ -523,6 +523,18 @@ class Compiling:
     another's."""
     reads: Facts = dataclasses.field(default_factory=dict)
     """The facts its trace read (`_facts.recording`), a Dew program's."""
+    start: Callable[[], object] | None = dataclasses.field(default=None, compare=False, repr=False)
+    """What begins its compile's thread (`begin`); None where none compiles (a program handed compiled)."""
+
+    def begin(self) -> Compiling:
+        """Its compile begun in a thread of its own (`compiling`), where one is to run, and itself: called
+        once, by whoever publishes it, with interrupts held and its publication with it, so none lands
+        between a compile running and its publication (`dew.checkpoints._state_trees.compile_ahead`; row
+        20856: one landing there let the compile's reservation go, so no wait saw it and a later save began
+        it again)."""
+        if self.start is not None:
+            self.start()
+        return self
 
 
 @functools.cache
@@ -538,12 +550,13 @@ def pallas_backends_imported() -> None:
 
 
 def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
-    """`program` lowered here over these arguments (arrays or shapes), its first compile begun in a daemon
-    thread of its own (`compiling.attempted`: XLA's compile alone, which releases the GIL) so it compiles
-    while this thread runs on. `attempting` takes it; the process's exit waits for it where it still runs,
-    saying so (`dew._coordination.begun_behind`), so a run refused or stopped before taking it exits once
-    the compile ends, never through a compile XLA's exit tears down under it. A program a block hands
-    compiled (`taking`: a file of programs compiled ahead) is that executable, its thread none."""
+    """`program` lowered here over these arguments (arrays or shapes), its first compile to begin in a daemon
+    thread of its own (`Compiling.begin`; `compiling.attempted`: XLA's compile alone, which releases the
+    GIL) so it compiles while this thread runs on. `attempting` takes it; the process's exit waits for it
+    where it still runs, saying so (`dew._coordination.begun_behind`), so a run refused or stopped before
+    taking it exits once the compile ends, never through a compile XLA's exit tears down under it. A
+    program a block hands compiled (`taking`: a file of programs compiled ahead) is that executable, its
+    thread none."""
     from dew.nn.kernels import compiling
 
     pallas_backends_imported()
@@ -552,7 +565,7 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
     traced, refused, reads = (program._snapshot_trace(args, kwargs) if isinstance(program, OuterProgram)
                               else (program.trace(*args, **kwargs), None, {}))
     lowered = traced.lower()
-    attempt: Future = compiling.Behind()
+    attempt = compiling.Behind()
     abstract = program.abstract_of(args, kwargs) if isinstance(program, OuterProgram) else None
     offline = compiling.offline(compiling.devices_of(lowered) or ())
     policy = compiler_policy(compiling.overrides(lowered, None))
@@ -567,8 +580,6 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
 
     # Its compile runs inside jaxlib: the process's exit waits for it (`begun_behind`), so neither JAX's
     # exit cleanup nor the C runtime's exit tears XLA down under it.
-    from dew._coordination import begun_behind
-
     def said() -> None:
         _log.warning("the process waits to exit for a program's compile it began beside its work, still "
                      "running")
@@ -586,9 +597,9 @@ def compiling(program: OuterProgram, *args, **kwargs) -> Compiling:
             # Its reader raises it (`attempting`).
             attempt.set_exception(error)
 
-    begun_behind(attempted, name="dew-compile-ahead", waiting=said)
     return Compiling(program, abstract, lowered, attempt, offline, policy, options_key=options_key,
-                     refused=refused, reads=reads)
+                     refused=refused, reads=reads,
+                     start=functools.partial(begun_behind, attempted, name="dew-compile-ahead", waiting=said))
 
 
 _ATTEMPTING: contextvars.ContextVar[Compiling | None] = _cache.untraced(
@@ -760,7 +771,7 @@ class _Lowering:
 
     program: OuterProgram
     key: tuple[Hashable, tuple]
-    pending: Future[_Kept | None]
+    pending: Produced[_Kept | None]
     lowered: jax.stages.Lowered
     args: tuple
     kwargs: dict
@@ -1094,7 +1105,7 @@ class OuterProgram:
         # Every compile, in flight or settled, by its call's key and the refusals it began under
         # (`_reserved`), its future answering with what it kept (`_Kept`), the least recently used first and
         # at most `CACHED` (`_bounded`).
-        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Future[_Kept | None]] = (
+        self._compiles: collections.OrderedDict[tuple[Hashable, tuple], Produced[_Kept | None]] = (
             collections.OrderedDict())
         # What each call's key runs, read without the lock: a call of a signature compiled before costs its
         # key and a lookup (row 3326) and, where a refusal moved the registry since, the refusals its trace
@@ -1459,7 +1470,7 @@ class OuterProgram:
         with _ran(self, executable, args, kwargs):
             return communicators.called(executable, call)
 
-    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Future[_Kept | None], bool]:
+    def _reserved(self, key: tuple[Hashable, tuple]) -> tuple[Produced[_Kept | None], bool]:
         """Reserve a compile once. Existing callers share its future until release or invalidation, and one
         that waits on it waits on the work behind the steps that owns it (`compiling.Behind`)."""
         from dew.nn.kernels import compiling
@@ -1537,7 +1548,7 @@ class OuterProgram:
         variants = together.setdefault((id(self), key), [])
         if variants:
             held = next((call for call in reversed(variants) if _holds(call.reads, key[1])), None)
-            pending = held.pending if held is not None else Future()
+            pending = held.pending if held is not None else Produced()
             # Keep the last requested variant for live dispatch. Neither a release nor another
             # owner's reservation can be undone by this batch.
             if held is None or len(variants) > 1:
@@ -1578,7 +1589,7 @@ class OuterProgram:
                                   restart=restart, ahead=ahead))
         return outputs, pending, None
 
-    def _settle(self, reserved: tuple[Hashable, tuple], pending: Future[_Kept | None],
+    def _settle(self, reserved: tuple[Hashable, tuple], pending: Produced[_Kept | None],
                 executable: jax.stages.Compiled, settled: _Accepted,
                 args: tuple, kwargs: dict, digest: str | None = None) -> _Kept:
         """Publish only under the refusal snapshot and facts of the lowering the compiler accepted.
@@ -1598,7 +1609,7 @@ class OuterProgram:
                 del self._compiles[reserved]
                 owns = accepted not in self._compiles
                 if owns:
-                    answered: Future[_Kept | None] = Future()
+                    answered: Produced[_Kept | None] = Produced()
                     answered.set_result(kept)
                     self._compiles[accepted] = answered
             if owns:
@@ -1644,7 +1655,7 @@ class OuterProgram:
                 if kept.executable is executable:
                     kept.executable = replacement
 
-    def _released(self, key: tuple[Hashable, tuple], pending: Future[_Kept | None],
+    def _released(self, key: tuple[Hashable, tuple], pending: Produced[_Kept | None],
                   failure: BaseException) -> None:
         """Fail the compile reserved under `key` (`_reserved`: a call's key and the refusals it began under),
         the program keeping none."""

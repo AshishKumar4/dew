@@ -6,7 +6,6 @@ through them."""
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import functools
 import logging
@@ -21,7 +20,7 @@ import numpy as np
 import orbax.checkpoint as ocp
 
 from dew import _records
-from dew._coordination import ended, interrupts_held
+from dew._coordination import Produced, interrupts_held
 from dew._devices import deviceless
 from dew._records import JSON, record
 from dew.batch import Variables, under_roots
@@ -334,8 +333,18 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
     checkpoint (`ahead_done` waits for it, as does a process's exit): a restore's decode, a stage-local
     state's restack and unstack, taken where a file of programs compiled ahead hands it. Where programs are
     collected over devices none attached (`options.collecting` in a build compiled ahead) it compiles with
-    them, here, so the build's file holds it for the resume it starts. A compile ahead that fails is no
-    failed save: it is logged, and the resume compiles the program as it would have."""
+    them, here, into each build's own collection, by the program's own cache: a reservation for the process
+    would leave every later build's file without it (row 20858). A compile ahead that fails is no failed
+    save: it is logged, and the resume compiles the program as it would have."""
+    if options.collected():
+        devices = [device for leaf in jax.tree.leaves((args, kwargs))
+                   if (placed := getattr(leaf, "sharding", None)) is not None for device in placed.device_set]
+        if devices and all(map(deviceless, devices)):
+            try:
+                made()(*args, **kwargs)
+            except (Unlowerable, jax.errors.JaxRuntimeError) as refused:
+                _not_ahead(what, key, refused)
+            return
     scoped = (jax.config.jax_compilation_cache_dir, key)
     reserved = False
     try:
@@ -348,18 +357,14 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
             reserved = True
         began = time.perf_counter()
         try:
-            if options.collected() and _deviceless(args, kwargs):
-                made()(*args, **kwargs)
-                return
             begun = options.compiling(made(), *args, **kwargs)
         except (Unlowerable, jax.errors.JaxRuntimeError) as refused:
             # A lowering refused (a placement no launch lowers for, XLA's refusal) fails no save: the resume
             # compiles the program as it would have, and no later save lowers it again.
-            logger.warning("%s %s did not lower ahead; a resume compiles it\n%s", what, key,
-                           traceback_text(refused))
+            _not_ahead(what, key, refused)
             return
 
-        def compiled(attempt: concurrent.futures.Future) -> None:
+        def compiled(attempt: Produced) -> None:
             # XLA's refusal of the compile (its memory, its device), which the attempt holds as its error
             # (`compiling.Attempt`): the resume compiles it as it would.
             refused = attempt.exception() or attempt.result().error
@@ -369,10 +374,11 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
             else:
                 logger.info("compiled %s ahead, off the step, in %.3f s", what, time.perf_counter() - began)
 
-        # Published with its end's registration, interrupts held: never as an interrupt can leave the
-        # attempt's condition taken (`dew._coordination.ended`), which would hold the compile's end, and the
-        # process's, for ever.
+        # Its compile begun, published and its end registered in one hold: an interrupt landing between a
+        # compile begun and its publication let its reservation go, so no wait saw the compile and a later
+        # save began it again (row 20856). Its lowering, before, stays interruptible.
         with interrupts_held():
+            begun.begin()
             with _AHEAD_LOCK:
                 _AHEAD[scoped] = begun
             begun.attempt.add_done_callback(compiled)
@@ -388,17 +394,11 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
         # A global program votes on its cache key across ranks. Background threads racing for
         # bounded compile slots can each hold the slot needed by another rank's vote. Complete
         # each request in tree order before submitting another or starting a foreground compile.
-        ended(begun.attempt)
+        begun.attempt.ended()
 
 
-def _deviceless(args: tuple, kwargs: dict) -> bool:
-    """Whether every device the placed of `args` and `kwargs` sit on is one none attached
-    (`dew._devices.deviceless`), and some sit on one. A function of its own: an interrupt landing on its
-    loop's back edge, where Python takes a signal, is raised at its call, which the reservation's owner
-    (`compile_ahead`) handles; inlined there, the back edge's instruction has no handler."""
-    devices = [device for leaf in jax.tree.leaves((args, kwargs))
-               if (placed := getattr(leaf, "sharding", None)) is not None for device in placed.device_set]
-    return bool(devices) and all(map(deviceless, devices))
+def _not_ahead(what: str, key: tuple, refused: BaseException) -> None:
+    logger.warning("%s %s did not lower ahead; a resume compiles it\n%s", what, key, traceback_text(refused))
 
 
 def decoded_ahead(planes: jax.Array, live: jax.Array, dtype, encoding: str = DELTA_ENCODING) -> None:
@@ -419,7 +419,7 @@ def ahead_done() -> None:
     with interrupts_held(), _AHEAD_LOCK:
         begun = [compiling.attempt for compiling in _AHEAD.values() if compiling is not None]
     for attempt in begun:
-        ended(attempt)
+        attempt.ended()
 
 
 def _planes_sharding(sharding):

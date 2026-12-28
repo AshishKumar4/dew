@@ -3,16 +3,17 @@
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import logging
 import time
 from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Protocol
 
 import jax
 
 from dew._cache import carried
-from dew._coordination import agreed_same
+from dew._coordination import Produced, agreed_same, produced
 from dew._records import JSON
 from dew.data.compile import fitted
 from dew.data.dataset import Loader
@@ -35,10 +36,12 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 
-def submit[T](pool: ThreadPoolExecutor, work: Callable[[], T]) -> Future[T]:
+def submit[T](pool: ThreadPoolExecutor, work: Callable[[], T]) -> Produced[T]:
     """Run a fit worker in the caller's trace context. JAX keeps its concrete and abstract
     meshes in thread locals apart from the settings `carried` captures. Both contribute
-    to a lowering's key, including a state draw already lowered on the caller."""
+    to a lowering's key, including a state draw already lowered on the caller. Its future
+    the main thread reads as an interrupt lands (`dew._coordination.produced`): a restore's,
+    a later phase's plan, an evaluation's warmup (row 20854)."""
     concrete, abstract = jax.sharding.get_mesh(), jax.sharding.get_abstract_mesh()
     enter = carried()
 
@@ -46,7 +49,7 @@ def submit[T](pool: ThreadPoolExecutor, work: Callable[[], T]) -> Future[T]:
         with jax.set_mesh(concrete), jax.sharding.use_abstract_mesh(abstract), enter():
             return work()
 
-    return pool.submit(contextvars.copy_context().run, under)
+    return produced(pool, functools.partial(contextvars.copy_context().run, under))
 
 
 class _Announced(Costs):
@@ -118,7 +121,7 @@ class Startup:
             _log.info("%s took %.1f s", doing, took)
 
     @contextlib.contextmanager
-    def beside[T](self, name: str, work: Callable[[], T]) -> Iterator[Future[T]]:
+    def beside[T](self, name: str, work: Callable[[], T]) -> Iterator[Produced[T]]:
         """Run a startup task in the caller's context, its trace-affecting states and logical axes among it
         (`carried`, as the evaluation warmup runs), and drain it before its resources close: a resume's
         read traces its decode under the states the save that compiled it ahead traced it under (row
@@ -187,7 +190,7 @@ class Warmup:
     seconds: float = 0.
     waiting: float = 0.
     work: dict[str, float] = dataclasses.field(default_factory=dict)
-    pending: tuple[ThreadPoolExecutor, Future[None]] | None = None
+    pending: tuple[ThreadPoolExecutor, Produced[None]] | None = None
     began: float | None = None
     ended: float | None = None
 
