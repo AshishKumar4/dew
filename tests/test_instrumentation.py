@@ -4,14 +4,19 @@ None of the performance work is evaluable without these numbers, so they get
 the same treatment as the training maths.
 """
 
+import contextlib
 import functools
 import gc
 import itertools
 import json
 import os
 import pathlib
+import signal
+import sys
 import threading
 import time
+import types
+from collections.abc import Callable, Iterator
 
 import jax
 import jax.numpy as jnp
@@ -432,57 +437,127 @@ def test_a_count_whose_start_is_interrupted_once_its_thread_runs_counts_nothing_
     assert later is not None and later.model == 128.0
 
 
-def test_an_interrupt_at_each_call_of_a_counts_start_ends_its_count_once_and_leaves_no_work_waiting(
-        monkeypatch):
-    """An interrupt landing at each call a FLOP count's start makes, where Python takes a signal (as the call
-    begins, or as a builtin's returns), ends the count's future once, its thread raising nothing, leaves no
-    work the process's end would wait on for ever, and a later ask counts anew (row 20799: one landing inside
-    the event that told the count's thread its start had settled left that thread asleep, and the process's
-    end waiting for it)."""
-    import sys
-    import types
+@contextlib.contextmanager
+def _an_interrupt_at(landing: int, *functions: Callable[..., object]) -> Iterator[list[int]]:
+    """A SIGINT raised at the `landing`-th call event of `functions`' own frames, Python's own handler taking
+    it: as a call one makes begins, or as a builtin one calls returns, where Python runs a signal's handler.
+    The events are counted in the list it gives, so a block that saw no more than `landing` ran whole."""
+    codes = {function.__code__ for function in functions}
+    calls = [0]
 
+    def interrupting(frame: types.FrameType, event: str, _: object) -> None:
+        caller = frame.f_back if event == "call" else frame
+        if event in ("call", "c_return") and caller is not None and caller.f_code in codes:
+            calls[0] += 1
+            if calls[0] == landing + 1:
+                signal.raise_signal(signal.SIGINT)
+
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    sys.setprofile(interrupting)
+    try:
+        yield calls
+    finally:
+        sys.setprofile(None)
+        signal.signal(signal.SIGINT, handler)
+
+
+def test_an_interrupt_at_each_call_of_a_counts_ask_ends_its_count_once_and_leaves_no_work_waiting(
+        monkeypatch):
+    """An interrupt landing at each call a FLOP count's ask and its start make (`counting`, `begun_behind`)
+    leaves the count held and begun, or neither: its thread raising nothing, no work the process's end would
+    wait on for ever, and a later ask counted (row 20799: one inside the event that told the count's thread
+    its start had settled left that thread asleep; row 20810: one past the count's publication, before its
+    start, left a count nothing ends, which every later ask waited on)."""
     from dew._coordination import begun_behind, work_finished
     from dew.telemetry.instrumentation import counting
 
-    class Interrupted(BaseException):
-        """A signal's `KeyboardInterrupt`."""
-
     raised: list[threading.ExceptHookArgs] = []
     monkeypatch.setattr(threading, "excepthook", raised.append)
-    landing = calls = 0
-
-    def interrupting(frame: types.FrameType, event: str, _: object) -> None:
-        nonlocal calls
-        caller = frame.f_back if event == "call" else frame
-        if event in ("call", "c_return") and caller is not None and caller.f_code is begun_behind.__code__:
-            calls += 1
-            if calls == landing + 1:
-                raise Interrupted
-
+    landing = 0
     while True:
         compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
-        calls = 0
-        sys.setprofile(interrupting)
-        try:
-            counting(compiled)
-        except Interrupted:
-            interrupted = True
-        else:
-            interrupted = False
-        finally:
-            sys.setprofile(None)
-        assert interrupted == (calls > landing)
+        with _an_interrupt_at(landing, counting, begun_behind) as calls:
+            try:
+                counting(compiled)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
         waited = threading.Thread(target=work_finished, daemon=True)
         waited.start()
         waited.join(60)
-        assert not waited.is_alive(), f"an interrupt at the start's call {landing} left work waiting for ever"
+        assert not waited.is_alive(), f"an interrupt at the ask's call {landing} left work waiting for ever"
         later = counting(compiled).result(timeout=60)
         assert later is not None and later.model == 128.0
         if not interrupted:
             break
         landing += 1
     assert landing > 1 and not raised
+
+
+def test_a_counts_reader_asking_for_it_again_as_it_ends_takes_it(monkeypatch):
+    """A reader of a FLOP count called back as the count ends (`Future.add_done_callback`, registered while
+    it runs) may ask for that count again, and takes it, the count ending its future past the lock its asks
+    take (row 20809: the count ended it holding `_COUNTING`, which the callback's ask then waited on for
+    ever)."""
+    from dew.telemetry.instrumentation import counting
+
+    compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
+    asked: list[StepFlops | None] = []
+    took, released = threading.Event(), threading.Event()
+    executable = jax.stages.Compiled.runtime_executable
+
+    def held_back(program: jax.stages.Compiled):
+        released.wait(60)
+        return executable(program)
+
+    def again(_: object) -> None:
+        asked.append(counting(compiled).result())
+        took.set()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(jax.stages.Compiled, "runtime_executable", held_back)
+        counting(compiled).add_done_callback(again)
+        released.set()
+        assert took.wait(60)
+    assert asked[0] is not None and asked[0].model == 128.0
+
+
+def test_an_interrupt_at_each_call_of_a_rung_records_write_leaves_the_next_write_of_its_path_to_end(
+        tmp_path):
+    """An interrupt landing at each call a rung record's pending write makes as it registers
+    (`rungs.kept_counted`) leaves it registered and begun on its count, or neither: the next plan's write
+    of the same record ends once its count does, the record its rung (row 20811: one past its registration,
+    before it was begun on the count, left a write nothing ends, which the next read and write of the record
+    waited on for ever)."""
+    from concurrent import futures
+
+    from dew import _cache
+    from dew.training import rungs
+
+    landing = 0
+    while True:
+        record = tmp_path / f"rung-{landing}.json"
+        pending: futures.Future[StepFlops | None] = futures.Future()
+        with _an_interrupt_at(landing, rungs.kept_counted) as calls:
+            try:
+                rungs.kept_counted(record, {"step": "x"}, None, {"split": 1}, None, pending)
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+        assert interrupted == (calls[0] > landing)
+        later: futures.Future[StepFlops | None] = futures.Future()
+        written = rungs.kept_counted(record, {"step": "x"}, None, {"split": 2}, None, later)
+        pending.set_result(None)
+        later.set_result(None)
+        assert written.result(timeout=60) is None
+        assert _cache.read_kept(record)["rung"]["split"] == 2
+        if not interrupted:
+            break
+        landing += 1
+    assert landing > 1
 
 
 def test_xlas_message_classes_outlive_a_collection_nothing_else_holds_them_across():
