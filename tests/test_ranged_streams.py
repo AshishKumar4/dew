@@ -455,7 +455,7 @@ def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
 
     from dew._cache import uncached
     from dew.nn.hyper_connections import stream_mixes
-    from dew.training.live_buffers import live_intervals
+    from dew.training.live_buffers import assignment_of
 
     batch, length, hc, width = 2, 64, 4, 256
     streams = jax.ShapeDtypeStruct((batch, length, hc, width), jnp.bfloat16)
@@ -468,7 +468,7 @@ def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
 
     with uncached():
         compiled = lowered_for(step, (streams, fn, cotangent), "sm90").compile()
-    intervals = live_intervals(compiled)
+    intervals = assignment_of(compiled).intervals()
     assert intervals is not None
     rows = batch * length * hc * width
     wide = [(interval.instruction, interval.shape) for interval in intervals

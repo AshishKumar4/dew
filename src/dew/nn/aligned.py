@@ -73,42 +73,19 @@ def aligned_sum(terms: Sequence[Sequence[jax.Array]], axis: int | tuple[int, ...
                           compensated=compensated)
 
 
-def aligned_segment_sum(terms: Sequence[Sequence[jax.Array]], segments: jax.Array | None, count: int,
-                        axes: tuple[str, ...] = ()) -> jax.Array:
-    """`aligned_sum`'s exact sum of `terms`' products, each product's rows (its first axis) summed into the
-    row `segments` names among `count` (int32, one a row: a gather's table, its transpose summing each route
-    into its token; each row its own, placed as it is, where None), then over the manual axes `axes` names
-    where its products vary over them (each
-    device's routes of a token every device holds), rounded once to nearest, ties to even: routes of +-2^140
-    from two devices sum to 0 beside a 2^-38 one, which no order of floats summed keeps. Its value alone: a
-    caller declares its derivative. Every device of `axes` walks the same digits, their bounds agreed
-    (`_levels`), as each digit's sum is a collective over them."""
-    _, flat, shape, spec, _ = _laid_out(terms, ((None, None),) * len(terms))
-    return _exact_sum(_regrouped(shape, flat), spec, flat[0].dtype, segments=(segments, count, tuple(axes)))
-
-
-def _segmented(segments: jax.Array | None, count: int, axes: tuple[str, ...]) -> Callable:
-    """`_reduction`'s counterpart for `aligned_segment_sum`: a term's rows scatter-added into `count`
-    segments by `segments` (each row its own where None, the term then reduced over its own axes and laid as
-    `_reduction` reduces it for a factor's cotangent), then summed over each of
-    `axes` its sums vary over (each device's sum alone where every device holds the same), and the most
-    products one sum holds."""
-    from dew.nn.sharding import varying_like
-
+def _pooled(axes: tuple[str, ...]) -> Callable:
+    """`_reduction`'s counterpart over manual `axes`: a term reduced over its own axes and laid as
+    `_reduction` reduces it for a factor's cotangent, then summed over each of `axes` its sums vary over (each
+    device's sum alone where every device holds the same), and the most products one sum holds."""
     devices = math.prod(jax.lax.axis_size(axis) for axis in axes)
 
     def reduction(shape: tuple[int, ...], axis, laid) -> tuple[Callable, int]:
-        own, extent = _reduction(shape, axis, laid) if segments is None else (None, shape[0])
+        own, extent = _reduction(shape, axis, laid)
 
         def reduced(x: jax.Array, op: Callable = jnp.sum, **options) -> jax.Array:
-            assert op is jnp.sum, "a segment's digits are summed"
+            assert op is jnp.sum, "a pooled sum's digits are summed"
             x = jnp.asarray(x, options.get("dtype", jnp.asarray(x).dtype))
-            x = jnp.broadcast_to(x, shape)
-            if own is not None:
-                summed = own(x, op, **options)
-            else:
-                zeros = varying_like(jnp.zeros((count, *shape[1:]), x.dtype), x, segments)
-                summed = zeros.at[segments].add(x)
+            summed = own(jnp.broadcast_to(x, shape), op, **options)
             over = tuple(axis for axis in axes if axis in jax.typeof(summed).mat.varying)
             return jax.lax.psum(summed, over) if over else summed
 
@@ -122,7 +99,7 @@ def _aligned_terms(terms: Sequence[Sequence[jax.Array]], spec: tuple, pooled: tu
                    ) -> jax.Array:
     """`aligned_sum` of `terms`, each product summed over its `spec` entry's axis (kept) and, where it gives
     `(held, shape)`, broadcast to `held` and reshaped to `shape` (a gradient's term in its factor's); with
-    `pooled` manual axes, its digits summed over them too before its one rounding (`_segmented`'s axes: a
+    `pooled` manual axes, its digits summed over them too before its one rounding (`_pooled`'s axes: a
     replicated factor's cotangent, `Multilinear`); with `varies` manual axes, the sum made to vary over
     them as well (a split factor's cotangent of terms that do not vary there). Every order differentiates it
     by its multilinear law (`_aligned`), the pooled sum's and the varied one's among them, so a
@@ -202,13 +179,13 @@ def _aligned_value(shape: tuple[tuple[int, ...], ...], spec: tuple, pooled: tupl
                    *flat: jax.Array) -> jax.Array:
     """`_aligned_terms` of its terms' factors in a row (`_regrouped`) under their powers (`_powered`), summed
     exactly (`_exact_sum`) or, `compensated`, in its compensated form (`_compensated_sum`), over the `pooled`
-    manual axes too where any are given (each term reduced as its own, `_segmented`), and made to vary over
+    manual axes too where any are given (each term reduced as its own, `_pooled`), and made to vary over
     the `varies` ones."""
     terms, powers, dtype = _regrouped(shape, flat), _powered(exponents, flat), flat[0].dtype
     if compensated:
         summed = _compensated_sum(terms, spec, dtype, pooled, powers)
     else:
-        summed = _exact_sum(terms, spec, dtype, segments=(None, 0, pooled) if pooled else None, powers=powers)
+        summed = _exact_sum(terms, spec, dtype, pooled, powers)
     return jax.lax.pcast(summed, varies, to="varying") if varies else summed
 
 
@@ -357,35 +334,29 @@ class _Specials(NamedTuple):
         return jnp.where(self.nan | self.positive | self.negative, special, value).astype(dtype)
 
 
-def _exact_sum(terms, spec, dtype, segments: tuple | None = None, powers: Powers = None) -> jax.Array:
+def _exact_sum(terms, spec, dtype, pooled: tuple[str, ...] = (), powers: Powers = None) -> jax.Array:
     """The sum `_aligned_terms` states, exact: every product exact (`_product`, under its power where given),
     summed as whole digits and rounded once to nearest, ties to even (`_nearest`); IEEE's non-finite sums and
-    signed zeros (`_Specials`, row 8757). With `segments` (`aligned_segment_sum`'s table, count and axes),
-    each product's rows summed into theirs (`_segmented`); without, and outside a kernel's body (whose
-    lowering stacks no arrays), terms of one factor alike and of no power stacked as one (`_packed`)."""
+    signed zeros (`_Specials`, row 8757). Over the manual `pooled` axes, each product's sums pooled over them
+    (`_pooled`); with none, and outside a kernel's body (whose lowering stacks no arrays), terms of one factor
+    alike and of no power stacked as one (`_packed`)."""
     from dew.nn.kernels.launches import interpreting
 
-    if segments is None and powers is None and interpreting() is None:
+    if not pooled and powers is None and interpreting() is None:
         terms, spec = _packed(terms, spec)
-    reduction = _reduction if segments is None else _segmented(*segments)
-    axes = () if segments is None else segments[2]
+    reduction = _pooled(pooled) if pooled else _reduction
     limits = jnp.finfo(dtype)
     ints = jnp.dtype(f"int{limits.bits}")
     factors = max(map(len, terms))
-    parts, specials, held = [], _Specials(), False
+    parts, specials = [], _Specials()
     for term, power, (axis, laid) in zip(terms, powers or [None] * len(terms), spec, strict=True):
         product = _product(term, ints, power)
         reduced, extent = reduction(product.place.shape, axis, laid)
         parts.append((product, reduced, extent))
         specials = specials.taking(_Classes(product.negative, product.nan, product.infinite, product.zero),
                                    reduced, ints)
-        if segments is not None:
-            # Whether a segment holds any product: one that holds none sums to +0, as an empty sum does.
-            held = held | (reduced(jnp.ones(product.place.shape, ints), jnp.sum, dtype=ints) != 0)
     count = sum(extent for _, _, extent in parts)
     live = True if not count else specials.live
-    if segments is not None:
-        live = live | ~held
     # The widest digit whose one term's sum `widest (2^w - 1)` the integers hold, its quotient carried apart
     # as it adds (`_nearest`, row 8757).
     widest, most = max(extent for _, _, extent in parts), (1 << (limits.bits - 1)) - 1
@@ -397,7 +368,7 @@ def _exact_sum(terms, spec, dtype, segments: tuple | None = None, powers: Powers
     lowest = factors * (limits.minexp - 2 * limits.nmant) - reach
     highest = factors * (limits.maxexp + 1) + count.bit_length() + 2 + reach
     levels = -(-(highest - lowest) // digit)
-    exact = _nearest(parts, lowest, digit, levels, limits, axes)
+    exact = _nearest(parts, lowest, digit, levels, limits, pooled)
     return specials._replace(live=live).finished(exact, dtype)
 
 
@@ -567,7 +538,7 @@ def _compensated_sum(terms, spec, dtype, pooled: tuple[str, ...] = (), powers: P
 
     limits = jnp.finfo(dtype)
     ints = jnp.dtype(f"int{limits.bits}")
-    reduction = _reduction if not pooled else _segmented(None, 0, pooled)
+    reduction = _reduction if not pooled else _pooled(pooled)
     partials, specials, count = [], _Specials(), 0
     for term, power, (axis, laid) in zip(terms, powers or [None] * len(terms), spec, strict=True):
         high, low, binade, classes = _significands(term, power, dtype)
@@ -694,7 +665,7 @@ def _levels(parts, lowest: int, digit: int, levels: int, limits, axes: tuple[str
     """The digits `_nearest` walks: a kernel's every one, and every one where a limb may lie across devices
     (`_may_split`: the extrema of independent sums' limbs would be a collective across their shards, row
     8841), else the nonzero limbs' and a carry's room, agreed over the manual `axes` its digits' sums are
-    collectives over (`aligned_segment_sum`'s), so every device walks the same digits."""
+    collectives over (`_pooled`'s), so every device walks the same digits."""
     from dew.nn.kernels.launches import interpreting
 
     if interpreting() is not None or _may_split(limb for product, _, _ in parts for limb in product.limbs):
