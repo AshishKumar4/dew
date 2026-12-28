@@ -1120,6 +1120,18 @@ def carried() -> Carried:
                    tuple(nn.get_logical_axis_rules()))
 
 
+def captured() -> Carried:
+    """This thread's trace-affecting states (`carried`) as a rule traced later restores them (a declared
+    derivative's, `dew.nn.derivatives._Calling`; a linear map's expansion and transposition,
+    `dew.nn.kernels.generation.linear_map`), Dew's contexts read only as facts among them read through their
+    facts (`context_value`, `FACT_STATES`: a projection's role, a remat rung's residuals): a trace held
+    around the capture holds where each answers as it did, and is traced again, capturing its own, where one
+    answers otherwise."""
+    for at in FACT_STATES:
+        context_value(STATE_LABELS[at])
+    return carried()
+
+
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
 OUTSIDE_LAUNCH: set[contextvars.ContextVar] = set()
 """Outer trace state outside a kernel's price and, for OUTSIDE_LAUNCH, its Rime plan."""

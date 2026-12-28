@@ -282,7 +282,7 @@ def test_a_marked_span_holds_a_program_for_each_answer_of_a_context_it_reads_as_
 
 def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(traces):
     """A declared derivative whose rule alone reads a fact (a projection's role) takes the answer its call
-    stood in (`derivatives._call_context`): a marked span calling it holds a program for each answer, each
+    stood in (`_cache.captured`): a marked span calling it holds a program for each answer, each
     traced once and taken again at every later call under it, and a call inside a checkpoint's or a loop's
     body setting its own role, whose rule JAX traces after the body's block has closed, takes the body's,
     while a marked span taking that derivative holds a program for each role it reads itself."""
@@ -341,6 +341,39 @@ def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(trac
                 made = jax.jit(lambda x: held(x))(x)
             np.testing.assert_array_equal(np.asarray(made), np.full((4,), value, np.float32))
             assert traces() == traced, role
+
+
+def test_a_linear_maps_rules_read_the_facts_its_call_stood_in(traces):
+    """A linear map whose output's type is given, so no trace of it where it is called reads the role its
+    functions read: it expands and transposes under the context its call stood in (`_cache.captured`), and a
+    marked span calling it holds a program for each role, each traced once and taken again, its value and
+    its cotangent scaled by its own."""
+    from dew import _cache
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import projection_role
+
+    def scaled(residuals, x):
+        del residuals
+        return x * (2.0 if _cache.PROJECTION_ROLE.value == "mlp" else 3.0)
+
+    def mapped(x):
+        jax.monitoring.record_event("/test/span", body="mapped")
+        return generation.linear_map(scaled, scaled, (), x, out_aval=jax.typeof(x))
+
+    span = derivatives.marked(Algebra(), mapped)
+    x = jnp.ones((4,), jnp.float32)
+    with projection_role("mlp"):
+        jax.make_jaxpr(span)(x)
+    assert traces() == {"mapped": 1}
+    for role, rate, traced in (("router", 3.0, {"mapped": 1}), ("mlp", 2.0, {}), ("router", 3.0, {})):
+        with projection_role(role):
+            value, pulled = jax.vjp(jax.jit(lambda x: span(x)), x)
+            (cotangent,) = pulled(jnp.ones_like(x))
+        np.testing.assert_array_equal(np.asarray(value), np.full((4,), rate, np.float32))
+        np.testing.assert_array_equal(np.asarray(cotangent), np.full((4,), rate, np.float32))
+        assert traces() == traced, role
 
 
 @pytest.mark.mesh(devices=2)

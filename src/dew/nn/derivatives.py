@@ -958,26 +958,16 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
 @jax.tree_util.register_static
 @dataclasses.dataclass(frozen=True, eq=False)
 class _Context:
-    """The trace context a declared derivative's call stood in (`_call_context`), its custom rule's first
+    """The trace context a declared derivative's call stood in (`_cache.captured`), its custom rule's first
     argument, a static one, no array, held by its identity (a setting's value need not hash)."""
 
     carried: _cache.Carried
 
 
-def _call_context() -> _Context:
-    """The trace context a declared derivative's call stands in, whole (`_cache.carried`), Dew's contexts
-    read only as facts among it read through their facts (`_cache.context_value`, `_cache.FACT_STATES`: a
-    projection's role, a remat rung's residuals): a trace held around the call holds where each answers as
-    it did, and is traced again where one answers otherwise, its rules carrying that trace's own."""
-    for at in _cache.FACT_STATES:
-        _cache.context_value(_cache.STATE_LABELS[at])
-    return _Context(_cache.carried())
-
-
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
 class _Calling:
     """A declared derivative as its callers call it (`declared_derivative`, `declared_tangent`, `surrogate`):
-    `rule`, JAX's custom derivative, over the trace context the call stands in (`_call_context`) and the
+    `rule`, JAX's custom derivative, over the trace context the call stands in (`_cache.captured`) and the
     call's arguments, bound to their places by `primal`'s signature (its function's span, `bound_span`'s) as
     JAX binds a rule's own (`resolve_kwargs`). Each part of the rule JAX traces after the call, outside the
     blocks the call stood in and under the settings then, is traced under that context (`_InContext`): a
@@ -994,7 +984,7 @@ class _Calling:
         return self.primal
 
     def __call__(self, *args, **kwargs):
-        return self.rule(_call_context(), *resolve_kwargs(self.primal, args, kwargs))
+        return self.rule(_Context(_cache.captured()), *resolve_kwargs(self.primal, args, kwargs))
 
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
@@ -1012,7 +1002,7 @@ class _Called:
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
 class _InContext:
     """A declared derivative's rule (`_Calling`'s rule's forward, tangent or backward): `function` over its
-    arguments past the context its call stood in (`_call_context`), traced under that context."""
+    arguments past the context its call stood in (`_cache.captured`), traced under that context."""
 
     function: Callable
 
