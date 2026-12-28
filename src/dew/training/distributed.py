@@ -438,7 +438,7 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
     Handed to the state's JIT as they are, the arrays land below the state it
     builds and leave a hole the checkpoint's size once freed, which splits
     the free memory a step's temporaries need in one block
-    (`step_headroom`). Placed where the state keeps them and donated
+    (`memory.step_admitted`). Placed where the state keeps them and donated
     (`placed_start`), they become the state's buffers. The copy leaves the
     objective's own arrays alone. The held leaves whose positions among its
     leaves `shared` maps to where the state keeps them, which it keeps as they

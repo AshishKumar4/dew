@@ -947,11 +947,6 @@ class Loader:
         return steps
 
 
-CAPTION = "caption"
-"""The batch field a captioning dataset writes its text in, before a run's
-conditions read it."""
-
-
 type Position = bytes | Mapping[str, object]
 """Where a stream stopped, as the stream reports it.
 
