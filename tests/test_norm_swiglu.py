@@ -494,7 +494,8 @@ def test_a_norm_activation_reused_across_numerics_takes_each_runs_own_programs()
 
     def pulled(activation):
         def normed(x, scale):
-            return norms.stream_rms_normalized(x, None, scale, 1e-6, x.dtype, False, False, True,
+            return norms.stream_rms_normalized(x, None, scale, 1e-6, x.dtype, scale_offset=False,
+                                               scale_after_cast=False, fp32_statistics=True,
                                                implementation="rime", activation=activation)[1]
         out, pull = jax.vjp(normed, x, scale)
         return out, *pull(jnp.ones_like(out))

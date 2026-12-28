@@ -14,6 +14,7 @@ import collections
 import dataclasses
 import functools
 import math
+import types
 import weakref
 from collections.abc import Callable, Hashable, Sequence
 from typing import NamedTuple
@@ -235,8 +236,8 @@ class DerivedOnce[T]:
     by the domain beside this trace's context, its facts apart (`options.trace_context`), and validated and
     replayed by the facts its making read (`dew._cache.holding`: a model's quantization rule, which a hook
     may read, among them). A value is detached data (texts, reasons), never the hook, a trace's operand or an
-    exception whose traceback reaches either, so holding it keeps nothing alive; a hook its value names
-    (its type's own hash) is derived at each call."""
+    exception whose traceback reaches either, so holding it keeps nothing alive; any other callable (one its
+    value names, a jitted or a custom-derivative function) is derived at each call."""
 
     def __init__(self, held: int) -> None:
         self._held: weakref.WeakKeyDictionary[Callable, collections.OrderedDict] = weakref.WeakKeyDictionary()
@@ -246,7 +247,7 @@ class DerivedOnce[T]:
         from dew import _cache
         from dew.nn.kernels import options
 
-        if type(fn).__hash__ is not object.__hash__ or getattr(type(fn), "__weakrefoffset__", 0) == 0:
+        if not isinstance(fn, types.FunctionType | functools.partial):
             return make()
         if (held := self._held.get(fn)) is None:
             held = self._held[fn] = collections.OrderedDict()
