@@ -21,6 +21,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from dew._rime import composites, rows_dispatch
+from dew._rime.composites.common import _take_optional
 from dew.mesh import logical_spec
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.attention_masks import spans as key_spans
@@ -127,12 +128,10 @@ class _Form(NamedTuple):
 
 def _parts(form: _Form, held: tuple | list) -> tuple:
     """`_lanes`' operands, or each one's flag, by role: the queries, the shared keys or a cache's pool, its
-    tables, the rows' live counts and the slice's offset (each None where `form` gives none)."""
-    rest = list(held[1:])
-    keys = rest.pop(0)
-    table = None if form.pages is None else rest.pop(0)
-    live = rest.pop(0) if form.live else None
-    return held[0], keys, table, live, rest.pop(0) if form.offset else None
+    tables, the rows' live counts and the slice's offset (each None where `form` gives none,
+    `common._take_optional`)."""
+    (table, live, offset), _ = _take_optional(held, 2, form.pages is not None, form.live, form.offset)
+    return held[0], held[1], table, live, offset
 
 
 def _unpacked(form: _Form, arrays: tuple) -> tuple:
@@ -165,7 +164,8 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
             arrays: tuple) -> jax.Array:
     """`launch` mapped over `lanes` (each operand's leading axis where `batched`) as one launch whose rows are
     every lane's rows in turn: the queries, the shared keys or a cache's tables and the live counts folded
-    lane by lane into rows (one given every lane broadcast first); a pool each lane holds its own laid after
+    lane by lane into rows (one given every lane broadcast first), or lanes of queries alone over shared keys
+    along each row's queries, the keys one copy; a pool each lane holds its own laid after
     the one before, each lane's tables indexing it whole (`whole_pool_table`), so each entry reads its own
     lane's page and one naming none reads none. A slice's offset each lane states its own is no one
     launch's: each lane its own launch in turn (`jax.lax.map`)."""
@@ -179,14 +179,21 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
         laid = whole(each, mapped)
         return laid.reshape(lanes * laid.shape[1], *laid.shape[2:])
 
+    if not any(batched[1:]):
+        # Lanes of queries alone over keys every lane shares: the lanes laid along each row's queries, the
+        # keys read where they lie, one copy, never one a lane.
+        laid = jnp.moveaxis(query, 0, 1).reshape(query.shape[1], lanes * query.shape[2], *query.shape[3:])
+        scored = launch(laid, *arrays[1:])
+        return jnp.moveaxis(scored.reshape(scored.shape[0], lanes, query.shape[2], *scored.shape[2:]), 1, 0)
     if offset_lanes:
         return jax.lax.map(lambda lane: launch(*lane), tuple(
             whole(each, mapped) for each, mapped in zip(arrays, batched, strict=True)))
     if table is None:
         held = (rows(keys, key_lanes),)
     elif key_lanes:
-        # Each lane's pool a group of the lanes' (`whole_pool_table`): an entry naming none of its own lane's
-        # pages (negative, or its pool's size and past) past every page, never the next lane's.
+        # Each lane's pool a group of the lanes' (`whole_pool_table`, in int32 whatever the table's width):
+        # an entry naming none of its own lane's pages (negative, or its pool's size and past) past every
+        # page, never the next lane's.
         pages = keys.shape[1]
         held = (keys.reshape(lanes * pages, *keys.shape[2:]),
                 whole_pool_table(rows(table, table_lanes), lanes * pages, lanes))

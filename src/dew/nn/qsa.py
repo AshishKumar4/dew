@@ -84,12 +84,10 @@ from .sparse_selection import (
     top_k_keys,
 )
 
-RANK_TILE = 128
-"""The fewest windows a chunk of a query's ranking scores: a scores launch's tile of keys."""
-
-RANK_CHUNK = 1024
-"""The most windows one pass of a query's chunked ranking scores (`_windows_winners`): the width the
-Mosaic top-k mask held in its registers, where the chunks were measured (rows 19335, 19417)."""
+RANK_TILE = 64
+"""The windows a chunk of a query's ranking scores lays its width in where its budget holds one
+(`_chunk_width`): the least tile of keys Rime's scores launch plans (`rime.indexer_scores`, 64 or 128 keys a
+tile), so a chunk ends where a launch's tile does."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -533,11 +531,26 @@ def _chunk_obs_stats(c_scores, c_agr, comp, score_dtype) -> tuple[jax.Array, jax
     return max_s, zero_gap, max_agr
 
 
+def _chunk_width(query: jax.Array, blocks: jax.Array | PagedEntries, total: int, observing: bool) -> int:
+    """The windows one pass of a shard's ranking scores (`_rank_local_windows`), of its own operands: as many
+    as the keys it ranks hold their scores in their bytes (a score a query and window, or one of each head's
+    where its agreements are written, `sums_in_launch`), every window where they hold all (a decode step's
+    few queries, one pass), in whole tiles of the scores' launch where they hold one (`RANK_TILE`). The keys'
+    storage bounds it: each pass merges its winners into the running ones however few windows it scores."""
+    stored = blocks.pool if isinstance(blocks, PagedEntries) else blocks
+    tables = query.shape[1] * (query.shape[2] if observing or not sums_in_launch(query, blocks) else 1)
+    held = total * stored.shape[-1] * stored.dtype.itemsize // (tables * at_least_fp32(query.dtype).itemsize)
+    if held >= total:
+        return total
+    return held // RANK_TILE * RANK_TILE if held >= RANK_TILE else max(held, 1)
+
+
 def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, indexer: QSAIndexer, *,
-                        total: int, chunk: int, observing: bool) -> tuple[jax.Array, ...]:
+                        total: int, observing: bool) -> tuple[jax.Array, ...]:
     """Per-shard bounded live-window ranking (`_windows_winners`): returns `(win_f, win_c)` or, when
     `observing`, `(win_f, win_c, kept_min, rejected_max, max_score, zero_gap, max_agreement)` (`[B, Q]`)."""
     ratio, kept = spec.indexer_compress_ratio, spec.blocks
+    chunk = _chunk_width(q_l, blocks_l, total, observing)
     b_l, q_len = place_l.shape
     score_dtype = at_least_fp32(q_l.dtype)
     live_l = jnp.maximum(jnp.int32(0), (jnp.max(place_l, axis=1) + 1) // ratio)
@@ -625,8 +638,12 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
             lambda c: (c[0] < max_live) & (c[0] < total), body, init)
         return finish(final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma)
 
-    # One pass over the table takes no branch either: a GPU reads its predicate back on the host.
-    return scored_path() if total <= chunk else jax.lax.cond(max_live <= kept, short_path, scored_path)
+    # One pass over the table takes no branch either: a GPU reads its predicate back on the host. A row of no
+    # more live windows than it keeps takes them all unranked, an observer scoring them within the chunk's
+    # budget alone: past it, the chunked passes state its statistics.
+    if total <= chunk or (observing and min(total, kept) > chunk):
+        return scored_path()
+    return jax.lax.cond(max_live <= kept, short_path, scored_path)
 
 
 def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
@@ -642,7 +659,6 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
     row's `live`, and a chunk's launches, and its end read back on the host, cost a query more than its rows
     do (row 19031). When `SELECTIONS` is mutable, collects bounded per-query margin statistics and sows them
     via `mla.sow_selection_bounds`."""
-    from jax.experimental import pallas as pl
     from jax.sharding import PartitionSpec as P
 
     from .mla import sow_selection_bounds
@@ -665,13 +681,7 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
                 jnp.zeros((batch, queries), score_dt),
             )
         return win_f, win_c
-    stored = blocks.pool if isinstance(blocks, PagedEntries) else blocks
-    # A score a query and window, or, where its heads' agreements are written, one of each.
-    tables = queries * (query.shape[2] if observing or not sums_in_launch(query, blocks) else 1)
-    few = tables * at_least_fp32(query.dtype).itemsize <= stored.shape[-1] * stored.dtype.itemsize
-    chunk = total if few else min(total, max(RANK_TILE, min(RANK_CHUNK, 2 * pl.next_power_of_2(kept))))
-    local = functools.partial(_rank_local_windows, spec, indexer=indexer, total=total, chunk=chunk,
-                              observing=observing)
+    local = functools.partial(_rank_local_windows, spec, indexer=indexer, total=total, observing=observing)
 
     def unpack(ranked: tuple[jax.Array, ...]) -> tuple[jax.Array, jax.Array]:
         if observing:

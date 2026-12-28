@@ -146,8 +146,10 @@ def whole_pool_table(table: jax.Array, pages: int, groups: int) -> jax.Array:
     sentinel, or the part's size and past) past every page; an ungrouped pool's as it is."""
     if groups == 1:
         return table
+    # In int32: a narrow table's later groups' pages, and the sentinel past them, lie past its range.
+    table = table.astype(jnp.int32)
     rows, part = table.shape[0], pages // groups
-    starts = jnp.arange(rows, dtype=table.dtype) // (rows // groups) * part
+    starts = jnp.arange(rows, dtype=jnp.int32) // (rows // groups) * part
     named = (table >= 0) & (table < part)
     return jnp.where(named, table + starts.reshape(-1, *(1,) * (table.ndim - 1)), pages)
 
