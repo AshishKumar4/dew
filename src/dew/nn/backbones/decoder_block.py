@@ -793,7 +793,7 @@ it keeps, and its two siblings that keep the MLP's gate projection's output, or 
 pinned host memory in place of the device (`..._offload_gate`, `..._offload_mlpwi`: a host whose link to the
 device hides the copies, an NVLink-C2C one, takes them by name; none is a rung, as a PCIe link's copies stall
 a step an in-device rung runs without them), `minimal_offload_gate`, which keeps `minimal`'s saves but its
-gate projection's output, held on the host, the ladder's one rung that offloads,
+gate projection's output, held on the host, no rung either,
 `minimal_with_mixer_normed_delta_proj_scan_and_conv`, which keeps a mixer's own norm's output
 (`Residual.MIXER_NORMED`) beside the next one's saves,
 `minimal_with_normed_delta_proj_scan_and_conv`, which keeps each pre-norm's output (`Residual.NORMED`)
@@ -859,8 +859,7 @@ DECODER_REMAT: tuple[RematPolicy | None, ...] = (
     REMAT_POLICIES['minimal_with_context_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_delta_proj_scan_and_conv'],
     REMAT_POLICIES['minimal_with_scan_and_conv'], REMAT_POLICIES['minimal_with_conv'],
-    REMAT_POLICIES['minimal'], REMAT_POLICIES['minimal_offload_gate'],
-    REMAT_POLICIES['save_dot_except_mlpwi'], REMAT_POLICIES['full'])
+    REMAT_POLICIES['minimal'], REMAT_POLICIES['save_dot_except_mlpwi'], REMAT_POLICIES['full'])
 """What a decoder recomputes in its backward pass when its step does not fit,
 weakest first; each rung is slower and holds less on the device (docs/performance.md).
 'all_but_recurrence_memory' recomputes a delta rule's memory, as fla's
@@ -893,12 +892,11 @@ recurrence's scan output and its short conv output beside 'minimal''s, so a
 step that does not fit recomputes the rest of a layer before its scan, faster
 than 'minimal_with_conv' for a little more held (docs/performance.md);
 'minimal_with_conv' keeps the conv alone.
-'minimal_offload_gate' keeps 'minimal''s saves on the device but the gate
-projection's output, which it holds in pinned host memory: a step whose
-'minimal' misses by less than a gate projection's outputs recomputes no product,
-its host copies in place of 'save_dot_except_mlpwi''s two dots. Every rung
-above it holds on the device alone, as a PCIe link's copies stall a step a
-rung that fits in device memory runs without them.
+Every rung holds on the device alone, as a PCIe link's copies stall a step a
+rung that fits in device memory runs without them; the policies that hold the
+MLP's gate projection's output in pinned host memory are named, no rung, as a
+gate and up projection held as one value under both names keep it whole on the
+device whichever name is offloaded (`mlp.MLP`'s packed pair, gpt-oss's).
 'save_dot_except_mlpwi' keeps attention's residuals and the MLP's down
 projection's output, a [tokens, width] value, and recomputes its gate and up
 projections, two [tokens, width] x [width, hidden] dots, whose [tokens,

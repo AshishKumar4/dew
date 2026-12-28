@@ -592,11 +592,9 @@ def test_a_memory_decoder_marks_and_climbs_by_the_paths_it_can_take(capsys):
     assert CARRY in quantized
     assert {CARRY, CHUNK} <= titans and "all_but_recurrence_memory" not in titans_rungs
     # Every rung that changes what its layers keep, in order: the norms' outputs kept, then not (`minimal`),
-    # the gate projection's output held on the host (`minimal_offload_gate`), `save_dot_except_mlpwi` keeps
-    # the chunks (and the MLP's names no more but its down projection's), `full` alone recomputes them (train
-    # 933 F2: kept alike, the climb skipped one).
-    assert titans_rungs == [None, CONTEXT_RUNG, "minimal", "minimal_offload_gate", "save_dot_except_mlpwi",
-                            "full"]
+    # `save_dot_except_mlpwi` keeps the chunks (and the MLP's names no more but its down projection's),
+    # `full` alone recomputes them (kept alike, the climb skips one).
+    assert titans_rungs == [None, CONTEXT_RUNG, "minimal", "save_dot_except_mlpwi", "full"]
 
 
 @pytest.mark.parametrize("scan, mixer", [("plain", "gated_delta_net"), ("scanned", "kimi_delta_attention")])

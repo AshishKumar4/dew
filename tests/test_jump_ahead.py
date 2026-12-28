@@ -337,8 +337,7 @@ def read(plan: dict) -> list[tuple[bool, bool]]:
 
 
 PLACES = ("all_but_recurrence_memory", "minimal_with_context_mixer_normed_delta_proj_scan_and_conv",
-          "minimal_with_context_delta_proj_scan_and_conv", "minimal_offload_gate", "save_dot_except_mlpwi",
-          "full")
+          "minimal_with_context_delta_proj_scan_and_conv", "save_dot_except_mlpwi", "full")
 """The places of the decoder ladder (`dew.nn.backbones.decoder_block.DECODER_REMAT`) whose steps this
 attention decoder tells apart, beside 'minimal''s, which
 test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_place_holds_it searches roomy, and
