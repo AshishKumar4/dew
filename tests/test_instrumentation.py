@@ -7,6 +7,7 @@ the same treatment as the training maths.
 import contextlib
 import functools
 import gc
+import inspect
 import itertools
 import json
 import os
@@ -635,44 +636,55 @@ def test_an_interrupt_as_the_programs_end_begins_its_wait_leaves_the_work_to_the
     assert landing > 0
 
 
-def test_an_interrupt_at_each_point_of_a_runs_drain_leaves_its_work_waited_for_and_its_failure_raised():
-    """An interrupt landing at each point a run's drain takes and waits for the work its plans began
-    (`StepCompiler.steps_kept`: each call, each line, its loops' back edges), two pieces of it running there,
-    the older failing, leaves both ended and the failure raised, chained to the interrupt where one landed,
-    or, landing before it took them, both still the drain's for its next pass: none runs on past it, nor is
-    its failure lost (the train review of row 20809's head: the drain let its work go before waiting, so one
-    landing as it waited unwound the compile with its work running and its failures gone)."""
+def test_an_interrupt_at_each_point_of_a_builds_drain_leaves_its_work_its_own():
+    """An interrupt landing at each point a build owns the work its plans began (the scope a public compile
+    and a fit run in, `StepCompiler.steps_kept_after`, and the drain it ends with, `steps_kept`: each call,
+    each line, their loops' back edges), two pieces of it running, the older failing first and the newer
+    running on past it, ends the build only once both have ended: the failure raised, or the interrupt with
+    the failure its context (or, where it landed as the build's own work ended, noted on it), or, landing
+    before the build began, the interrupt alone; and the next build drains none of it (row 20823: one
+    landing as the drain began left the work in the list, and the next compile raised the count's failure
+    as its own; row 20824: the newer ended first, so a drain that waited on none passed)."""
     from dew.training.compiler import StepCompiler
 
     class Uncounted(RuntimeError):
         """A count's failure."""
 
     compiler = make_trainer()._compiler
+    sweep = (inspect.unwrap(StepCompiler.steps_kept_after), StepCompiler.steps_kept)
     landing = 0
     while True:
         older: futures.Future[None] = futures.Future()
         newer: futures.Future[None] = futures.Future()
         older.set_running_or_notify_cancel()
         newer.set_running_or_notify_cancel()
-        compiler._keeps.extend([older, newer])
-        threading.Timer(0.3, newer.set_result, (None,)).start()
-        threading.Timer(1.0, older.set_exception, (Uncounted(),)).start()
+        threading.Timer(0.3, older.set_exception, (Uncounted(),)).start()
+        threading.Timer(1.0, newer.set_result, (None,)).start()
+        began: list[bool] = []
         raised: BaseException | None = None
-        with _an_interrupt_at(landing, StepCompiler.steps_kept) as calls:
+        with _an_interrupt_at(landing, *sweep) as calls:
             try:
-                compiler.steps_kept()
+                with compiler.steps_kept_after():
+                    compiler._keeps.extend([older, newer])
+                    began.append(True)
             except BaseException as error:
                 raised = error
         interrupted = calls[0] > landing
-        if compiler._keeps:
-            # Taken by none, both are the next pass's.
-            assert interrupted and isinstance(raised, KeyboardInterrupt)
-            with pytest.raises(Uncounted):
-                compiler.steps_kept()
+        assert not compiler._keeps, f"an interrupt at the build's {landing} left its work to the next"
+        if not began:
+            assert isinstance(raised, KeyboardInterrupt)
         else:
-            assert older.done() and newer.done(), f"an interrupt at the drain's {landing} let work run on"
-            failures = (raised, None if raised is None else raised.__context__)
-            assert any(isinstance(each, Uncounted) for each in failures)
+            assert older.done() and newer.done(), f"an interrupt at the build's {landing} let work run on"
+            if not interrupted:
+                assert isinstance(raised, Uncounted)
+            elif any(note.startswith("Kept step failed") for note in getattr(raised, "__notes__", ())):
+                # Landed as the build's own work ended: its failure, the drain's noted on it (`attempted`).
+                assert isinstance(raised, KeyboardInterrupt) and "Uncounted" in raised.__notes__[-1]
+            else:
+                # Landed past the build, held through its drain: handed on as the drain raised.
+                assert isinstance(raised, KeyboardInterrupt) and isinstance(raised.__context__, Uncounted)
+        with compiler.steps_kept_after():
+            pass
         if not interrupted:
             break
         landing += 1

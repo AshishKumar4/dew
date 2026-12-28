@@ -1324,7 +1324,8 @@ class Trainer(Generic[Loss, Effects]):
             # One inventory from placement through return. Checkpoint saves and
             # the final stored state can use the same unstack executables.
             with self._taking():
-                with exited(closing):
+                # Its plans' work drained as its loop ends, its own (`steps_kept_after`), before it closes.
+                with exited(closing), self._compiler.steps_kept_after():
                     with streaming.noting(self):
                         trained = self._training_loop(plan, run, profiler, profile, scope, state)
                     trained = dataclasses.replace(trained, compute=None)
@@ -1603,7 +1604,6 @@ class Trainer(Generic[Loss, Effects]):
                     ("Primed stream", unopened),
                     ("Profiler", stop_trace), ("Profile export", exported),
                     ("Checkpoint wait", None if checkpoints is None else checkpoints.wait),
-                    ("Kept step", self._compiler.steps_kept),
                     ("Display", self._display.close))
         try:
             attempted([(f"{label} cleanup", cleanup) for label, cleanup in cleanups if cleanup is not None],

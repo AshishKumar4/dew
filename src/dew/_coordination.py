@@ -17,6 +17,7 @@ import collections
 import concurrent.futures.thread
 import contextlib
 import contextvars
+import dataclasses
 import hashlib
 import itertools
 import json
@@ -899,21 +900,80 @@ def interrupts_held() -> Iterator[None]:
     `with` is taken so too (`_BEGINNING`, a rung record's `_WRITING_HELD`): from Python 3.14 the statement
     calls the lock's `__enter__` as a call, past which Python runs a signal's handler before the block's exit
     is armed, and an interrupt landing there leaves the lock held for ever. A block inside another keeps what
-    arrives for the outer one, whose handler it holds."""
-    interrupting = (signal.getsignal(signal.SIGINT)
-                    if threading.current_thread() is threading.main_thread() else None)
-    if not callable(interrupting):
+    arrives for the outer one, the holds' one handler (`_caught`) routing it."""
+    if threading.current_thread() is not threading.main_thread():
         yield
         return
-    arrived: list[types.FrameType | None] = []
-    signal.signal(signal.SIGINT, lambda _, frame: arrived.append(frame))
+    standing = signal.getsignal(signal.SIGINT)
+    if standing is not _caught:
+        if not callable(standing):
+            yield
+            return
+        _SET_ASIDE[:] = [standing]
+    hold = _Hold()
     try:
+        _HOLDS.append(hold)
+        if standing is not _caught:
+            # One handler for every hold, the outermost's: an inner hold, and a block it lets interrupts
+            # into (`interrupts_let`), only switches what it does, never the handler itself.
+            signal.signal(signal.SIGINT, _caught)
         yield
     finally:
-        # One handler put back: an interrupt landing past it is its own, raised there.
-        signal.signal(signal.SIGINT, interrupting)
-        if arrived:
-            interrupting(signal.SIGINT, arrived[0])
+        if hold in _HOLDS:
+            _HOLDS.remove(hold)
+        if not _HOLDS:
+            # An interrupt pending as the program's handler goes back is handed to it there (`_caught`).
+            signal.signal(signal.SIGINT, _SET_ASIDE[0])
+        if hold.arrived:
+            _caught(signal.SIGINT, hold.arrived[0])
+
+
+@contextlib.contextmanager
+def interrupts_let() -> Iterator[None]:
+    """Within a block the innermost hold encloses (`interrupts_held`), interrupts land as they would outside
+    it, handed to the handler the holds set aside, what arrived before it among them as the block begins,
+    and held again as the block ends, however it ends: the hold's one handler switched, never swapped. So an
+    operation that owns what it begins (a build's drain, `StepCompiler.steps_kept_after` of
+    `dew.training.compiler`) holds interrupts from before it begins anything and lets them in for its work
+    alone: one lands in the work, or past the drain, never between, where it would leave the work to the
+    next operation's drain."""
+    if threading.current_thread() is not threading.main_thread() or not _HOLDS:
+        yield
+        return
+    hold = _HOLDS[-1]
+    hold.forwarding = True
+    try:
+        if hold.arrived:
+            frame = hold.arrived[0]
+            hold.arrived.clear()
+            _SET_ASIDE[0](signal.SIGINT, frame)
+        yield
+    finally:
+        hold.forwarding = False
+
+
+def _caught(number: int, frame: types.FrameType | None) -> None:
+    """SIGINT's handler while any hold stands (`interrupts_held`): kept by the innermost hold, or handed to
+    the program's handler the holds set aside where none stands or the innermost lets interrupts in."""
+    if _HOLDS and not _HOLDS[-1].forwarding:
+        _HOLDS[-1].arrived.append(frame)
+    else:
+        _SET_ASIDE[0](number, frame)
+
+
+@dataclasses.dataclass(eq=False)
+class _Hold:
+    """An interrupt hold of the main thread's (`interrupts_held`): the frames the interrupts it kept arrived
+    in, and whether a block within it lets them in (`interrupts_let`)."""
+
+    arrived: list[types.FrameType | None] = dataclasses.field(default_factory=list)
+    forwarding: bool = False
+
+
+_HOLDS: list[_Hold] = []
+"""The main thread's interrupt holds, the innermost last (`interrupts_held`, `interrupts_let`)."""
+_SET_ASIDE: list[Callable[[int, types.FrameType | None], object]] = []
+"""The program's own SIGINT handler while the holds' (`_caught`) stands in for it."""
 
 
 def outcome[T](future: concurrent.futures.Future[T]) -> T:
