@@ -5,8 +5,9 @@ differentiates (`dew.nn.moe.expert_projection` through it). The grouped selector
 Rime's GEMMs (`dew._rime.composites`: `rime.gemm`, `rime.grouped_gmm`, `rime.grouped_tgmm`, and the decode
 `rime.splitk_gemv` where a call names it) wherever Rime's own planner takes the launch at its operands, a
 paired call's products apart (`APART`), and every other call on XLA's program (`kernels.xla_products`:
-`jax.lax.ragged_dot`, a dense dot). The product's declaration (`product.declared`) states which
-products they compute exactly."""
+`jax.lax.ragged_dot`, a dense dot). A bf16 `rime.gemm` that no fusion joins, on an A100, an A10, a B200 or a
+B300, Rime leaves to XLA as it compiles, unless the call names Rime. The product's declaration
+(`product.declared`) states which products they compute exactly."""
 
 from __future__ import annotations
 

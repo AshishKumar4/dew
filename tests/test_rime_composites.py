@@ -1155,7 +1155,7 @@ def _check_sm103_post35_native_contracts() -> None:
         lambda x, o, io_, ss_, oo_, rs_, w: jax.shard_map(
             lambda xl, ol, a, b_, c, d, wl: composites.gemm(
                 jax.lax.ragged_all_to_all(xl, ol, a, b_, c, d, axis_name="fsdp"),
-                wl, b_layout="kn", output_dtype="bf16"),
+                wl, b_layout="kn", output_dtype="bf16", explicit=True),
             mesh=mesh2, in_specs=ep_in_specs, out_specs=P("fsdp", None),
         )(x, o, io_, ss_, oo_, rs_, w)
     ).lower(

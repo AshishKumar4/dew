@@ -1619,8 +1619,8 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
     GPU, its blocks under a save list whose spans' reverses recompute each sub-block outside it
     (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
     checkpoint, the one program its reverse replays (`decoder_block.span_forward`), so the step holds no
-    more fusions than under the list alone (row 17115's review: the forward ran as no rung does, nine fusions
-    more; a replay staged apart, as no rung does, held one more)."""
+    more launches, XLA's fusions and Rime's kernels, than under the list alone (row 17115's review: the
+    forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more)."""
     from jax.sharding import Mesh
     from test_loop import tiny
 
@@ -1631,7 +1631,7 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
     listed = REMAT_POLICIES["minimal"]
     ids = jnp.zeros((4, 128), jnp.int32)
 
-    def fusions(rung) -> int:
+    def launches(rung) -> int:
         loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
         # Heads 64 wide, as Rime's attention takes them on the GPU.
         model = tiny(num_layers=6, dtype="bfloat16", remat=rung, loop=loop, emb_features=256)
@@ -1642,10 +1642,10 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
 
         with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
             compiled = jax.jit(jax.value_and_grad(loss)).lower(tree["params"]).compile()
-        return sum(each.opcode == "fusion" for module in hlo.compiled_modules(compiled)
-                   for each in hlo.instructions(module))
+        return sum(each.opcode == "fusion" or each.custom_call_target == "__rime$kernel"
+                   for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module))
 
-    assert fusions(dataclasses.replace(listed, spanned_local=True)) <= fusions(listed)
+    assert launches(dataclasses.replace(listed, spanned_local=True)) <= launches(listed)
 
 
 def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
