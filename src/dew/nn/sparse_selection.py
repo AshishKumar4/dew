@@ -30,7 +30,7 @@ from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
-from dew.nn.paged_entries import PagedEntries, shards_are_groups
+from dew.nn.paged_entries import PagedEntries, shards_are_groups, window_slice
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum, widened
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
@@ -71,20 +71,20 @@ class LaunchCase:
     for a selection's that states none (the indexer's)."""
 
 
-_TRITON_LAUNCH: tuple[Requirement[LaunchCase], ...] = (
-    Requirement('capability', lambda case: generation.triton_runs(),
-                "the launch needs a Pallas Triton lowering: a GPU of sm80 or later", row=INHERENT),
-    Requirement('entries', lambda case: case.entries, "a selection of no entries: nothing to launch over",
+_RIME_SCORES: tuple[Requirement[LaunchCase], ...] = (
+    Requirement('dtypes', lambda case: case.narrow, "the launch reads 16-bit queries and keys; others'"
+                " agreements are summed in XLA's program (`index_agreements`, `index_scores`)", row=INHERENT,
+                kind='handoff'),
+    Requirement('entries', lambda case: case.entries, "a slice of no keys: nothing to launch over",
                 row=INHERENT, kind='handoff'),
 )
-"""What a selection's Pallas Triton launch needs: a GPU whose Triton lowering runs, and some entries."""
+"""What the scores' Rime launch needs beside the target, the runtime and the plan every Rime kernel needs
+(`rows_dispatch.rime_kernel`): 16-bit queries and keys, and some keys."""
 
 INDEXER_SCORES: Op[LaunchCase] = Op(Choice.INDEXER_SCORES, (
-    Kernel('triton', (*_TRITON_LAUNCH, Requirement(
-        'dtypes', lambda case: case.narrow, "the launch reads 16-bit queries and keys; others' agreements "
-        "are summed in XLA's program (`index_agreements`, `index_scores`)", row=INHERENT, kind='handoff'))),
+    rows_dispatch.rime_kernel(_RIME_SCORES, rows_dispatch.launch_declined, "indexer scores"),
     Kernel('xla', (), generic=True, portable=True)))
-"""The summed agreements' selector (`summed_agreements`): Pallas Triton's launch (`indexer_scores`) of 16-bit
+"""The summed agreements' selector (`summed_agreements`): Rime's launch (`rime.indexer_scores`) of 16-bit
 operands on a GPU, its heads' agreements never in memory; else, and in a model's draw of its variables
 (`generation.drawing`, `selection.select`), XLA's program of them."""
 
@@ -103,16 +103,39 @@ SELECTED_BITS: Op[LaunchCase] = Op(Choice.SELECTED_BITS, (
 (`generation.drawing`, `selection.select`), XLA's, each row by its own."""
 
 
-def _scores_case(query, keys: jax.Array | PagedEntries) -> LaunchCase:
-    """The launch of `query`'s scores against `keys` as its selector reads it."""
+def _scores_case(query, keys: jax.Array | PagedEntries, scale: float = 1.0, **call) -> LaunchCase:
+    """The launch of `query`'s scores against `keys` (`summed_agreements`' `call`: its live rows, offset and
+    slice) as its selector reads it."""
     stored = keys.pool if isinstance(keys, PagedEntries) else keys
-    return LaunchCase(narrow=all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, stored)))
+    width = call.get("window_count") or (keys.count if isinstance(keys, PagedEntries) else keys.shape[1])
+    return LaunchCase(narrow=all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, stored)),
+                      entries=bool(width), launch=composites.launch(composites.indexer_scores, query,
+                                                                    _launched_keys(keys), scale, **call))
+
+
+def _launched_keys(keys: jax.Array | PagedEntries) -> jax.Array | PagedEntries:
+    """`keys` as a launch reads them: a paged cache's tables naming pages of its whole pool."""
+    return keys.ungrouped() if isinstance(keys, PagedEntries) else keys
 
 
 def sums_in_launch(query, keys: jax.Array | PagedEntries) -> bool:
     """Whether `summed_agreements` sums `query`'s agreements with `keys` in a launch, none in memory, asked
     ahead of it."""
-    return selected(INDEXER_SCORES, _scores_case(query, keys)).name == 'triton'
+    return selected(INDEXER_SCORES, _scores_case(query, keys)).name == 'rime'
+
+
+def taken_keys(keys: jax.Array | PagedEntries, *, live: jax.Array | None = None, offset: jax.Array | int = 0,
+               window_count: int | None = None) -> jax.Array:
+    """The keys `[B, chunk, D]` a query's scores read: `keys`' (a paged cache's, from where they lie) over
+    slice `[offset, offset + chunk)` (`chunk` every key where `window_count` is None), a row's past its `live`
+    first zeros, which score zero (`summed_agreements`' launch and XLA's program alike)."""
+    if isinstance(keys, PagedEntries):
+        return keys.slice_at(offset, keys.count if window_count is None else window_count, live=live)
+    if window_count is None and live is None:
+        return keys
+    count = keys.shape[1] if window_count is None else window_count
+    _, in_bounds, safe = window_slice(offset, count, keys.shape[1], keys.shape[0], live)
+    return jnp.where(in_bounds[..., None], jnp.take_along_axis(keys, safe[..., None], axis=1), 0)
 
 
 def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, live: jax.Array | None = None,
@@ -120,27 +143,26 @@ def summed_agreements(query, keys: jax.Array | PagedEntries, scale: float, *, li
     """`sum_h relu(q_h . k) * scale` `[B, S, chunk]` of `query` `[B, S, H, D]` against the keys every query
     shares, `keys` `[B, T, D]` or a paged cache's where they lie (`PagedEntries`, none gathered), over slice
     `[offset, offset + chunk)` (`chunk = T` when `window_count is None`), in a launch of its own
-    (`indexer_scores`) where its selector takes it (`INDEXER_SCORES`: a GPU's Pallas Triton, both 16-bit),
-    its heads' agreements never in memory: on each shard of the queries' rows where a mesh's automatic axes
-    are active (`sharding.rows_on_mesh`), the keys whole on each, a pool split into the shards' groups each
-    its own part (`_pool_on_shards`). None elsewhere, the agreements `index_agreements`' to sum. A row's
-    keys past its `live` `[B]` first, where given, are no query's: neither read nor scored, zero. A score no
-    derivative reads (a selection's, its mask integers): its operands' tangents stop before the launch,
-    which has no rule for them."""
-    from dew.nn.kernels.indexer_scores import indexer_scores
-
-    if select(INDEXER_SCORES, _scores_case(query, keys)).kernel != 'triton':
+    (`composites.indexer_scores`) where its selector takes it (`INDEXER_SCORES`: a GPU's Rime launch, both
+    16-bit), its heads' agreements never in memory: on each shard of the queries' rows where a mesh's
+    automatic axes are active (`sharding.rows_on_mesh`), the keys whole on each, a pool split into the shards'
+    groups each its own part (`_pool_on_shards`). None elsewhere, the agreements `index_agreements`' to sum
+    (`taken_keys`). A row's keys past its `live` `[B]` first, where given, are no query's: neither read nor
+    scored, zero. A score no derivative reads (a selection's, its mask integers): its operands' tangents stop
+    before the launch."""
+    call = {"live": live, "offset": offset, "window_count": window_count}
+    if select(INDEXER_SCORES, _scores_case(query, keys, scale, **call)).kernel != 'rime':
         return None
     query, keys = jax.lax.stop_gradient((query, keys))
     has_offset = not (isinstance(offset, int) and offset == 0)
 
     def local(query, keys, live, *extra):
-        off = extra[0] if extra else 0
-        return indexer_scores(query, keys, scale, live=live, offset=off, window_count=window_count)
+        return composites.indexer_scores(query, keys, scale, live=live, offset=extra[0] if extra else 0,
+                                         window_count=window_count)
 
     extra_ops = (jnp.asarray(offset, jnp.int32),) if has_offset else ()
     if not automatic_axes():
-        return local(query, keys.ungrouped() if isinstance(keys, PagedEntries) else keys, live, *extra_ops)
+        return local(query, _launched_keys(keys), live, *extra_ops)
     batch, queries = rows_on_mesh(query)
     held, placed = (_pool_on_shards(keys, batch) if isinstance(keys, PagedEntries)
                     else (keys, P(batch, None, None)))

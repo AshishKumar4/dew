@@ -78,9 +78,13 @@ from .sparse_selection import (
     selected_slot_bits,
     summed_agreements,
     sums_in_launch,
+    taken_keys,
     top_k_chosen,
     top_k_keys,
 )
+
+RANK_TILE = 128
+"""The fewest windows a chunk of a query's ranking scores: a scores launch's tile of keys."""
 
 RANK_CHUNK = 1024
 """The most windows one pass of a query's chunked ranking scores (`_windows_winners`): the width the
@@ -232,15 +236,7 @@ def _scores(spec, query, block_keys: jax.Array | PagedEntries, indexer, *, live=
     observed = not indexer.is_initializing() and indexer.is_mutable_collection(SELECTIONS)
     if summed is not None and not observed:
         return summed, None
-    if isinstance(block_keys, PagedEntries):
-        taken = (block_keys.gathered() if window_count is None
-                 else block_keys.slice_at(offset, window_count, live=live))
-    elif window_count is None:
-        taken = block_keys
-    else:
-        _, in_bounds, safe = window_slice(
-            offset, window_count, block_keys.shape[1], block_keys.shape[0], live)
-        taken = jnp.where(in_bounds[..., None], jnp.take_along_axis(block_keys, safe[..., None], axis=1), 0)
+    taken = taken_keys(block_keys, live=live, offset=offset, window_count=window_count)
     agreements = index_agreements(query, taken)
     written = jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
     return (written if summed is None else straight_through(written, summed)), agreements
@@ -648,7 +644,6 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
     from jax.experimental import pallas as pl
     from jax.sharding import PartitionSpec as P
 
-    from .kernels.indexer_scores import KEYS
     from .mla import sow_selection_bounds
 
     kept = spec.blocks
@@ -673,7 +668,7 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
     # A score a query and window, or, where its heads' agreements are written, one of each.
     tables = queries * (query.shape[2] if observing or not sums_in_launch(query, blocks) else 1)
     few = tables * at_least_fp32(query.dtype).itemsize <= stored.shape[-1] * stored.dtype.itemsize
-    chunk = total if few else min(total, max(KEYS, min(RANK_CHUNK, 2 * pl.next_power_of_2(kept))))
+    chunk = total if few else min(total, max(RANK_TILE, min(RANK_CHUNK, 2 * pl.next_power_of_2(kept))))
     local = functools.partial(_rank_local_windows, spec, indexer=indexer, total=total, chunk=chunk,
                               observing=observing)
 

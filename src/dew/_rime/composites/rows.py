@@ -1052,6 +1052,55 @@ def packed_bits(chosen: jax.Array, entry: jax.Array, own: jax.Array | None = Non
                  *(each.astype(jnp.int32) for each in rest), uses_pdl=uses_pdl)
 
 
+def _indexer_scores_decomp(query: jax.Array, keys: jax.Array, *rest: jax.Array, scale: float,
+                           paged: bool = False, has_live: bool = False, has_offset: bool = False,
+                           total_keys: int = 0, per: int = 1, size: int = 1, uses_pdl: bool = False,
+                           _chunk: int) -> jax.Array:
+    """`rime.indexer_scores` as Dew's XLA program computes it (`sparse_selection.taken_keys`,
+    `index_agreements`): each query's heads' agreements with the keys of its row's slice `[offset, offset +
+    chunk)` (a paged cache's `keys` its pool, `rest` its table first, each entry at its run's owning slot),
+    past its `live` first zero, summed past their relu, times `scale`: `[B, S, chunk]` f32."""
+    from dew.nn.paged_entries import PagedEntries
+    from dew.nn.sparse_selection import index_agreements, taken_keys
+
+    del total_keys, uses_pdl
+    rest = list(rest)
+    held = PagedEntries(keys, rest.pop(0), per, size) if paged else keys
+    live = rest.pop(0) if has_live else None
+    offset = rest.pop(0)[0] if has_offset else 0
+    taken = taken_keys(held, live=live, offset=offset, window_count=_chunk)
+    return jnp.sum(jnp.maximum(index_agreements(query, taken), 0), axis=-2) * jnp.float32(scale)
+
+
+@functools.cache
+def _indexer_scores_of(chunk: int) -> Callable[..., jax.Array]:
+    """`_indexer_scores_decomp` of one slice's width, its result's: one function a width, so a plan and a
+    trace each key it once."""
+    return functools.partial(_indexer_scores_decomp, _chunk=chunk)
+
+
+def indexer_scores(query: jax.Array, keys, scale: float, *, live: jax.Array | None = None,
+                   offset: jax.Array | int = 0, window_count: int | None = None,
+                   uses_pdl: bool = False) -> jax.Array:
+    """Emit `rime.indexer_scores` (`_indexer_scores_decomp`'s scores) of 16-bit `query` `[B, S, H, D]`
+    against the keys every query shares, `keys` `[B, T, D]` or a paged cache's where they lie
+    (`PagedEntries`, ungrouped: its pool and each row's table), over slice `[offset, offset + chunk)`
+    (`chunk = T` where `window_count` is None)."""
+    from dew.nn.paged_entries import PagedEntries
+
+    paged = isinstance(keys, PagedEntries)
+    total = keys.count if paged else keys.shape[1]
+    stated = not (isinstance(offset, int) and offset == 0)
+    operands = (query, *((keys.pool, keys.table.astype(jnp.int32)) if paged else (keys,)),
+                *(() if live is None else (live.astype(jnp.int32),)),
+                *((jnp.asarray(offset, jnp.int32).reshape(1),) if stated else ()))
+    return _emit("rime.indexer_scores", _indexer_scores_of(total if window_count is None else window_count),
+                 *operands, scale=float(scale), paged=True if paged else None,
+                 has_live=True if live is not None else None, has_offset=True if stated else None,
+                 total_keys=total, per=keys.per if paged else None, size=keys.size if paged else None,
+                 uses_pdl=uses_pdl)
+
+
 def _packed_slot_bits_decomp(slots: jax.Array, count: jax.Array, query_ids: jax.Array,
                              key_ids: jax.Array, *, uses_pdl: bool) -> jax.Array:
     """`rime.packed_slot_bits` as Dew's packing computes it (`sparse_selection._packed_slots_xla`): each

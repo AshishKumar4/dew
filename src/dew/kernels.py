@@ -52,7 +52,7 @@ class Kernels:
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
     grouped_matmul: Literal['apart', 'rime', 'xla'] | None = None
-    indexer_scores: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    indexer_scores: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['rime', 'xla'] | None = None
     low_rank: Literal['fused', 'xla'] | None = None
