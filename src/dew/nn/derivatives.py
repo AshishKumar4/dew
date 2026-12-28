@@ -959,8 +959,8 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
     span = bound_span(kind, primal, static=fixed)
     rule = contracted("test_a_declared_derivative_holds_every_order")(jax.custom_vjp(
         _Called(span), nondiff_argnums=_after_context(fixed)))
-    rule.defvjp(_SavingContext(bound_span(kind, forward, static=fixed, saving=True)),
-                _InSavedContext(bound_span(kind, backward, static=range(len(fixed))), len(fixed)),
+    rule.defvjp(_InContext(bound_span(kind, forward, static=fixed, saving=True)),
+                _InContext(bound_span(kind, backward, static=range(len(fixed)))),
                 symbolic_zeros=symbolic_zeros)
     return _Calling(rule, span)
 
@@ -968,22 +968,20 @@ def declared_derivative[Value](kind: Kind, primal: Callable[..., Value], forward
 @jax.tree_util.register_static
 @dataclasses.dataclass(frozen=True, eq=False)
 class _Context:
-    """A trace context (`_cache.Carried`), a static argument of a custom rule or of its residuals, no array,
-    held by its identity (a setting's value need not hash)."""
+    """The trace context a declared derivative's call stood in (`_call_context`), its custom rule's first
+    argument, a static one, no array, held by its identity (a setting's value need not hash)."""
 
     carried: _cache.Carried
 
 
 def _call_context() -> _Context:
-    """The trace context a declared derivative's call stands in, as the key of a trace held around the call
-    holds it (`_cache.carried`, but Dew's contexts read only as facts, `_cache.FACT_STATES`): a held trace
-    taken under another answer of a fact (a projection's role, a remat rung's residuals) has its rules read
-    that fact where they are traced, the answer standing where its derivative is taken, never the answer of
-    the trace that made it."""
-    carried = _cache.carried()
-    facts = {_cache.STATE_LABELS[at] for at in _cache.FACT_STATES}
-    return _Context(dataclasses.replace(
-        carried, states=tuple(state for state in carried.states if state[0] not in facts)))
+    """The trace context a declared derivative's call stands in, whole (`_cache.carried`), Dew's contexts
+    read only as facts among it read through their facts (`_cache.context_value`, `_cache.FACT_STATES`: a
+    projection's role, a remat rung's residuals): a trace held around the call holds where each answers as
+    it did, and is traced again where one answers otherwise, its rules carrying that trace's own."""
+    for at in _cache.FACT_STATES:
+        _cache.context_value(_cache.STATE_LABELS[at])
+    return _Context(_cache.carried())
 
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
@@ -992,10 +990,11 @@ class _Calling:
     `rule`, JAX's custom derivative, over the trace context the call stands in (`_call_context`) and the
     call's arguments, bound to their places by `primal`'s signature (its function's span, `bound_span`'s) as
     JAX binds a rule's own (`resolve_kwargs`). Each part of the rule JAX traces after the call, outside the
-    blocks the call stood in and under the settings then, is traced under that context (`_InContext`,
-    `_SavingContext`): a forward, a tangent and a reverse a checkpoint or a loop traces past its body, whose
-    call stood in a block of its own (its numerics, its kernel choices). Read through as `primal`
-    (`__wrapped__`: its signature), as `_BoundSpan` is; a value of its parts (JAX's caches hold it so)."""
+    blocks the call stood in and under the settings then, is traced under that context (`_InContext`): a
+    reverse at transposition, and a forward, a tangent and a reverse a checkpoint or a loop traces past its
+    body, whose call stood in a block of its own (its numerics, its kernel choices, a projection's role).
+    Read through as `primal` (`__wrapped__`: its signature), as `_BoundSpan` is; a value of its parts (JAX's
+    caches hold it so)."""
 
     rule: Callable
     primal: Callable
@@ -1022,46 +1021,14 @@ class _Called:
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
 class _InContext:
-    """A declared tangent's rule (`_Calling`'s rule's): `function` over its arguments past the context its
-    call stood in (`_call_context`), traced under that context; its reverse is a linear map's, traced under
-    the context its tangent ran in (`dew.nn.kernels.generation.linear_map`)."""
+    """A declared derivative's rule (`_Calling`'s rule's forward, tangent or backward): `function` over its
+    arguments past the context its call stood in (`_call_context`), traced under that context."""
 
     function: Callable
 
     def __call__(self, context: _Context, *args):
         with context.carried():
             return self.function(*args)
-
-
-@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
-class _SavingContext:
-    """`declared_derivative`'s forward: `forward` traced under the context its call stood in
-    (`_call_context`), its value and its residuals, the residuals beside the whole context it ran in
-    (`_cache.carried`, the facts' answers standing where the derivative is taken among it), which its
-    reverse, traced at transposition, runs under (`_InSavedContext`)."""
-
-    forward: Callable
-
-    def __call__(self, context: _Context, *args):
-        with context.carried():
-            value, residuals = self.forward(*args)
-            return value, (residuals, _Context(_cache.carried()))
-
-
-@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
-class _InSavedContext:
-    """`declared_derivative`'s backward over its `fixed` static arguments, its residuals and its cotangent
-    (past its call's context, which the context saved beside its residuals holds): `backward` traced under
-    the context its forward ran in (`_SavingContext`)."""
-
-    backward: Callable
-    fixed: int
-
-    def __call__(self, context: _Context, *args):
-        del context
-        (residuals, saved), cotangent = args[self.fixed:]
-        with saved.carried():
-            return self.backward(*args[:self.fixed], residuals, cotangent)
 
 
 def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tangent: Callable, *,

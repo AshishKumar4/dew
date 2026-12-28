@@ -280,11 +280,11 @@ def test_a_marked_span_holds_a_program_for_each_answer_of_a_context_it_reads_as_
         assert run() == ([2.0, 3.0, 5.0], {})
 
 
-def test_a_held_spans_declared_rule_reads_a_fact_where_the_span_is_differentiated(traces):
-    """A marked span held across a fact's answers (a projection's role, which its own trace reads none of)
-    calling a declared derivative whose rule alone reads the fact: the rule, traced where the held span is
-    differentiated, reads the answer standing there, never the one the span's first trace stood in
-    (`derivatives._call_context`), the span traced once."""
+def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(traces):
+    """A declared derivative whose rule alone reads a fact (a projection's role) takes the answer its call
+    stood in (`derivatives._call_context`): a marked span calling it holds a program for each answer, each
+    traced once and taken again at every later call under it, and a call inside a checkpoint's or a loop's
+    body setting its own role, whose rule JAX traces after the body's block has closed, takes the body's."""
     from dew import _cache
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
@@ -301,14 +301,26 @@ def test_a_held_spans_declared_rule_reads_a_fact_where_the_span_is_differentiate
         return doubled(x) + 1.0
 
     span = derivatives.marked(Algebra(), outer)
-    x = jnp.ones((4,), jnp.float32)
+    x, direction = jnp.ones((4,), jnp.float32), jnp.ones((4,), jnp.float32)
     with projection_role("mlp"):
         jax.make_jaxpr(span)(x)
     assert traces() == {"outer": 1}
-    for role, rate in (("router", 3.0), ("mlp", 2.0)):
+    for role, rate, traced in (("router", 3.0, {"outer": 1}), ("mlp", 2.0, {}), ("router", 3.0, {}),
+                               ("mlp", 2.0, {})):
         with projection_role(role):
-            tangent = jax.jvp(span, (x,), (jnp.ones_like(x),))[1]
+            tangent = jax.jvp(span, (x,), (direction,))[1]
         np.testing.assert_array_equal(np.asarray(tangent), np.full((4,), rate, np.float32))
+        assert traces() == traced, role
+
+    def body(x):
+        with projection_role("mlp"):
+            return span(x)
+
+    for staged in (jax.checkpoint(body), lambda x: jax.lax.scan(lambda held, _: (held, body(held)), x,
+                                                                 length=1)[1][0]):
+        with projection_role("router"):
+            tangent = jax.jvp(staged, (x,), (direction,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4,), 2.0, np.float32))
     assert traces() == {}
 
 
