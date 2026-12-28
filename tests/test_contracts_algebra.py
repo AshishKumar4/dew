@@ -132,6 +132,26 @@ def test_every_derived_tangent_holds_its_bound_orders(name):
                         f"the derived {name} {edge}", plain_fn=meaning, taking=BOUND_ORDERS)
 
 
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+def test_a_derived_tangents_static_argument_keeps_its_place_where_it_trails(dtype):
+    """A derived tangent whose static argument trails its operand, left to its default, given by place or
+    by keyword: its rule calls the value with each argument in its own place, a narrow operand's widened
+    one too, so its tangent is the declaration the static argument names."""
+    from dew.nn.derived import tangents
+
+    exp = tangents.derived(lambda x, base2=False: jnp.exp2(x) if base2 else jnp.exp(x),
+                           lambda base2: "exp2" if base2 else "exp", nondiff_argnums=(1,))
+    x = jnp.asarray([-1.5, 0.5, 2.0], dtype)
+    wide = np.asarray(x, np.float64)
+    base2 = np.log(2) * np.exp2(wide)
+    for called, slope in ((lambda x: exp(x), np.exp(wide)), (lambda x: exp(x, True), base2),
+                          (lambda x: exp(x, base2=True), base2)):
+        tangent = jax.jvp(called, (x,), (jnp.ones_like(x),))[1]
+        assert tangent.dtype == dtype
+        np.testing.assert_allclose(np.asarray(tangent, np.float64), slope,
+                                   rtol=1e-2 if dtype == jnp.bfloat16 else 1e-5)
+
+
 @pytest.mark.parametrize("placed", [False, pytest.param(True, marks=pytest.mark.mesh(devices=2))],
                          ids=["unplaced", "split over a reduced axis"])
 def test_a_reduction_over_five_axes_takes_its_derived_tangent(placed):

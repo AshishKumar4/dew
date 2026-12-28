@@ -724,9 +724,10 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         from dew.nn.derived.tangents import derived_rule
 
         # The rule runs under the numerics its call stood in, as every declared rule does (`_InContext`): a
-        # scan's or a checkpoint's body is differentiated past the scope its call is written in.
+        # scan's or a checkpoint's body is differentiated past the scope its call is written in. It calls the
+        # value as JAX passes a rule its arguments, the static ones first, each put back in its place.
         def value(*arguments):
-            return declared(*arguments)
+            return declared(*_placed(arguments[:len(fixed)], arguments[len(fixed):], fixed))
 
         derived = derived_rule(value, statement.derived, layout=realization.layout, axes=realization.axes)
 
