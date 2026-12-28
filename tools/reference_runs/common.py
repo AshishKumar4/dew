@@ -78,10 +78,15 @@ def device_memory() -> dict[str, list[int | None]]:
             "bytes_limit": [stated(device).get("bytes_limit") for device in jax.local_devices()]}
 
 
+def local_peak() -> dict[str, int | None]:
+    """This JAX process's peak so far and its parts, of the largest of its devices (`peak_memory.Peaks.row`)."""
+    return peak_memory.local().row()
+
+
 def stated_peak_gib(peaks: Sequence[int | None]) -> float | None:
     """The largest of a record's device `peaks`, in GiB; None where one is unknown or there is none
     (`dew._peaks.most`), as `dew.training.memory.peak_memory_gib` reads live devices."""
-    peak = peak_memory.RULE.most(peaks)
+    peak = peak_memory.most(peaks)
     return None if peak is None else peak / 2**30
 
 
@@ -278,7 +283,7 @@ class TracedWindow:
             self.start = now
         if step == self.profile_from and self.profiled:
             self.end = now
-            self.whole_peak = peak_memory.local().row()
+            self.whole_peak = local_peak()
             self.capture = Profiler(self.trace_dir, reports=False).start()
 
     def close(self, pending) -> float:

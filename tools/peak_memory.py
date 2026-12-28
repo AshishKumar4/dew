@@ -22,6 +22,7 @@ which a caller may know before it runs a process (`keeps_high_water`).
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -29,11 +30,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from reference_source import loaded
-
-RULE = loaded("dew_peaks", Path(__file__).resolve().parents[1] / "src/dew/_peaks.py")
+_RULE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "src/dew/_peaks.py"))
 """`dew/_peaks.py` of this file's own tree, by its path: the rule every tree's peaks are judged by, a gate's
-base's too, whose Dew judged otherwise or not at all."""
+base's too, whose Dew judged otherwise or not at all, and whose modules a process of its own imports."""
+most, whole_peak = _RULE["most"], _RULE["whole_peak"]
 
 MEASURED = """
 import atexit, importlib.util, json, os, runpy, sys
@@ -90,8 +90,8 @@ class Peaks(NamedTuple):
     def row(self) -> dict[str, int | None]:
         """What a tool's row states of them, the largest device's each: the peak always beside its parts,
         which tell the gate the row is by this rule (`perf_gate.peak`)."""
-        return {"peak_device_bytes": RULE.most(self.held), "peak_in_use_bytes": RULE.most(self.in_use),
-                "peak_reserved_bytes": RULE.most(self.reserved)}
+        return {"peak_device_bytes": most(self.held), "peak_in_use_bytes": most(self.in_use),
+                "peak_reserved_bytes": most(self.reserved)}
 
 
 def local() -> Peaks:
@@ -103,7 +103,7 @@ def local() -> Peaks:
     from dew._devices import device_memory
 
     said = [device_memory(device) for device in jax.local_devices()]
-    return Peaks([RULE.whole_peak(each) for each in said], [each.get("peak_bytes_in_use") for each in said],
+    return Peaks([whole_peak(each) for each in said], [each.get("peak_bytes_in_use") for each in said],
                  [each.get("peak_bytes_reserved") for each in said])
 
 
