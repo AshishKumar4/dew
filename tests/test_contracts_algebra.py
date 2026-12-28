@@ -150,7 +150,12 @@ def test_a_derived_tangents_static_argument_keeps_its_place_where_it_trails(dtyp
                           (lambda x: exp(x, base="2"), base2)):
         tangent = jax.jvp(called, (x,), (jnp.ones_like(x),))[1]
         assert tangent.dtype == dtype
-        assert_within_roundings(tangent, slope, roundings=8, dtype=dtype)
+        if dtype == jnp.float32:
+            assert_within_roundings(tangent, slope, roundings=8, dtype=dtype)
+        else:
+            # Worked in float32 and rounded once: the float64 slope's own rounding, each of these slopes
+            # a hundredth of a unit or more from a bfloat16 tie.
+            np.testing.assert_array_equal(np.asarray(tangent), np.asarray(jnp.asarray(slope, dtype)))
 
 
 @pytest.mark.parametrize("placed", [False, pytest.param(True, marks=pytest.mark.mesh(devices=2))],
