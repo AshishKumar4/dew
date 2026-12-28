@@ -21,6 +21,7 @@ import optax
 import process_support
 import pytest
 from generation_support import COMPILES_ON_CPU
+from jax.sharding import NamedSharding
 from kernel_compile import gate_generations
 from model_support import TINY_DECODER, attending, memory_limited_to
 from token_support import token_rows
@@ -751,6 +752,34 @@ class _NoopDeviceStep(DeviceStep):
 
     def __call__(self, batch):
         return {**batch, "text": batch["text"]}
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_split_step_takes_its_prepared_parts_where_their_companion_leaves_them():
+    """A step split in two over two FSDP devices whose data steps run on the device, its parts made once by a
+    companion program (`prepare`). Lowered for a GPU, the companion states where each part lies and the step
+    takes its part there (row 21056: neither said, so each compiler laid them for itself); compiled here, the
+    two run one after the other."""
+    from dew.training._candidates import lowered_for
+
+    model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
+    trainer = Trainer(LMObjective(model, 7), optax.sgd(0.1), mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
+                      key=jax.random.key(0), split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    trainer.phase_passes.read(((_NoopDeviceStep(),),))
+    batch, state = {"text": np.ones((4, 8), np.int32)}, trainer.place()[0]
+    programs = dict(lowered_for(trainer._stepping(), trainer.objective, state, batch, "sm100",
+                                narrow=True)[0])
+    step, prepare = (programs[name]._lowering.compile_args for name in ("step", "prepare"))
+    parts, _ = programs["prepare"].out_tree.unflatten(prepare["out_shardings"])
+    # A program's lowering drops the arguments it reads none of.
+    taken = dict(zip(sorted(step["kept_var_idx"]), step["in_shardings"], strict=True))
+    arguments, _ = programs["step"].in_tree.unflatten(range(programs["step"].in_tree.num_leaves))
+    reads = {name: taken[at] for name, at in arguments[3].items() if at in taken}
+    assert "text" in reads and all(isinstance(placed, NamedSharding) for placed in reads.values()), reads
+    for part in parts:
+        assert reads == {name: part[name] for name in reads}, (reads, part)
+    stepped, *_ = trainer.compile(state, batch)(state, batch)
+    assert int(stepped.step) == 1
 
 
 def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:

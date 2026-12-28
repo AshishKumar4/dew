@@ -259,10 +259,13 @@ class StoredRow(HeldRow):
     (`dew.collective.read_home`) only as it is read, a host array (`np.asarray`, an export's
     `dew.interop.streaming.HostArray`) or a JAX one (`jnp.asarray`), and an index of it (an expert's
     tensor) a row of it in turn; sent in another dtype (`sent_as`), cast there too as it is read. So a
-    pool's export of a banked store holds one row of it at a time, not a copy of every bank."""
+    pool's export of a banked store holds one row of it at a time, not a copy of every bank. `by_stage` where
+    the store stacks the bank over a pipeline's stages, its first axis, each stage's rows on its devices
+    (`dew.training.stages.StageLocal`)."""
 
-    def __init__(self, bank, index: tuple[int, ...], sent=None, *, extent: tuple[int, ...] | None = None):
-        self.bank, self._sent, self._extent = bank, sent, extent
+    def __init__(self, bank, index: tuple[int, ...], sent=None, *, extent: tuple[int, ...] | None = None,
+                 by_stage: bool = False):
+        self.bank, self._sent, self._extent, self.by_stage = bank, sent, extent, by_stage
         # Host indexing, device reads and a transfer of this row must all name the same region.
         # Negative indices are relative to the logical rows, excluding any placement padding.
         shape = (np.shape(bank) if extent is None else extent)[:len(index)]
@@ -278,7 +281,7 @@ class StoredRow(HeldRow):
 
     def sent_as(self, dtype) -> StoredRow:
         """The row read in `dtype`, but by an encoder (`as_held`)."""
-        return StoredRow(self.bank, self.index, dtype, extent=self._extent)
+        return StoredRow(self.bank, self.index, dtype, extent=self._extent, by_stage=self.by_stage)
 
     def _read(self) -> jax.Array | np.ndarray:
         """The row where its bank lies, in its dtype: cut as `array_rows` cuts one (`cut_row`), so a traced
@@ -308,7 +311,8 @@ class StoredRow(HeldRow):
 
     def __getitem__(self, index: int | tuple[int, ...]) -> StoredRow:
         added = index if isinstance(index, tuple) else (index,)
-        return StoredRow(self.bank, self.index + added, self._sent, extent=self._extent)
+        return StoredRow(self.bank, self.index + added, self._sent, extent=self._extent,
+                         by_stage=self.by_stage)
 
     def cut(self) -> jax.Array | np.ndarray:
         """The row read as it is read (`_read`: cut as `array_rows` cuts one, in its extent and dtype): a
@@ -396,11 +400,11 @@ def materialized(tree):
     return jax.tree.map(read, tree)
 
 
-def stored_rows(path, leaf, shape: tuple[int, ...]) -> list[StoredRow]:
+def stored_rows(path, leaf, shape: tuple[int, ...], *, by_stage: bool = False) -> list[StoredRow]:
     """A banked leaf's rows, `StackView.layer_form`'s cut for a reader by layer name (`stored_layers`):
-    each a `StoredRow`, read only as it is read."""
+    each a `StoredRow`, read only as it is read; `by_stage`, a stage-local store's."""
     del path
-    return [StoredRow(leaf, tuple(int(at) for at in np.unravel_index(row, shape)))
+    return [StoredRow(leaf, tuple(int(at) for at in np.unravel_index(row, shape)), by_stage=by_stage)
             for row in range(int(np.prod(shape)))]
 
 
@@ -425,7 +429,8 @@ def stored_layers(model, variables: Variables, *, banks: bool = False, lazily: b
     planning = variables if planned_from is None else planned_from
     stages = stage_count(variables)
     if isinstance(model, StagedStacks) and stacked_by_stage(variables):
-        sites, cut = model.stage_sites(planning, stages), stored_rows if lazily else array_rows
+        sites = model.stage_sites(planning, stages)
+        cut = functools.partial(stored_rows, by_stage=stages > 1) if lazily else array_rows
 
         def held(node) -> bool:
             return isinstance(node, Mapping) and 'stages' in node
