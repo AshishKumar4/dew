@@ -612,63 +612,65 @@ def test_an_interrupt_at_each_call_of_a_rung_records_write_leaves_the_next_write
     assert landing > 1
 
 
-def test_an_interrupt_as_a_compile_hands_on_its_rung_records_write_leaves_it_waiting_for_the_write(
+def test_an_interrupt_as_a_compiler_hands_on_its_rung_records_write_leaves_its_drain_waiting_for_the_write(
         monkeypatch, tmp_path):
-    """A public compile (`Trainer.compile`) interrupted at each call its plan's rung record's write makes as
-    it is handed on (`rungs.kept_counted`), the plan's count pending and the write held back, ends only once
-    the write is done, and a later compile keeping the same record ends: the run's drain (`steps_kept`) holds
-    every write begun (row 20811's review: one landing past the write's registration left it off the drain,
-    which waited on the count alone, so the compile unwound while its rung was still being written)."""
+    """A compiler handing its plan's rung record's write to its drain (`StepCompiler._rung_kept`, as a
+    public compile does within `steps_kept_after`), interrupted at each call the write makes as it is handed
+    on (`rungs.kept_counted`), its count pending and the write held back, ends only once the write is done,
+    and the record's next write ends: the drain holds every write begun (row 20811's review: one landing past
+    the write's registration left it off the drain, which waited on the count alone, so the compile unwound
+    while its rung was still being written)."""
+    from concurrent import futures
+
     from dew.training import rungs
 
-    executable, replace = jax.stages.Compiled.runtime_executable, os.replace
-    counted, reached, released = threading.Event(), threading.Event(), threading.Event()
-
-    def held_back(program: jax.stages.Compiled):
-        if threading.current_thread().name == "dew-step-flops":
-            counted.wait(60)
-        return executable(program)
+    compiler, replace = make_trainer()._compiler, os.replace
+    reached, released = threading.Event(), threading.Event()
 
     def held_write(source: str | os.PathLike, target: str | os.PathLike) -> None:
-        if pathlib.Path(target).is_relative_to(tmp_path):
-            reached.set()
-            released.wait(60)
+        reached.set()
+        released.wait(60)
         replace(source, target)
 
-    def watched(left: threading.Event, ended: threading.Event, early: list[bool]) -> None:
-        # The count let go once the write is handed on, the write once seen held there for a second.
-        left.wait(120)
-        counted.set()
+    def watched(left: threading.Event, pending: futures.Future, ended: threading.Event,
+                early: list[bool]) -> None:
+        # The count ended once the write is handed on, the write let go once seen held there for a second.
+        left.wait(60)
+        pending.set_result(None)
         early.append(reached.wait(30) and ended.wait(1.0))
         released.set()
 
-    monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", held_back)
+    def kept(record: pathlib.Path, counted: futures.Future) -> None:
+        with compiler.steps_kept_after():
+            compiler._rung_kept(record, {"step": "x"}, None, {"split": 1}, None, counted)()
+
     monkeypatch.setattr(os, "replace", held_write)
     landing = 0
     while True:
-        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"records-{landing}"))
-        trainer = make_trainer()
-        state, batch = trainer.place()[0], next(batches())
+        record = tmp_path / f"rung-{landing}.json"
+        pending: futures.Future[StepFlops | None] = futures.Future()
         left, ended = threading.Event(), threading.Event()
-        for event in (counted, reached, released):
-            event.clear()
+        reached.clear()
+        released.clear()
         early: list[bool] = []
-        watcher = threading.Thread(target=watched, args=(left, ended, early), daemon=True)
+        watcher = threading.Thread(target=watched, args=(left, pending, ended, early), daemon=True)
         watcher.start()
         with _an_interrupt_at(landing, rungs.kept_counted, left=left) as calls:
             try:
-                trainer.compile(state, batch)
+                kept(record, pending)
             except KeyboardInterrupt:
                 interrupted = True
             else:
                 interrupted = False
             finally:
                 ended.set()
-        watcher.join(180)
+        watcher.join(120)
         assert interrupted == (calls[0] > landing) and early == [False]
-        later = threading.Thread(target=make_trainer().compile, args=(state, batch), daemon=True)
+        done: futures.Future[StepFlops | None] = futures.Future()
+        done.set_result(None)
+        later = threading.Thread(target=kept, args=(record, done), daemon=True)
         later.start()
-        later.join(120)
+        later.join(60)
         assert not later.is_alive(), f"an interrupt at the write's call {landing} held the record's next one"
         if not interrupted:
             break
