@@ -553,8 +553,8 @@ def test_a_forced_xla_grouped_product_stays_marked_through_xlas_ragged_fallback(
     """A call-scoped forced-XLA BF16 grouped product (`gemm` of 256 rows over four 256x256 experts,
     `grouped_matmul="xla"`), forward and backward, compiled for a B300 with XLA's ragged-dot fusion and
     Triton ragged dot off, so its ragged dots expand into loops of dense group dots (`RaggedDotRewriter`):
-    every dot or cuBLAS call it leaves, within those loops too, carries `rime_no_fusion`, so Rime's Stage 5
-    fusion takes none of them."""
+    every dot or cuBLAS call it leaves, within those loops too, carries `rime_no_fusion`, and Rime's Stage 5
+    fusion took none: the module launches no kernel of Rime's."""
     import jax
     import jax.numpy as jnp
     from kernel_compile import lowered_for
@@ -579,7 +579,9 @@ def test_a_forced_xla_grouped_product_stays_marked_through_xlas_ragged_fallback(
         with generation.assumed("sm103"):
             compiled = compiling.xla_compiled(lowered_for(fn, held, "sm103"), options)
         (module,) = hlo.compiled_modules(compiled)
-        products = [op for op in hlo.instructions(module)
+        found = list(hlo.instructions(module))
+        assert not [op.name for op in found if op.custom_call_target == "__rime$kernel"], fn.__name__
+        products = [op for op in found
                     if op.opcode == "dot" or (op.custom_call_target or "").startswith("__cublas$")]
         assert products and all(dict(op.proto.frontend_attributes.map).get(NO_FUSION) == "1"
                                 for op in products), [op.name for op in products]
