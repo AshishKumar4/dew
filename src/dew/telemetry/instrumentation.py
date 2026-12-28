@@ -58,10 +58,7 @@ _REPORTED_TARGET = re.compile(r'custom_call_target="([^"]+)"')
 def element_type(shape) -> str:
     """An array shape's element type as HLO names it (`f32`, `bf16`, `pred`), read off XLA's schema's
     own enum (`xla.PrimitiveType`); empty for a tuple's."""
-    if shape.tuple_shapes:
-        return ''
-    return shape.DESCRIPTOR.fields_by_name['element_type'].enum_type.values_by_number[
-        shape.element_type].name.lower()
+    return '' if shape.tuple_shapes else hlo.element_types()[shape.element_type]
 
 
 def _arrays(shape) -> tuple[tuple[str, tuple[int, ...], int], ...]:

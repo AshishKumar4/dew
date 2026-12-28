@@ -377,6 +377,49 @@ def test_a_runs_end_waits_for_each_plans_count_and_a_failed_build_leaves_none_fo
         pass
 
 
+def test_xlas_message_classes_outlive_a_collection_nothing_else_holds_them_across():
+    """Each message class of XLA's schema (`hlo.schema`), a sub-message's no reader asks for by its name
+    among them, lives through a collection nothing else holds it across, as long as the schema: protobuf's
+    upb binding holds a class in a weak cache alone, and a collection on the main thread cleared one that a
+    FLOP count's thread then took from that cache and faulted on (row 20783)."""
+    import weakref
+    from typing import Any
+
+    from dew.telemetry import hlo
+
+    instruction: Any = hlo.message_class("xla.HloInstructionProto")()
+    metadata = instruction.metadata
+    held = weakref.ref(type(metadata))
+    del metadata
+    gc.collect()
+    assert held() is not None
+
+
+def test_xlas_schema_is_one_for_every_thread_asking_for_it_at_once():
+    """XLA's schema (`hlo.schema`) is one for every thread of a fresh process asking for it at once, each
+    taking the same pool and classes: a cache whose concurrent first asks each made a schema kept one, the
+    classes of the others let go to the collector (row 20783's review)."""
+    import subprocess
+    import sys
+
+    source = """
+import threading
+from dew.telemetry import hlo
+asking, taken = threading.Barrier(8), []
+def ask():
+    asking.wait()
+    taken.append((hlo.pool(), hlo.message_class("xla.ShapeProto")))
+threads = [threading.Thread(target=ask) for _ in range(8)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(len(taken), len({id(pool) for pool, _ in taken}), len({id(made) for _, made in taken}))
+"""
+    told = subprocess.run([sys.executable, "-c", source], check=True, capture_output=True, text=True)
+    assert told.stdout.split() == ["8", "1", "1"], told.stdout
+
+
 def test_making_programs_counts_each_moment_once_and_the_compiles_of_a_batch_side_by_side():
     """What making a program takes (`compiles.made`): JAX's work on it, a trace within another a part of it,
     and where its compile is read from JAX's persistent cache, what that saved; or, where an earlier process

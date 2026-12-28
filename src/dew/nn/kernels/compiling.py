@@ -30,6 +30,7 @@ from jax.extend.mlir.dialects import sdy, stablehlo
 from dew import _cache, _records, communicators
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
 from dew.nn.kernels import generation, refusals, targets
+from dew.telemetry import hlo
 from dew.telemetry.instrumentation import custom_call_kind
 
 _log = logging.getLogger("dew.kernels")
@@ -202,17 +203,18 @@ the outcome of its profiling and whether that ran out of device memory, and each
 them)."""
 
 
-@functools.cache
 def payload_type(key: str) -> type:
     """The message class of the payload XLA keys `key`, from the schema its bindings state
     (`error_payloads_descriptor`, `error_payload_messages`)."""
-    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
-
     # XLA's bindings, which state no Python types, read as `instrumentation` reads them.
     bindings = importlib.import_module("jaxlib._jax")
-    pool = descriptor_pool.DescriptorPool()
-    pool.Add(descriptor_pb2.FileDescriptorProto.FromString(bindings.error_payloads_descriptor()))
-    return message_factory.GetMessageClass(pool.FindMessageTypeByName(bindings.error_payload_messages[key]))
+    return _payloads().classes[bindings.error_payload_messages[key]]
+
+
+@functools.cache
+def _payloads() -> hlo.Schema:
+    """The schema of XLA's error payloads, as its bindings state it, its classes held (`hlo.schema`)."""
+    return hlo.schema([importlib.import_module("jaxlib._jax").error_payloads_descriptor()])
 
 
 def _payload(payloads: Mapping[str, bytes], key: str):
