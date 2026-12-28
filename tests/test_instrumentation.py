@@ -438,14 +438,14 @@ def test_a_count_whose_start_is_interrupted_once_its_thread_runs_counts_nothing_
 
 @contextlib.contextmanager
 def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: threading.Event | None = None,
-                     handler: Callable[[int, types.FrameType | None], object] = signal.default_int_handler
+                     handler: Callable[[int, types.FrameType | None], None] = signal.default_int_handler
                      ) -> Iterator[list[int]]:
     """A SIGINT raised at the `landing`-th event of `functions`' own frames, Python's own handler taking it,
     where Python runs a signal's handler: as a call one makes begins, as a builtin one calls begins (where
-    one pending runs, `signal.signal` among them) and returns, and as a loop's back edge brings it to a line
-    again. The events are counted in the list it gives, so a block that saw no more than `landing`
-    ran whole; `left` is set as a frame of the first of `functions` returns or raises. The program's
-    handler is `handler` within the block, Python's own by default."""
+    one pending runs, `signal.signal` among them) and returns, and on each backward jump, a loop's back edge
+    (`sys.monitoring`'s JUMP, raised as the jump's own). The events are counted in the list it gives, so a
+    block that saw no more than `landing` ran whole; `left` is set as a frame of the first of `functions`
+    returns or raises. The program's handler is `handler` within the block, Python's own by default."""
     codes = {function.__code__ for function in functions}
     calls = [0]
 
@@ -461,29 +461,28 @@ def _an_interrupt_at(landing: int, *functions: Callable[..., object], left: thre
         if event in ("call", "c_call", "c_return") and caller is not None and caller.f_code in codes:
             counted()
 
-    reached: dict[int, int] = {}
+    def jumped(_code: types.CodeType, offset: int, destination: int) -> None:
+        # A backward jump, where Python runs a signal's handler (`JUMP_BACKWARD`'s periodic check): raised
+        # here, the interrupt is the jump's own, whatever handler its offset has.
+        if destination < offset:
+            counted()
 
-    def lined(frame: types.FrameType, event: str, _: object):
-        # A line its frame comes back to, past a loop's back edge, where Python runs a signal's handler; not
-        # a line it goes on to (a `try:` begins with no instruction that takes one).
-        if event == "line":
-            back = frame.f_lasti < reached.get(id(frame), -1)
-            reached[id(frame)] = frame.f_lasti
-            if back:
-                counted()
-        return lined
-
-    def traced(frame: types.FrameType, _event: str, _: object):
-        return lined if frame.f_code in codes else None
-
-    previous, tracer = signal.signal(signal.SIGINT, handler), sys.gettrace()
+    monitoring = sys.monitoring
+    tool = next(each for each in range(6) if monitoring.get_tool(each) is None)
+    monitoring.use_tool_id(tool, "an interrupt sweep")
+    monitoring.register_callback(tool, monitoring.events.JUMP, jumped)
+    for code in codes:
+        monitoring.set_local_events(tool, code, monitoring.events.JUMP)
+    previous = signal.signal(signal.SIGINT, handler)
     sys.setprofile(interrupting)
-    sys.settrace(traced)
     try:
         yield calls
     finally:
-        sys.settrace(tracer)
         sys.setprofile(None)
+        for code in codes:
+            monitoring.set_local_events(tool, code, 0)
+        monitoring.register_callback(tool, monitoring.events.JUMP, None)
+        monitoring.free_tool_id(tool)
         signal.signal(signal.SIGINT, previous)
 
 
@@ -711,6 +710,10 @@ def test_an_interrupt_at_each_point_of_a_read_of_a_count_leaves_its_thread_free_
 
     begun = _counts_held_back(monkeypatch)
     read: list[StepFlops | None] = []
+
+    def read_later(program: jax.stages.Compiled) -> None:
+        read.append(step_flops(program))
+
     landing = 0
     while True:
         program = begun(0.5)
@@ -727,7 +730,7 @@ def test_an_interrupt_at_each_point_of_a_read_of_a_count_leaves_its_thread_free_
         waited.start()
         waited.join(60)
         assert not waited.is_alive(), f"an interrupt at the read's {landing} held its count's thread"
-        later = threading.Thread(target=lambda: read.append(step_flops(program)), daemon=True)
+        later = threading.Thread(target=read_later, args=(program,), daemon=True)
         later.start()
         later.join(60)
         assert not later.is_alive(), f"an interrupt at the read's {landing} held a later read for ever"

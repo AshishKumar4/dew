@@ -347,10 +347,8 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
             _AHEAD[scoped] = None
             reserved = True
         began = time.perf_counter()
-        devices = [device for leaf in jax.tree.leaves((args, kwargs))
-                   if (placed := getattr(leaf, "sharding", None)) is not None for device in placed.device_set]
         try:
-            if options.collected() and devices and all(map(deviceless, devices)):
+            if options.collected() and _deviceless(args, kwargs):
                 made()(*args, **kwargs)
                 return
             begun = options.compiling(made(), *args, **kwargs)
@@ -391,6 +389,16 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
         # bounded compile slots can each hold the slot needed by another rank's vote. Complete
         # each request in tree order before submitting another or starting a foreground compile.
         ended(begun.attempt)
+
+
+def _deviceless(args: tuple, kwargs: dict) -> bool:
+    """Whether every device the placed of `args` and `kwargs` sit on is one none attached
+    (`dew._devices.deviceless`), and some sit on one. A function of its own: an interrupt landing on its
+    loop's back edge, where Python takes a signal, is raised at its call, which the reservation's owner
+    (`compile_ahead`) handles; inlined there, the back edge's instruction has no handler."""
+    devices = [device for leaf in jax.tree.leaves((args, kwargs))
+               if (placed := getattr(leaf, "sharding", None)) is not None for device in placed.device_set]
+    return bool(devices) and all(map(deviceless, devices))
 
 
 def decoded_ahead(planes: jax.Array, live: jax.Array, dtype, encoding: str = DELTA_ENCODING) -> None:

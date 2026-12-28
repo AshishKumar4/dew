@@ -968,7 +968,7 @@ class _Interrupts:
     or handed to the program's handler where the innermost lets them in (`interrupts_let`). Nothing else
     holds it, so the program's handler is let go with it once put back."""
 
-    def __init__(self, program: Callable[[int, types.FrameType | None], object]):
+    def __init__(self, program: Callable[[int, types.FrameType | None], None]):
         self.program = program
         self.holds: list[_Hold] = []
 
