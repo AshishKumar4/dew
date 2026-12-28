@@ -89,10 +89,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- P0 findings. [16588]
 - Final post18 native wheels and Python correction. [19945]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [20641]
-- P1 findings. [20884]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469]
 - Dew's CI, test cache and compile-ahead tests. [11756, 14356]
