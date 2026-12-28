@@ -523,8 +523,9 @@ def test_a_key_no_row_holds_scores_zero_even_against_a_nan_query():
     """The indexer's scores of a key its row does not hold are zero, a NaN query's too, in XLA's program
     (`held_scores`) as in Rime's launch: a slice starting before the first key (`offset=-1`, two windows; the
     launch reads no negative position, `window_slice`'s bounds at both ends), a paged cache's keys past a
-    row's live ones (5 of 8) and in a page its table names none of (a sentinel, `PagedEntries.at`), while a
-    held key's score is the whole keys' (a NaN query's NaN), dense keys and a paged cache's alike."""
+    row's live ones (5 of 8) and in a page its table names none of (a sentinel, which the cache's readers of
+    entries read as zero too), while a held key's score is the whole keys' (a NaN query's NaN), dense keys
+    and a paged cache's alike."""
     from dew._rime.composites import indexer_scores
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.sparse_selection import held_scores, index_agreements
@@ -549,6 +550,11 @@ def test_a_key_no_row_holds_scores_zero_even_against_a_nan_query():
     sentinel = PagedEntries(page, jnp.asarray([[-1, 0, 1]], jnp.int32), 1, 4)
     named = np.asarray(indexer_scores(ones, sentinel, 1.0, live=jnp.asarray([12], jnp.int32)))
     np.testing.assert_array_equal(named[0, 0], np.repeat(np.float32([0, 32, 0]), 4))
+    # Its readers of entries read none there either: zero, every entry in order and each one asked.
+    twos = np.repeat(np.float32([0, 2, 0]), 4)[None, :, None] * np.ones((1, 1, 16), np.float32)
+    np.testing.assert_array_equal(np.asarray(sentinel.gathered(), np.float32), twos)
+    asked = jnp.asarray([[0, 5, 9]], jnp.int32)
+    np.testing.assert_array_equal(np.asarray(sentinel.at(asked), np.float32), twos[:, [0, 5, 9]])
 
 
 def _indexer_scores_compiled(target: str, queries: int, *, heads: int = 8, width: int = 128,

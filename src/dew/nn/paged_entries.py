@@ -179,6 +179,12 @@ def window_slice(offset: jax.Array | int, count: int, total: int, rows: int,
     return entries, in_bounds, jnp.where(in_bounds, entries, 0)
 
 
+def _held(values: jax.Array, held: jax.Array) -> jax.Array:
+    """`values` `[rows, K, *shape]` where `held` `[rows, K]`, zero elsewhere."""
+    spread = held.reshape(*held.shape, *((1,) * (values.ndim - 2)))
+    return jnp.where(spread, values, jnp.zeros((), values.dtype))
+
+
 class PagedEntries(struct.PyTreeNode):
     """A paged slot leaf's entries where they lie (`KVStore.paged_entries`): its pool `[pages, entries a page,
     *shape]` and each row's `table` `[rows, pages a row]`, which names its pages within its group's part of
@@ -203,22 +209,28 @@ class PagedEntries(struct.PyTreeNode):
         """The same entries, each row's table naming its pages in the whole pool."""
         return self.replace(table=whole_pool_table(self.table, self.pool.shape[0], self.groups), groups=1)
 
-    def at(self, entries: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """Each row's `entries` `[rows, K]` alone, `[rows, K, *shape]`, and whether each lies in a page of the
-        pool `[rows, K]`: one whose table names no page of it (a negative sentinel, or one past its pages)
-        holds none, read from its first page in its place."""
+    def _read(self, entries: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Each row's `entries` `[rows, K]` as their pages hold them, `[rows, K, *shape]`, and whether each
+        lies in a page of the pool, `[rows, K]`: one whose table names no page of it (a negative sentinel, or
+        one past its pages) holds none, read from its first page in its place. The one read of entries the
+        public readers mask by it (`at`, `gathered`, `slice_at`, `slice_owned`)."""
         page, offset = self.places(entries)
         held = self.ungrouped()
         pages = gather_positions(held.table, page, like=page)
         present = (pages >= 0) & (pages < held.pool.shape[0])
         return gather_slots(held.pool[None], jnp.where(present, pages, 0), offset)[:, :, 0], present
 
+    def at(self, entries: jax.Array) -> jax.Array:
+        """Each row's `entries` `[rows, K]` alone, `[rows, K, *shape]`: zero where its table names no page of
+        the pool (`_read`)."""
+        return _held(*self._read(entries))
+
     def _slice_entries(self, offset: jax.Array | int, count: int,
                        live: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
         """Gather `[offset, offset + count)` bounded by `[0, self.count)`, optional `live` `[rows]` and the
-        pages the rows' tables name (`at`)."""
+        pages the rows' tables name (`_read`)."""
         entries, in_bounds, safe = window_slice(offset, count, self.count, self.table.shape[0], live)
-        taken, present = self.at(safe)
+        taken, present = self._read(safe)
         return entries, in_bounds & present, taken
 
     def slice_at(self, offset: jax.Array | int, count: int,
@@ -231,8 +243,7 @@ class PagedEntries(struct.PyTreeNode):
             return (jnp.zeros((rows, count, *self.pool.shape[2:]), self.pool.dtype),
                     jnp.zeros((rows, count), jnp.bool_))
         _, in_bounds, taken = self._slice_entries(offset, count, live)
-        mask = in_bounds.reshape(rows, count, *((1,) * (taken.ndim - 2)))
-        return jnp.where(mask, taken, jnp.zeros((), taken.dtype)), in_bounds
+        return _held(taken, in_bounds), in_bounds
 
     def slice_owned(self, offset: jax.Array | int, count: int, live: jax.Array) -> jax.Array:
         """Chunk `[offset, offset + count)` of paged `INDEX_FIRSTS` (`[rows, count]`), masking out-of-range
@@ -248,7 +259,11 @@ class PagedEntries(struct.PyTreeNode):
     def gathered(self) -> jax.Array:
         """Every entry of each row in order, `[rows, count, *shape]`."""
         if self.size % self.per == 0:
-            return gather_pages(self.pool[None], self.ungrouped().table, 1)[:, :, 0]
+            # Each page's entries in order, those of a page the table names none of zero (`_read`'s rule).
+            table = self.ungrouped().table
+            present = (table >= 0) & (table < self.pool.shape[0])
+            pages = gather_pages(self.pool[None], jnp.where(present, table, 0), 1)[:, :, 0]
+            return _held(pages, jnp.repeat(present, self.pool.shape[1], axis=1))
         # Entries of runs a page boundary splits lie in their closing slots' pages, not in entry order.
         return self.at(jnp.broadcast_to(jnp.arange(self.count, dtype=jnp.int32),
                                         (self.table.shape[0], self.count)))
