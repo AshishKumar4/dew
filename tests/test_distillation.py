@@ -1555,10 +1555,11 @@ def test_a_distillation_matching_a_host_banked_teacher_over_explicit_stages_read
     """A distillation sharing what its student holds frozen alike (`shared_frozen="matching"`) with a teacher
     whose layers lie in one bank by stage in pinned host memory, split over an Explicit stage axis, draws the
     teacher from its own rows alone: the student's frozen layers shared, never read, the rest each cut on the
-    stage that holds it and fetched alone, as held (row 20984: every row was cut before the shared ones were
-    pruned, each sliced across the Explicit axis in host memory, which was refused)."""
+    stage that holds it and fetched alone, as held, directly and as a trainer's start draws it (row 20984:
+    every row was cut before the shared ones were pruned, each sliced across the Explicit axis in host
+    memory, which was refused; rows 21004 and 21006: a start's draw read the held rows so still, and the
+    witness saw no transfer of the draw itself)."""
     from dew.nn.backbones.layer_names import stacked_rows
-    from dew.nn.sharding import leading_row
 
     model = decoder(num_layers=4, num_heads=2, num_kv_heads=2, head_dim=8)
     held = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
@@ -1584,24 +1585,29 @@ def test_a_distillation_matching_a_host_banked_teacher_over_explicit_stages_read
         for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(drawn[layer]),
                                      jax.tree.leaves(held["params"][layer]), strict=True):
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=f"{layer}{path}")
-    # Each row cut from the bank is fetched by the stage holding it alone, under its ownership.
-    bank = jax.tree.leaves(hosted["params"]["stages"])[0]
+    # The draw a trainer's start traces (`Objective.initializer`, its held rows read in place, `held_read`):
+    # a host move for each row the teacher keeps alone, each under its owner's branch, none in another's.
     with jax.set_mesh(mesh):
-        program = jax.make_jaxpr(lambda bank: leading_row(bank, (1, 0)))(bank).jaxpr
-    gated = list(_fetches(program))
-    assert gated and all(gated), gated
+        program = jax.make_jaxpr(objective.initializer)(jax.random.key(0)).jaxpr
+        trainer_of(objective, mesh=mesh).validate()
+    kept = sum(len(jax.tree.leaves(held["params"][layer])) for layer in ("layers_2", "layers_3"))
+    assert sorted(_fetches(program)) == ["owner"] * kept, (kept, sorted(_fetches(program)))
 
 
-def _fetches(jaxpr, owned: bool = False):
-    """Whether each move into device memory `jaxpr` makes (`device_put`) lies within a conditional."""
+def _fetches(jaxpr, branch: str = "unconditional"):
+    """Where each move into device memory `jaxpr` makes (`device_put`) lies: outside any conditional, in a
+    conditional's taken branch (`owner`, its second) or in its other (`nonowner`)."""
     for eqn in jaxpr.eqns:
         if eqn.primitive.name == "device_put":
-            yield owned
-        inner = owned or eqn.primitive is jax.lax.cond_p
+            yield branch
+        if eqn.primitive is jax.lax.cond_p:
+            for label, taken in zip(("nonowner", "owner"), eqn.params["branches"], strict=True):
+                yield from _fetches(taken.jaxpr, label)
+            continue
         for value in eqn.params.values():
             for each in value if isinstance(value, tuple) else (value,):
                 if isinstance(each, jcore.ClosedJaxpr | jcore.Jaxpr):
-                    yield from _fetches(getattr(each, "jaxpr", each), inner)
+                    yield from _fetches(getattr(each, "jaxpr", each), branch)
 
 
 def test_a_distillation_drawn_from_explicitly_empty_trees_draws_both_models_afresh():
