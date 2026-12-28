@@ -1807,3 +1807,59 @@ def test_a_softmaxs_derivative_over_no_rows_is_empty():
     _, pullback = jax.vjp(categorical_probabilities(), logits)
     (pulled,) = pullback(logits)
     assert tangent.shape == pulled.shape == (0, 4)
+
+
+def test_a_reused_named_rime_route_keeps_explicit_pin_outside_chosen_scope():
+    """Reusing a resolved `Route(kernel='rime', forced='rime')` via `gemm(selected=route)` outside
+    `generation.chosen(grouped_matmul='rime')` preserves `explicit=true` through whole and row-sharded B300
+    compiles instead of deferring plain BF16 products to XLA, while unpinned calls still defer."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import assembled, gemm, generation, selection
+    from dew.nn.kernels.hooks import Hook
+
+    layer = Dense(768, use_bias=False, dtype=jnp.bfloat16)
+    b300 = generation.compile_only_gpus("sm103")[0]
+    specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 768), jnp.bfloat16))
+    with (generation.assumed("sm103"), jax.default_device(b300),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
+        jax.jit(lambda x, k: layer.apply({"params": {"kernel": k}}, x)).lower(*specs)
+    (named_route,) = [r for r in routes if r.choice is generation.Choice.GROUPED_MATMUL]
+    assert named_route.kernel == "rime" and named_route.forced == "rime", named_route
+
+    with generation.assumed("sm103"), jax.default_device(b300):
+        unpinned = jax.jit(lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)).lower(*specs)
+        pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=named_route)
+        ).lower(*specs)
+        applied_pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16,
+                                   prologue=Hook(lambda t: t), applied=x, selected=named_route)
+        ).lower(*specs)
+    assert [b for b in assembled.binaries(unpinned.compile()) if b.kind == "rime"] == []
+    for label, lowered in (("whole", pinned), ("applied", applied_pinned)):
+        bins = [b for b in assembled.binaries(lowered.compile()) if b.kind == "rime"]
+        assert bins and all(b.kernel.startswith("rime_gemm_") for b in bins), (label, bins)
+
+    # Reusing a forced Rime route on a call Rime refuses must raise `KernelRefused` instead of
+    # silently falling back to auto/XLA when revalidating outside `generation.chosen`.
+    non_local_ep = Hook(lambda y: y - jnp.mean(y, axis=-1, keepdims=True))
+    with generation.assumed("sm103"), jax.default_device(b300), pytest.raises(selection.KernelRefused):
+        jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16,
+                                   epilogue=non_local_ep, selected=named_route)
+        ).lower(*specs)
+
+    gpu_mesh = Mesh(np.asarray(generation.compile_only_gpus("sm103", count=2)), ("data",),
+                    axis_types=(AxisType.Explicit,))
+    x_sh = jax.ShapeDtypeStruct((384, 512), jnp.bfloat16,
+                                sharding=NamedSharding(gpu_mesh, PartitionSpec("data", None)))
+    w_sh = jax.ShapeDtypeStruct((512, 768), jnp.bfloat16,
+                                sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+    with jax.set_mesh(gpu_mesh), generation.assumed("sm103"):
+        sharded_pinned = jax.jit(
+            lambda x, w: gemm.gemm(x, w, None, out_dtype=jnp.bfloat16, selected=named_route)
+        ).lower(x_sh, w_sh)
+    sharded_bins = [b for b in assembled.binaries(sharded_pinned.compile()) if b.kind == "rime"]
+    assert sharded_bins and all(b.kernel.startswith("rime_gemm_") for b in sharded_bins), sharded_bins
