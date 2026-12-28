@@ -29,7 +29,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
-from dew.nn.paged_entries import PagedEntries, shards_are_groups, window_slice
+from dew.nn.paged_entries import PagedEntries, shards_are_groups, whole_pool_table, window_slice
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum, widened
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
@@ -166,8 +166,8 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
     """`launch` mapped over `lanes` (each operand's leading axis where `batched`) as one launch whose rows are
     every lane's rows in turn: the queries, the shared keys or a cache's tables and the live counts folded
     lane by lane into rows (one given every lane broadcast first); a pool each lane holds its own laid after
-    the one before, each lane's table entries (a negative one no page) moved past the lanes' pages before
-    it, so each entry reads its own lane's page. A slice's offset each lane states its own is no one
+    the one before, each lane's tables indexing it whole (`whole_pool_table`), so each entry reads its own
+    lane's page and one naming none reads none. A slice's offset each lane states its own is no one
     launch's: each lane its own launch in turn (`jax.lax.map`)."""
     query, keys, table, live, offset = _parts(form, arrays)
     query_lanes, key_lanes, table_lanes, live_lanes, offset_lanes = _parts(form, batched)
@@ -185,10 +185,11 @@ def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: 
     if table is None:
         held = (rows(keys, key_lanes),)
     elif key_lanes:
-        pages, entries = keys.shape[1], whole(table, table_lanes)
-        moved = jnp.arange(lanes, dtype=entries.dtype).reshape(lanes, *(1,) * (entries.ndim - 1)) * pages
+        # Each lane's pool a group of the lanes' (`whole_pool_table`): an entry naming none of its own lane's
+        # pages (negative, or its pool's size and past) past every page, never the next lane's.
+        pages = keys.shape[1]
         held = (keys.reshape(lanes * pages, *keys.shape[2:]),
-                rows(jnp.where(entries < 0, entries, entries + moved), True))
+                whole_pool_table(rows(table, table_lanes), lanes * pages, lanes))
     else:
         held = (keys, rows(table, table_lanes))
     folded = launch(rows(query, query_lanes), *held, *(() if live is None else (rows(live, live_lanes),)),
