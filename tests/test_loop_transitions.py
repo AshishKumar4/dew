@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import functools
 import json
@@ -14,7 +15,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
-from float64_terms import float64_magnitudes, float64_terms
+from float64_terms import float64_terms
 from map_judge import marked_seeds
 from model_support import assert_forwards_alike, float64_twin
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, dew_path, with_gradients
@@ -31,12 +32,13 @@ from dew.nn.backbones.decoder_block import Mixture, remat_policy
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.backbones.looping import refined_point
-from dew.nn.hyper_connections import HyperConnections
+from dew.nn.hyper_connections import HyperConnection, HyperConnections
 from dew.nn.kernels import generation
 from dew.nn.mixers import AttentionMixer
 from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 from dew.nn.mixers.parallel import ParallelBranch, ParallelMixer
 from dew.nn.moe import ROUTER_COLLECTION
+from dew.nn.norms import NormSite
 from dew.nn.pass_rules import (
     PassTransition,
     ResidualReads,
@@ -241,21 +243,97 @@ def _trained_sites() -> dict[str, tuple[CausalTransformer, str, CausalTransforme
             "a cut window stepped a chunk of a span at a time": (chunked, "scanned", cut)}
 
 
-def _trained_terms(reference: CausalTransformer):
-    """The terms of `reference`'s float64 training call (`float64_terms`), a hyper-connection's leaves
-    (`attn_hc`, `ffn_hc`) by their terms' magnitudes through the sums behind their final one
-    (`float64_magnitudes`): a mixing row of theirs sums each token's stream times the gradient its layer's
-    input norm passes back, which that norm's scale invariance cancels inside the stream's own sum, exactly
-    at layer 0, whose streams copy one embedding (its pre-mixing rows a thousandth of their leaf, each
-    arm's error there its own rounding of the cancelled products)."""
-    truth = _trained(float64_twin(reference), "plain")
+COLLAPSED = {NormSite.INPUT: "attn_hc", NormSite.POST_ATTENTION: "ffn_hc"}
+"""The hyper-connection site whose read each of a layer's pre-norms collapses (`CollapsingNorm.collapsed`)."""
 
-    def terms(*inputs):
-        _, own = float64_terms(truth, *inputs)
-        _, nested = float64_magnitudes(truth, *inputs)
-        return jax.tree_util.tree_map_with_path(
-            lambda path, row, through: through if "_hc']" in jax.tree_util.keystr(path) else row,
-            own, nested)
+
+@functools.cache
+def _read_cotangents(model: CausalTransformer):
+    """`model`'s training call's loss (its logits along a cotangent) by a probe beside each hyper-connection
+    read's streams (`CollapsingNorm.collapsed`), and that loss's gradient in the probes, compiled once:
+    each read's streams, its weights and its norm's epsilon beside it, by its layer, site and call."""
+    def site_of(context):
+        path = context.module.path
+        if isinstance(context.module, HyperConnection) and context.method_name == "mapping":
+            return path[:-1], path[-1]
+        if context.method_name == "collapsed" and path[-1] in COLLAPSED:
+            return path[:-1], COLLAPSED[path[-1]]
+        return None
+
+    def loss(probes, variables, ids, cotangent):
+        counted, read = collections.Counter(), {}
+
+        def interceptor(next_fun, args, kwargs, context):
+            site = site_of(context)
+            if site is None:
+                return next_fun(*args, **kwargs)
+            key = (*site, counted[(*site, context.method_name)])
+            counted[(*site, context.method_name)] += 1
+            if context.method_name == "mapping":
+                pre, post, comb = next_fun(*args, **kwargs)
+                read[key] = (args[0], pre, jnp.asarray(context.module.norm_eps, pre.dtype))
+                return pre, post, comb
+            # The read's streams, a probe beside them: its cotangent each stream's weight times the read's.
+            streams, *rest = args
+            return next_fun(streams + probes.get(key, 0.0), *rest, **kwargs)
+
+        with nn.intercept_methods(interceptor), generation.chosen(layer_scan="plain"):
+            logits = model.apply(variables, ids, train=True, loop_passes=jnp.int32(PASSES))
+        return jnp.vdot(logits, cotangent), read
+
+    return loss, jax.jit(jax.grad(loss, has_aux=True))
+
+
+def _stream_terms(model: CausalTransformer, variables, ids, cotangent) -> dict:
+    """Each hyper-connection site's float64 terms of its pre-mixing rows' gradients, squared and summed over
+    its calls (a looped layer's passes), by its layer and site: `fn`'s first `hc` rows, `base`'s and `scale`'s
+    first entries. A pre weight's gradient sums its stream's products with the read's cotangent, which the
+    read's norm leaves orthogonal to the read, so where the streams lie along it (every stream at layer 0, a
+    copy of one embedding) those products cancel inside the gradient's sum over tokens: its terms are
+    theirs, carried through that sum as `float64_terms` carries a sum's terms."""
+    loss, pulled_by = _read_cotangents(model)
+    shapes = jax.eval_shape(loss, {}, variables, ids, cotangent)[1]
+    probes = {key: jnp.zeros(streams.shape, streams.dtype) for key, (streams, _, _) in shapes.items()}
+    pulled, read = pulled_by(probes, variables, ids, cotangent)
+    squares = {}
+    for (layer, site, call), (streams, pre, eps) in read.items():
+        products = jnp.sqrt(jnp.sum(jnp.square(pulled[(layer, site, call)] * streams / pre[..., None]), -1))
+        weights = functools.reduce(lambda tree, name: tree[name], layer, variables["params"])[site]
+        scale = weights["scale"][0] if "scale" in weights else 1.0
+        hc, flat = streams.shape[-2], streams.reshape(*streams.shape[:2], -1)
+        normed = flat / jnp.sqrt(jnp.mean(jnp.square(flat), axis=-1, keepdims=True) + eps)
+        mixes = (normed @ weights["fn"].T)[..., :hc]
+        slope = jax.nn.sigmoid(mixes * scale + weights["base"][:hc])
+        each = slope * (1 - slope) * products
+        rows, biases, scales = squares.get((layer, site), (0.0, 0.0, 0.0))
+        squares[(layer, site)] = (rows + jnp.einsum("bts,bti->si", jnp.square(each * scale),
+                                                    jnp.square(normed)),
+                                  biases + jnp.sum(jnp.square(each), axis=(0, 1)),
+                                  scales + jnp.sum(jnp.square(each * mixes)))
+    return squares
+
+
+def _raised(terms, floor) -> np.ndarray:
+    """`terms` with its first entries, as many as `floor` holds, at least `floor`."""
+    held = np.array(terms)
+    held[:len(floor)] = np.maximum(held[:len(floor)], floor)
+    return held
+
+
+def _trained_terms(reference: CausalTransformer):
+    """The terms of `reference`'s float64 training call (`float64_terms`), each hyper-connection site's
+    pre-mixing rows at least their terms through the cancellation inside them (`_stream_terms`)."""
+    model = float64_twin(reference)
+    truth = _trained(model, "plain")
+
+    def terms(variables, ids, cotangent):
+        logits, gradients = jax.tree.map(np.array, float64_terms(truth, variables, ids, cotangent)[1])
+        for (layer, site), held in _stream_terms(model, variables, ids, cotangent).items():
+            weights = functools.reduce(lambda tree, name: tree[name], layer, gradients["params"])[site]
+            for name, floor in zip(("fn", "base", "scale"), held, strict=True):
+                if name in weights:
+                    weights[name] = _raised(weights[name], np.atleast_1d(np.sqrt(np.asarray(floor))))
+        return logits, gradients
     return terms
 
 
