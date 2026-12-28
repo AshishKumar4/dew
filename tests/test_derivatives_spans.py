@@ -435,6 +435,37 @@ def test_a_declared_rule_reads_the_tables_its_call_stood_in_held_or_deferred(tab
         np.testing.assert_array_equal(np.asarray(tangent), np.full((4, 8), 3.0, np.float32))
 
 
+def test_a_span_binding_its_own_axes_keys_on_the_dispatch_its_rule_inherits(traces):
+    """A marked span binding its own axes alone (`boxed` of no dispatches) around a declared derivative
+    whose rule reads a bank's dispatch, which the block inherits from its caller: the span holds a program
+    for each dispatch its caller binds, under the same caller axes, the axes the block binds its own."""
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    bank = ("params", "layers_0", "moe", "wi")
+
+    def slope(primals, tangents, value):
+        del primals, value
+        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+        return tangents[0] * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
+
+    doubled = derivatives.surrogate(lambda x: x * 2.0, slope)
+
+    def outer(x):
+        jax.monitoring.record_event("/test/span", body="outer")
+        with sharding.boxed({bank: ("mlp", "embed")}):
+            return doubled(x) + 1.0
+
+    span = derivatives.marked(Algebra(), outer)
+    x, direction = jnp.ones((4, 8), jnp.float32), jnp.ones((4, 8), jnp.float32)
+    for dispatch, rate, traced in (("exchange", 2.0, {"outer": 1}), ("global", 3.0, {"outer": 1}),
+                                   ("exchange", 2.0, {}), ("global", 3.0, {})):
+        with sharding.boxed({bank: ("embed", "mlp")}, {bank: dispatch}):
+            tangent = jax.jvp(span, (x,), (direction,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4, 8), rate, np.float32))
+        assert traces() == traced, dispatch
+
+
 def test_a_linear_maps_rules_read_the_facts_its_call_stood_in(traces):
     """A linear map whose output's type is given, so no trace of it where it is called reads the role its
     functions read: it expands and transposes under the context its call stood in (`_cache.captured`), and a

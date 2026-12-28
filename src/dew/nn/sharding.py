@@ -2083,19 +2083,24 @@ a fact (`dispatched_at`): a held trace keys on the entries it reads, never the t
 rule's later trace from its call (`dew._cache.captured`)."""
 
 
-def _digest(boxes: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str]) -> str:
-    """The digest of both tables' statements (`dew._facts.stated`), taken once a binding (`boxed`)."""
-    return hashlib.sha256(repr(_facts.stated((dict(boxes), dict(dispatches)))).encode()).hexdigest()
+def _digest(table: Mapping) -> str:
+    """The digest of a bound table's statement (`dew._facts.stated`), taken once a binding (`boxed`)."""
+    return hashlib.sha256(repr(_facts.stated(dict(table))).encode()).hexdigest()
 
 
-_UNBOUND = _digest({}, {})
-"""The digest of no tables bound (`_BOUND`'s outside any `boxed`)."""
+_UNBOUND = _digest({})
+"""The digest of no table bound (`_BOXES_BOUND`'s and `_DISPATCHES_BOUND`'s outside any `boxed`)."""
 
-_BOUND: contextvars.ContextVar[str] = _cache.captured_variable(
-    contextvars.ContextVar("bound_tables", default=_UNBOUND), keyed=True)
-"""The digest of the tables `boxed` binds (`_BOXED`, `_DISPATCHED`): what a trace around a rule's call keys
-on as the call carries them to the rule's later trace (`dew._cache.captured`), a held span whose rules read
-either then traced again under other tables, taken under alike ones."""
+_BOXES_BOUND: contextvars.ContextVar[str] = _cache.captured_variable(
+    contextvars.ContextVar("bound_boxes", default=_UNBOUND), keyed=True)
+"""The digest of the axes table `boxed` binds (`_BOXED`): what a trace around a rule's call keys on as the
+call carries the table to the rule's later trace (`dew._cache.captured`), a held span whose rules read it
+then traced again under another table, taken under an alike one."""
+
+_DISPATCHES_BOUND: contextvars.ContextVar[str] = _cache.captured_variable(
+    contextvars.ContextVar("bound_dispatches", default=_UNBOUND), keyed=True)
+"""The digest of the dispatches table `boxed` binds (`_DISPATCHED`), as `_BOXES_BOUND` is of the axes: each
+its own, so a block binding the axes alone inherits its caller's dispatches and the key on them."""
 
 
 class ExpertBox(nn.LogicallyPartitioned):
@@ -2240,12 +2245,20 @@ def boxed(table: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] 
     tables give, not the context around it: recorded, a trace reading a parameter's axes under its caller's
     table and again within its own block kept the block's answer alone, and held where the caller's table
     boxed the parameter as the block did (`dew.nn.kernels.generation.chosen`'s, alike). A table made from
-    the one bound (`current_boxes`, `current_dispatches`) is read where it is made."""
+    the one bound (`current_boxes`, `current_dispatches`) is read where it is made. Each table it binds
+    binds its digest beside it (`_BOXES_BOUND`, `_DISPATCHES_BOUND`), what a rule's call keys on as it carries
+    the table (`dew._cache.captured`); a block binding the axes alone leaves the dispatches' its caller's."""
     own = ((boxed_at, current_boxes) if dispatches is None
            else (boxed_at, current_boxes, dispatched_at, current_dispatches))
-    boxes, dispatched = dict(table), _DISPATCHED.get() if dispatches is None else dict(dispatches)
-    with (_facts.answering(*own, _cache.captured_value), _records.scoped(_BOXED, boxes),
-          _records.scoped(_DISPATCHED, dispatched), _records.scoped(_BOUND, _digest(boxes, dispatched))):
+    boxes = dict(table)
+    with contextlib.ExitStack() as bound:
+        bound.enter_context(_facts.answering(*own, _cache.captured_value))
+        bound.enter_context(_records.scoped(_BOXED, boxes))
+        bound.enter_context(_records.scoped(_BOXES_BOUND, _digest(boxes)))
+        if dispatches is not None:
+            dispatched = dict(dispatches)
+            bound.enter_context(_records.scoped(_DISPATCHED, dispatched))
+            bound.enter_context(_records.scoped(_DISPATCHES_BOUND, _digest(dispatched)))
         yield
 
 
