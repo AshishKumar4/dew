@@ -82,7 +82,7 @@ from dew.training.diloco import on_groups, shared_by_groups
 from dew.training.distributed import ruled, start_compiled
 from dew.training.memory import splits_parameter
 from dew.training.narrow import GATHERED_COPY, handed_in
-from dew.training.stages import _piece_sharding, _sharded
+from dew.training.stages import _sharded
 
 RULES = Layout().axis_rules
 
@@ -426,8 +426,6 @@ TRANSFORMS = {
                           ("fsdp", None)),
     "whole dimensions before it": (lambda held: _leading_whole(held, 2), ("fsdp", None),
                                    (None, None, "fsdp", None)),
-    "a stage's piece": (lambda held: _piece_sharding(held, held.mesh, 2), ("fsdp", None),
-                        (None, None, "fsdp", None)),
     "fewer dimensions": (lambda held: _sharded(held, held.mesh, ("fsdp",)), ("fsdp", None), ("fsdp",)),
     "a stored bank's row": (lambda held: StoredRow(jax.ShapeDtypeStruct(
         (2, 4, 8), jnp.float32, sharding=held), (0,)).sharding, (None, "fsdp", None), ("fsdp", None)),

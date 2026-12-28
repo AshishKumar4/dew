@@ -83,7 +83,7 @@ def test_rows_from_another_mesh_stack_into_a_staged_bank_each_on_its_own_stage(m
     onto the whole mesh, its stage partition dropped, every stage holding every row)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-    from dew.inference.banks import owned_row, placed_stack
+    from dew.inference.banks import owned_row, owned_stack, placed_stack
 
     devices = np.asarray(jax.devices()[:4])
     bank = Mesh(devices.reshape(2, 2), ("stage", "fsdp"))
@@ -99,10 +99,14 @@ def test_rows_from_another_mesh_stack_into_a_staged_bank_each_on_its_own_stage(m
         assert laid.sharding.device_set == set(bank.devices[number // 2]), (number, laid.sharding)
         np.testing.assert_array_equal(np.asarray(laid), np.asarray(row))
     if memory == "device":
-        # Rows on their own stages' devices already stack there, none moved between devices.
+        # Rows on their own stages' devices already stack there, none moved between devices, and stay whose
+        # they were; a restore's are given up to the bank (row 20967: one assembly, borrowing or taking).
         with jax.transfer_guard_device_to_device("disallow_explicit"):
             restacked = placed_stack(owned, sharding)
-        np.testing.assert_array_equal(np.asarray(restacked), np.asarray(stacked))
+            assert not any(row.is_deleted() for row in owned)
+            taken = owned_stack(owned, sharding, (len(owned),), donated=True)
+        for bank_of in (restacked, taken):
+            np.testing.assert_array_equal(np.asarray(bank_of), np.asarray(stacked))
 
 
 @pytest.mark.usefixtures("scanned_stacks")

@@ -64,7 +64,7 @@ from dew.mesh import STAGE_AXIS, LayoutRefused, kept_axes
 from dew.nn import programs
 from dew.nn.kernels.options import owned_program, program
 from dew.nn.programs import branches, cumulative, reduction, scan_body, scan_counts
-from dew.nn.sharding import boxed, held_by_stage, spec_partitions, stored_at, with_partitions
+from dew.nn.sharding import boxed, held_by_stage, prefix_whole, spec_partitions, stored_at, with_partitions
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -279,7 +279,7 @@ class HeldForm:
                 rows.extend(program(_cut_piece, static_argnames="stacked", out_shardings=(row,) * count)(
                     piece, stacked=len(shape)))
                 _stacked_ahead(count, leaf.shape[len(shape):], leaf.dtype, row, shape[1:],
-                               _piece_sharding(row, devices, len(shape)))
+                               prefix_whole(row, len(shape)))
             return rows
 
         def saved_tree(tree):
@@ -620,23 +620,15 @@ class StageLocal(HeldForm):
         return self.layered(shapes, cut)
 
     def restored(self, tree):
-        """`saved`'s inverse of one of a state's trees, read onto `checkpointed`'s placement: each
-        stage's rows stacked on its own devices, their buffers given up to it, and the stages' pieces
-        made one array, their buffers its shards."""
+        """`saved`'s inverse of one of a state's trees, read onto `checkpointed`'s placement: each run's rows
+        stacked on their own stages' devices, their buffers given up to it (`owned_stack`)."""
         def stack(rows: list[jax.Array], shape: tuple[int, ...]) -> jax.Array:
-            count, pieces, row = math.prod(shape) // self.stages, [], rows[0].sharding
+            from dew.inference.banks import owned_stack
+
+            row = rows[0].sharding
             assert isinstance(row, NamedSharding), "a checkpoint's row is read onto its stage's devices"
-            for stage in range(self.stages):
-                held = rows[stage * count:(stage + 1) * count]
-                devices = held[0].sharding
-                assert isinstance(devices, NamedSharding) and isinstance(devices.mesh, Mesh), (
-                    "a stage's rows are read onto its own devices")
-                # A stage's rows are the restore's own arrays, no other leaf's: its piece takes them over.
-                restack = _restack(_piece_sharding(row, devices.mesh, len(shape)))
-                pieces.append(restack(held, within=shape[1:]))
-            return jax.make_array_from_single_device_arrays(
-                (*shape, *rows[0].shape), self._stacked_sharding(row, len(shape)),
-                [shard.data for piece in pieces for shard in piece.addressable_shards], dtype=rows[0].dtype)
+            # The rows are the restore's own arrays, no other leaf's: the stack takes them over.
+            return owned_stack(rows, self._stacked_sharding(row, len(shape)), shape, donated=True)
         return self.staged(tree, stack)
 
 
@@ -673,23 +665,6 @@ def _cut_piece(piece: jax.Array, *, stacked: int) -> tuple[jax.Array, ...]:
     return tuple(_layer_rows((), piece, piece.shape[:stacked]))
 
 
-def _stacked_piece(rows: list[jax.Array], *, within: tuple[int, ...]) -> jax.Array:
-    """A stage's rows stacked into its piece of the leaf, `[1, *within, ...]`."""
-    return _stacked_rows(rows, (1, *within))
-
-
-def _piece_sharding(row: NamedSharding, mesh, stacked: int) -> NamedSharding:
-    """A stage's piece of a leaf stacked over `stacked` leading dimensions, on `mesh`, its rows' placement
-    after them."""
-    return _sharded(row, mesh, (None, *[None] * (stacked - 1), *spec_partitions(row.spec)))
-
-
-def _restack(piece_sharding: NamedSharding):
-    """The program a restore stacks a stage's rows into its piece by (`restored`), its rows donated: the
-    one its restack compiled ahead compiles (`_stacked_ahead`)."""
-    return program(_stacked_piece, static_argnames="within", donate_argnums=0, out_shardings=piece_sharding)
-
-
 def _unstack(placements: tuple, *, consumed: bool):
     """The program `HeldForm.whole` takes its stacked runs back onto their layers by, at `placements`,
     their stacked arrays donated where `consumed`: the one its unstack compiled ahead compiles."""
@@ -699,14 +674,15 @@ def _unstack(placements: tuple, *, consumed: bool):
 
 def _stacked_ahead(count: int, row_shape: tuple[int, ...], dtype, row_sharding: NamedSharding,
                    within: tuple[int, ...], piece_sharding: NamedSharding) -> None:
-    """Compile a stage piece's restore restack (`_restack`) ahead, off the step, so a resume finds it in
+    """Compile a stage piece's restore restack (`banks.restack`) ahead, off the step, so a resume finds it in
     the persistent compilation cache (`compile_ahead`)."""
     from dew.checkpoints._state_trees import compile_ahead
+    from dew.inference.banks import restack
 
     abstract = [jax.ShapeDtypeStruct(row_shape, dtype, sharding=row_sharding)] * count
     key = ("stage-restack", count, row_shape, np.dtype(dtype), row_sharding, within, piece_sharding)
-    compile_ahead(key, lambda: _restack(piece_sharding), abstract, what="a stage-local restore stack",
-                  within=within)
+    compile_ahead(key, lambda: restack(piece_sharding, donated=True), abstract,
+                  what="a stage-local restore stack", leading=(1, *within))
 
 
 def _layered_entries(sites: tuple[DecoderBank, ...], stacked: tuple[Mapping, ...]) -> tuple[dict, ...]:
