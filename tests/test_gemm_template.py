@@ -437,7 +437,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
     x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
     dy = jnp.asarray(rng.integers(-2, 3, (ROWS, 128)), jnp.bfloat16)
     sizes = jnp.asarray(SIZES, jnp.int32)
-    gains = jnp.asarray([1.25, -0.5, 2.0, 0.75][:len(SIZES)], jnp.float32)
+    gains = jnp.asarray([1.25, -0.5, 2.0, 0.75, -1.5, 1.75][:len(SIZES)], jnp.float32)
 
     def scale_by_group(dw, g):
         assert g.ndim == 1 and g.shape[0] == dw.shape[0], (dw.shape, g.shape)

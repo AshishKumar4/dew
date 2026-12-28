@@ -64,14 +64,14 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
 
     def run_shared_w(x_, w_, b_, mapped_bias: bool, *, interpret: bool):
         def one(xi, bi):
-            ep = ColumnLocal(lambda acc: (acc + bi).astype(jnp.bfloat16), rows_local=True)
+            ep = ColumnLocal(lambda acc: (acc + jnp.broadcast_to(bi, acc.shape)).astype(jnp.bfloat16), rows_local=True)
             return gemm.gemm(xi, w_, epilogue=Hook(ep), out_dtype=jnp.bfloat16, interpret_on_cpu=interpret)
 
         return jax.vmap(one, in_axes=(0, 0 if mapped_bias else None))(x_, b_)
 
     def run_mapped_w(x_, w_, b_, mapped_bias: bool, *, interpret: bool):
         def one(xi, wi, bi):
-            ep = ColumnLocal(lambda acc: (acc + bi).astype(jnp.bfloat16), rows_local=True)
+            ep = ColumnLocal(lambda acc: (acc + jnp.broadcast_to(bi, acc.shape)).astype(jnp.bfloat16), rows_local=True)
             return gemm.gemm(xi, wi, epilogue=Hook(ep), out_dtype=jnp.bfloat16, interpret_on_cpu=interpret)
 
         return jax.vmap(one, in_axes=(0, 0, 0 if mapped_bias else None))(x_, w_, b_)
@@ -95,7 +95,7 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
     # 2. Native Rime route on compile-only sm103: shared & mapped biases lower cleanly to fused `rime.gemm` /
     #    `rime.grouped_gmm` (forward and bias-gradient VJP).
     gpu = generation.compile_only_gpus("sm103")[0]
-    with generation.assumed("sm103"), jax.default_device(gpu):
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), jax.default_device(gpu):
         xs = jax.ShapeDtypeStruct(x.shape, x.dtype)
         ws = jax.ShapeDtypeStruct(w_shared.shape, w_shared.dtype)
         wm = jax.ShapeDtypeStruct(w_mapped.shape, w_mapped.dtype)
