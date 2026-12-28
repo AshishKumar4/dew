@@ -227,17 +227,18 @@ def test_a_decode_step_carried_from_another_caches_keys_reads_both_as_one():
                     seeds=FEWEST_SEEDS, truth_fn=truth)
 
 
-def _sourced(seed, rows: int = 2, heads: int = 4):
+def _sourced(seed, rows: int = 2, heads: int = 4, *, packed: bool = True):
     """A draw of a later pass's call over its two sources laid one after the other (`pass_keys.sources`):
-    its queries, keys, values, runs and documents, and its output's cotangent."""
+    its queries, keys, values, runs and documents (none where not `packed`), and its output's cotangent."""
     keys = jax.random.split(jax.random.key(seed), 6)
     query = jax.random.normal(keys[0], (rows, LENGTH, heads, 32))
     first, first_values, own, own_values = (jax.random.normal(at, (rows, LENGTH, 2, 32)) for at in keys[1:5])
-    documents = jnp.asarray(np.resize(SEGMENTS, (rows, LENGTH)))
-    places = jnp.asarray(np.resize(_places(SEGMENTS), (rows, LENGTH)))
+    documents = jnp.asarray(np.resize(SEGMENTS, (rows, LENGTH))) if packed else None
+    places = jnp.asarray(np.resize(_places(SEGMENTS), (rows, LENGTH)) if packed else np.tile(
+        np.arange(LENGTH), (rows, 1)))
     laid = pass_keys.sources(PassKV(first, first_values, places, documents), own, own_values, places,
                              documents=documents, valid=None, runs=None, window=None, width=2)
-    assert laid.runs is not None and laid.documents is not None and laid.sources == LENGTH
+    assert laid.runs is not None and laid.sources == LENGTH
     return query, laid.key, laid.value, laid.runs, laid.documents, jax.random.normal(keys[5], query.shape)
 
 
@@ -276,14 +277,15 @@ def test_rimes_two_sources_take_a_bias_each_its_own_keys(form):
 
 def test_rimes_two_sources_rotate_each_ones_keys_at_its_own_angles():
     """A call over two sources whose queries and keys arrive to be rotated in the launch (`query_prologue`,
-    `key_prologue`, each source's keys at its tokens' places): each source's launch rotates its own keys at
-    its own angles and its queries as the joined launch does, so it computes and differentiates as the
-    joined call."""
+    `key_prologue`, each source's keys at its own tokens' places, the second's apart from the first's): each
+    source's launch rotates its own keys at its own angles and its queries as the joined launch does, so it
+    computes and differentiates as the joined call."""
     from dew.nn.rope import rotary_freqs, rotation_prologue
 
-    places = jnp.arange(LENGTH)
-    query_hook = rotation_prologue(*rotary_freqs(places, 32, 10000.0, dtype=jnp.float32), 32, LENGTH)
-    key_hook = rotation_prologue(*rotary_freqs(jnp.concatenate([places, places]), 32, 10000.0,
+    # The second source's tokens at places of their own, apart from the first's.
+    first, second = jnp.arange(LENGTH), jnp.arange(LENGTH) + 5
+    query_hook = rotation_prologue(*rotary_freqs(second, 32, 10000.0, dtype=jnp.float32), 32, LENGTH)
+    key_hook = rotation_prologue(*rotary_freqs(jnp.concatenate([first, second]), 32, 10000.0,
                                                dtype=jnp.float32), 32, 2 * LENGTH)
     hooks = {"query_prologue": query_hook, "key_prologue": key_hook}
     assert_as_exact(jax.jit(_pulled("rime", apart=True, **hooks)),
@@ -335,7 +337,8 @@ def test_rimes_two_sources_run_apart_through_a_sequence_exchange(exchange):
             return traced(*arguments)
 
     def draw(seed):
-        return _sourced(seed, rows=rows, heads=heads)
+        # One document a row: the gather materializes another sequence's documents as a mask.
+        return _sourced(seed, rows=rows, heads=heads, packed=False)
 
     with jax.set_mesh(mesh):
         read = [aval.shape[1] for each in equations(jax.make_jaxpr(traced)(*draw(0)).jaxpr)

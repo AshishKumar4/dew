@@ -38,7 +38,9 @@ class PassKV(NamedTuple):
     """What a looped block's first pass publishes of an attention layer for its later passes to read
     (`MixerContext.pass_kv`: the Loop-Pass Transformer's shared causal keys, arXiv 2610.02383): the keys and
     values its kernel read, `[B, S, Hkv, D]` and `[B, S, Hkv, Dv]`, after its rotary, norms, value scale and
-    `k_eq_v`; each key's place `[B, S]`, what causality and a window count; and each key's document
+    `k_eq_v`, but for a norm and rotation the layer leaves to its launch (its key prologue, which a later
+    pass's applies over both passes' keys); each key's place `[B, S]`, what causality and a window count; and
+    each key's document
     `[B, S]`, None where the call packs none. Arrays alone, so a loop's scan carries it, a remat keeps it and
     a mesh splits it as it splits a call's keys."""
 

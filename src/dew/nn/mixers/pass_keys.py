@@ -24,8 +24,8 @@ if TYPE_CHECKING:
 def held(kv_store: dict, name: str, key: jax.Array, value: jax.Array, places,
          documents: jax.Array | None) -> PassKV | None:
     """The first pass's keys published under `name` where this call is a later pass's; else None, this
-    first pass's call publishing its own: its keys and values as its kernel reads them, each key's place
-    `[B, S]` and document."""
+    first pass's call publishing its own: its keys and values as its kernel reads them (before a prologue
+    its launch applies), each key's place `[B, S]` and document."""
     if name in kv_store:
         return kv_store[name]
     rows, length = key.shape[:2]
