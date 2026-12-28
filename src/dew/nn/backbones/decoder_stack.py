@@ -11,6 +11,7 @@ and `DecoderBank` declares where a decoder keeps its stack. Which of these a
 call takes is the model's choice (`CausalTransformer.stack`).
 """
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -1400,7 +1401,10 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
                                    following=functools.partial(first_of, index + 1), in_place=in_place,
                                    parents=None if cached is None else regrouped_rows(run.path))
 
-        x, changed, staged = applied_in_scope(run, through, method=_publishing)
+        # A run of several layers reads each layer's parameters where that layer is stored (`scanned_run`), as
+        # `_scanned_runs`' scan's layers do: an adapter's targets at its layers among them.
+        with scanned_run(run.path, first) if count > 1 else contextlib.nullcontext():
+            x, changed, staged = applied_in_scope(run, through, method=_publishing)
         for collection, tree in changed.items():
             for name, value in tree.items():
                 run.put_variable(collection, name, value)
