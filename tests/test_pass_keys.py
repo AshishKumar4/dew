@@ -111,6 +111,26 @@ def test_a_later_pass_attends_one_softmax_over_its_first_passs_prefix_and_its_ow
                     f"a later pass over its first pass's keys, {window} back", seeds=FEWEST_SEEDS)
 
 
+def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_source():
+    """A later pass of a layer reading bidirectional blocks (`block_groups`, a block's tokens each seeing
+    the block whole): its first pass's keys are those of its causal prefix and its own pass's those of its
+    window up to its own, no later key of its block in either source (`pass_keys.windowed`), so it computes
+    and differentiates as the dense oracle over both sources without the blocks."""
+    layer = CausalSelfAttention(ctx=_layer(0).ctx, bidirectional_blocks=True)
+    variables = layer.init(jax.random.key(0), jnp.zeros((ROWS, LENGTH, FEATURES)))
+    blocks = jnp.asarray(np.arange(LENGTH)[None, :] // 4 + 1).repeat(ROWS, axis=0)
+    tokens = coordinates(segments=jnp.asarray(SEGMENTS), positions=jnp.asarray(_places(SEGMENTS)))
+    call = MixerCall(metadata=AttentionMetadata(coordinates=tokens, block_groups=blocks))
+
+    def passes(variables, first, later):
+        store = {}
+        layer.apply(variables, first, dataclasses.replace(call, kv_store=store))
+        return layer.apply(variables, later, dataclasses.replace(call, kv_store=store))
+
+    assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(_joined(_layer(0)))),
+                    _drawn(variables), "a later pass under bidirectional blocks", seeds=FEWEST_SEEDS)
+
+
 def _keyed(tree, key):
     """A key for each leaf of `tree`, laid as it."""
     leaves, laid = jax.tree.flatten(tree)
