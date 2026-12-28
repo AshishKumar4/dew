@@ -1085,12 +1085,9 @@ def _check_sm103_chunked_qsa_compile():
                for c in v_pack for out_shape, _ in c.signature[1]), v_pack
     # Each program compiled: its indexer launch survives XLA's passes as Rime's binary, its frame none.
     for each in (lowered, lowered_p):
-        program = compiling.xla_compiled(each, None)
-        entries = assembled.carried_entries(assembled.executable_thunks(program))
-        scored = [assembled.decoded_entry(binary, elf) for binary, elf in entries
-                  if "indexer" in binary.kernel]
-        assert scored and all(binary.frame == 0 for binary in scored), [
-            binary.kernel for binary, _ in entries]
+        found = assembled.binaries(compiling.xla_compiled(each, None))
+        scored = [binary for binary in found if binary.kind == "rime" and "indexer" in binary.kernel]
+        assert scored and all(binary.frame == 0 for binary in scored), [binary.kernel for binary in found]
 
 
 def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged,
