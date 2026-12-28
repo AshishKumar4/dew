@@ -124,15 +124,15 @@ def unplaced[T](work: Callable[[], T]) -> T:
     """`work()` with no mesh in context (`programs.meshless`), on the GPU the call is placed on
     (`as_target`), a compile-only one a mesh alone names among them: a launch traced there as a device runs it
     is planned and priced on the facts its call's dispatch reads (`dew._rime.rows_dispatch.target_facts`),
-    not on this process's default device's. The mesh and the GPU are swapped and put back with interrupts
-    held, let in for the work alone (`dew._coordination.interrupts_let`), so none leaves the call's trace
-    without its mesh or with this GPU assumed past it."""
-    from dew._coordination import interrupts_held, interrupts_let
+    not on this process's default device's. It runs with interrupts held (`dew._coordination.interrupts_held`),
+    a short abstract trace, so none leaves the call's trace without its mesh or with this GPU assumed past it,
+    and one that arrives lands where an enclosing hold lets it, or as the call returns."""
+    from dew._coordination import interrupts_held
     from dew.nn import programs
 
     target = gpu_target()
     with interrupts_held(), programs.meshless(), as_target(target):
-        return interrupts_let(work)
+        return work()
 
 
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
