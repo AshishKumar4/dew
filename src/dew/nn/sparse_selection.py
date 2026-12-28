@@ -29,7 +29,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
-from dew.nn.paged_entries import PagedEntries, shards_are_groups, window_slice
+from dew.nn.paged_entries import PagedEntries, shards_are_groups, whole_pool_table, window_slice
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum, widened
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
@@ -105,9 +105,96 @@ SELECTED_BITS: Op[LaunchCase] = Op(Choice.SELECTED_BITS, (
 def _scored(query, keys: jax.Array | PagedEntries, live, *offset, scale: float,
             window_count: int | None) -> jax.Array:
     """One launch of the summed agreements (`composites.indexer_scores`) over one shard's operands
-    (`_launched`), its slice's offset last where the slice starts past zero."""
-    return composites.indexer_scores(query, keys, scale, live=live, offset=offset[0] if offset else 0,
-                                     window_count=window_count)
+    (`_launched`), its slice's offset last where the slice starts past zero: under a map over lanes, one
+    launch over the lanes' rows (`_folded`)."""
+    paged = isinstance(keys, PagedEntries)
+    held = (keys.pool, keys.table) if paged else (keys,)
+    form = _Form(scale, window_count, (keys.per, keys.size) if paged else None, live is not None,
+                 bool(offset))
+    return _lanes(form)(query, *held, *(() if live is None else (live,)), *offset)
+
+
+class _Form(NamedTuple):
+    """A launch's statics beside its operands (`_lanes`): its scale, its slice's width, a paged cache's
+    `(per, size)` (None for shared keys), whether its rows' live counts and its slice's offset are given."""
+
+    scale: float
+    window_count: int | None
+    pages: tuple[int, int] | None
+    live: bool
+    offset: bool
+
+
+def _parts(form: _Form, held: tuple | list) -> tuple:
+    """`_lanes`' operands, or each one's flag, by role: the queries, the shared keys or a cache's pool, its
+    tables, the rows' live counts and the slice's offset (each None where `form` gives none)."""
+    rest = list(held[1:])
+    keys = rest.pop(0)
+    table = None if form.pages is None else rest.pop(0)
+    live = rest.pop(0) if form.live else None
+    return held[0], keys, table, live, rest.pop(0) if form.offset else None
+
+
+def _unpacked(form: _Form, arrays: tuple) -> tuple:
+    """`_lanes`' operands as the launch takes them: the queries, the keys (a paged cache's as
+    `PagedEntries`), the rows' live counts (None where none) and the slice's offset (0 where none)."""
+    query, keys, table, live, offset = _parts(form, arrays)
+    held = keys if form.pages is None else PagedEntries(keys, table, *form.pages)
+    return query, held, live, 0 if offset is None else offset
+
+
+@functools.cache
+def _lanes(form: _Form) -> Callable[..., jax.Array]:
+    """The launch of `form` over its operands, mapped over lanes as one launch over every lane's rows
+    (`_folded`), never the decomposition a composite's map evaluates past one lane."""
+
+    @jax.custom_batching.custom_vmap
+    def launch(*arrays):
+        query, keys, live, offset = _unpacked(form, arrays)
+        return composites.indexer_scores(query, keys, form.scale, live=live, offset=offset,
+                                         window_count=form.window_count)
+
+    @launch.def_vmap
+    def mapped(lanes: int, batched: list[bool], *arrays):
+        return _folded(launch, form, lanes, batched, arrays), True
+
+    return launch
+
+
+def _folded(launch: Callable[..., jax.Array], form: _Form, lanes: int, batched: list[bool],
+            arrays: tuple) -> jax.Array:
+    """`launch` mapped over `lanes` (each operand's leading axis where `batched`) as one launch whose rows are
+    every lane's rows in turn: the queries, the shared keys or a cache's tables and the live counts folded
+    lane by lane into rows (one given every lane broadcast first); a pool each lane holds its own laid after
+    the one before, each lane's tables indexing it whole (`whole_pool_table`), so each entry reads its own
+    lane's page and one naming none reads none. A slice's offset each lane states its own is no one
+    launch's: each lane its own launch in turn (`jax.lax.map`)."""
+    query, keys, table, live, offset = _parts(form, arrays)
+    query_lanes, key_lanes, table_lanes, live_lanes, offset_lanes = _parts(form, batched)
+
+    def whole(each: jax.Array, mapped: bool) -> jax.Array:
+        return each if mapped else jnp.broadcast_to(each, (lanes, *each.shape))
+
+    def rows(each: jax.Array, mapped: bool) -> jax.Array:
+        laid = whole(each, mapped)
+        return laid.reshape(lanes * laid.shape[1], *laid.shape[2:])
+
+    if offset_lanes:
+        return jax.lax.map(lambda lane: launch(*lane), tuple(
+            whole(each, mapped) for each, mapped in zip(arrays, batched, strict=True)))
+    if table is None:
+        held = (rows(keys, key_lanes),)
+    elif key_lanes:
+        # Each lane's pool a group of the lanes' (`whole_pool_table`): an entry naming none of its own lane's
+        # pages (negative, or its pool's size and past) past every page, never the next lane's.
+        pages = keys.shape[1]
+        held = (keys.reshape(lanes * pages, *keys.shape[2:]),
+                whole_pool_table(rows(table, table_lanes), lanes * pages, lanes))
+    else:
+        held = (keys, rows(table, table_lanes))
+    folded = launch(rows(query, query_lanes), *held, *(() if live is None else (rows(live, live_lanes),)),
+                    *(() if offset is None else (offset,)))
+    return folded.reshape(lanes, -1, *folded.shape[1:])
 
 
 def _launched(query, keys: jax.Array | PagedEntries, live, offset) -> tuple[tuple, tuple | None]:
