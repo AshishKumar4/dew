@@ -279,14 +279,30 @@ but for a residual it offloads (`RematPolicy.offload`) or for its loop's passes 
 (`RematPolicy.spanned_offload`)."""
 
 
-@pytest.mark.parametrize("hosting", list(HOSTING))
-def test_a_cut_window_keeping_its_passes_on_the_host_computes_what_it_does_on_the_device(hosting):
-    """A cut window whose rung keeps its recomputed passes in host memory (`HOSTING`: each pass's entering
-    stream, bank and buffers beside its endpoints, `loop_window._window_dedup_forward`) computes what keeping
-    them on the device does (`CHUNKED`), value for value: its loss along a tangent, logits, routers' scores
-    and gradients, at two passes, its window's earlier steps idle, and at six."""
+HOSTED = [*((name, False) for name in HOSTING), ("its passes alone", True)]
+"""`HOSTING`'s rungs, and its loop's passes alone under a multimodal wrapper (row 20791: the wrapper keeps on
+the host what its decoder does, stating no remat of its own)."""
+HOSTED_IDS = [name + ", wrapped" * wrap for name, wrap in HOSTED]
+
+
+def _hosted(hosting: str, wrap: bool):
+    """`_window`'s cut window keeping its passes on the device (`CHUNKED`) and its twin under
+    `HOSTING[hosting]`, both under a multimodal wrapper where `wrap`."""
+    from block_support import wrapped
+
     device = _window(remat=True)
     host = device.clone(remat=HOSTING[hosting])
+    return (wrapped(device), wrapped(host)) if wrap else (device, host)
+
+
+@pytest.mark.parametrize(("hosting", "wrap"), HOSTED, ids=HOSTED_IDS)
+def test_a_cut_window_keeping_its_passes_on_the_host_computes_what_it_does_on_the_device(hosting, wrap):
+    """A cut window whose rung keeps its recomputed passes in host memory (`HOSTING`: each pass's entering
+    stream, bank and buffers beside its endpoints, `loop_window._window_dedup_forward`) computes what keeping
+    them on the device does (`CHUNKED`), value for value, its decoder bare or under a multimodal wrapper: its
+    loss along a tangent, logits, routers' scores and gradients, at two passes, its window's earlier steps
+    idle, and at six."""
+    device, host = _hosted(hosting, wrap)
     draw = _drawn(device)(0)
     for passes in (2, 6):
         want, got = (jax.jit(_step(model))(*draw, jnp.int32(passes)) for model in (device, host))
@@ -294,22 +310,31 @@ def test_a_cut_window_keeping_its_passes_on_the_host_computes_what_it_does_on_th
             np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 
 
-@pytest.mark.parametrize("hosting", list(HOSTING))
-def test_a_cut_window_keeping_its_passes_on_the_host_keeps_each_pass_stream_there(hosting):
+@pytest.mark.parametrize(("hosting", "wrap"), HOSTED, ids=HOSTED_IDS)
+def test_a_cut_window_keeping_its_passes_on_the_host_keeps_each_pass_stream_there(hosting, wrap):
     """A cut window whose rung keeps its recomputed passes in host memory (`HOSTING`) saves there each of its
-    passes' entering streams beside their endpoints, its window's scan's `[passes, *stream]` rows: traced,
-    never compiled."""
+    passes' entering streams beside their endpoints, its window's scan's `[passes, *stream]` rows (traced,
+    never compiled), its decoder bare or under a multimodal wrapper; and the step a run compiles of it
+    pipelines XLA's host offloads, the wrapper answering whether its step keeps anything there as its decoder
+    does (`KeepsOnHost`, row 20791)."""
     from jax.core import ShapedArray
 
-    model = _window(remat=True).clone(remat=HOSTING[hosting])
-    shape, window = (2, 12), model.loop.backprop_steps
+    from dew.objectives.lm import LMObjective
+    from dew.training import memory
+
+    _, model = _hosted(hosting, wrap)
+    decoder = _window(remat=True)
+    shape, window = (2, 12), decoder.loop.backprop_steps
     program = jax.make_jaxpr(_step(model))(*_window_shapes(model, shape)).jaxpr
     rows = [aval for eqn in equations(program)
             if eqn.primitive is jax.lax.scan_p and eqn.params["length"] == window
             for out in eqn.outvars[scan_counts(eqn)[1]:]
             if isinstance(aval := out.aval, ShapedArray)
-            and aval.shape == (window, *shape, model.emb_features)]
+            and aval.shape == (window, *shape, decoder.emb_features)]
     assert rows and all(aval.memory_space is jax.memory.Space.Host for aval in rows), rows
+    with generation.assumed("sm103"):
+        options = memory.step_compiler_options(LMObjective(model, seq_len=8), devices=1)
+    assert options is not None and options.get("xla_gpu_enable_pipelined_host_offloading") is True, options
 
 
 @pytest.mark.parametrize("blocks", [2, 4], ids=["one run", "two runs"])
