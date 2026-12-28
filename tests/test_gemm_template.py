@@ -446,6 +446,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
 
     _assert_explicit_sharded_hook_stop_gradient(mesh, x, dy, sizes, gains)
     _assert_explicit_side_driven_gemm_t_vjp(mesh)
+    _assert_explicit_row_sharded_prologue_epilogue_gemm_t(mesh)
 
 
 def _assert_explicit_sharded_hook_stop_gradient(mesh, x, dy, sizes, gains):
@@ -551,11 +552,7 @@ def _assert_explicit_side_driven_gemm_t_vjp(mesh):
             (mod,) = hlo.compiled_modules(compiled)
             assert not [i for i in hlo.instructions(mod) if i.opcode == "all-gather"]
 
-            def vjp_step(a, b, m):
-                out, pull = jax.vjp(run_fn, a, b, m)
-                return out, pull(jnp.ones_like(out))
-
-            got_out, got_grads = jax.jit(vjp_step)(a_s, b_s, m_s)
+            got_out, got_grads = jax.jit(functools.partial(_vjp_with_ones, run_fn))(a_s, b_s, m_s)
             assert got_out.sharding.spec == PartitionSpec(None, None, "tensor"), got_out.sharding
             assert got_grads[2].sharding.spec == PartitionSpec(None, None, "tensor"), got_grads[2].sharding
             _, got_tan = jax.jit(lambda a, b, m: jax.jvp(
@@ -605,9 +602,7 @@ def _assert_explicit_side_driven_gemm_t_vjp(mesh):
         ap_s = jax.device_put(lhs_p, NamedSharding(mesh, PartitionSpec(None, "tensor")))
         bp_s = jax.device_put(rhs_p, repl)
         dp_s = jax.device_put(depth_p, repl)
-        got_po, got_pg = jax.jit(lambda a, b, d: (lambda o, p: (o, p(jnp.ones_like(o))))(
-            *jax.vjp(pro_fn, a, b, d)
-        ))(ap_s, bp_s, dp_s)
+        got_po, got_pg = jax.jit(functools.partial(_vjp_with_ones, pro_fn))(ap_s, bp_s, dp_s)
         assert got_po.sharding.spec == PartitionSpec(None, "tensor", None), got_po.sharding
         assert got_pg[0].sharding.spec == PartitionSpec(None, "tensor"), got_pg[0].sharding
         assert got_pg[2].sharding.spec == PartitionSpec(None), got_pg[2].sharding
@@ -616,6 +611,145 @@ def _assert_explicit_side_driven_gemm_t_vjp(mesh):
         g2 = g[:, None] if g.ndim == 1 else g
         w2 = w[:, None] if w.ndim == 1 else w
         assert_rows_near(g2, w2, f"pro_repl_g{idx}", scaled=1e-4)
+
+
+def _vjp_with_ones(fn, *args):
+    out, pull = jax.vjp(fn, *args)
+    return out, pull(jnp.ones_like(out))
+
+
+def _assert_vjp_parity(got_out, got_grads, want_out, want_grads, tag: str):
+    from reference_error import assert_rows_near
+
+    assert_rows_near(np.asarray(got_out).reshape(-1, want_out.shape[-1]),
+                     np.asarray(want_out).reshape(-1, want_out.shape[-1]), f"{tag}_out", scaled=1e-5)
+    for idx, (g, w) in enumerate(zip(got_grads, want_grads, strict=True)):
+        g_np, w_np = np.asarray(g), np.asarray(w)
+        g2 = g_np[:, None] if g_np.ndim == 1 else g_np.reshape(-1, g_np.shape[-1])
+        w2 = w_np[:, None] if w_np.ndim == 1 else w_np.reshape(-1, w_np.shape[-1])
+        assert_rows_near(g2, w2, f"{tag}_g{idx}", scaled=1e-4)
+
+
+def _assert_explicit_row_sharded_xla_and_bcast_gemm_t(mesh, lhs, rhs, row_gain, mom, run_fn, want_out):
+    """Forced XLA dense `gemm_t` with row-sharded prologue (`left P('tensor', None)`) and column-sharded
+    `rhs`/`mom` preserves `P(None, None, 'tensor')` with zero right/momentum all-gather on `sm103` HLO,
+    and `orig_lhs P(None, 'tensor')` under a row-only broadcast prologue never duplicates `'tensor'`."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from reference_error import assert_rows_near
+
+    from dew.telemetry import hlo
+
+    repl = NamedSharding(mesh, PartitionSpec())
+    row_sh = NamedSharding(mesh, PartitionSpec("tensor"))
+    col_sh = NamedSharding(mesh, PartitionSpec(None, "tensor"))
+    with jax.set_mesh(mesh), generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+        a_s = jax.device_put(lhs, repl)
+        b_s = jax.device_put(rhs, col_sh)
+        rg_s = jax.device_put(row_gain, row_sh)
+        m_s = jax.device_put(mom, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+        got_xla, _ = jax.jit(functools.partial(_vjp_with_ones, run_fn))(a_s, b_s, rg_s, m_s)
+    assert got_xla.sharding.spec == PartitionSpec(None, None, "tensor"), got_xla.sharding.spec
+    assert_rows_near(np.asarray(got_xla).reshape(-1, 192), np.asarray(want_out).reshape(-1, 192),
+                     "row_pro_xla_col", scaled=1e-5)
+
+    gpu_devices = generation.compile_only_gpus("sm103", count=2)
+    gpu_mesh = Mesh(np.asarray(gpu_devices), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(gpu_mesh), generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+        a_g = jax.ShapeDtypeStruct(lhs.shape, jnp.float32, sharding=NamedSharding(gpu_mesh, PartitionSpec()))
+        b_g = jax.ShapeDtypeStruct(rhs.shape, jnp.float32,
+                                   sharding=NamedSharding(gpu_mesh, PartitionSpec(None, "tensor")))
+        rg_g = jax.ShapeDtypeStruct(row_gain.shape, jnp.float32,
+                                    sharding=NamedSharding(gpu_mesh, PartitionSpec("tensor")))
+        m_g = jax.ShapeDtypeStruct(mom.shape, jnp.float32,
+                                   sharding=NamedSharding(gpu_mesh, PartitionSpec(None, None, "tensor")))
+        compiled_xla = jax.jit(lambda a, b, rg, m: gemm.gemm_t(
+            a, b, None, out_dtype=jnp.float32,
+            prologue=Hook(lambda x_, g: (x_ * g[:, None]).astype(x_.dtype), (Side(rg, ("rows",)),)),
+            epilogue=Hook(lambda dw, side: (dw + side).astype(jnp.float32),
+                          (Side(m, ("groups", "rows", "columns")),)),
+        )).lower(a_g, b_g, rg_g, m_g).compile()
+        (xla_mod,) = hlo.compiled_modules(compiled_xla)
+        gathers = [
+            tuple(op.proto.shape.dimensions)
+            for op in hlo.instructions(xla_mod)
+            if op.opcode == "all-gather"
+        ]
+        assert all(dims == (256, 128) for dims in gathers), gathers
+        assert compiled_xla.output_shardings.spec == PartitionSpec(None, None, "tensor"), (
+            compiled_xla.output_shardings
+        )
+
+    def bcast_ref(a, b, rg):
+        formed = jnp.broadcast_to(rg[:, None], a.shape).astype(a.dtype)
+        return _kernel_gradient(formed, b, None).astype(jnp.float32)
+
+    def bcast_run(a, b, rg):
+        return gemm.gemm_t(
+            a, b, None, out_dtype=jnp.float32,
+            prologue=Hook(lambda x_, g: jnp.broadcast_to(g[:, None], x_.shape).astype(x_.dtype),
+                          (Side(rg, ("rows",)),)),
+            interpret_on_cpu=True,
+        )
+
+    want_bo, want_bg = _vjp_with_ones(bcast_ref, lhs, rhs, row_gain)
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        got_bo, got_bg = jax.jit(functools.partial(_vjp_with_ones, bcast_run))(
+            jax.device_put(lhs, col_sh), jax.device_put(rhs, repl), jax.device_put(row_gain, row_sh))
+    _assert_vjp_parity(got_bo, got_bg, want_bo, want_bg, "row_pro_bcast")
+
+
+def _assert_explicit_row_sharded_prologue_epilogue_gemm_t(mesh):
+    """Explicit `gemm_t` where a prologue shards the contracted row axis (`Side(row_gain, ('rows',))` on
+    `'tensor'`) while an epilogue side (`P(None, 'tensor', None)` or `P(None, None, 'tensor')`) or the
+    original `lhs` (`P(None, 'tensor')` under a row-only prologue) claims `'tensor'` for a free axis must
+    resolve both against the formed operands without forming duplicate `PartitionSpec('tensor', 'tensor')`
+    while preserving legal non-conflicting free splits (e.g. right column sharding)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(137)
+    repl = NamedSharding(mesh, PartitionSpec())
+    row_sh = NamedSharding(mesh, PartitionSpec("tensor"))
+
+    def check_case(label: str, sizes):
+        groups = 1 if sizes is None else 2
+        lhs = jnp.asarray(rng.integers(-2, 3, (256, 128)), jnp.float32)
+        rhs = jnp.asarray(rng.integers(-2, 3, (256, 192)), jnp.float32)
+        row_gain = jnp.asarray(rng.integers(-2, 3, (256,)), jnp.float32)
+        mom = jnp.asarray(rng.integers(-4, 5, (groups, 128, 192)), jnp.float32)
+
+        def ref_fn(a, b, rg, m):
+            formed = (a * rg[:, None]).astype(a.dtype)
+            dw = _kernel_gradient(formed, b, None if sizes is None else (128, 128))
+            return (dw + m).astype(jnp.float32)
+
+        def run_fn(a, b, rg, m):
+            return gemm.gemm_t(
+                a, b, sizes, out_dtype=jnp.float32,
+                prologue=Hook(lambda x_, g: (x_ * g[:, None]).astype(x_.dtype), (Side(rg, ("rows",)),)),
+                epilogue=Hook(lambda dw, side: (dw + side).astype(jnp.float32),
+                              (Side(m, ("groups", "rows", "columns")),)),
+                interpret_on_cpu=True,
+            )
+
+        want_out, want_grads = _vjp_with_ones(ref_fn, lhs, rhs, row_gain, mom)
+        for m_tag, m_spec, want_spec in (
+            ("row_mom", PartitionSpec(None, "tensor", None), PartitionSpec(None, None, None)),
+            ("col_mom", PartitionSpec(None, None, "tensor"), PartitionSpec(None, None, "tensor")),
+        ):
+            with jax.set_mesh(mesh), generation.assumed("sm103"):
+                a_s = jax.device_put(lhs, repl)
+                b_s = jax.device_put(rhs, repl)
+                rg_s = jax.device_put(row_gain, row_sh)
+                m_s = jax.device_put(mom, NamedSharding(mesh, m_spec))
+                got_out, got_grads = jax.jit(functools.partial(_vjp_with_ones, run_fn))(a_s, b_s, rg_s, m_s)
+            assert got_out.sharding.spec == want_spec, (label, m_tag, got_out.sharding.spec, want_spec)
+            _assert_vjp_parity(got_out, got_grads, want_out, want_grads, f"row_pro_{label}_{m_tag}")
+
+        if sizes is None:
+            _assert_explicit_row_sharded_xla_and_bcast_gemm_t(mesh, lhs, rhs, row_gain, mom, run_fn, want_out)
+
+    check_case("dense", None)
+    check_case("grouped", jnp.asarray([128, 128], jnp.int32))
 
 
 @pytest.mark.mesh(devices=8)
