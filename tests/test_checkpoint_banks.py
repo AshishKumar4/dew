@@ -74,6 +74,37 @@ def test_a_trees_banks_spread_back_into_its_rows():
         np.testing.assert_array_equal(actual, expected)
 
 
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("memory", ["device", "pinned_host"])
+def test_rows_from_another_mesh_stack_into_a_staged_bank_each_on_its_own_stage(memory):
+    """Rows a run left on another mesh (its devices in another order) stack into a bank split by stage on
+    its leading axis (`placed_stack`), in device memory or the host's, as their stack is, each row laid on
+    its own stage's devices alone (`owned_row`), so no stage holds another's rows (row 20834: each row moved
+    onto the whole mesh, its stage partition dropped, every stage holding every row)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.inference.banks import owned_row, placed_stack
+
+    devices = np.asarray(jax.devices()[:4])
+    bank = Mesh(devices.reshape(2, 2), ("stage", "fsdp"))
+    source = Mesh(devices[::-1].reshape(4), ("data",))
+    rows = [jax.device_put(np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * index,
+                           NamedSharding(source, P("data"))) for index in range(4)]
+    sharding = NamedSharding(bank, P("stage", "fsdp"), memory_kind=memory)
+    stacked = placed_stack(rows, sharding)
+    np.testing.assert_array_equal(np.asarray(stacked), np.stack([np.asarray(row) for row in rows]))
+    assert stacked.sharding == sharding
+    owned = [owned_row(row, number, sharding, (len(rows),)) for number, row in enumerate(rows)]
+    for number, (row, laid) in enumerate(zip(rows, owned, strict=True)):
+        assert laid.sharding.device_set == set(bank.devices[number // 2]), (number, laid.sharding)
+        np.testing.assert_array_equal(np.asarray(laid), np.asarray(row))
+    if memory == "device":
+        # Rows on their own stages' devices already stack there, none moved between devices.
+        with jax.transfer_guard_device_to_device("disallow_explicit"):
+            restacked = placed_stack(owned, sharding)
+        np.testing.assert_array_equal(np.asarray(restacked), np.asarray(stacked))
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 def test_a_run_places_bank_by_bank_and_again_on_the_programs_it_compiled(tmp_path):
     """A stack of two runs of two layers each: each bank the source places is its layers of the
