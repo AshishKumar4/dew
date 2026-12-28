@@ -749,7 +749,7 @@ def _summed_dtype(epilogue: Callable | None, dtype, lhs, rhs, sides: tuple = (),
     if epilogue is None:
         return dtype
     shape = (lhs.shape[1] // parts, rhs.shape[1])
-    specs = (jax.ShapeDtypeStruct(hook_sides.gradient_tile(axes, shape), side.dtype)
+    specs = (hook_sides.gradient_side(axes).tile_struct(shape, side.dtype)
              for side, axes in zip(sides, axes_of, strict=True))
     acc = jax.ShapeDtypeStruct(shape, jnp.float32)
     graph, stored = jax.make_jaxpr(epilogue, return_shape=True)(acc, *specs)

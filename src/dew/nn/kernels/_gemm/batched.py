@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.kernels import tuning, xla_products
+from dew.nn.kernels._gemm.hooks import LogicalTraced
 
 
 def _with_committed(fn: Callable, *operands):
@@ -32,12 +33,65 @@ def _broadcast_rows(array: jax.Array, axis_size: int, rows_each: int, is_batched
     return expanded.reshape(axis_size * rows_each, *array.shape[1:])
 
 
-def _wrap_row_local(hook: Callable, expanded: tuple[bool, ...], folded_axes: tuple[tuple, ...],
-                    lanes: int) -> Callable | None:
-    """Wrap a `ColumnLocal(rows_local=True)` hook so mapped non-row sides folded onto `'groups'` keep
-    their original per-row rank when evaluated over the folded matrix (both on XLA and inside Rime's
-    element-program tracer), deriving every side's mapped/restored row axis from its declared axes.
-    Hooks declaring non-None `out_forms` (e.g. `SUMMED`) stay unfolded."""
+@dataclasses.dataclass(frozen=True)
+class _FoldedLogicalHook(LogicalTraced):
+    """Evaluates a `ColumnLocal(rows_local=True)` hook over a batch-folded `[B * M, N]` product while
+    preserving its logical `(M, N)` domain both on XLA (`jax.vmap` over `B`) and inside Rime's element
+    program tracer (`logical_trace`), so lifted closures (`_LiftedCall`) and mapped non-row sides folded
+    onto `'groups'` never replay fixed-shape broadcasts against flattened rows."""
+
+    inner: Callable
+    axis_size: int
+    rows_each: int
+    expanded: tuple[bool, ...]
+    folded_axes: tuple[tuple, ...]
+    lanes: int
+
+    def logical_trace(
+        self, tile: tuple[int, ...], side_tiles: list
+    ) -> tuple[Callable, tuple[int, ...], list]:
+        logical_tile = (self.rows_each, *tile[1:]) if tile else tile
+        logical_sides = []
+        for st, exp, ax in zip(side_tiles, self.expanded, self.folded_axes, strict=True):
+            if exp and isinstance(st, jax.ShapeDtypeStruct) and st.ndim > 0:
+                logical_sides.append(jax.ShapeDtypeStruct(st.shape[1:], st.dtype))
+            elif not exp and 'rows' in ax and isinstance(st, jax.ShapeDtypeStruct):
+                at = ax.index('rows')
+                shape = (*st.shape[:at], self.rows_each, *st.shape[at + 1:])
+                logical_sides.append(jax.ShapeDtypeStruct(shape, st.dtype))
+            else:
+                logical_sides.append(st)
+        return self.inner, logical_tile, logical_sides
+
+    def __call__(self, *flat_args):
+        b, m = self.axis_size, self.rows_each
+        batched_lanes = tuple(a.reshape(b, m, *a.shape[1:]) for a in flat_args[:self.lanes])
+        batched_sides = []
+        side_in_axes = []
+        for s, exp, ax in zip(flat_args[self.lanes:], self.expanded, self.folded_axes, strict=True):
+            if exp:
+                # `sides.rows` repeats each group's slice `m` times along axis 0; recover `(b, ...)`.
+                batched_sides.append(s.reshape(b, m, *s.shape[1:])[:, 0])
+                side_in_axes.append(0)
+            elif 'rows' in ax:
+                at = ax.index('rows')
+                split = s.reshape(*s.shape[:at], b, m, *s.shape[at + 1:])
+                batched_sides.append(jnp.moveaxis(split, at, 0))
+                side_in_axes.append(0)
+            else:
+                batched_sides.append(s)
+                side_in_axes.append(None)
+        out = jax.vmap(self.inner, in_axes=(0,) * self.lanes + tuple(side_in_axes))(
+            *batched_lanes, *batched_sides
+        )
+        return jax.tree.map(lambda leaf: leaf.reshape(b * m, *leaf.shape[2:]), out)
+
+
+def _wrap_folded_domain(hook: Callable, expanded: tuple[bool, ...], folded_axes: tuple[tuple, ...],
+                        axis_size: int, rows_each: int, lanes: int) -> Callable | None:
+    """Wrap a `ColumnLocal(rows_local=True)` hook in `_FoldedLogicalHook` so mapped non-row sides folded
+    onto `'groups'` and lifted captures (`_LiftedCall`) keep their logical `(rows_each, ...)` domain on both
+    XLA and Rime. Hooks declaring non-None `out_forms` (e.g. `SUMMED`) stay unfolded."""
     from .hooks import ColumnLocal, StatedEpilogue, StatedPrologue, stated_forms
 
     if any(form is not None for form in (stated_forms(hook) or ())):
@@ -47,27 +101,8 @@ def _wrap_row_local(hook: Callable, expanded: tuple[bool, ...], folded_axes: tup
     col_local = stated.fn if stated is not None else inner
     if not (isinstance(col_local, ColumnLocal) and col_local.rows_local):
         return None
-    fn = col_local.hook
-    side_axes = tuple(
-        0 if exp else (ax.index('rows') if 'rows' in ax else None)
-        for exp, ax in zip(expanded, folded_axes, strict=True)
-    )
-    restore_axes = tuple(
-        None if exp or 'rows' not in ax else ax.index('rows')
-        for exp, ax in zip(expanded, folded_axes, strict=True)
-    )
-    in_axes = (0,) * lanes + side_axes
-
-    def per_row(*row_args):
-        row_lanes = tuple(a[None] for a in row_args[:lanes])
-        row_sides = tuple(
-            s if restore is None else jnp.expand_dims(s, axis=restore)
-            for s, restore in zip(row_args[lanes:], restore_axes, strict=True)
-        )
-        out = fn(*row_lanes, *row_sides)
-        return jax.tree.map(lambda leaf: leaf[0], out)
-
-    wrapped = ColumnLocal(jax.vmap(per_row, in_axes=in_axes), rows_local=True, unit=col_local.unit)
+    folded = _FoldedLogicalHook(col_local.hook, axis_size, rows_each, expanded, folded_axes, lanes)
+    wrapped = ColumnLocal(folded, rows_local=True, unit=col_local.unit)
     return dataclasses.replace(stated, fn=wrapped) if stated is not None else wrapped
 
 
@@ -115,11 +150,14 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
         folded_axes.append(tuple(axes))
         expanded.append(False)
     folded_ax_tuple = tuple(folded_axes)
-    if any(expanded):
+    from dew._rime.hooks import _LiftedCall
+
+    needs_logical = any(expanded) or isinstance(source.hook, (_LiftedCall, _FoldedLogicalHook))
+    if needs_logical:
         if any(axis == RUNS or run_of(axis) is not None or is_whole(axis)
                for ax in folded_ax_tuple for axis in ax):
             return None
-        wrapped = _wrap_row_local(hook, tuple(expanded), folded_ax_tuple, lanes)
+        wrapped = _wrap_folded_domain(hook, tuple(expanded), folded_ax_tuple, axis_size, rows_each, lanes)
         if wrapped is None:
             return None
         return wrapped, tuple(folded), folded_ax_tuple

@@ -97,7 +97,7 @@ class Scored:
 def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                scored: Scored) -> jax.Array:
     """The forward: the codes on Rime's quantized launch at unit logit scale, the weights coded at each
-    row's maximum (`BOUND`), the output taken by the values' columns' scales."""
+    row's maximum (`BOUND`), the output taken by the values' columns' scales, in the values' dtype."""
     query_codes, key_codes, value_codes, query_scale, key_scale, columns = _operands(query, key, value)
     mask, window, held = rime_spans(spans)
     with (composites.meaning() if scored.meaning else contextlib.nullcontext()):
@@ -106,7 +106,7 @@ def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpa
                                            bias=scored.bias, softcap=scored.softcap,
                                            query_scales=query_scale, key_scales=key_scale, rounds=BOUND,
                                            reads=spans.reads, reached=spans.reached)[0]
-    return (out * columns).astype(query.dtype)
+    return (out * columns).astype(value.dtype)
 
 
 def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
@@ -114,7 +114,8 @@ def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans:
     """The call densely as Qwix's straight-through rule over its original residuals differentiates it, whose
     derivative alone the backward takes (`_attend_backward`): the logits the whole product plus its
     quantized one's difference from it, held constant, so the weights are the quantized logits'; the
-    values' product the whole one, its weights' and values' gradients each the other's original operand."""
+    values' product the whole one, its weights' and values' gradients each the other's original operand, its
+    output in the values' dtype as the forward's."""
     batch, queries, heads, width = query.shape
     kv_heads, keys = key.shape[2], spans.keys
     query_codes, key_codes, _, query_scale, key_scale, _ = _operands(query, key, value)
@@ -144,7 +145,7 @@ def _straight_through(query: jax.Array, key: jax.Array, value: jax.Array, spans:
                               preferred_element_type=jnp.float32).reshape(batch, heads, queries, -1)
 
     seen = jnp.where(total > 0, total, 1.0)
-    return jnp.swapaxes(valued(weights / seen, value), 1, 2).astype(query.dtype)
+    return jnp.swapaxes(valued(weights / seen, value), 1, 2).astype(value.dtype)
 
 
 def _attend_forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,

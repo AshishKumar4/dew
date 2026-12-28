@@ -1738,7 +1738,8 @@ def _rime_declined(case: PagedCase, sm: str, *, listed: bool = False) -> str | N
     return attention_rime.decode_declined(
         sm, case.rows, case.queries, case.keys, case.heads // case.head_shards,
         case.kv_heads // case.head_shards, case.head_dim, case.value_dim,
-        jnp.dtype(case.dtype).name, case.page_size or 0, softcap=case.softcap is not None, sinks=case.sinks,
+        jnp.dtype(case.dtype).name, case.page_size or 0, value_dtype=jnp.dtype(case.dtype).name,
+        softcap=case.softcap is not None, sinks=case.sinks,
         spans=listed or case.windowed, sources=case.sources, quantized=case.quantized,
         query_sinks=case.query_sinks, precision=products_precision(case.dtype, None),
         band_width=case.band_width)

@@ -372,9 +372,16 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[SideTile, Placing]],
     `out_dtypes` (or summed over `out_spans` runs of columns in FP32 where given), the tile lying on
     `tile_axes` (an epilogue's `('rows', 'columns')`, a prologue's `('rows', 'depth')`). Dynamic or device
     captures are lifted upstream by `lift_captures` into explicit `sides` and are never copied to host."""
+    from dew.nn.kernels._gemm.hooks import logical_tracer
+
+    logical = logical_tracer(fn)
+    if logical is not None:
+        fn, tile, side_tiles = logical.logical_trace(tile, [s for s, _ in sides])
+    else:
+        side_tiles = [s for s, _ in sides]
     tiles = [jax.ShapeDtypeStruct(tile, jnp.uint32 if lane in unsigned else tile_dtype)
              for lane in range(lanes)]
-    return program_of(jax.make_jaxpr(fn)(*tiles, *(side for side, _ in sides)), lanes, sides, tile_axes,
+    return program_of(jax.make_jaxpr(fn)(*tiles, *side_tiles), lanes, sides, tile_axes,
                       out_dtypes, unsigned=unsigned, out_spans=out_spans)
 
 
@@ -747,6 +754,13 @@ def info(text: str):
 def _side(value: jax.Array, placement, entry: int, rows, cols, groups) -> jax.Array:
     """Read one side at the program's coordinates, including the two dimensions of a packed member."""
     dtype, grouped, row, col = placement
+    if grouped and groups is None:
+        # Per-group callback tile (e.g. `LogicalProgram` under `gradient_epilogue`'s `vmap`): a group-only
+        # side (`('groups',)`) is broadcast along the tile's rows (`tile_dims == (0,)`); any other grouped
+        # side already has its leading group axis removed by `vmap`.
+        if row[0] == "broadcast" and col[0] == "broadcast":
+            row = ("block", 1, 0, 1)
+        grouped = False
     indices = [groups] if grouped else []
     for index, (kind, span, at, count) in ((rows, row), (cols, col)):
         if kind == "broadcast":

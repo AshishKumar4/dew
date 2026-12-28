@@ -672,7 +672,8 @@ def _rime_declined(case: SparseCase, sm: str) -> str | None:
 
     return attention_rime.decode_declined(
         sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
-        jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False, spans=False, in_key=True,
+        jnp.dtype(case.dtypes[0]).name, 1, value_dtype=jnp.dtype(case.dtypes[0]).name, softcap=False,
+        sinks=False, spans=False, in_key=True,
         precision=products_precision(case.dtypes[0], case.precision))
 
 

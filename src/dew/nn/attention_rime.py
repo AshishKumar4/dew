@@ -200,6 +200,63 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     return out, lse
 
 
+def spans_apart(spans: KeySpans, low: int, high: int) -> KeySpans:
+    """`spans` over the keys `[low, high)` alone, as a call over those keys reads them: each query's runs
+    within them, counted from `low`, stated as runs (its static form's bounds are the joined keys'), and
+    the keys' ids theirs."""
+    width = high - low
+    start, end = (jnp.clip(bound - low, 0, width) for bound in (spans.start, spans.end))
+    return dataclasses.replace(spans, start=jnp.minimum(start, end), end=end, keys=width, form="spans",
+                               reads=None, reached=(-1, -1),
+                               key_ids=None if spans.key_ids is None else spans.key_ids[..., low:high])
+
+
+def bias_apart(bias: composites.Bias | None, low: int, high: int) -> composites.Bias | None:
+    """`bias` over the keys `[low, high)` alone: each term a key indexes (`Bias.keyed`) cut to them, one
+    every key shares (an extent of one) as it is, a band's origins counted from `low`."""
+    if bias is None:
+        return None
+    terms = tuple(term[..., low:high] if keyed and term.shape[-1] > 1 else term
+                  for term, keyed in zip(bias.terms, bias.keyed, strict=True))
+    return bias._replace(terms=terms, origins=None if bias.origins is None else bias.origins - low)
+
+
+def attend_apart(query, key, value, spans: KeySpans, first: int, dropping, sinks, gate, *, bias, softcap,
+                 fill: float | None, value_dim: int | None, precision: str, fused: dict) -> jax.Array:
+    """A call whose keys lie in two sources, the first `first` of them (`scaled_dot_product_attention`'s
+    `key_sources`), on Rime's launches without joining them: each source's launch, its output unrounded
+    and its log-sum-exp, the first's with the sinks, merged as the convex mean of finished states
+    (`means.merged_state`: each weighed by its mass, a source a row reads nothing of none), which
+    differentiates as the joined softmax; f32 `[B, Q, H, Dv]`, which the caller rounds once. The output
+    `gate`, a factor of each output entry, is each launch's own, so it gates their mean as it would the
+    joined output. Each
+    key's dropout drawn at its place among both, its `bias` each source's own (`bias_apart`), a hidden key's
+    `fill` its logit in either, as the joined call's; the queries' prologue each launch's, the keys' rotation
+    at each source's own angles (`fused`, `rope.rime_prologues`')."""
+    from dew.nn import means
+
+    total = key.shape[1]
+    outputs, anchors = [], []
+    for low, high, held in ((0, first, sinks), (first, total, None)):
+        drops = None
+        if dropping is not None:
+            places = jnp.arange(total, dtype=jnp.int32) if dropping.keys is None else dropping.keys
+            drops = dropping._replace(keys=places[low:high])
+        angles = fused.get("key_angles")
+        prologued = {**fused, **({} if angles is None else {"key_angles": tuple(
+            table[:, low:high] for table in angles)})}
+        out, lse = attend(query, key[:, low:high], None if value is None else value[:, low:high],
+                          dataclasses.replace(spans_apart(spans, low, high), excluded=True), fill=fill,
+                          bias=bias_apart(bias, low, high), dropout=drops, sinks=held, softcap=softcap,
+                          value_dim=value_dim, gate=gate, precision=precision, **prologued)
+        outputs.append(out.astype(jnp.float32))
+        anchors.append(jnp.moveaxis(lse, 1, 2))
+    anchors = jnp.stack(anchors, axis=-1)
+    totals = jnp.where(jnp.isneginf(anchors), 0.0, 1.0)
+    merged, _, _ = means.merged_state(jnp.stack(outputs, axis=-2), totals, anchors, means.Units(), axis=-1)
+    return merged
+
+
 def _bias(statics: Statics, terms, parts: Parts) -> composites.Bias | None:
     """The call's bias in Rime's form, its terms in f32, None without one."""
     return None if statics.form is None else composites.Bias(statics.form, tuple(
@@ -407,28 +464,30 @@ def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, hea
 
 
 def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool,
-                    spans: bool, sources: bool = False, in_key: bool = False,
+                    value_dim: int, dtype: str, page_size: int, *, value_dtype: str, softcap: bool,
+                    sinks: bool, spans: bool, sources: bool = False, in_key: bool = False,
                     quantized: KVDtype | None = None, query_sinks: bool = False,
                     precision: str, band_width: int | None = None) -> str | None:
     """Why Rime's planner declines on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
-    length, or within `spans` of its own, their values the keys' leading columns where `in_key`, or codes and
-    their scales in a cache's `quantized` format; its `sinks` a head's, or each query's own (`query_sinks`).
+    length, or within `spans` of its own, its queries and keys `dtype` and its values `value_dtype`, the
+    keys' leading columns where `in_key`, or codes and their scales in a cache's `quantized` format; its
+    `sinks` a head's, or each query's own (`query_sinks`).
     The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
     themselves, traced abstractly on no mesh, as a device runs them (`composites.declined`, their verdicts'
     reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`)
     and in the run's forms, which they state: a kernel for these heads may take one of those forms and not
     another. None where it takes them."""
     return _decode_declined(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim, value_dim,
-                            dtype, page_size, softcap, sinks, generation.numerics().accurate, spans, sources,
-                            in_key, quantized, query_sinks, precision, band_width)
+                            dtype, value_dtype, page_size, softcap, sinks, generation.numerics().accurate,
+                            spans, sources, in_key, quantized, query_sinks, precision, band_width)
 
 
 @functools.lru_cache(maxsize=512)
 def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
-                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, softcap: bool,
-                     sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
+                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, value_dtype: str,
+                     page_size: int, softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool,
+                     in_key: bool,
                      quantized: KVDtype | None, query_sinks: bool, precision: str,
                      band_width: int | None) -> str | None:
     """Hold the verdict by the multiprocessors and opt-in shared memory `composites.common._plan_of`
@@ -450,8 +509,10 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
         held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
     band = (() if band_width is None else
             (held((rows, heads, queries, band_width), jnp.float32), whole((rows, queries))))
+    stored = (dtype,) if in_key else (dtype, value_dtype)
     operands = (held((rows, queries, heads, head_dim), dtype),
-                tuple(held(pool, dtype if form is None else form.code_dtype) for pool in pools),
+                tuple(held(pool, kind if form is None else form.code_dtype)
+                      for pool, kind in zip(pools, stored, strict=True)),
                 whole(owner) if page_size or sources else None,
                 whole((rows, queries)), whole((rows, queries)), whole((rows,)),
                 held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band)

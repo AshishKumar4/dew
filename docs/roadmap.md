@@ -9,7 +9,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Kernels and performance
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964]
-- Model consumers fused through the template's hooks. [1376, 3422, 14084, 20830]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 19611]
 - The kernel challenge's lessons in the templates. [5271]
@@ -27,6 +26,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The JAX fork, releases and installs. [15342, 3569, 4092, 16578, 16580, 19946]
 - P1 findings. [19588, 19665, 19759, 19773]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
+- Model consumers fused through the template's hooks. [1376, 3422, 14084]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [5327]
@@ -48,11 +48,11 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Training and parallelism
 
-- Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617, 20834]
 - Time to first step: the compile path's re-derivations. [5556, 16020]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20727, 20759, 20835, 20846]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
+- Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Serving and RL measured where users run them. [5568]
 - Diffusion solvers on par with their sources under check 1. [13657]
