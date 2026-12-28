@@ -617,6 +617,17 @@ class CausalSelfAttention(nn.Module):
         return self.ctx.num_heads
 
     @nn.nowrap
+    def pass_window_flops(self, lengths) -> float:
+        """A later pass's products with its own pass's keys beside its first pass's (`MixerContext.pass_kv`):
+        each query's last `pass_kv_window + 1` keys, as many as the layer's own window reads of them and
+        within its chunk; none where it reads no first pass's keys."""
+        if self.ctx.pass_kv_window is None:
+            return 0.0
+        held = self.ctx.sliding_window if self.ctx.causal else None
+        window = self.ctx.pass_kv_window + 1 if held is None else min(self.ctx.pass_kv_window + 1, held)
+        return attention_flops(lengths, self.ctx.num_heads, self.ctx.head_dim, self.value_dim, causal=True,
+                               window=window, chunk=self.ctx.attention_chunk)
+
     def reference_flops(self, lengths, *, trained: bool = False) -> float:
         """A reference's work beside the call's own (`ReadsReference`): its queries' projection and, but where
         `trained` counts learned matrices' work alone, their products with the keys and values, as many as

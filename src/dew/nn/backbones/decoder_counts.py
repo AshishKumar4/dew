@@ -22,7 +22,7 @@ from ..pass_rules import (
     write_controlled_layers,
     write_gate_rank,
 )
-from ..protocols import ReadsReference
+from ..protocols import AttendsPassWindow, ReadsReference
 from .decoder_block import gate_flops
 from .layer_names import group_layers, layer_index
 
@@ -38,7 +38,8 @@ def model_flops(decoder: CausalTransformer, lengths) -> float:
     """Real-row hidden-state work, summing the same block factories as setup."""
     return (_layer_flops(decoder, lengths, counted_flops)
             + _root_flops(decoder, lengths, DepthAttention.depth_flops)
-            + _message_flops(decoder, lengths, trained=False) + _walked_reads(decoder, lengths))
+            + _message_flops(decoder, lengths, trained=False) + _walked_reads(decoder, lengths)
+            + pass_window_flops(decoder, lengths))
 
 
 def trained_flops(decoder: CausalTransformer, lengths) -> float:
@@ -163,6 +164,20 @@ def _walked_reads(decoder: CausalTransformer, lengths, *, trained=False) -> floa
     return (first_read_flops(decoder, lengths, streams=streams)
             + read_flops(decoder, lengths, later, trained=trained, streams=streams)
             + later * differential_flops(decoder, lengths, trained=trained))
+
+
+def pass_window_flops(decoder: CausalTransformer, lengths) -> float:
+    """A loop's later passes' products with their own windows' keys beside their first pass's
+    (`Loop.pass_kv_window`, `AttendsPassWindow`): each pass but the first of each layer reading them, its
+    reference's queries as many again under differential attention (`differential_flops`)."""
+    loop = decoder.loop
+    if loop is None or loop.pass_kv_window is None:
+        return 0.0
+    reads = residual_reads(loop)
+    queries = 1 + int(reads is not None and reads.differential_attention)
+    return sum((layer_passes(decoder, index) - 1) * queries * mixer.pass_window_flops(lengths)
+               for index in range(decoder.num_layers)
+               if isinstance(mixer := decoder.mixer_of(index), AttendsPassWindow))
 
 
 def differential_flops(decoder: CausalTransformer, lengths, *, trained: bool = False) -> float:

@@ -106,7 +106,7 @@ from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_b
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, VisitDrafting
 from ..qsa import pass_selection
 from ..scoped import drawn_streams, split_rng, staged_scan, with_rngs
-from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView
+from .decoder_stack import BY_CALL, PASS_KV, WRITTEN, Loop, PassView, SharedPassView
 from .layer_names import group_layers
 from .layer_plan import LayerSpec, ResolvedKind
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart
@@ -936,8 +936,9 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
 
 def refuse_unexiting_reads(loop: Loop, owner: str) -> ResidualReads:
     """Refuse a loop `owner` does not run: its stack loops by residual reads alone (`ResidualReads`), exits
-    at its last pass alone, reads its layers where they lie (no exits, exit gate or gathering) and reads its
-    sources once a layer, which their attention reads as it is (no sublayers or differential attention).
+    at its last pass alone, reads its layers where they lie (no exits, exit gate or gathering), reads its
+    sources once a layer, which their attention reads as it is (no sublayers or differential attention),
+    and passes its later passes nothing its first left (a decoder's shared selection or first pass's keys).
     Its residual reads otherwise, classified once for the stack's setup (`pass_rules.read_modules`)."""
     reads = residual_reads(loop)
     if reads is None:
@@ -948,6 +949,9 @@ def refuse_unexiting_reads(loop: Loop, owner: str) -> ResidualReads:
     if reads.sublayers or reads.differential_attention:
         raise ValueError(f"{owner}'s blocks read their loop's sources once a layer, which their attention "
                          "reads as it is: no sublayers or differential_attention")
+    if loop.share_selection or loop.pass_kv_window is not None:
+        raise ValueError(f"{owner}'s later passes read nothing its first pass leaves them, a decoder's "
+                         "attention's: no share_selection or pass_kv_window")
     return reads
 
 
@@ -1547,7 +1551,7 @@ class _Passes:
         later one (under one scan, `counted_step`, where a count `passes` is given, else `fixed`). Its
         state; what each pass exits stays in `exited`, the publications the last left in `left`."""
         loop = self.loop
-        x, bank = self.opened(module, x)
+        x, bank = self.opened(module, x, passes)
         if self.exits_apart:
             self.first_exit = (x, self.left if _coda_reads_block(module, self.span) else None)
         if self.driven is not None:
@@ -1624,18 +1628,18 @@ class _Passes:
         if self.mid_step is not None and step == self.mid_step:
             self.mid = jax.lax.stop_gradient(bank)
 
-    def opened(self, module, x):
+    def opened(self, module, x, passes=None):
         """The block's first pass over its input `x` (`injected`): the block's own (`run_block`, through the
         shared cache's view under `shared_cache`), its state moved under `euler` (`damped`), or a caller's
         own (`Driven.first`). Its state and bank (a driven loop's carry), the publications it left in
-        `left`."""
+        `left`, its later passes handed theirs at the call's count of passes (`hand_selections`)."""
         loop = self.loop
         self.injected = x
         if self.driven is not None:
             given = self.given(self.inputs, self.prelude)
             carry = self.driven.first(module, x, given)
             self.left = given.get("kv_store")
-            self.hand_selections()
+            self.hand_selections(passes)
             return self.driven.state(carry), carry
         first_pass = self.run_block if self.shared is None else nn.map_variables(
             self.run_block, mapped_collections=WRITTEN, trans_in_fn=self.shared.first,
@@ -1647,7 +1651,7 @@ class _Passes:
         before = _draws(module)
         x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
                                         store=self.prelude, **self.inputs)
-        self.hand_selections()
+        self.hand_selections(passes)
         # Whether the block or its exit coda draws from a stream of the call's (`make_rng`, rows 15800,
         # 17710), each later pass alike. Only when a deterministic block with no model/adapter dropout flag
         # (`not dropped`) has a stochastic exit coda do we pre-split per-pass RNG keys (`self.pass_rngs`),
@@ -1672,14 +1676,20 @@ class _Passes:
         self.first_offsets = bank if reads is not None else None
         return x, bank
 
-    def hand_selections(self) -> None:
-        """Have every later pass enter with the selections the first left (`left`) beside the prelude's
-        publications, where the passes share them (`Loop.share_selection`): each layer then reads its own
-        (`MixerContext.pass_selection`) and chooses none."""
-        if not self.loop.share_selection or self.left is None:
+    def hand_selections(self, passes=None) -> None:
+        """Have every later pass enter with what the first left for them (`left`) beside the prelude's
+        publications: the selections the passes share (`Loop.share_selection`, `MixerContext.pass_selection`)
+        and the attention layers' keys and values (`Loop.pass_kv_window`, `PASS_KV`), across a backprop cut as
+        the first pass's state (`Loop.backprop_steps`, at the call's count `passes`)."""
+        loop = self.loop
+        if self.left is None:
             return
-        chosen = [name for name in map(pass_selection, range(*self.span)) if name in self.left]
-        self.prelude = {**(self.prelude or {}), **{name: self.left[name] for name in chosen}}
+        names = [*(map(pass_selection, range(*self.span)) if loop.share_selection else ()),
+                 *((PASS_KV,) if loop.pass_kv_window is not None else ())]
+        handed = {name: self.left[name] for name in names if name in self.left}
+        count = loop.steps if passes is None else passes
+        stop = loop.backprop_steps is not None and count > loop.backprop_steps
+        self.prelude = {**(self.prelude or {}), **_stopped(handed, stop)}
 
     def later_at(self, module, x, bank, step):
         """Later pass `step` (a traced int32, 1 the second) from the state `x` and bank the pass before left,

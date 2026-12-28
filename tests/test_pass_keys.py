@@ -8,17 +8,23 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import linen as nn
 from jax.core import ShapedArray
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
+from model_support import attending, model_draw, with_logit_cotangent
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, dew_path, with_gradients
+from test_loop import VOCAB, tiny
 
 from dew.layout import coordinates
 from dew.nn import attention
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.flops import attention_flops
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation
 from dew.nn.mixer_base import MixerContext, PassKV
 from dew.nn.mixers import pass_keys
 from dew.nn.mixers.attention import CausalSelfAttention
 from dew.nn.programs import equations
+from dew.registry import mixers
 
 ROWS, LENGTH, FEATURES = 2, 12, 64
 SEGMENTS = np.array([[1] * 5 + [2] * 7, [1] * 9 + [0] * 3])
@@ -459,3 +465,136 @@ def test_a_later_pass_reads_its_first_passs_keys_however_either_pass_rotated_the
     assert_as_exact(jax.jit(with_gradients(passes)), jax.jit(with_gradients(_joined(layer))),
                     _drawn(variables), f"a later pass whose {masked} pass a mask routes apart",
                     seeds=FEWEST_SEEDS)
+
+
+def _looped(window: int | None, *, layers: int = 2, **loop) -> nn.Module:
+    """A decoder of `layers` like layers looping them over three passes, each later pass's attention reading
+    its first pass's keys beside its own of the last `window + 1` tokens (`Loop.pass_kv_window`)."""
+    return tiny(num_layers=layers, dtype="float32",
+                loop=Loop(3, pass_kv_window=window, **{"step_norm": False, **loop}))
+
+
+def _first_passs_keys_joined(window: int, *, cut: bool):
+    """Intercept every attention call of the decoder but each layer's first with the dense two-source
+    oracle (`_joined`'s), chosen by what the call is, not by the field under test: the layer's first
+    pass's input and the later pass's laid one after the other under one pairwise mask, the first half's
+    keys read by the second half's queries over their causal prefix and the second half's over the last
+    `window + 1` tokens, the layer's own weights, its own parameters' plain attention; the second half's
+    output. Where `cut`, the first pass's input carries no gradient. Its layers run unrolled, each holding
+    its first pass's input by its path."""
+    first, inside = {}, []
+
+    def joined(call, args, kwargs, context):
+        layer = context.module
+        if inside or not isinstance(layer, CausalSelfAttention) or context.method_name != "__call__":
+            return call(*args, **kwargs)
+        x = args[0]
+        if layer.path not in first:
+            first[layer.path] = jax.lax.stop_gradient(x) if cut else x
+            return call(*args, **kwargs)
+        rows, length = x.shape[:2]
+        index = np.arange(length)
+        causal = index[:, None] >= index[None, :]
+        near = causal & (index[:, None] - index[None, :] <= window)
+        mask = np.block([[causal, np.zeros_like(causal)], [causal, near]])
+        places = jnp.broadcast_to(jnp.asarray(np.concatenate([index, index])), (rows, 2 * length))
+        metadata = AttentionMetadata(coordinates=coordinates(positions=places),
+                                     pairwise_mask=jnp.broadcast_to(jnp.asarray(mask), (rows, *mask.shape)))
+        own = dataclasses.replace(layer.ctx, pass_kv=None, pass_kv_window=None)
+        laid = jnp.concatenate([first[layer.path], x], axis=1)
+        inside.append(layer)
+        out = layer.clone(parent=None, ctx=own).apply({"params": layer.variables["params"]}, laid,
+                                                      MixerCall(metadata=metadata), *args[2:], **kwargs)
+        inside.pop()
+        return out[:, length:]
+
+    return joined
+
+
+def _scored(model: nn.Module, *, scan: str = "plain", oracle: int | None = None, cut: bool = False,
+            embedding: bool = False):
+    """`model`'s logits and gradients under a cotangent of them, its stack scanned as `scan` names, each
+    later pass's attention the dense oracle's (`_first_passs_keys_joined`) where `oracle` gives its window:
+    the gradients of every parameter, or of the token embedding alone where `embedding`."""
+    def forward(variables, ids):
+        joined = nn.intercept_methods(_first_passs_keys_joined(oracle, cut=cut)) if oracle is not None \
+            else contextlib.nullcontext()
+        with generation.chosen(layer_scan=scan), joined:
+            return model.apply(variables, ids)
+
+    def run(variables, ids, cotangent):
+        if not embedding:
+            logits, gradients = with_gradients(lambda held: forward(held, ids))(variables, cotangent)
+            return {"logits": logits, "gradients": gradients}
+        params = variables["params"]
+
+        def tabled(table):
+            embedded = {**params["embed_tokens"], "embedding": table}
+            return forward({**variables, "params": {**params, "embed_tokens": embedded}}, ids)
+
+        logits, gradient = with_gradients(tabled)(params["embed_tokens"]["embedding"], cotangent)
+        return {"logits": logits, "embedding": gradient}
+
+    return jax.jit(run)
+
+
+@attending("reference")
+@pytest.mark.parametrize(("window", "loop", "embedding"), [
+    (0, {}, False), (3, {}, False), (2, {"backprop_steps": 1, "reinject": True, "step_norm": True}, True)],
+    ids=["a window of its own token", "a window of four", "the first pass before a backprop cut"])
+def test_a_loops_later_passes_attend_their_first_passs_keys_beside_their_own(window, loop, embedding):
+    """`Loop.pass_kv_window`: each attention layer of a looped block publishes its first pass's keys and
+    values, and each later pass, the third as the second, attends them over its causal prefix beside its
+    own pass's of its window in one softmax: the decoder computes and differentiates what it does with each
+    later pass's attention the dense oracle over the first pass's input and its own (its first pass's
+    keys, not the pass's before it). Where the first pass lies before a backprop cut, its keys reach the
+    token embedding along no path (reinjected, normed each pass, the embedding's gradient is its later
+    passes' alone), as the oracle's first pass's input reaches it along none."""
+    looped = _looped(window, **loop)
+    draw = with_logit_cotangent(model_draw(looped, (ROWS, LENGTH), VOCAB), VOCAB, 0x20862)
+    cut = "backprop_steps" in loop
+    wide = looped.clone(dtype=jnp.float64)
+    assert_as_exact(_scored(looped, embedding=embedding),
+                    dew_path(_scored(looped, oracle=window, cut=cut, embedding=embedding)), draw,
+                    f"a loop's later passes over its first pass's keys, {window} back, {loop}",
+                    seeds=FEWEST_SEEDS, truth_fn=_scored(wide, oracle=window, cut=cut, embedding=embedding))
+
+
+@attending("reference")
+def test_a_loops_like_layers_reading_their_first_passs_keys_stay_one_scan():
+    """Like layers reading their first pass's keys keep one scanned run (each layer's row of one
+    publication, `LayerRows`): a loop of four like layers scans them together in each pass, and computes
+    and differentiates what it does unrolled."""
+    looped = _looped(3, layers=4)
+    draw = with_logit_cotangent(model_draw(looped, (ROWS, LENGTH), VOCAB), VOCAB, 0x20863)
+    variables, ids, _ = draw(0)
+    with generation.chosen(layer_scan="scanned"):
+        program = jax.make_jaxpr(looped.apply)(variables, ids)
+    assert 4 in {eqn.params["length"] for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.scan_p}
+    assert_as_exact(_scored(looped, scan="scanned"), dew_path(_scored(looped)), draw,
+                    "a loop's like layers over their first pass's keys, scanned", seeds=FEWEST_SEEDS,
+                    truth_fn=_scored(looped.clone(dtype=jnp.float64)))
+
+
+def test_a_loops_count_holds_each_later_passs_own_window():
+    """A loop's count (`model_flops`) holds each later pass's products with its own window's keys beside
+    its first pass's: three passes of two layers over a window of four count four windows' more than the
+    loop reading its own keys alone."""
+    lengths = np.array([LENGTH, LENGTH])
+    plain = tiny(num_layers=2, dtype="float32", loop=Loop(3, step_norm=False)).model_flops(lengths)
+    windows = attention_flops(lengths, 4, 8, 8, causal=True, window=4)
+    assert _looped(3).model_flops(lengths) - plain == 2 * 2 * windows
+
+
+def test_a_loop_reading_its_first_passs_keys_is_refused_where_it_cannot():
+    """A window before a query's own key, a shared cache's one entry a layer for every pass, and a block
+    without attention are each refused."""
+    with pytest.raises(ValueError):
+        Loop(3, pass_kv_window=-1)
+    with pytest.raises(ValueError):
+        Loop(3, pass_kv_window=0, shared_cache=True)
+    delta = mixers.build("gated_delta_net", linear_num_key_heads=2, linear_num_value_heads=2,
+                         linear_key_head_dim=8, linear_value_head_dim=8)
+    model = tiny(num_layers=2, loop=Loop(3, pass_kv_window=0), mixer=delta)
+    with pytest.raises(ValueError):
+        model.init(jax.random.key(0), jnp.zeros((1, LENGTH), jnp.int32))
