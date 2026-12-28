@@ -676,6 +676,22 @@ def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(hel
         binary.kernel for binary in found]
 
 
+def test_a_grouped_pools_uint8_tables_read_each_groups_own_pages():
+    """A pool of three groups of 128 pages, each row's uint8 table naming pages within its own group's part
+    (one row a group; the second's last entry its part's size: no page): read whole (`ungrouped`, its
+    tables indexing the whole pool in int32, `whole_pool_table`), each row reads its own group's pages, the
+    sentinel's none, as its group's part alone does, never a wrapped page of another group's."""
+    from dew.nn.paged_entries import PagedEntries
+
+    pool = jax.random.normal(jax.random.key(0), (3 * 128, 16, 8), jnp.float32)
+    table = jnp.asarray([[0, 127], [5, 128], [127, 0]], jnp.uint8)
+    whole = PagedEntries(pool, table, 4, 64, groups=3).gathered()
+    apart = jnp.concatenate([PagedEntries(pool[128 * group:128 * (group + 1)], table[group:group + 1], 4, 64)
+                             .gathered() for group in range(3)])
+    np.testing.assert_array_equal(np.asarray(whole), np.asarray(apart), strict=True)
+    assert not np.asarray(whole)[1, 16:].any()
+
+
 @pytest.mark.parametrize("narrow", [False, True], ids=["int32 tables", "uint8 tables of 128 pages a lane"])
 def test_an_indexers_lanes_each_read_their_own_pool_past_a_sentinel_page(narrow):
     """Three lanes each holding a pool of one page, the middle lane's table naming a second (its pool's size:
