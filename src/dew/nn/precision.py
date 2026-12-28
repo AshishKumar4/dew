@@ -1140,16 +1140,20 @@ _RULED = ("dot_general", "einsum", "dot")
 
 
 def _rule_now(op: str):
-    """Qwix's rule for `op` as it answers here: its interception's at the calling module
-    (`qwix.pallas.get_current_rule`) where Qwix intercepts JAX's products now (`_JAX_CODE` changed), else the
-    rules a declared derivative's call held past it (`held_rules`), else none."""
+    """Qwix's rule for `op` as it answers here: the rules a declared derivative's call held, where its rule
+    runs (`held_rules`, `dew._cache.QWIX_RULES`: its reverse's, authoritative however JAX traces it, past
+    Qwix's interception or within another provider's module), else Qwix's interception's at the calling
+    module (`qwix.pallas.get_current_rule`) where Qwix intercepts JAX's products now (`_JAX_CODE` changed),
+    else none."""
+    from dew._cache import QWIX_RULES
+
+    if (held := QWIX_RULES.value) is not None:
+        return next((rule for name, rule in held if name == op), None)
     if (jax.lax.dot_general.__code__, jnp.einsum.__code__) != _JAX_CODE:
         from qwix import pallas as qwix_pallas
 
         return qwix_pallas.get_current_rule(op)
-    from dew._cache import QWIX_RULES
-
-    return None if QWIX_RULES.value is None else dict(QWIX_RULES.value).get(op)
+    return None
 
 
 def held_rules() -> tuple | None:
