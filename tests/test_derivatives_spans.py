@@ -561,7 +561,7 @@ def test_a_linear_maps_rules_read_the_facts_its_call_stood_in(traces):
 def test_a_linear_maps_carried_tables_restore_where_it_runs_and_key_by_their_digests():
     """A linear map whose functions read a bound table, called within a checkpointed body binding its own,
     expands and transposes under the body's table, though JAX traces both past the body; and the context
-    its call carries (`_cache.captured`) keys each table by its digest alone (`sharding.Bound`), its key the
+    its call carries (`_cache.captured`) keys each table by its digest alone (`_cache.Bound`), its key the
     same size under a table of four thousand entries as under one of none, and apart from it."""
     from dew import _cache, _keys
     from dew.nn import sharding
@@ -592,6 +592,87 @@ def test_a_linear_maps_carried_tables_restore_where_it_runs_and_key_by_their_dig
             keyed.append(repr(_keys.parameter_key(_cache.captured().traced())))
     assert keyed[0] != keyed[1]
     assert len(keyed[0]) == len(keyed[1])
+
+
+def test_one_checkpointed_body_takes_the_dispatch_each_of_its_calls_stands_in():
+    """One checkpointed body (`jax.checkpoint`), binding its own axes alone around a declared derivative whose
+    rule reads an expert bank's dispatch, takes at each call the dispatch that call stands in: JAX keys the
+    body it stages on its trace context, which holds the tables bound (`_cache.BOXED`, `_cache.DISPATCHED`),
+    so a body staged under one dispatch is never taken again under another."""
+    from dew.nn import derivatives, sharding
+
+    bank = ("params", "layers_0", "moe", "wi")
+
+    def slope(primals, tangents, value):
+        del primals, value
+        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+        return tangents[0] * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
+
+    doubled = derivatives.surrogate(lambda x: x * 2.0, slope)
+
+    def body(x):
+        with sharding.boxed({bank: ("embed", "mlp")}):
+            return doubled(x)
+
+    staged = jax.checkpoint(body)
+    x = jnp.ones((4,), jnp.float32)
+    for dispatch, rate in (("exchange", 2.0), ("global", 3.0), ("exchange", 2.0)):
+        with sharding.boxed({}, {bank: dispatch}):
+            tangent = jax.jvp(staged, (x,), (x,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4,), rate, np.float32))
+
+
+def test_a_rule_called_before_the_tables_module_loads_reverses_under_the_tables_it_stood_in():
+    """A declared derivative called in a process that has not yet loaded `dew.nn.sharding` carries the tables
+    its call stood in, none, to its reverse: the contexts binding them are registered with Dew's own
+    (`_cache.BOXED`, `_cache.DISPATCHED`), so the pullback, run later inside a block binding an expert bank's
+    dispatch, reads the default its call stood in, not the block's."""
+    from process_support import fresh
+
+    script = """
+import json, sys
+import jax, jax.numpy as jnp
+from dew.nn import derivative_kinds, derivatives
+loaded = "dew.nn.sharding" in sys.modules
+bank = ("params", "layers_0", "moe", "wi")
+
+def backward(residuals, cotangent):
+    from dew.nn import sharding
+    keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+    return (cotangent * (2.0 if sharding.declared_dispatch(keys) == "auto" else 3.0),)
+
+doubled = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * 2.0,
+                                          lambda x: (x * 2.0, None), backward)
+_, pulled = jax.vjp(doubled, jnp.ones((4,), jnp.float32))
+from dew.nn import sharding
+with sharding.boxed({}, {bank: "exchange"}):
+    (cotangent,) = pulled(jnp.ones((4,), jnp.float32))
+print(json.dumps({"loaded": loaded, "rate": float(cotangent[0])}))
+"""
+    assert fresh(script, platforms="cpu") == {"loaded": False, "rate": 2.0}
+
+
+def test_a_shipped_launch_under_bound_tables_names_its_kernels_as_its_parent_does():
+    """The tables a run's entry binds ship to a lowering worker pickled as their tables (`_cache.Bound`,
+    `dew.nn.kernels.lowering_workers`), so a kernel's name read there under them is the one its parent
+    reads: the axes are part of it, the dispatch no part."""
+    import pickle
+
+    from dew import _cache
+    from dew.nn import sharding
+    from dew.nn.kernels import options
+
+    bank = ("params", "layers_0", "moe", "wi")
+    with sharding.boxed({bank: ("embed", "mlp")}, {bank: "exchange"}):
+        parent = options.kernel_context().key
+        shipped = pickle.loads(pickle.dumps((_cache.BOXED.context.value, _cache.DISPATCHED.context.value)))
+    assert options.kernel_context().key != parent
+    boxes, dispatches = shipped
+    with _cache.BOXED(boxes), _cache.DISPATCHED(dispatches):
+        assert options.kernel_context().key == parent
+        assert (dict(boxes.table), dict(dispatches.table)) == ({bank: ("embed", "mlp")}, {bank: "exchange"})
+    with _cache.BOXED(boxes):
+        assert options.kernel_context().key == parent
 
 
 @pytest.mark.mesh(devices=2)
