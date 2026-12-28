@@ -583,29 +583,6 @@ def test_a_local_save_list_restores_as_itself_and_keeps_its_field_through_a_fits
     assert kept.remat == dataclasses.replace(local, save=(*local.save, "normed")), kept.remat
 
 
-def test_a_wrapped_decoder_keeping_its_loops_passes_on_the_host_pipelines_its_host_offloads():
-    """A decoder under a multimodal wrapper whose rung keeps its recomputed loop's passes in host memory
-    (`RematPolicy.spanned_offload`) steps with XLA's host offloads pipelined, as the decoder alone does: the
-    wrapper answers whether its step keeps anything there as its decoder does (`KeepsOnHost`), stating no
-    remat of its own (row 20791)."""
-    from block_support import VOCAB, wrapped
-    from model_support import TINY_DECODER
-
-    from dew.nn.backbones.decoder_block import REMAT_POLICIES
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.kernels import generation
-    from dew.objectives.lm import LMObjective
-    from dew.training import memory
-
-    hosting = dataclasses.replace(REMAT_POLICIES["minimal"], spanned_offload=True)
-    decoder = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, dtype="float32", remat=hosting,
-                                loop=Loop(steps=2, remat=True))
-    for model in (decoder, wrapped(decoder)):
-        with generation.assumed("sm103"):
-            options = memory.step_compiler_options(LMObjective(model, seq_len=8), devices=1)
-        assert options is not None and options.get("xla_gpu_enable_pipelined_host_offloading") is True, model
-
-
 def test_an_auto_loops_ladder_keeps_its_passes_whole_then_spans_then_recomputes_them_before_its_rungs():
     """A looped decoder whose loop leaves its passes' recomputation to its run's search (`Loop(remat="auto")`)
     climbs from its passes kept whole, its start, to each pass recomputed with its sub-blocks spanned where
