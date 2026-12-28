@@ -133,18 +133,16 @@ def recording(*, alone: bool = False) -> Iterator[Facts]:
 
     _cache.untraced(_RECORDINGS)
     opened = _Open({}, MappingProxyType({scope: scope() for scope in _SCOPES}))
-    # Each scope as it answers where the recording opens, a fact of its own: what the recording makes holds
-    # within that scope alone, though reads within another (a child module's, a provider's) never reach it.
-    for scope, now in opened.opened.items():
-        opened.reads[_scope_key(scope)] = (lambda scope=scope: stated(scope())), stated(now)
     with scoped(_RECORDINGS, (opened,) if alone else (*_RECORDINGS.get(), opened)):
         yield opened.reads
 
 
-def _scope_key(scope: Scope) -> tuple[str, tuple]:
-    """The key a recording holds `scope`'s answer where it opened under (`recording`): a fact of `scope`'s,
-    asked of nothing."""
-    return f"{scope.__module__}.{scope.__qualname__}", ((), ())
+def scopes_now() -> tuple[Hashable, ...]:
+    """Each registered scope as it answers now (`scoped_fact`): what a dispatch keys its programs on beside
+    the facts they read (`dew.nn.kernels.options`), since a scope's reads within another (a child module's,
+    a provider's) never reach a recording opened in it; process-local (a provider's identity), never held
+    by a recording."""
+    return tuple(scope() for scope in _SCOPES)
 
 
 def _reaching(scope: Scope | None) -> tuple[dict[Hashable, tuple[Callable[[], Hashable], Hashable]], ...]:
@@ -272,7 +270,6 @@ def scoped_fact[**Question, Answer](scope: Scope) -> Callable[[Callable[Question
     records into the recordings opened within the scope it is read in alone (`_reaching`), as a replay does,
     so a value made around the call holds on what it reads itself, never on the call's own answers."""
     _SCOPES[scope] = None
-    _SCOPED[_scope_key(scope)[0]] = scope
     return lambda reader: _declared(reader, scope)
 
 

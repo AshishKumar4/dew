@@ -1833,7 +1833,7 @@ class OuterProgram:
                     if self.names else ())
         leaves, structure = jax.tree.flatten((dynamic, named))
         return (len(args), (positional, keywords), structure, tuple(map(signature, leaves)),
-                self.execution_context(), jax.sharding.get_mesh()), dynamic, named
+                self.execution_context(), jax.sharding.get_mesh(), _facts.scopes_now()), dynamic, named
 
     def execution_context(self) -> tuple:
         """A dispatch checks this before lowering. Include measured links and ambient compiler
