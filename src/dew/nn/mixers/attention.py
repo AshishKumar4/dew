@@ -1106,7 +1106,7 @@ class CausalSelfAttention(nn.Module):
             raise ValueError(f"{self.name}: only a serving step's decode reads {', '.join(refused)}")
         masking = pass_keys.sourced(self, self._masking(query, key, value, positions, counted, held,
             rotary_positions, append, prefix, kv_store, segment_ids, attention_metadata, decode),
-            shared, attention_metadata, segment_ids)
+            shared, attention_metadata, segment_ids, self._mask_kernel)
         if self.qsa is not None:
             # A decode step reads its kept keys alone where its attention reads nothing beside them: no bias
             # over the cache's keys, sown logits, reference or dropout (a query's own sinks it takes).

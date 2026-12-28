@@ -94,7 +94,7 @@ def opened(module: CausalSelfAttention, spec: KVSpec, key, *, valid) -> tuple[ja
     return positions, Reading(first, positions, own)
 
 
-def shared_name(module: CausalSelfAttention, kv_store: dict) -> str:
+def shared_name(module: CausalSelfAttention, kv_store: dict) -> str | None:
     """The name a layer sharing another's keys reads them under: in a loop's later pass, its provider's
     first pass's where the provider is a later pass's too (`kv_rings.first_name`), else the provider's."""
     name = module.ctx.kv_store_key
@@ -145,7 +145,7 @@ def ringed(module: CausalSelfAttention, kv_store: dict | None, key: jax.Array, v
     return OwnWindow(keys if rotation is None else rotated(keys, rotation), values, places)
 
 
-def shared_window(kv_store: dict, name: str, key: jax.Array, value: jax.Array, positions, window: int
+def shared_window(kv_store: dict, name: str | None, key: jax.Array, value: jax.Array, positions, window: int
                   ) -> OwnWindow:
     """A later pass's own keys of its `window` where its layer shares another's (`name`'s) keys: its
     provider's, a later pass's own (`ringed`), else the provider's keys `key` and `value` at those places,
@@ -323,17 +323,18 @@ def windowed(seen: jax.Array, width: int, real: jax.Array | None) -> jax.Array:
 
 
 def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | OwnWindow | None,
-            metadata: AttentionMetadata | None, segment_ids) -> _Masking:
+            metadata: AttentionMetadata | None, segment_ids, mask_kernel: Callable[..., AttentionImpl]
+            ) -> _Masking:
     """`masking` of `module`'s looped block's later pass (its first pass's keys `shared`, or over a cache its
     own keys of its window beside its first pass's store, `cached`; itself where None), its queries reading
     one softmax over both sources (`sources`, its own keys' window `MixerContext.pass_kv_window`); a call
     whose visibility a pairwise mask, groups or slots state reads that mask over both (`windowed`), on the
-    kernel a materialized mask takes (`_mask_kernel`). Both count the windows by the tokens' own validity,
+    kernel a materialized mask takes (`mask_kernel`). Both count the windows by the tokens' own validity,
     read once of the call's coordinates `metadata` and its documents `segment_ids` (`real_tokens`); a cache
     counts them by its slots, a row's real tokens'."""
     if shared is None:
         return masking
-    mask_kernel, width = module._mask_kernel, module.ctx.pass_kv_window or 0
+    width = module.ctx.pass_kv_window or 0
     runs, documents, groups = masking.runs, masking.documents, masking.groups
     if isinstance(shared, OwnWindow):
         return cached(masking, shared, width, mask_kernel, module.ctx.attn_logit_softcap)
