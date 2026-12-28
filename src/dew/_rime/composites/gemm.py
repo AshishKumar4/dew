@@ -221,9 +221,8 @@ def packing(group: int, words: int, *planes: tuple[int, int, int]) -> str:
     words, offset)`: codes of `bits` bits in blocks of `words` words, word `w` of a block holding its code `c`
     at depth `words * c + w` of the block, the stream's blocks of a group consecutive from word `offset` on).
     Each stream's code at a depth is a lane of the operand's program, unsigned (`hooks.program`'s
-    `unsigned`)."""
-    streams = " ".join(f"p{bits}.{held}.{offset}" for bits, held, offset in planes)
-    return f"g{group} w{words} {streams}"
+    `unsigned`). Validated and formatted through Rime's `Packing` codec (`rime.packing_format`)."""
+    return _rime.packing_format(group, words, list(planes))
 
 
 def _unpacked(words: jax.Array, packed: str) -> list[jax.Array]:
@@ -232,13 +231,11 @@ def _unpacked(words: jax.Array, packed: str) -> list[jax.Array]:
     a stream's `held` words holds its depths `held * code + word` (`packing`), so each code is a shift of its
     word laid where its depth is, by reshapes and broadcasts: no table of words or shifts, which the
     composite would take as operands ahead of its own."""
-    fields = packed.split(" ")
-    group, per_group = int(fields[0][1:]), int(fields[1][1:])
+    group, per_group, planes = _rime.packing_parse(packed)
     *lead, rows, width = words.shape
     grouped = words.reshape(*lead, rows, width // per_group, per_group)
     lanes = []
-    for field in fields[2:]:
-        bits, held, offset = (int(part) for part in field[1:].split("."))
+    for bits, held, offset in planes:
         codes = 32 // bits
         blocks = group // (held * codes)
         stream = lax.slice_in_dim(grouped, offset, offset + blocks * held, axis=-1)
