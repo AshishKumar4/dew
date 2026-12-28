@@ -21,7 +21,7 @@ import contextvars
 import dataclasses
 import functools
 from collections.abc import Callable, Iterator
-from typing import NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -63,6 +63,9 @@ from .decoder_block import RematPolicy, Rematted, scanned_remat, span_forward
 from .layer_names import run_name
 from .loop_stopping import converted_with_avals
 
+if TYPE_CHECKING:
+    from .decoder_stack import Loop
+
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
 checkpoint over the pass keeps (`recomputed_pass`) in place of running its sub-blocks again before the
@@ -89,7 +92,7 @@ def recomputed_pass[**Given, Value](function: Callable[Given, Value],
                                     model: nn.Module | None = None) -> Callable[Given, Value]:
     """A loop's pass `function` (a Flax module function) checkpointed whole whatever the rung
     (`fixed_remat`), its backward recomputing it but for its spans' endpoints and sows
-    (`SPANNED_ENDPOINTS`), which it keeps, in pinned host memory where `model`'s rung offloads residuals
+    (`SPANNED_ENDPOINTS`), which it keeps, in pinned host memory where `model`'s rung keeps anything there
     (`offloads`), on the device otherwise: a pass kept nothing, and its backward ran every span's sub-blocks
     forward once more before each span's reverse recomputed them a sub-block at a time."""
     @functools.wraps(function)
@@ -105,11 +108,24 @@ def recomputed_pass[**Given, Value](function: Callable[Given, Value],
     return nn.remat(fixed_remat(recomputed), policy=kept)
 
 
+@runtime_checkable
+class LoopRematted(Rematted, Protocol):
+    """A module looping its passes under a remat policy (a decoder's): its loop says whether a training step
+    recomputes them (`Loop.checkpoints`), which a rung keeping them on the host asks (`offloads`)."""
+
+    loop: "Loop | None"
+
+
 def offloads(model: nn.Module) -> bool:
-    """Whether `model`'s rung offloads residuals to the host (`RematPolicy.offload`; a DiT's or a fallback's
-    remat choice names none), so a pass its loop recomputes offloads its spans' endpoints too
-    (`recomputed_pass`)."""
-    return isinstance(model, Rematted) and isinstance(model.remat, RematPolicy) and bool(model.remat.offload)
+    """Whether `model`'s rung keeps anything in host memory: residuals it offloads (`RematPolicy.offload`),
+    or, where its loop recomputes its passes (`Loop.checkpoints`), those passes
+    (`RematPolicy.spanned_offload`); a DiT's or a fallback's remat choice names neither. A pass its loop
+    recomputes then keeps its spans' endpoints there (`recomputed_pass`), and a cut window keeping one history
+    of its passes' endpoints each pass's inputs beside them (`loop_window._dedup_window_passes`)."""
+    if not (isinstance(model, Rematted) and isinstance(model.remat, RematPolicy)):
+        return False
+    passes = isinstance(model, LoopRematted) and model.loop is not None and model.loop.checkpoints
+    return bool(model.remat.offload) or (model.remat.spanned_offload and passes)
 
 
 @_facts.traced_fact

@@ -58,10 +58,7 @@ _REPORTED_TARGET = re.compile(r'custom_call_target="([^"]+)"')
 def element_type(shape) -> str:
     """An array shape's element type as HLO names it (`f32`, `bf16`, `pred`), read off XLA's schema's
     own enum (`xla.PrimitiveType`); empty for a tuple's."""
-    if shape.tuple_shapes:
-        return ''
-    return shape.DESCRIPTOR.fields_by_name['element_type'].enum_type.values_by_number[
-        shape.element_type].name.lower()
+    return '' if shape.tuple_shapes else hlo.element_types()[shape.element_type]
 
 
 def _arrays(shape) -> tuple[tuple[str, tuple[int, ...], int], ...]:
@@ -1487,7 +1484,9 @@ def counting(compiled: jax.stages.Compiled) -> Future[StepFlops | None]:
         held = _COUNTED.get(compiled)
         asked = held is None
         if held is None:
+            # Running as its readers take it, so none cancels the count the others wait for.
             held = _COUNTED[compiled] = Future()
+            held.set_running_or_notify_cancel()
     if asked:
         # In the asker's context, so a count asked within `hlo.modules_held` reads the modules its other
         # readers read; behind the asker as a compile is, which the process's end waits for, as it waits for
@@ -1497,7 +1496,12 @@ def counting(compiled: jax.stages.Compiled) -> Future[StepFlops | None]:
         def count() -> None:
             context.run(_count_into, compiled, held)
 
-        begun_behind(count, name="dew-step-flops", waiting=_waiting)
+        try:
+            begun_behind(count, name="dew-step-flops", waiting=_waiting)
+        except BaseException as failed:
+            # Held already, so an asker beside this one waits on it: failed, not left pending for ever.
+            _failed(compiled, held, failed)
+            raise
     return held
 
 
@@ -1506,17 +1510,22 @@ def _waiting() -> None:
 
 
 def _count_into(compiled: jax.stages.Compiled, held: Future[StepFlops | None]) -> None:
-    """`compiled`'s count (`hlo_flops`) into `held`, or the error that ended it, which is let go of here:
-    its traceback holds `compiled`, which its weak key would then never free, and a later ask counts again."""
+    """`compiled`'s count (`hlo_flops`) into `held`, or the error that ended it (`_failed`)."""
     try:
         flops = hlo_flops(compiled)
     except BaseException as failed:
-        with _COUNTING:
-            if _COUNTED.get(compiled) is held:
-                del _COUNTED[compiled]
-        held.set_exception(failed)
+        _failed(compiled, held, failed)
     else:
         held.set_result(flops)
+
+
+def _failed(compiled: jax.stages.Compiled, held: Future[StepFlops | None], failed: BaseException) -> None:
+    """`held`, `compiled`'s count, ended by `failed`, and let go of: the error's traceback holds `compiled`,
+    which its weak key would then never free, and a later ask counts again."""
+    with _COUNTING:
+        if _COUNTED.get(compiled) is held:
+            del _COUNTED[compiled]
+    held.set_exception(failed)
 
 
 _COUNTED: weakref.WeakKeyDictionary[jax.stages.Compiled, Future[StepFlops | None]] = (
