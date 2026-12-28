@@ -239,8 +239,8 @@ def test_a_step_with_native_scaled_products_charges_each_issues_own_peak(tmp_pat
     nv = jax.eval_shape(lambda x: composites.block_quantize(x, format="nvfp4", tensor_scale=1.0), source)
 
     def products(a, b, c, d):
-        return (composites.gemm(a[0], b[0], a[1], b[1], scale_mode="mxfp8", output_dtype=jnp.bfloat16),
-                composites.gemm(c[0], d[0], c[1], d[1], scale_mode="nvfp4", output_dtype=jnp.bfloat16))
+        return tuple(composites.gemm(x[0], y[0], x[1], y[1], scale_mode=mode, output_dtype=jnp.bfloat16)
+                     for x, y, mode in ((a, b, "block_scaled_mxfp8"), (c, d, "block_scaled_nvfp4")))
 
     program = lowered_for(products, (mx, mx, nv, nv), "sm103").compile()
     calls = [name for name, op in hlo_instructions(program).items() if op.target == "__rime$kernel"]

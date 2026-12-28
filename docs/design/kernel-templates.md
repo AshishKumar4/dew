@@ -169,7 +169,7 @@ its equations with `rime.HookBuilder`. The program distinguishes floating values
 words. It records casts and rounding explicitly. `hook_program_info` decodes the canonical program once,
 so argument placement, result shapes and the JAX decomposition all read the same nodes and axes.
 A side read needs its axis, span, entry index and entry count. A partial last run still contributes
-its live columns. A row chain uses `rime.row_chain_ops` for the operations before and after its reduction.
+its live columns.
 
 A grouped GEMM hook acts on the logical rows after gathering; each group side is repeated on its rows.
 Its tiled implementation derives a fragment from that whole program: each live input of one row and

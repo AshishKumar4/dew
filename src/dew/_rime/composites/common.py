@@ -635,11 +635,6 @@ def _silu_f32(x: jax.Array) -> jax.Array:
     return x * _logistic_f32(x)
 
 
-def _gelu_tanh_f32(x: jax.Array) -> jax.Array:
-    k = jnp.float32(math.sqrt(2.0 / math.pi))
-    return jnp.float32(0.5) * x * (jnp.float32(1.0) + jnp.tanh(k * (x + jnp.float32(0.044715) * x * x * x)))
-
-
 _IO_DTYPE_TAGS: dict[jnp.dtype, str] = {
     jnp.dtype(jnp.bfloat16): "bf16",
     jnp.dtype(jnp.float16): "f16",

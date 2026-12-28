@@ -122,7 +122,7 @@ def left_to_xla(generation: str) -> tuple[dict[str, str], ...]:
     from dew.telemetry.instrumentation import declined_launches
 
     def alone(explicit: bool) -> jax.stages.Compiled:
-        return lowered_for(lambda x, w: composites.gemm(x, w, output_dtype="bf16", explicit=explicit),
+        return lowered_for(lambda x, w: composites.gemm(x, w, output_dtype=jnp.bfloat16, explicit=explicit),
                            (jax.ShapeDtypeStruct((512, 512), jnp.bfloat16),) * 2, generation).compile()
 
     launched = native_kernels(assembled.binaries(alone(explicit=True)))
