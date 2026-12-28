@@ -1477,6 +1477,34 @@ class UnreadLeaf:
         raise AssertionError("a leaf the teacher shares was read")
 
 
+def test_a_distillation_sharing_what_its_student_holds_frozen_alike_shares_each_such_leaf_and_trains_alike():
+    """A teacher sharing what its student holds frozen alike (`shared_frozen="matching"`) shares each leaf the
+    student holds frozen and the teacher holds at its path, of its shape and dtype, the paths an explicit
+    list names: a frozen leaf the teacher holds at another dtype, and the student's trained layer, stay
+    each model's own, and it trains as the explicit sharing does (row 20863)."""
+    model = decoder(num_layers=2, num_heads=2, num_kv_heads=2, head_dim=8, dtype="bfloat16")
+    held = nn.unbox(model.init(jax.random.key(3), jnp.ones((1, 8), jnp.int32)))
+    frozen = freeze(held, lambda path: "layers_0" not in path)
+    # One frozen leaf the teacher holds at another dtype, which it reads as its own.
+    odd = sorted(leaves_by_path(frozen[FROZEN]))[0]
+    teacher = unflatten_dict({path: jnp.asarray(leaf, jnp.float16) if path[1:] == odd else leaf
+                              for path, leaf in flatten_dict(held).items()})
+    explicit = tuple(sorted(path for path in leaves_by_path(frozen[FROZEN]) if path != odd))
+
+    def sharing(shared) -> DistillationObjective:
+        return DistillationObjective(*(LMObjective(model, 8, ema_decay=None, variables=variables)
+                                       for variables in (frozen, teacher)), alpha=0.25, shared_frozen=shared)
+
+    matched, listed = sharing("matching"), sharing(explicit)
+    assert matched.shared_frozen == listed.shared_frozen == explicit and odd not in matched.shared_frozen
+    inits = [objective.init(jax.random.key(0)) for objective in (matched, listed)]
+    jax.tree.map(np.testing.assert_array_equal, *inits)
+    batch = token_batch(2, 32)
+    jax.tree.map(np.testing.assert_array_equal, *(
+        ((loss, metrics["ce"]), gradient) for (loss, metrics), gradient in (
+            scored(matched, inits[0], batch), scored(listed, inits[1], batch))))
+
+
 def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_trains_alike():
     """A teacher declared to share its student's frozen leaves (`shared_frozen`) holds none of them, over
     arrays, shapes and a host's leaves it never reads, names no axes for them, and gives the loss, gradient
