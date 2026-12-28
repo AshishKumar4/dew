@@ -130,9 +130,8 @@ def _parts(form: _Form, held: tuple | list) -> tuple:
     """`_lanes`' operands, or each one's flag, by role: the queries, the shared keys or a cache's pool, its
     tables, the rows' live counts and the slice's offset (each None where `form` gives none,
     `common._take_optional`)."""
-    (keys, table, live, offset), _ = _take_optional(held, 1, True, form.pages is not None, form.live,
-                                                    form.offset)
-    return held[0], keys, table, live, offset
+    (table, live, offset), _ = _take_optional(held, 2, form.pages is not None, form.live, form.offset)
+    return held[0], held[1], table, live, offset
 
 
 def _unpacked(form: _Form, arrays: tuple) -> tuple:
