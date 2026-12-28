@@ -708,7 +708,8 @@ def test_a_steps_fit_places_each_of_its_outputs_in_a_granule_of_its_own():
 
 
 def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_assignment_does():
-    """A plan Rime's plugin states of a step (`RimePlan`, `rime.plan`'s JSON): a forward's product `h`, named
+    """A plan Rime's plugin states of a step (`RimePlan`, `rime.memory_plan`'s, read by attribute as Rime
+    types it, here built as its records): a forward's product `h`, named
     and read past the backward's start, a scan's stack it writes a row a turn, the backward's gradient beside
     a library call's scratch, the step's output, and a value Rime's fusion made anew, of no name. Its peak is
     the step holding the most temporaries, with every output and parameter, the scratch a workspace, the
@@ -716,10 +717,14 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
     (`LiveProfile.of`) reads `h` a residual its forward last reads at step 1 (each step named by what it
     makes), the stack one, and what recomputing `h` frees of the peak, its bytes, as a buffer assignment of
     XLA's reads them."""
-    import json
+    from rime import MemoryPlan
 
     from dew.training.live_buffers import RimePlan
     from dew.training.memory import LiveProfile
+
+    def read_of(plan) -> RimePlan:
+        """The plan its records state, as Rime checks and types it (`MemoryPlan.from_records`)."""
+        return RimePlan(MemoryPlan.from_records(plan))
 
     def tensor(kind, size, first, last, name="", names=(), number=None, shape=(4, 4), *, host=False):
         life = {"first": first, "last": last, "name": name, "source": None, "names": list(names)}
@@ -748,6 +753,9 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
     for index, each in enumerate(tensors):
         each["storage"] = index
     tensors[10]["storage"], tensors[11]["storage"] = 2, 0
+    for each in tensors:
+        for life in each["lifetimes"]:
+            life.update(storage=each["storage"], complete=True)
     # Two independent scans reuse slot 7. The second stack is not live at the first peak.
     first = tensors[7]["lifetimes"][0]
     second = {**first, "first": 11, "last": 15, "names": ["later"]}
@@ -761,7 +769,7 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
                 "data_reads": reads if data is None else data, "fills": fills}
 
     steps = [step("kernel", [0, 1], [2, 8, 12]), step("kernel", [10], [3]),
-             step("zero", [], [7], fills=[7]), step("loop_start", [7, 1], [], data=[]),
+             step("copy", [], [7], fills=[7]), step("loop_start", [7, 1], [], data=[]),
              step("kernel", [1, 7], [7], data=[1], fills=[7]), step("loop_end", [], [7]),
              step("loop_start", [10, 7, 11, 12], [], data=[]),
              step("library", [10, 7, 11, 12], [4, 5]), step("loop_end", [], [4]),
@@ -770,11 +778,10 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
              step("kernel", [7], [7], data=[], fills=[7]), step("loop_end", [], [7]),
              step("kernel", [7], [14])]
     plan = {"format": 1, "temporary_bytes": 2048, "tensors": tensors, "steps": steps,
-            "loops": [{"start": 3, "end": 5, "stack_lifetimes": [{"storage": 7, "complete": True, **first}]},
-                      {"start": 6, "end": 8, "stack_lifetimes": []},
-                      {"start": 12, "end": 14, "stack_lifetimes": [{"storage": 7, "complete": True,
-                                                                  **second}]}]}
-    read = RimePlan(json.loads(json.dumps(plan)))
+            "loops": [{"start": 3, "end": 5, "stacked": [7], "stack_lifetimes": [{**first}]},
+                      {"start": 6, "end": 8, "stacked": [], "stack_lifetimes": []},
+                      {"start": 12, "end": 14, "stacked": [7], "stack_lifetimes": [{**second}]}]}
+    read = read_of(plan)
 
     live, allocation = read.peak()
     assert sorted((buffer.instruction, buffer.kind, buffer.role) for buffer in live) == sorted([
@@ -797,12 +804,12 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
     # A partially rewritten stack retains the incoming allocation, as does
     # a fused consumer with a forward result alongside the backward's.
     plan["loops"][0]["stack_lifetimes"][0]["complete"] = False
-    partial = LiveProfile.of(RimePlan(plan).intervals(), frozenset())
+    partial = LiveProfile.of(read_of(plan).intervals(), frozenset())
     assert partial.frees(lambda op_name, names: "stack" in names) == 0
     plan["loops"][0]["stack_lifetimes"][0]["complete"] = True
     tensors[3]["lifetimes"].append({**tensors[3]["lifetimes"][0], "first": 7, "last": 7})
     steps[7]["writes"].append(3)
     steps[7]["write_names"].append(tensors[3]["name"])
-    joined = LiveProfile.of(RimePlan(plan).intervals(), frozenset())
+    joined = LiveProfile.of(read_of(plan).intervals(), frozenset())
     assert joined.most == 1888 + 128
     assert joined.frees(lambda op_name, names: "stack" in names) == 0
