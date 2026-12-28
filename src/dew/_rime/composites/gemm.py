@@ -19,6 +19,7 @@ from .common import (
     _dtype_from_tag,
     _dtype_tag,
     _emit,
+    _emit_inlined,
     _emit_working,
     _first_split,
     _gelu_tanh_f32,
@@ -324,6 +325,20 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
     return y_f32.astype(out_dt)
 
 
+def _gemm_inlined(a: jax.Array, b: jax.Array, *extra: jax.Array, **attrs) -> CompositeOut:
+    """`_gemm_decomp`'s value as XLA runs it on a GPU whose plain bf16 products Rime leaves to it: its library
+    sums in fp32 and stores bf16 in one launch, where the decomposition's fp32 sums would be stored, read back
+    and rounded by a second. A product `gemm_xla.direct_dtype` keeps wide stays the decomposition's."""
+    from dew.nn.kernels.gemm_xla import direct_dtype
+
+    at = 0 if attrs.get("b_layout") == "kn" else 1
+    alone = (not extra and attrs["epilogue"] == "plain" and attrs.get("output_dtype") in (None, "bf16")
+             and all(attrs.get(program) is None for program in ("hook", "prologue_a", "prologue_b")))
+    if not alone or direct_dtype(a, 1, b, at, jnp.bfloat16, None, None) is None:
+        return _gemm_decomp(a, b, *extra, **attrs)
+    return lax.dot_general(a, b, (((1,), (at,)), ((), ())), preferred_element_type=jnp.bfloat16)
+
+
 def _parts_asked() -> int | None:
     """The parts a product asks Rime to sum its depth in: one under deterministic ops
     (`deterministic_ops_requested`), where blocks each adding their own part to the output as they end would
@@ -353,8 +368,8 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = N
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     out_tag = (output_dtype if isinstance(output_dtype, str)
                else (_dtype_tag(output_dtype) if output_dtype is not None else None))
-    return _emit(
-        "rime.gemm", _gemm_decomp, a, b, *(() if b1 is None else (b1,)), *extra,
+    return _emit_inlined(
+        "rime.gemm", _gemm_decomp, _gemm_inlined, a, b, *(() if b1 is None else (b1,)), *extra,
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
         accurate=accurate, round_pre_act=(True if round_pre_act else None),

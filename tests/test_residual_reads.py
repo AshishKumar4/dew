@@ -1619,7 +1619,7 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
     GPU, its blocks under a save list whose spans' reverses recompute each sub-block outside it
     (`RematPolicy.spanned_local`): its span forward computes its layers as their rung does, under no
     checkpoint, the one program its reverse replays (`decoder_block.span_forward`), so the step holds no
-    more launches, XLA's fusions and Rime's kernels, than under the list alone (row 17115's review: the
+    more launches, fusions and either library's products, than under the list alone (row 17115's review: the
     forward ran as no rung does, nine fusions more; a replay staged apart, as no rung does, held one more)."""
     from jax.sharding import Mesh
     from test_loop import tiny
@@ -1643,6 +1643,7 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
         with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
             compiled = jax.jit(jax.value_and_grad(loss)).lower(tree["params"]).compile()
         return sum(each.opcode == "fusion" or each.custom_call_target == "__rime$kernel"
+                   or "cublas" in (each.custom_call_target or "")
                    for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module))
 
     assert launches(dataclasses.replace(listed, spanned_local=True)) <= launches(listed)
