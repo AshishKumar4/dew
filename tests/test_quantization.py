@@ -551,8 +551,7 @@ class Own(qwix.QtProvider):
 
 qtype = {"int8": jnp.int8, "fp8": jnp.float8_e4m3fn}[sys.argv[1]]
 kind = {"qt": qwix.QtProvider, "own": Own}[sys.argv[2]]
-# Unjitted (`disable_jit`), so the step is the program its call runs, never one inlined in Qwix's jit.
-provider = kind([qwix.QtRule(module_path="^$", weight_qtype=qtype, act_qtype=qtype)], disable_jit=True)
+provider = kind([qwix.QtRule(module_path="^$", weight_qtype=qtype, act_qtype=qtype)])
 out = qwix.quantize_model(Outer(), provider).apply({}, x)
 traced = len({id(program.span) for program in listened.programs
               if program.span is not None and program.span.traced})
@@ -562,8 +561,7 @@ print(json.dumps({"traced": traced, "out": np.asarray(out).tolist()}))
 
 def test_a_restarted_step_whose_child_reads_its_providers_rule_runs_as_its_providers_own(tmp_path):
     """A restarted step (`answering`) of an installed package's code applying a child model, its rule
-    matched at the child's root alone, called within a named module of a model Qwix quantizes directly
-    (unjitted, so the step's own program runs, kept and restarted, never inlined in Qwix's jit), in
+    matched at the child's root alone, called within a named module of a model Qwix quantizes directly, in
     new processes over one compilation cache: under int8 it is traced and kept, and under int8 again traced
     not at all; under fp8, the same path and shapes, its program holds the provider stack it began under
     (`dew.nn.precision.qwix_entry`, stated, never a provider's identity), so it is traced again and computes
