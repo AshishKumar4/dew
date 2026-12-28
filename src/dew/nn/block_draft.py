@@ -607,11 +607,11 @@ def draft(drafter: BlockDrafter, taps, valid, tokens, embed: Callable, scores_of
     the states' dtype, summed and rounded again, then capped at `softcap` (vLLM's `markov_logits`,
     `add_softcap`). Where the scores are `linear` in their states and the Markov head reads its correction
     out by a matrix, each place's correction is its latent's product with the target head's scores of that
-    matrix's rows (`BlockDrafter.folded`, `[vocab, r]`), scored once a block, or once a snapshot where a server
-    holds them: the head's own matrix, many times as large, was read again for each token drafted. The rows
-    are scored apart from the places, which lie split over the devices where a server's rows do, and which no
-    device then needs whole. A block's base scores are held in the states' dtype, which each place rounds
-    them to."""
+    matrix's rows (`BlockDrafter.folded`, `[vocab, r]`), scored once a block, or once a snapshot where a
+    server holds them: the head's own matrix, many times as large, was read again for each token drafted. The
+    rows are scored apart from the places, which lie split over the devices where a server's rows do, and
+    which no device then needs whole. A block's base scores are held in the states' dtype, which each place
+    rounds them to."""
     rows = (tokens if tokens is not None else taps).shape[0]
     contexts, carried = drafter.contexts(taps, valid, rows, decode)
     if tokens is None:

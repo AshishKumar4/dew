@@ -1672,74 +1672,81 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: O
     result's, in the phase its own op names say: a gather of one operand by its own names, a combined
     gather's each by the names of the tuple element that reads its result; `unknown` where none says (XLA's
     combiner joins gathers of both phases under one name) or the operand's origin is unknown, which a
-    reader takes as unread, never as none. None for a module of no entry computation."""
-    gathered = _gathered_weights(source, weights)
+    reader takes as unread, never as none. A gather in a loop counts once a trip (`gathered_weights`); one
+    in a loop whose trips its module states none counts once, `unknown`. None for a module of no entry
+    computation."""
+    gathered = gathered_weights(source, weights)
     if gathered is None:
         return None
     found = {"forward": 0.0, "backward": 0.0, "unknown": 0.0}
-    for phase, _, size in gathered:
-        found[phase] += size
+    for each in gathered:
+        found["unknown" if each.runs is None else each.phase] += each.bytes * (each.runs or 1.0)
     return found
 
 
-def weight_gathers_apart(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
-                         ) -> tuple[float, float] | None:
-    """The bytes one call of an optimized module all-gathers of a model's variables (`weight_gathers`'
-    gathers, of every phase and origin), `(synchronous, asynchronous)`: those its schedule runs as one op,
-    which no launch overlaps, and those it starts and completes apart (a `-start`/`-done` pair, a generic
-    async op's), which the launches between may overlap. None for a module of no entry computation."""
-    gathered = _gathered_weights(source, weights)
-    if gathered is None:
-        return None
-    return (sum(size for _, apart, size in gathered if not apart),
-            sum(size for _, apart, size in gathered if apart))
+class WeightGather(NamedTuple):
+    """One weight operand an optimized module all-gathers (`gathered_weights`): its phase (`forward`,
+    `backward`, or `unknown`, `weight_gathers`'), its gathered bytes a run, the runs one call makes of it
+    (its loops' trips; None where a loop it runs in states none), whether the launches its schedule places
+    between its start and completion may hide it (`collective_overlap`: an asynchronous gather with a launch
+    between; neither one run as one op nor one completed as it starts), and its device groups
+    (`hlo.collective_groups`, every device where it states none)."""
+
+    phase: str
+    bytes: int
+    runs: float | None
+    hidden: bool
+    groups: tuple[tuple[int, ...], ...]
 
 
-def _gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
-                      ) -> list[tuple[str, bool, float]] | None:
-    """Each weight operand one call of an optimized module all-gathers (`weight_gathers`' walk): its phase
-    (`forward`, `backward`, or `unknown`), whether the schedule starts and completes its gather apart, and
-    its gathered bytes. None for a module of no entry computation."""
+def gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
+                     ) -> list[WeightGather] | None:
+    """Each weight operand one call of an optimized module all-gathers (`WeightGather`, `weight_gathers`):
+    read in its entry computation and every computation it runs there, a fusion's, a call's, a generic async
+    op's and a loop's body, whose parameter's elements the loop carries unchanged hold what its operand's
+    do (`_looped`), each gather of a body run as many times as its loops' trips (`_call_counts`). None for a
+    module of no entry computation."""
+    source = source if isinstance(source, str | jax.stages.Compiled) else "\n".join(source)
     computations, entry = _read(source)
     if entry is None:
         return None
-    found: list[tuple[str, bool, float]] = []
+    hidden = {(each.computation, each.name) for each in collective_overlap(source)
+              if each.asynchronous and each.overlapped}
+    found: list[WeightGather] = []
 
     def phase(names: tuple[str, ...]) -> str:
         return "backward" if any(BACKWARD in each for each in names) else "forward"
 
     def counted(computation: _Computation, operands: tuple[str, ...], bound: Origins, gathered: _Instruction,
-                elements: list[_Instruction], named: tuple[str, ...], apart: bool) -> None:
+                elements: list[_Instruction], named: tuple[str, ...], told: tuple) -> None:
         """Each weight operand of a gather (its `operands`, read in `computation` under `bound`) counted at
         the bytes of the instruction holding its gathered arrays (`gathered`), in its phase: one operand's
         by the gather's `named`, a combined gather's each by its tuple element's (`elements`); one of
-        unknown origin in neither."""
+        unknown origin in neither. `told`: its runs, whether it may be hidden and its groups."""
         for index, (operand, size) in enumerate(zip(operands, gathered.buffers, strict=False)):
             weighed = _reads_arguments(computations, computation, operand, bound)
             if weighed is False:
                 continue
-            if weighed is None:
-                found.append(("unknown", apart, size))
-            elif len(operands) == 1:
-                found.append((phase(named), apart, size))
-            else:
-                said = [user.traced for user in elements if user.tuple_index == index and user.traced]
-                found.append((phase(said[0]) if said else "unknown", apart, size))
+            said = [user.traced for user in elements if user.tuple_index == index and user.traced]
+            found.append(WeightGather(
+                "unknown" if weighed is None else phase(named) if len(operands) == 1
+                else phase(said[0]) if said else "unknown", size, *told))
 
-    def walk(computation: _Computation, bound: Origins) -> None:
+    def walk(name: str, bound: Origins, runs: float | None) -> None:
+        computation = computations[name]
         read = _users(computation)
         # An asynchronous op's result is its `-done`'s, whose tuple elements read it.
-        done = {instruction.operands[0]: name for name, instruction in computation.instructions.items()
+        done = {instruction.operands[0]: each for each, instruction in computation.instructions.items()
                 if instruction.op in ("all-gather-done", "async-done") and instruction.operands}
 
-        def elements(name: str) -> list[_Instruction]:
-            return [user for user in read.get(done.get(name, name), ()) if user.op == "get-tuple-element"]
+        def elements(each: str) -> list[_Instruction]:
+            return [user for user in read.get(done.get(each, each), ()) if user.op == "get-tuple-element"]
 
-        for name, instruction in computation.instructions.items():
+        for each, instruction in computation.instructions.items():
             if instruction.op in ("all-gather", "all-gather-start"):
-                landed = computation.instructions[done.get(name, name)]
-                counted(computation, instruction.operands, bound, landed, elements(name), instruction.traced,
-                        instruction.op == "all-gather-start")
+                landed = computation.instructions[done.get(each, each)]
+                counted(computation, instruction.operands, bound, landed, elements(each), instruction.traced,
+                        (runs, (name, each) in hidden, instruction.groups))
             elif instruction.op == "async-start" and instruction.called:
                 # A generic async op over a computation holding the gather (XLA's async wrapping of a
                 # collective): the gather's operands are the start's, its result the wrapped root's.
@@ -1747,15 +1754,43 @@ def _gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights
                 wrapped = body.instructions.get(body.root) if body.root is not None else None
                 if wrapped is not None and wrapped.op == "all-gather":
                     inner = _bound(computations, computation, instruction.operands, bound)
-                    counted(body, wrapped.operands, inner, wrapped, elements(name),
-                            instruction.traced or wrapped.traced, True)
-            elif instruction.op == "fusion" and instruction.called:
-                # A fusion that gathers (XLA's collective fusion): its gathers' operands its own.
-                walk(computations[instruction.called[0]],
-                     _bound(computations, computation, instruction.operands, bound))
+                    told = (runs, (name, each) in hidden, wrapped.groups)
+                    counted(body, wrapped.operands, inner, wrapped, elements(each),
+                            instruction.traced or wrapped.traced, told)
+            elif instruction.op in ("fusion", "call") and instruction.called:
+                # A fusion that gathers (XLA's collective fusion), or a called computation: its gathers'
+                # operands its own.
+                walk(instruction.called[0], _bound(computations, computation, instruction.operands, bound),
+                     runs)
+            elif instruction.op == "while" and instruction.called:
+                trips = _call_counts(instruction, computation, computations)[_body(instruction)]
+                walk(_body(instruction), _looped(computations, computation, instruction, bound),
+                     None if runs is None or not math.isfinite(trips) else runs * trips)
 
-    walk(computations[entry], weights)
+    walk(entry, weights, 1.0)
     return found
+
+
+def _looped(computations: Mapping[str, _Computation], caller: _Computation, loop: _Instruction,
+            bound: Origins) -> Origins:
+    """A loop's body's parameter's origins (`_reads_arguments`): each element of the state it carries
+    unchanged from trip to trip (its root's element its parameter's own, through a copy or a view), its
+    operand's in `caller`, as every trip reads it; every other element's none, a value the trips make."""
+    body = computations[_body(loop)]
+    entering = _bound(computations, caller, loop.operands, bound)
+    root = body.instructions.get(body.root) if body.root is not None else None
+
+    def kept(element: int) -> bool:
+        if root is None or root.op != "tuple" or element >= len(root.operands):
+            return False
+        instruction = body.instructions.get(root.operands[element])
+        while instruction is not None and instruction.op in ("bitcast", "copy") and instruction.operands:
+            instruction = body.instructions.get(instruction.operands[0])
+        held = None if instruction is None or instruction.op != "get-tuple-element" else (
+            body.instructions.get(instruction.operands[0]))
+        return held is not None and held.op == "parameter" and instruction.tuple_index == element
+
+    return lambda number, element: element is not None and kept(element) and entering(number, element)
 
 
 class Overlap(NamedTuple):

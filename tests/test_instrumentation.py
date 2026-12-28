@@ -1731,21 +1731,47 @@ def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_hol
 
 
 GATHERED = """
-HloModule gathers
+HloModule gathers, is_scheduled=true
+
+body {
+  p = (s32[], f32[2,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  w = f32[2,8] get-tuple-element(p), index=1
+  one = s32[] constant(1)
+  next = s32[] add(i, one)
+  each = f32[4,8] all-gather(w), replica_groups={{0,1}}, dimensions={0}
+  ROOT t = (s32[], f32[2,8]) tuple(next, w)
+}
+
+cond {
+  p = (s32[], f32[2,8]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  n = s32[] constant(3)
+  ROOT lt = pred[] compare(i, n), direction=LT
+}
 
 ENTRY e {
   w0 = f32[4,8] parameter(0)
   w1 = f32[2,8] parameter(1)
   x = f32[2,8] parameter(2)
+  w2 = f32[2,8] parameter(3)
   whole = f32[8,8] all-gather(w0), replica_groups={{0,1}}, dimensions={0}
   started = (f32[2,8], f32[4,8]) all-gather-start(w1), replica_groups={{0,1}}, dimensions={0}
   landed = f32[4,8] all-gather-done(started)
+  ahead = (f32[2,8], f32[4,8]) all-gather-start(w2), replica_groups={{0,1}}, dimensions={0}
+  between = f32[2,8] add(x, x)
+  behind = f32[4,8] all-gather-done(ahead)
   rows = f32[4,8] all-gather(x), replica_groups={{0,1}}, dimensions={0}
-  ROOT out = (f32[8,8], f32[4,8], f32[4,8]) tuple(whole, landed, rows)
+  zero = s32[] constant(0)
+  state = (s32[], f32[2,8]) tuple(zero, w1)
+  loop = (s32[], f32[2,8]) while(state), condition=cond, body=body
+  ROOT out = (f32[8,8], f32[4,8], f32[4,8], f32[4,8], f32[2,8]) tuple(whole, landed, behind, rows, between)
 }
 """
-"""Two weights' gathers, the first's (256 bytes) run as one op, the second's (128 bytes) started and completed
-apart, and a batch's input's (parameter 2) gathered as one op."""
+"""Three weights' gathers in a scheduled module: the first's (256 bytes) run as one op, the second's (128
+bytes) started and completed with nothing between, the third's (128 bytes) with a launch between, and a loop
+of three trips gathering the second, which it carries unchanged (128 bytes a trip); a batch's input's
+(parameter 2) gathered as one op."""
 
 
 @pytest.mark.mesh(devices=2)
@@ -1757,9 +1783,11 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     input's gathers, of an argument as directly as the weight's, are a batch's and count in neither (every
     argument was read as a weight before; the constant shifted every argument's parameter past the one it
     held, read through JAX's private kept indices). Read with the arguments' origins unknown, the weight's
-    gathers are unread, never none. Read by how a schedule runs them (`weight_gathers_apart`, `GATHERED`):
-    a weight's gather run as one op apart from one started and completed apart, a batch's in neither."""
-    from dew.telemetry.instrumentation import entry_weights, weight_gathers, weight_gathers_apart
+    gathers are unread, never none. Read in a scheduled module (`gathered_weights`, `GATHERED`): a gather in
+    a loop's body of a weight the loop carries unchanged counts once a trip, and only a gather started apart
+    from its completion with a launch between is one a launch may hide (row 21049: one completed as it
+    started counted as hidden; row 21046: a loop's gathers counted none); a batch's input counts in none."""
+    from dew.telemetry.instrumentation import entry_weights, gathered_weights, weight_gathers
 
     mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices()[:2])
     rows = P("fsdp", None)
@@ -1789,10 +1817,14 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
 
     def weights(number: int, element: int | None) -> bool:
         del element
-        return number < 2
+        return number in (0, 1, 3)
 
-    assert weight_gathers_apart(GATHERED, weights) == (256, 128)
-    assert weight_gathers(GATHERED, weights) == {"forward": 384, "backward": 0, "unknown": 0}
+    gathered = gathered_weights(GATHERED, weights)
+    assert gathered is not None
+    assert [(each.bytes, each.runs, each.hidden) for each in gathered] == [
+        (256, 1.0, False), (128, 1.0, False), (128, 1.0, True), (128, 3.0, False)], gathered
+    assert {each.groups for each in gathered} == {((0, 1),)}, gathered
+    assert weight_gathers(GATHERED, weights) == {"forward": 896, "backward": 0, "unknown": 0}
 
 
 def a_fused_attention_counts_the_pairs_its_mask_computes(window):

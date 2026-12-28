@@ -179,7 +179,7 @@ from dew.nn.backbones.layer_names import Stacked, restaged, stacked_by_stage, st
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, host_token_rows, mesh_of
 from dew.nn.kernels.generation import Choice
-from dew.nn.kernels.options import shapes_of
+from dew.nn.kernels.options import owned_program, shapes_of
 from dew.nn.kernels.selection import forced
 from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, ROW_CURSORS, SCALES, TABLE, leaf_name, pooled_in
 from dew.nn.numerics import Numerics
@@ -196,7 +196,7 @@ from dew.nn.protocols import (
 from dew.nn.visibility import with_served_blocks
 from dew.sampling.decoding import Finishing, LogitsTransform, StopStrings
 from dew.sampling.guided import Grammar
-from dew.sampling.strategies import Sample
+from dew.sampling.strategies import Sample, Speculative
 from dew.sampling.text import (
     Generation,
     Sampling,
@@ -226,6 +226,19 @@ class _InFlight(NamedTuple):
     launched: float
     start: int
     """Iterations dispatched before the call. A row can finish at any iteration within it."""
+
+
+def drafted_tables(model: nn.Module, sampling: Sampling) -> Callable[[Variables], Variables] | None:
+    """What a server derives once a snapshot of its weights for the drafts its policy draws by
+    (`DerivesServedTables`), compiled through Dew's compile point (`owned_program`): the model's, where its
+    strategy drafts each block by the model's own drafter (`Speculative` over none of a loop's passes); None
+    where it draws otherwise (the row-wise sampler, a draft of a loop's first passes), which reads none."""
+    strategy = sampling.strategy
+    if not (isinstance(model, DerivesServedTables) and isinstance(strategy, Speculative)
+            and strategy.block > 1 and strategy.draft_passes is None):
+        return None
+    derive = model.served_tables()
+    return None if derive is None else owned_program(derive)
 
 
 class Server:
@@ -334,7 +347,8 @@ class Server:
             mesh=self.mesh, context=None if self.cross is None else (
                 self.cross[0].context_length, *self.cross[1:]),
             apart=None if prefill_mesh is None else PrefillMesh(prefill_mesh, self.mesh, variables,
-                                                                self._held_tables))
+                                                                self._held_tables),
+            tables=drafted_tables(model, sampling))
         """What it compiled over its cache, and runs."""
         self.prefill_mesh, self._local = prefill_mesh, self.programs.local
         self.pooled = self.programs.pooled
@@ -342,13 +356,6 @@ class Server:
         step agreed among them (`Programs.agreed`); an `Engine` steps a server of one process."""
         with self.programs.context():
             self._hold_layout(model, variables)
-            derive = model.served_tables() if isinstance(model, DerivesServedTables) else None
-            self._derive: Callable[[Variables], Variables] | None = (None if derive is None
-                                                                      else jax.jit(derive))
-            """What the served model derives of its weights alone (`DerivesServedTables`), compiled once."""
-            self._derived: Variables = self._agreed_tables(variables)
-            """The tables it derived of the weights served now, handed every call beside them (`_handed`),
-            held before its pool is sized, which the room they leave bounds (`Programs.fitted`)."""
             model, shapes = self.programs.fitted(model, variables)
             self.model = model
             held = {leaf_name(path) for path, _ in
@@ -378,27 +385,11 @@ class Server:
             self._open()
             self.programs.open_movers(self._state_shapes)
 
-    def _agreed_tables(self, variables: Variables) -> Variables:
-        """The tables the served model derives of `variables` (`_made`), traced, made and held within one
-        agreement: a process that fails to make them stops every process there, none entering a later
-        collective alone. None, and no agreement, where the model derives none."""
-        if self._derive is None:
-            return {}
-        return self.programs.agreed("served tables", lambda: self._made(variables), lambda _: None)[0]
-
-    def _made(self, variables: Variables) -> Variables:
-        """The tables the served model derives of `variables` (`_derive`), made and held before they are
-        returned, so a failure to make them is this call's; none where the model derives none."""
-        if self._derive is None:
-            return {}
-        with self.programs.context():
-            return jax.block_until_ready(self._derive(variables))
-
     @property
     def _handed(self) -> Variables:
-        """The weights served and the tables the model derived of them (`_derived`), as every call reads
-        them."""
-        return {**self.variables, **self._derived}
+        """The weights served and the tables the model derived of them (`Programs.tables`), as every call
+        reads them."""
+        return {**self.variables, **self.programs.tables}
 
     @property
     def progress(self) -> Progress:
@@ -712,7 +703,7 @@ class Server:
         # Each array's shape, dtype and placement alone: the weights' are what `reload` places the next
         # weights by.
         self.programs.bindings.clear()
-        self.variables, self._derived = abstract(self.variables), abstract(self._derived)
+        self.variables, self.programs.tables = abstract(self.variables), abstract(self.programs.tables)
         if self.programs.apart is not None:
             self.programs.apart.variables = abstract(self.programs.apart.variables)
         self._resident, self._carried = abstract(self._resident), abstract(self._carried)
@@ -1141,14 +1132,14 @@ class Server:
             held = reloaded(packed, self.variables, borrowed=borrowed, pooled=self.programs.pooled)
             # The tables of the weights, derived where they are placed: a reload that fails deriving them
             # leaves every process on the weights and tables it served.
-            derived = self._made(held)
+            derived = self.programs.made(held)
             return held, derived, None if self.programs.apart is None else self.programs.apart.copied(held)
 
         (served, derived, copied), _ = self.programs.agreed("reloaded weights", placed, lambda _: None)
         with self.programs.context():
             opening = self._store_opening(served, self.progress if progress is None else progress)
         replay = self._seated_again()
-        self.variables, self._derived = served, derived
+        self.variables, self.programs.tables = served, derived
         if self.programs.apart is not None and copied is not None:
             self.programs.apart.variables = copied
         self.programs.bindings.clear()

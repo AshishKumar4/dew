@@ -310,8 +310,8 @@ def _shift_epilogue_tile(
     b_parts: list[jax.Array] = []
     for pos, v_c in enumerate(vals):
         ov = d_out_w * v_c
-        beta_s = _bias_rows(w_c, bias_w, beta_group, pos)
-        if beta_s is not None:
+        if bias_w is not None:
+            beta_s = _bias_rows(w_c, bias_w, beta_group, pos)
             if not grouped:
                 if cfg.need_bias:
                     b_parts.append(jnp.einsum("tr,td->rd", w_c * shares_c[:, pos:pos + 1], ov,
@@ -330,15 +330,12 @@ def _shift_epilogue_tile(
     return jnp.stack(d_shares_list, axis=-1), st_parts, b_parts, w_part
 
 
-def _bias_rows(w_c: jax.Array, bias_w: jax.Array | None, beta_group: jax.Array | None, pos: int
-               ) -> jax.Array | None:
+def _bias_rows(w_c: jax.Array, bias_w: jax.Array, beta_group: jax.Array | None, pos: int) -> jax.Array:
     """Source `pos`'s bias at a tile's rows: its group's `[1, D]` row where the rows share their weights
     (`beta_group`), else each row's mix of the bias's table by its weights `w_c` (`[rows, knots]`), a sum of
     the table's few rows elementwise, which each use's fusion forms where it reads it: no product
     (`tr,rd->td`, a `[rows, D]` output of depth `knots`) and no `[rows, D]` panel held between the epilogue
-    and the sources' cotangents; None without a bias."""
-    if bias_w is None:
-        return None
+    and the sources' cotangents."""
     if beta_group is not None:
         return beta_group[pos][None, :]
     table = bias_w[:, pos, :]
@@ -353,6 +350,17 @@ def _row_sums(values: jax.Array, *weights: jax.Array | None) -> tuple[jax.Array 
     given = [weight for weight in weights if weight is not None]
     summed = iter(jnp.sum(jnp.stack(given) * values[None], axis=1))
     return tuple(None if weight is None else next(summed) for weight in weights)
+
+
+def _source_sums(values: jax.Array, bias_rows: jax.Array | None, query_rows: jax.Array | None,
+                 start_rows: jax.Array | None) -> tuple[jax.Array | None, ...]:
+    """A source's row-summed cotangents where its rows share their weights (`_shift_tile_pullback`): its
+    bias's and its query's `[D]` beside its start's scalar, one reduction over its rows reading them once
+    (`_row_sums`); a start's alone its one sum; None for each not asked."""
+    if bias_rows is None and query_rows is None:
+        return None, None, None if start_rows is None else jnp.sum(start_rows * values)
+    b_sum, q_sum, st_sum = _row_sums(values, bias_rows, query_rows, start_rows)
+    return b_sum, q_sum, None if st_sum is None else jnp.sum(st_sum)
 
 
 def _shift_tile_pullback(
@@ -420,7 +428,8 @@ def _shift_tile_pullback(
 
     out_sources = []
     for pos, (src, v_c) in enumerate(zip(sources, vals, strict=True)):
-        beta_s, share = _bias_rows(w_c, bias_w, beta_group, pos), shares_c[:, pos:pos + 1]
+        beta_s = None if bias_w is None else _bias_rows(w_c, bias_w, beta_group, pos)
+        share = shares_c[:, pos:pos + 1]
         dv = (share - starts_row[0, pos] if beta_s is None
               else share * (starts_row[0, pos] + beta_s) - starts_row[0, pos]) * d_out_w
         c_dot = cd_c[:, pos - cfg.pre:pos - cfg.pre + 1] if pos >= cfg.pre else None
@@ -433,14 +442,9 @@ def _shift_tile_pullback(
         query_rows = (jnp.broadcast_to(c_dot, d_out_w.shape)
                       if grouped and c_dot is not None and q_part is not None else None)
         start_rows = d_stream_c if d_stream_c is not None and cfg.need_starts else None
-        if bias_rows is None and query_rows is None:
-            b_sum = q_sum = None
-            if start_rows is not None:
-                st_parts[pos] = st_parts[pos] + jnp.sum(start_rows * v_c)
-        else:
-            b_sum, q_sum, st_sum = _row_sums(v_c, bias_rows, query_rows, start_rows)
-            if st_sum is not None:
-                st_parts[pos] = st_parts[pos] + jnp.sum(st_sum)
+        b_sum, q_sum, st_sum = _source_sums(v_c, bias_rows, query_rows, start_rows)
+        if st_sum is not None:
+            st_parts[pos] = st_parts[pos] + st_sum
         if b_sum is not None:
             b_parts.append(b_sum)
         if d_stream_c is not None:
@@ -448,7 +452,7 @@ def _shift_tile_pullback(
         if c_dot is not None:
             dv = dv + c_dot * q_rows_c + cr_c[:, pos - cfg.pre:pos - cfg.pre + 1] * v_c
             if grouped:
-                if q_sum is not None:
+                if q_part is not None and q_sum is not None:
                     q_part = q_part + q_sum
             else:
                 if q_part is not None:

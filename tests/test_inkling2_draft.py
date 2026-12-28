@@ -183,7 +183,8 @@ def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_i
     """A server of the draft holds the readout its weights fold (`MARKOV_FOLDED`, `served_tables`), derived at
     its start and again within each reload, the tables its steps hand each draft (which reads no readout
     matrix of its own where they are held, above): the first weights' at its start, the new weights' once
-    reloaded, where it draws what a server started on them draws (row 20922)."""
+    reloaded, where it draws what a server started on them draws (row 20922). A server whose policy drafts
+    by no block drafter (the row-wise sampler) holds none, its pool's room theirs."""
     from serving_support import served
 
     from dew.inference import TextGeneration
@@ -196,7 +197,7 @@ def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_i
     derive = jax.jit(source.model.served_tables())
 
     def held_as(server, variables):
-        held, want = jax.tree.leaves(server._derived), jax.tree.leaves(derive(variables))
+        held, want = jax.tree.leaves(server.programs.tables), jax.tree.leaves(derive(variables))
         for leaf, wanted in zip(held, want, strict=True):
             np.testing.assert_array_equal(np.asarray(leaf), np.asarray(wanted))
 
@@ -204,6 +205,9 @@ def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_i
         return [np.asarray(ticket.result().host().tokens)
                 for ticket in served(server, requests, first=len(requests))]
 
+    rowwise = TextGeneration(source.model, source.variables,
+                             sampling=Sampling(temperature=1.0, pad_token_id=0))
+    assert not Server.from_task(rowwise, slots=2, capacity=64).programs.tables
     server = Server.from_task(old, slots=2, capacity=64)
     held_as(server, source.variables)
     served(server, requests)

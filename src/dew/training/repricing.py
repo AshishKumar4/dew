@@ -1,0 +1,146 @@
+"""What an update of a fitted step costs (`Updated`, `updated`), which a fit search prices other places
+against (`Priced`, `dew.training.planning.FitSearch.repriced`): its roofline beside the weight gathers its
+compile runs, each on the link its device groups cross."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, NamedTuple
+
+import numpy as np
+
+from dew.mesh import FSDP_AXIS
+from dew.telemetry.instrumentation import WeightGather, gathered_weights, roofline
+
+if TYPE_CHECKING:
+    import jax
+    from jax.sharding import Mesh
+
+    from dew.nn.kernels.targets import GpuTarget
+    from dew.training.candidate import Candidate
+    from dew.training.ladder import Rung
+    from dew.training.planning import FitSearch
+
+_log = logging.getLogger(__name__)
+
+
+def update_seconds(candidate: Candidate, split: int, target: GpuTarget) -> float | None:
+    """The seconds an update of `candidate`'s step at `split` microbatches takes a device at most (`roofline`
+    at its rows' `Candidate.share`): its microbatch's program each, plus `Candidate.prepare` and
+    `Candidate.commit` once per logical step; None where `target` prices none, or its program is let go
+    (row 19026)."""
+    program = None if candidate.program is None else roofline(candidate.program, target, candidate.share)
+    prepare = None if candidate.prepare is None else roofline(candidate.prepare(), target, candidate.share)
+    commit = None if candidate.commit is None else roofline(candidate.commit(), target, candidate.share)
+    if (program is None
+            or (candidate.prepare is not None and prepare is None)
+            or (candidate.commit is not None and commit is None)):
+        return None
+    return split * program + (prepare or 0.0) + (commit or 0.0)
+
+
+class Priced(NamedTuple):
+    """A fit's update as the search prices others against it (`FitSearch.repriced`): its device's `target`,
+    `split`, `seconds` (`update_seconds` with its gathers) and each microbatch's FSDP gather (`gathered`)."""
+
+    target: GpuTarget
+    split: int
+    seconds: float
+    gathered: float
+
+
+class Updated(NamedTuple):
+    """A fitted step's update (`updated`): the seconds its roofline updates in (`update_seconds`, which
+    prices no link) and a microbatch's weight gathers' seconds over the FSDP link, those no launch can hide
+    (`exposed`: run as one op, or completed as they start) and those its schedule starts apart from their
+    completion with launches between (`hideable`, `WeightGather.hidden`)."""
+
+    seconds: float
+    exposed: float
+    hideable: float
+
+    def least(self, split: int) -> float:
+        """The fewest seconds it updates in at `split` microbatches: its exposed gathers beside the longer of
+        its roofline and its hideable gathers, those at best all hidden."""
+        return split * self.exposed + max(self.seconds, split * self.hideable)
+
+    def most(self, split: int) -> float:
+        """The seconds it updates in at `split` microbatches with none of its gathers hidden."""
+        return self.seconds + split * (self.exposed + self.hideable)
+
+
+def updated(candidate: Candidate, executable: jax.stages.Compiled, split: int, target: GpuTarget, mesh: Mesh,
+            rate: float | None) -> Updated | None:
+    """The update of `candidate`'s step at `split` microbatches (`Updated`), its weight gathers its compile's
+    (`gathered_weights`, each run as often as its loops' trips) at the FSDP link's `rate` (none where the run
+    states no link), each device taking the shards its group's others hold; None where its roofline is
+    unread, a gather's trips are, or a gather crosses devices of another link than FSDP's (`fsdp_links`),
+    whose rate the run states none of."""
+    from dew.training._candidates import step_weights
+
+    seconds = update_seconds(candidate, split, target)
+    gathered = gathered_weights(executable, step_weights(executable)) if rate else []
+    if seconds is None or gathered is None:
+        return None
+    links, exposed, hideable = fsdp_links(mesh), 0.0, 0.0
+    for each in gathered:
+        if each.runs is None or rate is None or not within(each, links, mesh.size):
+            return None
+        widest = max(map(len, each.groups), default=mesh.size)
+        taken = each.bytes * each.runs * (widest - 1) / widest / rate
+        exposed, hideable = (exposed, hideable + taken) if each.hidden else (exposed + taken, hideable)
+    return Updated(seconds, exposed, hideable)
+
+
+def fsdp_links(mesh: Mesh) -> list[frozenset[int]]:
+    """The device groups `mesh`'s FSDP axis gathers over, by device index in the mesh's order (an SPMD
+    program's partition ids): every other axis's place fixed; none where the mesh has no FSDP axis."""
+    if FSDP_AXIS not in mesh.axis_names:
+        return []
+    axis = mesh.axis_names.index(FSDP_AXIS)
+    places = np.moveaxis(np.arange(mesh.size).reshape(mesh.devices.shape), axis, -1)
+    return [frozenset(row.tolist()) for row in places.reshape(-1, mesh.shape[FSDP_AXIS])]
+
+
+def within(gather: WeightGather, links: Sequence[frozenset[int]], devices: int) -> bool:
+    """Whether each of `gather`'s device groups (every device where it states none) lies within one of
+    `links`."""
+    groups = gather.groups or (tuple(range(devices)),)
+    return all(any(set(group) <= link for link in links) for group in groups)
+
+
+def unpipelined(search: FitSearch, lighter: Sequence[Rung], split: int, named: list[str], priced: Priced
+                ) -> int | None:
+    """`split` at the lightest of `lighter`, the places lighter than `search`'s fit at XLA's effort, each at
+    XLA's default effort, that fits and updates surely faster than the fit at its fewest seconds (`priced`,
+    `Updated.least`): asked while its roofline alone is faster (`FitSearch.cheaper`), taken where its update
+    with none of its gathers hidden is (`Updated.most`); bounds that overlap claim no speedup. The lightest
+    first, then the lightest its miss's live set reads as fitting (`FitSearch.by_shortfall`), in the ladder's
+    order where some process's miss prices them not; None, the search put back at the fit, otherwise
+    (`FitSearch.repriced`)."""
+    fit, rungs = search.rung_now(), list(lighter)
+    while rungs:
+        place = rungs.pop(0)
+        search.at(place)
+        if not search.cheaper(split, priced._replace(gathered=0.0)):
+            break
+        if place not in search.asked:
+            search.asked.append(place)
+            named.append(search.rung())
+        if search.fits_here(split):
+            read = search.update_priced(split, priced.target)
+            cost = None if read is None else read.most(split)
+            if all(search.gather(cost is not None and cost < priced.seconds)):
+                return split
+            _log.info("the step fits at %s at %d microbatches but updates in up to %s s, the fit at XLA's "
+                      "effort in no less than %.3g s", search.rung(), split,
+                      "unread" if cost is None else f"{cost:.3g}", priced.seconds)
+            break
+        _, read, measured = search.by_shortfall(rungs, search.short(search.rung()))
+        if read is not None:
+            rungs = rungs[rungs.index(read):]
+        elif measured:
+            break
+    search.at(fit)
+    return None

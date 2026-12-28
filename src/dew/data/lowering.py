@@ -158,7 +158,6 @@ from dew.data.pipeline import (
     Stage,
     TokenSplit,
     Windows,
-    WorkBalance,
     Workers,
     accounts,
     allocation,
@@ -1189,7 +1188,7 @@ class _Build:
 
     def rules(self, pipeline: Pipeline) -> dict[str, str]:
         """Rules deciding row order for `pipeline` (`Plan.rules`, docs/design/data.md)."""
-        from dew.data.balance import row_work_of
+        from dew.data.balance import balance_rules
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
         from dew.data.plan import IDENTITY
@@ -1203,19 +1202,13 @@ class _Build:
                      and (stage.numbered or _consumes(chain) or (chain is pipeline and self.stamped))
                      for chain in chains(pipeline) for stage in _written(chain.source, chain.stages))
         drawn = self.in_order and draws_after_expansion(pipeline)[1]
-        balances = [(chain, stage.balance) for chain in chains(pipeline) for stage in chain.stages
-                    if self.training and isinstance(stage, BatchStage) and stage.balance is not None]
-        # The work each balance reads, as it reads it (`row_work_of`): a laid window's documents name their
-        # rule (`WorkBalance.LAID`).
-        laid = any(row_work_of(balance, chain).laid for chain, balance in balances)
         return {"identity": IDENTITY, **({"shuffle": self.SHUFFLE} if shuffled else {}),
                 **({"mix": MIX} if mixed else {}), **({"dealing": DEALING} if self.in_order else {}),
                 **({"phases": self.DRAWN} if self.skipped else {}),
                 **({"batched": BatchedGroups.REFUSALS} if batched else {}),
                 **({"best_fit": Pack.RANKING} if ranked else {}),
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {}),
-                **({"balance": WorkBalance.DEALING} if balances else {}),
-                **({"balance_work": WorkBalance.LAID} if laid else {})}
+                **(balance_rules(pipeline) if self.training else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]
                  ) -> Accepted:

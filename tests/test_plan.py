@@ -200,14 +200,15 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     that miss's live set reads as fitting, none lighter than that one asked (a looped 9B hybrid over eight
     B300s fit 'minimal' at the default effort, 86 GiB under XLA's, where its O1 jump stood on
     'save_dot_except_mlpwi'). A miss that prices none of the rest (no live set stated) leaves them asked in
-    the ladder's order. Each update is priced by its own compile's gathers: those run as one op beside the
-    longer of its roofline and those started apart (`Updated.least`). Each place is asked while its
-    roofline alone is under the fit's, and the first that fits is taken where its own update is too. Where
-    the lightest's miss reads none of the rest as fitting, or the next is no faster, the search stands at
-    the fit."""
+    the ladder's order. The fit is priced at its fewest seconds, its exposed gathers beside the longer of
+    its roofline and its hideable gathers (`Updated.least`); each place is asked while its roofline alone is
+    under that, and the first that fits is taken only where its update with none of its gathers hidden is
+    (`Updated.most`): bounds that overlap claim no speedup. Where the lightest's miss reads none of the rest
+    as fitting, or the next is no faster, the search stands at the fit."""
     from types import SimpleNamespace
 
-    from dew.training.planning import FitSearch, Priced, Rung, Shortfall, Updated
+    from dew.training.planning import Rung, Shortfall
+    from dew.training.repricing import Priced, Updated, unpipelined
 
     model = lm(policy="auto").objective.model
     fit = Rung((model.clone(remat=REMAT_POLICIES["save_dot_except_mlpwi"]),), None, fused=False,
@@ -221,14 +222,14 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     fake.short = lambda rung: (1, rung)
     fake.gather = lambda value: [value]
 
-    # The fit at two microbatches: its roofline 0.8 s, a microbatch's gathers 0.1 s run as one op and 0.5 s
-    # started apart, 0.2 s beside the longer of 0.8 s and 1 s.
+    # The fit at two microbatches: its roofline 0.8 s, a microbatch's gathers 0.1 s exposed and 0.5 s
+    # hideable, at fewest 0.2 s beside the longer of 0.8 s and 1 s.
     fitted = Updated(0.8, 0.1, 0.5)
 
     def asked(reads, roofline=0.4, gathers=(0.2, 0.0)):
         named, compiled = [], []
         fake.asked, fake.current = [], fit
-        # Each place's roofline and a microbatch's gathers its compile reads, as one op and apart.
+        # Each place's roofline and a microbatch's gathers its compile reads, exposed and hideable.
         fake.cheaper = lambda split, priced: roofline + split * priced.gathered < priced.seconds
         fake.update_priced = lambda split, target: Updated(roofline, *gathers)
         # The lightest's miss reads the last as the lightest fitting, past the one between, or prices them
@@ -241,8 +242,8 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
             return fake.rung() == "minimal"
 
         fake.fits_here = fits
-        priced = Priced(None, 2, fitted.least(2), fitted.synchronous + fitted.asynchronous)
-        return FitSearch.unpipelined(fake, lighter, 2, named, priced), compiled, named, fake.current
+        priced = Priced(None, 2, fitted.least(2), fitted.exposed + fitted.hideable)
+        return unpipelined(fake, lighter, 2, named, priced), compiled, named, fake.current
 
     split, compiled, named, standing = asked("last")
     assert split == 2 and compiled == named == ["minimal_with_scan_and_conv", "minimal"], compiled
@@ -253,11 +254,34 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     assert asked("none") == (None, ["minimal_with_scan_and_conv"], ["minimal_with_scan_and_conv"], fit)
     # Its roofline alone no faster than the fit's update: none asked.
     assert asked("last", roofline=1.2) == (None, [], [], fit)
-    # Its gathers started apart overlapping its roofline, the longer the faster: taken.
-    assert asked("last", gathers=(0.0, 0.5))[0] == 2
-    # Fitting, but its own gathers run as one op leave it slower than the fit: it stands at the fit.
-    assert asked("last", gathers=(0.5, 0.0)) == (None, ["minimal_with_scan_and_conv", "minimal"],
-                                                 ["minimal_with_scan_and_conv", "minimal"], fit)
+    # At most 0.4 s and 2 x 0.3 s hideable, 1 s, under the fit's fewest 1.2 s: taken.
+    assert asked("last", gathers=(0.0, 0.3))[0] == 2
+    # At fewest 1 s, its 0.5 s hideable hidden, but at most 1.4 s: the bounds overlap, the search stands at
+    # the fit, as where its exposed gathers leave it slower.
+    for gathers in ((0.0, 0.5), (0.5, 0.0)):
+        assert asked("last", gathers=gathers) == (None, ["minimal_with_scan_and_conv", "minimal"],
+                                                  ["minimal_with_scan_and_conv", "minimal"], fit)
+
+
+@pytest.mark.mesh(devices=8)
+def test_an_update_prices_a_weight_gather_on_the_link_its_device_groups_cross():
+    """On a mesh of FSDP and tensor axes, a weight gather whose device groups lie within FSDP's groups (each
+    a tensor place's FSDP devices, by device index in the mesh's order) is priced on the FSDP link, whole or
+    within part of it; one across the tensor axis, or over every device (no groups stated), crosses a link the
+    run states no rate of (row 21048: the tensor axis alone refused every gather's pricing)."""
+    from dew.mesh import FSDP_AXIS
+    from dew.telemetry.instrumentation import WeightGather
+    from dew.training.repricing import fsdp_links, within
+
+    mesh = jax.make_mesh((4, 2), (FSDP_AXIS, "tensor"), devices=jax.devices()[:8])
+    links = fsdp_links(mesh)
+    assert sorted(map(sorted, links)) == [[0, 2, 4, 6], [1, 3, 5, 7]]
+
+    def priced(*groups: tuple[int, ...]) -> bool:
+        return within(WeightGather("forward", 64, 1.0, False, groups), links, mesh.size)
+
+    assert priced((0, 2, 4, 6), (1, 3, 5, 7)) and priced((0, 4), (2, 6), (1, 5), (3, 7))
+    assert not priced((0, 1), (2, 3), (4, 5), (6, 7)) and not priced()
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():

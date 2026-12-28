@@ -36,11 +36,13 @@ from dew.data.pipeline import (
     CONSUMED,
     LAID_DOCUMENTS,
     TOKEN_FIELDS,
+    BatchStage,
     Pack,
     PackedLayout,
     Pipeline,
     Shuffle,
     WorkBalance,
+    chains,
     lays_out_windows,
 )
 from dew.data.staging import Stage
@@ -84,6 +86,18 @@ def row_work_of(balance: WorkBalance, pipeline: Pipeline) -> RowWork:
     if isinstance(pipeline.source, PackedLayout):
         return RowWork(pipeline.source.packed_layout()[0].fields[0])
     return RowWork(TOKEN_FIELDS[0])
+
+
+def balance_rules(pipeline: Pipeline) -> dict[str, str]:
+    """The rules a balanced read's plan states (`dew.data.lowering._Build.rules`, docs/design/data.md): its
+    dealing (`WorkBalance.DEALING`) where a chain's batch balances its rows, and the work it reads of
+    windows a step lays out itself (`WorkBalance.LAID`, `row_work_of`) where a balance reads it; none where
+    no batch balances."""
+    balances = [(chain, stage.balance) for chain in chains(pipeline) for stage in chain.stages
+                if isinstance(stage, BatchStage) and stage.balance is not None]
+    laid = any(row_work_of(balance, chain).laid for chain, balance in balances)
+    return {**({"balance": WorkBalance.DEALING} if balances else {}),
+            **({"balance_work": WorkBalance.LAID} if laid else {})}
 
 
 def row_work(row: Batch, work: RowWork) -> int:

@@ -726,25 +726,31 @@ which its bias is drawn at."""
 """What 'minimal_with_delta_proj_scan_and_conv' keeps after the attention's names, which the rungs above it
 keep after the norms' outputs, each recipe's names in the order its name records (`remat_record`)."""
 
+def _offloaded(base: RematPolicy, *names: str) -> RematPolicy:
+    """`base` holding `names` in pinned host memory in place of the device: moved from its saves to its
+    offloads, in the order given, every other field its own (`REMAT_POLICIES`' host presets)."""
+    return dataclasses.replace(base, save=tuple(name for name in base.save if name not in names),
+                               offload=(*base.offload, *names))
+
+
+_CONTEXT_MEMORY = RematPolicy(save=(
+    *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES,
+    Residual.DELTA_INVERSE, Residual.DELTA_MEMORY))
+_CONTEXT_DELTA = RematPolicy(save=(*ATTENTION_CONTEXT_RESIDUALS, *_DELTA_PROJ_SAVES))
+_MINIMAL = RematPolicy(save=ATTENTION_RESIDUALS + MLP_RESIDUALS)
+_MINIMAL_WITH_CONTEXT = RematPolicy(save=(*ATTENTION_CONTEXT_RESIDUALS, *MLP_RESIDUALS))
+"""The device presets the host presets move names of (`_offloaded`)."""
+
 REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'full': RematPolicy(),
     'all_but_delta_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY,)),
     'all_but_recurrence_memory': RematPolicy(recompute=(Residual.DELTA_MEMORY, Residual.LOG_LINEAR_LEVELS)),
-    'minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory': RematPolicy(save=(
-        *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES,
-        Residual.DELTA_INVERSE, Residual.DELTA_MEMORY)),
+    'minimal_with_context_mixer_normed_delta_proj_scan_conv_and_memory': _CONTEXT_MEMORY,
     'minimal_with_context_mixer_normed_delta_proj_scan_and_conv': RematPolicy(save=(
         *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES)),
-    'minimal_with_context_delta_proj_scan_and_conv': RematPolicy(save=(
-        *ATTENTION_CONTEXT_RESIDUALS, *_DELTA_PROJ_SAVES)),
-    'minimal_with_context_delta_proj_scan_conv_offload_gate': RematPolicy(
-        save=(*ATTENTION_CONTEXT_RESIDUALS, Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV,
-              Residual.UP_PROJ, Residual.DOWN_PROJ),
-        offload=(Residual.GATE_PROJ,)),
-    'minimal_with_context_delta_proj_scan_conv_offload_mlpwi': RematPolicy(
-        save=(*ATTENTION_CONTEXT_RESIDUALS, Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV,
-              Residual.DOWN_PROJ),
-        offload=(Residual.GATE_PROJ, Residual.UP_PROJ)),
+    'minimal_with_context_delta_proj_scan_and_conv': _CONTEXT_DELTA,
+    'minimal_with_context_delta_proj_scan_conv_offload_mlpwi': _offloaded(
+        _CONTEXT_DELTA, Residual.GATE_PROJ, Residual.UP_PROJ),
     'minimal_with_mixer_normed_delta_proj_scan_and_conv': RematPolicy(save=(
         *ATTENTION_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED, *_DELTA_PROJ_SAVES)),
     'minimal_with_normed_delta_proj_scan_and_conv': RematPolicy(save=(
@@ -753,32 +759,22 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
     'minimal_with_scan_and_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.SCAN, Residual.CONV,
                                                      *MLP_RESIDUALS)),
     'minimal_with_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.CONV, *MLP_RESIDUALS)),
-    'minimal': RematPolicy(save=ATTENTION_RESIDUALS + MLP_RESIDUALS),
-    'minimal_offload_gate': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.UP_PROJ, Residual.DOWN_PROJ),
-                                        offload=(Residual.GATE_PROJ,)),
-    'minimal_with_context': RematPolicy(save=(*ATTENTION_CONTEXT_RESIDUALS, *MLP_RESIDUALS)),
-    'minimal_with_context_offload_q_proj': RematPolicy(
-        save=(*(r for r in ATTENTION_CONTEXT_RESIDUALS if r != Residual.Q_PROJ), *MLP_RESIDUALS),
-        offload=(Residual.Q_PROJ,)),
-    'minimal_with_context_offload_gate': RematPolicy(
-        save=(*ATTENTION_CONTEXT_RESIDUALS, Residual.UP_PROJ, Residual.DOWN_PROJ),
-        offload=(Residual.GATE_PROJ,)),
-    'minimal_with_context_offload_mlpwi': RematPolicy(
-        save=(*ATTENTION_CONTEXT_RESIDUALS, Residual.DOWN_PROJ),
-        offload=(Residual.GATE_PROJ, Residual.UP_PROJ)),
-    'minimal_with_context_offload_all': RematPolicy(
-        offload=(*ATTENTION_CONTEXT_RESIDUALS, *MLP_RESIDUALS)),
-    'minimal_with_context_mixer_normed_delta_proj_scan_conv_memory_offload': RematPolicy(
-        save=(Residual.DOWN_PROJ,),
-        offload=(*ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED,
-                 Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, Residual.DELTA_INVERSE,
-                 Residual.DELTA_MEMORY, Residual.GATE_PROJ, Residual.UP_PROJ)),
+    'minimal': _MINIMAL,
+    'minimal_with_context': _MINIMAL_WITH_CONTEXT,
+    'minimal_with_context_offload_q_proj': _offloaded(_MINIMAL_WITH_CONTEXT, Residual.Q_PROJ),
+    'minimal_with_context_offload_mlpwi': _offloaded(
+        _MINIMAL_WITH_CONTEXT, Residual.GATE_PROJ, Residual.UP_PROJ),
+    'minimal_with_context_offload_all': _offloaded(_MINIMAL_WITH_CONTEXT, *_MINIMAL_WITH_CONTEXT.save),
+    'minimal_with_context_mixer_normed_delta_proj_scan_conv_memory_offload': _offloaded(
+        _CONTEXT_MEMORY, *ATTENTION_CONTEXT_RESIDUALS, Residual.NORMED, Residual.MIXER_NORMED,
+        Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, Residual.DELTA_INVERSE, Residual.DELTA_MEMORY,
+        Residual.GATE_PROJ, Residual.UP_PROJ),
     'save_dot_except_mlp': RematPolicy(save=ATTENTION_RESIDUALS),
     'save_dot_with_context_except_mlp': RematPolicy(save=ATTENTION_CONTEXT_RESIDUALS),
     'save_dot_except_mlpwi': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.DOWN_PROJ)),
     'save_qkv_proj': RematPolicy(save=QKV_RESIDUALS),
     'save_out_proj': RematPolicy(save=(Residual.O_PROJ,)),
-    'minimal_offloaded': RematPolicy(offload=ATTENTION_RESIDUALS + MLP_RESIDUALS),
+    'minimal_offloaded': _offloaded(_MINIMAL, *_MINIMAL.save),
     'q_proj_offloaded': RematPolicy(offload=(Residual.Q_PROJ,)),
     'qkv_proj_offloaded': RematPolicy(offload=QKV_RESIDUALS),
 }
@@ -789,11 +785,11 @@ delta rule's memory (a config's name; the ladder's rung is the next, which
 it and log-linear attention's level reads a level at a time,
 `minimal_with_context_delta_proj_scan_and_conv`, which keeps every product's output and the attention's
 context and recomputes only the norms (`Residual.NORMED`, `Residual.MIXER_NORMED`), elementwise values of what
-it keeps, and its two siblings that keep the MLP's gate projection's output, or its gate's and up's, in
-pinned host memory in place of the device (`..._offload_gate`, `..._offload_mlpwi`: a host whose link to the
-device hides the copies, an NVLink-C2C one, takes them by name; none is a rung, as a PCIe link's copies stall
-a step an in-device rung runs without them), `minimal_offload_gate`, which keeps `minimal`'s saves but its
-gate projection's output, held on the host, no rung either,
+it keeps, and its sibling that keeps the MLP's gate and up projections' outputs in pinned host memory in place
+of the device (`..._offload_mlpwi`: a host whose link to the device hides the copies, an NVLink-C2C one, takes
+it by name; no rung, as a PCIe link's copies stall a step an in-device rung runs without them). Each host
+preset moves the names it holds on the host from its device preset's saves (`_offloaded`), the gate and up
+projections together: a packed feed-forward's one value carries both names, which one placement holds,
 `minimal_with_mixer_normed_delta_proj_scan_and_conv`, which keeps a mixer's own norm's output
 (`Residual.MIXER_NORMED`) beside the next one's saves,
 `minimal_with_normed_delta_proj_scan_and_conv`, which keeps each pre-norm's output (`Residual.NORMED`)
@@ -893,10 +889,8 @@ step that does not fit recomputes the rest of a layer before its scan, faster
 than 'minimal_with_conv' for a little more held (docs/performance.md);
 'minimal_with_conv' keeps the conv alone.
 Every rung holds on the device alone, as a PCIe link's copies stall a step a
-rung that fits in device memory runs without them; the policies that hold the
-MLP's gate projection's output in pinned host memory are named, no rung, as a
-gate and up projection held as one value under both names keep it whole on the
-device whichever name is offloaded (`mlp.MLP`'s packed pair, gpt-oss's).
+rung that fits in device memory runs without them; the presets that hold
+residuals in pinned host memory are named, no rung.
 'save_dot_except_mlpwi' keeps attention's residuals and the MLP's down
 projection's output, a [tokens, width] value, and recomputes its gate and up
 projections, two [tokens, width] x [width, hidden] dots, whose [tokens,
