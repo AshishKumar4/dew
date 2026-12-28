@@ -180,13 +180,14 @@ def allocated_cache(model, variables, rows: int):
 def decode_steps(model, compiled=jax.jit):
     """`model`'s decode cache made for a count of rows, and its decode step from a cache, each one
     program `compiled` compiles (`jax.jit`, or the gate's `without_ynn` for a check between two Dew
-    arms): `made(variables, rows)` the cache (`allocated_cache`), `step(variables, cache, ids)` the logits
-    and the cache after them."""
+    arms): `made(variables, rows)` the cache (`allocated_cache`), `step(variables, cache, ids, **given)` the
+    logits and the cache after them, `given` the call's other inputs (its `attention_mask`, its groups)."""
     def made(variables, rows):
         return allocated_cache(model, variables, rows)
 
-    def step(variables, cache, ids):
-        logits, mutated = model.apply({**variables, 'cache': cache}, ids, decode=True, mutable=['cache'])
+    def step(variables, cache, ids, **given):
+        logits, mutated = model.apply({**variables, 'cache': cache}, ids, decode=True, mutable=['cache'],
+                                      **given)
         return logits, mutated['cache']
     return compiled(made, static_argnums=1), compiled(step)
 

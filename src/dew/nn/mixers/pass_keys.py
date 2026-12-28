@@ -322,21 +322,21 @@ def windowed(seen: jax.Array, width: int, real: jax.Array | None) -> jax.Array:
     return jnp.concatenate([seen & prefix, seen & prefix & near], axis=-1)
 
 
-def sourced(masking: _Masking, shared: PassKV | OwnWindow | None, width: int | None,
-            mask_kernel: Callable[..., AttentionImpl], metadata: AttentionMetadata | None,
-            segment_ids, softcap: float | None = None) -> _Masking:
-    """`masking` of a looped block's later pass (its first pass's keys `shared`, or over a cache its own keys
-    of its window beside its first pass's store, `cached`; itself where None), its queries reading one
-    softmax over both sources (`sources`, its own keys' window `width`); a call whose visibility a pairwise
-    mask, groups or slots state reads that mask over both (`windowed`), on the kernel a materialized mask
-    takes (`mask_kernel`). Both count the windows by the tokens' own validity, read once of the call's
-    coordinates `metadata` and its documents `segment_ids` (`real_tokens`); a cache counts them by its
-    slots, a row's real tokens', a cached step's logits capped at `softcap` (`cached`)."""
+def sourced(module: CausalSelfAttention, masking: _Masking, shared: PassKV | OwnWindow | None,
+            metadata: AttentionMetadata | None, segment_ids) -> _Masking:
+    """`masking` of `module`'s looped block's later pass (its first pass's keys `shared`, or over a cache its
+    own keys of its window beside its first pass's store, `cached`; itself where None), its queries reading
+    one softmax over both sources (`sources`, its own keys' window `MixerContext.pass_kv_window`); a call
+    whose visibility a pairwise mask, groups or slots state reads that mask over both (`windowed`), on the
+    kernel a materialized mask takes (`_mask_kernel`). Both count the windows by the tokens' own validity,
+    read once of the call's coordinates `metadata` and its documents `segment_ids` (`real_tokens`); a cache
+    counts them by its slots, a row's real tokens'."""
     if shared is None:
         return masking
-    width, runs, documents, groups = width or 0, masking.runs, masking.documents, masking.groups
+    mask_kernel, width = module._mask_kernel, module.ctx.pass_kv_window or 0
+    runs, documents, groups = masking.runs, masking.documents, masking.groups
     if isinstance(shared, OwnWindow):
-        return cached(masking, shared, width, mask_kernel, softcap)
+        return cached(masking, shared, width, mask_kernel, module.ctx.attn_logit_softcap)
     real = real_tokens(metadata, segment_ids)
     if (masking.mask is not None or groups.block_groups is not None or groups.image_groups is not None
             or masking.query_places is not None or masking.query_slots is not None

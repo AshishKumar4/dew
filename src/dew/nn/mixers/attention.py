@@ -1104,10 +1104,9 @@ class CausalSelfAttention(nn.Module):
             return project(self._referenced(attention, reference), gate, B, S, own_value, progress)
         if refused := self._unhonoured(attention_metadata, "general"):
             raise ValueError(f"{self.name}: only a serving step's decode reads {', '.join(refused)}")
-        masking = pass_keys.sourced(self._masking(query, key, value, positions, counted, held,
+        masking = pass_keys.sourced(self, self._masking(query, key, value, positions, counted, held,
             rotary_positions, append, prefix, kv_store, segment_ids, attention_metadata, decode),
-            shared, self.ctx.pass_kv_window, self._mask_kernel, attention_metadata, segment_ids,
-            self.ctx.attn_logit_softcap)
+            shared, attention_metadata, segment_ids)
         if self.qsa is not None:
             # A decode step reads its kept keys alone where its attention reads nothing beside them: no bias
             # over the cache's keys, sown logits, reference or dropout (a query's own sinks it takes).
@@ -2016,12 +2015,12 @@ class CausalSelfAttention(nn.Module):
         else:
             paged = self._paged_route(store, query_step, starts is not None, sinks, at, carried is not None)
         kernel = None if paged is None else store.paged_of(generation.published(paged))
-        if kernel is not None or carried is not None:
-            out = (store.decode(query_step, paged_reads, kernel, self.ctx.attn_logit_softcap, starts, sinks,
-                                at, carried) if kernel is not None else
-                   carried_attention(query_step, *store.read(), paged_reads, starts, sinks, carried,
-                                     softcap=self.ctx.attn_logit_softcap))[:, None]
-            out = out if gate is None else gated(out, gate, self.ctx.output_gate_activation)
+        out = (store.decode(query_step, paged_reads, kernel, self.ctx.attn_logit_softcap, starts, sinks, at,
+                            carried) if kernel is not None else None if carried is None else
+               carried_attention(query_step, *store.read(), paged_reads, starts, sinks, carried,
+                                 softcap=self.ctx.attn_logit_softcap))
+        if out is not None:
+            out = out[:, None] if gate is None else gated(out[:, None], gate, self.ctx.output_gate_activation)
             return checkpoint_name(out, Residual.CONTEXT)
         key, value = dense_kv() if callable(dense_kv) else dense_kv
         return self._decode_attention(query_step[:, None], key, value, dense_reads, starts, sinks,

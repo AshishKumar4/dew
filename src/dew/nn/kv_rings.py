@@ -53,7 +53,7 @@ _LATER: contextvars.ContextVar[bool] = _cache.outside_launch(
 def later_pass() -> contextlib.AbstractContextManager[None]:
     """Within the block, the calls are a loop's later pass's (`looping._Passes.stepped`), whose attention
     reads its first pass's keys beside its own of its window over a cache (`in_later_pass`)."""
-    return scoped(_LATER, True)
+    return scoped(_LATER, value=True)
 
 
 def in_later_pass() -> bool:
@@ -62,13 +62,13 @@ def in_later_pass() -> bool:
     return _LATER.get()
 
 
-def first_name(name: str) -> str:
+def first_name(name: str | None) -> str:
     """The name a later pass's layer publishes its first pass's store under (`Reading.publishes`), which a
     layer sharing its keys in a later pass reads as its own first pass's."""
     return f"{name}:{FIRST_PASS}"
 
 
-def window_name(name: str) -> str:
+def window_name(name: str | None) -> str:
     """The name a later pass's layer publishes its own keys of its window under (`OwnWindow`), which a layer
     sharing its keys in a later pass reads beside its first pass's."""
     return f"{name}:window"
@@ -232,7 +232,9 @@ def carried_attention(query, keys, values, lengths, starts, sinks, carried: comp
     total = jnp.sum(weights, axis=-1)
     own = means.finished(
         jnp.einsum("rhk,rkhd->rhd", weights, jnp.repeat(values, groups, axis=2).astype(jnp.float32)), total)
-    earlier = means.finished(carried.acc[:, 0].astype(jnp.float32), carried.total[..., 0])
+    # A state of no values (`acc` None) carries weight alone, as Rime's decode reads it.
+    earlier = (jnp.zeros_like(own) if carried.acc is None
+               else means.finished(carried.acc[:, 0].astype(jnp.float32), carried.total[..., 0]))
     states = [(own, total, anchor), (earlier, carried.total[..., 0], carried.m[..., 0])]
     if sinks is not None:
         # A sink one more key of no value (`attention_sinks`).

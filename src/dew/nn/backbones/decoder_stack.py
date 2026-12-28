@@ -957,6 +957,33 @@ class PassView:
 
 
 @dataclasses.dataclass
+class ExitingPass:
+    """A later pass of a loop whose pass before it exits (`Loop.exits_at`), as one step of the scan over the
+    passes sees what the stack writes: the exit of the pass before it, the coda run under that exit's own
+    entries (`exit_offset`, `coda`), and its block under its own (`block`), each shown under its layers'
+    own names (`PassView`)."""
+
+    block: PassView
+    coda: PassView
+
+    def layers(self, tree: Mapping, *, cache: bool = False) -> dict:
+        return {**self.coda.layers(tree), **self.block.layers(tree, cache=cache)}
+
+    def _own(self, name: str) -> PassView:
+        """The view of the step's entry `name`: its block's or its coda's, by its layer."""
+        run = group_layers(name)
+        return self.coda if run is not None and run.start >= self.coda.first else self.block
+
+    def stored(self, name: str) -> str:
+        """The name the step's entry `name` is stored by (`PassView.stored`)."""
+        return self._own(name).stored(name)
+
+    def unshown(self, name: str, value):
+        """The step's entry `name` as it is stored (`PassView.unshown`)."""
+        return self._own(name).unshown(name, value)
+
+
+@dataclasses.dataclass
 class PassStack:
     """What later passes write, stacked on a leading pass axis as a scan over `views`' passes reads it,
     and each pass's back where the unrolled passes put it. A collection a stack writes (`WRITTEN`) holds
@@ -1017,32 +1044,6 @@ class PassStack:
             out[collection] = kept
         return out
 
-
-@dataclasses.dataclass
-class ExitingPass:
-    """A later pass of a loop whose pass before it exits (`Loop.exits_at`), as one step of the scan over the
-    passes sees what the stack writes: the exit of the pass before it, the coda run under that exit's own
-    entries (`exit_offset`, `coda`), and its block under its own (`block`), each shown under its layers'
-    own names (`PassView`)."""
-
-    block: PassView
-    coda: PassView
-
-    def layers(self, tree: Mapping, *, cache: bool = False) -> dict:
-        return {**self.coda.layers(tree), **self.block.layers(tree, cache=cache)}
-
-    def _own(self, name: str) -> PassView:
-        """The view of the step's entry `name`: its block's or its coda's, by its layer."""
-        run = group_layers(name)
-        return self.coda if run is not None and run.start >= self.coda.first else self.block
-
-    def stored(self, name: str) -> str:
-        """The name the step's entry `name` is stored by (`PassView.stored`)."""
-        return self._own(name).stored(name)
-
-    def unshown(self, name: str, value):
-        """The step's entry `name` as it is stored (`PassView.unshown`)."""
-        return self._own(name).unshown(name, value)
 
 
 def _run_module(block: Block, specs: Sequence[LayerSpec], first: int, count: int,

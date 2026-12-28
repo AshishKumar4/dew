@@ -47,7 +47,6 @@ from flax import linen as nn
 from flax.core.scope import DenyList, PRNGSequenceFilter, intersect_filters, is_filter_empty
 
 from dew import _cache
-from dew.batch import sows_appended
 from dew.nn.dense import captures_any_method, watched_or_owned
 from dew.nn.inspection import INSPECTED
 
@@ -106,7 +105,7 @@ from ..programs import bound, equation_mesh, interpreted, meshed_context, scan_b
 from ..protocols import EXIT_PASSES, EXITS, REFINEMENT, VisitDrafting
 from ..qsa import pass_selection
 from ..scoped import drawn_streams, split_rng, staged_scan, with_rngs
-from .decoder_stack import BY_CALL, PASS_KV, WRITTEN, ExitingPass, Loop, PassStack, PassView, SharedPassView
+from .decoder_stack import PASS_KV, WRITTEN, ExitingPass, Loop, PassStack, PassView, SharedPassView
 from .layer_names import group_layers
 from .layer_plan import LayerSpec, ResolvedKind
 from .loop_gathering import _block_reader, _placed_passes, first_exit_apart

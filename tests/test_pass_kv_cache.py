@@ -30,15 +30,17 @@ def _looped(window: int, **fields):
     return tiny(dtype="float32", loop=Loop(3, step_norm=False, pass_kv_window=window), **fields)
 
 
-def _calls(model, calls):
+def _calls(model, calls, **given):
     """`model`'s cached calls over a row's tokens, each `(lo, hi)` its tokens `lo` to `hi` after the call
-    before (`decode_steps`), their logits joined along the sequence."""
+    before (`decode_steps`), their logits joined along the sequence; `given` the call's other inputs over
+    the whole row (`attention_mask`, `block_groups`), each call its own of them."""
     made, step = decode_steps(model)
 
     def run(variables, ids):
         cache, outputs = made(variables, ids.shape[0]), []
         for lo, hi in calls:
-            logits, cache = step(variables, cache, ids[:, lo:hi])
+            logits, cache = step(variables, cache, ids[:, lo:hi],
+                                 **{name: field[:, lo:hi] for name, field in given.items()})
             outputs.append(logits)
         return jnp.concatenate(outputs, axis=1)
 
@@ -140,35 +142,13 @@ def test_a_later_passs_cache_holds_its_windows_places_alone():
     assert all(long[name] > short[name] for name in first), (short, long)
 
 
-def _cached_calls(model, calls, **given):
-    """`model`'s cached calls (`_calls`) of each `(lo, hi)` of its tokens, `given` its call's other fields
-    over the whole row (`attention_mask`, `block_groups`), each call's own of them."""
-    made = jax.jit(lambda variables, rows: allocated_cache(model, variables, rows), static_argnums=1)
-
-    @jax.jit
-    def step(variables, cache, ids, fields):
-        logits, held = model.apply({**variables, "cache": cache}, ids, decode=True, mutable=["cache"],
-                                   **fields)
-        return logits, held["cache"]
-
-    def run(variables, ids):
-        cache, outputs = made(variables, ids.shape[0]), []
-        for lo, hi in calls:
-            fields = {name: field[:, lo:hi] for name, field in given.items()}
-            logits, cache = step(variables, cache, ids[:, lo:hi], fields)
-            outputs.append(logits)
-        return jnp.concatenate(outputs, axis=1)
-
-    return run
-
-
 def test_a_later_passs_window_counts_a_rows_real_tokens_across_a_padding_hole():
     """A row `[1, 0, 1]` (its middle token padding): its last token's own keys of a window of one are its
     own and the row's first token's, the cache's places counting real tokens alone, as its uncached call's
     windows count them (`pass_keys.real_tokens`): the last token's logits on par (check 1)."""
     looped = _looped(1)
     mask = jnp.asarray([[1, 0, 1]] * ROWS)
-    cached = _cached_calls(looped, [(0, 3)], attention_mask=mask)
+    cached = _calls(looped, [(0, 3)], attention_mask=mask)
     forward = jax.jit(lambda variables, ids, model=looped: model.apply(variables, ids, attention_mask=mask))
     wide = jax.jit(lambda variables, ids: looped.clone(dtype=jnp.float64).apply(variables, ids,
                                                                                 attention_mask=mask))
@@ -219,7 +199,7 @@ def test_a_later_passs_prefill_under_bidirectional_blocks_reads_no_later_key_of_
         return called_outputs(lambda length: forward(variables, ids[:, :length], blocks[:, :length]), split)
 
     wide = looped.clone(dtype=jnp.float64)
-    assert_as_exact(_cached_calls(looped, split, block_groups=blocks), dew_path(uncached),
+    assert_as_exact(_calls(looped, split, block_groups=blocks), dew_path(uncached),
                     model_draw(looped, (ROWS, LENGTH), VOCAB),
                     "a later pass's prefill under bidirectional blocks", seeds=FEWEST_SEEDS,
                     truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids, block_groups=blocks)))
