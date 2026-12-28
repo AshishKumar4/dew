@@ -102,13 +102,7 @@ from dew.nn.host_memory import fetched
 from dew.nn.kernels.formats import PACKED_BANKS, Bf16Window, CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
-from dew.nn.precision import (
-    at_least_fp32,
-    exact_float32,
-    float32_einsum,
-    twice_scaled,
-    uncontracted,
-)
+from dew.nn.precision import at_least_fp32, exact_float32, float32_einsum, twice_scaled, uncontracted
 from dew.nn.programs import on_host
 from dew.nn.protocols import Adapted
 from dew.nn.sharding import abstract, leading_row

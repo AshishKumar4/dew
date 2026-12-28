@@ -1,6 +1,7 @@
 """Worker isolation, Triton lowering reuse and launch placement."""
 
 import contextlib
+import dataclasses
 import types
 
 import jax
@@ -11,7 +12,7 @@ import pytest
 from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU
 from process_support import fresh
 
-from dew.nn.kernels import generation, launch_names, lowering_workers
+from dew.nn.kernels import generation, launch_names, lowering_workers, mamba_ssd
 
 
 def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_them():
@@ -219,7 +220,7 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
     import contextvars
 
     from dew import _records
-    from dew.nn.kernels import compiling, mamba_ssd, options as kernel_options, refusals, report
+    from dew.nn.kernels import compiling, options as kernel_options, refusals, report
     from dew.nn.kernels.lowered import kernel_calls
 
     op = mamba_ssd.ChunkCumsum()
@@ -289,7 +290,7 @@ def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context()
     from test_kernel_compile_registers import _shared_refusal
 
     from dew import _records
-    from dew.nn.kernels import mamba_ssd, options, refusals, report
+    from dew.nn.kernels import options, refusals, report
 
     mesh = kc._device("sm90")
     whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
@@ -370,7 +371,28 @@ def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_
     assert carried(cpu) == []
 
 
-def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under_them(monkeypatch):
+_BANK = ("params", "layers_0", "moe", "wi")
+"""An expert bank's parameter path, as a run's tables bind its axes and its dispatch."""
+
+_ENTERED: list[tuple] = []
+"""What each `_TablesRead` lowering read of its tables: its kernels' context, the bank's axes and dispatch."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _TablesRead(mamba_ssd.ChunkCumsum):
+    """A chunked cumsum whose lowering, wherever it runs, notes the tables it lowers under (`_ENTERED`)."""
+
+    def lowering(self, arguments, config):
+        from dew.nn import sharding
+        from dew.nn.kernels import options
+
+        keys = tuple(jax.tree_util.DictKey(name) for name in _BANK)
+        _ENTERED.append((options.kernel_context().key, sharding.boxed_at(_BANK),
+                         sharding.declared_dispatch(keys)))
+        return super().lowering(arguments, config)
+
+
+def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under_them():
     """Two launches in a row from within a run's bound tables (`sharding.boxed`: a parameter's axes, an expert
     bank's dispatch), each sent to one worker (`lowering_workers._sent`) that lowers it as a worker's process
     does (`lowered_by_worker`): the first's recipe carries the tables whole, the second's their digests alone,
@@ -383,22 +405,17 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
 
     from dew import _cache
     from dew.nn import sharding
-    from dew.nn.kernels import mamba_ssd, options, report
+    from dew.nn.kernels import options
 
     (gpu,) = generation.compile_only_gpus("sm90", 1)
     mesh = jax.sharding.Mesh(np.array([gpu]), ("data",))
     whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    op = mamba_ssd.ChunkCumsum()
+    op = _TablesRead()
     operands = tuple(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole)
                      for shape in ((1, 192, 8), (8,)))
-    bank = ("params", "layers_0", "moe", "wi")
-    keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+    bank = _BANK
     many = {("params", f"layers_{layer}", "mlp", "kernel"): ("embed", "mlp") for layer in range(4096)}
-    ambient, entered, sizes = contextvars.copy_context(), [], {}
-
-    def lowered(*_):
-        bound = sharding.boxed_at(bank), sharding.declared_dispatch(keys)
-        entered.append((options.kernel_context().key, *bound))
+    ambient, sizes = contextvars.copy_context(), {}
 
     class Worker:
         """A worker's process: each recipe it takes run in a context of its own, its size kept (`sent`)."""
@@ -419,15 +436,13 @@ def test_consecutive_launches_under_a_runs_tables_ship_them_once_and_lower_under
                 lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
                 _cache.trace_states(), contextvars.copy_context(), nn.get_logical_axis_rules())
 
-    monkeypatch.setattr(report, "lowered_launch", lowered)
-    monkeypatch.setattr(lowering_workers, "_BOUND", {})
     for name, table in (("few", {}), ("many", many)):
         held: dict = {}
         for _ in range(2):
             parent, launch = taken(table)
             made = lowering_workers._sent(Worker(sizes.setdefault(name, [])), launch, held)
             assert made.error is None, made.error
-            assert entered.pop() == (parent, ("embed", "mlp"), "exchange")
+            assert _ENTERED.pop() == (parent, ("embed", "mlp"), "exchange")
     assert sizes["many"][1] == sizes["few"][1] < sizes["few"][0] < sizes["many"][0], sizes
 
 
