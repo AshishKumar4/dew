@@ -35,7 +35,6 @@ from dew.mesh import explicit_placement, kept_axes, mesh_axes
 from ..attention_kernels import FLASH, FLASH_INFERENCE, FLASH_PACKED_SEGMENTS
 from ..derivatives import zero_like
 from ..inputs import AttentionMetadata
-from ..mixer_base import PassKV
 from ..kernels import generation
 from ..nested import nested
 from ..pass_rules import MemoryBank, SpanOffsets
