@@ -445,6 +445,7 @@ def test_explicit_column_sharded_grouped_gemm_t_group_gain_values_pullbacks_and_
         assert not any(op.opcode == "all-gather" for op in native_insts)
 
     _assert_explicit_sharded_hook_stop_gradient(mesh, x, dy, sizes, gains)
+    _assert_explicit_side_driven_gemm_t_vjp(mesh)
 
 
 def _assert_explicit_sharded_hook_stop_gradient(mesh, x, dy, sizes, gains):
@@ -507,6 +508,114 @@ def _assert_explicit_sharded_hook_stop_gradient(mesh, x, dy, sizes, gains):
             f"dense epilogue stop_gradient erased: {dense_grads[2]}"
         )
         assert float(jnp.sum(jnp.abs(dense_grads[0]))) > 0.0 and float(jnp.sum(jnp.abs(dense_grads[1]))) > 0.0
+
+
+def _assert_explicit_side_driven_gemm_t_vjp(mesh):
+    """Replicated `lhs`/`rhs` with an Explicit column-sharded epilogue side (`P(None, None, 'tensor')`)
+    share one derived cell placement across mapped primal and portable derivatives (`jax.vjp` and
+    `jax.jvp`, dense and grouped, row 20945)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from reference_error import assert_rows_near
+
+    from dew.telemetry import hlo
+
+    rng = np.random.default_rng(20945)
+    repl = NamedSharding(mesh, PartitionSpec())
+    col = NamedSharding(mesh, PartitionSpec(None, None, "tensor"))
+    for label, rows_n, sizes in (("dense", 256, None), ("grouped", ROWS, jnp.asarray(SIZES, jnp.int32))):
+        groups = 1 if sizes is None else len(SIZES)
+        lhs = jnp.asarray(rng.integers(-2, 3, (rows_n, 256)), jnp.float32)
+        rhs = jnp.asarray(rng.integers(-2, 3, (rows_n, 384)), jnp.float32)
+        mom = jnp.asarray(rng.integers(-4, 5, (groups, 256, 384)), jnp.float32)
+
+        def ref_fn(a, b, m, s=sizes):
+            return (_kernel_gradient(a, b, None if s is None else SIZES) + m).astype(jnp.float32)
+
+        def run_fn(a, b, m, s=sizes):
+            return gemm.gemm_t(
+                a, b, s, out_dtype=jnp.float32,
+                epilogue=Hook(lambda dw, side: (dw + side).astype(jnp.float32),
+                              (Side(m, ("groups", "rows", "columns")),)),
+                interpret_on_cpu=True,
+            )
+
+        want_out, ref_pull = jax.vjp(ref_fn, lhs, rhs, mom)
+        want_grads = ref_pull(jnp.ones_like(want_out))
+        _, want_tan = jax.jvp(ref_fn, (lhs, rhs, mom), (jnp.ones_like(lhs), jnp.ones_like(rhs),
+                                                        jnp.ones_like(mom)))
+        with jax.set_mesh(mesh), generation.assumed("sm103"):
+            a_s = jax.device_put(lhs, repl)
+            b_s = jax.device_put(rhs, repl)
+            m_s = jax.device_put(mom, col)
+            compiled = jax.jit(run_fn).lower(a_s, b_s, m_s).compile()
+            (mod,) = hlo.compiled_modules(compiled)
+            assert not [i for i in hlo.instructions(mod) if i.opcode == "all-gather"]
+
+            def vjp_step(a, b, m):
+                out, pull = jax.vjp(run_fn, a, b, m)
+                return out, pull(jnp.ones_like(out))
+
+            got_out, got_grads = jax.jit(vjp_step)(a_s, b_s, m_s)
+            assert got_out.sharding.spec == PartitionSpec(None, None, "tensor"), got_out.sharding
+            assert got_grads[2].sharding.spec == PartitionSpec(None, None, "tensor"), got_grads[2].sharding
+            _, got_tan = jax.jit(lambda a, b, m: jax.jvp(
+                run_fn, (a, b, m), (jnp.ones_like(a), jnp.ones_like(b), jnp.ones_like(m)),
+            ))(a_s, b_s, m_s)
+            assert got_tan.sharding.spec == PartitionSpec(None, None, "tensor"), got_tan.sharding
+            sg_grads = jax.jit(jax.grad(
+                lambda a, b, m, s=sizes: jnp.sum(gemm.gemm_t(
+                    a, b, s, out_dtype=jnp.float32,
+                    epilogue=Hook(lambda dw, side: (dw + jax.lax.stop_gradient(side)).astype(jnp.float32),
+                                  (Side(m, ("groups", "rows", "columns")),)),
+                    interpret_on_cpu=True,
+                )),
+                argnums=(0, 1, 2),
+            ))(a_s, b_s, m_s)
+            assert np.all(np.asarray(sg_grads[2]) == 0.0), sg_grads[2]
+        assert_rows_near(got_out.reshape(-1, 384), want_out.reshape(-1, 384), f"side_vjp_{label}_out",
+                         scaled=1e-5)
+        assert_rows_near(got_tan.reshape(-1, 384), want_tan.reshape(-1, 384), f"side_vjp_{label}_tan",
+                         scaled=1e-5)
+        for idx, (g, w) in enumerate(zip(got_grads, want_grads, strict=True)):
+            assert_rows_near(g.reshape(-1, g.shape[-1]), w.reshape(-1, w.shape[-1]),
+                             f"side_vjp_{label}_g{idx}", scaled=1e-4)
+
+    # Sibling witness: row-sharded `lhs` `P(None, 'tensor')` with a local prologue whose portable
+    # body returns replicated rows (`broadcast_to` of a replicated depth side); mapped primal and
+    # portable VJP must still agree on `P(None, 'tensor', None)` from the original operands.
+    lhs_p = jnp.asarray(rng.integers(-2, 3, (256, 256)), jnp.float32)
+    rhs_p = jnp.asarray(rng.integers(-2, 3, (256, 128)), jnp.float32)
+    depth_p = jnp.asarray(rng.integers(-3, 4, (256,)), jnp.float32)
+
+    def pro_fn(a, b, d):
+        return gemm.gemm_t(
+            a, b, None, out_dtype=jnp.float32,
+            prologue=Hook(lambda x_, s: jnp.broadcast_to(s[None, :], x_.shape).astype(x_.dtype),
+                          (Side(d, ("depth",)),)),
+            interpret_on_cpu=True,
+        )
+
+    def pro_ref(a, b, d):
+        formed = jnp.broadcast_to(d[None, :], a.shape).astype(a.dtype)
+        return _kernel_gradient(formed, b, None).astype(jnp.float32)
+
+    want_po, ref_ppull = jax.vjp(pro_ref, lhs_p, rhs_p, depth_p)
+    want_pg = ref_ppull(jnp.ones_like(want_po))
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        ap_s = jax.device_put(lhs_p, NamedSharding(mesh, PartitionSpec(None, "tensor")))
+        bp_s = jax.device_put(rhs_p, repl)
+        dp_s = jax.device_put(depth_p, repl)
+        got_po, got_pg = jax.jit(lambda a, b, d: (lambda o, p: (o, p(jnp.ones_like(o))))(
+            *jax.vjp(pro_fn, a, b, d)
+        ))(ap_s, bp_s, dp_s)
+        assert got_po.sharding.spec == PartitionSpec(None, "tensor", None), got_po.sharding
+        assert got_pg[0].sharding.spec == PartitionSpec(None, "tensor"), got_pg[0].sharding
+        assert got_pg[2].sharding.spec == PartitionSpec(None), got_pg[2].sharding
+    assert_rows_near(got_po.reshape(-1, 128), want_po.reshape(-1, 128), "pro_repl_out", scaled=1e-5)
+    for idx, (g, w) in enumerate(zip(got_pg, want_pg, strict=True)):
+        g2 = g[:, None] if g.ndim == 1 else g
+        w2 = w[:, None] if w.ndim == 1 else w
+        assert_rows_near(g2, w2, f"pro_repl_g{idx}", scaled=1e-4)
 
 
 @pytest.mark.mesh(devices=8)
