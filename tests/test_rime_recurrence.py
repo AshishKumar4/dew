@@ -762,7 +762,7 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
 
     from dew.nn.kernels import generation
     from dew.nn.kernels.diagonal import diagonal_scan
-    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.nn.kernels.rwkv4 import recurrent_wkv4, wkv4
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
 
@@ -789,6 +789,10 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
           nn.logical_axis_rules((('activation_heads', 'tensor'),))):
         lowered = jax.jit(trained).trace(*operands).lower()
         compiled = lowered.compile()
+        if kind == 'wkv4':
+            # The walk's meaning a token at a time, each part of its carry split as its state is.
+            _, final = jax.jit(recurrent_wkv4).trace(*operands).out_info
+            assert final.sharding.spec == operands[-1].sharding.spec
     calls = [call for call in kernel_calls(lowered) if call.kind == 'rime']
     for name in (kind, f'{kind}_bwd'):
         call, = [each for each in calls if each.name == name]

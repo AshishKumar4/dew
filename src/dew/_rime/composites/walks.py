@@ -311,7 +311,7 @@ def wkv4_meaning(key: jax.Array, value: jax.Array, decay: jax.Array, bonus: jax.
         return after, (out, carry)
 
     entering = (state[:, 0], state[:, 1], state[:, 2], state[:, 2],
-                varying_like(jnp.zeros(state[:, 2].shape, count), state))
+                varying_like(jnp.zeros_like(state[:, 2], dtype=count), state))
     final, (out, before) = jax.lax.scan(step, entering, tokens)
     alpha, beta, _, origin, age = before
     held = (alpha, beta, origin, jax.lax.bitcast_convert_type(age, state.dtype))
