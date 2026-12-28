@@ -17,7 +17,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047, 20832]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 19380, 19640, 19641, 19914, 19967, 20007, 20389, 20390, 20400, 20607, 20729, 20731, 20736, 20748, 20749, 20769]
 - P0 findings. [16706, 20045, 20046, 20063]
-- The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20394, 20689, 20728, 20732, 20753, 20758, 20842]
+- The full November-December audit's findings, each fixed at its cause. [19718, 19721, 19723, 19724, 19726, 19729, 20348, 20393, 20394, 20689, 20728, 20732, 20753, 20758, 20842, 20845, 20847]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [20829, 20831]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518, 20652]
@@ -50,7 +50,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617, 20834]
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20727, 20759, 20835]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20727, 20759, 20835, 20846, 20848]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - CI time: every test within 120 seconds. [20844]
