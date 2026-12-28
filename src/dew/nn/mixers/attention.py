@@ -624,13 +624,14 @@ class CausalSelfAttention(nn.Module):
         1` tokens, less the call's own keys as the count reads them; none where it reads none."""
         if self.ctx.pass_kv_window is None:
             return 0.0
-        window = self.ctx.sliding_window
+        # The window the call's masking reads (`_masking`): a bidirectional layer's none but where it keeps
+        # one both sides (`bidirectional_window`).
+        window = self.ctx.sliding_window if self.ctx.causal or self.ctx.bidirectional_window else None
         own = self.ctx.pass_kv_window + 1 if window is None else min(self.ctx.pass_kv_window + 1, window)
         products = functools.partial(attention_flops, lengths, self.ctx.num_heads, self.ctx.head_dim,
                                      self.value_dim, chunk=self.ctx.attention_chunk)
-        counted = window if self.ctx.causal or self.ctx.bidirectional_window else None
         return (products(causal=True, window=window) + products(causal=True, window=own)
-                - products(causal=self.ctx.causal, window=counted))
+                - products(causal=self.ctx.causal, window=window))
 
     def reference_flops(self, lengths, *, trained: bool = False) -> float:
         """A reference's work beside the call's own (`ReadsReference`): its queries' projection and, but where
@@ -1135,8 +1136,11 @@ class CausalSelfAttention(nn.Module):
         masking = masking._replace(listed=append is not None and prologues is None and reference is None
                                    and not (self.ctx.attention_dropout_rate and train)
                                    and self._lists(masking, append.store, attention_metadata))
-        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, in_turn,
-                                paired=reference is not None)
+        # A later pass's queries read its first pass's keys beside their own (`pass_keys.joined`), whose
+        # indices none of them lies at in turn.
+        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode,
+                                in_turn and shared is None, paired=reference is not None,
+                                sources=1 if shared is None else 2)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
         # double: it is applied past their difference (`_referenced`).
         apart = self.exclusive_self_attention and own_value is not None
@@ -1192,12 +1196,13 @@ class CausalSelfAttention(nn.Module):
 
     def _logit_bias(self, x, masking: _Masking, positions, places, counted,
                     attention_metadata: AttentionMetadata | None, decode: bool, in_turn: bool, *,
-                    paired: bool = False):
+                    paired: bool = False, sources: int = 1):
         """Combine ALiBi, caller position_bias, and optional relative bias; over a reference's paired heads
         (`paired`) each head's bias its pair's (`paired_bias`). A relative bias alone is `RelativeTerms`,
         whose form its route takes, where the call is one work list (`_lists`), or its queries, a decode
         step's or ones `in_turn`, lie among more keys than a band holds and no QK-Clip maxima are sown, whose
-        probe writes every logit out."""
+        probe writes every logit out. A later pass reading its first pass's keys beside its own (`sources`
+        two, `pass_keys.joined`) scores each source's keys at their tokens' slots, the call's own."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1213,8 +1218,8 @@ class CausalSelfAttention(nn.Module):
         batch, length, keys = x.shape[0], x.shape[1], masking.key.shape[-3]
         if decode:
             query_slots, key_slots = positions, jnp.arange(keys)
-        elif keys == length:
-            query_slots = key_slots = counted
+        elif keys == sources * length:
+            query_slots, key_slots = counted, jnp.concatenate([counted] * sources, axis=-1)
         else:
             raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
                              f"{keys} keys are not its {length} tokens")

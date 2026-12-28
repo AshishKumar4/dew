@@ -1195,6 +1195,10 @@ class RunPasses:
         return {name: {position: store[name].taken(self.layers(position))
                        for position in self.positions[name]} for name in self.read}
 
+    def at(self, rows: Mapping, index) -> dict:
+        """Iteration `index`'s rows of a run of like layers (`rows`' slices) as its store holds them."""
+        return self.given(jax.tree.map(lambda leaf: leaf[index], rows), periodic=False)
+
     def given(self, rows: Mapping, *, periodic: bool) -> dict:
         """An iteration's rows (`rows`' slices) as its store holds them: a period's stage's as rows of its own
         layers, a layer's its row."""
@@ -1524,10 +1528,8 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     if streaming and train:
         raise ValueError("disk streaming is inference-only")
     fetching = not periodic and (streaming or banked or any(weights_on_host(run.variables) for run in runs))
-    # A pass's rows of what the passes publish run as `_scanned_runs` hands them, layer by layer.
     if (not fetching or train or isinstance(prior_bank, ReadBank | PeriodReads | SpanReads | WriteSpec)
-            or (isinstance(prior_bank, PassRead) and prior_bank.write_slot is not None)
-            or any(spec.pass_names for spec in specs)):
+            or (isinstance(prior_bank, PassRead) and prior_bank.write_slot is not None)):
         return _scanned_runs(runs, groups, specs, x, fetching=fetching, train=train, decode=decode,
                              kv_store=kv_store, per_layer_input=per_layer_input,
                              attention_metadata=attention_metadata,
@@ -1561,13 +1563,14 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
         run, reading, in_place, state, cached = stored[index]
         inputs = None if per_layer_input is None else per_layer_input.span(first, count)
         store = _run_store(kv_store, (specs[first],), count, publishes=publishes)
+        passes = _run_passes(store, (specs[first],), first, count)
 
         def through(apply, *, index=index, first=first, count=count, run=run, reading=reading,
                     in_place=in_place, state=state, cached=cached, inputs=inputs, store=store, staged=staged,
-                    x=x):
+                    x=x, passes=passes):
             # Every layer call of the run, its probe's among them, at the run's own scope
             # (`applied_in_scope`), where each interceptor and stored path meets its layers as the run's.
-            call = functools.partial(_applied, apply, train=train, decode=decode,
+            call = functools.partial(_applied, apply, train=train, decode=decode, passes=passes,
                                      attention_metadata=attention_metadata, prior_bank=prior_bank)
             first_slice = None if inputs is None else inputs.layer(0)
             layer = functools.partial(call, store, opened=_opened(
@@ -1577,15 +1580,17 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
                 store=store))
             if count == 1:
                 following = first_of(index + 1, x)
-                return (*layer(staged, state, cached, x, first_slice), following)
+                return (*layer(staged, state, cached, x, first_slice, passes.row(store)), following)
             return _prefetched_run(reading, staged, state, cached, x, inputs, layer, count, once=decode,
                                    following=functools.partial(first_of, index + 1), in_place=in_place,
-                                   parents=None if cached is None else regrouped_rows(run.path))
+                                   parents=None if cached is None else regrouped_rows(run.path),
+                                   given=functools.partial(passes.at, passes.rows(store)))
 
         # A run of several layers reads each layer's parameters where that layer is stored (`scanned_run`), as
         # `_scanned_runs`' scan's layers do: an adapter's targets at its layers among them.
         with scanned_run(run.path, first) if count > 1 else contextlib.nullcontext():
-            x, changed, staged = applied_in_scope(run, through, method=_publishing)
+            x, changed, published, staged = applied_in_scope(run, through, method=_publishing)
+        passes.update(store, {}, published, scanned=count > 1)
         for collection, tree in changed.items():
             for name, value in tree.items():
                 run.put_variable(collection, name, value)
@@ -1593,21 +1598,25 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
 
 
 def _applied[Hidden: (jax.Array, Carried)](apply: Callable, store, read, state, cache, hidden: Hidden,
-                     per_layer_slice, *, opened: bool | list[str], train: bool, decode: bool,
-                     attention_metadata, prior_bank=None) -> tuple[Hidden, dict]:
+                     per_layer_slice, given=None, *, passes: RunPasses, opened: bool | list[str], train: bool,
+                     decode: bool, attention_metadata, prior_bank=None) -> tuple[Hidden, dict, dict]:
     """One layer of a run applied at the run's own scope by `apply` (`scoped.applied_in_scope`'s): `read`
     its read-only variables, `state` the caller's held collections and `cache` its cache slice, returning
-    the `opened` collections it wrote (`run_stack`), reading a looped pass's `prior_bank` where it is handed
-    one, as `_scanned_runs`'s layers do. The hidden state comes out as it went in, a residual stream or
-    `Carried` streams."""
+    the `opened` collections it wrote (`run_stack`) and its row of what it published for a loop's later
+    passes (`passes.iterated`), reading a looped pass's `prior_bank` where it is handed one and its own rows
+    of what the passes publish (`given`), as `_scanned_runs`'s layers do. The hidden state comes out as it
+    went in, a residual stream or `Carried` streams."""
     variables = {**read, **state} if cache is None else {**read, **state, 'cache': cache}
-    (hidden, left), written = apply(variables, {}, hidden, train=train, decode=decode, kv_store=store,
+    handed = None if store is None else {**passes.stripped(store), **(given or {})}
+    (hidden, left), written = apply(variables, {}, hidden, train=train, decode=decode, kv_store=handed,
                                     per_layer_input=per_layer_slice, attention_metadata=attention_metadata,
                                     **({} if prior_bank is None else {'prior_bank': prior_bank}))
     if store is not None:
         # A provider's keys and values, which its call left in the store it was handed (`_publishing`).
-        store.update(left)
-    return hidden, {name: tree for name, tree in written.items() if opened is True or name in opened}
+        store.update(passes.changes(left, store))
+    published = passes.iterated(passes.of(left, given or {}), periodic=False)
+    opened_written = {name: tree for name, tree in written.items() if opened is True or name in opened}
+    return hidden, opened_written, published
 
 
 def _publishing(module: nn.Module, *args, kv_store=None, **kwargs):
@@ -1635,7 +1644,7 @@ def _opened(run: nn.Module, call: Callable, spec: LayerSpec, probed: list[tuple[
         # A provider writes its keys and values into the store it is given: the
         # abstract run writes into a copy, so nothing it traces leaves it.
         with generation.probing():
-            _, changed = jax.eval_shape(lambda variables: call(
+            _, changed, _ = jax.eval_shape(lambda variables: call(
                 None if store is None else dict(store), variables, {}, None, hidden, per_layer_slice,
                 opened=True), variables)
         written = list(changed)
@@ -1668,7 +1677,7 @@ def _layer_reader(read: dict, count: int, stream) -> tuple[Callable[[Index, jax.
 
 
 def _prefetched_run(reading, primed, state, cache, x, inputs, layer, count: int, *, following, once: bool,
-                    in_place=None, parents=None):
+                    given: Callable[[jax.Array | int], dict], in_place=None, parents=None):
     """Run `count` layers under `jax.lax.scan`, read one layer at a time (`reading`, `_layer_reader`'s).
 
     `primed` is layer 0's read-only variables, already on the device. Iteration `i` issues layer `i + 1`'s
@@ -1682,7 +1691,9 @@ def _prefetched_run(reading, primed, state, cache, x, inputs, layer, count: int,
     `state`. The carry counts the layers (`at`), and `once`, a decode's loop works out once what they compute
     alike, as `_scanned_run`'s do. `in_place` holds the variables each layer reads where they lie in device
     memory (`_apart`), handed to every iteration whole with its count rather than staged. `parents`, a
-    regrouped call's rows, each layer's cache gathers its own (`cache_at_layer`)."""
+    regrouped call's rows, each layer's cache gathers its own (`cache_at_layer`). `given(i)`, layer `i`'s
+    rows of what a loop's passes publish (`RunPasses.at`), and what each publishes comes out stacked, as
+    `state` does (`RunPasses.update`)."""
     in_place = in_place or {}
     # The last layer too, which runs past the loop, where every layer's cursor is advanced already.
     held_at = functools.partial(cache_at_layer, rows=parents, entering=cache)
@@ -1691,25 +1702,26 @@ def _prefetched_run(reading, primed, state, cache, x, inputs, layer, count: int,
         hidden, current, held, at = carry
         staged = reading(index + 1, hidden)
         per_layer_slice = None if inputs is None else inputs.layer(index)
-        hidden, changed = layer(_with(current, in_place, at), _layer_slice(state, index),
-                                None if held is None else held_at(held, at, hosted=index), hidden,
-                                per_layer_slice)
+        hidden, changed, published = layer(
+            _with(current, in_place, at), _layer_slice(state, index),
+            None if held is None else held_at(held, at, hosted=index), hidden, per_layer_slice, given(index))
         if held is not None:
             held = cache_from_layer(held, changed.pop('cache'), at, alike=True)
-        return (hidden, staged, held, at + 1), changed
+        return (hidden, staged, held, at + 1), (changed, published)
 
     scan = functools.partial(jax.lax.scan, body)
     (x, current, carried, _), sown = (rebound(scan, hoisted) if once else scan)(
         (x, primed, cache, jnp.int32(0)), jnp.arange(count - 1))
     last = count - 1
     staged = following(x)
-    x, changed = layer(_with(current, in_place, last), _layer_slice(state, last),
-                       None if cache is None else held_at(carried, last), x,
-                       None if inputs is None else inputs.layer(last))
+    x, changed, published = layer(_with(current, in_place, last), _layer_slice(state, last),
+                                  None if cache is None else held_at(carried, last), x,
+                                  None if inputs is None else inputs.layer(last), given(last))
     own = {} if cache is None else {
         'cache': cache_from_layer(carried, changed.pop('cache'), last, alike=True)}
-    changed = jax.tree.map(lambda rows, final: jnp.concatenate([rows, final[None]]), sown, changed)
-    return x, {**changed, **own}, staged
+    changed, published = jax.tree.map(lambda rows, final: jnp.concatenate([rows, final[None]]), sown,
+                                      (changed, published))
+    return x, {**changed, **own}, published, staged
 
 
 class StageSplit(NamedTuple):

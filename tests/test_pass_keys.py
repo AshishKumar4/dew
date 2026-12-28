@@ -563,6 +563,33 @@ def test_a_loops_later_passes_attend_their_first_passs_keys_beside_their_own(win
 
 
 @attending("reference")
+def test_a_later_passs_relative_bias_scores_its_first_passs_keys_at_their_places():
+    """A later pass's relative bias (`RelativeBias`) scores its first pass's keys at their tokens' places
+    beside its own pass's: the decoder computes and differentiates what the dense oracle does over the first
+    pass's input and its own laid at their places, its bank drawn nonzero (at its zeros no bias is any)."""
+    from dew.nn.attention_terms import RelativeBias
+    from dew.nn.mixers import AttentionMixer
+
+    mixer = AttentionMixer(relative_bias=RelativeBias(rank=2, extent=6))
+    looped = tiny(num_layers=2, dtype="float32", mixer=mixer, loop=Loop(3, step_norm=False, pass_kv_window=3))
+    drawn = with_logit_cotangent(model_draw(looped, (ROWS, LENGTH), VOCAB), VOCAB, 0x20865)
+
+    def draw(seed):
+        variables, ids, cotangent = drawn(seed)
+        leaves, tree = jax.tree_util.tree_flatten_with_path(variables["params"])
+        key = jax.random.key(seed)
+        params = jax.tree_util.tree_unflatten(tree, [
+            jax.random.normal(jax.random.fold_in(key, at), leaf.shape, leaf.dtype)
+            if jax.tree_util.keystr(path).endswith("['relative_bank']") else leaf
+            for at, (path, leaf) in enumerate(leaves)])
+        return {**variables, "params": params}, ids, cotangent
+
+    assert_as_exact(_scored(looped), dew_path(_scored(looped, oracle=3)), draw,
+                    "a later pass's relative bias over its first pass's keys", seeds=FEWEST_SEEDS,
+                    truth_fn=_scored(looped.clone(dtype=jnp.float64), oracle=3))
+
+
+@attending("reference")
 def test_a_loops_like_layers_reading_their_first_passs_keys_stay_one_scan():
     """Like layers reading their first pass's keys keep one scanned run (each layer's row of one
     publication, `PassPublished`), and each defers its rotation to its kernel's prologue, its keys no store's
@@ -631,18 +658,27 @@ def test_a_loop_reading_its_first_passs_keys_trains_alike_on_every_path(path):
                     truth_fn=_scored(plain.clone(dtype=jnp.float64), train=True))
 
 
-@pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidirectional"])
-def test_a_loops_count_holds_each_later_passs_two_sources(causal):
+@pytest.mark.parametrize(("causal", "window"), [(True, None), (False, None), (True, 2), (False, 2)],
+                         ids=["causal", "bidirectional", "causal window", "bidirectional window"])
+def test_a_loops_count_holds_each_later_passs_two_sources(causal, window):
     """A loop's count (`model_flops`) holds each later pass's products with its two sources: its first
     pass's keys of each query's causal prefix and its own pass's of its window, in place of its own keys
-    as each call reads them: three passes of two layers over a window of four count four times the
-    difference from the loop reading its own keys alone."""
+    as each call reads them, each within the window its layer's masking reads (a causal layer's, a
+    bidirectional one's none: `LayerKind.bidirectional_window`): three passes of two layers over a window
+    of four count four times the difference from the loop reading its own keys alone."""
+    from dew.nn.backbones.layer_plan import LayerKind
+
+    kinds = {} if window is None else {"layer_types": ("windowed",) * 2,
+                                       "kinds": {"windowed": LayerKind(window=window)}}
     lengths = np.array([LENGTH, LENGTH])
-    plain = tiny(num_layers=2, dtype="float32", causal=causal, loop=Loop(3, step_norm=False))
+    plain, looped = (tiny(num_layers=2, dtype="float32", causal=causal, loop=Loop(3, step_norm=False, **loop),
+                          **kinds) for loop in ({}, {"pass_kv_window": 3}))
+    read = window if causal else None
+    own = 4 if read is None else min(4, read)
     products = functools.partial(attention_flops, lengths, 4, 8, 8)
-    later = products(causal=True) + products(causal=True, window=4) - products(causal=causal)
-    counted = _looped(3, causal=causal).model_flops(lengths) - plain.model_flops(lengths)
-    assert counted == 2 * 2 * later
+    later = (products(causal=True, window=read) + products(causal=True, window=own)
+             - products(causal=causal, window=read))
+    assert looped.model_flops(lengths) - plain.model_flops(lengths) == 2 * 2 * later
 
 
 def test_a_loop_reading_its_first_passs_keys_is_refused_where_it_cannot():
