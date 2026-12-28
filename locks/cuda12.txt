@@ -6004,9 +6004,9 @@ rich-rst==2.2.0 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64'
     --hash=sha256:1ea1c43813dc4a8d86475fce27ffb74e0ada3d4656c9f8130ba2a59868055fe9 \
     --hash=sha256:b1e6a67f8f694a6f36035624bf73e2b1a0a4be13edaf3ba5e654d9758b61073a
     # via cyclopts
-rime==0.2.23rc8 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
-    --hash=sha256:52fcb618d8ddcad68a186cb2f997d2fbb790fa67c67ae0b9fa02bb4dd417663b \
-    --hash=sha256:e6b5f7114b1a72b5c1b3d108c5f067cad2eef372d7a8531375b9d6d2fa5b3546
+rime==0.2.23rc9 ; (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' \
+    --hash=sha256:869d51938d871665b8f346a2581cac59c3b35a590988d9203904c30c3b5051d7 \
+    --hash=sha256:874b9a19a60bf0c19c9e3bccf8913bcb598c4e0acee740dd0c4dd26d8270cf44
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
