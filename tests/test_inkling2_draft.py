@@ -151,54 +151,64 @@ def test_a_head_that_rounds_its_input_scores_each_correction_alone():
 def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it(source):
     """The tables a model derives of its weights for a server (`served_tables`: a linear head's scores of the
     Markov readout, `[vocab, r]` in the dtype its drafted states take, read abstractly) are what a draft
-    reads where held (`MARKOV_FOLDED`): its logits are those of the draft that scores them itself, and tables
-    of other weights draft otherwise, so a reload derives them again (a server's start and reload,
-    tests/test_serving.py)."""
+    reads where held (`MARKOV_FOLDED`), reading no readout matrix of its own: its logits are those of the
+    draft that scores them itself, and tables of other weights draft otherwise, so a reload derives them
+    again (a server's start and reload, below)."""
+    from flax import linen as nn
+
     derive = jax.jit(source.model.served_tables())
     inputs, other = draw(0), moved(source.variables, jax.random.key(2), 0.1)
+    read = []
+
+    def watched(call, args, kwargs, context):
+        if context.method_name == 'markov_matrix':
+            read.append(context.module)
+        return call(*args, **kwargs)
 
     def logits(variables, derived_of):
-        return np.asarray(drafted(source.model, {**variables, **derive(derived_of)}, inputs)['logits'])
+        tables = derive(derived_of)
+        with nn.intercept_methods(watched):
+            return np.asarray(drafted(source.model, {**variables, **tables}, inputs)['logits'])
 
     for variables in (source.variables, other):
         np.testing.assert_array_equal(logits(variables, variables),
                                       np.asarray(drafted(source.model, variables, inputs)['logits']))
+    assert not read
     assert not np.array_equal(logits(other, source.variables), logits(other, other))
 
 
 def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_its_reload(source):
     """A server of the draft holds the readout its weights fold (`MARKOV_FOLDED`, `served_tables`), derived at
-    its start and again within each reload, and its steps draft from the tables it holds. Its draws are the
-    row-wise sampler's whatever it drafts (`Speculative`); its drafts decide how many steps they take:
-    reloaded to other weights it draws what a server started on them draws in as many steps, and holding
-    tables that score every draft far apart from its weights' it takes another count (row 20922)."""
+    its start and again within each reload, the tables its steps hand each draft (which reads no readout
+    matrix of its own where they are held, above): the first weights' at its start, the new weights' once
+    reloaded, where it draws what a server started on them draws (row 20922)."""
     from serving_support import served
 
     from dew.inference import TextGeneration
     from dew.inference.serving import Server
-    from dew.nn.block_draft import MARKOV_FOLDED
 
     sampling = Sampling(temperature=1.0, pad_token_id=0, strategy=Speculative(block=4))
     old = TextGeneration(source.model, source.variables, sampling=sampling)
     new = old.bind(moved(source.variables, jax.random.key(2), 0.1))
     requests = [(tuple(int(token) for token in draw(0)['input_ids'][row, :SPLIT]), 8) for row in range(2)]
+    derive = jax.jit(source.model.served_tables())
 
-    def run(server):
-        """The tokens `requests` draw on `server` and the steps it takes to draw them."""
-        before = server.steps
-        tickets = served(server, requests, first=len(requests))
-        return [np.asarray(ticket.result().host().tokens) for ticket in tickets], server.steps - before
+    def held_as(server, variables):
+        held, want = jax.tree.leaves(server._derived), jax.tree.leaves(derive(variables))
+        for leaf, wanted in zip(held, want, strict=True):
+            np.testing.assert_array_equal(np.asarray(leaf), np.asarray(wanted))
+
+    def tokens(server):
+        return [np.asarray(ticket.result().host().tokens)
+                for ticket in served(server, requests, first=len(requests))]
 
     server = Server.from_task(old, slots=2, capacity=64)
-    assert MARKOV_FOLDED in server._derived, sorted(server._derived)
+    held_as(server, source.variables)
     served(server, requests)
     server.reload(new.variables)
-    (again, stepped), (fresh, steps) = run(server), run(Server.from_task(new, slots=2, capacity=64))
-    for drawn, alone in zip(again, fresh, strict=True):
+    held_as(server, new.variables)
+    for drawn, alone in zip(tokens(server), tokens(Server.from_task(new, slots=2, capacity=64)), strict=True):
         np.testing.assert_array_equal(drawn, alone)
-    assert stepped == steps, (stepped, steps)
-    server._derived = jax.tree.map(lambda table: table * 64, server._derived)
-    assert run(server)[1] != steps
 
 
 def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):
