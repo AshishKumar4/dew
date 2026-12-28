@@ -1136,11 +1136,8 @@ class CausalSelfAttention(nn.Module):
         masking = masking._replace(listed=append is not None and prologues is None and reference is None
                                    and not (self.ctx.attention_dropout_rate and train)
                                    and self._lists(masking, append.store, attention_metadata))
-        # A later pass's queries read its first pass's keys beside their own (`pass_keys.joined`), whose
-        # indices none of them lies at in turn.
-        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode,
-                                in_turn and shared is None, paired=reference is not None,
-                                sources=1 if shared is None else 2)
+        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, in_turn,
+                                paired=reference is not None, joined=shared is not None)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
         # double: it is applied past their difference (`_referenced`).
         apart = self.exclusive_self_attention and own_value is not None
@@ -1196,13 +1193,14 @@ class CausalSelfAttention(nn.Module):
 
     def _logit_bias(self, x, masking: _Masking, positions, places, counted,
                     attention_metadata: AttentionMetadata | None, decode: bool, in_turn: bool, *,
-                    paired: bool = False, sources: int = 1):
+                    paired: bool = False, joined: bool = False):
         """Combine ALiBi, caller position_bias, and optional relative bias; over a reference's paired heads
         (`paired`) each head's bias its pair's (`paired_bias`). A relative bias alone is `RelativeTerms`,
         whose form its route takes, where the call is one work list (`_lists`), or its queries, a decode
         step's or ones `in_turn`, lie among more keys than a band holds and no QK-Clip maxima are sown, whose
-        probe writes every logit out. A later pass reading its first pass's keys beside its own (`sources`
-        two, `pass_keys.joined`) scores each source's keys at their tokens' slots, the call's own."""
+        probe writes every logit out. A later pass reading its first pass's keys beside its own (`joined`,
+        `pass_keys.joined`) scores each source's keys at their tokens' slots, the call's own, its queries at
+        none of their keys' indices in turn."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1216,6 +1214,7 @@ class CausalSelfAttention(nn.Module):
         if (spec := self.relative_bias) is None:
             return bias
         batch, length, keys = x.shape[0], x.shape[1], masking.key.shape[-3]
+        sources, in_turn = (2, False) if joined else (1, in_turn)
         if decode:
             query_slots, key_slots = positions, jnp.arange(keys)
         elif keys == sources * length:
