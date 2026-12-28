@@ -311,17 +311,19 @@ def _launched(fn, *args) -> list:
             if call.kind == "rime"]
 
 
-def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantization_does():
+@pytest.mark.parametrize("kind", ["QtProvider", "QuantizationProvider"])
+def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantization_does(kind):
     """A model Qwix quantizes directly (`qwix.quantize_model`, which sets none of Dew's quantization
     contexts), its attention on Rime, lowered for an H100: the rule at its call takes it to Rime's quantized
     launch (`attention_quantized.quantizing`) as Dew's own quantization (`Quantization.apply`) does, the two
     lowering to the same launches, neither the plain model's; the rule, matching Dew's attention alone, is
-    one its provider counts used (`get_unused_rules`)."""
+    one its provider counts used (`get_unused_rules`); alike under Qwix's base provider, which intercepts its
+    rule queries alone, never JAX's products."""
     qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
     rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    provider = qwix.QtProvider([rule])
+    provider = getattr(qwix, kind)([rule])
     value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     direct, wrapped, plain = (
         _launched(lambda x, model=model: model.apply({}, x), value)
