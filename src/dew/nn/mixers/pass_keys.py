@@ -139,9 +139,12 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
     rows, queries, first = key.shape[0], key.shape[-3], shared.keys.shape[-3]
     index = jnp.arange(queries, dtype=jnp.int32)
     held = None if real is None else jnp.broadcast_to(real, (rows, queries))
-    # A call's documents state their padding in `real` (`real_tokens`), so it is never None beside them.
-    begins = (jnp.zeros((rows, queries), jnp.int32) if documents is None or held is None
-              else document_begins(documents, held))
+    if documents is None:
+        begins = jnp.zeros((rows, queries), jnp.int32)
+    else:
+        # A call's documents state their padding in `real` (`real_tokens`): never None beside them.
+        assert held is not None
+        begins = document_begins(documents, held)
     counts = None if held is None else counted(held)
     low = (begins if window is None else jnp.maximum(
         begins, _back(counts, window_sides(causal=True, sliding_window=window)[0], index)))
