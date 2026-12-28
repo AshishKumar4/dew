@@ -311,6 +311,34 @@ def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it
     assert "mamba3-siso" not in hands and hands["qwen3.5-27b-gdn"] == ("hand",), hands
 
 
+def test_a_scoreboard_command_of_several_shapes_runs_each_shape_and_arm_apart(monkeypatch):
+    """tools/benchmark_recurrence.py run over several shapes runs each shape and arm in a process of its own,
+    whether it names its arm or not, so no arm reads another's peak memory as its own (a process's never
+    falls), and hands each the length it was given, zero among them; a command of one shape and arm runs it
+    where it is (`jax --arm native` over every conv shape ran them in one process, the 8,192-channel forward
+    reading the 10,240-channel training step's high water)."""
+    import subprocess
+
+    bench = load("benchmark_recurrence")
+    spawned = []
+
+    def spawn(command, check):
+        spawned.append(tuple(command[command.index(flag) + 1] for flag in ("--shape", "--arm", "--length")))
+        return subprocess.CompletedProcess(command, 0)
+
+    def in_process(*_):
+        raise AssertionError("an arm of a several-shape command ran in the command's process")
+
+    monkeypatch.setattr(bench.subprocess, "run", spawn)
+    monkeypatch.setattr(bench, "jax_arms", in_process)
+    for arm in ("native", None):
+        spawned.clear()
+        bench.main(["jax", *([] if arm is None else ["--arm", arm]), "--length", "0"])
+        selected = bench.selected("jax", "all", arm)
+        expected = [(name, each, "0") for name, arms in selected for each in arms]
+        assert sorted(spawned) == sorted(expected) and len(expected) > 1, (arm, spawned)
+
+
 def test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it(monkeypatch, capsys):
     """A scoreboard arm whose forward plus backward raises a ValueError no message prefix names (a TPU's
     `NoKernels`, `dew.telemetry.benchmark`) after its forward was timed: its row keeps the forward's time
