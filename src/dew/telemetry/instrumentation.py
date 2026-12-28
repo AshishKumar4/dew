@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import jax
 import numpy as np
 
-from dew._coordination import begun_behind
+from dew._coordination import begun_behind, interrupts_held
 from dew.telemetry import hlo
 from dew.telemetry.compiles import (
     compilation_cache_counts as compilation_cache_counts,
@@ -1480,14 +1480,16 @@ def counting(compiled: jax.stages.Compiled) -> Future[StepFlops | None]:
     module walked again at each fit). A run's plan begins its step's as it takes the plan, and what reads the
     count waits for it there (a log's MFU, the plan's record, a package compiled ahead), so the first steps
     run beside it (a 40-layer hybrid MoE's step module: 21 s of its cold start)."""
-    with _COUNTING:
-        held = _COUNTED.get(compiled)
-        asked = held is None
-        if held is None:
+    # Held, its count begun, or neither: an interrupt landing between would leave a held count nothing
+    # ends, which every later ask waits on.
+    with interrupts_held():
+        with _COUNTING:
+            held = _COUNTED.get(compiled)
+            if held is not None:
+                return held
             # Running as its readers take it, so none cancels the count the others wait for.
             held = _COUNTED[compiled] = Future()
             held.set_running_or_notify_cancel()
-    if asked:
         # In the asker's context, so a count asked within `hlo.modules_held` reads the modules its other
         # readers read; behind the asker as a compile is, which the process's end waits for, as it waits for
         # what the count's end writes (a plan's record of it).
@@ -1521,7 +1523,9 @@ def _count_into(compiled: jax.stages.Compiled, held: Future[StepFlops | None]) -
 
 def _failed(compiled: jax.stages.Compiled, held: Future[StepFlops | None], failed: BaseException) -> None:
     """`held`, `compiled`'s count, ended by `failed`, and let go of: the error's traceback holds `compiled`,
-    which its weak key would then never free, and a later ask counts again."""
+    which its weak key would then never free, and a later ask counts again. Ended past `_COUNTING`, as its
+    count's are (`_count_into`): a future runs its readers' callbacks as it ends, and one asking for a count
+    takes `_COUNTING` again."""
     with _COUNTING:
         if _COUNTED.get(compiled) is held:
             del _COUNTED[compiled]

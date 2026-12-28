@@ -22,6 +22,7 @@ import itertools
 import json
 import logging
 import os
+import signal
 import socket
 import sys
 import threading
@@ -842,17 +843,18 @@ def begun_behind(run: Callable[[], None], *, name: str, waiting: Callable[[], No
     inside jaxlib (`stop_at_exit` says why none may be left there): the program's end waits for it, calling
     `waiting` as it begins to, before Python closes the process's thread pools, which that work may use
     (`_wait_for_work`); a test file's release waits for it too (`work_held`). It withdraws itself as it
-    ends, and is registered and started at once, never while a release holds work (`_BEGINNING`), so every
-    thread a wait finds has started. It runs `run` only once its start is settled: a start that raised once
-    its thread was running (an interrupt as `Thread.start` waits for it) withdraws it, and it ends running
-    nothing, as a thread that never started does."""
-    settled = threading.Event()
-    withdrawn = False
+    ends, and is registered once started, never while a release holds work (`_BEGINNING`), so every thread a
+    wait finds has started. Its start is settled under `_BEGINNING` and read there, so the release that lets
+    the thread read it is the only signal between them, and the start runs with interrupts held
+    (`interrupts_held`), so none lands between its thread's start and its registration: a start that raised
+    leaves it unregistered, ending without running `run`, as a thread that never started does."""
+    started = False
 
     def work() -> None:
-        settled.wait()
+        with _BEGINNING:
+            settled = started
         try:
-            if not withdrawn:
+            if settled:
                 run()
         finally:
             _WORKING.pop(finish, None)
@@ -865,19 +867,38 @@ def begun_behind(run: Callable[[], None], *, name: str, waiting: Callable[[], No
         finally:
             thread.join()
 
-    with _BEGINNING:
+    with interrupts_held(), _BEGINNING:
+        thread.start()
         _WORKING[finish] = thread
-        try:
-            thread.start()
-        except BaseException:
-            # No work to wait for: a thread that never started, which the process's end would join and fail
-            # on, or one that ends running nothing.
-            withdrawn = True
-            _WORKING.pop(finish, None)
-            raise
-        finally:
-            settled.set()
+        started = True
     return thread
+
+
+@contextlib.contextmanager
+def interrupts_held() -> Iterator[None]:
+    """Within the block, no interrupt lands on this thread: on the main thread, where Python runs a signal's
+    handler, the interrupt's (SIGINT's: Python's `KeyboardInterrupt`, or the one the program set) is set
+    aside for one that keeps what arrives, and handed what arrived as the block ends, as if it had landed
+    there; elsewhere none lands, nor where the program set no handler of Python's. So what a block publishes
+    for another thread and what it starts to end that (a count's future and its thread,
+    `dew.telemetry.instrumentation.counting`; a rung record's pending write and what writes it,
+    `dew.training.rungs.kept_counted`; a thread's start and its registration, `begun_behind`) stands whole
+    or not at all, never a future nothing ends or a wait nothing wakes. A block inside another keeps what
+    arrives for the outer one, whose handler it holds."""
+    interrupting = (signal.getsignal(signal.SIGINT)
+                    if threading.current_thread() is threading.main_thread() else None)
+    if not callable(interrupting):
+        yield
+        return
+    arrived: list[types.FrameType | None] = []
+    signal.signal(signal.SIGINT, lambda _, frame: arrived.append(frame))
+    try:
+        yield
+    finally:
+        # One handler put back: an interrupt landing past it is its own, raised there.
+        signal.signal(signal.SIGINT, interrupting)
+        if arrived:
+            interrupting(signal.SIGINT, arrived[0])
 
 
 _BEGINNING = threading.Lock()
