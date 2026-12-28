@@ -17,7 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime import composites, rows_dispatch
+from dew._rime import composites, hooks as _rime_hooks, rows_dispatch
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import formats, generation
 from dew.nn.kernels.generation import INHERENT, Choice
@@ -263,46 +263,44 @@ def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept
     return codes, formats.laid_scales(scales, tiled, whole_tiles), *values
 
 
-def _gated_program_impl(activation, dtype: np.dtype, shape: tuple[int, ...]) -> str | ValueError:
-    from dew._rime import hooks
-
-    def hidden(gate, up):
-        return activation(gate.astype(dtype), up.astype(dtype)).astype(dtype)
-
-    try:
-        return hooks.program(hidden, 2, (), ("rows", "columns"), jnp.float32, (dtype,),
-                             tile=shape).text
-    except hooks.Untranslatable as untranslatable:
-        return untranslatable
-
-
-@functools.lru_cache(maxsize=256)
-def _gated_program_cached(activation, dtype: np.dtype, shape: tuple[int, ...],
-                          const_key: tuple[tuple[str, object], ...]) -> str | ValueError:
-    del const_key
-    return _gated_program_impl(activation, dtype, shape)
+_GATED: _rime_hooks.DerivedOnce[tuple[str | None, str | None]] = _rime_hooks.DerivedOnce(16)
+"""Each gated activation its identity names translated at each domain (`gated_program`): its program's
+text, or why none, never the exception that said so."""
 
 
 def gated_program(activation, out_dtype, shape: tuple[int, ...]) -> str | ValueError:
-    """The gated activation's element program over the joined product's halves (`hooks.program`, bound on
-    its real logical domain `shape` so shape-dependent activations reflect the real half-width); where none
-    of Rime's states it, why (`hooks.Untranslatable`)."""
-    from dew._rime import hooks
+    """The gated activation's element program over the joined product's halves, bound on its real logical
+    domain `shape` so a shape-dependent activation reads the real half-width: each half's fp32 tile cast to
+    `out_dtype`, the activation, its value cast to `out_dtype` again, traced once (`hooks.program_of`), the
+    graph its captures are read from too, and once for an activation its identity names at each domain,
+    context and the facts its trace read (`_GATED`); where none of Rime's states it, why
+    (`hooks.Untranslatable`)."""
+    dtype, domain = jnp.dtype(out_dtype), tuple(int(d) for d in shape)
+    text, refusal = _GATED(activation, (dtype, domain), lambda: _gated_verdict(activation, dtype, domain))
+    return _rime_hooks.Untranslatable(refusal) if text is None else text
 
-    dtype = jnp.dtype(out_dtype)
-    domain = tuple(int(d) for d in shape)
-    probe = jax.ShapeDtypeStruct(domain, dtype)
-    lifted = hooks.lift_captures(activation, (probe, probe))
-    if lifted.operands:
-        return hooks.Untranslatable(
-            "gated activation captures a dynamic, device, or non-scalar array operand, "
-            "which a static element program does not hold")
-    const_key, refusal = hooks.static_const_key(lifted.static_consts)
-    if const_key is None:
-        return hooks.Untranslatable(refusal or "gated activation captures an unsupported constant")
-    if type(activation).__hash__ is object.__hash__:
-        return _gated_program_cached(activation, dtype, domain, const_key)
-    return _gated_program_impl(activation, dtype, domain)
+
+_GATED_DYNAMIC = ("gated activation captures a dynamic, device, or non-scalar array operand, which a static "
+                  "element program does not hold")
+"""Why a gated activation capturing an operand a program cannot hold has no program."""
+
+
+def _gated_verdict(activation, dtype: np.dtype, shape: tuple[int, ...]) -> tuple[str | None, str | None]:
+    """`gated_program`'s program text, or why none, of `activation` traced once at `shape`."""
+    def hidden(gate, up):
+        return activation(gate.astype(dtype), up.astype(dtype)).astype(dtype)
+
+    tile = jax.ShapeDtypeStruct(shape, jnp.float32)
+    traced = jax.make_jaxpr(hidden)(tile, tile)
+    if any(_rime_hooks.is_dynamic_capture(const) for const in traced.consts):
+        return None, _GATED_DYNAMIC
+    _, refusal = _rime_hooks.static_const_key(traced.consts)
+    if refusal is not None:
+        return None, refusal
+    try:
+        return _rime_hooks.program_of(traced, 2, (), ("rows", "columns"), (dtype,)).text, None
+    except _rime_hooks.Untranslatable as untranslatable:
+        return None, str(untranslatable)
 
 
 def gated_launch(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept: bool = False,

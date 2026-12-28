@@ -9,12 +9,13 @@ from collections.abc import Callable
 from typing import NamedTuple, NotRequired, Protocol
 
 import jax
+import jax.extend.core as jax_core
 import jax.numpy as jnp
 import rime as _rime
 from jax.typing import DTypeLike
 from typing_extensions import TypedDict
 
-from dew._rime import composites
+from dew._rime import composites, hooks
 from dew._rime.composites.common import _IO_DTYPE_TAGS
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT
@@ -392,60 +393,76 @@ class ActivationAnalysis(NamedTuple):
     epilogue: Epilogue
 
 
-def _epilogue_programs_impl(fn: Callable[[jax.Array], jax.Array], real_shape: tuple[int, ...]) -> Epilogue:
-    from dew._rime import hooks
+DYNAMIC_ACTIVATION = ("activation captures a dynamic, device, or non-scalar array operand, which a static "
+                      "element program does not hold")
+"""Why a norm's activation has no epilogue program where it captures an operand a program cannot hold."""
 
-    def slope(rows: jax.Array) -> jax.Array:
-        return jax.jvp(fn, (rows,), (jnp.ones_like(rows),))[1]
 
-    def made(each: Callable) -> str:
-        return hooks.program(each, 1, (), ("rows", "columns"), jnp.float32, (jnp.float32,),
-                             tile=real_shape).text
+def _translated(paired: jax_core.Jaxpr, shape: tuple[int, ...]) -> Epilogue:
+    """The epilogue programs of an activation and its slope traced together (`paired`, `_paired`), each
+    translated from that one graph (`hooks.output_of`); none, and why, where it captures a constant no
+    element program holds or either is none of Rime's element programs."""
+    _, refusal = hooks.static_const_key(paired.consts)
+    if refusal is not None:
+        return Epilogue(None, refusal)
+
+    def made(output: int) -> str:
+        return hooks.program(hooks.output_of(paired, output), 1, (), ("rows", "columns"), jnp.float32,
+                             (jnp.float32,), tile=shape).text
 
     try:
-        programs = (made(fn), made(slope))
+        return Epilogue((made(0), made(1)), None)
     except hooks.Untranslatable as untranslatable:
         return Epilogue(None, str(untranslatable))
-    return Epilogue(programs, None)
 
 
-@functools.lru_cache(maxsize=256)
-def _epilogue_programs_cached(fn: Callable[[jax.Array], jax.Array], real_shape: tuple[int, ...],
-                              const_key: tuple[tuple[str, object], ...]) -> Epilogue:
-    del const_key
-    return _epilogue_programs_impl(fn, real_shape)
+def _paired(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, ...], dtype) -> jax_core.Jaxpr:
+    """`fn` and its slope (`jax.jvp` of it, entrywise: a custom derivative's own rule) traced once together
+    on its rows' real `shape` and `dtype`, the one graph its captures are read from and its programs
+    translated from."""
+    return jax.make_jaxpr(lambda rows: jax.jvp(fn, (rows,), (jnp.ones_like(rows),)))(
+        jax.ShapeDtypeStruct(shape, dtype))
+
+
+_ANALYSED: hooks.DerivedOnce[Epilogue | None] = hooks.DerivedOnce(16)
+"""Each norm activation its identity names, its epilogue programs (or why none; None where it captures a
+dynamic operand) at each domain (`analyze_activation`)."""
+
+
+def _static_epilogue(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, ...], dtype,
+                     with_epilogue: bool) -> Epilogue | None:
+    """`fn`'s epilogue (`_translated`, where asked) from one trace of it and its slope (`_paired`); None
+    where that trace captures a dynamic operand, which `analyze_activation` lifts."""
+    paired = _paired(fn, shape, dtype)
+    if any(hooks.is_dynamic_capture(const) for const in paired.consts):
+        return None
+    return _translated(paired, shape) if with_epilogue else Epilogue(None, None)
 
 
 def analyze_activation(fn: Callable[[jax.Array], jax.Array], shape: tuple[int, ...],
                        dtype: DTypeLike = jnp.float32, *,
                        with_epilogue: bool = False) -> ActivationAnalysis:
-    """Analyze a norm activation once on its real `(shape, dtype)` domain through the shared
-    `hooks.lift_captures` policy, and (when `with_epilogue`) translate static fp32 element programs."""
-    from dew._rime import hooks
-
-    lifted = hooks.lift_captures(fn, (jax.ShapeDtypeStruct(shape, jnp.dtype(dtype)),), with_jvp=True)
-    if not with_epilogue:
-        return ActivationAnalysis(lifted.fn, lifted.operands, Epilogue(None, None))
-    if lifted.operands:
-        return ActivationAnalysis(
-            lifted.fn, lifted.operands,
-            Epilogue(None, "activation captures a dynamic, device, or non-scalar array operand, "
-                           "which a static element program does not hold"))
-    const_key, refusal = hooks.static_const_key(lifted.static_consts)
-    if const_key is None:
-        return ActivationAnalysis(lifted.fn, lifted.operands, Epilogue(None, refusal))
-    if type(fn).__hash__ is object.__hash__:
-        epilogue = _epilogue_programs_cached(fn, shape, const_key)
-    else:
-        epilogue = _epilogue_programs_impl(fn, shape)
-    return ActivationAnalysis(lifted.fn, lifted.operands, epilogue)
+    """Analyze a norm activation once on its real `(shape, dtype)` domain under this trace's context: it and
+    its slope traced together (`_paired`), its dynamic captures lifted (`hooks.lift_captures`, its
+    derivative's among them) where it holds any, else (when `with_epilogue`) its static fp32 element
+    programs translated from that graph. An activation its identity names is analysed once at each domain,
+    context and the facts its trace read (`_ANALYSED`: a run's numerics, which an activation's slope may
+    read, and a model's quantization rule among them)."""
+    shape, dtype = tuple(int(size) for size in shape), jnp.dtype(dtype)
+    epilogue = _ANALYSED(fn, (shape, dtype, with_epilogue),
+                         lambda: _static_epilogue(fn, shape, dtype, with_epilogue))
+    if epilogue is not None:
+        return ActivationAnalysis(fn, (), epilogue)
+    lifted = hooks.lift_captures(fn, (jax.ShapeDtypeStruct(shape, dtype),), with_jvp=True)
+    return ActivationAnalysis(lifted.fn, lifted.operands,
+                              Epilogue(None, DYNAMIC_ACTIVATION if with_epilogue else None))
 
 
 def epilogue_programs(fn: Callable[[jax.Array], jax.Array], *, shape: tuple[int, ...]) -> Epilogue:
     """A norm's elementwise activation as Rime's row norm takes it (`RowNormDesc.epilogue`): its program on
-    the fp32 normalized rows and its slope's (`jax.jvp` of it, entrywise), derived on the real domain
-    `shape` without probing fabricated dimensions or inspecting device array values; none, and why, where
-    either primal or slope is none of Rime's element programs or captures a dynamic operand."""
+    the fp32 normalized rows and its slope's, derived on the real domain `shape` from one trace of both
+    without probing fabricated dimensions or inspecting device array values; none, and why, where either is
+    none of Rime's element programs or it captures a dynamic operand."""
     return analyze_activation(fn, shape, jnp.float32, with_epilogue=True).epilogue
 
 
