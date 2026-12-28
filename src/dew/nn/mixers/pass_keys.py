@@ -6,12 +6,14 @@ one after the other."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
 
+from dew.layout import prefix_sum
 from dew.nn.attention import AttentionImpl, chosen_attention
 from dew.nn.attention_masks import KeyBits, visibility_mask
 from dew.nn.documents import CrossDocuments, document_begins
@@ -92,21 +94,40 @@ def joined(shared: PassKV, key: jax.Array, value: jax.Array, key_places) -> Sour
                    jnp.concatenate([shared.key_places, jnp.broadcast_to(key_places, (rows, keys))], axis=-1))
 
 
+def counted(real: jax.Array) -> jax.Array:
+    """Each slot's count of the real tokens up to it `[B, S]` (`real` `[B, S]`), a padding slot the count
+    before it: what a pass's windows count back by (`counted_places`' differences within a document), so a
+    padding hole in the row widens no window."""
+    return prefix_sum(real, dtype=jnp.int32)
+
+
+def _back(counts: jax.Array, by: jax.Array | int) -> jax.Array:
+    """Each slot's first slot `[B, S]` whose count (`counted`) is at least its own less `by`: where a window
+    of `by` real tokens back from it begins."""
+    return jax.vmap(functools.partial(jnp.searchsorted, side="left"))(counts, counts - by).astype(jnp.int32)
+
+
 def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, documents: jax.Array | None,
             valid: jax.Array | None, runs: jax.Array | None, window: int | None, width: int) -> Sources:
     """The two sources a later pass's query reads (`joined`), each a run of its own: the first pass's keys of
-    its causal prefix, and its own pass's of its last `width + 1` tokens (its own among them), each within its
-    document (`documents`, whose rows' documents each run together), its layer's causal `window` and the
-    call's own `runs` over its keys where given (each run read within either source's bounds); the keys'
-    validity each source's (`valid`). The windows count a row's tokens, as a pass's ring of keys holds
-    them."""
+    its causal prefix, and its own pass's of its last `width + 1` real tokens (its own among them), each
+    within its document (`documents`, whose rows' documents each run together, `document_begins`), its
+    layer's causal `window` and the call's own `runs` over its keys where given (each run read within either
+    source's bounds); the keys' validity each source's (`valid`). The windows count a row's real tokens
+    (`counted`), as a pass's ring of keys holds them and its places count them, a padding slot none."""
     laid = joined(shared, key, value, key_places)
     rows, queries, first = key.shape[0], key.shape[-3], shared.keys.shape[-3]
     index = jnp.arange(queries, dtype=jnp.int32)
-    begins = jnp.zeros((rows, queries), jnp.int32) if documents is None else document_begins(documents)
+    real = jnp.ones((rows, queries), bool) if valid is None else jnp.broadcast_to(valid, (rows, queries))
+    if documents is not None:
+        # A document id of 0 is a padding slot's (`counted_places`).
+        real = real & (jnp.asarray(documents) != 0)
+    counts = counted(real)
+    begins = (jnp.zeros((rows, queries), jnp.int32) if documents is None
+              else document_begins(documents, real))
     low = (begins if window is None
-           else jnp.maximum(begins, index - window_sides(causal=True, sliding_window=window)[0]))
-    near, end = jnp.maximum(low, index - width), jnp.broadcast_to(index + 1, (rows, queries))
+           else jnp.maximum(begins, _back(counts, window_sides(causal=True, sliding_window=window)[0])))
+    near, end = jnp.maximum(low, _back(counts, width)), jnp.broadcast_to(index + 1, (rows, queries))
     if runs is None:
         both = jnp.stack([jnp.stack([low, end], -1), jnp.stack([near + first, end + first], -1)], -2)
     else:
@@ -120,14 +141,16 @@ def sources(shared: PassKV, key: jax.Array, value: jax.Array, key_places, *, doc
                          valid=None if valid is None else jnp.concatenate([valid, valid], axis=-1))
 
 
-def windowed(seen: jax.Array, width: int) -> jax.Array:
+def windowed(seen: jax.Array, width: int, real: jax.Array | None) -> jax.Array:
     """A later pass's pairwise visibility `[B, 1, S, 2K]` over both sources from what the call shows each
     query of its own keys, `seen` `[B, 1, S, K]`: the first pass's keys of its causal prefix as it shows
-    them, its own of its last `width + 1` tokens up to its own, whatever later keys groups or a caller's
-    mask show it."""
+    them, its own of its last `width + 1` real tokens (`counted` of `real` `[B, S]`, every slot where None)
+    up to its own, whatever later keys groups or a caller's mask show it."""
     queries, keys = seen.shape[-2], seen.shape[-1]
-    back = jnp.arange(queries)[:, None] - jnp.arange(keys)[None, :]
-    return jnp.concatenate([seen & (back >= 0), seen & (back >= 0) & (back <= width)], axis=-1)
+    prefix = (jnp.arange(queries)[:, None] >= jnp.arange(keys)[None, :])[None, None]
+    counts = counted(jnp.ones((1, keys), bool) if real is None else jnp.atleast_2d(real))
+    near = (counts[:, :queries, None] - counts[:, None, :] <= width)[:, None]
+    return jnp.concatenate([seen & prefix, seen & prefix & near], axis=-1)
 
 
 def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
@@ -153,7 +176,8 @@ def sourced(masking: _Masking, shared: PassKV | None, width: int | None,
         laid = joined(shared, masking.key, masking.value, masking.key_places)
         return masking._replace(
             key=laid.key, value=laid.value, key_places=laid.key_places, causal=False, window=None,
-            mask=windowed(seen, width), documents=None, max_segments=None, valid=None, runs=None,
+            mask=windowed(seen, width, masking.valid), documents=None, max_segments=None, valid=None,
+            runs=None,
             groups=type(groups)(), query_places=None, query_slots=None,
             implementation=mask_kernel(masking.query, laid.key, decode=False))
     laid = sources(shared, masking.key, masking.value, masking.key_places, documents=documents,
