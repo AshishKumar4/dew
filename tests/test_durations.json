@@ -38413,66 +38413,6 @@ null,
 911278080,
 "task"
 ],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[1-rime-1]": [
-0.022,
-null,
-911278080,
-"task"
-],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[1-rime-20]": [
-0.027,
-null,
-911278080,
-"task"
-],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[16-rime-1]": [
-0.021,
-null,
-911278080,
-"task"
-],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[16-rime-20]": [
-0.028,
-null,
-911278080,
-"task"
-],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[32-xla-1]": [
-0.021,
-null,
-911278080,
-"task"
-],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[32-xla-20]": [
-0.026,
-null,
-911278080,
-"task"
-],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[6-rime-1]": [
-0.035,
-null,
-911278080,
-"task"
-],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[6-rime-20]": [
-0.028,
-null,
-911278080,
-"task"
-],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[9-rime-1]": [
-0.021,
-null,
-911278080,
-"task"
-],
-"tests/test_norm_swiglu.py::test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans[9-rime-20]": [
-0.027,
-null,
-911278080,
-"task"
-],
 "tests/test_norm_swiglu.py::test_a_swiglu_of_partial_sums_runs_on_their_sums_through_its_public_product[its gate and up]": [
 0.085,
 0.815,

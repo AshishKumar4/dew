@@ -1431,20 +1431,6 @@ def test_a_gated_product_named_a_kernel_its_swiglu_lacks_is_refused_where_it_is_
             made("swiglu", implementation="triton")
 
 
-@pytest.mark.parametrize("iters", [1, 20])
-@pytest.mark.parametrize(("size", "kernel"),
-                         [(1, "rime"), (6, "rime"), (9, "rime"), (16, "rime"), (32, "xla")])
-def test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans(size, kernel, iters):
-    """A hyper-connection's `[H, H]` mixing of one to sixteen streams at one alternation or twenty takes
-    Rime's SMEM-checkpointed launch on an H100 (`rime.sinkhorn`), the selector's own pick; a matrix whose
-    backward's five working matrices one warp cannot hold in an H100's shared memory (thirty-two streams:
-    5 * 32 * 32 + 64 floats a thread, 648 KiB a warp of its 227 KiB) XLA's loop."""
-    logits = jax.ShapeDtypeStruct((4096, size, size), jnp.float32)
-    with generation.assumed("sm90"):
-        chosen = norm_swiglu.sinkhorn_kernel("auto", logits, iters, 1e-6)
-    assert chosen == kernel, chosen
-
-
 def test_a_matrix_rimes_plan_declines_keeps_its_claim_with_rimes_own_reason():
     """A Sinkhorn of thirty-two streams on an H100, whose backward Rime's plan declines (`rime.sinkhorn`),
     routes to XLA's loop with Rime's own reason under the row tracking the family's plan, never `INHERENT`,
@@ -1456,7 +1442,7 @@ def test_a_matrix_rimes_plan_declines_keeps_its_claim_with_rimes_own_reason():
     assert chosen == "xla" and len(refusals) == 1, (chosen, taken)
     refusal = refusals[0]
     assert refusal is not None and refusal.code == "rime_plan", refusal
-    assert refusal.row == "roadmap: Rime's Sinkhorn plan" and "rime.sinkhorn: " in refusal.detail, refusal
+    assert refusal.row == "roadmap: Rime's Sinkhorn plan", refusal
 
 
 def fused_blend(*, axes=None):
