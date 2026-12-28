@@ -122,8 +122,13 @@ def test_vmapped_gemm_lifted_column_local_bias_forward_and_grad_xla_and_native()
         assert bwd_shapes == (bs.shape, xs.shape, w_sds.shape), bwd_shapes
         low_bwd = jax.jit(bwd_fn).lower(bs, xs, w_sds, cs)
         bwd_launches = reached_operations(low_bwd, rime_launch)
-        assert bwd_launches.count(want_op) >= 2, (mapped_w, mapped_bias, want_op, bwd_launches)
-        assert "rime.grouped_tgmm" in bwd_launches, (mapped_w, mapped_bias, bwd_launches)
+        if mapped_w:
+            assert {"rime.grouped_gmm", "rime.batched_gemm", "rime.grouped_tgmm"} <= set(bwd_launches), (
+                mapped_w, mapped_bias, bwd_launches,
+            )
+        else:
+            assert bwd_launches.count("rime.gemm") >= 2, (mapped_w, mapped_bias, bwd_launches)
+            assert "rime.grouped_tgmm" in bwd_launches, (mapped_w, mapped_bias, bwd_launches)
         (bwd_mod,) = hlo.compiled_modules(low_bwd.compile())
         bwd_rime = sum(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(bwd_mod))
         assert bwd_rime >= 3, (mapped_w, mapped_bias, bwd_rime)
