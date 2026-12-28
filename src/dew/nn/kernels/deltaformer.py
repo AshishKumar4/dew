@@ -91,7 +91,7 @@ def _attend(query, key, value, seen: KeySpans, **options) -> tuple[jax.Array, ja
     at these operands, forward and reverse, else their meaning walked in XLA both ways (`composites.meaning`,
     the attention's `blockwise` route), the route it takes reported either way (`generation.route`): an fp32
     prefill's reverse, every DeltaFormer call's, Rime's attention declines on every GPU."""
-    from dew.nn.programs import meshless
+    from dew._rime.rows_dispatch import unplaced
 
     launch = functools.partial(attention_rime.attend, **options)
 
@@ -99,8 +99,9 @@ def _attend(query, key, value, seen: KeySpans, **options) -> tuple[jax.Array, ja
         out, pull = jax.vjp(lambda *operands: launch(*operands, seen), query, key, value)
         return out, pull(out)
 
-    # Asked of the launches traced on no mesh, as a device runs them (`attention_rime`'s planner's question).
-    with meshless():
+    # Asked of the launches traced on no mesh, as a device runs them, on the call's GPU (`attention_rime`'s
+    # planner's question).
+    with unplaced():
         reason = composites.declined_here(step, query, key, value, seen)
     generation.route(generation.Choice.ATTENTION, kernel='rime' if reason is None else 'blockwise',
                      preferred='rime', refusal=None if reason is None else Refusal('plan', reason))

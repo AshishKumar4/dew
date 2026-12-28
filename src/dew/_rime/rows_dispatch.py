@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Concatenate, NamedTuple, NotRequired, Protocol
 
 import jax
@@ -172,11 +173,23 @@ def target_facts(sm: str | None = None) -> tuple[int, int]:
     return target.multiprocessors or 0, target.shared_limit or 0
 
 
+@contextlib.contextmanager
+def unplaced() -> Iterator[None]:
+    """No mesh in context (`programs.meshless`), on the GPU the call is placed on (`generation.as_target`), a
+    compile-only one a mesh alone names among them: a probe of a call's launches traced as a device runs them
+    plans them on the facts its dispatch reads (`target_facts`), not on this process's default device's."""
+    from dew.nn.programs import meshless
+
+    target = generation.gpu_target()
+    with meshless(), generation.as_target(target):
+        yield
+
+
 def on_device[**P, R](plan: Callable[Concatenate[str, tuple[int, int], P], R]
                       ) -> Callable[Concatenate[str, P], R]:
-    """`plan` of an SM tag, a device's facts and a call, as its callers ask it: of the tag and the call, on the
-    active target's facts (`target_facts`). It is planned once for each call and device, as two devices of
-    one tag can take a call in different launches."""
+    """`plan` of an SM tag, a device's facts and a call, as its callers ask it: of the tag and the call, on
+    the active target's facts (`target_facts`). It is planned once for each call and device, as two devices
+    of one tag can take a call in different launches."""
     kept = functools.lru_cache(maxsize=512)(plan)
 
     @functools.wraps(plan)

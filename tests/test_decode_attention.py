@@ -18,7 +18,7 @@ from dew.nn.attention import KeyColumns, resolve_implementation, scaled_dot_prod
 from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
 from dew.nn.kernels import selection
-from dew.nn.kernels.generation import assumed, chosen, gpu_mesh, gpu_target
+from dew.nn.kernels.generation import assumed, chosen, compile_only_gpus, gpu_mesh, gpu_target
 from dew.nn.precision import WIDE_CPU_ARITHMETIC
 
 BLOCK = 32
@@ -268,24 +268,35 @@ def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
     assert decode_tile(sm, 2, 1024, heads, kv_heads, 128, 128, "float32", 0, softcap=False, sinks=False) == 2
 
 
-def test_a_split_decode_fills_the_devices_own_multiprocessors():
-    """A long row's decode step takes its keys in as many splits as fill the device it runs on. Eight of a B300's
-    multiprocessors take fewer than the whole card, and Rime's plan takes the step on both."""
+def test_a_split_decode_fills_the_multiprocessors_of_the_gpu_it_is_placed_on():
+    """A long row's decode step takes its keys in as many splits as fill the GPU its call is placed on, a
+    compile-only B300 a mesh alone names (no `assumed`, this process's CPU its default): eight of its
+    multiprocessors take fewer than the whole card. Rime's plan takes the step on both, asked of its launches
+    on no mesh on that GPU's own facts (`rows_dispatch.unplaced`), as its dispatch plans them."""
+    from jax.sharding import Mesh
     from test_contracts_attention import _composites
 
-    lengths = jnp.asarray([1024], jnp.int32)
-    query, key, value = normal_drawn(23, (1, 1, 16, 128), (1, 1024, 4, 128), (1, 1024, 4, 128), dtype=jnp.bfloat16)(0)
+    from dew._rime.rows_dispatch import target_facts, target_sm, unplaced
 
-    def splits(target):
-        with assumed(target), chosen(decode="rime"):
-            program = jax.make_jaxpr(lambda q, k, v: scaled_dot_product_attention(
-                q, k, v, key_value_seq_lengths=lengths))(query, key, value)
+    lengths = jnp.asarray([1024], jnp.int32)
+    query, key, value = normal_drawn(23, (1, 1, 16, 128), (1, 1024, 4, 128), (1, 1024, 4, 128),
+                                     dtype=jnp.bfloat16)(0)
+
+    def placed(multiprocessors):
+        with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1, multiprocessors=multiprocessors), ("rows",))):
+            with unplaced():
+                probed = target_facts(target_sm())
+            with chosen(decode="rime"):
+                program = jax.make_jaxpr(lambda q, k, v: scaled_dot_product_attention(
+                    q, k, v, key_value_seq_lengths=lengths))(query, key, value)
         call, = [call for call in _composites(program, include_decode=True)
                  if call["name"] == "rime.attention_decode_split_kv"]
-        return call["requested_splits"]
+        return probed, call["requested_splits"]
 
     card = gpu_target("sm103")
-    assert 1 < splits(card.replace(multiprocessors=8)) < splits(card)
+    (eight, few), (whole, many) = placed(8), placed(card.multiprocessors)
+    assert (eight, whole) == ((8, card.shared_limit), (card.multiprocessors, card.shared_limit))
+    assert 1 < few < many
 
 
 @pytest.mark.mesh(devices=2)
