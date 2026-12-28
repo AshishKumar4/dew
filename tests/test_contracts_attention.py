@@ -279,41 +279,56 @@ class _CausalOnValues(nn.Module):
         return pullback(cotangent)[0]
 
 
+def _launched(fn, *args) -> list:
+    """The Rime launches `fn` of abstract `args` lowers to for an H100 (compile-only), each by its name and
+    config, in program order."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    return [(call.name, call.config) for call in kernel_calls(lowered_for(fn, args, "sm90"))
+            if call.kind == "rime"]
+
+
 def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantization_does():
     """A model Qwix quantizes directly (`qwix.quantize_model`, which sets none of Dew's quantization
-    contexts), its attention on Rime: the rule at its call takes it to Rime's quantized launch
-    (`attention_quantized.quantizing`) as Dew's own quantization (`Quantization.apply`) does, the two
-    computing alike and neither as the plain model."""
+    contexts), its attention on Rime, lowered for an H100: the rule at its call takes it to Rime's quantized
+    launch (`attention_quantized.quantizing`) as Dew's own quantization (`Quantization.apply`) does, the two
+    lowering to the same launches, neither the plain model's."""
     qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
     rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    value = jnp.eye(16, dtype=jnp.bfloat16)[None, :, None, :]
-    direct, wrapped, plain = (np.asarray(model.apply(model.init(jax.random.key(0), value), value))
-                              for model in (qwix.quantize_model(_CausalOnValues(), qwix.QtProvider([rule])),
-                                            Quantization(dtype="int8").apply(_CausalOnValues()),
-                                            _CausalOnValues()))
-    np.testing.assert_array_equal(direct, wrapped, strict=True)
-    assert not np.array_equal(direct, plain)
+    value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+    direct, wrapped, plain = (
+        _launched(lambda x, model=model: model.apply({}, x), value)
+        for model in (qwix.quantize_model(_CausalOnValues(), qwix.QtProvider([rule])),
+                      Quantization(dtype="int8").apply(_CausalOnValues()), _CausalOnValues()))
+    assert direct == wrapped != plain, (direct, wrapped, plain)
 
 
 @pytest.mark.parametrize("staged", ["vjp", "checkpointed"])
 def test_a_quantized_attentions_reverse_taken_past_its_call_is_its_calls_own(staged):
     """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule, `Quantization.apply`)
     whose reverse runs after the model's call returned (`jax.vjp` around it, a remat recomputing its forward
-    there too): the reverse is the one its call takes within the provider (`pulled`), the quantized
-    launch's straight-through, never a plain attention's that a rule asked past its provider gives."""
+    there too), lowered for an H100: its forward and reverse launch what its call does within the provider
+    (`pulled`), the quantized launch's forward and straight-through reverse, never a plain attention's that
+    a rule asked past its provider takes."""
     pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
     model = Quantization(dtype="int8").apply(_CausalOnValues())
-    value = jax.random.normal(jax.random.key(0), (1, 16, 1, 16), jnp.bfloat16)
-    cotangent = jax.random.normal(jax.random.key(1), value.shape, jnp.bfloat16)
-    variables = model.init(jax.random.key(2), value)
-    called = functools.partial(model.apply, variables)
-    _, pullback = jax.vjp(jax.checkpoint(called) if staged == "checkpointed" else called, value)
-    within = model.apply(variables, value, cotangent, method=_CausalOnValues.pulled)
-    np.testing.assert_array_equal(np.asarray(pullback(cotangent)[0]), np.asarray(within), strict=True)
+    value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
+
+    def past(x, cotangent):
+        called = functools.partial(model.apply, {})
+        _, pullback = jax.vjp(jax.checkpoint(called) if staged == "checkpointed" else called, x)
+        return pullback(cotangent)[0]
+
+    def within(x, cotangent):
+        return model.apply({}, x, cotangent, method=_CausalOnValues.pulled)
+
+    assert _launched(past, value, value) == _launched(within, value, value)
 
 
 def _quantized_attention(**call):
