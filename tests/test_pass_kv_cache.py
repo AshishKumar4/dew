@@ -359,19 +359,49 @@ def test_a_later_passs_cached_calls_read_a_position_bias_at_each_keys_slot():
                     truth_fn=jax.jit(uncached(jnp.float64)))
 
 
+SHIFTED = jnp.broadcast_to(jnp.arange(LENGTH) + 5, (ROWS, LENGTH))
+"""A row's tokens at places five past their slots."""
+
+
+def _shifted(lo: int, hi: int):
+    """The coordinates of a call of a row's tokens `lo` to `hi` at their places (`SHIFTED`)."""
+    return coordinates(positions=SHIFTED[:, lo:hi])
+
+
+def _shifted_calls(model, calls):
+    """`_calls` of `model`, each call's tokens at their places past their slots (`_shifted`)."""
+    made, step = decode_steps(model)
+
+    def run(variables, ids):
+        cache, outputs = made(variables, ids.shape[0]), []
+        for lo, hi in calls:
+            logits, cache = step(variables, cache, ids[:, lo:hi], coordinates=_shifted(lo, hi))
+            outputs.append(logits)
+        return jnp.concatenate(outputs, axis=1)
+
+    return run
+
+
+def _shifted_forward(model, calls):
+    """`_uncached` of `model`, its tokens at their places past their slots (`_shifted`)."""
+    run = jax.jit(lambda variables, ids, given: model.apply(variables, ids, coordinates=given))
+    return lambda variables, ids: called_outputs(lambda length: run(variables, ids[:, :length],
+                                                                    _shifted(0, length)), calls)
+
+
+def _shifted_truth(model):
+    wide = model.clone(dtype=jnp.float64)
+    return jax.jit(lambda variables, ids: wide.apply(variables, ids, coordinates=_shifted(0, LENGTH)))
+
+
 def test_a_later_passs_relative_bias_scores_a_caches_keys_at_their_slots():
     """A later pass's relative bias (`RelativeBias`) over a cache whose tokens lie at places past their slots
-    (its calls' `coordinates`, five on), which ALiBi's keys are read at (`_reads_places`): its cached calls
-    score each key at its slot, the store's and its own window's alike (`pass_keys.slots`), as its uncached
-    call scores its tokens' (`counted`), never a slot against a place: each call's logits on par (check 1)."""
+    (`SHIFTED`), which ALiBi's keys are read at (`_reads_places`): its cached calls score each key at its
+    slot, the store's and its own window's alike (`pass_keys.slots`), as its uncached call scores its
+    tokens' (`counted`), never a slot against a place: each call's logits on par (check 1)."""
     mixer = AttentionMixer(relative_bias=RelativeBias(rank=2, extent=6), alibi=True)
     looped = tiny(dtype="float32", mixer=mixer, loop=Loop(3, step_norm=False, pass_kv_window=2))
-    places = jnp.broadcast_to(jnp.arange(LENGTH) + 5, (ROWS, LENGTH))
     split, drawn = CALLS["a token at a time"], model_draw(looped, (ROWS, LENGTH), VOCAB)
-    made, step = decode_steps(looped)
-
-    def stated(lo, hi):
-        return coordinates(positions=places[:, lo:hi])
 
     def draw(seed):
         variables, ids = drawn(seed)
@@ -382,23 +412,21 @@ def test_a_later_passs_relative_bias_scores_a_caches_keys_at_their_slots():
             if jax.tree_util.keystr(path).endswith("['relative_bank']") else leaf, variables["params"])
         return {**variables, "params": params}, ids
 
-    def cached(variables, ids):
-        cache, outputs = made(variables, ids.shape[0]), []
-        for lo, hi in split:
-            logits, cache = step(variables, cache, ids[:, lo:hi], coordinates=stated(lo, hi))
-            outputs.append(logits)
-        return jnp.concatenate(outputs, axis=1)
-
-    def forward(model):
-        run = jax.jit(lambda variables, ids, given: model.apply(variables, ids, coordinates=given))
-        return lambda variables, ids: called_outputs(
-            lambda length: run(variables, ids[:, :length], stated(0, length)), split)
-
-    wide = looped.clone(dtype=jnp.float64)
-    assert_as_exact(cached, dew_path(forward(looped)), draw,
+    assert_as_exact(_shifted_calls(looped, split), dew_path(_shifted_forward(looped, split)), draw,
                     "a later pass's relative bias at places past its slots", seeds=FEWEST_SEEDS,
-                    truth_fn=jax.jit(lambda variables, ids: wide.apply(variables, ids,
-                                                                       coordinates=stated(0, LENGTH))))
+                    truth_fn=_shifted_truth(looped))
+
+
+def test_a_sharer_of_a_provider_before_its_block_reads_its_window_at_its_slots():
+    """A looped layer sharing the keys of a layer before its block, its tokens at places past their slots
+    (`SHIFTED`): its later passes' own keys of its window are its provider's at their slots
+    (`pass_keys.shared_window`), the provider's store's, never at the tokens' places: each call's logits on
+    par with the uncached forward's (check 1)."""
+    looped, split = _shared("a sharer in the block of a provider before it"), CALLS["a token at a time"]
+    assert_as_exact(_shifted_calls(looped, split), dew_path(_shifted_forward(looped, split)),
+                    model_draw(looped, (ROWS, LENGTH), VOCAB),
+                    "a prelude provider's sharer at places past its slots", seeds=FEWEST_SEEDS,
+                    truth_fn=_shifted_truth(looped))
 
 
 def test_a_loops_shared_keys_decode_a_count_of_passes_a_row():

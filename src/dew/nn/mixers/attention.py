@@ -1080,8 +1080,9 @@ class CausalSelfAttention(nn.Module):
         project = functools.partial(self._output, squares=_squares, kv_store=kv_store)
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
-        shared, key, prologues = pass_keys.published(self, kv_store, key, value, counted, segment_ids,
-                                                     prologues, decode, append)
+        # A cached call's keys at their slots (a sharer's, its provider's), an uncached call's at its places.
+        shared, key, prologues = pass_keys.published(
+            self, kv_store, key, value, positions if decode else counted, segment_ids, prologues, decode, append)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
