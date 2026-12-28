@@ -12,7 +12,7 @@ import contextlib
 import contextvars
 import dataclasses
 from collections.abc import Mapping
-from typing import NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -39,6 +39,9 @@ from dew.nn.kv_cache import (
     written_as,
 )
 from dew.nn.precision import at_least_fp32
+
+if TYPE_CHECKING:
+    from dew.nn.mixers.pass_keys import OwnWindow
 
 RING = ("ring_key", "ring_value")
 """A loop's later pass's own keys and values of its window, each row's last places in a ring (`ring_spec`),
@@ -67,12 +70,12 @@ class LaterPublished(NamedTuple):
     """A provider's publication in a loop's later pass (`publish_later`): its ordinary `entry`, the store
     its own keys of its later pass make, which the layers after its block read; beside it what its block's
     layers sharing its keys alone read: its first pass's store (`first`) and its own keys of its window
-    (`window`, `pass_keys.OwnWindow`), each None until published. The pass leaves its `entry` alone
+    (`window`, `pass_keys.OwnWindow`), each empty until published. The pass leaves its `entry` alone
     (`block_left`), so what the block leaves is every pass's alike."""
 
-    entry: tuple | None = None
-    first: tuple | None = None
-    window: tuple | None = None
+    entry: tuple = ()
+    first: tuple = ()
+    window: OwnWindow | None = None
 
 
 def publish_later(kv_store: dict, name: str | None, **parts) -> None:
