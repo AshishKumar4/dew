@@ -315,17 +315,20 @@ def test_a_direct_qwix_quantized_models_attention_takes_its_rule_as_dews_quantiz
     """A model Qwix quantizes directly (`qwix.quantize_model`, which sets none of Dew's quantization
     contexts), its attention on Rime, lowered for an H100: the rule at its call takes it to Rime's quantized
     launch (`attention_quantized.quantizing`) as Dew's own quantization (`Quantization.apply`) does, the two
-    lowering to the same launches, neither the plain model's."""
+    lowering to the same launches, neither the plain model's; the rule, matching Dew's attention alone, is
+    one its provider counts used (`get_unused_rules`)."""
     qwix = pytest.importorskip("qwix")
     from dew.quantization import Quantization
 
     rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    provider = qwix.QtProvider([rule])
     value = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16)
     direct, wrapped, plain = (
         _launched(lambda x, model=model: model.apply({}, x), value)
-        for model in (qwix.quantize_model(_CausalOnValues(), qwix.QtProvider([rule])),
+        for model in (qwix.quantize_model(_CausalOnValues(), provider),
                       Quantization(dtype="int8").apply(_CausalOnValues()), _CausalOnValues()))
     assert direct == wrapped != plain, (direct, wrapped, plain)
+    assert not provider.get_unused_rules()
 
 
 @pytest.mark.parametrize("staged", ["vjp", "checkpointed", "declared", "declared, Qwix directly",
