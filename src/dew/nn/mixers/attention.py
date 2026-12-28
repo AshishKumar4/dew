@@ -562,8 +562,7 @@ class CausalSelfAttention(nn.Module):
                              "per-head qk norm and a rotation of the layer's own keys")
         if self.ctx.qk_norm:
             if self.ctx.qk_norm_scope not in ('head', 'projection'):
-                raise ValueError(
-                    f"qk_norm_scope is 'head' or 'projection', got {self.ctx.qk_norm_scope!r}")
+                raise ValueError(f"qk_norm_scope is 'head' or 'projection', got {self.ctx.qk_norm_scope!r}")
             norm = functools.partial(
                 RMSNorm, epsilon=self.ctx.norm_eps, with_scale=self.qk_norm_weight,
                 scale_offset=self.ctx.scale_offset, scale_after_cast=self.ctx.scale_after_cast,
@@ -1131,9 +1130,9 @@ class CausalSelfAttention(nn.Module):
             return project(self._referenced(attention, reference), gate, B, S, own_value, progress)
         if refused := self._unhonoured(attention_metadata, "general"):
             raise ValueError(f"{self.name}: only a serving step's decode reads {', '.join(refused)}")
-        masking = pass_keys.sourced(self._masking(
-            query, key, value, positions, counted, held, rotary_positions, append, prefix, kv_store,
-            segment_ids, attention_metadata, decode), shared, self.ctx.pass_kv_window, self._mask_kernel)
+        masking = pass_keys.sourced(self._masking(query, key, value, positions, counted, held,
+            rotary_positions, append, prefix, kv_store, segment_ids, attention_metadata, decode),
+            shared, self.ctx.pass_kv_window, self._mask_kernel, attention_metadata, segment_ids)
         if self.qsa is not None:
             # A decode step reads its kept keys alone where its attention reads nothing beside them: no bias
             # over the cache's keys, sown logits, reference or dropout (a query's own sinks it takes).
@@ -1149,7 +1148,7 @@ class CausalSelfAttention(nn.Module):
                                    and not (self.ctx.attention_dropout_rate and train)
                                    and self._lists(masking, append.store, attention_metadata))
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, in_turn,
-                                paired=reference is not None)
+                                paired=reference is not None, shared=shared)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
         # double: it is applied past their difference (`_referenced`).
         apart = self.exclusive_self_attention and own_value is not None
@@ -1205,12 +1204,12 @@ class CausalSelfAttention(nn.Module):
 
     def _logit_bias(self, x, masking: _Masking, positions, places, counted,
                     attention_metadata: AttentionMetadata | None, decode: bool, in_turn: bool, *,
-                    paired: bool = False):
-        """Combine ALiBi, caller position_bias, and optional relative bias; over a reference's paired heads
-        (`paired`) each head's bias its pair's (`paired_bias`). A relative bias alone is `RelativeTerms`,
-        whose form its route takes, where the call is one work list (`_lists`), or its queries, a decode
-        step's or ones `in_turn`, lie among more keys than a band holds and no QK-Clip maxima are sown, whose
-        probe writes every logit out."""
+                    paired: bool = False, shared: PassKV | None = None):
+        """ALiBi, the caller's position_bias and a relative bias, over a later pass's two sources where it
+        reads its first pass's keys (`shared`, `pass_keys.both`), a paired head's its pair's (`paired`). A
+        relative bias alone over one source is `RelativeTerms` (a band reads a query's own key at its index)
+        where the call is one work list (`_lists`), or its queries (a decode step's, ones `in_turn`) lie among
+        more keys than a band holds and no QK-Clip max is sown."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1218,16 +1217,16 @@ class CausalSelfAttention(nn.Module):
             if decode:
                 # Stated over the cache's slots, of which the call may read its rows' first alone.
                 position_bias = within_reach(position_bias, masking.key.shape[-3])
+            position_bias = pass_keys.both(position_bias, shared)
             bias = position_bias if bias is None else bias + position_bias
-        if paired and bias is not None:
-            bias = paired_bias(bias)
+        bias = paired_bias(bias) if paired and bias is not None else bias
         if (spec := self.relative_bias) is None:
             return bias
         batch, length, keys = x.shape[0], x.shape[1], masking.key.shape[-3]
         if decode:
             query_slots, key_slots = positions, jnp.arange(keys)
-        elif keys == length:
-            query_slots = key_slots = counted
+        elif shared is not None or keys == length:
+            query_slots, key_slots = counted, counted if shared is None else masking.key_places
         else:
             raise ValueError(f"{self.name}: a relative bias scores a call's own keys, and this call's "
                              f"{keys} keys are not its {length} tokens")
@@ -1236,7 +1235,7 @@ class CausalSelfAttention(nn.Module):
                   else (states.astype(jnp.float32) * self.relative_scale).astype(states.dtype))
         if spec.temperature:
             states = self._tuned(states, places)
-        if bias is None and (masking.listed or (
+        if bias is None and shared is None and (masking.listed or (
                 (in_turn or decode) and not self._sows and spec.extent < keys)):
             return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
         relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
@@ -1290,8 +1289,7 @@ class CausalSelfAttention(nn.Module):
             # The reference views the doubled output as [.., heads, 2*head_dim]
             # and chunks it: query, then gate (modeling_qwen3_5.py:670-673).
             query, gate = jnp.split(
-                projected.reshape(B, S, self.ctx.num_heads, 2 * self.ctx.head_dim),
-                2, axis=-1)
+                projected.reshape(B, S, self.ctx.num_heads, 2 * self.ctx.head_dim), 2, axis=-1)
         else:
             query = projected.reshape(B, S, self.ctx.num_heads, self.ctx.head_dim)
         if self.ctx.output_gate and self.gate_projection != 'query':
