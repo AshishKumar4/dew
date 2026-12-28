@@ -726,7 +726,8 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                                        dropout=dropping, sinks=sinks, softcap=softcap,
                                        value_dim=value.shape[-1] if keyed else None, gate=launched_gate,
                                        precision=products_precision(query.dtype, precision),
-                                       rounded=gate is None or launched_gate is not None, **fused)
+                                       rounded=(gate is None or launched_gate is not None)
+                                       and value.dtype == query.dtype, **fused)
         if gate is not None and launched_gate is None:
             out = output_hooked_rows(out, gate.fn, gate.sides)
         return out.astype(value.dtype)

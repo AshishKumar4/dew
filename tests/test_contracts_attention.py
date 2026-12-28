@@ -676,6 +676,19 @@ def test_a_call_on_rimes_launch_states_its_calls_forms_forward_and_back(staged, 
     assert [each.get("output_dtype") for each in alone] == [None if inner == "accurate" else "bf16"], alone
 
 
+def test_a_call_of_wider_values_than_its_queries_keeps_its_output_and_value_gradient_wide():
+    """bf16 queries and keys over fp32 values: the call returns the values' dtype, which its queries' is
+    not, so Rime's launch stores no narrow output and its backward takes the cotangent as it arrives
+    (`attend`'s `rounded`). A query whose window holds its own key alone reads that key's value whole,
+    1 + 2^-10, and the value's gradient is its cotangent, each of which bf16 rounds to 1."""
+    query = key = jnp.ones((1, 16, 2, 64), jnp.bfloat16)
+    value = jnp.full((1, 16, 2, 64), 1 + 2.0 ** -10, jnp.float32)
+    out, pull = jax.vjp(lambda value: attention.scaled_dot_product_attention(
+        query, key, value, causal=True, sliding_window=1, implementation="rime"), value)
+    np.testing.assert_array_equal(out, value, strict=True)
+    np.testing.assert_array_equal(pull(value)[0], value, strict=True)
+
+
 def _doubled(tile, positions):
     del positions
     return tile * 2
