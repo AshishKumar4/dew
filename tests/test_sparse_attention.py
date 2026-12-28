@@ -1180,9 +1180,10 @@ def _check_sm103_chunked_qsa_compile():
         with generation.chosen(selected_bits="rime"):
             return v_idx.apply(v, q, b, f, p, st, hd, method=lambda m, *a: piece_bits(v_spec, *a, m))
 
-    room = qsa._pass_scratch(vq, vb, 1024, v_spec.blocks, observing=False)
     with generation.assumed("sm103"):
         lowered = lowered_for(jax.jit(compiled_decode), (big_vars, s_q, s_b, s_f, s_p, s_p), "sm103")
+        # Its scratch as on the GPU, whose launch sums the heads' agreements (`sums_in_launch`).
+        room = qsa._pass_scratch(vq, vb, 1024, v_spec.blocks, observing=False)
         with _cache.WORKSPACE(room):
             lowered_p = lowered_for(jax.jit(compiled_piece), (v_vars, vq, vb, vf, vp, vst, vhd), "sm103")
     assert not {"stablehlo.while", "stablehlo.case", "stablehlo.if"} & set(operations(lowered))
