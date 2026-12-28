@@ -267,51 +267,54 @@ def test_a_later_pass_reads_none_of_the_keys_its_first_pass_hid(pairwise):
                     "a later pass past the keys its first pass hid", seeds=FEWEST_SEEDS)
 
 
-def test_a_later_pass_naming_cudnn_is_refused_its_two_sources_runs_never_routed_elsewhere():
-    """An uncached two-pass layer of a later window of two, its run naming cuDNN (`generation.chosen`),
-    traced in bf16 for an H100: its later pass keeps the request over its two sources' runs
-    (`pass_keys.sourced`), which cuDNN reads none of: refused by that requirement (`key_runs`), never
-    handed to another kernel as a route of its own."""
-    from dew.nn.kernels.selection import KernelRefused
+def _later_under_cudnn(later: AttentionMetadata | None):
+    """An uncached two-pass layer of a later window of two in bf16, its first pass run as its run chooses,
+    its later pass (under `later`) within a run naming cuDNN (`generation.chosen`), traced for an H100: the
+    later pass's attention routes, or the kernel the host cannot lower it on (`Unlowerable`: cuDNN's on a
+    host with no GPU, which its route named)."""
+    from dew.nn.kernels.selection import Unlowerable
 
     layer = _layer(2, dtype=jnp.bfloat16)
     inputs = jax.ShapeDtypeStruct((ROWS, LENGTH, FEATURES), jnp.bfloat16)
     variables = jax.eval_shape(layer.init, jax.random.key(0), inputs)
-
-    def run(variables, first, later):
-        store = {}
-        layer.apply(variables, first, MixerCall(kv_store=store))
-        return layer.apply(variables, later, MixerCall(kv_store=store))
-
-    with generation.assumed("sm90"), generation.chosen(attention="cudnn"):
-        with pytest.raises(KernelRefused) as refused:
-            jax.eval_shape(run, variables, inputs, inputs)
-    assert refused.value.first.code == "key_runs", refused.value
-
-
-def test_a_later_pass_under_a_callers_mask_naming_cudnn_runs_its_mask_on_cudnn():
-    """An uncached two-pass layer whose later call states its visibility as a caller's pairwise mask, its
-    run naming cuDNN (`generation.chosen`), lowered in bf16 for an H100: its later pass reads both sources
-    under the mask built over them (`pass_keys.windowed`), which the named cuDNN runs as its dense bias
-    (`attention.kernel_for_materialized_mask`), every attention route cuDNN's, never xla's in its place."""
-    from kernel_compile import lowered_for
-
-    layer = _layer(2, dtype=jnp.bfloat16)
-    inputs = jax.ShapeDtypeStruct((ROWS, LENGTH, FEATURES), jnp.bfloat16)
-    variables = jax.eval_shape(layer.init, jax.random.key(0), inputs)
-    places = jnp.asarray(_places(SEGMENTS))
-    later = AttentionMetadata(coordinates=coordinates(positions=places),
-                              pairwise_mask=jnp.asarray(_visible(None)))
 
     def run(variables, first, second):
         store = {}
         layer.apply(variables, first, MixerCall(kv_store=store))
-        return layer.apply(variables, second, MixerCall(metadata=later, kv_store=store))
+        with generation.chosen(attention="cudnn"), generation.routes() as routes:
+            try:
+                layer.apply(variables, second, MixerCall(metadata=later, kv_store=store))
+            except Unlowerable as refused:
+                return [refused.kernel]
+        return [route.kernel for route in routes if route.choice == generation.Choice.ATTENTION]
 
-    with generation.chosen(attention="cudnn"), generation.routes() as routes:
-        lowered_for(run, (variables, inputs, inputs), "sm90")
-    taken = [route.kernel for route in routes if route.choice == generation.Choice.ATTENTION]
-    assert taken and set(taken) == {"cudnn"}, routes
+    with generation.assumed("sm90"):
+        taken: list = []
+        jax.eval_shape(lambda *arguments: taken.extend(run(*arguments)), variables, inputs, inputs)
+    return taken
+
+
+def test_a_later_pass_naming_cudnn_is_refused_its_two_sources_runs_never_routed_elsewhere():
+    """A later pass over its two sources' runs within a run naming cuDNN keeps the request
+    (`pass_keys.sourced`), which cuDNN reads none of: refused by that requirement (`key_runs`), never handed
+    to another kernel as a route of its own."""
+    from dew.nn.kernels.selection import KernelRefused
+
+    with pytest.raises(KernelRefused) as refused:
+        _later_under_cudnn(None)
+    assert refused.value.first.code == "key_runs", refused.value
+
+
+def test_a_later_pass_under_a_callers_mask_naming_cudnn_runs_its_mask_on_cudnn():
+    """A later pass whose call states its visibility as a caller's pairwise mask, within a run naming cuDNN:
+    it reads both sources under the mask built over them (`pass_keys.windowed`), which the named cuDNN runs
+    as its dense bias (`attention.kernel_for_materialized_mask`), its attention routed to cuDNN, never xla
+    in its place."""
+    places = jnp.asarray(_places(SEGMENTS))
+    later = AttentionMetadata(coordinates=coordinates(positions=places),
+                              pairwise_mask=jnp.asarray(_visible(None)))
+    taken = _later_under_cudnn(later)
+    assert taken and set(taken) == {"cudnn"}, taken
 
 
 def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_source():
