@@ -248,7 +248,8 @@ class DerivedOnce[T]:
 
         if type(fn).__hash__ is not object.__hash__ or getattr(type(fn), "__weakrefoffset__", 0) == 0:
             return make()
-        held = self._held.setdefault(fn, collections.OrderedDict())
+        if (held := self._held.get(fn)) is None:
+            held = self._held[fn] = collections.OrderedDict()
         return _cache.holding(held, (domain, options.trace_context(facts_apart=True)), make, self._bound)
 
 
