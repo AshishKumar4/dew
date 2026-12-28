@@ -766,12 +766,12 @@ def _apart(spans: KeySpans, low: int, high: int) -> KeySpans:
 
 
 def _bias_apart(bias: "composites.Bias | None", low: int, high: int) -> "composites.Bias | None":
-    """`bias` over the keys `[low, high)` alone: each term a key indexes (`Bias.keyed`) cut to them, a
-    band's origins counted from `low`."""
+    """`bias` over the keys `[low, high)` alone: each term a key indexes (`Bias.keyed`) cut to them, one
+    every key shares (an extent of one) as it is, a band's origins counted from `low`."""
     if bias is None:
         return None
-    terms = tuple(term[..., low:high] if keyed else term for term, keyed in zip(bias.terms, bias.keyed(),
-                                                                                strict=True))
+    terms = tuple(term[..., low:high] if keyed and term.shape[-1] > 1 else term
+                  for term, keyed in zip(bias.terms, bias.keyed, strict=True))
     return bias._replace(terms=terms, origins=None if bias.origins is None else bias.origins - low)
 
 
