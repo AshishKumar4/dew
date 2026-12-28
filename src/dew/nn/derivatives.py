@@ -991,7 +991,10 @@ class _InContext:
     function: Callable
 
     def __call__(self, context: _Context, *args):
-        with context.carried.restored():
+        from dew.nn.precision import live_rules
+
+        # The live rules where the rule begins: its call's held ones answer while they stand.
+        with context.carried.restored(), _cache.QWIX_AROUND(live_rules()):
             return self.function(*args)
 
 

@@ -75,7 +75,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
-from dew._cache import INTERCEPTED, QUANTIZED_TRACE, QWIX_RULES, outside_pricing
+from dew._cache import INTERCEPTED, QUANTIZED_TRACE, outside_pricing
 from dew._records import scoped
 from dew.batch import merge, unboxed
 from dew.layout import Coordinates
@@ -336,8 +336,7 @@ def _keyed[**Arguments, Result](method: Callable[Arguments, Result],
     (`dew.nn.precision.qwix_rule`, a fact of Qwix's interception alone)."""
     @functools.wraps(method)
     def keyed(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        # A provider of Dew's opened here answers its own rules, never a declared call's held ones.
-        with QUANTIZED_TRACE(trace), INTERCEPTED(new_value=True), QWIX_RULES(None):
+        with QUANTIZED_TRACE(trace), INTERCEPTED(new_value=True):
             return method(*args, **kwargs)
     return keyed
 

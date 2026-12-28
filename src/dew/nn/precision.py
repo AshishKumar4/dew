@@ -1139,29 +1139,32 @@ _RULED = ("dot_general", "einsum", "dot")
 """Every op of JAX's a quantized site reads Qwix's rule of (`qwix_rule`, `_REACHED`)."""
 
 
-def _rule_now(op: str):
-    """Qwix's rule for `op` as it answers here: the rules a declared derivative's call held, where its rule
-    runs (`held_rules`, `dew._cache.QWIX_RULES`: its reverse's, authoritative however JAX traces it, past
-    Qwix's interception or within another provider's module), else Qwix's interception's at the calling
+def live_rules() -> tuple:
+    """Qwix's rule of each op a quantized site reads (`_RULED`) as its interception answers at the calling
     module (`qwix.pallas.get_current_rule`) where Qwix intercepts JAX's products now (`_JAX_CODE` changed),
-    else none."""
-    from dew._cache import QWIX_RULES
+    each none where it does not."""
+    if (jax.lax.dot_general.__code__, jnp.einsum.__code__) == _JAX_CODE:
+        return tuple((op, None) for op in _RULED)
+    from qwix import pallas as qwix_pallas
 
-    if (held := QWIX_RULES.value) is not None:
-        return next((rule for name, rule in held if name == op), None)
-    if (jax.lax.dot_general.__code__, jnp.einsum.__code__) != _JAX_CODE:
-        from qwix import pallas as qwix_pallas
-
-        return qwix_pallas.get_current_rule(op)
-    return None
+    return tuple((op, qwix_pallas.get_current_rule(op)) for op in _RULED)
 
 
-def held_rules() -> tuple | None:
-    """Qwix's rule of each op a quantized site reads (`_RULED`), as it answers here (`_rule_now`), None where
-    none does: what a declared derivative's call carries to its reverse (`dew._cache.QWIX_RULES`), which
-    JAX may trace after Qwix's interception ended with the call, and the scope Qwix's rule answers in."""
-    rules = tuple((op, _rule_now(op)) for op in _RULED)
-    return None if all(rule is None for _, rule in rules) else rules
+def held_rules() -> tuple:
+    """Qwix's rule of each op a quantized site reads, as it answers here: within a declared derivative's rule
+    the rules its call held (`dew._cache.QWIX_RULES`: none among them as authoritative), where no provider
+    entered since the rule began (the live rules as they stood then, `QWIX_AROUND`); else the live ones
+    (`live_rules`). What a declared call carries to its reverse, which JAX may trace past Qwix's
+    interception or within another provider's module, and the scope Qwix's rule answers in."""
+    from dew._cache import QWIX_AROUND, QWIX_RULES
+
+    live = live_rules()
+    return QWIX_RULES.value if QWIX_RULES.value is not None and live == QWIX_AROUND.value else live
+
+
+def _rule_now(op: str):
+    """Qwix's rule for `op` as it answers here (`held_rules`)."""
+    return next((rule for name, rule in held_rules() if name == op), None)
 
 
 @_facts.scoped_fact(held_rules)

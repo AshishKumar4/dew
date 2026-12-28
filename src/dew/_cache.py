@@ -1447,6 +1447,11 @@ QWIX_RULES = _context(None)
 call to a rule JAX traces past it (`captured`: its reverse, once Qwix's interception ended with the call),
 so the reverse reads the rules its call did; registered after `STAGE_SITES` so existing labels never shift."""
 
+QWIX_AROUND = _context(None)
+"""Qwix's live rules as they stood where a declared derivative's rule began (`dew.nn.precision.live_rules`):
+its held rules (`QWIX_RULES`) answer while the live ones still are these, a provider entered within the rule
+its own; registered after `QWIX_RULES` so existing labels never shift."""
+
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX
 keys its trace caches on their values' identities so a cached trace records again, and the program is the
