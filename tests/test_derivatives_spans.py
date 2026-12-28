@@ -73,6 +73,46 @@ def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it
     assert run(changed) == (3 * scale, {})
 
 
+@pytest.mark.parametrize("binding", ["caller", "nested", "whole"])
+def test_a_marked_span_reading_a_banks_dispatch_holds_across_tables_that_dispatch_it_alike(binding, traces):
+    """A span reading an expert bank's dispatch depends on that bank's entry alone: held across tables that
+    dispatch it alike, traced again where its entry changes. A block within binding its own dispatches
+    answers its reads itself, never as its caller's; a span reading the table whole depends on it whole."""
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    bank, other = ("params", "layers_0", "moe", "wi"), ("params", "layers_1", "moe", "wi")
+
+    def scaled(x):
+        jax.monitoring.record_event("/test/span", body="scaled")
+        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+        if binding == "whole":
+            return x * (2.0 if sharding.current_dispatches().get(bank) == "exchange" else 3.0)
+        result = x * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
+        if binding == "caller":
+            return result
+        with sharding.boxed(sharding.current_boxes(), {bank: "exchange"}):
+            inner = sharding.declared_dispatch(keys)
+        return result * (5.0 if inner == "exchange" else 7.0)
+
+    span = derivatives.marked(Algebra(), scaled)
+    x = jnp.ones((4, 8), jnp.float32)
+
+    def run(dispatches):
+        with sharding.boxed({}, dispatches):
+            made = jax.jit(lambda value: span(value))(x)
+        return float(made[0, 0]), traces()
+
+    first, changed = {bank: "exchange"}, {bank: "global"}
+    scale = 5 if binding == "nested" else 1
+    assert run(first) == (2 * scale, {"scaled": 1})
+    if binding == "caller":
+        assert run({**first, other: "global"}) == (2.0, {})
+    assert run(changed) == (3 * scale, {"scaled": 1})
+    assert run(first) == (2 * scale, {})
+    assert run(changed) == (3 * scale, {})
+
+
 def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):
     """A mesh operation binds only its constants. Fresh inputs and their gradients use the held span."""
     from dew.mesh import over_arrays
@@ -280,6 +320,106 @@ def test_a_marked_span_holds_a_program_for_each_answer_of_a_context_it_reads_as_
         assert run() == ([2.0, 3.0, 5.0], {})
 
 
+def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(traces):
+    """A declared derivative whose rule alone reads a fact (a projection's role) takes the answer its call
+    stood in (`_cache.captured`): a marked span calling it holds a program for each answer, each
+    traced once and taken again at every later call under it, and a call inside a checkpoint's or a loop's
+    body setting its own role, whose rule JAX traces after the body's block has closed, takes the body's,
+    while a marked span taking that derivative holds a program for each role it reads itself."""
+    from dew import _cache
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+    from dew.nn.numerics import projection_role
+
+    def slope(primals, tangents, value):
+        del primals, value
+        return tangents[0] * (2.0 if _cache.PROJECTION_ROLE.value == "mlp" else 3.0)
+
+    doubled = derivatives.surrogate(lambda x: x * 2.0, slope)
+
+    def outer(x):
+        jax.monitoring.record_event("/test/span", body="outer")
+        return doubled(x) + 1.0
+
+    span = derivatives.marked(Algebra(), outer)
+    x, direction = jnp.ones((4,), jnp.float32), jnp.ones((4,), jnp.float32)
+    with projection_role("mlp"):
+        jax.make_jaxpr(span)(x)
+    assert traces() == {"outer": 1}
+    for role, rate, traced in (("router", 3.0, {"outer": 1}), ("mlp", 2.0, {}), ("router", 3.0, {}),
+                               ("mlp", 2.0, {})):
+        with projection_role(role):
+            tangent = jax.jvp(span, (x,), (direction,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4,), rate, np.float32))
+        assert traces() == traced, role
+
+    def body(x):
+        # The declared derivative called afresh, its rule traced by no earlier call.
+        with projection_role("mlp"):
+            return doubled(x)
+
+    def taking(staged):
+        # A held span reading the role itself and taking a deferred derivative whose rule runs under the
+        # body's role: keyed on its own answer, never on the one the rule's restored context gave.
+        def taken(x):
+            jax.monitoring.record_event("/test/span", body="taken")
+            return (7.0 if _cache.PROJECTION_ROLE.value == "mlp" else 11.0) * x + jax.jvp(
+                staged, (x,), (direction,))[1]
+
+        return derivatives.marked(Algebra(), taken)
+
+    def calling(span):
+        # A fresh caller at each call, so each takes the span anew.
+        return jax.jit(lambda x: span(x))
+
+    for staged in (jax.checkpoint(body), lambda x: jax.lax.scan(lambda carry, _: (carry, body(carry)), x,
+                                                                 length=1)[1][0]):
+        with projection_role("router"):
+            tangent = jax.jvp(staged, (x,), (direction,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4,), 2.0, np.float32))
+        assert traces() == {}
+        held = taking(staged)
+        for role, value, traced in (("router", 13.0, {"taken": 1}), ("mlp", 9.0, {"taken": 1}),
+                                    ("router", 13.0, {}), ("mlp", 9.0, {})):
+            with projection_role(role):
+                made = calling(held)(x)
+            np.testing.assert_array_equal(np.asarray(made), np.full((4,), value, np.float32))
+            assert traces() == traced, role
+
+
+def test_a_linear_maps_rules_read_the_facts_its_call_stood_in(traces):
+    """A linear map whose output's type is given, so no trace of it where it is called reads the role its
+    functions read: it expands and transposes under the context its call stood in (`_cache.captured`), and a
+    marked span calling it holds a program for each role, each traced once and taken again, its value and
+    its cotangent scaled by its own."""
+    from dew import _cache
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import projection_role
+
+    def scaled(residuals, x):
+        del residuals
+        return x * (2.0 if _cache.PROJECTION_ROLE.value == "mlp" else 3.0)
+
+    def mapped(x):
+        jax.monitoring.record_event("/test/span", body="mapped")
+        return generation.linear_map(scaled, scaled, (), x, out_aval=jax.typeof(x))
+
+    span = derivatives.marked(Algebra(), mapped)
+    x = jnp.ones((4,), jnp.float32)
+    with projection_role("mlp"):
+        jax.make_jaxpr(span)(x)
+    assert traces() == {"mapped": 1}
+    for role, rate, traced in (("router", 3.0, {"mapped": 1}), ("mlp", 2.0, {}), ("router", 3.0, {})):
+        with projection_role(role):
+            value, pulled = jax.vjp(jax.jit(lambda x: span(x)), x)
+            (cotangent,) = pulled(jnp.ones_like(x))
+        np.testing.assert_array_equal(np.asarray(value), np.full((4,), rate, np.float32))
+        np.testing.assert_array_equal(np.asarray(cotangent), np.full((4,), rate, np.float32))
+        assert traces() == traced, role
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(traces):
     """A marked span traced inside a decoder's scanned run (`sharding._SCANNED_RUNS`, read only as facts) keys
@@ -385,3 +525,22 @@ with sharding.scanned_run(("backbone", "layers_4_6"), 4):
 print(json.dumps([outside, inside]))
 """, str(record), platforms="cpu")
     assert answers == [True, False]
+
+
+def test_a_trees_holes_take_a_mask_as_they_take_a_predicate():
+    """`programs.holes` keeps the leaves a mask marks (one bool per leaf in JAX's flatten order, a dict's by
+    its sorted keys) as it keeps those a predicate selects, equal leaves apart by their places, its `fill`
+    putting values back in those places and every other leaf as it was; a mask shorter or longer than the
+    leaves refused (row 8839)."""
+    from dew.nn import programs
+
+    tree = ({"b": 7, "a": 7}, [7, 4.0])
+    # Flatten order: a's 7, b's 7, the list's 7, 4.0.
+    kept, fill = programs.holes(tree, [False, True, False, True])
+    assert kept == [7, 4.0]
+    assert fill([20, 30]) == ({"b": 20, "a": 7}, [7, 30])
+    by_predicate, _ = programs.holes(tree, lambda leaf: leaf == 4.0)
+    assert by_predicate == [4.0]
+    for mask in ([True, False], [True, False, False, False, True]):
+        with pytest.raises(ValueError):
+            programs.holes(tree, mask)

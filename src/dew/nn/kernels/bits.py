@@ -1,11 +1,9 @@
-"""Bit-level forms (docs/design/algebra.md §7): a declared transform of a stored word into the registers a
-kernel's arithmetic reads, a low-precision format's decode among them, and its cheapest instruction form over
-a GPU's integer pipes, found by an exhaustive search ordered by price and proven exact on every word.
+"""Bit-level forms (docs/design/algebra.md §7): a stored word's instruction form into the registers a kernel's
+arithmetic reads, a low-precision format's decode or encode, over a GPU's integer pipes, checked in with its
+encoder and proven exact on every word by its tests.
 
-A transform is GF(2)-linear: each bit a consumer reads is the parity of some of the input's bits, so a
-format's decode, its codes placed where the consumer's multiply reads them, is one (`BitTransform.placed`).
-Where its layout is free, the stored word may be any invertible re-encoding of the input, chosen with the
-form: its encoder runs once where the weights are stored, the decoder each time they are read."""
+A decode's layout may be free: the stored word any invertible re-encoding of the input, chosen with the form,
+its encoder run once where the weights are stored and the decoder each time they are read."""
 
 from __future__ import annotations
 
@@ -13,9 +11,8 @@ import dataclasses
 import enum
 import functools
 import hashlib
-import itertools
 import operator
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import jax
@@ -48,9 +45,9 @@ class Unit(enum.Enum):
 class BitOp(enum.Enum):
     """An instruction of the vocabulary, as SASS names it, and the pipes that can issue it (`units`). The
     first four are GF(2)-linear maps of their operands' words (`linear`), a shift's amount and a mask
-    immediates: the linear search's (`synthesized`) and proof's (`proven`). The rest are the integer pipes'
-    arithmetic a form that is not linear takes (an encode's rounding and saturation), proven against its
-    reference on every word (row 4050); their immediate an operand where they take one."""
+    immediates: a decode's. The rest are the integer pipes' arithmetic a form that is not linear takes (an
+    encode's rounding and saturation), proven against its reference on every word (row 4050); their immediate
+    an operand where they take one."""
 
     SHR = "shf.r.u32"      # a logical right shift: SHF on the ALU, or IMAD.HI.U32 by 2^(32-c) on the FMA pipe
     ROTR = "shf.r.w.u32"   # a right rotation: SHF's funnel shift of the word with itself, the ALU's alone
@@ -192,11 +189,6 @@ def _permuted[Words: (np.ndarray, jax.Array)](operands: Sequence[Words], selecto
     return value
 
 
-def _bits(mask: int) -> list[int]:
-    """The set bits of `mask`, lowest first."""
-    return [bit for bit in range(WORD) if mask >> bit & 1]
-
-
 def _parities[Words: (np.ndarray, jax.Array)](words: Words, rows: Sequence[int], xp=np) -> Words:
     """Each of `words`, unsigned integers of `xp` (NumPy, or `jax.numpy` for a kernel's prepare step), mapped
     by `rows` (its bit `j` the parity of the word's bits in `rows[j]`): the one evaluation of an encoder."""
@@ -206,89 +198,6 @@ def _parities[Words: (np.ndarray, jax.Array)](words: Words, rows: Sequence[int],
         bit = xp.bitwise_count(words & word(row)).astype(words.dtype) & word(1)
         out |= bit << word(index)
     return out
-
-
-def _inverse(rows: Sequence[int]) -> tuple[int, ...] | None:
-    """The inverse of the square GF(2) map `rows` (output bit `j` the parity of the input's bits in
-    `rows[j]`), in the same form, or None where it is singular."""
-    size = len(rows)
-    augmented = [(row, 1 << index) for index, row in enumerate(rows)]
-    for column in range(size):
-        pivot = next((index for index in range(column, size) if augmented[index][0] >> column & 1), None)
-        if pivot is None:
-            return None
-        augmented[column], augmented[pivot] = augmented[pivot], augmented[column]
-        row, image = augmented[column]
-        for index in range(size):
-            if index != column and augmented[index][0] >> column & 1:
-                augmented[index] = (augmented[index][0] ^ row, augmented[index][1] ^ image)
-    # Row `j` now reads input bit `j` alone, its image the output bits whose parity it is: the inverse's row.
-    return tuple(image for _, image in augmented)
-
-
-def _composed(outer: Sequence[int], inner: Sequence[int]) -> tuple[int, ...]:
-    """`outer` after `inner`, both GF(2) maps as rows."""
-    return tuple(_parity_of(outer_row, inner) for outer_row in outer)
-
-
-def _parity_of(row: int, inner: Sequence[int]) -> int:
-    """The row reading, through `inner`, the parity of `inner`'s outputs at `row`'s bits."""
-    out = 0
-    for bit in _bits(row):
-        out ^= inner[bit]
-    return out
-
-
-@dataclasses.dataclass(frozen=True)
-class BitTransform:
-    """A declared GF(2)-linear transform of a `width`-bit input into registers, register `i`'s bits at
-    `outputs[i]` (a mask: the bits its consumer reads, every other bit zero), each the parity of the input's
-    bits its row names (`rows`: register by register, each mask's bits lowest first). `free`: the stored word
-    may be any invertible re-encoding of the input (its encoder run where the weights are stored), so a form
-    need only read its bits back in some order; else the stored word is the input. `units`: the pipes its
-    form may issue on (the ALU always, which issues every LOP3; a consumer whose own math holds the FMA pipe
-    keeps its decode off it). `fragments`: each consumer's MMA fragment layout its registers are read in, by
-    the consumer's name, the MMA that issues them (`wgmma`, whatever family feeds it: algebra.md 7.4): a
-    consumer reads its own entry and refuses a transform naming none for it, so a new consumer's fragment is
-    a new entry here, no second declaration."""
-
-    name: str
-    width: int
-    outputs: tuple[int, ...]
-    rows: tuple[int, ...]
-    free: bool = True
-    units: frozenset[Unit] = frozenset(Unit)
-    fragments: Mapping[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False)
-
-    def __post_init__(self):
-        if not 0 < self.width <= WORD or len(self.rows) != sum(len(_bits(mask)) for mask in self.outputs):
-            raise ValueError(f"{self.name}: a row for each of its outputs' bits, over at most {WORD} bits")
-        if any(row >> self.width for row in self.rows):
-            raise ValueError(f"{self.name}: a row reads a bit past its {self.width}-bit input")
-        if self.free and (len(self.rows) != self.width or _inverse(self.rows) is None):
-            raise ValueError(f"{self.name}: a free layout reads each of its input's bits back exactly once")
-        if Unit.ALU not in self.units:
-            raise ValueError(f"{self.name}: every form masks on the ALU, which its units leave out")
-
-    @classmethod
-    def placed(cls, name: str, width: int, outputs: Sequence[int], placement: Mapping[int, tuple[int, int]],
-               *, free: bool = True, fragments: Mapping[str, str] | None = None) -> BitTransform:
-        """A bit placement: input bit `j` read at register `placement[j][0]`'s bit `placement[j][1]`, a
-        format's decode, its codes' fields placed where the consumer's arithmetic reads them."""
-        source = {target: bit for bit, target in placement.items()}
-        rows = tuple(1 << source[register, bit] if (register, bit) in source else 0
-                     for register, mask in enumerate(outputs) for bit in _bits(mask))
-        return cls(name, width, tuple(outputs), rows, free, fragments=dict(fragments or {}))
-
-    def applied(self, inputs: np.ndarray) -> tuple[np.ndarray, ...]:
-        """Each register the transform gives each of `inputs`."""
-        values, rows = [], iter(self.rows)
-        for mask in self.outputs:
-            out = np.zeros_like(inputs)
-            for bit in _bits(mask):
-                out |= (np.bitwise_count(inputs & np.uint64(next(rows))) & np.uint64(1)) << np.uint64(bit)
-            values.append(out)
-        return tuple(values)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -364,7 +273,8 @@ class BitForm:
     def values(self, words: jax.Array, dtype) -> jax.Array:
         """The `dtype` elements the registers of each stored word of `words` (uint32, `[..., c]`) hold
         (`traced`), register by register and each register's low bits first: `[..., c * n]`, `n` the
-        registers' elements a word (a decode's elements in their natural order, `NVFP4_BFLOAT16`'s eight)."""
+        registers' elements a word (a decode's elements in their natural order, `NVFP4_BFLOAT16_FORM`'s
+        eight)."""
         registers = jnp.stack(self.traced(words), axis=-1)
         return jax.lax.bitcast_convert_type(registers, dtype).reshape(*words.shape[:-1], -1)
 
@@ -466,254 +376,6 @@ issues as SHF on the ALU, and a multiply by a power of two as `mul`, which it is
 SASS: ptxas chooses the final instructions, which the consumer's compile report shows."""
 
 
-class Unproven(ValueError):
-    """A form that does not compute its transform on some word."""
-
-
-def proven(transform: BitTransform, form: BitForm) -> None:
-    """Prove `form` computes `transform` on every input, or raise `Unproven`: a form of linear instructions
-    (`BitOp.linear`) and its encoder are linear maps, and two linear maps that agree on each basis word agree
-    on all 2^width; the input's every word is checked besides where it has 16 bits or fewer. Bits outside a
-    register's mask are proven zero by the same argument. A fixed layout's encoder must be the identity: its
-    form reads the input as stored. A form with an instruction that is not linear is proven against its
-    reference on every word instead (its consumer's test), never here."""
-    if not all(step.op.linear for step in form.steps):
-        raise Unproven(f"{transform.name}: a form not linear proves on every word, not on a basis")
-    identity = tuple(1 << bit for bit in range(transform.width))
-    if len(form.encoder) != transform.width or (not transform.free and form.encoder != identity):
-        raise Unproven(f"{transform.name}: its form reads a stored word its layout does not store")
-    inputs = (np.arange(1 << transform.width, dtype=np.uint64) if transform.width <= 16
-              else np.array([1 << bit for bit in range(transform.width)], dtype=np.uint64))
-    got = form.decoded(form.encoded(inputs))
-    for register, (value, expected) in enumerate(zip(got, transform.applied(inputs), strict=True)):
-        wrong = np.flatnonzero(value != expected)
-        if wrong.size:
-            raise Unproven(f"{transform.name}: register {register} of input {int(inputs[wrong[0]]):#x} is "
-                           f"{int(value[wrong[0]]):#x}, not {int(expected[wrong[0]]):#x}")
-
-
-class _Shift(NamedTuple):
-    """A value a form's registers read besides the stored word: a right shift or rotation of it, or a left
-    shift of it or of the right one (`base`: 0 the stored word, 1 the right shift), by `amount`; and the input
-    bit each of its bits is (`bits`, -1 a zero)."""
-
-    op: BitOp
-    base: int
-    amount: int
-    bits: tuple[int, ...]
-
-
-def _stored(width: int) -> tuple[int, ...]:
-    """The input bit each bit of a `width`-bit stored word is in its register (-1 a zero past it)."""
-    return tuple(t if t < width else -1 for t in range(WORD))
-
-
-class _Shape(NamedTuple):
-    """A form's shifts: its right-moving source's (`right`, None for none) and its count of left shifts."""
-
-    right: BitOp | None
-    lefts: int
-
-
-def _shifted(bits: Sequence[int], op: BitOp, amount: int) -> tuple[int, ...]:
-    """The input bit each bit of a value is, the value `bits` shifted by `op`."""
-    if op is BitOp.SHR:
-        return tuple(bits[t + amount] if t + amount < WORD else -1 for t in range(WORD))
-    if op is BitOp.ROTR:
-        return tuple(bits[(t + amount) % WORD] for t in range(WORD))
-    return tuple(bits[t - amount] if t >= amount else -1 for t in range(WORD))
-
-
-def _priced(shape: _Shape, registers: int, units: frozenset[Unit]) -> tuple[tuple[int, int], int]:
-    """A shape's price (`priced`, a form's of it) with one LOP3 a register, and its shifts on the ALU: a
-    rotation there (the ALU's alone), the rest split so the two pipes balance, or all of them where `units`
-    holds no FMA."""
-    shifts = (shape.right is not None) + shape.lefts
-    rotations = int(shape.right is BitOp.ROTR)
-    on_alu = (shifts if Unit.FMA not in units
-              else min(shifts, max(rotations, -(-(shifts - registers) // 2))))
-    return priced(Work(integer_operations=registers + on_alu, integer_multiply_adds=shifts - on_alu)), on_alu
-
-
-def _configs(shape: _Shape, reach: int, width: int) -> Iterator[list[_Shift]]:
-    """Every shift set of `shape` over a `width`-bit stored word: its right shift by each amount (first), and
-    each choice of left shifts of the stored word or the right shift by at most `reach`."""
-    stored = _stored(width)
-    rights = ([None] if shape.right is None
-              else [_Shift(shape.right, 0, amount, _shifted(stored, shape.right, amount))
-                    for amount in range(1, WORD)])
-    for right in rights:
-        bases = [stored] if right is None else [stored, right.bits]
-        lefted = [_Shift(BitOp.SHL, index, amount, _shifted(bits, BitOp.SHL, amount))
-                  for index, bits in enumerate(bases) for amount in range(1, reach + 1)]
-        for chosen in itertools.combinations(lefted, shape.lefts):
-            yield [*([] if right is None else [right]), *chosen]
-
-
-def _covered(transform: BitTransform, shifts: Sequence[_Shift]) -> bool:
-    """Whether the stored word and `shifts` can read every input bit back where the registers read (a free
-    layout's necessary condition): a register's bit is a parity of the sources' bits at its place, so each
-    place holds at most as many independent rows as registers read it and as distinct bits the sources hold
-    there."""
-    readers: dict[int, int] = {}
-    for mask in transform.outputs:
-        for t in _bits(mask):
-            readers[t] = readers.get(t, 0) + 1
-    sources = (_stored(transform.width), *(shift.bits for shift in shifts))
-    held = {t: {bits[t] for bits in sources} - {-1} for t in readers}
-    reached = set().union(*held.values())
-    return (len(reached) >= transform.width
-            and sum(min(count, len(held[t])) for t, count in readers.items()) >= transform.width)
-
-
-def _independent(basis: dict[int, int], rows: Sequence[int]) -> dict[int, int] | None:
-    """`basis` (pivot bit to row, each row free of the others' pivots) grown by `rows`, or None where one of
-    them is spanned by the rest."""
-    grown = dict(basis)
-    for row in rows:
-        for pivot, pivot_row in grown.items():
-            if row >> pivot & 1:
-                row ^= pivot_row
-        if not row:
-            return None
-        pivot = row.bit_length() - 1
-        for other, other_row in list(grown.items()):
-            if other_row >> pivot & 1:
-                grown[other] = other_row ^ row
-        grown[pivot] = row
-    return grown
-
-
-def _registers(transform: BitTransform, shifts: Sequence[_Shift]) -> Iterator[list[tuple[int, int]]]:
-    """Each assignment of a LOP3 a register, `mask & (u ^ v)` or `mask & u` (a pair `(u, u)`) over the
-    sources (0 the stored word, `i + 1` shift `i`) and the registers before it, under which the form reads the
-    transform back: its registers' rows the transform's own (a fixed layout's, its mask narrowed to the bits
-    its transform does not hold zero, `_narrowed`) or independent (a free one's), and every shift read,
-    directly or through a shift or a register reading it (else a cheaper set reads the same)."""
-    masks = [_bits(mask) for mask in transform.outputs]
-    wanted = _wanted(transform)
-    sources = [_stored(transform.width), *(shift.bits for shift in shifts)]
-    count = len(sources)
-    bases = {shift.base for shift in shifts if shift.op is BitOp.SHL and shift.base}
-    needed = frozenset(range(1, count)) - bases
-
-    def search(index: int, built: list[list[int]], chosen: list[tuple[int, int]], basis: dict[int, int],
-               read: frozenset[int]) -> Iterator[list[tuple[int, int]]]:
-        if index == len(masks):
-            if read >= needed:
-                yield list(chosen)
-            return
-        place = masks[index]
-        # A register reads an earlier one at its own mask's bits: the earlier one's rows where the masks meet.
-        rows_of = [[1 << bits[t] if bits[t] >= 0 else 0 for t in place] for bits in sources]
-        rows_of += [[built[j][masks[j].index(t)] if t in masks[j] else 0 for t in place]
-                    for j in range(index)]
-        # Registers of one mask that read sources alone are interchangeable: their pairs in increasing order.
-        floor = (chosen[-1] if transform.free and index and masks[index] == masks[index - 1]
-                 and chosen[-1][1] < count else (0, 0))
-        for first in range(count + index):
-            for second in range(first, count + index):
-                if (second == first and first >= count) or (second < count and (first, second) < floor):
-                    continue   # a register copied, or a reordering of one already tried
-                rows = (rows_of[first] if second == first
-                        else [a ^ b for a, b in zip(rows_of[first], rows_of[second], strict=True)])
-                if transform.free:
-                    grown = _independent(basis, rows)
-                    if grown is None:
-                        continue
-                else:
-                    rows = [row if want else 0 for row, want in zip(rows, wanted[index], strict=True)]
-                    if tuple(rows) != wanted[index]:
-                        continue
-                    grown = basis
-                reads = read | {arg for arg in (first, second) if arg < count}
-                yield from search(index + 1, [*built, rows], [*chosen, (first, second)], grown, reads)
-
-    yield from search(0, [], [], {}, frozenset())
-
-
-def _wanted(transform: BitTransform) -> list[tuple[int, ...]]:
-    """The transform's rows, register by register."""
-    starts = list(itertools.accumulate((len(_bits(mask)) for mask in transform.outputs), initial=0))
-    return [transform.rows[starts[i]:starts[i + 1]] for i in range(len(transform.outputs))]
-
-
-def _narrowed(transform: BitTransform, register: int) -> int:
-    """Register `register`'s LOP3 mask: its output mask, a fixed layout's without the bits its transform
-    holds zero, which the mask zeroes as it masks the rest."""
-    mask = transform.outputs[register]
-    if transform.free:
-        return mask
-    return sum(1 << t for t, row in zip(_bits(mask), _wanted(transform)[register], strict=True) if row)
-
-
-def _form(transform: BitTransform, shifts: Sequence[_Shift], on_alu: int,
-          registers: Sequence[tuple[int, int]]) -> BitForm:
-    """The form of `shifts` (each a step, `on_alu` of them on the ALU, a rotation first) and `registers`, its
-    encoder solved from its map (a free layout's) or the identity."""
-    alu = set(sorted(range(len(shifts)), key=lambda index: shifts[index].op is not BitOp.ROTR)[:on_alu])
-    steps = [BitStep(shift.op, (shift.base,), shift.amount, Unit.ALU if index in alu else Unit.FMA)
-             for index, shift in enumerate(shifts)]
-    sources = len(shifts) + 1
-    outputs: list[int] = []
-    for register, (first, second) in enumerate(registers):
-        ids = tuple(arg if arg < sources else outputs[arg - sources]
-                    for arg in ((first,) if first == second else (first, second)))
-        steps.append(BitStep(BitOp.LOP3, ids, _narrowed(transform, register), Unit.ALU))
-        outputs.append(len(steps))
-    plain = BitForm(tuple(steps), tuple(outputs), tuple(1 << bit for bit in range(transform.width)))
-    if not transform.free:
-        return plain
-    # The form's map from the stored word to the bits the registers hold, inverted: the encoder is that
-    # inverse after the transform.
-    basis = np.array([1 << bit for bit in range(transform.width)], dtype=np.uint64)
-    decoded = plain.decoded(basis)
-    read = tuple(sum(((int(decoded[register][bit]) >> t) & 1) << bit for bit in range(transform.width))
-                 for register, mask in enumerate(transform.outputs) for t in _bits(mask))
-    inverse = _inverse(read)
-    if inverse is None:
-        raise Unproven(f"{transform.name}: a free form's registers read its stored bits back twice")
-    return dataclasses.replace(plain, encoder=_composed(inverse, transform.rows))
-
-
-def synthesized(transform: BitTransform, *, right: bool = True, lefts: int = 3,
-                reach: int = WORD - 1) -> BitForm:
-    """The cheapest proven form of `transform` (`BitForm.price`) of one LOP3 a register over the stored word,
-    at most one right shift or rotation of it by any amount (`right`) and `lefts` left shifts of it or of
-    that, each by at most `reach` places, each shift on the pipe that balances the two among the transform's
-    `units`: the search walks shapes in increasing price and returns the first form found, proven (`proven`).
-    Raises LookupError where no form within the bounds computes it."""
-    registers, units = len(transform.outputs), transform.units
-    shapes = [_Shape(op, count) for op in (None, *((BitOp.SHR, BitOp.ROTR) if right else ()))
-              for count in range(lefts + 1)]
-    for shape in sorted(shapes, key=lambda shape: _priced(shape, registers, units)[0]):
-        on_alu = _priced(shape, registers, units)[1]
-        for shifts in _configs(shape, reach, transform.width):
-            if transform.free and not _covered(transform, shifts):
-                continue
-            for assignment in itertools.islice(_registers(transform, shifts), 1):
-                form = _form(transform, shifts, on_alu, assignment)
-                proven(transform, form)
-                return form
-    raise LookupError(f"{transform.name}: no form of {lefts} left shifts within {reach} places computes it")
-
-
-# E2M1 (OCP Microscaling Formats v1.0, 5.3.3): a mantissa bit, two exponent bits of bias 1, a sign; each
-# field's bit in a bfloat16 half, so the half times 2^126 is the code's value (a zero exponent a subnormal of
-# both).
-_E2M1_IN_BFLOAT16 = {0: 6, 1: 7, 2: 8, 3: 15}
-
-NVFP4_BFLOAT16 = BitTransform.placed(
-    "nvfp4-bf16", WORD, (0x81C081C0,) * 4,
-    {4 * code + field: (code // 2, 16 * (code % 2) + bit)
-     for code in range(8) for field, bit in _E2M1_IN_BFLOAT16.items()},
-    fragments={"wgmma": "wgmma"})
-"""Eight E2M1 codes of a word in their natural order (code `i` at bits `4i` to `4i + 3`: a byte's low nibble
-the earlier element), decoded into four registers of two bfloat16s, code `2i` the low half of register `i` and
-`2i + 1` the high, each the code's value times 2^-126: the exponent's bias, which the block scale's multiply
-takes (the GEMM template's matrix-operand hook, algebra.md 7.4). Its layout is free; its consumer, the packed
-GEMM on the warpgroup MMA (`wgmma`), reads its registers in that MMA's fragment layout."""
-
 NVFP4_BFLOAT16_FORM = BitForm(
     steps=(BitStep(BitOp.ROTR, (0,), 6, Unit.ALU), BitStep(BitOp.SHL, (0,), 2, Unit.FMA),
            BitStep(BitOp.SHL, (0,), 6, Unit.FMA), BitStep(BitOp.SHL, (1,), 2, Unit.FMA),
@@ -723,26 +385,20 @@ NVFP4_BFLOAT16_FORM = BitForm(
              0x4040001, 0x20000808, 0x4010000, 0x8020002, 0x4000001, 0x8000000, 0x4040005, 0x20000008,
              0x40001000, 0x80002020, 0x40404010, 0x20080008, 0x10000000, 0x20000000, 0x40000000, 0x80000020,
              0x40400010, 0x2008080, 0x40100000, 0x80200020, 0x40000010, 0x80000000, 0x40400050, 0x2000080))
-"""`NVFP4_BFLOAT16`'s form as `synthesized(NVFP4_BFLOAT16, reach=6)` finds it, checked in so a kernel reads it
-without searching: a rotation by 6 and left shifts by 2 and 6 and of the rotation's by 2 (on the FMA pipe),
-four masked XORs, the fp4 challenge's price (5 issues on the busiest pipe, 8 instructions). Its encoder is
-the stored layout's version: weights stored in it decode by this form alone."""
+"""Eight E2M1 codes of a word in their natural order (code `i` at bits `4i` to `4i + 3`) decoded into four
+registers of two bfloat16s, each the code's value times 2^-126: a rotation by 6 and left shifts by 2 and 6 and
+of the rotation's by 2 (on the FMA pipe), four masked XORs (5 issues on the busiest pipe, 8 instructions). Its
+encoder is the stored layout's version: weights stored in it decode by this form alone."""
 
-
-E4M3_SCALE = BitTransform.placed(
-    "e4m3-scale", 8, (0x87F00000,), {**{bit: (0, 20 + bit) for bit in range(7)}, 7: (0, 31)}, free=False)
-"""A block scale's E4M3 code (the low byte of a 32-bit word) decoded into a float32 register, the code's value
-times 2^-120: its fields placed where float32's own lie, mantissa at bits 20 to 22,
-exponent at 23 to 26, sign at 31. Its layout is fixed: a form may re-encode a format's codes, never its
-scales, which feed the GEMM template's promotion and epilogue as stored (algebra.md 7.4)."""
 
 E4M3_SCALE_FORM = BitForm(
     steps=(BitStep(BitOp.SHR, (0,), 3, Unit.ALU), BitStep(BitOp.SHL, (0,), 20, Unit.FMA),
            BitStep(BitOp.SHL, (1,), 27, Unit.FMA), BitStep(BitOp.LOP3, (2, 3), 0x87F00000, Unit.ALU)),
     outputs=(4,),
     encoder=(1, 2, 4, 8, 16, 32, 64, 128))
-"""`E4M3_SCALE`'s form as `synthesized(E4M3_SCALE)` finds it, checked in: a right shift by 3, left shifts of
-the code by 20 and of that by 27 (on the FMA pipe), one masked XOR (2 issues on the busiest pipe, 4
+"""A block scale's E4M3 code (the low byte of a word) decoded into a float32 register, its fields where
+float32's lie, the code's value times 2^-120: a right shift by 3, left shifts of the code by 20 and of that by
+27 (on the FMA pipe), one masked XOR (2 issues on the busiest pipe, 4
 instructions, 2 live registers); its encoder the identity, its layout fixed."""
 
 
@@ -783,7 +439,7 @@ def e8m0_decoded(codes: jax.Array) -> jax.Array:
 
 NVFP4_OWED = 2.0 ** 8
 """The factor an NVFP4 tile's decode (`nvfp4_decoded`) owes its values, which the epilogue's fp32 scale takes:
-a prologue restores each code to float32 from the form's decode (`code 2^-126`, `NVFP4_BFLOAT16`,
+a prologue restores each code to float32 from the form's decode (`code 2^-126`, `NVFP4_BFLOAT16_FORM`,
 `nvfp4_codes`), multiplies it by its block scale over 2^8 and narrows the product to bfloat16, exact and
 within bfloat16's range, so the tile is the values over 2^8."""
 
@@ -791,7 +447,7 @@ within bfloat16's range, so the tile is the values over 2^8."""
 def nvfp4_decoded(words: jax.Array, scales: jax.Array) -> jax.Array:
     """An NVFP4 tile in bfloat16, each value its E2M1 code times its block's E4M3 scale over `NVFP4_OWED`,
     exactly: `words` `[depth / 8, columns]` uint32, each the stored word of a column's eight consecutive
-    codes along the depth in their own order, as `nvfp4_quantized` packs them (a GEMM's staged words, whose
+    codes along the depth in their own order, as `packed` packs them (a GEMM's staged words, whose
     depths are permuted, are read by `dew.nn.kernels.formats.NvFp4.decoded`), and `scales` `[depth / 16,
     columns]` float8_e4m3fn, one for each sixteen (`product.NVFP4.depth`, the format's one statement of
     its block); `[depth, columns]`: the code restored from its decode (`nvfp4_codes`) times its scale over
@@ -978,13 +634,6 @@ def packed[Words: (np.ndarray, jax.Array)](codes: Words, minifloat: Minifloat, x
     natural = functools.reduce(operator.or_, (grouped[..., place].astype(xp.uint32)
                                               << xp.uint32(minifloat.width * place) for place in range(per)))
     return _parities(natural, NVFP4_BFLOAT16_FORM.encoder, xp) if minifloat == E2M1 else natural
-
-
-def nvfp4_quantized(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """A tile `x` `[depth, columns]` of float32 values as NVFP4 (`nvfp4_coded`), its codes packed
-    (`[depth / 8, columns]` uint32, the stored order `nvfp4_decoded` reads)."""
-    codes, scales, tensor = nvfp4_coded(x)
-    return packed(codes.T, E2M1).T, scales, tensor
 
 
 def nvfp4_tensor_scale(largest: jax.Array, quotient=None) -> jax.Array:

@@ -58,7 +58,7 @@ from dew.objectives.passes import PassWeights, weighed
 from dew.objectives.refinement import (
     Ends,
     RefinementLoss,
-    document_terms,
+    document_sums,
     query_rngs,
     refinement_sums,
     refinement_terms,
@@ -122,11 +122,15 @@ def test_a_documents_term_is_its_blocks_errors_over_their_travel_its_own_tokens_
     error[:, 0, 4] = (5, 5)
     estimate = last + error
     x, y, g = jnp.asarray(first), jnp.asarray(last), jnp.asarray(estimate)
-    terms = document_terms(g, x, y, jnp.asarray(owned), 3)
-    np.testing.assert_array_equal(terms, np.array([2 / 20, 9 / 8, 2 / 32], np.float32))
+    def terms_of(g, x, y):
+        # Each document's errors over its travel: every document here travels.
+        errors, travels = document_sums(g, x, y, jnp.asarray(owned), 3)
+        return errors / travels
+
+    np.testing.assert_array_equal(terms_of(g, x, y), np.array([2 / 20, 9 / 8, 2 / 32], np.float32))
 
     def summed(x, y, g):
-        return jnp.sum(document_terms(g, x, y, jnp.asarray(owned), 3))
+        return jnp.sum(terms_of(g, x, y))
 
     dx, dy, dg = jax.grad(summed, argnums=(0, 1, 2))(x, y, g)
     assert not np.any(np.asarray(dx)) and not np.any(np.asarray(dy)) and np.any(np.asarray(dg))

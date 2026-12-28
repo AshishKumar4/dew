@@ -32,7 +32,6 @@ from dew.data.analysis import STATED_SHARES
 from dew.data.cache import Cache
 from dew.data.compile import compile, fitted, held, iterate, publish, validation
 from dew.data.dataset import (
-    CAPTION,
     DataPartition,
     GlobalStream,
     Loader,
@@ -1059,7 +1058,8 @@ def test_a_ramped_stream_reads_the_flat_streams_records_and_resumes_on_those_it_
     def lengths(captions):
         return {"length": np.asarray([len(caption) for caption in captions], np.int32)}
 
-    captioned = (Pipeline(Memory([{"id": np.int32(1000 + at), CAPTION: f"caption {at}"} for at in range(64)]))
+    rows = [{"id": np.int32(1000 + at), "caption": f"caption {at}"} for at in range(64)]
+    captioned = (Pipeline(Memory(rows))
                  .shuffle(0).repeat().batch(4).map(EncodeCaptions(lengths, declared="lengths@1")))
     for chain in (corpus(1, 64).shuffle(0).repeat().batch(4),
                   corpus(1, 64).repeat().batch(4).shuffle(7, window=3), captioned):

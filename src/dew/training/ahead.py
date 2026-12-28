@@ -503,7 +503,7 @@ class AheadOfTime:
     @property
     def peak_bytes(self) -> int:
         """The bytes one device holds at the step's peak, as the trainer's own fit check reads a
-        step's memory (`dew.training.memory.step_headroom`): its arguments, resident, its outputs that
+        step's memory (`dew.training.memory.step_admitted`): its arguments, resident, its outputs that
         alias none of them, and its temporaries."""
         return self.argument_bytes + self.output_bytes - self.alias_bytes + self.temp_bytes
 

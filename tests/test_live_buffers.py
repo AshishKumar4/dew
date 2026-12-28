@@ -32,7 +32,7 @@ from dew._cache import uncached
 from dew.nn.kernels import generation
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import hlo_module, kernel_launch
-from dew.training.live_buffers import live_intervals, peak_live
+from dew.training.live_buffers import assignment_of
 from dew.training.memory import LiveSet
 
 
@@ -61,8 +61,7 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
         def hlo_modules(self):
             return [module]
 
-    assert peak_live(Stopped()) is None
-    assert live_intervals(Stopped()) is None
+    assert assignment_of(Stopped()) is None
 
 
 def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serialization_does(monkeypatch):
@@ -85,7 +84,7 @@ def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serializat
     with uncached():
         compiled = jax.jit(step, donate_argnums=0).lower(
             jax.ShapeDtypeStruct((8, 8), jnp.float32), jax.ShapeDtypeStruct((4, 8, 8), jnp.float32)).compile()
-    live, described = peak_live(compiled), hlo_instructions(compiled)
+    live, described = assignment_of(compiled).live(), hlo_instructions(compiled)
     runtime = jax.stages.Compiled.runtime_executable
 
     class Held:
@@ -106,7 +105,7 @@ def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serializat
             return [Unserialized(each) for each in self.held.hlo_modules()]
 
     monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", lambda self: Executable(runtime(self)))
-    assert live and peak_live(compiled) == live
+    assert live and assignment_of(compiled).live() == live
     assert hlo_instructions(compiled) == described
     assert not libraries(compiled).at_run
     monkeypatch.undo()
@@ -173,7 +172,7 @@ def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusion
 
     with uncached():
         compiled = jax.jit(read).lower(rows, weight).compile()
-    intervals = live_intervals(compiled)
+    intervals = assignment_of(compiled).intervals()
     assert intervals is not None
     made = [value for interval in intervals for value in interval.fused]
     assert any(value.name == "conv" and value.bytes == 512 * 256 * 4 and value.dims is not None
@@ -194,7 +193,8 @@ def test_a_scans_stack_is_named_by_its_row_whichever_fusion_holds_the_precision_
     rows = jax.ShapeDtypeStruct((16, 512, 256), jnp.float32, sharding=placed)
     weight = jax.ShapeDtypeStruct((256, 256), jnp.float32, sharding=placed)
     with uncached():
-        live = peak_live(jax.jit(jax.grad(scanned_hidden, argnums=1)).lower(rows, weight).compile())
+        compiled = jax.jit(jax.grad(scanned_hidden, argnums=1)).lower(rows, weight).compile()
+        live = assignment_of(compiled).live()
     assert live is not None
     stacked = [buffer for buffer in live if buffer.shape == (16, 512, 256) and buffer.kind != "parameter"]
     assert stacked and all(buffer.names == ("hidden",) for buffer in stacked), live
@@ -223,7 +223,7 @@ def test_routed_rows_sorted_and_summed_on_a_gpu_scale_with_the_rows():
 
     with uncached():
         compiled = jax.jit(routed).lower(rows, keys, weight).compile()
-    intervals = live_intervals(compiled)
+    intervals = assignment_of(compiled).intervals()
     assert intervals is not None
     scaled = frozenset({(0, 0), (1, 0)})
     unknown = [(interval.instruction, interval.op_name, interval.shape, interval.dims)
@@ -372,7 +372,7 @@ def test_a_scans_stack_of_the_batchs_rows_scales_with_them():
     weights = jax.ShapeDtypeStruct((8, 128, 128), jnp.float32)
     with uncached():
         compiled = jax.jit(jax.grad(layered, argnums=1)).lower(rows, weights).compile()
-    live = peak_live(compiled)
+    live = assignment_of(compiled).live()
     assert live is not None
     stacked = [buffer for buffer in live if buffer.shape == (8, 64, 128)]
     assert stacked and all((0, 0) in buffer.dims[1] for buffer in stacked), stacked
@@ -443,7 +443,7 @@ def _launch_intervals(fn, specs, **chosen) -> list:
 
     with generation.chosen(**chosen), uncached():
         compiled = lowered_for(fn, specs, "sm90").compile()
-    intervals = live_intervals(compiled)
+    intervals = assignment_of(compiled).intervals()
     assert intervals is not None
     module = hlo.walk(hlo_module(compiled))
     launches = {instruction.name for computation in module.computations
@@ -615,7 +615,7 @@ def test_a_product_fused_after_partitioning_states_its_work_and_its_output_axes(
     with hlo.modules_held():
         compiled = lowered_for(project, specs, "sm103").compile()
         flops = step_flops(compiled)
-        intervals = live_intervals(compiled)
+        intervals = assignment_of(compiled).intervals()
         launches = {op.name for op in hlo.instructions(hlo_module(compiled))
                     if op.custom_call_target and custom_call_kind(op.custom_call_target) == "rime"}
     work = 2 * rows * depth * width

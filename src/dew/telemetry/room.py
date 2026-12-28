@@ -16,13 +16,13 @@ def admission(stats: CompiledMemory, held: int = 0, built: int = 0) -> tuple[int
     bytes less the `built` bytes of them its first call builds in place; the bytes placed beside its
     temporaries (`placed_beside`: its outputs that write over no donated argument and the `held` bytes kept
     outside it); and its temporaries, one allocation. A step's fit
-    (`dew.training.memory.step_headroom`) and a GPU part's need (tests/model_flows.py's `need`)
+    (`dew.training.memory.step_admitted`) and a GPU part's need (tests/model_flows.py's `need`)
     read it alike."""
     return stats.argument - built, placed_beside(stats, held), stats.temp
 
 
 def placed_beside(stats: CompiledMemory, held: int) -> int:
-    """The bytes a step's fit check places beside its temporaries (`dew.training.memory.step_headroom`): the
+    """The bytes a step's fit check places beside its temporaries (`dew.training.memory.step_admitted`): the
     allocations of its outputs that write over no donated argument, each in the allocator's granules
     (`CompiledMemory.placed`; their bytes, XLA's output less its aliased bytes, where the executable states no
     assignment), and the `held` bytes the loop keeps outside the step (copies, accumulators, a state the

@@ -907,17 +907,49 @@ class _BranchHost(nn.Module):
         return self.proj(inputs=x) if self.keyword else self.proj(x)
 
 
-def _adapted(model, tree, *, contracted=1, rank=2, alpha=4.0, seed=0):
-    """A target on `proj`'s kernel with nonzero factors spliced in, and the
+def _adapted(model, tree, *, contracted=1, rank=2, alpha=4.0, seed=0, name="proj"):
+    """A target on `name`'s kernel with nonzero factors spliced in, and the
     merged base beside it. A fresh adapter's zero B proves nothing."""
     keys = iter(jax.random.split(jax.random.key(seed), 2))
-    shape = tree["params"]["proj"]["kernel"].shape
+    shape = tree["params"][name]["kernel"].shape
     factors = {"lora_A": jnp.asarray(jax.random.normal(next(keys), (*shape[:contracted], rank))),
                "lora_B": jnp.asarray(jax.random.normal(next(keys), (rank, *shape[contracted:])))}
-    adapted_tree = merge(tree, {"params": {"proj": factors}})
-    adapter = Adapter.bound(model, adapted_tree, {("params", "proj"): Target(rank, alpha)}, rslora=False,
+    adapted_tree = merge(tree, {"params": {name: factors}})
+    adapter = Adapter.bound(model, adapted_tree, {("params", name): Target(rank, alpha)}, rslora=False,
                             dropout=0.0, layouts={})
     return adapter, adapter.model, adapted_tree, adapter.merge(adapted_tree)
+
+
+class _ColumnsHost(nn.Module):
+    """A Dew `Dense` named as a scanned run's alias, `layers_0_1`, read by its first two columns
+    (`dense.column_product`) where no interceptor reaches it, else by its whole call."""
+
+    @nn.compact
+    def __call__(self, x):
+        from dew.nn.dense import column_product
+
+        layer = Dense(6, name="layers_0_1")
+        columns = None if self.is_initializing() else column_product(layer, x, ((0, 2),))
+        return layer(x)[..., :2] if columns is None else columns
+
+
+def test_an_adapter_reaches_its_target_by_the_name_it_has():
+    """An adapter's branch reaches a target by the path naming it (`_Branch.reaches`), an ordinary model's
+    module named `layers_0_1` among them: a read of its columns, which a module no interceptor reaches
+    takes apart from its whole call (`dense.column_product`), is the merged base's (the branch read the name
+    as a scanned run of layers 0 and 1 alone, so the columns skipped the adapter's update)."""
+    model = _ColumnsHost()
+    x = jnp.asarray(np.random.RandomState(0).randn(3, 8), jnp.float32)
+    tree = nn.unbox(model.init(jax.random.key(0), x))
+    adapter, adapted, adapted_tree, merged = _adapted(model, tree, name="layers_0_1")
+    held = {name: np.asarray(leaf, np.float64) for name, leaf in adapted_tree["params"]["layers_0_1"].items()}
+    scale = adapter.scale(adapter.targets[("params", "layers_0_1")])
+    # Each column a reduction of its inputs' products with the kernel and with the rank's update.
+    update = scale * np.abs(held["lora_A"]) @ np.abs(held["lora_B"])
+    magnitudes = (np.abs(np.asarray(x, np.float64)) @ (np.abs(held["kernel"]) + update))[..., :2]
+    rank = held["lora_A"].shape[-1]
+    assert_fp32_reduction_bound(adapted.apply(adapted_tree, x), model.apply(merged, x), magnitudes,
+                                terms=x.shape[-1] + rank)
 
 
 def test_an_adapter_served_quantized_adds_its_float_update_to_its_quantized_base():
