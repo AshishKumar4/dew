@@ -118,7 +118,8 @@ def test_a_task_whose_head_no_format_releases_bundles_as_itself_and_refuses_its_
     head = CodeReadout(decide.model.head.features, label_ids=(5, 6, 7))
     rows = np.arange(3 * head.features, dtype=np.float32).reshape(3, head.features)
     variables = {**decide.variables, "params": {**decide.variables["params"], "head": {"rows": rows}}}
-    bundle = PretrainedDecision.of(replace(decide, model=decide.model.clone(head=head), variables=variables))
+    task = replace(decide, model=replace(decide.model, head=head), variables=variables)
+    bundle = PretrainedDecision.of(task)
     assert bundle.head == head
     np.testing.assert_array_equal(np.asarray(bundle.head_variables["params"]["rows"]), rows)
     with pytest.raises(ValueError):

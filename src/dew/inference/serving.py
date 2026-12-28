@@ -347,7 +347,7 @@ class Server:
                                                                       else jax.jit(derive))
             """What the served model derives of its weights alone (`DerivesServedTables`), compiled once."""
             self._derived: Variables = self._agreed_tables(variables)
-            """The tables it derived of the weights served now, handed every call beside them (`_served`),
+            """The tables it derived of the weights served now, handed every call beside them (`_handed`),
             held before its pool is sized, which the room they leave bounds (`Programs.fitted`)."""
             model, shapes = self.programs.fitted(model, variables)
             self.model = model
@@ -374,7 +374,7 @@ class Server:
                                  f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
-            self.programs.open(model, shapes, self._served)
+            self.programs.open(model, shapes, self._handed)
             self._open()
             self.programs.open_movers(self._state_shapes)
 
@@ -395,7 +395,7 @@ class Server:
             return jax.block_until_ready(self._derive(variables))
 
     @property
-    def _served(self) -> Variables:
+    def _handed(self) -> Variables:
         """The weights served and the tables the model derived of them (`_derived`), as every call reads
         them."""
         return {**self.variables, **self._derived}
@@ -630,7 +630,7 @@ class Server:
         took = []
         for tokens in (1, width):
             seconds, self._resident, self._carried, failed = self.programs.seconds(
-                self.sizes.whole._replace(tokens=tokens), self._served, self._resident, self._carried)
+                self.sizes.whole._replace(tokens=tokens), self._handed, self._resident, self._carried)
             self._stopped(list(range(self.slots)))
             if failed.get() is not None:
                 self.release()
@@ -1496,7 +1496,7 @@ class Server:
                    for slot, row in self._rows.items()]
             launched = time.perf_counter()
             error, (self._resident, self._carried, told) = self.programs.run(
-                call, self._served, self._resident, self._carried)
+                call, self._handed, self._resident, self._carried)
             # On its way home as it is made, so the step that reads it waits for no copy.
             told.words.copy_to_host_async()
             made = _InFlight(error, told, ran, self.programs.step_of(call), launched, self.steps)
