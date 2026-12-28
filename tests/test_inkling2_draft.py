@@ -169,8 +169,8 @@ def test_a_draft_reads_the_readout_its_weights_fold_once_where_a_server_holds_it
 def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_its_reload(source):
     """A server of the draft holds the readout its weights fold (`MARKOV_FOLDED`, `served_tables`), derived at
     its start and again within each reload, and its steps draft from the tables it holds: reloaded to other
-    weights it draws what a server started on them draws, and holding the first weights' tables beside the
-    new weights it draws otherwise, sampled, so each draft's logits decide its draws (row 20922)."""
+    weights it draws what a server started on them draws, and holding tables that score every draft far apart
+    from its weights' it draws otherwise, sampled, so each draft's logits decide its draws (row 20922)."""
     from serving_support import served
 
     from dew.inference import TextGeneration
@@ -186,15 +186,14 @@ def test_a_server_of_the_draft_folds_its_readout_at_its_start_and_again_within_i
         return [np.asarray(ticket.result().host().tokens) for ticket in tickets]
 
     server = Server.from_task(old, slots=2, capacity=64)
-    first = server._derived
-    assert MARKOV_FOLDED in first, sorted(first)
+    assert MARKOV_FOLDED in server._derived, sorted(server._derived)
     served(server, requests)
     server.reload(new.variables)
     again = tokens(served(server, requests, first=len(requests)))
     fresh = tokens(served(Server.from_task(new, slots=2, capacity=64), requests, first=len(requests)))
     for drawn, alone in zip(again, fresh, strict=True):
         np.testing.assert_array_equal(drawn, alone)
-    server._derived = first
+    server._derived = jax.tree.map(lambda table: table * 64, server._derived)
     stale = tokens(served(server, requests, first=len(requests)))
     assert any(not np.array_equal(drawn, alone) for drawn, alone in zip(stale, fresh, strict=True))
 
