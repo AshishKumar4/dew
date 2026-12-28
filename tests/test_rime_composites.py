@@ -590,6 +590,24 @@ def test_dew_public_kernel_seams_emit_rime_composites():
     _check_seam_numerical_parity(rng, x, g, w)
 
 
+def test_a_gemm_stores_a_float8_output_under_rimes_own_tag():
+    """A bf16 GEMM whose output is float8_e4m3fn states it by Rime's wire tag (`SCHEMA["dtype_tags"]`'s
+    `f8e4m3fn`), so it emits, and its output is the exact product of small integers rounded once to e4m3."""
+    rng = np.random.default_rng(20818)
+    a, b = (jnp.asarray(rng.integers(-3, 4, (16, 32)), jnp.bfloat16) for _ in range(2))
+    out = jax.jit(lambda a, b: composites.gemm(a, b, output_dtype=jnp.float8_e4m3fn))(a, b)
+    want = (a.astype(jnp.float32) @ b.astype(jnp.float32).T).astype(jnp.float8_e4m3fn)
+    np.testing.assert_array_equal(out, want, strict=True)
+
+
+def test_a_scan_of_threads_unstated_or_zero_takes_rimes_default_tile():
+    """`threads_per_block=0`, as Rime's plan reads it, is Rime's default count, as an unstated one is: the
+    scan tiles alike either way (`chunked_prefix_scan`)."""
+    x = jnp.asarray(np.random.default_rng(20819).integers(-3, 4, (2, 3000)), jnp.float32)
+    np.testing.assert_array_equal(composites.chunked_prefix_scan(x, threads_per_block=0),
+                                  composites.chunked_prefix_scan(x), strict=True)
+
+
 def test_rimes_gemms_keep_their_composites_under_checkify():
     """Every server step runs under `checkify`, which replaces a composite by its decomposition where that
     holds a scan, cond, call or derivative rule: Rime's GEMMs, whose meanings hold none, keep their

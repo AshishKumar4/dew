@@ -689,9 +689,14 @@ _IO_DTYPE_TAGS: dict[jnp.dtype, str] = {
 
 _DTYPE_TAGS: dict[jnp.dtype, str] = {
     **_IO_DTYPE_TAGS,
-    jnp.dtype(jnp.float8_e4m3fn): "f8_e4m3fn",
+    jnp.dtype(jnp.float8_e4m3fn): "f8e4m3fn",
     jnp.dtype(jnp.uint8): "u8",
 }
+"""Each dtype a composite states by Rime's wire tag (`SCHEMA["dtype_tags"]`, XLA's element type names), and
+the one table `_dtype_from_tag` reads back."""
+
+_FORMAT_STORAGE: dict[str, jnp.dtype] = {"mxfp8": jnp.dtype(jnp.float8_e4m3fn), "nvfp4": jnp.dtype(jnp.uint8)}
+"""The dtype a block format's stored codes take, an output Rime states by the format's name."""
 
 
 def _dtype_tag(dtype: jnp.dtype) -> str:
@@ -722,15 +727,8 @@ def _formed(name: str, attrs: Mapping[str, AttrInput]) -> Mapping[str, AttrInput
 
 
 def _dtype_from_tag(tag: str) -> jnp.dtype:
-    table = {
-        "bf16": jnp.bfloat16,
-        "f16": jnp.float16,
-        "f32": jnp.float32,
-        "f8_e4m3fn": jnp.float8_e4m3fn,
-        "mxfp8": jnp.float8_e4m3fn,
-        "u8": jnp.uint8,
-        "nvfp4": jnp.uint8,
-    }
+    """The dtype a wire tag or a block format's name states (`_DTYPE_TAGS` read back, `_FORMAT_STORAGE`)."""
+    table = {**{named: dtype for dtype, named in _DTYPE_TAGS.items()}, **_FORMAT_STORAGE}
     if tag not in table:
         raise ValueError(f"Unsupported Rime dtype tag: {tag!r}")
-    return jnp.dtype(table[tag])
+    return table[tag]
