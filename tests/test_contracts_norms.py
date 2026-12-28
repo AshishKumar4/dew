@@ -563,7 +563,7 @@ def test_the_binder_binds_the_span_kind_its_arm_binds_or_refuses_another():
             bind(statement, realization)
     assert bound_kind(rounded, Realization(jnp.round)) == Surrogate()
     launched = bound_kind(launch, Realization(jnp.sin, launch=True))
-    assert isinstance(launched, KernelGlue) and launched.declared is launch
+    assert launched == KernelGlue()
     protected = bound_kind(launch, Realization(jnp.sin, kind=Protected()))
     assert isinstance(protected, Protected) and protected.declared is launch
 

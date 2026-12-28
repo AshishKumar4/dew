@@ -8576,12 +8576,6 @@ null,
 870039552,
 "task"
 ],
-"tests/test_contracts_algebra.py::test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout": [
-0.045,
-0.143,
-870039552,
-"task"
-],
 "tests/test_contracts_algebra.py::test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place": [
 0.034,
 0.175,
