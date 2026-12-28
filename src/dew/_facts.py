@@ -194,16 +194,19 @@ def answering_restored(enter: Callable[[], contextlib.AbstractContextManager]) -
     answer: a read that answers otherwise once the caller's states stand again, and as it did under
     `enter()` asked once more, is the block's own (a choice's kernel, a projection's role, JAX's matmul
     precision, whichever state a fact reads: none is listed); one that answers otherwise there too changed
-    with time, not with the states (a refusal its launch met), and reaches the recordings as it was read."""
+    with time, not with the states (a refusal its launch met), and reaches the recordings as it was read.
+    Both askings record into no recording (`detached`): a fact read through another (`device_memory`'s
+    `host_memory_share`) would record that one's answer where it was asked."""
     with recording(alone=True) as reads:
         with enter():
             yield
     captured = copied(reads)
-    moved = {key: answered for key, answered in captured.items() if answered[0]() != answered[1]}
-    own: set[Hashable] = set()
-    if moved:
-        with enter():
-            own = {key for key, (asked, answer) in moved.items() if asked() == answer}
+    with detached():
+        moved = {key: answered for key, answered in captured.items() if answered[0]() != answered[1]}
+        own: set[Hashable] = set()
+        if moved:
+            with enter():
+                own = {key for key, (asked, answer) in moved.items() if asked() == answer}
     replay(MappingProxyType({key: answered for key, answered in captured.items() if key not in own}))
 
 

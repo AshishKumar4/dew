@@ -427,12 +427,17 @@ def test_a_step_whose_reverse_reads_its_calls_choice_is_taken_again_with_no_trac
     """A step whose loss calls a declared reverse and a linear map within a block choosing an implementation
     (`generation.chosen`), differentiated outside it: the backward and the pullback, which JAX traces at
     transposition under the choice their call stood in, read it as that block's own answer
-    (`_cache.Carried.restored`), so the step's program, held with the facts its own trace read, is taken
-    again at the next identical call with no trace (`executable_only`)."""
+    (`_cache.Carried.restored`), directly or through a fact of its own, so the step's program, held with the
+    facts its own trace read, is taken again at the next identical call with no trace (`executable_only`)."""
     import dew
+    from dew import _facts
     from dew.nn import derivative_kinds, derivatives
     from dew.nn.kernels import generation
     from dew.telemetry.compiles import executable_only
+
+    @_facts.traced_fact
+    def selected() -> str | None:
+        return generation.kernel_named("grouped_matmul")
 
     def forward(x):
         return x * x, x
@@ -442,7 +447,7 @@ def test_a_step_whose_reverse_reads_its_calls_choice_is_taken_again_with_no_trac
         return (scale * x * cotangent,)
 
     def pullback(scale, cotangent):
-        return cotangent * scale * (1.0 if generation.kernel_named("grouped_matmul") == "xla" else 0.0)
+        return cotangent * scale * (1.0 if selected() == "xla" else 0.0)
 
     square = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * x, forward, backward)
 
