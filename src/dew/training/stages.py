@@ -58,7 +58,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding
 
 from dew._coordination import agreed
 from dew._keys import parameter_key, parameters_key
-from dew.batch import FROZEN, Variables, everything, select
+from dew.batch import FROZEN, Variables, at_path, everything, select
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.mesh import STAGE_AXIS, LayoutRefused, kept_axes
 from dew.nn import programs
@@ -210,11 +210,14 @@ class HeldForm:
         return _walked(tree, self.sites, lambda site, where, node: site.view.layer_form(node, cut)
                        if self._stacks(site, where) else node)
 
-    def holds(self, variables) -> bool:
-        """Whether `variables` hold their runs stacked by stage."""
-        staged: list[bool] = []
-        _walked(variables, self.sites, lambda site, where, node: staged.append('stages' in node) or node)
-        return any(staged)
+    def holds(self, variables: Mapping) -> bool:
+        """Whether `variables` hold their runs stacked by stage: a run's subtree, where `_walked` finds it
+        (at its site's namespace, in a collection or at the root), holding its stages. Read by the keys on
+        the way to each site alone: a 40-layer run's variables walked whole and rebuilt took its cold start
+        4 s."""
+        roots = (variables, *variables.values())
+        return any('stages' in node for root in roots for site in self.sites
+                   if isinstance(node := at_path(root, site.namespace), Mapping) and site.view.holds(node))
 
     @overload
     @staticmethod
