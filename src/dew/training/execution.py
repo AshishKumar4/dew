@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import math
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
@@ -50,6 +49,7 @@ from dew.inference.banks import (
     logical,
     narrowed,
     one_layer,
+    owned_row,
     placed_stack,
     without_banks,
 )
@@ -844,7 +844,7 @@ def host_bank(rows, target: jax.sharding.NamedSharding, stacked: set[int] | None
     host and some on a device, a shared layer it pruned stays), each row's pages let go once the bank lands,
     so the host holds one shard of the bank in transit, never the stack. A row a placed run left, in either
     memory, is read off the shards of it this process holds, laid on the devices that hold its part of the
-    bank first (`_owned_row`), each row by the reader of its own kind: a global row no one host holds whole
+    bank first (`owned_row`), each row by the reader of its own kind: a global row no one host holds whole
     is never read whole, nor laid where its bank holds none of it (row 20834)."""
     from dew.distributed.host import HostSource, StackedRows, place_leaf
     from dew.nn.host_memory import on_host, whole_bank
@@ -857,36 +857,12 @@ def host_bank(rows, target: jax.sharding.NamedSharding, stacked: set[int] | None
         bank = placed_stack(rows, target, shape)
     else:
         bank = place_leaf(StackedRows(tuple(
-            _owned_row(row, number, target, shape) if isinstance(row, jax.Array)
+            owned_row(row, number, target, shape) if isinstance(row, jax.Array)
             else row if isinstance(row, HostSource) else np.asarray(row)
             for number, row in enumerate(rows)), shape), target)
     if stacked is not None:
         stacked.add(id(bank))
     return bank
-
-
-def _owned_row(row: jax.Array, number: int, target: NamedSharding, shape: tuple[int, ...]) -> jax.Array:
-    """`row`, row `number` of a bank of leading `shape` at `target`, laid in its own memory on the devices
-    that hold its part of the bank alone, as the bank lays its rows (`drop_leading`): the bank's mesh at the
-    block of each leading axis its place falls in, so a bank stacked by stage moves a row to its own stage's
-    devices only, where each holds the part of it its shard of the bank reads (`StackedRows.read`)."""
-    from dew.distributed.host import place_leaf
-    from dew.mesh import spec_partitions
-    from dew.nn.sharding import drop_leading
-
-    mesh = target.mesh
-    assert isinstance(mesh, Mesh), "a bank is placed on a mesh of devices"
-    devices = mesh.devices
-    for place, size, part in zip(np.unravel_index(number, shape), shape,
-                                 spec_partitions(target.spec, len(shape))[:len(shape)], strict=True):
-        axes = () if part is None else part if isinstance(part, tuple) else (part,)
-        sizes = [mesh.shape[axis] for axis in axes]
-        block = int(place) // (size // math.prod(sizes))
-        for axis, at in zip(axes, np.unravel_index(block, sizes), strict=True):
-            devices = np.take(devices, [at], axis=mesh.axis_names.index(axis))
-    owning = Mesh(devices, mesh.axis_names, axis_types=mesh.axis_types)
-    laid = drop_leading(NamedSharding(owning, target.spec), len(shape), memory_kind=row.sharding.memory_kind)
-    return row if row.sharding.is_equivalent_to(laid, row.ndim) else place_leaf(row, laid)
 
 
 def held_release(held: Variables | None):
