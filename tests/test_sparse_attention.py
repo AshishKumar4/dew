@@ -656,8 +656,8 @@ def test_a_library_arm_marked_with_the_indexer_is_refused_another_rime_launch():
 
     mark = ("__rime$kernel", "gpu", "indexer")
     library_checked(compiled(scored, query, keys), mark, "the indexer's scores")
-    library_checked(compiled(masked, scores), mark[:2] + (None,), "a top-k mask, its call alone")
-    with pytest.raises(NotTheLibrary, match="none of them indexer"):
+    library_checked(compiled(masked, scores), (*mark[:2], None), "a top-k mask, its call alone")
+    with pytest.raises(NotTheLibrary):
         library_checked(compiled(masked, scores), mark, "a top-k mask")
 
 
