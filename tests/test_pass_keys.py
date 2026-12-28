@@ -349,6 +349,36 @@ def test_rimes_two_sources_take_a_fill_as_their_joined_call_does():
                     truth_fn=_pulled("reference", apart=False, mask_fill=-2.0))
 
 
+def test_rimes_two_sources_leave_a_massless_row_of_an_unmasked_call_nan_as_its_joined_call_does():
+    """An unmasked call over two sources whose bias hides every key of one head's row (`-inf`): Rime's
+    sources apart, each neutral where it holds no mass, take the call's own policy past their merge, so the
+    row reads NaN, forward and back, where the joined call and jax.nn's softmax read it, and every other row
+    computes, as exactly, as the joined call's."""
+    query, key, value, *_ = _sourced(0)
+    bias = jnp.zeros((2, 4, LENGTH, 2 * LENGTH)).at[0, 1, 3, :].set(-jnp.inf)
+
+    def pulled(implementation: str, apart: bool):
+        def run(query, key, value, cotangent):
+            return with_gradients(lambda q, k, v: attention.scaled_dot_product_attention(
+                q, k, v, bias=bias, implementation=implementation, key_sources=LENGTH if apart else None))(
+                    query, key, value, cotangent)
+        return run
+
+    def finite(implementation: str, apart: bool):
+        return lambda *drawn: jax.tree.map(jnp.nan_to_num, pulled(implementation, apart)(*drawn))
+
+    def draw(seed):
+        query, key, value, *_, cotangent = _sourced(seed)
+        return query, key, value, cotangent
+
+    held = draw(0)
+    apart, joined = (jax.tree.map(np.isnan, pulled("rime", each)(*held)) for each in (True, False))
+    assert jax.tree.all(jax.tree.map(np.array_equal, apart, joined)) and joined[0][0, 3, 1].all()
+    assert_as_exact(jax.jit(finite("rime", True)), jax.jit(finite("rime", False)), draw,
+                    "two sources apart past a massless row", seeds=FEWEST_SEEDS,
+                    truth_fn=finite("reference", False))
+
+
 @pytest.mark.parametrize("form", ["key", "dense"])
 def test_rimes_two_sources_take_a_bias_each_its_own_keys(form):
     """A call over two sources with a logit bias of each key (ALiBi's form) or of each query and key: each
