@@ -189,7 +189,7 @@ def test_a_results_peaks_are_judged_again_only_where_it_says_what_they_are_of(ga
                                        "rows": [row.__dict__ for row in rows], **basis}))
         gate.report(types.SimpleNamespace(results=str(results), table=None, verdicts=str(verdicts)))
         capsys.readouterr()
-        said = json.loads(verdicts.read_text())
+        said = json.loads(verdicts.read_text())["rows"]
         return [said[row.name]["state"] for row in rows]
 
     timed, peak = states(peaks=gate.PEAK_BASIS)
