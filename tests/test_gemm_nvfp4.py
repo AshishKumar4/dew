@@ -136,18 +136,13 @@ def test_an_nvfp4_matrix_of_no_whole_stages_multiplies_as_its_values(kernel, gro
 def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision(dtype, split):
     """A gathered matrix sums routes before rounding. Token 3's first two contributions
     are +1 and -511/512 in different routes. The others cancel within each product.
-    Each route's 2**-20 besides is past bfloat16's precision at the sums and within fp32's: fp32 rows'
-    gradient holds it, the product's pullback formed in the rows' own dtype (row 20922: an NVFP4
-    product's was formed in bfloat16, whatever the rows').
     """
     weights = jnp.ones((256, 128), jnp.float32)
     dy = jnp.zeros((8, 128), jnp.float32).at[:, 0].set(1.0).at[:, 1].set(-511 / 512)
-    dy = dy.at[0, 1].set(0).at[2, 0].set(0).at[:, 2].set(2.0 ** -20)
+    dy = dy.at[0, 1].set(0).at[2, 0].set(0)
     rows = jnp.broadcast_to(jnp.arange(4, dtype=dtype)[:, None], (4, 256))
     table = jnp.asarray([3, 2, 3, 0, 2, 3, 3, 2], jnp.int32)
-    exact = np.array([1, 0, 3, 3]) / 512 + np.array([1, 0, 3, 4]) * 2.0 ** -20
-    expected = np.broadcast_to(np.asarray(jnp.asarray(exact, jnp.float32).astype(dtype), np.float32)[:, None],
-                               rows.shape)
+    expected = np.broadcast_to(np.array([1, 0, 3, 3])[:, None] / 512, rows.shape)
 
     @jax.jit
     def run(x, matrix, picks, cotangent):

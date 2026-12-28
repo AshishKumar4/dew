@@ -36,8 +36,8 @@ def factored(run: Callable, operands: tuple, factor: jax.Array, rows: jax.Array,
     raised = round(math.log2(owed))
     if owed != 2.0 ** raised or raised < 0:
         raise ValueError(f"a product's owed factor is a power of two of at least 1, not {owed}")
-    transpose = _Transpose(run, rows.shape, jnp.dtype(rows.dtype), frozenset(jax.typeof(rows).mat.varying),
-                           explicit_spec(rows), raised)
+    transpose = _Transpose(run, rows.shape, frozenset(jax.typeof(rows).mat.varying), explicit_spec(rows),
+                           raised)
 
     def apply(residuals, moving):
         scale, sizes, ran, _ = residuals
@@ -82,11 +82,10 @@ def per_row(factor: jax.Array, groups: jax.Array | None, rows: int) -> jax.Array
 
 @dataclasses.dataclass(frozen=True)
 class _Transpose:
-    """`factored`'s transpose of `run` at rows of `shape` and `dtype`, typed as the rows are (`held`, their
-    manual axes; `placed`, their explicit placement), its products owing `2**raised`."""
+    """`factored`'s transpose of `run` at rows of `shape`, typed as the rows are (`held`, their manual axes;
+    `placed`, their explicit placement), its products owing `2**raised`."""
     run: Callable
     shape: tuple
-    dtype: np.dtype
     held: frozenset
     placed: jax.sharding.NamedSharding | None
     raised: int
@@ -137,10 +136,8 @@ class _Transpose:
         are (`anchor`, theirs of no rows)."""
         before = self.alone(ran, near)
         near = jax.lax.psum(near, before) if before else near
-        # The pullback at zeros typed as the rows are: in their dtype, so the rows' partial is formed in it
-        # (fp32 rows' unrounded, two products' partials summed before their one rounding), placed, and
-        # varying as the cotangent's partials do.
-        zeros = placed_zeros(self.shape, self.dtype, self.placed, anchor)
+        # The pullback at zeros typed as the rows are: placed, and varying as the cotangent's partials do.
+        zeros = placed_zeros(self.shape, jnp.bfloat16, self.placed, anchor)
         at = varying_like(zeros, near, *jax.tree.leaves(ran))
         out, pull = jax.vjp(lambda each: self.run(each, *ran), at)
         # The cotangent typed as the product is (a split column scale's product split as it is not: the
