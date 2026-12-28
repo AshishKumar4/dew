@@ -638,8 +638,12 @@ def _rank_local_windows(spec: QSA, q_l, blocks_l, firsts_l, start_l, place_l, in
             lambda c: (c[0] < max_live) & (c[0] < total), body, init)
         return finish(final_s, final_v, final_f, final_next, final_ms, final_zg, final_ma)
 
-    # One pass over the table takes no branch either: a GPU reads its predicate back on the host.
-    return scored_path() if total <= chunk else jax.lax.cond(max_live <= kept, short_path, scored_path)
+    # One pass over the table takes no branch either: a GPU reads its predicate back on the host. A row of no
+    # more live windows than it keeps takes them all unranked, an observer scoring them within the chunk's
+    # budget alone: past it, the chunked passes state its statistics.
+    if total <= chunk or (observing and min(total, kept) > chunk):
+        return scored_path()
+    return jax.lax.cond(max_live <= kept, short_path, scored_path)
 
 
 def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
