@@ -46,7 +46,6 @@ from dew.training.ahead import handed, stepping_whole
 from dew.training.candidate import (
     Candidate,
     ExecutableKey,
-    Held,
     ProbeCosts,
     ProgramRole,
     compiled_key,
@@ -261,8 +260,6 @@ class Probe:
     argument: int | None
     ahead: bool = False
     """Reused from an earlier search or supplied ahead of time."""
-    whole: bool = False
-    """Whether each of its programs was built in this process (`ProbeCosts.whole`), certifications aside."""
     compile_seconds: float = 0.0
     """Time spent compiling or loading this program, apart from its shape trace and lowering."""
     spent: Mapping[str, float] = dataclasses.field(default_factory=dict)
@@ -436,8 +433,7 @@ class Priced(NamedTuple):
 @dataclasses.dataclass(frozen=True)
 class Planned:
     """A plan `FitSearch` found: `split`, `candidate`, `executable`, `options`, `rung`, `at`, optional
-    AutoPGLE `profiled`, companion executables (`sampled`, `commit`, `prepare`), and whether this process
-    built them all (`Probe.whole`)."""
+    AutoPGLE `profiled` and companion executables (`sampled`, `commit`, `prepare`)."""
     split: int
     candidate: Candidate
     executable: jax.stages.Compiled
@@ -448,7 +444,6 @@ class Planned:
     sampled: Companion | None = None
     commit: Companion | None = None
     prepare: Companion | None = None
-    whole: bool = False
 
     @property
     def judged(self) -> jax.stages.Compiled:
@@ -566,7 +561,7 @@ class Planned:
         return dataclasses.replace(self, candidate=candidate, sampled=sampled, commit=commit, prepare=prepare)
 
 
-HeldExecutables = CodeBounded[ExecutableKey, Held]
+HeldExecutables = CodeBounded[ExecutableKey, jax.stages.Compiled]
 """Device-code budget shared by a run's searches and refits. Eviction also drops the lowering that
 keeps a compiled executable alive. An admitted plan retains the program it is running."""
 
@@ -1078,7 +1073,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         kept = self._taken(looked)
         assignment = tuple(self.mesh.devices.flat) if ahead is not None else ()
         if ahead is not None:
-            self.costs.whole = False
             executable, self.ahead = admitted_or_missed(
                 lambda: ahead.taken(candidate.lowered, options, devices=assignment), self.refusals), None
         elif kept is not None:
@@ -1088,8 +1082,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             missed = any(not probe.fits for probe in self.probes)
             early = None if candidate.sampled is None or missed else candidate.sampled()
             programs = [(candidate.lowered, options)] + ([] if early is None else [(early, options)])
-            with self.costs.compiling(len(programs)):
-                firsts = compiling.attempts(programs)
+            firsts = compiling.attempts(programs)
             relower, first = Relowered(lambda: self.relowering(split)), candidate
             # Each step a spill relowered but the last let go (`keeping_last`), every one where it raises.
             executable = keeping_last(lambda: compiled_if_it_fits(first.lowered, options, self.refusals,
@@ -1171,8 +1164,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         held = None if key is None else self.executables.get(key)
         if not all(self.gather(held is not None)) or held is None:
             return None
-        self.costs.whole &= held.whole
-        return held.executable
+        return held
 
     def _retain(self, key: ExecutableKey, executable: jax.stages.Compiled | None, *,
                 fit: bool, cached: bool) -> None:
@@ -1181,7 +1173,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # A peer's miss can force a fresh compile despite a local entry.
             self.executables.pop(key, None)
         elif not cached and executable is not None and not limit_exited(executable):
-            self.executables.hold(key, Held(executable, self.costs.whole), code_bytes(executable))
+            self.executables.hold(key, executable, code_bytes(executable))
             self.holding.add(key)
 
     def _companion(self, split: int, candidate: Candidate, lowered: jax.stages.Lowered,
@@ -1204,9 +1196,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             key = self.compiled_key(lowered, options)
             return lowered
 
-        with self.costs.compiling(int(kept is None and first is None)):
-            compiled = kept if kept is not None else compiled_if_it_fits(
-                lowered, options, self.refusals, relower=again, first=first)
+        compiled = kept if kept is not None else compiled_if_it_fits(
+            lowered, options, self.refusals, relower=again, first=first)
         admission = self.fitting(compiled, candidate, options, role=role)
         self._retain(key, compiled, fit=admission[0], cached=kept is not None)
         return (None if compiled is None else Companion(lowered, compiled)), admission
@@ -1246,8 +1237,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         work: dict[str, JSON] = {
             "verdicts": {str(outcome): count for outcome, count in recorded.verdicts.items()},
             "cache_hits": ledger.hits, "cache_misses": ledger.misses, "backend": ledger.backend()}
-        probe = dataclasses.replace(probe, refusal=refused_by, work=work, spent=ledger.elapsed,
-                                    whole=ledger.whole)
+        probe = dataclasses.replace(probe, refusal=refused_by, work=work, spent=ledger.elapsed)
         self.lowered[key] = candidate
         fit, headroom = probe.fits, probe.headroom
         self.probes.append(probe)
@@ -2470,7 +2460,5 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         at = self.rung_now()
         fitted, (candidate, executable, options), sampled, commit, prepare = self.fits_at[self.rung()]
         assert fitted == split, (fitted, split)
-        whole = [probe.whole for probe in self.probes
-                 if probe.fits and probe.split == split and probe.rung_key == self.rung()]
         return Planned(split, candidate, executable, options, self.current(), at, sampled=sampled,
-                       commit=commit, prepare=prepare, whole=bool(whole) and all(whole))
+                       commit=commit, prepare=prepare)

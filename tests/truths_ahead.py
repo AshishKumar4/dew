@@ -291,7 +291,6 @@ class CompiledTruths:
         the lane sizes its worker (`compiled_memory`). A site its target's compile refuses
         (`compiling.CompiledOnDevice`: a choice its GPU makes at run time) is left unbegun, its refusal raised
         for its caller to place it otherwise."""
-        from dew._cache import uncached
         from dew.nn.kernels import compiling
         from dew.nn.kernels.selection import Unlowerable
 
@@ -309,16 +308,13 @@ class CompiledTruths:
             # A host callback is lowered by the backend its program runs on, a GPU's absent from a prepare
             # (row 11497: "Unknown backend: 'gpu' requested"): its run compiles the site on its GPU.
             at_run = CALLS_THE_HOST
-        served_whole = not host and (self.target is not None or jax.default_backend() != "cpu")
-        cache_scope = contextlib.nullcontext if served_whole else uncached
         if at_run is not None:
             # Its memory read offline, but a host-calling site's, which no lowering here can read
             # (`compiled_memory`).
             memory = {}
             if not calls_the_host:
                 try:
-                    with cache_scope():
-                        read = self._compiled(programs, compiled, host, memory_only=True)
+                    read = self._compiled(programs, compiled, host, memory_only=True)
                 except Unlowerable:
                     # A program refused as it lowers (`attention.unlowered_launch`): the site undone, so
                     # its compile of the arms it holds is the label's (`arm_store._compile_arms`).
@@ -330,12 +326,10 @@ class CompiledTruths:
             (site / SITE).write_text(json.dumps({"stamp": self.stamp, "label": label, "memory": memory,
                                                  "arms": arms, "host": host, "at_run": at_run}))
             return
-        # On a CPU, compile with JAX's persistent cache off: an XLA:CPU executable loaded from that cache
-        # serializes without its kernels (`dew.training.ahead.keeping`). GPU and compile-only GPU executables
-        # served from the persistent cache serialize whole.
+        # An executable the persistent cache serves serializes whole, a CPU's as a GPU's
+        # (`dew.training.ahead.keeping`).
         try:
-            with cache_scope():
-                built = self._compiled(programs, compiled, host)
+            built = self._compiled(programs, compiled, host)
         except (compiling.CompiledOnDevice, Unlowerable):
             # The site undone, its label free for the compile its caller retries (the site's arms at run,
             # or its others ahead, `arm_store._compile_arms`).
