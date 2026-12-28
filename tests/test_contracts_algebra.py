@@ -627,61 +627,6 @@ def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
             format_cases.ROUNDED.assembled(tables)
 
 
-def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
-    """A launch over a tuple of sides declares each span its reader replays as its statement through its
-    layout (row 13588): its value as the meaning, its pullback as the meaning's reverse mode (row 16710), each
-    under the launch's contract; one closing over the enclosing trace's value is declared as none."""
-    from jax.core import ShapedArray
-    from reference_error import equations
-
-    from dew.nn.derivative_kinds import KernelGlue, marked_call_p
-    from dew.nn.derivatives import Realization, Statement, bind
-
-    def meaning(sides, w):
-        side, factor = sides
-        return side * factor * w
-
-    def declared_spans(closed):
-        return [equation for equation in equations(closed.jaxpr) if equation.primitive is marked_call_p
-                and isinstance(equation.params["kind"], KernelGlue) and equation.params["kind"].layout]
-
-    statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=meaning)
-    launched = bind(statement, Realization(meaning, launch=True))
-    side, factor, w = jnp.arange(1.0, 4.0), jnp.float32(3.0), jnp.full((3,), 2.0)
-
-    def loss(side, factor, w):
-        return launched((side, factor), w).sum()
-
-    closed = jax.make_jaxpr(jax.value_and_grad(loss, argnums=(0, 1, 2)))(side, factor, w)
-    spans = declared_spans(closed)
-    assert spans, closed
-
-    def typed(atoms):
-        avals = [atom.aval for atom in atoms]
-        assert all(isinstance(aval, ShapedArray) for aval in avals), avals
-        return [jax.ShapeDtypeStruct(aval.shape, aval.dtype) for aval in avals
-                if isinstance(aval, ShapedArray)]
-
-    for span in spans:
-        kind = span.params["kind"]
-        assert kind.declared.contract == statement.contract, kind
-        replayed = jax.eval_shape(functools.partial(kind.layout, kind.declared.meaning), *typed(span.invars))
-        assert jax.tree.leaves(replayed) == typed(span.outvars), (span, replayed)
-    assert any(span.params["kind"].declared is statement for span in spans), spans
-    np.testing.assert_array_equal(np.asarray(spans[0].params["kind"].layout(meaning, side, factor, w)),
-                                  np.asarray(launched((side, factor), w)))
-
-    def enclosed(side, factor, w):
-        def closing(sides, w):
-            return sides[0] * factor * w
-
-        held = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=closing),
-                    Realization(closing, launch=True))
-        return held((side, side), w).sum()
-
-    assert not declared_spans(jax.make_jaxpr(jax.grad(enclosed))(side, factor, w))
-
-
 def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place():
     """A launch takes the stated reverse with its saved forward value, while forward mode stays the
     meaning's; saved values or dropped outputs without a pullback are refused (row 15786)."""

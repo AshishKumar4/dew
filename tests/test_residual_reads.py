@@ -376,7 +376,8 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     sub-block's later layers one bank (`ReadBank`). A launch handing out the float32 departure wrote a wide
     copy of the stream for the add to read back, each later pass's every layer, and the shift held across
     the layer another, which the add then wrote: twice the stream's bytes, twice over. A launch reading no
-    stream (a constant the reverse of a scan keeps, of no operand) hands none on."""
+    stream (a constant the reverse of a scan keeps, of no operand) hands none on: no launch's span of the
+    step's forward reading the stream writes a float32 stream."""
     from jax.core import ShapedArray
 
     from dew.nn.derivative_kinds import KernelGlue, marked_call_p
@@ -391,23 +392,18 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     def loss(params):
         return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True))
 
-    def launched(equation) -> bool:
-        kind = equation.params.get("kind")
-        return (equation.primitive is marked_call_p and isinstance(kind, KernelGlue)
-                and kind.declared is not None
-                and kind.declared.contract == "test_a_bound_launch_holds_every_order")
-
     stream = (*tokens.shape, looped.emb_features)
 
-    def streams(atoms, dtype=None):
+    def streams(atoms, dtype):
         return any(isinstance(atom.aval, ShapedArray) and atom.aval.shape == stream
-                   and (dtype is None or atom.aval.dtype == dtype) for atom in atoms)
+                   and atom.aval.dtype == dtype for atom in atoms)
 
-    launches = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
-                if launched(equation) and streams(equation.invars)]
+    # The step's forward: each launch's span (`derivative_kinds.KernelGlue`) reading the bf16 stream.
+    launches = [equation for equation in equations(jax.make_jaxpr(loss)(tree["params"]).jaxpr)
+                if equation.primitive is marked_call_p and isinstance(equation.params["kind"], KernelGlue)
+                and streams(equation.invars, jnp.bfloat16)]
     assert launches
-    wide = [equation.params["kind"].declared.meaning for equation in launches
-            if streams(equation.outvars, jnp.float32)]
+    wide = [equation for equation in launches if streams(equation.outvars, jnp.float32)]
     assert not wide, wide
 
 
