@@ -859,7 +859,12 @@ def begun_behind(run: Callable[[], None], *, name: str, waiting: Callable[[], No
 
     with _BEGINNING:
         _WORKING[finish] = thread
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            # A thread that never started is no work to wait for: the process's end would join it and fail.
+            del _WORKING[finish]
+            raise
     return thread
 
 

@@ -250,7 +250,8 @@ def chosen(**kernels: str) -> Iterator[None]:
 def drawing() -> Iterator[None]:
     """Within the block, a model's draw of its variables (`dew.objectives.base.Objective.init`): its forward
     runs for the variables its modules make, and none of its values reaches the variables drawn, so every
-    selector takes its op's generic program and reports no route (`selection.select`): no launch is derived,
+    selector takes its op's portable program where one takes the call, else its first generic one, and
+    reports no route (`selection.select`): no launch is derived,
     traced or certified at the draw's shapes, a dummy batch no step runs (row 11803: an every-template
     decoder's ahead compile certified its one-row draw's kernels, a large share of its main thread). JAX keys
     its trace and compile caches on it (`dew._cache.DRAWING`)."""

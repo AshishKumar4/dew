@@ -43,8 +43,8 @@ def takes_launch(generation_name: str) -> bool:
 class QuantizeCase:
     """One normalized quantization descriptor shared across admission (`QUANTIZE`/`declined`) and emission:
     source `dtype`, logical `(rows, depth)` (the hidden width when gated), `transpose`, `whole`, optional
-    translated gated activation `prologue` (or `program_error` when untranslatable), `slices`, `accurate`,
-    `tiled`, `kept_dtype`, and `scale_group_blocks`."""
+    translated gated activation `prologue` (or `program_error` when untranslatable), `slices`, `tiled`,
+    `kept_dtype`, and `scale_group_blocks`."""
 
     dtype: np.dtype
     rows: int
@@ -54,7 +54,6 @@ class QuantizeCase:
     prologue: str | None = None
     program_error: str | None = None
     slices: tuple[int, ...] = ()
-    accurate: bool = False
     tiled: bool = False
     kept_dtype: np.dtype | None = None
     scale_group_blocks: int = 1
@@ -105,7 +104,7 @@ def _quantized(x, *scale, format: str, case: QuantizeCase):
         tensor_scale_buf=scale[0] if scale else None,
         prologue=case.prologue, input_parts=2 if case.prologue is not None else 1,
         kept_dtype=case.kept_dtype, scale_group_blocks=case.scale_group_blocks,
-        slices=case.slices, accurate=case.accurate)
+        slices=case.slices)
 
 
 def declined(case: QuantizeCase, format: str, sm: str) -> str | None:
@@ -155,7 +154,7 @@ def quantized_both(x: jax.Array, *, live: jax.Array | None = None, rounded_to=No
         return None
     codes, scales, codes_t, scales_t = rime_quantized(
         jax.lax.stop_gradient(x), format="mxfp8", dual_orientation=True, tiled_scales=tiled[0],
-        tiled_scales_col=tiled[1], live=live, rounded_to=rounded_to, accurate=generation.numerics().accurate)
+        tiled_scales_col=tiled[1], live=live, rounded_to=rounded_to)
     return (codes, _scaled(scales)), (codes_t, _scaled(scales_t))
 
 
@@ -179,9 +178,8 @@ def quantize_case(x, *, transpose: bool, whole: bool | None = None,
             program_error = str(translated)
     return QuantizeCase(
         jnp.dtype(x.dtype if source_dtype is None else source_dtype), rows, depth, transpose,
-        launched_whole(x) if whole is None else whole, prologue, program_error, norm_slices,
-        generation.numerics().accurate, tiled, None if kept_dtype is None else jnp.dtype(kept_dtype),
-        scale_group_blocks)
+        launched_whole(x) if whole is None else whole, prologue, program_error, norm_slices, tiled,
+        None if kept_dtype is None else jnp.dtype(kept_dtype), scale_group_blocks)
 
 
 def launched(op: Op[QuantizeCase], x, *, transpose: bool, whole: bool | None = None,
@@ -235,7 +233,7 @@ def launch(x: jax.Array, *, transpose: bool, live: jax.Array | None = None, roun
     read (a wider master's compute values), none where None. `tiled`, the scales stored in their block-scale
     tiles (`formats.scales_tiled`'s shape) as the products read them."""
     codes, scales = rime_quantized(x, format="mxfp8", transpose=transpose, tiled_scales=tiled, live=live,
-                                   rounded_to=rounded_to, accurate=generation.numerics().accurate)
+                                   rounded_to=rounded_to)
     return codes, _scaled(scales)
 
 
@@ -323,8 +321,7 @@ def gated_launch(joined: jax.Array, activation, *, out_dtype, tiled: bool = Fals
     )
     codes, scales, *hidden = rime_quantized(
         joined, format="mxfp8", transpose=transpose, tiled_scales=tiled, prologue=resolved, input_parts=2,
-        kept_dtype=jnp.dtype(out_dtype) if kept else None, scale_group_blocks=scale_group_blocks,
-        accurate=generation.numerics().accurate)
+        kept_dtype=jnp.dtype(out_dtype) if kept else None, scale_group_blocks=scale_group_blocks)
     return codes, _scaled(scales), *hidden
 
 
@@ -332,8 +329,7 @@ def decoded_launch(x: jax.Array, *, transpose: bool, dtype) -> jax.Array:
     """`launch`'s quantization of `x`, its values stored in `x`'s layout in `dtype` (`MxFp8.decoded`'s
     arithmetic, each code times its block's scale) in place of its codes and scales: one launch, the
     codes never stored."""
-    (made,) = rime_quantized(x, format="mxfp8", transpose=transpose, decoded_dtype=dtype,
-                             accurate=generation.numerics().accurate)
+    (made,) = rime_quantized(x, format="mxfp8", transpose=transpose, decoded_dtype=dtype)
     return made
 
 

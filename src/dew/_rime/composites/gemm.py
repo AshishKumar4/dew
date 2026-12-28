@@ -333,7 +333,7 @@ def _parts_asked() -> int | None:
 def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = None,
          epilogue: str = "plain", scale_mode: str = "none", gather_mode: str = "none",
          accumulate: bool = False, tiled_scales: bool = False, persistent: bool = True,
-         uses_clc: bool = False, uses_pdl: bool = False, accurate: bool = False,
+         uses_clc: bool = False, uses_pdl: bool = False, accurate: bool | None = None,
          round_pre_act: bool = False, b_layout: str = "nk", output_dtype: jnp.dtype | str | None = None,
          out_tensor_scale: float | None = None, has_a_tensor_scale: bool = False,
          has_b_tensor_scale: bool = False, has_b_column_scales: bool = False,
@@ -458,7 +458,7 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
                 w1: jax.Array | None = None, epilogue: str = "plain", scale_mode: str = "none",
                 gather_mode: str = "none", accumulate: bool = False, tiled_scales: bool = False,
                 persistent: bool = True, uses_clc: bool = False, uses_pdl: bool = False,
-                accurate: bool = False, round_pre_act: bool = False, b_layout: str = "nk",
+                accurate: bool | None = None, round_pre_act: bool = False, b_layout: str = "nk",
                 output_dtype: jnp.dtype | None = None, has_a_tensor_scale: bool = False,
                 has_b_tensor_scale: bool = False, has_b_column_scales: bool = False,
                 hook: str | None = None, prologue_a: str | None = None,
@@ -504,7 +504,7 @@ def _batched_gemm_decomp(*operands: jax.Array, epilogue: str, accumulate: bool, 
 
 
 def batched_gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
-                 accumulate: bool = False, uses_pdl: bool = False, accurate: bool = False,
+                 accumulate: bool = False, uses_pdl: bool = False, accurate: bool | None = None,
                  output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.batched_gemm` for `Y[B, M, N] = A[B, M, K] @ B[B, N, K]^T`."""
     return _emit(
@@ -626,7 +626,7 @@ def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
 
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
                  scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
-                 uses_pdl: bool = False, accurate: bool = False, output_dtype: jnp.dtype | None = None,
+                 uses_pdl: bool = False, accurate: bool | None = None, output_dtype: jnp.dtype | None = None,
                  hook: str | None = None, whole: bool = False) -> jax.Array:
     """Emit `rime.grouped_tgmm` expert weight-gradient GEMM `[G, N, K]`: each group's rows of `a` (`[M, N]`)
     transposed times its rows of `b` (`[M, K]`); scaled (`scale_mode`) by the two scale operands after the
@@ -684,7 +684,7 @@ def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accum
 
 def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "plain",
                 routed: bool = False, accumulate: bool = False, round_pre_act: bool = False,
-                requested_splits: int = 1, uses_pdl: bool = False, accurate: bool = False,
+                requested_splits: int = 1, uses_pdl: bool = False, accurate: bool | None = None,
                 output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.splitk_gemv` for skinny-M dense `[N, K]` or routed `[E, N, K]` decode."""
     # A routed call's work its routes' products, the most its routes take (one past the bank runs none).
@@ -692,12 +692,14 @@ def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "
         "rime.splitk_gemv", _splitk_gemv_decomp, bounded_products_work if routed else products_work, x, w,
         *extra, epilogue=epilogue, routed=routed,
         accumulate=accumulate, round_pre_act=round_pre_act,
-        requested_splits=requested_splits, uses_pdl=uses_pdl, accurate=accurate,
+        requested_splits=requested_splits, uses_pdl=uses_pdl,
+        # A split's partials take no activation, whose forms its merge states (Rime refuses them here).
+        accurate=accurate if requested_splits <= 1 else bool(accurate),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 
-def _merge_gemv(partials: jax.Array, *, output_dtype: str, io_dtype: str) -> jax.Array:
-    del io_dtype
+def _merge_gemv(partials: jax.Array, *, output_dtype: str, io_dtype: str, accurate: bool) -> jax.Array:
+    del io_dtype, accurate
     return jnp.sum(partials, axis=1).astype(_dtype_from_tag(output_dtype))
 
 
@@ -765,7 +767,7 @@ def _linear_ce_decomp(*operands: jax.Array, has_bias: bool, round_logits: bool, 
 
 
 def linear_ce(x: jax.Array, w: jax.Array, targets: jax.Array, *, bias: jax.Array | None = None,
-              round_logits: bool = False, emit_best: bool = False, accurate: bool = False,
+              round_logits: bool = False, emit_best: bool = False, accurate: bool | None = None,
               uses_pdl: bool = False, requested_tile_n: int | None = None,
               store_logits: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.linear_ce` returning tile summary tensors `[col_tiles, M]`, each vocabulary tile's best
@@ -804,7 +806,7 @@ def _linear_ce_merge_decomp(*operands: jax.Array, vocab_size: int, emit_best: bo
 
 def linear_ce_merge(in_m: jax.Array, in_l: jax.Array, in_t: jax.Array, in_r: jax.Array,
                     targets: jax.Array, *, vocab_size: int, in_b: jax.Array | None = None,
-                    keep_oob_logsumexp: bool = False, accurate: bool = False,
+                    keep_oob_logsumexp: bool = False, accurate: bool | None = None,
                     uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.linear_ce_merge` reducing `[col_tiles, M]` summaries."""
     ops: list[jax.Array] = [

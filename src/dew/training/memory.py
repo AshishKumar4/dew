@@ -1424,8 +1424,11 @@ def remat_offloaded[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> b
 
 
 def _uses_host_offload[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool:
-    """Whether any trained module of `objective` actively configures host-memory residual offloading."""
+    """Whether any trained module of `objective` keeps anything in host memory: residuals its rung offloads,
+    as its record states them, or its loop's passes where it recomputes them (`spanned.offloads`), which no
+    record states."""
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.backbones.spanned import offloads as passes_offload
 
     rec = recompute_record(objective)
     # Each module's rung, an `auto` loop's resolved passes beside it set aside (`rung_of`).
@@ -1435,7 +1438,7 @@ def _uses_host_offload[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -
             return True
         if isinstance(entry, str) and (policy := REMAT_POLICIES.get(entry)) is not None and policy.offload:
             return True
-    return False
+    return any(passes_offload(entry.module) for entry in objective.program_key() if entry.trained)
 
 
 def offloads[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool:

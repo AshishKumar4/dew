@@ -38,6 +38,7 @@ import itertools
 import json
 import logging
 import re
+import threading
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
@@ -149,24 +150,76 @@ def while_trips(config: str | bytes) -> Trips | None:
                  None if counter is None else int(counter.get("tuple_index", 0)))
 
 
-@functools.cache
-def pool() -> DescriptorPool:
-    """XLA's schema (`XLA_COMMIT`) in a descriptor pool of its own."""
-    from google.protobuf import descriptor_pb2, descriptor_pool
+class Schema(NamedTuple):
+    """A protobuf schema read as a program runs (`schema`): its descriptor pool, and the class of each message
+    it declares by its full name."""
 
-    held = descriptor_pool.DescriptorPool()
-    described = importlib.resources.files(__package__).joinpath("xla_protos.binpb").read_bytes()
-    for file in descriptor_pb2.FileDescriptorSet.FromString(described).file:
-        held.Add(file)
+    pool: DescriptorPool
+    classes: Mapping[str, type[Message]]
+
+
+def schema(files: Sequence[bytes]) -> Schema:
+    """The schema `files` declare, each a serialized `FileDescriptorProto`, in order: one for every caller
+    asking by the same files, the first's, made in a descriptor pool of its own with the class of every
+    message they declare, nested ones among them, all held for the process's life. Protobuf's upb binding
+    holds a message class in a weak cache alone, and a collection clears a class nothing else holds before it
+    frees it (`PyUpb_MessageMeta_Clear` drops its descriptor, the cache keeps the class till its dealloc): a
+    reader on another thread then takes the class from that cache cleared and faults on its first attribute
+    (row 20783: a FLOP count's thread read a shape whose class the main thread's collection had cleared, in
+    `PyUpb_Descriptor_GetDef`). Made under a lock, so callers asking at once share one schema, not one each
+    with every other's classes let go."""
+    key = tuple(files)
+    with _SCHEMAS_HELD:
+        if (held := _SCHEMAS.get(key)) is None:
+            held = _SCHEMAS[key] = _made(key)
     return held
 
 
+def _made(files: tuple[bytes, ...]) -> Schema:
+    """`schema`'s pool of `files` and the class of every message they declare."""
+    from google.protobuf import descriptor_pool, message_factory
+
+    held = descriptor_pool.DescriptorPool()
+    declared = [message for file in files
+                for message in held.AddSerializedFile(file).message_types_by_name.values()]
+    classes: dict[str, type[Message]] = {}
+    while declared:
+        message = declared.pop()
+        classes[message.full_name] = message_factory.GetMessageClass(message)
+        declared.extend(message.nested_types)
+    return Schema(held, classes)
+
+
+_SCHEMAS: dict[tuple[bytes, ...], Schema] = {}
+"""Each schema made (`schema`), by the files it declares."""
+_SCHEMAS_HELD = threading.Lock()
+
+
 @functools.cache
+def _xla() -> Schema:
+    """XLA's schema (`XLA_COMMIT`), its classes held (`schema`)."""
+    from google.protobuf import descriptor_pb2
+
+    described = importlib.resources.files(__package__).joinpath("xla_protos.binpb").read_bytes()
+    files = descriptor_pb2.FileDescriptorSet.FromString(described).file
+    return schema([each.SerializeToString() for each in files])
+
+
+def pool() -> DescriptorPool:
+    """XLA's schema (`XLA_COMMIT`) in a descriptor pool of its own."""
+    return _xla().pool
+
+
 def message_class(name: str) -> type[Message]:
     """The message class of XLA's message `name` (`xla.BufferAssignmentProto`), from `pool`."""
-    from google.protobuf import message_factory
+    return _xla().classes[name]
 
-    return message_factory.GetMessageClass(pool().FindMessageTypeByName(name))
+
+@functools.cache
+def element_types() -> Mapping[int, str]:
+    """XLA's element types (`xla.PrimitiveType`) by their numbers, each named as HLO names it (`f32`, `bf16`,
+    `pred`): read once, where a reader of each instruction's shape read the enum's descriptors anew."""
+    return {each.number: each.name.lower() for each in pool().FindEnumTypeByName("xla.PrimitiveType").values}
 
 
 _LEXED_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*")

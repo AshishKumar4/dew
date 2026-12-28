@@ -20,14 +20,9 @@ from dew.nn.mlp import GatedMLP
 from dew.nn.precision import L2NORM_EPS
 
 WIDTH, HEADS, FEATURES, LENGTH, CHUNK, ROWS = 32, 2, 16, 12, 4, 8
-MEMORY_SEEDS = 8
-"""The declared seeds for check 1 of the memories (`assert_as_exact`): `seeds_for` on armada sizes every
-configuration, its token-by-token, decoded, packed, cached and recurrence paths included, at 8 over the
-drawn weights, but the sites a check module's `SEEDS` names."""
-
 GRADIENT_SEEDS = {"ttt_linear": 128, "titans_linear": 256}
 """The linear memories' gradients' declared seeds over calls of one document where `seeds_for` on armada,
-each reference compared with itself, sizes them past `MEMORY_SEEDS`, their gates' biases the last to
+each reference compared with itself, sizes them past the other memories' 8, their gates' biases the last to
 resolve, paired: TTT-Linear's and Titans' linear memory's."""
 
 PADDED = ((np.arange(LENGTH)[None] >= np.asarray([0, 1, 3, 0, 5, 2, 0, 7])[:, None])

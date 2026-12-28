@@ -217,12 +217,6 @@ def above(x, fmt: Format) -> np.ndarray:
     return -below(-np.asarray(x, np.float64), fmt)
 
 
-def grid_index(x) -> np.ndarray:
-    """Each fp32 value's place on fp32's grid, in steps from zero."""
-    bits = np.abs(np.asarray(x, np.float64)).astype(np.float32).view(np.uint32).astype(np.int64)
-    return np.where(np.signbit(np.asarray(x, np.float64)), -bits, bits)
-
-
 @functools.cache
 def gamma(terms: int, fmt: Format) -> float:
     """γ(k) = ku/(1-ku), rounded up to a float64, or inf where ku ≥ 1: a function of its two arguments,
@@ -355,12 +349,7 @@ EXP_BOUND = 2.0 ** -80
   25·(7 + 4 + 1)·1.6·2^-106 < 2^-97;
 - scaling by 2^k is exact (the results stay normal in float64).
 Total below 2^-88; the bound is 2^-80 to keep 2^8 of slack. Measured against mpmath at 300 bits on
-3,000 fp32 arguments over the range: 2^-94.7 at worst (tests/test_op_certificates.py holds it).
-`_exp2_enclosed` holds it too: its reduced argument r = f·ln 2 for the fraction f = x - rint(x),
-|f| <= 1/2 and exact, is f·_LN2_HI exactly (`_two_product`, its low part at most 2^-55) plus
-f·_LN2_LO (below 2^-49, rounded within 2^-103), the two parts' sum rounded within 2^-103, and
-f·(_LN2_HI + _LN2_LO) is within 2^-99 of f·ln 2: r is within 2^-98 of f·ln 2, |r| <= 0.3466, so
-exp(r) within 2^-97.9 relative, and the same series and exact scaling by 2^rint(x) follow."""
+3,000 fp32 arguments over the range: 2^-94.7 at worst (tests/test_op_certificates.py holds it)."""
 
 
 def _exp_series(reduced_hi, reduced_lo, k):
@@ -379,15 +368,6 @@ def _exp_enclosed(x):
     """exp(x) for fp32 or bf16 x in [-110, 90], as a double-double within EXP_BOUND of it relative to it."""
     k = np.rint(x / float(_LN2))
     return _exp_series(*_fast_two_sum(x - k * _LN2_HI, -k * _LN2_LO), k)
-
-
-def _exp2_enclosed(x):
-    """2^x for fp32 or bf16 x in (-150, 128), as a double-double within EXP_BOUND of it relative to it:
-    2^f·2^n for x = n + f, n = rint(x), 2^f = exp(f·ln 2)."""
-    n = np.rint(x)
-    fraction = x - n
-    product, error = _two_product(fraction, _LN2_HI)
-    return _exp_series(*_fast_two_sum(product, error + fraction * _LN2_LO), n)
 
 
 def _enclosure_rounded(x, hi, lo, inside, beyond, exact, name: str, fmt: Format) -> np.ndarray:
@@ -434,20 +414,3 @@ def exp_rounded(x, fmt: Format) -> np.ndarray:
     return _enclosure_rounded(x, hi, lo, inside, x > high, lambda iv, value: iv.exp(value), "exp", fmt)
 
 
-def exp2_rounded(x, fmt: Format) -> np.ndarray:
-    """RN(2^x) in `fmt` for values of a format no wider than fp32, verified as `exp_rounded` is, from
-    `_exp2_enclosed`: 2^x of a non-integer rational is irrational, never a midpoint, and of an integer
-    is a power of two, exact in float64 and rounded exactly: itself from fmt's least subnormal to its
-    largest exponent, inf past it, and 0 below it (half the least subnormal a tie taken to even, zero;
-    `fraction_rounded`'s rounding, element by element in rationals, took most of a witness's walk:
-    row 17718). At -150 and below the result is 0 in every format no wider than fp32 (2^-150 is half
-    fp32's least subnormal, and bf16's is larger), at 128 and above inf; NaN is NaN."""
-    x = np.asarray(x, np.float64)
-    inside = (x > -150) & (x < 128)
-    whole = inside & (x == np.rint(x))
-    hi, lo = _exp2_enclosed(np.where(inside & ~whole, x, 0.0))
-    result = _enclosure_rounded(x, hi, lo, inside & ~whole, x >= 128,
-                                lambda iv, value: iv.exp(value * iv.log(2)), "exp2", fmt)
-    power = np.ldexp(1.0, np.where(whole, x, 0.0).astype(np.int64))
-    least = fmt.emin - (fmt.precision - 1)
-    return np.where(whole, np.where(x < least, 0.0, np.where(power > fmt.largest, np.inf, power)), result)

@@ -38,9 +38,9 @@ def scheduler_oracles() -> ModuleType:
 def run_from(name: str, directory: str) -> Iterator[ModuleType]:
     """`directory/name.py` loaded as `load` loads it, with its directory first on sys.path while held: a
     script run from its directory, which imports its siblings. A sibling named as another of the
-    repository's modules on the path (site/live/container/kernel_outputs.py beside tests/kernel_outputs.py)
-    is the script's while held alone: a cached namesake is set aside and put back after, and the sibling
-    leaves the cache, so neither import reads the other's module (rows 7329 to 7333)."""
+    repository's modules on the path is the script's while held alone: a cached namesake is set aside and
+    put back after, and the sibling leaves the cache, so neither import reads the other's module (rows 7329
+    to 7333)."""
     path = REPO_ROOT / directory
     shared = {script.stem for script in path.glob("*.py") if _named_elsewhere(script.stem, path)}
     aside = {module: sys.modules.pop(module) for module in shared if module in sys.modules}

@@ -622,6 +622,13 @@ class RematPolicy:
     sub-block (`spanned.spanned_run`): retains one intermediate stream per chunk boundary inside
     `SPANNED_ENDPOINTS` so the reverse replays and differentiates `spanned_chunk` layers at a time without
     altering logical sub-block boundaries or adding extra layer forwards."""
+    spanned_offload: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether a loop recomputing its passes (`Loop.checkpoints`) keeps what it holds of them in pinned host
+    memory: each pass's spans' endpoints (`spanned.recomputed_pass`), and where a cut window keeps one history
+    of them (`loop_window._dedup_window_passes`), each pass's inputs beside them, as an `offload` list keeps
+    them, the residuals of `save` staying on the device; a loop keeping its passes holds nothing it moves
+    (`spanned.offloads`).
+    Off the ladder (`decoder_recompute.standing`)."""
 
     def __post_init__(self):
         object.__setattr__(self, 'save', tuple(self.save))
@@ -629,6 +636,8 @@ class RematPolicy:
         object.__setattr__(self, 'recompute', tuple(self.recompute))
         if not isinstance(self.spanned_local, bool):
             raise TypeError(f"spanned_local is a bool, got {self.spanned_local!r}")
+        if not isinstance(self.spanned_offload, bool):
+            raise TypeError(f"spanned_offload is a bool, got {self.spanned_offload!r}")
         if self.spanned_chunk is not None:
             if isinstance(self.spanned_chunk, bool) or not isinstance(self.spanned_chunk, int):
                 raise TypeError(f"spanned_chunk is a positive int or None, got {self.spanned_chunk!r}")
@@ -653,9 +662,10 @@ class RematPolicy:
     @property
     def listed(self) -> bool:
         """Whether its save and offload lists say all it keeps: no recompute list, nor a spanned run's
-        reverse keeping more (`spanned_local`). A fit's walk extends such a list (`keeping.saved`) and a
-        ladder's rung bases it (`decoder_recompute.standing`)."""
-        return not self.recompute and not self.spanned_local
+        reverse keeping more (`spanned_local`), nor a loop's passes kept on the host beside them
+        (`spanned_offload`). A fit's walk extends such a list (`keeping.saved`) and a ladder's rung bases it
+        (`decoder_recompute.standing`)."""
+        return not self.recompute and not self.spanned_local and not self.spanned_offload
 
     def checkpoint_policy(self):
         """Return the policy that `nn.remat` runs the block under, or None to recompute everything: `save`
