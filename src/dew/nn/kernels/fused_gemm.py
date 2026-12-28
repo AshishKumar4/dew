@@ -1,10 +1,11 @@
 """The grouped GEMM's epilogue stage: its selector (`EPILOGUE`), which runs a projection's stated consumer in
-the launch's epilogue (`gemm_route.stores_consumer`) or after the product in XLA, the form a summing
+the launch's epilogue (`projections.planned_squares`) or after the product in XLA, the form a summing
 consumer stores its row sums in (`SUMMED`), and the price of a product with its consumers in its epilogue
 against the product and the consumers apart (`priced`), which a paired gated MLP weighs
 (`gated_mlp`)."""
 
 import dataclasses
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -13,8 +14,8 @@ from jax.extend import core as jax_core
 from dew._rime import facts as cost, op_work, pricing
 from dew.nn.kernels import generation, grouped_matmul, targets
 from dew.nn.kernels._gemm import quantized
-from dew.nn.kernels.generation import Choice
-from dew.nn.kernels.selection import Kernel, Op, decided
+from dew.nn.kernels.generation import INHERENT, Choice
+from dew.nn.kernels.selection import Kernel, Op, Refusal, Requirement, analysed, decided
 
 
 @dataclasses.dataclass(frozen=True)
@@ -75,15 +76,44 @@ SUMMED = quantized.Form(targets.Multiprocessor().warp_threads, transposed=True, 
 """A summing consumer's form: one partial per warp, each lane contributing one fp32 value."""
 
 
-EPILOGUE: Op[tuple] = Op(Choice.GEMM_EPILOGUE, (
-    Kernel('fused', (), rime=True),
+@dataclasses.dataclass(frozen=True, eq=False)
+class StoredConsumer:
+    """A projection's consumer stored in its launch (`projections.planned_squares`: its rows' sums of squares,
+    for the RMS norm after it) as `EPILOGUE`'s kernels read it, each fact asked as a requirement reaches it:
+    the output's `columns` and the rows' `dtype`; whether the norm reads the supplied total (`consumed`); the
+    refusal the products' selection gives the launch storing it (`launch`, None where Rime's GEMM takes it);
+    and whether the plain projection is Rime's launch too (`plain_on_rime`), which weighs the two alike."""
+
+    columns: int
+    dtype: jnp.dtype
+    consumed: Callable[[], bool]
+    launch: Callable[[], Refusal | None]
+    plain_on_rime: Callable[[], bool]
+
+
+EPILOGUE: Op[StoredConsumer] = Op(Choice.GEMM_EPILOGUE, (
+    Kernel('fused', (
+        Requirement('columns', lambda case: case.columns % SUMMED.divisor == 0,
+                    lambda case: f"{case.columns} columns are no whole {SUMMED.divisor}-column blocks of the "
+                                 "summed output", INHERENT),
+        Requirement('dtype', lambda case: case.dtype.itemsize <= 2,
+                    lambda case: f"{case.dtype} rows are wider than the summed epilogue's 16-bit products",
+                    INHERENT),
+        Requirement('consumer', lambda case: case.consumed(),
+                    "the norm after the projection reads no supplied sum of squares", INHERENT),
+        analysed('launch', lambda case: case.launch(), INHERENT),
+        Requirement('comparable', lambda case: case.plain_on_rime(),
+                    "the plain projection runs another launch, so storing the consumer is not weighed alike",
+                    INHERENT, kind='measured')),
+        rime=True),
     Kernel('xla', (), generic=True, portable=True)))
 """The epilogue's selector: a projection's stated consumer in the launch's epilogue, else after the product
 in XLA. The kernel is Rime's grouped GEMM (`grouped_matmul.RIME`), the one whose hooks a stage runs in,
-wherever Rime's plugin or XLA compiles the program."""
+wherever Rime's plugin or XLA compiles the program; one named takes every call or refuses it
+(`selection.KernelRefused`), never falls back."""
 
 
-def stage_route(op: Op[tuple], stage: tuple) -> generation.Route:
+def stage_route(op: Op[StoredConsumer], stage: StoredConsumer) -> generation.Route:
     """`op`'s route for `stage`, reported nowhere (`selection.decided`): an explicit portable product takes
     its stage with it (`grouped_matmul.stage_choice`)."""
     return decided(op, stage, named=grouped_matmul.stage_choice(op.choice))

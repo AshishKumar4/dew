@@ -5,6 +5,8 @@ other (api03), and a block naming them runs them."""
 import dataclasses
 import typing
 
+import pytest
+
 from dew import kernels
 from dew.nn.kernels import generation
 
@@ -19,6 +21,10 @@ def test_the_kernels_type_names_every_choice_with_exactly_its_kernels():
                                      for value in typing.get_args(member))
                for field in dataclasses.fields(kernels.Kernels)}
     assert set(offered) == set(generation.CHOICES) and offered == served
+    # A positional call past a retired choice's slot (`gemm_prologue`, the eleventh) fails, never naming the
+    # choice after it.
+    with pytest.raises(TypeError):
+        kernels.Kernels(*[None] * 10, "xla")
     for name, choices in offered.items():
         choice = generation.Choice(name)
         original = generation.kernel_named(choice)
@@ -226,7 +232,9 @@ def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gem
 
     with jax.default_device(RimeDevice()):
         assert generation.device_generation() == "sm100"
-        assert selection.decided(fused_gemm.EPILOGUE, ()).kernel == "fused"
+        stored = fused_gemm.StoredConsumer(64, jnp.dtype(jnp.bfloat16), lambda: True, lambda: None,
+                                           lambda: True)
+        assert selection.decided(fused_gemm.EPILOGUE, stored).kernel == "fused"
         adapter = low_rank.LowRankCase(quantized=False, dtype=jnp.dtype(jnp.bfloat16))
         assert selection.decided(low_rank.LOW_RANK, adapter).kernel == "fused"
     opened = dict.fromkeys(("cpu", "cuda", "rime_cuda"))

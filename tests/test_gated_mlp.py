@@ -137,17 +137,24 @@ def _read_for(x, **options):
     return norm.apply({"params": {"scale": jnp.ones(x.shape[-1], jnp.float32)}}, x, method=norm.square_read)
 
 
-@pytest.mark.parametrize(("implementation", "depth", "choices", "expected"), [
-    ("auto", 12352, {"gemm_epilogue": "xla"}, False),
-    ("pallas", 12352, {}, False),
-    ("xla", 12352, {"gemm_epilogue": "fused"}, False),
-    ("rime", 2048, {"gemm_epilogue": "fused"}, True),
-    ("auto", 2048, {"gemm_epilogue": "fused"}, True),
-    ("auto", 2048, {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, False),
+@pytest.mark.parametrize(("implementation", "depth", "choices", "gpu", "expected"), [
+    ("auto", 12352, {"gemm_epilogue": "xla"}, "sm103", False),
+    ("pallas", 12352, {}, "sm103", False),
+    ("xla", 12352, {"gemm_epilogue": "fused"}, "sm103", "refused"),
+    ("rime", 2056, {"gemm_epilogue": "fused"}, "sm103", "refused"),
+    ("rime", 2048, {"gemm_epilogue": "fused"}, "sm103", True),
+    ("auto", 2048, {"gemm_epilogue": "fused"}, "sm103", True),
+    ("auto", 2048, {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, "sm103", "refused"),
+    ("auto", 2048, {"gemm_epilogue": "fused"}, "sm90", "refused"),
 ])
 def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
-        implementation, depth, choices, expected):
+        implementation, depth, choices, gpu, expected):
+    """A projection stores its rows' squares for the norm after it where its epilogue and the norm take them;
+    an epilogue named fused that does not apply is refused by its selector, never dropped: a norm reading no
+    supplied total, an output no whole summed blocks wide, an explicit portable product, an H100's Rime GEMM,
+    which sums no epilogue output."""
     from dew.nn.kernels.projections import squared_product
+    from dew.nn.kernels.selection import KernelRefused
     from dew.nn.norms import Squared
 
     rows = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
@@ -160,8 +167,12 @@ def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
 
     matrix = jax.ShapeDtypeStruct((rows.shape[1], depth), rows.dtype)
     residual = rows.update(shape=(rows.shape[0], depth))
-    with (generation.assumed("sm103"), jax.default_matmul_precision("tensorfloat32"),
+    with (generation.assumed(gpu), jax.default_matmul_precision("tensorfloat32"),
           generation.chosen(**choices)):
+        if expected == "refused":
+            with pytest.raises(KernelRefused):
+                jax.eval_shape(project, rows, matrix, residual)
+            return
         result = jax.eval_shape(project, rows, matrix, residual)
     assert isinstance(result, Squared) == expected
 

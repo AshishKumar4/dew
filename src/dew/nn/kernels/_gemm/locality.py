@@ -15,7 +15,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.core import ShapedArray
-from jax.experimental import pallas as pl
 from jax.extend import core
 
 from dew.nn import programs
@@ -24,25 +23,6 @@ from dew.nn.kernels import tuning
 from dew.nn.kernels.axes import blocks_of
 
 _log = logging.getLogger(__name__)
-
-
-def follows(spec, axes, shape) -> bool:
-    """Whether a pulled block spec (`fuser.pull_block_spec`'s) is a `shape` block whose each index is the
-    launch index its `axes` names, or zero where it names none (a dimension the tile broadcasts): an operand
-    a hook reads at its tile's own place. A map's value at one point proves nothing of it, so its program
-    is read: (row, column) -> (row * row, column) is (1, 2) at (1, 2)."""
-    if (not isinstance(spec, pl.BlockSpec) or spec.block_shape is None or spec.index_map is None
-            or tuple(spec.block_shape) != shape):
-        return False
-    index = jax.ShapeDtypeStruct((), jnp.int32)
-    jp = jax.make_jaxpr(spec.index_map)(index, index).jaxpr
-    for out, axis in zip(jp.outvars, axes, strict=True):
-        if axis is None:
-            if not isinstance(out, core.Literal) or int(out.val) != 0:
-                return False
-        elif out is not jp.invars[axis]:
-            return False
-    return True
 
 
 def restored(tile, axes: tuple, rows: int, columns: int):

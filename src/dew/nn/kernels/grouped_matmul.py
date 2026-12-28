@@ -32,10 +32,17 @@ from .grouped_rows import gather_rows, group_offsets
 
 
 def stage_choice(choice: generation.Choice) -> str | None:
-    """An explicit portable product takes its consumer with it."""
-    if selection.forced(generation.Choice.GROUPED_MATMUL) == 'xla':
-        return 'xla'
-    return selection.forced(choice)
+    """The kernel the call names for its `choice` stage. An explicit portable product
+    (`grouped_matmul='xla'`) takes its consumer with it; a stage named fused beside it is refused, never
+    rewritten."""
+    named = selection.forced(choice)
+    if selection.forced(generation.Choice.GROUPED_MATMUL) != 'xla':
+        return named
+    if named == 'fused':
+        raise selection.KernelRefused(choice, 'fused', selection.Refusal(
+            'stage', "an explicit portable product (grouped_matmul='xla') runs no stage in a launch",
+            row=INHERENT), iter(()))
+    return 'xla'
 
 
 def required(stages: tuple[generation.Choice, ...]) -> tuple[generation.Choice, ...]:

@@ -1949,7 +1949,7 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
     return _fused_bias(launched, widened, out_dtype, lhs, rhs, bias)
 
 
-_SQUARES: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
+_SQUARES: collections.OrderedDict[Hashable, Held[generation.Route]] = collections.OrderedDict()
 
 
 def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=False,
@@ -1970,8 +1970,6 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
     from dew.nn.norms import Squared
 
     dtype, finish = jnp.dtype(rows.dtype), epilogue.fn
-    if matrix.shape[-1] % fused_gemm.SUMMED.divisor or dtype.itemsize > 2:
-        return None
 
     def squared(acc, *sides):
         value = acc if finish is None else finish(acc, *sides)
@@ -1990,23 +1988,30 @@ def planned_squares(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         # The complete rows of this device's projection, after its map has
         # gathered the weight. Its quoted norm reads these same rows.
         source = inputs.update(shape=(inputs.shape[0], weight.shape[-1]))
-        with generation.probing():
-            consumes = norm_swiglu.consumes_supplied_total(
-                norm.norm.implementation, source, norm.scale, norm.norm.result_dtype(dtype),
-                fp32_statistics=True, dynamic_epsilon=norm.dynamic_epsilon)
-        if not consumes:
-            # Only a supplied-total norm consumer uses the GEMM sum-of-squares epilogue.
-            return False
-        return gemm_route.stores_consumer(inputs, weight, original, after, outputs,
-                                          prologue=before, applied=held, precision=precision,
-                                          interpret_on_cpu=interpret_on_cpu)
 
-    if not _cache.holding(_SQUARES, key, priced, DECISIONS_HELD):
+        def consumed() -> bool:
+            # Only a supplied-total norm consumer uses the GEMM sum-of-squares epilogue.
+            with generation.probing():
+                return norm_swiglu.consumes_supplied_total(
+                    norm.norm.implementation, source, norm.scale, norm.norm.result_dtype(dtype),
+                    fp32_statistics=True, dynamic_epsilon=norm.dynamic_epsilon)
+
+        call = {"precision": precision, "interpret_on_cpu": interpret_on_cpu, "prologue": before,
+                "applied": held}
+        # Every reason the stage does not apply is its selector's (`fused_gemm.EPILOGUE`): one a call names
+        # fused raises there, never falling back to the ordinary projection.
+        return fused_gemm.stage_route(fused_gemm.EPILOGUE, fused_gemm.StoredConsumer(
+            weight.shape[-1], dtype, consumed,
+            functools.partial(gemm_route.stored_launch, inputs, weight, original, after, outputs, **call),
+            functools.partial(gemm_route.plain_on_rime, inputs, weight, original, **call)))
+
+    route = _cache.holding(_SQUARES, key, priced, DECISIONS_HELD)
+    if route.kernel != 'fused':
         return None
 
     def store(rows, matrix, sides):
         # The stage this launch runs, reported at every launch storing squares (a held decision traces none).
-        generation.published(fused_gemm.stage_route(fused_gemm.EPILOGUE, (after,)))
+        generation.published(route)
         out, partials = gemm(rows, matrix, epilogue=Hook(after, sides), out_dtype=dtype,
                              stages=(generation.Choice.GEMM_EPILOGUE,),
                              out_dtypes=outputs, summed_as=(dtype,), precision=precision, prologue=prologue,
