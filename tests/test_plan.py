@@ -200,13 +200,14 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     that miss's live set reads as fitting, none lighter than that one asked (a looped 9B hybrid over eight
     B300s fit 'minimal' at the default effort, 86 GiB under XLA's, where its O1 jump stood on
     'save_dot_except_mlpwi'). A miss that prices none of the rest (no live set stated) leaves them asked in
-    the ladder's order. Each is asked while its roofline alone is under the fit's bound (the longer of the
-    fit's roofline and its gathers, at best all hidden), and the first that fits is taken where its roofline
-    beside its own compile's gathers, none hidden, is too. Where the lightest's miss reads none of the rest
-    as fitting, or the next is no faster, the search stands at the fit."""
+    the ladder's order. Each update is priced by its own compile's gathers: those run as one op beside the
+    longer of its roofline and those started apart (`Updated.least`). Each place is asked while its
+    roofline alone is under the fit's, and the first that fits is taken where its own update is too. Where
+    the lightest's miss reads none of the rest as fitting, or the next is no faster, the search stands at
+    the fit."""
     from types import SimpleNamespace
 
-    from dew.training.planning import FitSearch, Priced, Rung, Shortfall
+    from dew.training.planning import FitSearch, Priced, Rung, Shortfall, Updated
 
     model = lm(policy="auto").objective.model
     fit = Rung((model.clone(remat=REMAT_POLICIES["save_dot_except_mlpwi"]),), None, fused=False,
@@ -220,13 +221,16 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     fake.short = lambda rung: (1, rung)
     fake.gather = lambda value: [value]
 
-    def asked(reads, roofline=0.4, gathers=0.2):
+    # The fit at two microbatches: its roofline 0.8 s, a microbatch's gathers 0.1 s run as one op and 0.5 s
+    # started apart, 0.2 s beside the longer of 0.8 s and 1 s.
+    fitted = Updated(0.8, 0.1, 0.5)
+
+    def asked(reads, roofline=0.4, gathers=(0.2, 0.0)):
         named, compiled = [], []
         fake.asked, fake.current = [], fit
-        # Each place's roofline and a microbatch's gathers its compile reads, at two microbatches; the fit's
-        # bound 1 s, its own gathers 0.5 s a microbatch.
+        # Each place's roofline and a microbatch's gathers its compile reads, as one op and apart.
         fake.cheaper = lambda split, priced: roofline + split * priced.gathered < priced.seconds
-        fake.update_priced = lambda split, target: (roofline, gathers)
+        fake.update_priced = lambda split, target: Updated(roofline, *gathers)
         # The lightest's miss reads the last as the lightest fitting, past the one between, or prices them
         # and reads none, or prices none.
         fake.by_shortfall = lambda rungs, missed: Shortfall(rungs, rungs[-1] if reads == "last" else None,
@@ -237,7 +241,7 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
             return fake.rung() == "minimal"
 
         fake.fits_here = fits
-        priced = Priced(None, 2, 1.0, 0.5)
+        priced = Priced(None, 2, fitted.least(2), fitted.synchronous + fitted.asynchronous)
         return FitSearch.unpipelined(fake, lighter, 2, named, priced), compiled, named, fake.current
 
     split, compiled, named, standing = asked("last")
@@ -247,11 +251,13 @@ def test_a_fit_at_xla_effort_moves_to_the_lightest_remat_its_default_effort_fits
     assert split == 2 and compiled == named == ["minimal_with_scan_and_conv", "minimal_with_conv", "minimal"]
     assert standing == lighter[-1]
     assert asked("none") == (None, ["minimal_with_scan_and_conv"], ["minimal_with_scan_and_conv"], fit)
-    # Its roofline alone no faster than the fit's bound: none asked.
+    # Its roofline alone no faster than the fit's update: none asked.
     assert asked("last", roofline=1.2) == (None, [], [], fit)
-    # Fitting, but its own gathers, none hidden, leave it slower than the fit's bound: it stands at the fit.
-    assert asked("last", gathers=0.5) == (None, ["minimal_with_scan_and_conv", "minimal"],
-                                          ["minimal_with_scan_and_conv", "minimal"], fit)
+    # Its gathers started apart overlapping its roofline, the longer the faster: taken.
+    assert asked("last", gathers=(0.0, 0.5))[0] == 2
+    # Fitting, but its own gathers run as one op leave it slower than the fit: it stands at the fit.
+    assert asked("last", gathers=(0.5, 0.0)) == (None, ["minimal_with_scan_and_conv", "minimal"],
+                                                 ["minimal_with_scan_and_conv", "minimal"], fit)
 
 
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():

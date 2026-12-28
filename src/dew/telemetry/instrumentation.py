@@ -1673,16 +1673,43 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: O
     gather's each by the names of the tuple element that reads its result; `unknown` where none says (XLA's
     combiner joins gathers of both phases under one name) or the operand's origin is unknown, which a
     reader takes as unread, never as none. None for a module of no entry computation."""
+    gathered = _gathered_weights(source, weights)
+    if gathered is None:
+        return None
+    found = {"forward": 0.0, "backward": 0.0, "unknown": 0.0}
+    for phase, _, size in gathered:
+        found[phase] += size
+    return found
+
+
+def weight_gathers_apart(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
+                         ) -> tuple[float, float] | None:
+    """The bytes one call of an optimized module all-gathers of a model's variables (`weight_gathers`'
+    gathers, of every phase and origin), `(synchronous, asynchronous)`: those its schedule runs as one op,
+    which no launch overlaps, and those it starts and completes apart (a `-start`/`-done` pair, a generic
+    async op's), which the launches between may overlap. None for a module of no entry computation."""
+    gathered = _gathered_weights(source, weights)
+    if gathered is None:
+        return None
+    return (sum(size for _, apart, size in gathered if not apart),
+            sum(size for _, apart, size in gathered if apart))
+
+
+def _gathered_weights(source: str | Iterable[str] | jax.stages.Compiled, weights: Origins
+                      ) -> list[tuple[str, bool, float]] | None:
+    """Each weight operand one call of an optimized module all-gathers (`weight_gathers`' walk): its phase
+    (`forward`, `backward`, or `unknown`), whether the schedule starts and completes its gather apart, and
+    its gathered bytes. None for a module of no entry computation."""
     computations, entry = _read(source)
     if entry is None:
         return None
-    found = {"forward": 0.0, "backward": 0.0, "unknown": 0.0}
+    found: list[tuple[str, bool, float]] = []
 
     def phase(names: tuple[str, ...]) -> str:
         return "backward" if any(BACKWARD in each for each in names) else "forward"
 
     def counted(computation: _Computation, operands: tuple[str, ...], bound: Origins, gathered: _Instruction,
-                elements: list[_Instruction], named: tuple[str, ...]) -> None:
+                elements: list[_Instruction], named: tuple[str, ...], apart: bool) -> None:
         """Each weight operand of a gather (its `operands`, read in `computation` under `bound`) counted at
         the bytes of the instruction holding its gathered arrays (`gathered`), in its phase: one operand's
         by the gather's `named`, a combined gather's each by its tuple element's (`elements`); one of
@@ -1692,12 +1719,12 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: O
             if weighed is False:
                 continue
             if weighed is None:
-                found["unknown"] += size
+                found.append(("unknown", apart, size))
             elif len(operands) == 1:
-                found[phase(named)] += size
+                found.append((phase(named), apart, size))
             else:
                 said = [user.traced for user in elements if user.tuple_index == index and user.traced]
-                found[phase(said[0]) if said else "unknown"] += size
+                found.append((phase(said[0]) if said else "unknown", apart, size))
 
     def walk(computation: _Computation, bound: Origins) -> None:
         read = _users(computation)
@@ -1711,7 +1738,8 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: O
         for name, instruction in computation.instructions.items():
             if instruction.op in ("all-gather", "all-gather-start"):
                 landed = computation.instructions[done.get(name, name)]
-                counted(computation, instruction.operands, bound, landed, elements(name), instruction.traced)
+                counted(computation, instruction.operands, bound, landed, elements(name), instruction.traced,
+                        instruction.op == "all-gather-start")
             elif instruction.op == "async-start" and instruction.called:
                 # A generic async op over a computation holding the gather (XLA's async wrapping of a
                 # collective): the gather's operands are the start's, its result the wrapped root's.
@@ -1720,7 +1748,7 @@ def weight_gathers(source: str | Iterable[str] | jax.stages.Compiled, weights: O
                 if wrapped is not None and wrapped.op == "all-gather":
                     inner = _bound(computations, computation, instruction.operands, bound)
                     counted(body, wrapped.operands, inner, wrapped, elements(name),
-                            instruction.traced or wrapped.traced)
+                            instruction.traced or wrapped.traced, True)
             elif instruction.op == "fusion" and instruction.called:
                 # A fusion that gathers (XLA's collective fusion): its gathers' operands its own.
                 walk(computations[instruction.called[0]],

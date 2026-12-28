@@ -39,7 +39,7 @@ from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart
 from dew.telemetry.derivations import Recorded, recording
-from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers
+from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers, weight_gathers_apart
 from dew.telemetry.room import placeable, placed_beside
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
@@ -431,6 +431,26 @@ class Priced(NamedTuple):
     split: int
     seconds: float
     gathered: float
+
+
+class Updated(NamedTuple):
+    """A fitted step's update (`FitSearch.update_priced`): the seconds its roofline updates in
+    (`update_seconds`, which prices no link) and a microbatch's weight gathers' seconds over the FSDP link,
+    those its schedule runs as one op (`synchronous`, which no launch overlaps) and those it starts and
+    completes apart (`asynchronous`, which the launches between may overlap: `weight_gathers_apart`)."""
+
+    seconds: float
+    synchronous: float
+    asynchronous: float
+
+    def least(self, split: int) -> float:
+        """The fewest seconds it updates in at `split` microbatches: its synchronous gathers beside the
+        longer of its roofline and its asynchronous gathers, those at best all overlapped."""
+        return split * self.synchronous + max(self.seconds, split * self.asynchronous)
+
+    def most(self, split: int) -> float:
+        """The seconds it updates in at `split` microbatches with none of its gathers overlapped."""
+        return self.seconds + split * (self.synchronous + self.asynchronous)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1606,13 +1626,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         read = self.update_priced(split, target)
         if not all(self.gather(read is not None and not mixed)) or read is None:
             return split
-        fitted, gathered = read
-        priced = Priced(target, split, fitted + split * gathered, gathered)
-        # At XLA's effort the fit's schedule overlaps what gathers it pipelines with its compute
-        # (`memory.EFFORT`), at most all of them: it updates in no less than the longer of its roofline and
-        # its gathers, the bound a place at the default effort is priced against, by its own (`unpipelined`).
+        priced = Priced(target, split, read.most(split), read.synchronous + read.asynchronous)
+        # A schedule overlaps the gathers it starts apart with its compute, at most all of them, and none it
+        # runs as one op: at XLA's effort those it pipelines among them (`memory.EFFORT`), at the default
+        # effort fewer. Each update is priced so, the fit's and each place's at the default effort by its
+        # own compile's gathers (`Updated.least`, `unpipelined`).
         taken = (None if not unpipelined else self.unpipelined(
-            unpipelined, split, named, priced._replace(seconds=max(fitted, split * gathered))))
+            unpipelined, split, named, priced._replace(seconds=read.least(split))))
         if taken is None and coarse is not None:
             taken = self.coarser(coarse, heavier, split, named, priced)
         return taken if taken is not None else self.lighter(finer, lighter, split, named, priced)
@@ -1620,9 +1640,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def unpipelined(self, lighter: Sequence[Rung], split: int, named: list[str], priced: Priced
                     ) -> int | None:
         """`split` at the lightest of `lighter`, the places lighter than a fit at XLA's effort, each at XLA's
-        default effort, that fits and updates faster than the fit `priced` (its bound: the longer of its
-        roofline and its gathers, `repriced`): asked while its roofline alone is faster (`cheaper`), taken
-        where its roofline beside its own compile's gathers, none hidden, is (`update_priced`). The lightest
+        default effort, that fits and updates faster than the fit `priced` (its bound, `Updated.least`:
+        `repriced`): asked while its roofline alone is faster (`cheaper`), taken where its own update is,
+        read of its own compile's gathers as the fit's are (`update_priced`, `Updated.least`). The lightest
         first, whose miss measures the default effort's schedule no quote at XLA's effort read, then the
         lightest its live set reads as fitting (`by_shortfall`, none lighter than it asked), each miss's own
         read naming the next, in the ladder's order where some process's miss prices them not
@@ -1639,7 +1659,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 named.append(self.rung())
             if self.fits_here(split):
                 read = self.update_priced(split, priced.target)
-                cost = None if read is None else read[0] + split * read[1]
+                cost = None if read is None else read.least(split)
                 if all(self.gather(cost is not None and cost < priced.seconds)):
                     return split
                 _log.info("the step fits at %s at %d microbatches but updates in %s s beside its gathers, "
@@ -1654,11 +1674,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self.at(fit)
         return None
 
-    def update_priced(self, split: int, target: GpuTarget) -> tuple[float, float] | None:
-        """The step that fit at the place the search stands on (`fits_at`), at `split` microbatches: the
-        seconds its roofline updates in (`update_seconds`, which prices no link), and a microbatch's weight
-        gathers' over the FSDP link (its compile's `weight_gathers` at `gather_rate`; none where the run
-        states no link); None where either is unread."""
+    def update_priced(self, split: int, target: GpuTarget) -> Updated | None:
+        """The update of the step that fit at the place the search stands on (`fits_at`), at `split`
+        microbatches (`Updated`): its roofline, and its compile's weight gathers at `gather_rate`
+        (`weight_gathers_apart`; none where the run states no link); None where either is unread."""
         from dew.training._candidates import step_weights
 
         _, (candidate, executable, _), _, commit, prepare = self.fits_at[self.rung()]
@@ -1667,11 +1686,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if prepare is not None and (kept_p := prepare.lowered) is not None:
             candidate = dataclasses.replace(candidate, prepare=lambda: kept_p)
         seconds = update_seconds(candidate, split, target)
-        gathers = weight_gathers(executable, step_weights(executable)) if self.gather_rate else {}
+        gathers = weight_gathers_apart(executable, step_weights(executable)) if self.gather_rate else (0, 0)
         if seconds is None or gathers is None:
             return None
-        fsdp = self.mesh.shape.get(FSDP_AXIS, 1)
-        return seconds, 0.0 if not gathers else sum(gathers.values()) * (fsdp - 1) / fsdp / self.gather_rate
+        fsdp = self.mesh.shape.get(FSDP_AXIS, 1)  # Each device gathers the shards it does not hold.
+        return Updated(seconds, *(0.0 if not each else each * (fsdp - 1) / fsdp / self.gather_rate
+                                  for each in gathers))
 
     def cheaper(self, split: int, priced: Priced) -> bool:
         """Whether the step at the place the search stands on, at `split` microbatches (lowered here), updates

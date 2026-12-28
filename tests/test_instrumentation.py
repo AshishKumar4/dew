@@ -1739,8 +1739,10 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     input's gathers, of an argument as directly as the weight's, are a batch's and count in neither (every
     argument was read as a weight before; the constant shifted every argument's parameter past the one it
     held, read through JAX's private kept indices). Read with the arguments' origins unknown, the weight's
-    gathers are unread, never none."""
-    from dew.telemetry.instrumentation import entry_weights, weight_gathers
+    gathers are unread, never none. Read by how the schedule runs them (`weight_gathers_apart`), the same
+    256 bytes, those run as one op beside those started and completed apart, as the module states each."""
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import entry_weights, hlo_module, weight_gathers, weight_gathers_apart
 
     mesh = jax.make_mesh((2,), ("fsdp",), devices=jax.devices()[:2])
     rows = P("fsdp", None)
@@ -1765,6 +1767,10 @@ def test_a_gather_of_a_batchs_input_counts_in_no_weights_gathers():
     compiled = jax.jit(step).trace(unread, weight, inputs).lower().compile()
     assert weight_gathers(compiled, entry_weights(compiled, [False, True, False])) == {
         "forward": 128, "backward": 128, "unknown": 0}
+    started = any(op.opcode in ("all-gather-start", "async-start")
+                  for op in hlo.instructions(hlo_module(compiled)))
+    apart = weight_gathers_apart(compiled, entry_weights(compiled, [False, True, False]))
+    assert apart is not None and sum(apart) == 256 and (started or apart[1] == 0), apart
     unknown = weight_gathers(compiled, entry_weights(compiled, [None, None, None]))
     assert unknown is not None and unknown["forward"] == unknown["backward"] == 0 < unknown["unknown"]
 
