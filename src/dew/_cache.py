@@ -912,6 +912,22 @@ def read_as_fact[Variable: contextvars.ContextVar](variable: Variable) -> Variab
     return variable
 
 
+CAPTURED: dict[str, tuple[contextvars.ContextVar, bool]] = {}
+"""The context variables a rule's call carries to its later trace (`captured`, `Carried.restored`) by name,
+each beside whether a trace keys on its value (`captured_value`): the tables a run's entry binds
+(`dew.nn.sharding.boxed`), which a rule's reads of them would otherwise take as they stand where JAX traces
+it, past the block its call stood in, and the digest of both, the one a trace keys on."""
+
+
+def captured_variable[Variable: contextvars.ContextVar](variable: Variable, *,
+                                                        keyed: bool = False) -> Variable:
+    """`variable`, a context variable a trace reads only through facts (`read_as_fact`) and a rule's call
+    carries to its later trace (`CAPTURED`), registered; `keyed`, a plain value a trace around the call keys
+    on (`captured_value`), else one a keyed sibling's value states (a table its digest does)."""
+    CAPTURED[variable.name] = variable, keyed
+    return read_as_fact(variable)
+
+
 DEFAULTED: dict[contextvars.ContextVar, object] = {}
 """The context variables of Dew's whose default is the meaning of their being unset, each beside that default
 (`elided_at_default`): one holding its default keys a trace exactly as one unset
@@ -1078,6 +1094,8 @@ class Carried:
 
     states: tuple[tuple[str, Hashable], ...]
     axes: tuple
+    variables: tuple[tuple[str, object], ...] = ()
+    """The context variables a rule's call carries (`CAPTURED`, by name), as they stood (`captured`)."""
 
     def restored(self) -> contextlib.AbstractContextManager[None]:
         """These states entered again in a later trace on this thread (a rule JAX traces past the block its
@@ -1097,6 +1115,9 @@ class Carried:
                 # A state that stands so here is entered already: a server enters some 165 twice a step.
                 if (held := (state := _named_state(name)).value) is not value and held != value:
                     stack.enter_context(state(value))
+            for name, value in self.variables:
+                if (variable := CAPTURED[name][0]).get() is not value:
+                    stack.enter_context(scoped(variable, value))
             yield
 
     def traced(self, *apart) -> "Carried":
@@ -1106,7 +1127,8 @@ class Carried:
         key holds of them (a linear map's, `dew.nn.kernels.generation.linear_map`), plain data every
         process states alike, no cache's location or logging setting; nor the contexts `apart`."""
         names = _traced_names(*apart)
-        return Carried(tuple((name, value) for name, value in self.states if name in names), self.axes)
+        return Carried(tuple((name, value) for name, value in self.states if name in names), self.axes,
+                       self.variables)
 
 
 def _traced_names(*apart) -> frozenset[str]:
@@ -1129,16 +1151,28 @@ def carried() -> Carried:
                    tuple(nn.get_logical_axis_rules()))
 
 
+@traced_fact
+def captured_value(name: str) -> Hashable:
+    """The value of the keyed captured variable `name` (`CAPTURED`): a fact a rule's call reads as it
+    captures it (`captured`)."""
+    return CAPTURED[name][0].get()
+
+
 def captured() -> Carried:
-    """This thread's trace-affecting states (`carried`) as a rule traced later restores them (a declared
-    derivative's, `dew.nn.derivatives._Calling`; a linear map's expansion and transposition,
-    `dew.nn.kernels.generation.linear_map`), Dew's contexts read only as facts among them read through their
-    facts (`context_value`, `FACT_STATES`: a projection's role, a remat rung's residuals): a trace held
-    around the capture holds where each answers as it did, and is traced again, capturing its own, where one
-    answers otherwise."""
+    """This thread's trace-affecting states (`carried`) and the context variables a rule's call carries
+    (`CAPTURED`) as a rule traced later restores them (a declared derivative's, `dew.nn.derivatives._Calling`;
+    a linear map's expansion and transposition, `dew.nn.kernels.generation.linear_map`), Dew's contexts read
+    only as facts among them and the keyed variables read through their facts (`context_value`,
+    `FACT_STATES`: a projection's role, a remat rung's residuals; `captured_value`: the bound tables'
+    digest): a trace held around the capture holds where each answers as it did, and is traced again,
+    capturing its own, where one answers otherwise."""
     for at in FACT_STATES:
         context_value(STATE_LABELS[at])
-    return carried()
+    for name, (_, keyed) in CAPTURED.items():
+        if keyed:
+            captured_value(name)
+    return dataclasses.replace(carried(), variables=tuple(
+        (name, variable.get()) for name, (variable, _) in CAPTURED.items()))
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()

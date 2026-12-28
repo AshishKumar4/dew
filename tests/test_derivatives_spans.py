@@ -387,6 +387,54 @@ def test_a_declared_rule_reads_the_facts_its_call_stood_in_held_or_deferred(trac
             assert traces() == traced, role
 
 
+@pytest.mark.parametrize("table", ["dispatch", "axes"])
+def test_a_declared_rule_reads_the_tables_its_call_stood_in_held_or_deferred(table, traces):
+    """A declared derivative whose rule alone reads a bound table (an expert bank's dispatch, a parameter's
+    axes) takes the tables its call stood in (`_cache.captured`): a marked span calling it holds a program for
+    each binding, each taken again under alike tables, and a call inside a checkpoint's or a loop's body
+    binding its own takes the body's, whose rule JAX traces after the body's block has closed."""
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    bank = ("params", "layers_0", "moe", "wi")
+    first, second = ("exchange", "global") if table == "dispatch" else (("embed", "mlp"), ("mlp", "embed"))
+
+    def bound(answer):
+        return sharding.boxed({}, {bank: answer}) if table == "dispatch" else sharding.boxed({bank: answer})
+
+    def slope(primals, tangents, value):
+        del primals, value
+        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+        read = sharding.declared_dispatch(keys) if table == "dispatch" else sharding.declared_axes(keys, 2)
+        return tangents[0] * (2.0 if read == first else 3.0)
+
+    doubled = derivatives.surrogate(lambda x: x * 2.0, slope)
+
+    def outer(x):
+        jax.monitoring.record_event("/test/span", body="outer")
+        return doubled(x) + 1.0
+
+    span = derivatives.marked(Algebra(), outer)
+    x, direction = jnp.ones((4, 8), jnp.float32), jnp.ones((4, 8), jnp.float32)
+    for answer, rate, traced in ((first, 2.0, {"outer": 1}), (second, 3.0, {"outer": 1}), (first, 2.0, {}),
+                                 (second, 3.0, {})):
+        with bound(answer):
+            tangent = jax.jvp(span, (x,), (direction,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4, 8), rate, np.float32))
+        assert traces() == traced, answer
+
+    def body(x):
+        # The declared derivative called afresh within the body's own binding, opposite the caller's.
+        with bound(second):
+            return doubled(x)
+
+    for staged in (jax.checkpoint(body), lambda x: jax.lax.scan(lambda carry, _: (carry, body(carry)), x,
+                                                                 length=1)[1][0]):
+        with bound(first):
+            tangent = jax.jvp(staged, (x,), (direction,))[1]
+        np.testing.assert_array_equal(np.asarray(tangent), np.full((4, 8), 3.0, np.float32))
+
+
 def test_a_linear_maps_rules_read_the_facts_its_call_stood_in(traces):
     """A linear map whose output's type is given, so no trace of it where it is called reads the role its
     functions read: it expands and transposes under the context its call stood in (`_cache.captured`), and a

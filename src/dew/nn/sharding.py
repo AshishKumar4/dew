@@ -40,6 +40,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import hashlib
 import math
 import types
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -2069,15 +2070,29 @@ def parameter_path(path) -> Suffix:
     return (*reversed(names), *field)
 
 
-_BOXED: contextvars.ContextVar[Mapping[Suffix, LogicalAxes]] = contextvars.ContextVar(
-    "boxed", default=types.MappingProxyType({}))
+_BOXED: contextvars.ContextVar[Mapping[Suffix, LogicalAxes]] = _cache.captured_variable(
+    contextvars.ContextVar("boxed", default=types.MappingProxyType({})))
 """The axes a run's modules box their parameters in where they make them (`boxed_axes` of the objective's
-draw, `Objective.parameter_axes`), which `declared_axes` reads while `boxed` holds them."""
-_DISPATCHED: contextvars.ContextVar[Mapping[Suffix, str]] = _cache.read_as_fact(contextvars.ContextVar(
+draw, `Objective.parameter_axes`), which `declared_axes` reads while `boxed` holds them, a parameter's entry
+through a fact (`boxed_at`); carried to a rule's later trace from its call (`dew._cache.captured`)."""
+_DISPATCHED: contextvars.ContextVar[Mapping[Suffix, str]] = _cache.captured_variable(contextvars.ContextVar(
     "dispatched", default=types.MappingProxyType({})))
 """The dispatch each expert bank's mixture states where it makes it (`boxed_dispatches` of the objective's
 draw, `Objective.boxes`), which `declared_dispatch` reads while `boxed` holds them, a bank's entry through
-a fact (`dispatched_at`): a held trace keys on the entries it reads, never the table whole."""
+a fact (`dispatched_at`): a held trace keys on the entries it reads, never the table whole; carried to a
+rule's later trace from its call (`dew._cache.captured`)."""
+
+
+def _digest(boxes: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str]) -> str:
+    """The digest of both tables' statements (`dew._facts.stated`), taken once a binding (`boxed`)."""
+    return hashlib.sha256(repr(_facts.stated((dict(boxes), dict(dispatches)))).encode()).hexdigest()
+
+
+_BOUND: contextvars.ContextVar[str] = _cache.captured_variable(
+    contextvars.ContextVar("bound_tables", default=_digest({}, {})), keyed=True)
+"""The digest of the tables `boxed` binds (`_BOXED`, `_DISPATCHED`): what a trace around a rule's call keys
+on as the call carries them to the rule's later trace (`dew._cache.captured`), a held span whose rules read
+either then traced again under other tables, taken under alike ones."""
 
 
 class ExpertBox(nn.LogicallyPartitioned):
@@ -2225,8 +2240,9 @@ def boxed(table: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] 
     the one bound (`current_boxes`, `current_dispatches`) is read where it is made."""
     own = ((boxed_at, current_boxes) if dispatches is None
            else (boxed_at, current_boxes, dispatched_at, current_dispatches))
-    with (_facts.answering(*own), _records.scoped(_BOXED, dict(table)),
-          _records.scoped(_DISPATCHED, _DISPATCHED.get() if dispatches is None else dict(dispatches))):
+    boxes, dispatched = dict(table), _DISPATCHED.get() if dispatches is None else dict(dispatches)
+    with (_facts.answering(*own, _cache.captured_value), _records.scoped(_BOXED, boxes),
+          _records.scoped(_DISPATCHED, dispatched), _records.scoped(_BOUND, _digest(boxes, dispatched))):
         yield
 
 
