@@ -21,7 +21,15 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import _facts
 from dew._cache import Carried, untraced
 from dew._cleanup import attempted
-from dew._coordination import agreed, agreed_count, agreed_values, from_every_process, interrupts_held
+from dew._coordination import (
+    agreed,
+    agreed_count,
+    agreed_values,
+    ended,
+    from_every_process,
+    interrupts_held,
+    interrupts_let,
+)
 from dew._devices import cuda_lowering, deviceless
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
@@ -1467,7 +1475,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # The start's own compile, begun beside the search (`begun`), ended: its scratch held in the
             # allocators no more, which a reading during it counts (row 11712's review).
             if begun is not None:
-                futures.wait([begun.attempt])
+                ended(begun.attempt)
             devices = local_devices(mesh)
 
             def beyond(probe: Probe) -> bool:
@@ -1695,15 +1703,20 @@ class StepCompiler[L, E](Ladder[L, E]):
 
     @contextlib.contextmanager
     def steps_kept_after(self) -> Iterator[None]:
-        """Within it a build (`dew.training.ahead.compile_ahead`) whose end, failed or not, waits for what its
-        plans kept and counted (`steps_kept`): a failed build's own failure stays the one raised, theirs noted
-        on it, and none is left to fail the trainer's next build."""
-        try:
-            yield
-        except BaseException as failed:
-            attempted([("Kept step", self.steps_kept)], primary=failed)
-            raise
-        self.steps_kept()
+        """Within it a build (`dew.training.ahead.compile_ahead`, a public compile, a fit) whose end, failed
+        or not, waits for what its plans kept and counted (`steps_kept`): a failed build's own failure stays
+        the one raised, theirs noted on it, and none is left to fail the trainer's next build. Interrupts are
+        held from before the build begins anything and let in for the build alone (`interrupts_let`), so one
+        lands in the build or past its drain, never between, where it would leave the build's work, and its
+        failure, to the next build's drain (row 20823)."""
+        with interrupts_held():
+            try:
+                with interrupts_let():
+                    yield
+            except BaseException as failed:
+                attempted([("Kept step", self.steps_kept)], primary=failed)
+                raise
+            self.steps_kept()
 
     @contextlib.contextmanager
     def _kept(self, stepping: Stepping, state: TrainState, batch: Batch, candidates: Sequence[int]

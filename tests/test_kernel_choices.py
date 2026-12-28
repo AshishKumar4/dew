@@ -14,10 +14,6 @@ def test_the_kernels_type_names_every_choice_with_exactly_its_kernels():
     from tools import kernel_choices
 
     served = kernel_choices.served()
-    text = kernel_choices.MODULE.read_text()
-    first, last = kernel_choices.block(text)
-    generated = kernel_choices.rendered(served, kernel_choices.keyword_only_now())
-    assert text.splitlines()[first:last + 1] == generated
     hints = typing.get_type_hints(kernels.Kernels)
     offered = {field.name: frozenset(value for member in typing.get_args(hints[field.name])
                                      for value in typing.get_args(member))

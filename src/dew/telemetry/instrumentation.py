@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import jax
 import numpy as np
 
-from dew._coordination import begun_behind, interrupts_held
+from dew._coordination import begun_behind, interrupts_held, outcome
 from dew.telemetry import hlo
 from dew.telemetry.compiles import (
     compilation_cache_counts as compilation_cache_counts,
@@ -1471,7 +1471,7 @@ def step_flops(compiled: jax.stages.Compiled) -> StepFlops | None:
     module contains a loop whose length neither XLA states nor its counter
     gives, since the count would then be the body's, not the run's. The count `counting` begins, waited for.
     """
-    return counting(compiled).result()
+    return outcome(counting(compiled))
 
 
 def counting(compiled: jax.stages.Compiled) -> Future[StepFlops | None]:
@@ -1550,7 +1550,7 @@ class CountedFlops:
 
     def result(self) -> StepFlops | None:
         """These calls' FLOPs, their count waited for; None where it counted none."""
-        flops = self.count.result()
+        flops = outcome(self.count)
         if flops is None:
             return None
         flops = self.calls * flops

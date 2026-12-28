@@ -428,8 +428,7 @@ def trace_context() -> tuple:
     parameters (`placing`). A step's own entry sets its context variables anew (`STATED`), so they are
     stated by what a trace reads of them, not by the objects that hold it: here, as a rung record names it
     (`dew.training.rungs`), and in the one key of a trace kept outside the compile point
-    (`dew.nn.kernels.options.trace_context`), which holds this statement and the declared axes' table
-    (`boxes_stated`) in their place."""
+    (`dew.nn.kernels.options.trace_context`), which holds this statement in their place."""
     schedule = _SCHEDULE.get()
     return (None if schedule is None else schedule.count, axis_rules(), link_context(), _cache.PLACING.value)
 
@@ -2069,17 +2068,6 @@ def parameter_path(path) -> Suffix:
     return (*reversed(names), *field)
 
 
-_BOXED: contextvars.ContextVar[Mapping[Suffix, LogicalAxes]] = contextvars.ContextVar(
-    "boxed", default=types.MappingProxyType({}))
-"""The axes a run's modules box their parameters in where they make them (`boxed_axes` of the objective's
-draw, `Objective.parameter_axes`), which `declared_axes` reads while `boxed` holds them."""
-_DISPATCHED: contextvars.ContextVar[Mapping[Suffix, str]] = _cache.read_as_fact(contextvars.ContextVar(
-    "dispatched", default=types.MappingProxyType({})))
-"""The dispatch each expert bank's mixture states where it makes it (`boxed_dispatches` of the objective's
-draw, `Objective.boxes`), which `declared_dispatch` reads while `boxed` holds them, a bank's entry through
-a fact (`dispatched_at`): a held trace keys on the entries it reads, never the table whole."""
-
-
 class ExpertBox(nn.LogicallyPartitioned):
     """The box an expert bank is drawn in (`declared` with a `dispatch`): its logical axes, as any
     parameter's, and the dispatch its mixture states (`expert_routes.EXPERT_DISPATCHES`), which decides with
@@ -2169,23 +2157,16 @@ def ruled_boxes(table: Mapping[Suffix, LogicalAxes], rules: LogicalAxisRules) ->
             if named.intersection(names) or all(name is None for name in names)}
 
 
-STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, LINKS, _BOXED, _STAGE_SITES})
-"""The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`, the
-declared axes' table frozen, `boxes_stated`, and the stage-local sites, `stage_sites`)."""
-
-
-def boxes_stated() -> tuple[tuple[Suffix, LogicalAxes], ...]:
-    """The boxed axes whole, as the key of a trace held apart from the facts it reads states them
-    (`dew.nn.kernels.options.trace_context`): the key holds them itself, so no fact records the read."""
-    return tuple(sorted(_BOXED.get().items(), key=repr))
+STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, LINKS, _STAGE_SITES})
+"""The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`, and
+the stage-local sites, `stage_sites`)."""
 
 
 @_facts.traced_fact
 def current_boxes() -> Mapping[Suffix, LogicalAxes]:
     """The boxed axes `declared_axes` reads now, whole: a table a run builds the next from (`boxed`), a fact
-    a trace reading it reads again where it is taken, so it holds where the table is alike. A trace reads a
-    parameter's entry through `boxed_at` alone."""
-    return _BOXED.get()
+    held where the table is alike. A trace reads a parameter's entry through `boxed_at` alone."""
+    return _cache.BOXED.context.value.table
 
 
 @_facts.traced_fact
@@ -2194,22 +2175,21 @@ def boxed_at(key: Suffix) -> LogicalAxes | None:
     read of the table a trace makes, a fact its held traces read again where taken (`dew._facts.traced_fact`),
     so a marked span traced under one model's table holds under another's that boxes the parameters it reads
     alike (a 4-layer decoder's step under a 2-layer one's; their tables, whole, two keys)."""
-    return _BOXED.get().get(key)
+    return _cache.BOXED.context.value.table.get(key)
 
 
 @_facts.traced_fact
 def current_dispatches() -> Mapping[Suffix, str]:
     """The expert banks' dispatches `declared_dispatch` reads now, whole: a table a run builds the next from
     (`boxed`), a fact as `current_boxes` is. A trace reads a bank's entry through `dispatched_at` alone."""
-    return _DISPATCHED.get()
+    return _cache.DISPATCHED.context.value.table
 
 
 @_facts.traced_fact
 def dispatched_at(key: Suffix) -> str | None:
     """The dispatch the run's table states for the expert bank at `key` (`boxed`), None where it states
-    none: the one read of the dispatches a trace makes, a fact its held traces read again where taken, as
-    `boxed_at` is of the axes."""
-    return _DISPATCHED.get().get(key)
+    none: the one read of the dispatches a trace makes, as `boxed_at` is of the axes."""
+    return _cache.DISPATCHED.context.value.table.get(key)
 
 
 @contextlib.contextmanager
@@ -2222,11 +2202,13 @@ def boxed(table: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] 
     tables give, not the context around it: recorded, a trace reading a parameter's axes under its caller's
     table and again within its own block kept the block's answer alone, and held where the caller's table
     boxed the parameter as the block did (`dew.nn.kernels.generation.chosen`'s, alike). A table made from
-    the one bound (`current_boxes`, `current_dispatches`) is read where it is made."""
-    own = ((boxed_at, current_boxes) if dispatches is None
-           else (boxed_at, current_boxes, dispatched_at, current_dispatches))
-    with (_facts.answering(*own), _records.scoped(_BOXED, dict(table)),
-          _records.scoped(_DISPATCHED, _DISPATCHED.get() if dispatches is None else dict(dispatches))):
+    the one bound (`current_boxes`, `current_dispatches`) is read where it is made. Each table is bound in a
+    context of JAX's (`dew._cache.BOXED`, `dew._cache.DISPATCHED`), which its caches, a rule's carried
+    context (`dew._cache.captured`) and a worker's shipped launch hold by its digest; an axes-only block
+    inherits dispatches."""
+    with (_facts.answering(boxed_at, current_boxes, dispatched_at, current_dispatches),
+          _cache.BOXED(_cache.Bound(table)),
+          contextlib.nullcontext() if dispatches is None else _cache.DISPATCHED(_cache.Bound(dispatches))):
         yield
 
 
@@ -2344,12 +2326,13 @@ def scanned_run(path: Suffix, first: int) -> Iterator[None]:
     decoder_stack`) whose iterations each run the layers of one repeat of its period, its first repeat
     the stored layers from `first`: a parameter read under it is stored at that layer
     (`stored_path`). Bound by the decoder where it creates the run's scope, so no other module's name is
-    read as one. Its own answers of the run's facts (`within_scanned_run`, `stored_names`) are kept from the
-    recordings around it (`_facts.answering`): a trace held around the run (a server's step) reads the run
-    the block sets itself, never its caller's, so it is taken again under its caller's own, where recorded it
-    was traced again at every call."""
+    read as one. Its own answers of the run's facts (`within_scanned_run`, `stored_names`, `run_layers_at`)
+    are kept from the recordings around it (`_facts.answering`): a trace held around the run (a server's
+    step) reads the run the block sets itself, never its caller's, so it is taken again under its caller's
+    own, where recorded it was traced again at every call."""
     runs = (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first))
-    with _facts.answering(within_scanned_run, stored_names), _records.scoped(_SCANNED_RUNS, runs):
+    facts = (within_scanned_run, stored_names, run_layers_at)
+    with _facts.answering(*facts), _records.scoped(_SCANNED_RUNS, runs):
         yield
 
 
@@ -2376,26 +2359,50 @@ def stored_path(path) -> tuple:
 
 @_facts.traced_fact
 def stored_names(names: Suffix, at: Suffix) -> Suffix:
-    """`stored_path` by names: the stored path of the parameter at `names` (`parameter_path`'s, its
-    collection first) of a module applied apart at `at` (`stored_at`, which a trace may set itself: the
-    question's own, so a trace held around it holds where its caller takes it), read as a fact of the scanned
-    runs in context, its question and answer names alone, which a held program's record states for a restart
-    to ask again (`dew.nn.kernels.restarts.facts_told`)."""
-    from dew.nn.backbones.layer_names import LAYERS, group_layers
-
+    """`stored_path` by names: where the parameter at `names` (`parameter_path`'s, collection first) of a
+    module applied apart at `at` (`stored_at`, the question's own, so a trace held around it holds where its
+    caller takes it) is stored, a fact of the scanned runs in context (a run within another's layer first,
+    `_on_layers`) whose names a held program's record states for a restart to ask again."""
     tail = (*at, *names[1:])
-    for run, first in _SCANNED_RUNS.get():
+    for run, first in reversed(_SCANNED_RUNS.get()):
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
             # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
             continue
-        rest = tail[len(run):]
-        # A periodic body's scope includes its position even when it repeats a single layer. A flat
-        # scan has the same stride but its projections live directly under the run.
-        if (position := group_layers(rest[0])) is not None:
-            first, rest = first + position.start, rest[1:]
-        tail = (*run[:-1], f"{LAYERS}{first}", *rest)
-        break
+        tail = next(_on_layers(run, first, tail[len(run):]))
     return (names[0], *tail)
+
+
+def _on_layers(run: Suffix, first: int, rest: Suffix) -> Iterator[Suffix]:
+    """The scope `rest` below a scanned run at `run` (first stored layer `first`) at each stored layer it
+    runs as, lazily: a periodic body's position (`layers_1`) at its first repeat's, a flat scan's at each."""
+    from dew.nn.backbones.layer_names import LAYERS, group_layers
+
+    if rest and (position := group_layers(rest[0])) is not None:
+        first, rest, count = first + position.start, rest[1:], 1
+    else:
+        count = len(group_layers(run[-1]) or range(1))
+    return ((*run[:-1], f"{LAYERS}{layer}", *rest) for layer in range(first, first + count))
+
+
+def scanned_layers(path: Suffix) -> tuple[Suffix, ...] | None:
+    """The stored paths of the layers a module at scope `path` runs as within the scanned runs in context
+    (`_on_layers`), None outside one, relative to where it is stored apart, as an adapter keys them."""
+    return run_layers_at(tuple(path), _STORED_AT.get())
+
+
+@_facts.traced_fact
+def run_layers_at(path: Suffix, at: Suffix) -> tuple[Suffix, ...] | None:
+    """`scanned_layers` of the module at `path` applied apart at `at`, a fact of the scanned runs in context
+    as `stored_names` is: each run holding it read onto its layers from the innermost out, a run within a
+    layer of another's (a decoder a mixer runs) onto each layer of both."""
+    tails, start = [(*at, *path)], None
+    for run, first in reversed(_SCANNED_RUNS.get()):
+        if len(run) >= len(at) and any(tail[:len(run)] == run for tail in tails):
+            # A run at the root of where the module is stored names its layer as the path's first.
+            start = min(len(at) if start is None else start, len(run) - 1)
+            tails = [held for tail in tails for held in (
+                _on_layers(run, first, tail[len(run):]) if tail[:len(run)] == run else (tail,))]
+    return None if start is None else tuple(tail[start:] for tail in tails)
 
 
 def with_stacked_axes(tree, count: int):

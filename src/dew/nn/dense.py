@@ -244,13 +244,13 @@ def intercepted() -> bool:
 
 
 def _ruled() -> bool:
-    """Whether a Qwix rule matches the op at this module under a direct `qwix.quantize_model` call
-    (`qwix.pallas.get_current_rule`, which every active provider answers)."""
+    """Whether a Qwix rule matches the op at this module under a direct `qwix.quantize_model` call, read
+    through the rule's fact (`dew.nn.precision.qwix_rule`, which every active provider answers)."""
     if not QWIX:
         return False
-    from qwix import pallas as qwix_pallas
+    from dew.nn.precision import qwix_rule
 
-    return qwix_pallas.get_current_rule("dot_general") is not None
+    return qwix_rule() is not None
 
 
 def _product(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, dimensions,

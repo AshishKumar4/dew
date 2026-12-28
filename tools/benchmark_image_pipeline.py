@@ -316,9 +316,7 @@ def main(config):
             for backend in ("host", "device")
         }
         for mode, peak in peaks.items():
-            held = [value for value in peak if value is not None]
-            report["pipeline"][f"device_{mode}"]["peak_device_bytes"] = (
-                max(held) if len(held) == len(peak) else None)
+            report["pipeline"][f"device_{mode}"].update(peak.row())
         if config.training:
             report["training"] = {backend: training_timing(config, backend) for backend in ("host", "device")}
     text = json.dumps(report, indent=2)

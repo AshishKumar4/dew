@@ -33,12 +33,12 @@ from jax import lax
 from dew.nn.precision import widened
 from dew.nn.sharding import varying_like
 
-from .common import _emit, _take_optional
+from .common import SCHEMA, _emit, _take_optional
 
 CHUNK: int = _rime.RECURRENCE_CHUNK
 """The tokens of a chunk, Rime's chunked launches' as Rime states it."""
 
-DIM_QUANTUM: int = _rime.xla_composite_schema()["recurrence_dim_quantum"]
+DIM_QUANTUM: int = SCHEMA["recurrence_dim_quantum"]
 """The multiple a chunked launch's key and value widths take, its products' tensor-core tiles' as Rime
 states it."""
 

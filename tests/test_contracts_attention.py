@@ -232,6 +232,39 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
         np.testing.assert_array_equal(actual, expected, strict=True)
 
 
+def test_a_quantized_attention_step_is_taken_again_with_no_trace():
+    """An int8 quantized model's attention (Rime's quantized launch under Qwix's rule) stepped through
+    `dew.jit`: the rule the model's own provider answers within it (`dew.nn.precision.qwix_rule`) is its own,
+    never the step's, where Qwix answers none, so the step's program is taken again at the next identical
+    call with no trace (`executable_only`)."""
+    pytest.importorskip("qwix")
+    import dew
+    from dew.quantization import Quantization
+    from dew.telemetry.compiles import executable_only
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, value):
+            zeros = jnp.zeros_like(value)
+            return attention.scaled_dot_product_attention(zeros, zeros, value, implementation="rime",
+                                                          causal=True)
+
+    model = Quantization(dtype="int8").apply(Model())
+    value = jnp.eye(16, dtype=jnp.bfloat16)[None, :, None, :]
+    variables = model.init(jax.random.key(0), value)
+
+    def stepped(x):
+        out, pull = jax.vjp(lambda x: model.apply(variables, x), x)
+        return out, pull(jnp.ones_like(out))[0]
+
+    step = dew.jit(stepped)
+    first = step(value)
+    with executable_only():
+        again = step(value)
+    for one, other in zip(first, again, strict=True):
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), strict=True)
+
+
 def _quantized_attention(**call):
     """An int8 Qwix model's call on Rime's quantized launch (`attention_quantized`) and its variables at
     `query`, `key`, `value` and `valid`, the call's other arguments `call`."""
