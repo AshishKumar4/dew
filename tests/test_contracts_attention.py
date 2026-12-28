@@ -574,9 +574,9 @@ def _routed(implementation: str, query, key, **facts) -> str:
 ], ids=["h100 bf16", "b200 bf16", "a100 bf16", "a100 fp32", "h100 decode"])
 def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(
         target, dtype, rows, queries, width, taken):
-    """An auto call's route: Rime's launch, but on an A100, where Rime's is measured behind FlashAttention-2
-    (`attention_kernels.MEASURED_AHEAD`), FlashAttention's where it takes the call (bf16), Rime's where it
-    refuses it (fp32)."""
+    """An auto call's route: Rime's launch, but before sm90 (an A100), where Rime's is measured behind
+    FlashAttention-2 (`attention_kernels._attention_preferred`), FlashAttention's where it takes the call
+    (bf16), Rime's where it refuses it (fp32)."""
     query = jax.ShapeDtypeStruct((rows, queries, 32, width), dtype)
     keys = 4096 if queries == 1 else queries
     key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
@@ -584,6 +584,30 @@ def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_refe
              else {"causal": True})
     with generation.assumed(target):
         assert _routed("auto", query, key, **facts) == taken
+
+
+def test_a_call_of_values_wider_than_its_query_is_no_fused_kernels_own():
+    """A bf16 call on an A100 whose values (128 wide) are wider than its queries and keys (64), as a model
+    of a wider `value_head_dim` makes: no fused kernel takes it, each refusing by its values' width
+    (`attention_kernels.VALUE_WIDTH`, its one head width the one its logits are scaled by), a call naming
+    FlashAttention refused so; its auto route another's (Rime's), which lowers it."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.selection import KernelRefused
+
+    query = jax.ShapeDtypeStruct((4, 1024, 16, 64), jnp.bfloat16)
+    value = jax.ShapeDtypeStruct((4, 1024, 16, 128), jnp.bfloat16)
+    with generation.assumed("sm80"):
+        with pytest.raises(KernelRefused) as refused:
+            attention.resolve_implementation("flash", query, query, value=value, causal=True,
+                                             published=False)
+        assert _routed("auto", query, query, value=value, causal=True) == "rime"
+    assert refused.value.first.code == "value_width", refused.value
+
+    def attended(q, k, v):
+        return attention.scaled_dot_product_attention(q, k, v, causal=True)
+
+    lowered_for(attended, (query, query, value), "sm80")
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
