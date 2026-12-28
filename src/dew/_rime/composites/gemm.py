@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import operator
 from collections.abc import Callable
 
 import jax
@@ -22,82 +24,28 @@ from .common import (
     _emit_inlined,
     _emit_working,
     _first_split,
-    _gelu_tanh_f32,
     _silu_f32,
     _take_optional,
     bounded_products_work,
     products_work,
 )
-from .rows import _quantize_blocks_f32
 
 
-def _is_swiglu_epilogue(epilogue: str) -> bool:
-    return epilogue in ("swiglu", "swiglu_packed")
+def _lanes(acc: jax.Array, epilogue: str) -> list[jax.Array]:
+    """A product's sums as its epilogue reads them: whole (`plain`), or a gated pair's halves (`swiglu`)."""
+    if epilogue == "plain":
+        return [acc]
+    if epilogue != "swiglu":
+        raise ValueError(f"Unsupported GEMM epilogue: {epilogue!r} (expected 'plain' or 'swiglu')")
+    half = acc.shape[-1] // 2
+    return [acc[..., :half], acc[..., half:]]
 
 
-def _is_geglu_epilogue(epilogue: str) -> bool:
-    return epilogue in ("geglu", "geglu_packed")
-
-
-def _has_bias_epilogue(epilogue: str) -> bool:
-    return epilogue in ("bias", "bias_residual", "bias_residual_add")
-
-
-def _has_residual_epilogue(epilogue: str) -> bool:
-    return epilogue in ("residual", "residual_add", "bias_residual", "bias_residual_add")
-
-
-def _apply_gemm_epilogue_f32(acc: jax.Array, epilogue: str, bias: jax.Array | None,
-                             residual: jax.Array | None, out_dtype: jnp.dtype,
-                             round_pre_act: bool = False) -> jax.Array:
-    """Apply Stage 4 GEMM/GEMV epilogue in f32 (before final cast or block-quant)."""
-    y = acc.astype(jnp.float32)
-    if _is_swiglu_epilogue(epilogue):
-        half = y.shape[-1] // 2
-        gate, up = y[..., :half], y[..., half:]
-        if round_pre_act:
-            gate = gate.astype(out_dtype).astype(jnp.float32)
-            up = up.astype(out_dtype).astype(jnp.float32)
-            act = _silu_f32(gate).astype(out_dtype).astype(jnp.float32)
-            y = act * up
-        else:
-            y = _silu_f32(gate) * up
-    elif _is_geglu_epilogue(epilogue):
-        half = y.shape[-1] // 2
-        gate, up = y[..., :half], y[..., half:]
-        if round_pre_act:
-            gate = gate.astype(out_dtype).astype(jnp.float32)
-            up = up.astype(out_dtype).astype(jnp.float32)
-            act = _gelu_tanh_f32(gate).astype(out_dtype).astype(jnp.float32)
-            y = act * up
-        else:
-            y = _gelu_tanh_f32(gate) * up
-    else:
-        if bias is not None:
-            y = y + bias.astype(jnp.float32)
-        if epilogue == "silu":
-            y = _silu_f32(y)
-        elif epilogue == "gelu":
-            y = _gelu_tanh_f32(y)
-        elif epilogue in ("relu_sq", "relusq"):
-            r = jnp.maximum(y, jnp.float32(0.0))
-            y = r * r
-        elif epilogue in (
-            "bias", "bias_residual", "bias_residual_add",
-            "residual", "residual_add", "plain", "none",
-        ):
-            pass
-        else:
-            raise ValueError(f"Unsupported GEMM epilogue: {epilogue!r}")
-    if residual is not None:
-        y = y + residual.astype(jnp.float32)
-    return y
-
-
-def _apply_gemm_epilogue(acc: jax.Array, epilogue: str, bias: jax.Array | None,
-                         residual: jax.Array | None, out_dtype: jnp.dtype,
-                         round_pre_act: bool = False) -> jax.Array:
-    return _apply_gemm_epilogue_f32(acc, epilogue, bias, residual, out_dtype, round_pre_act).astype(out_dtype)
+def _rounded_sums(acc: jax.Array, epilogue: str, out_dtype: jnp.dtype) -> jax.Array:
+    """The fp32 sums `acc` through their epilogue, a gated pair's SiLU of the gate times its up, rounded once
+    to `out_dtype`."""
+    first, *up = _lanes(acc.astype(jnp.float32), epilogue)
+    return (_silu_f32(first) * up[0] if up else first).astype(out_dtype)
 
 
 def _scales_in_rows(scales: jax.Array, rows: int, k_blocks: int) -> jax.Array:
@@ -116,7 +64,7 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
     `bits.e8m0_decoded` reads them, E2M1 codes as `bits.decoded` forms them."""
     from dew.nn.kernels import bits
 
-    if scale_mode in ("step_scales", "step_scales_1x128", "step128"):
+    if scale_mode == "step_scales_1x128":
         # A scale each row's 128-deep step, laid `[..., K / 128, rows]` as the kernels read them
         # (or `[..., K / 128, ceil(rows / 128)]` for tiled 128×128 weight block scales).
         xf = x.astype(jnp.float32)
@@ -125,13 +73,13 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
             sf = jnp.repeat(sf, 128, axis=-2)[..., :xf.shape[-2], :]
         blocks = xf.reshape(*xf.shape[:-1], xf.shape[-1] // 128, 128)
         return (blocks * sf[..., None]).reshape(xf.shape)
-    if scale_mode in ("mxfp8", "block_scaled_mxfp8"):
+    if scale_mode == "block_scaled_mxfp8":
         xf = x.astype(jnp.float32)
         rows, cols = xf.shape[-2], xf.shape[-1]
         sb = _scales_in_rows(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 32)
         sf = bits.e8m0_decoded(sb)
         return (xf.reshape(*xf.shape[:-1], cols // 32, 32) * sf[..., None]).reshape(xf.shape)
-    if scale_mode in ("nvfp4", "block_scaled_nvfp4"):
+    if scale_mode == "block_scaled_nvfp4":
         if x.dtype == jnp.float4_e2m1fn:
             xf = x.astype(jnp.float32)
         else:
@@ -147,53 +95,34 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
     raise ValueError(f"Unsupported GEMM scale_mode: {scale_mode!r}")
 
 
+_WEIGHT_ONLY = {"mxfp8_w": "block_scaled_mxfp8", "nvfp4_w": "block_scaled_nvfp4"}
+"""The scale modes whose matrix alone is block-scaled, by the mode its codes decode as."""
+
+
 def _prepare_gemm_inputs(
-    a: jax.Array, b: jax.Array, operands: tuple[jax.Array, ...], extra_start: int, *,
-    epilogue: str, scale_mode: str, gather_mode: str, accumulate: bool,
-    output_dtype: str | None, has_a_tensor_scale: bool = False, has_b_tensor_scale: bool = False,
-    has_b_column_scales: bool = False, has_out_tensor_scale_buf: bool = False,
-) -> tuple[jax.Array, jax.Array, tuple[jax.Array | None, jax.Array | None, jax.Array | None],
-           jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None, jnp.dtype]:
+    a: jax.Array, b: jax.Array, operands: tuple[jax.Array, ...], extra_start: int, *, scale_mode: str,
+    output_dtype: str | None, has_a_tensor_scale: bool, has_b_tensor_scale: bool, gathered: bool = False,
+) -> tuple[jax.Array, jax.Array, list[jax.Array], jnp.dtype]:
+    """A product's operands decoded (`scale_mode`) and gathered, the tensor scales its sums take, and its
+    output's dtype."""
     out_dt = (_dtype_from_tag(output_dtype) if output_dtype is not None
               else (jnp.dtype(jnp.float32) if a.dtype in (jnp.uint8, jnp.float4_e2m1fn) else a.dtype))
-    weight_only = scale_mode in ("mxfp8_w", "weight_only_mxfp8", "nvfp4_w", "weight_only_nvfp4")
-    has_a_scales = scale_mode != "none" and not weight_only
-    has_b_scales = scale_mode != "none"
-    (a_scales, b_scales, gather_idx, a_tscale, b_tscale, b_col_scales, out_tscale_buf,
-     bias, residual, accum), _ = _take_optional(
-        operands, extra_start, has_a_scales, has_b_scales, gather_mode in ("rows", "gathered_rows"),
-        has_a_tensor_scale, has_b_tensor_scale, has_b_column_scales, has_out_tensor_scale_buf,
-        _has_bias_epilogue(epilogue), _has_residual_epilogue(epilogue), accumulate)
-    if weight_only and b_scales is not None:
-        b_mode = "nvfp4" if scale_mode in ("nvfp4_w", "weight_only_nvfp4") else "mxfp8"
-        b = _dequantize_gemm_operand(b, b_scales, b_mode)
-    elif has_a_scales and a_scales is not None and b_scales is not None:
+    weight_mode = _WEIGHT_ONLY.get(scale_mode)
+    (a_scales, b_scales, gather_idx, *tensor_scales), _ = _take_optional(
+        operands, extra_start, scale_mode != "none" and weight_mode is None, scale_mode != "none", gathered,
+        has_a_tensor_scale, has_b_tensor_scale)
+    if a_scales is not None:
         a = _dequantize_gemm_operand(a, a_scales, scale_mode)
-        b = _dequantize_gemm_operand(b, b_scales, scale_mode)
+    if b_scales is not None:
+        b = _dequantize_gemm_operand(b, b_scales, weight_mode or scale_mode)
     a_eff = rows_taken(a, gather_idx) if gather_idx is not None else a
-    return a_eff, b, (a_tscale, b_tscale, b_col_scales), out_tscale_buf, bias, residual, accum, out_dt
+    return a_eff, b, [scale for scale in tensor_scales if scale is not None], out_dt
 
 
-def _apply_epilogue_scales_f32(
-    acc: jax.Array, ep_scales: tuple[jax.Array | None, jax.Array | None, jax.Array | None],
-    group_ids: jax.Array | None = None, routed: jax.Array | None = None,
-) -> jax.Array:
-    """Apply optional device-buffer tensor and per-column epilogue scales before bias/activation."""
-    a_ts, b_ts, b_col = ep_scales
-    if a_ts is not None and b_ts is not None:
-        acc = acc * (a_ts.astype(jnp.float32)[0] * b_ts.astype(jnp.float32)[0])
-    elif a_ts is not None:
-        acc = acc * a_ts.astype(jnp.float32)[0]
-    elif b_ts is not None:
-        acc = acc * b_ts.astype(jnp.float32)[0]
-    if b_col is not None:
-        col = b_col.astype(jnp.float32)
-        if group_ids is not None and col.ndim == 2:
-            col = rows_taken(col, group_ids)
-            if routed is not None:
-                col = jnp.where(routed[:, None], col, jnp.float32(1.0))
-        acc = acc * col
-    return acc
+def _tensor_scaled(acc: jax.Array, scales: list[jax.Array]) -> jax.Array:
+    """`acc` times the product of its operands' tensor scales (`float32[1]` each), before its epilogue."""
+    factors = [scale.astype(jnp.float32)[0] for scale in scales]
+    return acc * functools.reduce(operator.mul, factors) if factors else acc
 
 
 def _programs_operands(operands: tuple[jax.Array, ...], hook: str | None, prologue_a: str | None,
@@ -267,59 +196,40 @@ def _read_through(matrix: jax.Array, program: str | None, sides: tuple[jax.Array
 
 
 def _epilogue_through(acc: jax.Array, epilogue: str, program: str, sides: tuple[jax.Array, ...],
-                      accum: jax.Array | None, groups: jax.Array | None = None) -> tuple[jax.Array, ...]:
-    """The output and further outputs of an epilogue program at each of `acc`'s elements: its lanes the
-    accumulator, or a gated pair's halves; the initial accumulator added to the first after it."""
+                      groups: jax.Array | None = None) -> tuple[jax.Array, ...]:
+    """The output and further outputs of an epilogue program at each of `acc`'s elements, its lanes
+    `_lanes`'."""
     from dew._rime import hooks
 
-    half = acc.shape[-1] // 2
-    gated = _is_swiglu_epilogue(epilogue) or _is_geglu_epilogue(epilogue)
-    lanes = [acc[..., :half], acc[..., half:]] if gated else [acc]
+    lanes = _lanes(acc, epilogue)
     rows = jnp.arange(lanes[0].shape[0], dtype=jnp.int32)[:, None]
     cols = jnp.arange(lanes[0].shape[1], dtype=jnp.int32)[None, :]
     made = hooks.apply(program, lanes, sides, rows=rows, cols=cols, groups=groups)
-    if accum is not None:
-        made[0] = made[0] + accum.astype(jnp.float32)
     return tuple(value.astype(dtype) for value, dtype in zip(made, hooks.output_dtypes(program), strict=True))
 
 
-def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
-                 accumulate: bool, tiled_scales: bool, persistent: bool, uses_clc: bool,
-                 uses_pdl: bool, accurate: bool, round_pre_act: bool = False,
-                 b_layout: str = "nk", b_parts: int = 1, output_dtype: str | None = None,
-                 out_tensor_scale: float | None = None, has_a_tensor_scale: bool = False,
-                 has_b_tensor_scale: bool = False, has_b_column_scales: bool = False,
-                 has_out_tensor_scale_buf: bool = False, hook: str | None = None,
-                 prologue_a: str | None = None, prologue_b: str | None = None,
+def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, accumulate: bool, uses_pdl: bool,
+                 accurate: bool, b_layout: str = "nk", b_parts: int = 1, output_dtype: str | None = None,
+                 has_a_tensor_scale: bool = False, has_b_tensor_scale: bool = False,
+                 hook: str | None = None, prologue_a: str | None = None, prologue_b: str | None = None,
                  prologue_b_packing: str | None = None, requested_splits: int = 0,
                  explicit: bool = False) -> CompositeOut:
-    del persistent, uses_clc, uses_pdl, requested_splits, explicit
+    del accumulate, uses_pdl, accurate, requested_splits, explicit
     past = b_parts - 1
     b_in = (jnp.concatenate([operands[1], operands[2]], axis=1 if b_layout == "kn" else 0)
             if b_parts == 2 else operands[1])
     e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, first=False)
-    a_eff, b, ep_scales, out_tscale_buf, bias, residual, accum, out_dt = _prepare_gemm_inputs(
-        operands[0], b_in, operands, 2 + past, epilogue=epilogue, scale_mode=scale_mode,
-        gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype,
-        has_a_tensor_scale=has_a_tensor_scale, has_b_tensor_scale=has_b_tensor_scale,
-        has_b_column_scales=has_b_column_scales, has_out_tensor_scale_buf=has_out_tensor_scale_buf)
+    a_eff, b, tensor_scales, out_dt = _prepare_gemm_inputs(
+        operands[0], b_in, operands, 2 + past, scale_mode=scale_mode, output_dtype=output_dtype,
+        has_a_tensor_scale=has_a_tensor_scale, has_b_tensor_scale=has_b_tensor_scale)
     a_eff = _read_through(a_eff, prologue_a, a_sides)
     b_rows = _read_through(b.T if b_layout == "kn" else b, prologue_b, b_sides, packed=prologue_b_packing)
     acc = lax.dot_general(a_eff, b_rows, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
-    acc = _apply_epilogue_scales_f32(acc, ep_scales)
-    if hook is not None:
-        made = _epilogue_through(acc, epilogue, hook, e_sides, accum)
-        return made[0] if len(made) == 1 else made
-    if accum is not None:
-        acc = acc + accum.astype(jnp.float32)
-    y_f32 = _apply_gemm_epilogue_f32(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
-    if output_dtype in ("mxfp8", "nvfp4"):
-        tscale = out_tscale_buf[0] if out_tscale_buf is not None else out_tensor_scale
-        return _quantize_blocks_f32(
-            y_f32, format=output_dtype, tensor_scale=tscale, tiled_scales=tiled_scales,
-            accurate=accurate,
-        )
-    return y_f32.astype(out_dt)
+    acc = _tensor_scaled(acc, tensor_scales)
+    if hook is None:
+        return _rounded_sums(acc, epilogue, out_dt)
+    made = _epilogue_through(acc, epilogue, hook, e_sides)
+    return made[0] if len(made) == 1 else made
 
 
 def _gemm_inlined(a: jax.Array, b: jax.Array, *extra: jax.Array, **attrs) -> CompositeOut:
@@ -344,15 +254,11 @@ def _parts_asked() -> int | None:
 
 
 def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = None,
-         epilogue: str = "plain", scale_mode: str = "none", gather_mode: str = "none",
-         accumulate: bool = False, tiled_scales: bool = False, persistent: bool = True,
-         uses_clc: bool = False, uses_pdl: bool = False, accurate: bool | None = None,
-         round_pre_act: bool = False, b_layout: str = "nk", output_dtype: jnp.dtype | str | None = None,
-         out_tensor_scale: float | None = None, has_a_tensor_scale: bool = False,
-         has_b_tensor_scale: bool = False, has_b_column_scales: bool = False,
-         has_out_tensor_scale_buf: bool = False, hook: str | None = None, prologue_a: str | None = None,
-         prologue_b: str | None = None, prologue_b_packing: str | None = None,
-         explicit: bool = False) -> CompositeOut:
+         epilogue: str = "plain", scale_mode: str = "none", uses_pdl: bool = False,
+         accurate: bool | None = None, b_layout: str = "nk", output_dtype: jnp.dtype | None = None,
+         has_a_tensor_scale: bool = False, has_b_tensor_scale: bool = False, hook: str | None = None,
+         prologue_a: str | None = None, prologue_b: str | None = None,
+         prologue_b_packing: str | None = None, explicit: bool = False) -> CompositeOut:
     """Emit `rime.gemm` for `A[M, K] @ B[N, K]^T` (`b_layout='nk'`) or `A[M, K] @ B[K, N]` (`'kn'`): when
     `b1` is given (`b_parts=2`), `b` and `b1` are the two halves of a gated B side by side; its element
     programs (`dew._rime.hooks.program`'s canonical texts) `hook` at each element of its output, its further
@@ -363,72 +269,52 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = N
     A10, a B200 or a B300."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
-    out_tag = (output_dtype if isinstance(output_dtype, str)
-               else (_dtype_tag(output_dtype) if output_dtype is not None else None))
+    # Rime infers an accumulator from the operands where none is stated.
     return _emit_inlined(
         "rime.gemm", _gemm_decomp, _gemm_inlined, a, b, *(() if b1 is None else (b1,)), *extra,
-        epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
-        tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
-        accurate=accurate, round_pre_act=(True if round_pre_act else None),
+        epilogue=epilogue, scale_mode=scale_mode, accumulate=False, uses_pdl=uses_pdl, accurate=accurate,
         b_layout=("kn" if b_layout == "kn" else None), b_parts=(2 if b1 is not None else None),
-        output_dtype=out_tag,
-        out_tensor_scale=(float(out_tensor_scale)
-                          if (out_tag == "nvfp4" and out_tensor_scale is not None
-                              and not has_out_tensor_scale_buf) else None),
+        output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
         has_a_tensor_scale=(True if has_a_tensor_scale else None),
         has_b_tensor_scale=(True if has_b_tensor_scale else None),
-        has_b_column_scales=(True if has_b_column_scales else None),
-        has_out_tensor_scale_buf=(True if has_out_tensor_scale_buf else None),
         hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
         requested_splits=_parts_asked(), explicit=(True if explicit else None),
     )
 
 
-def _row_groups(offsets: jax.Array, rows: int) -> tuple[jax.Array, jax.Array]:
+def _row_groups(offsets: jax.Array, rows: int) -> jax.Array:
     """Each of `rows` rows' group under half-open bounds (`offsets[g] <= row < offsets[g + 1]`), a valid
-    index for every row, and whether a group holds it: a row before the first bound or past the last is
-    none's, as the native kernels never read it."""
-    row_ids = jnp.arange(rows, dtype=jnp.int32)
-    found = jnp.searchsorted(offsets[1:], row_ids, side="right")
-    routed = (row_ids >= offsets[0]) & (found < offsets.shape[0] - 1)
-    return jnp.minimum(found, offsets.shape[0] - 2), routed
+    index for every row: a row before the first bound or past the last, which no group holds and the native
+    kernels never read, takes the nearest group's."""
+    found = jnp.searchsorted(offsets[1:], jnp.arange(rows, dtype=jnp.int32), side="right")
+    return jnp.minimum(found, offsets.shape[0] - 2)
 
 
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
-                        accumulate: bool, tiled_scales: bool, persistent: bool, uses_clc: bool,
-                        uses_pdl: bool, accurate: bool, round_pre_act: bool = False,
-                        b_layout: str = "nk", b_parts: int = 1, output_dtype: str | None = None,
+                        accumulate: bool, uses_pdl: bool, accurate: bool, b_layout: str = "nk",
+                        b_parts: int = 1, output_dtype: str | None = None,
                         has_a_tensor_scale: bool = False, has_b_tensor_scale: bool = False,
-                        has_b_column_scales: bool = False, hook: str | None = None,
-                        prologue_a: str | None = None, prologue_b: str | None = None,
-                        prologue_b_packing: str | None = None, first: bool = False,
-                        scatter: bool = False) -> CompositeOut:
+                        hook: str | None = None, prologue_a: str | None = None,
+                        prologue_b: str | None = None, prologue_b_packing: str | None = None,
+                        first: bool = False, scatter: bool = False) -> CompositeOut:
     from dew.nn.kernels.xla_products import ragged_placement
 
-    del tiled_scales, persistent, uses_clc, uses_pdl, accurate
+    del accumulate, uses_pdl, accurate
     past = b_parts - 1
     offsets = operands[2 + past]
     w_in = (jnp.concatenate([operands[1], operands[2]], axis=2 if b_layout == "kn" else 1)
             if b_parts == 2 else operands[1])
     e_sides, a_sides, b_sides, bank_first, rows_at = _programs_operands(
         operands, hook, prologue_a, prologue_b, first, scatter)
-    a_eff, w, ep_scales, _, bias, residual, accum, out_dt = _prepare_gemm_inputs(
-        operands[0], w_in, operands, 3 + past, epilogue=epilogue, scale_mode=scale_mode,
-        gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype,
+    a_eff, w, tensor_scales, out_dt = _prepare_gemm_inputs(
+        operands[0], w_in, operands, 3 + past, scale_mode=scale_mode, output_dtype=output_dtype,
         has_a_tensor_scale=has_a_tensor_scale, has_b_tensor_scale=has_b_tensor_scale,
-        has_b_column_scales=has_b_column_scales)
+        gathered=gather_mode == "gathered_rows")
     groups = offsets.shape[0] - 1
-    if accum is not None and rows_at is not None:
-        # The output a scattered row accumulates into lies where it lands.
-        accum = rows_taken(accum, rows_at)
     if bank_first is not None:
-        # A bank's matrices from `first` on: group `g` multiplies matrix `first + g`, with its own bias.
+        # A bank's matrices from `first` on: group `g` multiplies matrix `first + g`.
         w = lax.dynamic_slice_in_dim(w, bank_first[0], groups, axis=0)
-        bias = None if bias is None else lax.dynamic_slice_in_dim(bias, bank_first[0], groups, axis=0)
-        if ep_scales[2] is not None and ep_scales[2].ndim == 2:
-            ep_scales = (ep_scales[0], ep_scales[1],
-                         lax.dynamic_slice_in_dim(ep_scales[2], bank_first[0], groups, axis=0))
-    group_ids, routed = _row_groups(offsets, a_eff.shape[0])
+    group_ids = _row_groups(offsets, a_eff.shape[0])
     a_eff = _read_through(a_eff, prologue_a, a_sides, group_ids[:, None])
     # Each group's matrix as `[N, K]` rows, as a program reads them (`_read_through`), whichever way it lies.
     # Grouped `prologue_b` sides are laid over the full bank (`W`'s dim 0) and indexed at `first + g`.
@@ -443,25 +329,19 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
         preferred_element_type=jnp.float32,
         out_sharding=ragged_placement(((a_eff, 0), (w, 1)), sizes),
     )
-    acc = _apply_epilogue_scales_f32(acc, ep_scales, group_ids, routed)
-    if hook is not None:
-        # A row outside every group runs the program at a zero sum (the product's rows there), its sides the
-        # nearest group's (`_row_groups`), as the kernel runs it.
-        made = _epilogue_through(acc, epilogue, hook, e_sides, accum, group_ids[:, None])
-        if rows_at is not None:
-            from dew._rime import hooks
+    acc = _tensor_scaled(acc, tensor_scales)
+    if hook is None:
+        made = _rounded_sums(acc, epilogue, out_dt)
+        return made if rows_at is None else _scatter_rows(made, rows_at)
+    # A row outside every group runs the program at a zero sum (the product's rows there), its sides the
+    # nearest group's (`_row_groups`), as the kernel runs it.
+    made = _epilogue_through(acc, epilogue, hook, e_sides, group_ids[:, None])
+    if rows_at is not None:
+        from dew._rime import hooks
 
-            made = tuple(_scatter_rows(output, rows_at, summed=span is not None)
-                         for output, (_, _, span) in zip(made, hooks.info(hook)["outputs"], strict=True))
-        return made[0] if len(made) == 1 else made
-    if bias is not None:
-        bias = jnp.where(routed[:, None], rows_taken(bias, group_ids), jnp.zeros((), bias.dtype))
-    if accum is not None:
-        acc = acc + accum.astype(jnp.float32)
-    made = _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
-    if rows_at is None:
-        return made
-    return _scatter_rows(made, rows_at)
+        made = tuple(_scatter_rows(output, rows_at, summed=span is not None)
+                     for output, (_, _, span) in zip(made, hooks.info(hook)["outputs"], strict=True))
+    return made[0] if len(made) == 1 else made
 
 
 def _scatter_rows(value: jax.Array, rows_at: jax.Array, *, summed: bool = False) -> jax.Array:
@@ -472,11 +352,9 @@ def _scatter_rows(value: jax.Array, rows_at: jax.Array, *, summed: bool = False)
 
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
                 w1: jax.Array | None = None, epilogue: str = "plain", scale_mode: str = "none",
-                gather_mode: str = "none", accumulate: bool = False, tiled_scales: bool = False,
-                persistent: bool = True, uses_clc: bool = False, uses_pdl: bool = False,
-                accurate: bool | None = None, round_pre_act: bool = False, b_layout: str = "nk",
-                output_dtype: jnp.dtype | None = None, has_a_tensor_scale: bool = False,
-                has_b_tensor_scale: bool = False, has_b_column_scales: bool = False,
+                gather_mode: str = "none", uses_pdl: bool = False, accurate: bool | None = None,
+                b_layout: str = "nk", output_dtype: jnp.dtype | None = None,
+                has_a_tensor_scale: bool = False, has_b_tensor_scale: bool = False,
                 hook: str | None = None, prologue_a: str | None = None,
                 prologue_b: str | None = None, prologue_b_packing: str | None = None,
                 first: jax.Array | None = None, scatter: jax.Array | None = None) -> CompositeOut:
@@ -488,46 +366,37 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
     alike; both after every other operand, in that order."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
+    if gather_mode not in ("none", "gathered_rows"):
+        raise ValueError(f"Unsupported gather_mode: {gather_mode!r} (expected 'none' or 'gathered_rows')")
     # Its work its rows' products, each against its group's matrix, the most its groups' sizes take.
     return _emit_working(
         "rime.grouped_gmm", _grouped_gmm_decomp, bounded_products_work, a, w,
         *(() if w1 is None else (w1,)), group_offsets, *extra,
         *(() if first is None else (jnp.asarray(first, jnp.int32).reshape(1),)),
         *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)),
-        epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
-        tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
-        accurate=accurate, round_pre_act=(True if round_pre_act else None),
+        epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=False,
+        uses_pdl=uses_pdl, accurate=accurate,
         b_layout=("kn" if b_layout == "kn" else None), b_parts=(2 if w1 is not None else None),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
         has_a_tensor_scale=(True if has_a_tensor_scale else None),
         has_b_tensor_scale=(True if has_b_tensor_scale else None),
-        has_b_column_scales=(True if has_b_column_scales else None),
         hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
         first=True if first is not None else None, scatter=True if scatter is not None else None)
 
 
-def _batched_gemm_decomp(*operands: jax.Array, epilogue: str, accumulate: bool, uses_pdl: bool,
-                         accurate: bool, output_dtype: str | None = None) -> jax.Array:
+def _batched_gemm_decomp(a: jax.Array, b: jax.Array, *, uses_pdl: bool, accurate: bool,
+                         output_dtype: str | None = None) -> jax.Array:
     del uses_pdl, accurate
-    a, b = operands[0], operands[1]
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
-    (bias, residual, accum), _ = _take_optional(
-        operands, 2, _has_bias_epilogue(epilogue), _has_residual_epilogue(epilogue), accumulate)
-    acc = lax.dot_general(a, b, (((2,), (2,)), ((0,), (0,))), preferred_element_type=jnp.float32)
-    if accum is not None:
-        acc = acc + accum.astype(jnp.float32)
-    return _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt)
+    return lax.dot_general(a, b, (((2,), (2,)), ((0,), (0,))),
+                           preferred_element_type=jnp.float32).astype(out_dt)
 
 
-def batched_gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
-                 accumulate: bool = False, uses_pdl: bool = False, accurate: bool | None = None,
+def batched_gemm(a: jax.Array, b: jax.Array, *, uses_pdl: bool = False, accurate: bool | None = None,
                  output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.batched_gemm` for `Y[B, M, N] = A[B, M, K] @ B[B, N, K]^T`."""
-    return _emit(
-        "rime.batched_gemm", _batched_gemm_decomp, a, b, *extra,
-        epilogue=epilogue, accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
-        output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
-    )
+    return _emit("rime.batched_gemm", _batched_gemm_decomp, a, b, uses_pdl=uses_pdl, accurate=accurate,
+                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 
 def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_mode: str, accumulate: bool,
@@ -535,14 +404,14 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
                          hook: str | None = None, requested_splits: int = 0) -> jax.Array:
     from dew.nn.kernels.xla_products import CONTRACTED_ROWS, ragged_placement
 
-    del uses_pdl, accurate, requested_splits
+    del accumulate, uses_pdl, accurate, requested_splits
     a, b, offsets = operands[0], operands[1], operands[2]
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
     has_scales = scale_mode != "none"
     gathers_a = gather_mode in ("gathered_rows", "gathered_both")
     gathers_b = gather_mode in ("gathered_steps", "gathered_both")
-    (a_scales, b_scales, gather_a, gather_b, accum), cursor = _take_optional(
-        operands, 3, has_scales, has_scales, gathers_a, gathers_b, accumulate)
+    (a_scales, b_scales, gather_a, gather_b), cursor = _take_optional(
+        operands, 3, has_scales, has_scales, gathers_a, gathers_b)
     if a_scales is not None and b_scales is not None:
         a = _kernel_gradient_operand(a, a_scales, scale_mode)
         b = _kernel_gradient_operand(b, b_scales, scale_mode)
@@ -574,8 +443,6 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
                             rows=jnp.arange(rows_n, dtype=jnp.int32)[None, :, None],
                             cols=jnp.arange(cols_k, dtype=jnp.int32)[None, None, :],
                             groups=jnp.arange(groups, dtype=jnp.int32)[:, None, None])
-    if accum is not None:
-        dw = dw + accum.astype(jnp.float32)
     return dw.astype(out_dt)
 
 
@@ -601,7 +468,7 @@ def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
     each 128-row step's scaled by its columns' (`scales`, `[M / 128, N]`); block-scaled codes transposed
     (`[N, M]`, the rows they contract their blocks' depth) decoded along their rows
     (`_dequantize_gemm_operand`) and turned."""
-    if scale_mode in ("step_scales", "step_scales_1x128", "step128"):
+    if scale_mode == "step_scales_1x128":
         rows, columns = x.shape
         steps = x.astype(jnp.float32).reshape(rows // 128, 128, columns)
         return (steps * scales.astype(jnp.float32)[:, None, :]).reshape(rows, columns)
@@ -641,8 +508,8 @@ def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
 
 
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
-                 scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
-                 uses_pdl: bool = False, accurate: bool | None = None, output_dtype: jnp.dtype | None = None,
+                 scale_mode: str = "none", gather_mode: str = "none", uses_pdl: bool = False,
+                 accurate: bool | None = None, output_dtype: jnp.dtype | None = None,
                  hook: str | None = None, whole: bool = False) -> jax.Array:
     """Emit `rime.grouped_tgmm` expert weight-gradient GEMM `[G, N, K]`: each group's rows of `a` (`[M, N]`)
     transposed times its rows of `b` (`[M, K]`); scaled (`scale_mode`) by the two scale operands after the
@@ -655,59 +522,30 @@ def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: j
     return _emit_working("rime.grouped_tgmm", _grouped_tgmm_decomp,
                          _whole_tgmm_work if whole else _grouped_tgmm_work, a, b, group_offsets, *extra,
                          scale_mode=None if scale_mode == "none" else scale_mode, gather_mode=gather_mode,
-                         accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
+                         accumulate=False, uses_pdl=uses_pdl, accurate=accurate,
                          output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
                          hook=hook, requested_splits=_parts_asked())
 
 
-def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accumulate: bool,
-                        round_pre_act: bool, requested_splits: int, uses_pdl: bool,
-                        accurate: bool, output_dtype: str | None = None) -> jax.Array:
-    del uses_pdl, accurate
-    x, w = operands[0], operands[1]
-    out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else x.dtype
-    paired = _is_swiglu_epilogue(epilogue) or _is_geglu_epilogue(epilogue)
-    (routes, raw_bias, residual, accum), _ = _take_optional(
-        operands, 2, routed, requested_splits <= 1 and _has_bias_epilogue(epilogue),
-        requested_splits <= 1 and _has_residual_epilogue(epilogue), requested_splits <= 1 and accumulate)
-    if routes is not None:
-        m_out = routes.shape[0]
-        slots = m_out // x.shape[0]
-        x_exp = jnp.repeat(x, slots, axis=0)
-        valid = (routes >= 0) & (routes < w.shape[0])
-        safe_r = jnp.where(valid, routes, jnp.int32(0))
-        w_sel = rows_taken(w, safe_r)  # [M_out, N, K]
-        acc = jnp.einsum("mk,mnk->mn", x_exp.astype(jnp.float32), w_sel.astype(jnp.float32))
-        acc = jnp.where(valid[:, None], acc, jnp.float32(0.0))
-    else:
-        valid = None
-        safe_r = None
-        acc = lax.dot_general(x, w, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
-
+def _splitk_gemv_decomp(x: jax.Array, w: jax.Array, *, epilogue: str, routed: bool, accumulate: bool,
+                        requested_splits: int, uses_pdl: bool, accurate: bool,
+                        output_dtype: str | None = None) -> jax.Array:
+    del routed, accumulate, uses_pdl, accurate
+    acc = lax.dot_general(x, w, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
     if requested_splits > 1:
-        return _first_split(acc.reshape(acc.shape[0], 2, -1) if paired else acc, requested_splits, 1)
-
-    bias = None
-    if raw_bias is not None:
-        if routed and safe_r is not None and valid is not None and raw_bias.ndim == 2:
-            bias = jnp.where(valid[:, None], rows_taken(raw_bias, safe_r), jnp.float32(0.0))
-        else:
-            bias = raw_bias
-    if accum is not None:
-        acc = acc + accum.astype(jnp.float32)
-    return _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
+        lanes = _lanes(acc, epilogue)
+        return _first_split(jnp.stack(lanes, axis=1) if len(lanes) > 1 else acc, requested_splits, 1)
+    out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else x.dtype
+    return _rounded_sums(acc, epilogue, out_dt)
 
 
-def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "plain",
-                routed: bool = False, accumulate: bool = False, round_pre_act: bool = False,
-                requested_splits: int = 1, uses_pdl: bool = False, accurate: bool | None = None,
+def splitk_gemv(x: jax.Array, w: jax.Array, *, epilogue: str = "plain", requested_splits: int = 1,
+                uses_pdl: bool = False, accurate: bool | None = None,
                 output_dtype: jnp.dtype | None = None) -> jax.Array:
-    """Emit `rime.splitk_gemv` for skinny-M dense `[N, K]` or routed `[E, N, K]` decode."""
-    # A routed call's work its routes' products, the most its routes take (one past the bank runs none).
-    return _emit_working(
-        "rime.splitk_gemv", _splitk_gemv_decomp, bounded_products_work if routed else products_work, x, w,
-        *extra, epilogue=epilogue, routed=routed,
-        accumulate=accumulate, round_pre_act=round_pre_act,
+    """Emit `rime.splitk_gemv` for skinny-M dense `[N, K]` decode."""
+    # Rime infers routes and an accumulator from the operands where neither is stated.
+    return _emit(
+        "rime.splitk_gemv", _splitk_gemv_decomp, x, w, epilogue=epilogue, routed=False, accumulate=False,
         requested_splits=requested_splits, uses_pdl=uses_pdl,
         # A split's partials take no activation, whose forms its merge states (Rime refuses them here).
         accurate=accurate if requested_splits <= 1 else bool(accurate),
@@ -725,23 +563,17 @@ def splitk_gemv_merge(partials: jax.Array, *, io_dtype: jnp.dtype, output_dtype:
                  io_dtype=_dtype_tag(io_dtype), output_dtype=_dtype_tag(output_dtype))
 
 
-def _syrk_decomp(*operands: jax.Array, accumulate: bool, uses_pdl: bool, requested_tile: int = 0,
-                 output_dtype: str | None = None) -> jax.Array:
-    del uses_pdl, requested_tile
-    a = operands[0]
+def _syrk_decomp(a: jax.Array, *, uses_pdl: bool, output_dtype: str | None = None) -> jax.Array:
+    del uses_pdl
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
-    c = lax.dot_general(a, a, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
-    if accumulate:
-        c = c + operands[1].astype(jnp.float32)
-    return c.astype(out_dt)
+    return lax.dot_general(a, a, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32).astype(out_dt)
 
 
-def syrk(a: jax.Array, *extra: jax.Array, accumulate: bool = False, uses_pdl: bool = False,
-         output_dtype: jnp.dtype | None = None) -> jax.Array:
-    """Emit `rime.syrk`: the symmetric `C[M, M] = A[M, K] @ A[M, K]^T`, its fp32 sums (plus the accumulator
-    `extra[0]` where `accumulate`) rounded once to `output_dtype` (`a`'s by default). Rime's kernel forms each
-    tile on and below the diagonal once and stores its mirror too, so `C` is whole."""
-    return _emit("rime.syrk", _syrk_decomp, a, *extra, accumulate=accumulate, uses_pdl=uses_pdl,
+def syrk(a: jax.Array, *, uses_pdl: bool = False, output_dtype: jnp.dtype | None = None) -> jax.Array:
+    """Emit `rime.syrk`: the symmetric `C[M, M] = A[M, K] @ A[M, K]^T`, its fp32 sums rounded once to
+    `output_dtype` (`a`'s by default). Rime's kernel forms each tile on and below the diagonal once and
+    stores its mirror too, so `C` is whole."""
+    return _emit("rime.syrk", _syrk_decomp, a, uses_pdl=uses_pdl,
                  output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 
