@@ -630,38 +630,54 @@ def test_an_indexers_scores_compile_within_one_memory_at_any_count_of_heads(targ
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("paged", [False, True], ids=["shared keys", "each lane's own pool"])
-def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(paged):
-    """`summed_agreements` mapped over two lanes (`jax.vmap`: bf16 queries `[2, 1, 4096, 8, 64]` over keys
-    `[2, 1, 1024, 64]`, or over a paged cache whose pool each lane holds its own, read through each row's
-    table to its live windows), lowered for an H100: one Rime launch over both lanes' rows
-    (`sparse_selection._folded`, each lane's table moved to its own pages), never the decomposition a
-    composite's map evaluates past one lane."""
+@pytest.mark.parametrize("held", ["each lane's keys", "each lane's own pool", "keys every lane shares"])
+def test_an_indexers_scores_mapped_over_lanes_are_one_launch_over_their_rows(held):
+    """`summed_agreements` mapped over two lanes (`jax.vmap`: bf16 queries `[2, 1, 4096, 8, 64]` over each
+    lane's keys `[2, 1, 1024, 64]`, a paged cache whose pool each lane holds its own read through each row's
+    table to its live windows, or keys every lane shares `[1, 1024, 64]`), lowered and compiled for a B300:
+    one Rime launch over both lanes (`sparse_selection._folded`: each lane's rows, its table moved to its own
+    pages; or each lane's queries along its row's, the shared keys read where they lie, one copy), never the
+    decomposition a composite's map evaluates past one lane, its binary through XLA's passes, its frame
+    none."""
     from kernel_compile import lowered_for
 
+    from dew.nn.kernels import assembled, compiling
     from dew.nn.kernels.lowered import kernel_calls, reached_operations, rime_launch
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.sparse_selection import summed_agreements
 
     query = jax.ShapeDtypeStruct((2, 1, 4096, 8, 64), jnp.bfloat16)
-    if paged:
+    if held == "each lane's own pool":
         def scored(query, pool, table, live):
             return summed_agreements(query, PagedEntries(pool, table, 4, 64), 0.125, live=live)
 
-        held = (jax.ShapeDtypeStruct((2, 80, 16, 64), jnp.bfloat16),
-                jax.ShapeDtypeStruct((2, 1, 64), jnp.int32), jax.ShapeDtypeStruct((2, 1), jnp.int32))
+        operands, axes = (jax.ShapeDtypeStruct((2, 80, 16, 64), jnp.bfloat16),
+                          jax.ShapeDtypeStruct((2, 1, 64), jnp.int32),
+                          jax.ShapeDtypeStruct((2, 1), jnp.int32)), 0
+        launched = [(2, 4096, 1024)]
     else:
         def scored(query, keys):
             return summed_agreements(query, keys, 0.125)
 
-        held = (jax.ShapeDtypeStruct((2, 1, 1024, 64), jnp.bfloat16),)
-    lowered = lowered_for(jax.vmap(scored), (query, *held), "sm90")
+        shared = held == "keys every lane shares"
+        operands = (jax.ShapeDtypeStruct((1, 1024, 64) if shared else (2, 1, 1024, 64), jnp.bfloat16),)
+        axes = (0, None) if shared else 0
+        launched = [(1, 2 * 4096, 1024)] if shared else [(2, 4096, 1024)]
+    mapped = jax.vmap(scored, in_axes=axes)
+    lowered = lowered_for(mapped, (query, *operands), "sm103")
     assert reached_operations(lowered, rime_launch) == ["rime.indexer_scores"], lowered
     (call,) = [each for each in kernel_calls(lowered, unrun=True) if each.name.startswith("indexer_scores")]
-    assert [shape for shape, _ in call.signature[1]] == [(2, 4096, 1024)], call
+    assert [shape for shape, _ in call.signature[1]] == launched, call
+    if held == "keys every lane shares":
+        assert (1, 1024, 64) in [shape for shape, _ in call.signature[0]], call
+    found = assembled.binaries(compiling.xla_compiled(lowered, None))
+    scored_binaries = [binary for binary in found if binary.kind == "rime" and "indexer" in binary.kernel]
+    assert scored_binaries and all(binary.frame == 0 for binary in scored_binaries), [
+        binary.kernel for binary in found]
 
 
-def test_an_indexers_lanes_each_read_their_own_pool_past_a_sentinel_page():
+@pytest.mark.parametrize("narrow", [False, True], ids=["int32 tables", "uint8 tables of 128 pages a lane"])
+def test_an_indexers_lanes_each_read_their_own_pool_past_a_sentinel_page(narrow):
     """Three lanes each holding a pool of one page, the middle lane's table naming a second (its pool's size:
     no page), mapped over the lanes (`jax.vmap`) as one launch over their rows (`sparse_selection._folded`,
     each lane's tables indexing the lanes' pools whole, `whole_pool_table`): each lane reads its own page
@@ -674,8 +690,10 @@ def test_an_indexers_lanes_each_read_their_own_pool_past_a_sentinel_page():
 
     streams = jax.random.split(jax.random.key(0), 2)
     query = jax.random.normal(streams[0], (3, 1, 2, 2, 32), jnp.bfloat16)
-    pool = jax.random.normal(streams[1], (3, 1, 16, 32), jnp.bfloat16)
-    table = jnp.asarray([[[0, 0]], [[0, 1]], [[0, 0]]], jnp.int32)
+    pages = 128 if narrow else 1
+    pool = jax.random.normal(streams[1], (3, pages, 16, 32), jnp.bfloat16)
+    table = jnp.asarray([[[0, pages - 1]], [[0, pages]], [[pages - 1, 0]]],
+                        jnp.uint8 if narrow else jnp.int32)
     mapped = jax.vmap(scored)(query, pool, table)
     alone = jnp.stack([scored(query[lane], pool[lane], table[lane]) for lane in range(3)])
     np.testing.assert_array_equal(np.asarray(mapped), np.asarray(alone), strict=True)
