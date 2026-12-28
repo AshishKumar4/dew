@@ -1437,6 +1437,12 @@ DISPATCHED = _fact_context(Bound({}), priced=False)
 bank's entry through its own fact (`dew.nn.sharding.dispatched_at`); no part of a price's or a kernel's
 name (`priced`)."""
 
+STAGE_SITES = _context(())
+"""The stage-local sites a run holds its stacked layers by (`dew.nn.sharding.held_by_stage`), which its rules
+read a stacked leaf as the stored layers of (`dew.nn.sharding.stacked_layers`): carried with the tables to a
+rule JAX traces past the block (`captured`: a declared derivative's reverse), so the reverse reads a stage's
+stacked leaf as its call did; registered after `DISPATCHED` so existing labels never shift."""
+
 RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
 """The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX
 keys its trace caches on their values' identities so a cached trace records again, and the program is the

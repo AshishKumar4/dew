@@ -225,21 +225,18 @@ def stored_paths(path: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     return (path,) if run is None else tuple((*stack, layer, *path[depth + 2:]) for layer in run[0])
 
 
-_STAGE_SITES: contextvars.ContextVar[tuple[DecoderBank, ...]] = contextvars.ContextVar(
-    'stage_sites', default=())
-
-
 @contextlib.contextmanager
 def held_by_stage(sites: Sequence[DecoderBank]) -> Iterator[None]:
     """Trace over a state that holds `sites`' runs stacked by stage (`StackView.stage_form`), for the
-    rules that read a leaf as the stored layers it stacks (`stacked_layers`)."""
-    with _records.scoped(_STAGE_SITES, tuple(sites)):
+    rules that read a leaf as the stored layers it stacks (`stacked_layers`): a context of Dew's
+    (`_cache.STAGE_SITES`), carried with the run's tables to a rule JAX traces past the block."""
+    with _cache.STAGE_SITES(tuple(sites)):
         yield
 
 
 def stage_sites() -> tuple[DecoderBank, ...]:
     """The stage-local sites in context (`held_by_stage`), empty outside a stage-local run."""
-    return _STAGE_SITES.get()
+    return _cache.STAGE_SITES.value
 
 
 def stacked_layers(path: tuple) -> tuple[tuple[tuple, ...], int] | None:
@@ -254,7 +251,7 @@ def stacked_layers(path: tuple) -> tuple[tuple[tuple, ...], int] | None:
             continue
         before = tuple(key.key for key in path[:index] if isinstance(key, jax.tree_util.DictKey))
         inside = tuple(key.key for key in path[index + 1:-1] if isinstance(key, jax.tree_util.DictKey))
-        for site in _STAGE_SITES.get():
+        for site in stage_sites():
             held = site.view.staged_layers(inside)
             if held is None or before[len(before) - len(site.namespace):] != site.namespace:
                 continue
@@ -2157,9 +2154,8 @@ def ruled_boxes(table: Mapping[Suffix, LogicalAxes], rules: LogicalAxisRules) ->
             if named.intersection(names) or all(name is None for name in names)}
 
 
-STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, LINKS, _STAGE_SITES})
-"""The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`, and
-the stage-local sites, `stage_sites`)."""
+STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, LINKS})
+"""The context variables a step's entry sets anew, stated by what a trace reads of them (`trace_context`)."""
 
 
 @_facts.traced_fact
