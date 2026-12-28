@@ -176,17 +176,24 @@ def schema(files: Sequence[bytes]) -> Schema:
 
 
 def _made(files: tuple[bytes, ...]) -> Schema:
-    """`schema`'s pool of `files` and the class of every message they declare."""
-    from google.protobuf import descriptor_pool, message_factory
+    """`schema`'s pool of `files` and the class of every message they declare: every message's descriptor
+    read first, nested ones among them, then each class made by the message metaclass alone and held as it
+    is made. `GetMessageClass` would also make the class of each field's message and let it go, a class
+    nothing holds until its own turn, which a collection meanwhile could clear (row 20783's review)."""
+    from google.protobuf import descriptor_pb2, descriptor_pool, message
 
     held = descriptor_pool.DescriptorPool()
-    declared = [message for file in files
-                for message in held.AddSerializedFile(file).message_types_by_name.values()]
+    pending = [each for file in files for each in held.AddSerializedFile(file).message_types_by_name.values()]
+    declared = []
+    while pending:
+        declared.append(described := pending.pop())
+        pending.extend(described.nested_types)
+    # The implementation's own metaclass of generated messages (upb's `MessageMeta`), a generated class's.
+    made = type(descriptor_pb2.FileDescriptorProto)
     classes: dict[str, type[Message]] = {}
-    while declared:
-        message = declared.pop()
-        classes[message.full_name] = message_factory.GetMessageClass(message)
-        declared.extend(message.nested_types)
+    for described in declared:
+        classes[described.full_name] = made(described.name, (message.Message,),
+                                            {"DESCRIPTOR": described, "__module__": None})
     return Schema(held, classes)
 
 

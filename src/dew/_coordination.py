@@ -815,11 +815,13 @@ os.register_at_fork(after_in_child=_WORKING.clear)  # A child has none of its pa
 
 def _wait_for_work() -> None:
     """Wait for each thread of `_WORKING`, the last asked first, the rest where one's wait raises too."""
-    # As they are now: a thread that ends meanwhile withdraws its own.
-    if not (waits := list(_WORKING)):
-        return
-    finish = waits[-1]
-    _WORKING.pop(finish, None)
+    # As they are now, read while no work begins (`_BEGINNING`), and waited for past it: a thread that ends
+    # meanwhile withdraws its own.
+    with _BEGINNING:
+        if not (waits := list(_WORKING)):
+            return
+        finish = waits[-1]
+        _WORKING.pop(finish, None)
     try:
         finish()
     finally:
@@ -841,11 +843,17 @@ def begun_behind(run: Callable[[], None], *, name: str, waiting: Callable[[], No
     `waiting` as it begins to, before Python closes the process's thread pools, which that work may use
     (`_wait_for_work`); a test file's release waits for it too (`work_held`). It withdraws itself as it
     ends, and is registered and started at once, never while a release holds work (`_BEGINNING`), so every
-    thread a wait finds has started."""
+    thread a wait finds has started. It runs `run` only once its start is settled: a start that raised once
+    its thread was running (an interrupt as `Thread.start` waits for it) withdraws it, and it ends running
+    nothing, as a thread that never started does."""
+    settled = threading.Event()
+    withdrawn = False
 
     def work() -> None:
+        settled.wait()
         try:
-            run()
+            if not withdrawn:
+                run()
         finally:
             _WORKING.pop(finish, None)
 
@@ -862,9 +870,13 @@ def begun_behind(run: Callable[[], None], *, name: str, waiting: Callable[[], No
         try:
             thread.start()
         except BaseException:
-            # A thread that never started is no work to wait for: the process's end would join it and fail.
-            del _WORKING[finish]
+            # No work to wait for: a thread that never started, which the process's end would join and fail
+            # on, or one that ends running nothing.
+            withdrawn = True
+            _WORKING.pop(finish, None)
             raise
+        finally:
+            settled.set()
     return thread
 
 
@@ -885,10 +897,14 @@ os.register_at_fork(after_in_child=_begin_anew)
 def work_finished() -> None:
     """Wait for every thread the program's end would (`begun_behind`), the last begun first, those begun
     meanwhile among them, without the notice each gives there."""
-    # As they are now, as `_wait_for_work` takes them: a thread that ends meanwhile withdraws its own.
-    while waits := list(_WORKING.items()):
-        finish, thread = waits[-1]
-        _WORKING.pop(finish, None)
+    # As they are now, as `_wait_for_work` takes them, each joined past `_BEGINNING`: a thread that ends
+    # meanwhile withdraws its own.
+    while True:
+        with _BEGINNING:
+            if not (waits := list(_WORKING.items())):
+                return
+            finish, thread = waits[-1]
+            _WORKING.pop(finish, None)
         thread.join()
 
 

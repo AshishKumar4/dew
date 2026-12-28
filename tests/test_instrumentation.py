@@ -341,22 +341,14 @@ def test_a_count_whose_thread_cannot_start_fails_its_askers_and_leaves_the_proce
     assert counted is not None and counted.model == 128.0
 
 
-def test_a_runs_end_waits_for_each_plans_count_and_a_failed_build_leaves_none_for_the_next(tmp_path):
-    """A plan's FLOP count is waited for at the end of the run it is planned for from the moment it begins
-    (`StepCompiler._counting`, `steps_kept`), whether the run takes the plan and keeps its rung or not; a
-    record's write the count failed raises there; and a failed build's own failure (`steps_kept_after`,
-    `compile_ahead`'s) stays the one raised, the count's noted on it, the trainer's next build finding
-    nothing of it left (row 20727's review: a process keeping no record ended with its count running, and a
-    failed build's left the next build to raise it)."""
+def test_a_failed_build_raises_its_own_failure_and_leaves_none_for_the_next(tmp_path):
+    """A failed build's own failure (`StepCompiler.steps_kept_after`, `compile_ahead`'s) stays the one
+    raised, what its plans kept noted on it, the trainer's next build finding nothing of it left (row
+    20727's review: a failed build's left the next build to raise it)."""
     from concurrent import futures
 
-    from dew.training import rungs
-
     compiler = make_trainer()._compiler
-    compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
-    counted = compiler._counting(None, compiled, rungs.fingerprint(compiled))
-    compiler.steps_kept()
-    assert counted.done() and counted.result() is not None and counted.result().model == 128.0
+
     class Uncounted(RuntimeError):
         """A count's failure."""
 
@@ -366,15 +358,78 @@ def test_a_runs_end_waits_for_each_plans_count_and_a_failed_build_leaves_none_fo
     failed: futures.Future[StepFlops | None] = futures.Future()
     failed.set_exception(Uncounted())
     record, key = tmp_path / "rung.json", {"step": "x @ x"}
-    compiler._rung_kept(record, key, None, {"split": 1}, "named", failed)()
-    with pytest.raises(Uncounted):
-        compiler.steps_kept()
     with pytest.raises(Unbuilt) as raised, compiler.steps_kept_after():
         compiler._rung_kept(record, key, None, {"split": 1}, "named", failed)()
         raise Unbuilt
     assert len(raised.value.__notes__) == 1
     with compiler.steps_kept_after():
         pass
+
+
+def test_a_public_compile_raises_its_plans_failed_count_and_leaves_none_for_a_later_one(monkeypatch):
+    """A step compiled through the public `Trainer.compile` returns once its plan's FLOP count is done, a
+    failure of the count raised there, so a later compile finds none of it (row 20789: each compile left
+    its count in the run's list, which the next fit or build raised)."""
+    trainer = make_trainer()
+    state, batch = trainer.place()[0], next(batches())
+
+    class Uncounted(RuntimeError):
+        """A count's failure, as its thread reads the program."""
+
+    executable = jax.stages.Compiled.runtime_executable
+
+    def refused(program: jax.stages.Compiled):
+        if threading.current_thread().name == "dew-step-flops":
+            raise Uncounted
+        return executable(program)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(jax.stages.Compiled, "runtime_executable", refused)
+        with pytest.raises(Uncounted):
+            trainer.compile(state, batch)
+    trainer.compile(state, batch)
+    assert trainer.step_flops is not None
+
+
+def test_a_count_whose_start_is_interrupted_once_its_thread_runs_counts_nothing_and_leaves_no_work(
+        monkeypatch):
+    """A FLOP count whose start is interrupted once its thread runs (`Thread.start` waiting for it, where a
+    `KeyboardInterrupt` lands) fails the future its askers hold, its thread ending without counting,
+    withdrawn, and a later ask counts anew (`_coordination.begun_behind` runs its work once its start is
+    settled; row 20790: the thread counted on beside the failed future)."""
+    from dew._coordination import work_finished
+    from dew.telemetry.instrumentation import counting
+
+    compiled = jax.jit(lambda x: x @ x).lower(jnp.ones((4, 4))).compile()
+
+    class Interrupted(BaseException):
+        """An interrupt as a thread's start waits for it."""
+
+    start, executable = threading.Thread.start, jax.stages.Compiled.runtime_executable
+    started: list[threading.Thread] = []
+    counted: list[jax.stages.Compiled] = []
+
+    def interrupted(thread: threading.Thread) -> None:
+        started.append(thread)
+        start(thread)
+        raise Interrupted
+
+    def read(program: jax.stages.Compiled):
+        if threading.current_thread() in started:
+            counted.append(program)
+        return executable(program)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", interrupted)
+        patched.setattr(jax.stages.Compiled, "runtime_executable", read)
+        with pytest.raises(Interrupted):
+            counting(compiled)
+        (thread,) = started
+        thread.join(60)
+    assert not thread.is_alive() and not counted
+    work_finished()
+    later = counting(compiled).result(timeout=60)
+    assert later is not None and later.model == 128.0
 
 
 def test_xlas_message_classes_outlive_a_collection_nothing_else_holds_them_across():
@@ -388,11 +443,10 @@ def test_xlas_message_classes_outlive_a_collection_nothing_else_holds_them_acros
     from dew.telemetry import hlo
 
     instruction: Any = hlo.message_class("xla.HloInstructionProto")()
-    metadata = instruction.metadata
-    held = weakref.ref(type(metadata))
-    del metadata
+    held = weakref.ref(type(instruction.metadata))
+    del instruction
     gc.collect()
-    assert held() is not None
+    assert held() is not None and held() is hlo.message_class("xla.OpMetadata")
 
 
 def test_xlas_schema_is_one_for_every_thread_asking_for_it_at_once():

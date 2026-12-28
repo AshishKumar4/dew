@@ -86,10 +86,13 @@ def local_reserved() -> list[int | None]:
 
 
 def _high_waters(stat: str) -> list[int | None]:
-    """Each local device's `stat` among its memory statistics, None where it states none."""
+    """Each local device's `stat` among its memory statistics as Dew reads them (`dew._devices.device_memory`:
+    a figure its backend leaves unstated, which JAX gives as -1, is none), None where it states none."""
     import jax
 
-    return [(device.memory_stats() or {}).get(stat) for device in jax.local_devices()]
+    from dew._devices import device_memory
+
+    return [device_memory(device).get(stat) for device in jax.local_devices()]
 
 
 def max_peak(peaks: Sequence[int | None] | None) -> int | None:

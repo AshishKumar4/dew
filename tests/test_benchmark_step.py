@@ -139,6 +139,36 @@ def a_cases_measured_peak_holds_at_least_the_bytes_xla_planned(tmp_path):
     assert any(traced.rglob("*.xplane.pb")) and "device_busy_percent" in row
 
 
+def test_a_runs_high_waters_leave_out_a_figure_its_backend_leaves_unstated(monkeypatch):
+    """A measured run's high-waters (`peak_memory.local_peaks`, `local_reserved`) read each device's figures
+    as Dew reads them (`dew._devices.device_memory`): one its backend leaves unstated, which JAX gives as
+    -1 (a PJRT plugin stating no workspace), is none, beside a device stating its own, a 0 among them, so
+    the run's peak is none where a device states none (`max_peak`; row 20793)."""
+    import jax
+
+    from tools import peak_memory
+
+    class Stating:
+        """A device of a running backend's own client stating `figures`."""
+
+        runtime_type = "pjrt"
+
+        def __init__(self, figures: dict[str, int]):
+            self.figures, self.client = figures, self
+
+        def local_devices(self) -> list:
+            return [self]
+
+        def memory_stats(self) -> dict[str, int]:
+            return self.figures
+
+    devices = [Stating({"peak_bytes_in_use": 0, "peak_bytes_reserved": 5}),
+               Stating({"peak_bytes_in_use": 7, "peak_bytes_reserved": -1})]
+    monkeypatch.setattr(jax, "local_devices", lambda: devices)
+    assert peak_memory.local_peaks() == [0, 7] and peak_memory.local_reserved() == [5, None]
+    assert peak_memory.max_peak(peak_memory.local_reserved()) is None
+
+
 def test_a_case_naming_another_file_than_a_checkpoints_config_is_refused(tmp_path):
     """A checkpoint is named by its directory or its config.json, which a load reads: a case naming another
     file of a directory (a tweaked config beside the checkpoint's own) is refused rather than measured as the

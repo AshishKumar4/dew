@@ -245,6 +245,11 @@ class DecoderWrapper(DecoderHooks):
         """The decoder's (`dew.nn.protocols.StatesRecompute`): the wrapper's own modules run under no rung."""
         return self._decoder.recompute_statement()
 
+    @nn.nowrap
+    def keeps_on_host(self) -> bool:
+        """The decoder's (`dew.nn.protocols.KeepsOnHost`): the wrapper's own modules keep nothing there."""
+        return self._decoder.keeps_on_host()
+
 
 def _states_method(backbone: nn.Module) -> str:
     """The method a head reads `backbone`'s final states by (`forward_method`): its `hidden_states`

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -9,6 +10,7 @@ import os
 import shutil
 import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -1200,6 +1202,73 @@ def pipeline_losses(trainer, rows, steps: int):
     return losses, trainer.stored(state)
 
 
+class Uncounted(RuntimeError):
+    """Rank 1's FLOP count failing, as its thread reads its program (`counts_failing_on_rank_one`)."""
+
+
+@contextlib.contextmanager
+def counts_failing_on_rank_one() -> Iterator[None]:
+    """Within the block, each FLOP count of rank 1 (on its own thread, `dew-step-flops`) fails as it reads its
+    program (`Uncounted`), every other read of a program as it is."""
+    executable = jax.stages.Compiled.runtime_executable
+
+    def read(self: jax.stages.Compiled):
+        if jax.process_index() == 1 and threading.current_thread().name == "dew-step-flops":
+            raise Uncounted
+        return executable(self)
+
+    jax.stages.Compiled.runtime_executable = read
+    try:
+        yield
+    finally:
+        jax.stages.Compiled.runtime_executable = executable
+
+
+def mode_fit_uncounted(args) -> dict:
+    """A two-process fit keeping no rung record whose plan's FLOP count fails on rank 1 alone, which logs
+    none of its counts: the run's end raises the count's failure there (`StepCompiler._counting`,
+    `steps_kept`) and its peer hears it at the cleanup's agreement; each rank's next fit, its count whole,
+    trains (row 20788: a count tracked only where its plan was kept or logged ran past rank 1's run
+    unseen)."""
+    from affine_run import FEATURES, Regression
+
+    from dew._coordination import PeerFailure
+
+    def batches(partition):
+        x = np.ones((BATCH // jax.process_count(), FEATURES), np.float32)
+        while True:
+            yield {"x": x, "y": 2 * x[:, :2]}
+
+    trainer = Trainer(Regression(), optax.sgd(1e-2), key=jax.random.key(0), mesh=MeshSpec())
+    outcomes = []
+    for counting in (counts_failing_on_rank_one, contextlib.nullcontext):
+        try:
+            with counting():
+                trainer.fit(Loader(batches, None, batch=BATCH, records=None), steps=1, log_every=1)
+            outcomes.append(None)
+        except (Uncounted, PeerFailure) as failed:
+            outcomes.append(type(failed).__name__)
+    return {"outcomes": outcomes}
+
+
+def mode_compile_agreed(args) -> dict:
+    """A public compile on every rank whose plan's FLOP count fails on rank 1 alone: that rank raises its
+    count's failure and its peer hears it at the compile's agreement (`agreed`), neither returning a step
+    its peer will not run (row 20789's review)."""
+    from dew._coordination import PeerFailure
+
+    rows = BATCH // args.processes
+    mine = token_batch()[args.process_id * rows:(args.process_id + 1) * rows]
+    trainer = pipeline_trainer(1, None, args.fsdp_size)
+    state, _, _ = trainer.place()
+    try:
+        with counts_failing_on_rank_one():
+            trainer.compile(state, shard_batch(trainer.device_mesh, {"text": mine}))
+    except (Uncounted, PeerFailure) as failed:
+        return {"refused": type(failed).__name__}
+    return {"refused": None}
+
+
 def mode_pipeline(args) -> dict:
     """`--steps` steps of a two-stage pipeline in the pool: each process
     holds its rows of the batch and half of every stage's devices."""
@@ -2262,7 +2331,8 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "rollout": mode_rollout, "mixed_validity": mode_mixed_validity,
          "replicated_rollout": mode_replicated_rollout,
          "steps": mode_steps, "fit": mode_fit, "validate": mode_validate,
-         "tracked": mode_tracked, "pipeline": mode_pipeline,
+         "tracked": mode_tracked, "pipeline": mode_pipeline, "compile_agreed": mode_compile_agreed,
+         "fit_uncounted": mode_fit_uncounted,
          "training_contract": mode_training_contract, **EVALUATION_MODES,
          "evaluation_clocks": mode_evaluation_clocks,
          "profile_failures": mode_profile_failures, "pool_refusals": mode_pool_refusals,
