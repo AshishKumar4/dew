@@ -305,8 +305,8 @@ def dew_points(args):
                  "measured_recompiles": compiles.count}
         compiles.__exit__()
         if args.in_process_peak:
-            point["peak_device_bytes"] = None
-            point["process_peak_device_bytes"] = peak_memory.max_peak(peak_memory.local_peaks())
+            point.update(peak_memory.Peaks().row())
+            point["process_peak_device_bytes"] = peak_memory.local().row()["peak_device_bytes"]
         if args.rate:
             opened = prompts_for(slots, args.requests or 6 * slots, args)
             given = budgets_for(slots, len(opened), args)
@@ -545,8 +545,8 @@ def main():
     hardware, points = (dew_points(args) if args.backend == "dew"
                         else asyncio.run(engine_of(args.backend)(args)))
     if args.backend == "dew" and not args.in_process_peak:
-        for point, peak in zip(points, peaks or [[None]] * len(points), strict=True):
-            point["peak_device_bytes"] = peak_memory.max_peak(peak)
+        for point, peak in zip(points, peaks or [peak_memory.Peaks()] * len(points), strict=True):
+            point.update(peak.row())
     # Each setting recorded where its backend applies it: Dew's server's steps, cache and pages, which every
     # other engine runs its own of, and the mesh, which places Dew's weights or sets vllm-engine's
     # parallelism (`vllm_parallelism`).

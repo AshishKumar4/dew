@@ -26,8 +26,9 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
+from types import ModuleType
 from typing import NamedTuple
 
 MEASURED = """
@@ -50,8 +51,7 @@ def report():
     if stage == "measure":
         loaded = compilation_cache_counts().get("train/cache_hits", 0)
         with open(out, "w") as written:
-            json.dump({"compiled": needed.count - int(loaded), "peaks": peak_memory.local_peaks(),
-                       **peak_memory.local_parts()}, written)
+            json.dump({"compiled": needed.count - int(loaded), "peaks": peak_memory.local()}, written)
 
 
 atexit.register(report)
@@ -73,41 +73,47 @@ class CompiledWhileMeasured(RuntimeError):
         self.compiled = compiled
 
 
-def _figures() -> list[Mapping[str, int]]:
-    """Each local device's memory figures as the measured tree's Dew reads them (`dew._devices.device_memory`: one its
-    backend leaves unstated, which JAX gives as -1, is none of them)."""
+def _rule() -> ModuleType:
+    """`dew/_peaks.py` of this file's own tree, by its path: the rule every tree's peaks are judged by, a
+    gate's base's too, whose Dew judged otherwise or not at all."""
+    path = Path(__file__).resolve().parents[1] / "src/dew/_peaks.py"
+    spec = importlib.util.spec_from_file_location("dew_peaks", path)
+    assert spec is not None and spec.loader is not None
+    peaks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(peaks)
+    return peaks
+
+
+class Peaks(NamedTuple):
+    """Each local device's high-waters over a run, None where it does not say one: the most its client held
+    at once (`dew._peaks.whole_peak`), and of that peak's parts, each at a moment of its own, so no two sum
+    to it: what its pool handed out (`peak_bytes_in_use`) and what its client held beside
+    (`peak_bytes_reserved`: Rime's plugin's workspace)."""
+
+    held: Sequence[int | None] = ()
+    in_use: Sequence[int | None] = ()
+    reserved: Sequence[int | None] = ()
+
+    def row(self) -> dict[str, int | None]:
+        """What a tool's row states of them, the largest device's each: the peak always beside its parts,
+        which tell the gate the row is by this rule (`perf_gate.peak`)."""
+        most = _rule().most
+        return {"peak_device_bytes": most(self.held), "peak_in_use_bytes": most(self.in_use),
+                "peak_reserved_bytes": most(self.reserved)}
+
+
+def local() -> Peaks:
+    """This process's devices' high-waters so far, by their figures as the measured tree's Dew reads them
+    (`dew._devices.device_memory`: one its backend leaves unstated, which JAX gives as -1, is none of
+    them)."""
     import jax
 
     from dew._devices import device_memory
 
-    return [device_memory(device) for device in jax.local_devices()]
-
-
-def local_peaks() -> list[int | None]:
-    """The most memory each local device's client held at once, None where it does not say, by the rule of this file's own
-    tree (`dew/_peaks.py`, read by its path): a gate's base, whose Dew judged otherwise or not at all, is judged alike."""
-    spec = importlib.util.spec_from_file_location("dew_peaks", Path(__file__).resolve().parents[1] / "src/dew/_peaks.py")
-    assert spec is not None and spec.loader is not None
-    peaks = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(peaks)
-    return [peaks.whole_peak(said) for said in _figures()]
-
-
-def local_parts() -> dict[str, list[int | None]]:
-    """Each local device's high-waters of a peak's parts, None where it states none: of what its pool hands out
-    (`peak_bytes_in_use`), and of what its client holds beside (`peak_bytes_reserved`: Rime's plugin's workspace). Of
-    different moments, so their sum is no peak."""
-    said = _figures()
-    return {"in_use": [each.get("peak_bytes_in_use") for each in said],
-            "reserved": [each.get("peak_bytes_reserved") for each in said]}
-
-
-def max_peak(peaks: Sequence[int | None] | None) -> int | None:
-    """Maximum across `peaks` only when every local device reported a peak; None if any device is missing."""
-    if not peaks:
-        return None
-    kept = [held for held in peaks if held is not None]
-    return max(kept) if len(kept) == len(peaks) else None
+    whole_peak = _rule().whole_peak
+    said = [device_memory(device) for device in jax.local_devices()]
+    return Peaks([whole_peak(each) for each in said], [each.get("peak_bytes_in_use") for each in said],
+                 [each.get("peak_bytes_reserved") for each in said])
 
 
 def keeps_high_water() -> bool:
@@ -131,21 +137,7 @@ names one an arm, so each of its rounds' first runs loads what its first round c
 call's own, removed after it, where unset."""
 
 
-class HighWaters(NamedTuple):
-    """Each local device's high-waters over a measured run (`high_waters`): the most it held at once (`local_peaks`),
-    and of its parts (`local_parts`), what its pool handed out and what its client held beside."""
-
-    peaks: list[int | None]
-    in_use: list[int | None]
-    reserved: list[int | None]
-
-
-def measured(argv: list[str]) -> list[int | None]:
-    """The most each local device held at once over `python <argv>`'s run (`high_waters`' `peaks`)."""
-    return high_waters(argv).peaks
-
-
-def high_waters(argv: list[str]) -> HighWaters:
+def measured(argv: list[str]) -> Peaks:
     """Each local device's high-waters over `python <argv>`'s run, in a process that loaded every program
     from the cache a first run of it filled, so compiled nothing; a `CalledProcessError` where either run
     fails, `CompiledWhileMeasured` where the second compiled. The cache is PEAK_CACHE's where it names one."""
@@ -170,4 +162,4 @@ def high_waters(argv: list[str]) -> HighWaters:
     if report["compiled"]:
         raise CompiledWhileMeasured(f"{' '.join(argv)}: {report['compiled']} programs compiled in its "
                                     "measured run, which the cache did not give it", report["compiled"])
-    return HighWaters(report["peaks"], report["in_use"], report["reserved"])
+    return Peaks(*report["peaks"])

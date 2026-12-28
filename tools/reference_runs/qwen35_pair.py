@@ -101,16 +101,16 @@ def compare(records: dict[str, list[dict]], session: str, smoke: bool) -> dict:
                 raise ValueError("unmatched backbone parameter count")
             if record["memory"]["whole_peak_scope"] != WHOLE_PEAK_SCOPE:
                 raise ValueError("unmatched peak scope")
-            if not smoke and (record["memory"]["whole_peak_bytes"] is None or
-                              record["memory"]["whole_peak_bytes"] <= 0):
-                raise ValueError("missing whole-run peak")
             if not record["checks"]["finite_losses"] or not record["checks"]["no_timing_window_compilation"]:
                 raise ValueError("non-finite loss or compilation in timing window")
     rates = {arm: [record["steady"]["window_tokens_per_s"] for record in rounds]
              for arm, rounds in records.items()}
     decision = performance_verdict(rates["dew"], rates["torch"], rates["torch~aa"])
-    return {**decision, "performance_claim_passed": decision["passed"] and not smoke,
-            "speedup_claim_passed": decision["verdict"] == "faster" and not smoke,
+    # A run whose device does not say its peak is recorded, and claims nothing.
+    claims = not smoke and all(record["memory"]["whole_peak_bytes"]
+                               for rounds in records.values() for record in rounds)
+    return {**decision, "performance_claim_passed": decision["passed"] and claims,
+            "speedup_claim_passed": decision["verdict"] == "faster" and claims,
             "window_tokens_per_s": rates,
             "mfu": {key: [row["steady"]["window_mfu"] for row in rows] for key, rows in records.items()},
             "whole_peak_bytes": {key: [row["memory"]["whole_peak_bytes"] for row in rows]

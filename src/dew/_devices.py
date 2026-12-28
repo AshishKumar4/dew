@@ -424,7 +424,8 @@ def device_memory(device, arguments: int = 0) -> Mapping[str, int]:
 
 
 def device_peak(device) -> int | None:
-    """The most bytes `device`'s client has held at once (`dew._peaks.whole_peak`), None where it does not say."""
+    """The most bytes `device`'s client has held at once (`dew._peaks.whole_peak`), None where it does not
+    say."""
     return whole_peak(device_memory(device))
 
 

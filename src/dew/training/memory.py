@@ -42,6 +42,7 @@ from dew._devices import (
     stated_share,
     xla_flag,
 )
+from dew._peaks import most
 from dew._records import JSON, integer, integers, json_value, listed, record, scoped
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
@@ -550,11 +551,11 @@ def peak_memory_gib(devices: Sequence) -> float | None:
     """The largest memory peak among this process's `devices` (`dew._devices.device_peak`), in GiB.
 
     The logging tick reads this on process zero. It is the client's
-    lifetime peak, not an interval delta or a cross-process maximum. A
-    device that states none (a CPU) reports nothing.
+    lifetime peak, not an interval delta or a cross-process maximum.
+    Where a device does not say its own (a CPU), nothing is reported.
     """
-    peaks = [peak for device in devices if (peak := device_peak(device)) is not None]
-    return max(peaks) / 1024 ** 3 if peaks else None
+    peak = most(device_peak(device) for device in devices)
+    return None if peak is None else peak / 1024 ** 3
 
 
 def admitted(devices: Sequence, resident: int, beside: int, temporaries: int, *,

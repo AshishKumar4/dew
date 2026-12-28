@@ -8,7 +8,7 @@ depends only on the shapes, so no row downloads anything. Each case compiles
 once, runs `--warmup` calls, then reports the median of `--repeats` calls,
 each synchronized on its output. Its measured peak device memory is a process of
 its own's (tools/peak_memory.py), run before this one opens a backend: a row
-is `{"ms", "peak_device_bytes"}`.
+is its `ms` and its peak's bytes (`peak_memory.Peaks.row`).
 
 Usage:
     python tools/benchmark_forward.py
@@ -59,8 +59,7 @@ def main() -> None:
              for index in range(len(args.cases))]
     results = {}
     for name, peak in zip(args.cases, peaks, strict=True):
-        results[name] = {"ms": measure(name, args.warmup, args.repeats),
-                         "peak_device_bytes": peak_memory.max_peak(peak)}
+        results[name] = {"ms": measure(name, args.warmup, args.repeats), **peak.row()}
         print(f"{name}: {results[name]['ms']:.2f} ms", flush=True)
     if args.json_out:
         with open(args.json_out, "w") as handle:

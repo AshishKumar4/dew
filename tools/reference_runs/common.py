@@ -62,11 +62,12 @@ if TYPE_CHECKING:
 else:
     WorkloadWork = loaded("dew_workload", SOURCE / "telemetry/workload.py").WorkloadWork
 trace = loaded("dew_trace", SOURCE / "telemetry/trace.py")
+most = loaded("dew_peaks", SOURCE / "_peaks.py").most
 
 
 def device_memory() -> dict[str, list[int | None]]:
-    """A JAX run record's memory, of each local device: the most it held at once and its allocator's limit, None
-    where the device states none, never a 0 it did not measure (row 4597: a CPU states no peak)."""
+    """A JAX run record's memory, of each local device: the most it held at once and its allocator's limit,
+    None where the device states none, never a 0 it did not measure (row 4597: a CPU states no peak)."""
     import jax
 
     from dew import _devices
@@ -77,11 +78,10 @@ def device_memory() -> dict[str, list[int | None]]:
 
 
 def stated_peak_gib(peaks: Sequence[int | None]) -> float | None:
-    """The largest of a record's device `peaks` its devices stated, in GiB; None where none stated one, as
-    `dew.training.memory.peak_memory_gib` reads live devices (train 679's review: a CPU run's summary and
-    compare.py raised on its None peaks)."""
-    stated = [peak for peak in peaks if peak is not None]
-    return max(stated) / 2**30 if stated else None
+    """The largest of a record's device `peaks`, in GiB; None where one is unknown or there is none
+    (`dew._peaks.most`), as `dew.training.memory.peak_memory_gib` reads live devices."""
+    peak = most(peaks)
+    return None if peak is None else peak / 2**30
 
 
 def peak_flops(device_kind: str) -> float | None:
@@ -277,8 +277,7 @@ class TracedWindow:
             self.start = now
         if step == self.profile_from and self.profiled:
             self.end = now
-            self.whole_peak_allocated = max(
-                (peak for device in jax.local_devices() if (peak := device_peak(device)) is not None), default=None)
+            self.whole_peak_allocated = most(device_peak(device) for device in jax.local_devices())
             self.capture = Profiler(self.trace_dir, reports=False).start()
 
     def close(self, pending) -> float:
