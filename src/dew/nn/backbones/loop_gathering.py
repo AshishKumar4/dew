@@ -52,7 +52,6 @@ from ..sharding import (
     parameter_path,
     placed_layout,
     reordered_placement,
-    ruled_boxes,
     stacked_axes,
     stored_at,
     stored_on,
@@ -344,7 +343,7 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
     nested = params
     for key in reversed(scope):
         nested = {key: nested}
-    declared = (boxed(ruled_boxes({**current_boxes(), **boxed_axes(nested)}, axis_rules()))
+    declared = (boxed({**current_boxes(), **boxed_axes(nested)})
                 if layout is not None else contextlib.nullcontext())
     with declared:
         for path, leaf in _named_leaves(unboxed(params)):

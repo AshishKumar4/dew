@@ -25,6 +25,7 @@ from placement_cases import LAYOUT, MIN_SHARD, TRAINED, cases, declared
 from reference_error import assert_rows_near
 from test_compile_ahead import fine_tune, gpus
 
+from dew import _facts
 from dew.batch import unboxed
 from dew.checkpoints._legacy import row_free
 from dew.checkpoints._state_trees import _planes_sharding
@@ -243,6 +244,41 @@ def test_a_leaf_is_placed_by_its_own_declaration_never_by_one_declared_under_ano
         owned = layout.shardings(mesh, {"params": {"outer": variables["params"]["outer"]}})["params"]
     assert placed["a"]["kernel"].spec == alone.spec
     assert placed["outer"]["a"]["kernel"].spec == owned["outer"]["a"]["kernel"].spec
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_weights_placement_read_in_a_trace_holds_under_every_table_that_boxes_it_alike():
+    """What a trace reads of one weight's placement (`Layout.leaf_spec`) is that weight's own box, not the
+    run's whole table: the trace is taken again under a model of other layers, and made afresh where the
+    weight is boxed otherwise."""
+    mesh = Mesh(np.asarray(jax.devices()[:2]), (FSDP_AXIS,))
+    layer, other = (("params", name, "kernel") for name in ("layer", "other"))
+    path, kernel = tuple(map(jax.tree_util.DictKey, layer)), jax.ShapeDtypeStruct((32, 64), jnp.float32)
+    layout = Layout(min_shard=1)
+    with boxed({layer: ("embed", "mlp")}), _facts.recording() as reads:
+        spec = layout.leaf_spec(mesh, path, kernel)
+    with boxed({layer: ("embed", "mlp"), other: ("mlp", "embed")}):
+        assert _facts.still(reads) and layout.leaf_spec(mesh, path, kernel) == spec
+    with boxed({layer: ("mlp", "embed")}):
+        assert not _facts.still(reads)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_box_whose_names_no_rule_places_leaves_its_weight_to_its_shape():
+    """A module that boxes its weight in names of its own, none of which a rule mentions, has it placed as an
+    unboxed weight is, by its shape; a factored moment of one a rule does name keeps to that box, though the
+    name it holds is one no rule places."""
+    mesh = Mesh(np.asarray(jax.devices()[:2]), (FSDP_AXIS,))
+    key, layout = ("params", "layer", "kernel"), Layout(rules=(("wide", FSDP_AXIS),), min_shard=1)
+    path = tuple(map(jax.tree_util.DictKey, key))
+
+    def placed(shape, table):
+        with boxed(table):
+            return layout.leaf_spec(mesh, path, jax.ShapeDtypeStruct(shape, jnp.float32))
+
+    by_shape = placed((32, 64), {})
+    assert placed((32, 64), {key: ("rows", "columns")}) == by_shape == PartitionSpec(None, FSDP_AXIS)
+    assert not spec_axes(placed((64,), {key: ("wide", "columns")})) and spec_axes(placed((64,), {}))
 
 
 @pytest.mark.mesh(devices=5)

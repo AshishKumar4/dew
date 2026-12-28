@@ -73,7 +73,7 @@ from dew.interop.streaming import SourceLeaf
 from dew.interop.torchax_kernels import kernel_parts
 from dew.interop.weights import AUTO, checkpoint_dtype
 from dew.layout import Coordinates, real_slots, token_coordinates
-from dew.mesh import LogicalAxes
+from dew.mesh import LogicalAxes, LogicalAxisRules
 from dew.nn.attention import AttentionImpl, chosen_attention
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.inputs import document_reach
@@ -1019,11 +1019,11 @@ class TorchLayout(Layout):
         """The logical axes `names` gives `name` at rank `ndim`, or None."""
         return next((axes for held, axes in self.names if held == name and len(axes) == ndim), None)
 
-    def _axes(self, path, ndim: int) -> LogicalAxes | None:
+    def _axes(self, path, ndim: int, rules: LogicalAxisRules | None = None) -> LogicalAxes | None:
         """The axes the name table gives the leaf's torch name, else `Layout`'s."""
         names = parameter_path(path)
         axes = self.axes(names[-1], ndim) if names else None
-        return super()._axes(path, ndim) if axes is None else axes
+        return super()._axes(path, ndim, rules) if axes is None else axes
 
 
 _TRACING = threading.RLock()

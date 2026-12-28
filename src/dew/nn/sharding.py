@@ -2159,16 +2159,12 @@ def drawn_axes(init: Callable[..., Mapping], *inputs) -> dict[Suffix, LogicalAxe
     return boxed_axes(abstract_draw(init, *inputs))
 
 
-def ruled_boxes(table: Mapping[Suffix, LogicalAxes], rules: LogicalAxisRules) -> dict[Suffix, LogicalAxes]:
-    """`table`'s boxes placement reads under `rules`: those that name an axis the rules place, and those
-    that name none at all, a parameter its module keeps whole on every device. A box whose names the
-    rules never mention keeps the shape heuristic, as an undeclared parameter does, where its names alone
-    would leave it whole: a Flax model boxing with its own names (MaxText's 'activation_*', 'kv'). Only
-    placement filters: what a parameter's axes are (an optimizer's matrix, a diagnostic) reads the whole
-    table."""
-    named = {name for name, _ in rules}
-    return {path: names for path, names in table.items()
-            if named.intersection(names) or all(name is None for name in names)}
+def ruled(axes: LogicalAxes, rules: LogicalAxisRules) -> bool:
+    """Whether placement reads a box of `axes` under `rules`: one that names an axis the rules place, or none
+    at all, a parameter its module keeps whole on every device. A box whose names the rules never mention
+    keeps the shape heuristic, as an undeclared parameter does, where its names alone would leave it whole: a
+    Flax model boxing with its own names (MaxText's 'activation_*', 'kv')."""
+    return all(name is None for name in axes) or any(name in axes for name, _ in rules)
 
 
 STATED: frozenset[contextvars.ContextVar] = frozenset({_SCHEDULE, LINKS})
@@ -2266,17 +2262,19 @@ def looked_up(path, ndim: int) -> bool:
     return next((axis for axis in axes[:-1] if axis is not None), None) == "vocab"
 
 
-def declared_axes(path, ndim: int) -> LogicalAxes | None:
+def declared_axes(path, ndim: int, rules: LogicalAxisRules | None = None) -> LogicalAxes | None:
     """The axes of the parameter at `path`, or None for one its module names no axes of: those it was
     boxed in where it was made, from the run's table (`boxed`), matched by its whole path, a variables leaf
     by its own and a leaf of a tree that mirrors the params collection (an optimizer moment, a gradient)
     under `params`. A stage-local run's leaf (`stacked_layers`) has its first layer's axes, after a
     dimension it names none of for each it stacks the layers over. A leaf of fewer dimensions than its
-    parameter (a factored moment) takes the trailing names.
+    parameter (a factored moment) takes the trailing names. Under `rules`, the axes placement reads (`ruled`);
+    what a parameter's axes are (an optimizer's matrix, a diagnostic) reads every box.
     """
     names = parameter_path(path)
     stacked, keys = _declared_keys(path)
-    axes = next((declared for key in keys if (declared := boxed_at(key)) is not None), None)
+    axes = next((declared for key in keys if (declared := boxed_at(key)) is not None
+                 and (rules is None or ruled(declared, rules))), None)
     if axes is None:
         return None
     if ndim - stacked > len(axes):
