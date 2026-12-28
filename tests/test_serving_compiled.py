@@ -5,6 +5,7 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import itertools
 import math
 
 import jax
@@ -112,11 +113,14 @@ def _merged_partials(read, launches, instructions) -> bool:
                for launch in launches)
 
 
-def _table_reads(compiled, pages: int, *, codes: str | None = None, split: bool = False) -> list[int]:
-    """The queries each Rime launch that reads the pool through a table of `pages` pages an item reads, the
-    fewest first: its items times the queries an item holds, as its queries `[items, queries, heads, width]`
-    state them, however the launch tiles them; beside the pool's `codes` where specified, and with `split` one
-    whose partials feed another launch in the same compiled computation."""
+def _table_reads(compiled, pages: int, *, codes: str | None = None,
+                 split: bool = False) -> list[tuple[int, int]]:
+    """Each Rime decode launch that reads the pool through its page table, `pages` pages a row, as its query's
+    rows and queries a row (`[B, T]` of `[B, T, H, D]`), the fewest first: its table the int32 `[B, pages]`
+    operand right after its rows' lengths `[B]`, as `rime.attention_decode_*` orders them
+    (`composites.attention._decode_operands`), whatever else of that shape it reads (its spans' bounds of a
+    tile of `pages` queries); beside the pool's `codes` where specified, and with `split` one whose partials
+    feed another launch in the same compiled computation."""
     (module,) = hlo.compiled_modules(compiled)
     reads = []
     for computation in hlo.computations_held(module):
@@ -126,21 +130,31 @@ def _table_reads(compiled, pages: int, *, codes: str | None = None, split: bool 
             operands = [instructions[key].shape for key in read.operand_ids]
             if codes is not None and not any(element_type(arg) == codes for arg in operands):
                 continue
-            tables = [arg.dimensions[0] for arg in operands if element_type(arg) == "s32"
-                      and len(arg.dimensions) == 2 and arg.dimensions[1] == pages]
-            if tables and (not split or _merged_partials(read, launches, instructions)):
-                queries = operands[0].dimensions
-                reads.append(queries[0] * queries[1])
+            if len(operands[0].dimensions) != 4:
+                continue
+            rows, queries = operands[0].dimensions[:2]
+            tabled = any(element_type(lengths) == element_type(table) == "s32"
+                         and tuple(lengths.dimensions) == (rows,) and tuple(table.dimensions) == (rows, pages)
+                         for lengths, table in itertools.pairwise(operands))
+            if tabled and (not split or _merged_partials(read, launches, instructions)):
+                reads.append((rows, queries))
     return sorted(reads)
 
 
-@pytest.mark.parametrize("target, width, mesh, admitting, queries", [
-    ("sm90", 128, None, True, [4, 128]), ("sm100", 128, None, True, [4, 128]),
-    ("sm103", 128, None, True, [4, 128]),
-    pytest.param("sm90", 96, "tensor", True, [2, 128], marks=pytest.mark.mesh(devices=4)),
-    pytest.param("sm90", 96, "tensor", False, [2], marks=pytest.mark.mesh(devices=4))])
+def _reads_through_its_table(compiled, pages: int, rows: int, piece: int) -> None:
+    """`compiled` reads the pool through its table for its `rows` decoding rows, one query each, and in one
+    launch more for the `piece` queries it admits (none where 0), whatever tiles that launch takes them in."""
+    reads = _table_reads(compiled, pages)
+    assert [read for read in reads if read[1] == 1] == [(rows, 1)], reads
+    assert [count * queries for count, queries in reads if queries > 1] == ([piece] if piece else []), reads
+
+
+@pytest.mark.parametrize("target, width, mesh, admitting, rows", [
+    ("sm90", 128, None, True, 4), ("sm100", 128, None, True, 4), ("sm103", 128, None, True, 4),
+    pytest.param("sm90", 96, "tensor", True, 2, marks=pytest.mark.mesh(devices=4)),
+    pytest.param("sm90", 96, "tensor", False, 2, marks=pytest.mark.mesh(devices=4))])
 def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(
-        target, width, mesh, admitting, queries):
+        target, width, mesh, admitting, rows):
     """With 16-key pages one launch reads the decoding rows' one query each, as a step that admits none does,
     and another the 128-token prompt's, in whatever tiles the launch takes them: beside them each row's one
     query took a tile, whose padding the step wrote and read. Each shard sees its two rows and, on admission,
@@ -150,7 +164,7 @@ def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_
     server = bf16_server(model, 4, mesh=mesh, capacity=1024, admission=2,
                          cache=PagedKV(page_size=16, prefix_cache=True))
     step = step_compiled(server, target, admitting=admitting)
-    assert _table_reads(step, 1024 // 16) == queries, target
+    _reads_through_its_table(step, 1024 // 16, rows, 128 if admitting else 0)
     if mesh is None:
         (module,) = hlo.compiled_modules(step)
         shapes = [tuple(part.dimensions) for each in hlo.instructions(module)
@@ -216,7 +230,7 @@ def test_a_two_gpu_servers_decode_step_launches_rimes_split_kv():
     server = bf16_server(decoder, 4, mesh="groups", capacity=1024,
                          cache=PagedKV(page_size=64, prefix_cache=False))
     step = step_compiled(server, "sm103", admitting=False)
-    assert 2 in _table_reads(step, 1024 // 64, split=True)
+    assert (2, 1) in _table_reads(step, 1024 // 64, split=True)
 
 
 def launched_alike(every: list[hlo.Instruction], steps: int) -> list[str] | None:
@@ -372,7 +386,7 @@ def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer
     decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 1, capacity=1024, admission=1,
                          cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
-    assert _table_reads(step_compiled(server, "sm80"), 1024 // 64) == [1, 128]
+    _reads_through_its_table(step_compiled(server, "sm80"), 1024 // 64, 1, 128)
 
 
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm100"])
@@ -385,7 +399,7 @@ def test_a_servers_admitting_step_of_narrow_heads_over_short_pages_reads_the_poo
     decoder = wide_decoder(num_heads=heads, num_kv_heads=kv_heads, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 4, capacity=1024, admission=1,
                          cache=PagedKV(page_size=16, prefix_cache=False))
-    assert _table_reads(step_compiled(server, target), 1024 // 16) == [4, 128], target
+    _reads_through_its_table(step_compiled(server, target), 1024 // 16, 4, 128)
 
 
 def test_a_server_named_on_rimes_gemms_starts_and_admits_over_its_weights_as_stored():
