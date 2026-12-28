@@ -267,6 +267,28 @@ def test_a_later_pass_reads_none_of_the_keys_its_first_pass_hid(pairwise):
                     "a later pass past the keys its first pass hid", seeds=FEWEST_SEEDS)
 
 
+def test_a_later_pass_naming_cudnn_is_refused_its_two_sources_runs_never_routed_elsewhere():
+    """An uncached two-pass layer of a later window of two, its run naming cuDNN (`generation.chosen`),
+    traced in bf16 for an H100: its later pass keeps the request over its two sources' runs
+    (`pass_keys.sourced`), which cuDNN reads none of: refused by that requirement (`key_runs`), never
+    handed to another kernel as a route of its own."""
+    from dew.nn.kernels.selection import KernelRefused
+
+    layer = _layer(2, dtype=jnp.bfloat16)
+    inputs = jax.ShapeDtypeStruct((ROWS, LENGTH, FEATURES), jnp.bfloat16)
+    variables = jax.eval_shape(layer.init, jax.random.key(0), inputs)
+
+    def run(variables, first, later):
+        store = {}
+        layer.apply(variables, first, MixerCall(kv_store=store))
+        return layer.apply(variables, later, MixerCall(kv_store=store))
+
+    with generation.assumed("sm90"), generation.chosen(attention="cudnn"):
+        with pytest.raises(KernelRefused) as refused:
+            jax.eval_shape(run, variables, inputs, inputs)
+    assert refused.value.first.code == "key_runs", refused.value
+
+
 def test_a_later_pass_under_bidirectional_blocks_reads_no_later_key_of_either_source():
     """A later pass of a layer reading bidirectional blocks (`block_groups`, a block's tokens each seeing
     the block whole): its first pass's keys are those of its causal prefix and its own pass's those of its
