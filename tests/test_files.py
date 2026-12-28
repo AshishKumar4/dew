@@ -1,6 +1,7 @@
 """A file written through dew._files is the old one or the new one, never part of one."""
 
 import concurrent.futures
+import contextlib
 import errno
 import inspect
 import os
@@ -12,12 +13,13 @@ import threading
 from pathlib import Path
 
 import pytest
+from process_support import an_interrupt_at
 
 from dew._files import (
     _lock_path,
     locked,
     published,
-    replacing,
+    replaced,
     staged,
     swapped,
     unlocked,
@@ -29,9 +31,12 @@ from dew._files import (
 def test_a_write_that_fails_leaves_the_old_file_and_no_temporary(tmp_path):
     target = tmp_path / "run.json"
     target.write_text("old")
-    with pytest.raises(RuntimeError), replacing(target) as temporary:
+    def write(temporary) -> None:
         temporary.write_text("half of the new")
         raise RuntimeError("crash")
+
+    with pytest.raises(RuntimeError):
+        replaced(target, write)
     assert target.read_text() == "old"
     assert list(tmp_path.iterdir()) == [target]
 
@@ -642,3 +647,66 @@ def test_an_interrupt_while_a_publication_waits_for_anothers_lock_ends_it_unpubl
         os.close(other)
     assert sorted(path.name for path in tmp_path.iterdir()) == [_lock_path(destination).name]
     assert set(os.listdir("/proc/self/fd")) <= opened
+
+
+def test_an_interrupt_at_each_point_of_an_atomic_write_leaves_no_descriptor_and_no_temporary(tmp_path):
+    """An atomic write (`write_atomically`, the writer a release's files take), interrupted at each point it
+    reaches of the file module's own code, ends with no descriptor of its own left open and no temporary
+    beside its target, which holds its old contents or the new whole (row 20986: the temporary's
+    descriptor was opened and closed before its removal was armed, and an interrupt between them leaked
+    both)."""
+    from dew import _files
+
+    target = tmp_path / "release.json"
+    functions = [inspect.unwrap(each) for each in vars(_files).values()
+                 if inspect.isfunction(each) and each.__module__ == _files.__name__]
+    landing = 0
+    while True:
+        target.write_text("old")
+        opened = set(os.listdir("/proc/self/fd"))
+        with an_interrupt_at(landing, *functions) as calls, contextlib.suppress(KeyboardInterrupt):
+            _files.write_atomically(target, "new")
+        assert set(os.listdir("/proc/self/fd")) <= opened, landing
+        assert [path.name for path in tmp_path.iterdir()] == [target.name], landing
+        assert target.read_text() in ("old", "new"), landing
+        if calls[0] <= landing:
+            break
+        landing += 1
+
+
+@pytest.mark.parametrize("publication", ["swapped", "staged"])
+def test_an_interrupt_pending_as_a_publications_write_begins_is_heard_in_its_round(tmp_path, publication):
+    """A publication (`swapped`, or a staging `staged`) whose rounds a pool agrees, interrupted as its setup's
+    round runs with interrupts held, hears the interrupt inside its write's round, where a pool's processes
+    agree it, and leaves its destination as it was with no staging beside it (row 20985: the write let
+    interrupts in before its round, so a pending one was raised on one process alone while the others
+    entered the write's agreement)."""
+    destination = tmp_path / "release"
+    destination.mkdir()
+    (destination / "weights").write_text("old")
+    rounds: list[str] = []
+
+    def agreeing(operation):
+        if not rounds:
+            # Arrives as the setup runs, held until something lets it in.
+            signal.raise_signal(signal.SIGINT)
+        rounds.append("taken")
+        try:
+            return operation()
+        except KeyboardInterrupt:
+            rounds[-1] = "heard"
+            raise
+
+    def write(folder):
+        (folder / "weights").write_text("new")
+
+    with pytest.raises(KeyboardInterrupt):
+        if publication == "swapped":
+            swapped(destination, _nothing_foreign, write, rounds=agreeing)
+        else:
+            staged(destination, write, rounds=agreeing)
+    assert rounds == ["taken", "heard"]
+    assert (destination / "weights").read_text() == "old"
+    # A swap's lock file stays beside its destination, its stable lock; a staging takes none.
+    left = {"release", _lock_path(destination).name} if publication == "swapped" else {"release"}
+    assert {path.name for path in tmp_path.iterdir()} == left

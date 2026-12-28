@@ -1305,10 +1305,14 @@ class Trainer(Generic[Loss, Effects]):
             # A display of this fit's own: one before it may have run other steps.
             self._display = TrainingDisplay()
             profile, profiler = self.profile, owned_capture(self.profile)
+            def best() -> None:
+                nonlocal trained
+                trained = self._best_model(trained, run)
+
             # The run's own failure, handed to its close (`_closed`), never one an enclosing handler holds
             # (`dew._cleanup.exited`).
             def closing(primary: BaseException | None) -> None:
-                error = self._closed(run, primary, profiler)
+                error = self._closed(run, primary, profiler, best if plan.restore_best else None)
                 # After the run's log, tracker and outcome closed: a plan still running off the loop is
                 # waited for, which a run that failed or stopped need not wait on to close.
                 if self._later is not None:
@@ -1326,11 +1330,8 @@ class Trainer(Generic[Loss, Effects]):
             with self._taking():
                 # Its plans' work drained as its loop ends, its own (`kept_after`), before it closes.
                 with exited(closing), streaming.noting(self):
-                    trained = self._compiler.kept_after(
-                        lambda: self._training_loop(plan, run, profiler, profile, scope, state))
-                    trained = dataclasses.replace(trained, compute=None)
-                    if plan.restore_best and run.preempted is None:
-                        trained = self._best_model(trained, run)
+                    trained = dataclasses.replace(self._compiler.kept_after(lambda: self._training_loop(
+                        plan, run, profiler, profile, scope, state)), compute=None)
                 if run.preempted is not None:
                     raise Preempted(run.preempted)
                 returned = (trained if self._staging.stages > 1 else
@@ -1579,9 +1580,9 @@ class Trainer(Generic[Loss, Effects]):
         live.watching = functools.partial(run.writer.watch, noted=live.noted)  # `LogWriter.watch`
         return live
 
-    def _closed(self, run: FitRun, primary: BaseException | None,
-                profiler: Profiler | None) -> BaseException | None:
-        """Drain outstanding work and close all resources, preserving the first failure."""
+    def _closed(self, run: FitRun, primary: BaseException | None, profiler: Profiler | None,
+                best: Callable[[], None] | None) -> BaseException | None:
+        """Drain outstanding work, close all resources, preserving the first failure, and report the run."""
         paused = time.perf_counter()
         profile, checkpoints = self.profile, self.checkpoints
         if run.notice is not None:
@@ -1615,7 +1616,7 @@ class Trainer(Generic[Loss, Effects]):
         run.source, run.train, run.taken, run.start_compiling = None, None, None, None
         close = stop_trace = cleanups = unread = None
         run.other += time.perf_counter() - paused
-        return reported_outcome(self, error, run)
+        return reported_outcome(self, error, run, best)
 
     def _starting(self, run: FitRun, dataset: Loader, initial: TrainState | None,
                   scope: contextlib.ExitStack
@@ -2120,12 +2121,11 @@ class Trainer(Generic[Loss, Effects]):
 
     def _best_model(self, final: TrainState, run: FitRun) -> TrainState:
         """`final` with the model state of the step the run ranked best (`MODEL_STATE`): read from
-        its best checkpoint, a weights-only one included, or without `Checkpoints` from the copy the
-        run held (`HeldBest`)."""
+        its best checkpoint, a weights-only one included, its save landed as the run closed (`_closed`), or
+        without `Checkpoints` from the copy the run held (`HeldBest`)."""
         checkpoints = self.checkpoints
         if checkpoints is None:
             return run.best.state(final)
-        checkpoints.wait()  # the best may be the last step's save, still in flight
         template = {name: jax.tree.map(
             lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), value)
             for name in MODEL_STATE if (value := getattr(final, name)) is not None}
