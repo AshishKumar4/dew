@@ -1225,10 +1225,12 @@ def test_a_greedy_openai_request_takes_the_truncations_its_argmax_never_runs():
     with OpenAI(api_key="test") as client:
         completion = OpenAICompletion("a-model", client=client, provider="openai")
         # A plain draw's strategy, named as the client passes it to the policy's active controls.
-        greedy = Sampling(strategy=Sample(), temperature=0.0, top_k=5, min_p=0.1)
+        greedy = Sampling(strategy=Sample(), temperature=0.0, top_k=5, min_p=0.1, typical_p=0.5)
         fields = completion._parameters({"sampling": greedy})
-        assert fields["temperature"] == 0.0 and not {"top_k", "min_p", "extra_body"} & fields.keys()
-        for refused in (Sampling(temperature=1.0, top_k=5),
+        sent = {"top_k", "min_p", "typical_p", "extra_body"} & fields.keys()
+        assert fields["temperature"] == 0.0 and not sent, fields
+        # A sampled request a truncation would move, typical sampling's among them, is refused.
+        for refused in (Sampling(temperature=1.0, top_k=5), Sampling(temperature=0.7, typical_p=0.5),
                         Sampling(temperature=0.0, repetition_penalty=1.2), headed):
             with pytest.raises(ValueError):
                 completion._parameters({"sampling": refused})
