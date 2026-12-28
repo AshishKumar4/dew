@@ -58,7 +58,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding
 
 from dew._coordination import agreed
 from dew._keys import parameter_key, parameters_key
-from dew.batch import FROZEN, Variables, everything, select
+from dew.batch import FROZEN, Variables, at_path, everything, select
 from dew.distributed.held_rows import NO_TABLES, HeldRows
 from dew.mesh import STAGE_AXIS, LayoutRefused, kept_axes
 from dew.nn import programs
@@ -108,16 +108,6 @@ def _walked(tree, sites: Sequence[DecoderBank], convert: Callable[[DecoderBank, 
         return tree
     return definition.unflatten([_walked(child, sites, convert, (*path, _key(where)))
                                  for where, child in children])
-
-
-def _at(tree: Mapping, keys: tuple[str, ...]) -> Mapping | None:
-    """The mapping `tree` holds at `keys`, each a mapping's key, or None where it holds none."""
-    for key in keys:
-        child = tree.get(key)
-        if not isinstance(child, Mapping):
-            return None
-        tree = child
-    return tree
 
 
 def _key(where: jax.tree_util.KeyPath) -> str:
@@ -225,9 +215,9 @@ class HeldForm:
         (at its site's namespace, in a collection or at the root), holding its stages. Read by the keys on
         the way to each site alone: a 40-layer run's variables walked whole and rebuilt took its cold start
         4 s."""
-        roots = (variables, *(each for each in variables.values() if isinstance(each, Mapping)))
+        roots = (variables, *variables.values())
         return any('stages' in node for root in roots for site in self.sites
-                   if (node := _at(root, site.namespace)) is not None and site.view.holds(node))
+                   if isinstance(node := at_path(root, site.namespace), Mapping) and site.view.holds(node))
 
     @overload
     @staticmethod
