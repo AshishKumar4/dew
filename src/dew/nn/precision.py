@@ -31,6 +31,7 @@ import contextlib
 import contextvars
 import functools
 import math
+import sys
 import dataclasses
 from collections.abc import Callable, Hashable, Sequence
 from typing import Protocol, Self, overload
@@ -1126,11 +1127,6 @@ CONTRACTIONS = (jnp.einsum, jnp.matmul, jnp.dot, jnp.tensordot, jnp.vdot, jnp.in
 """The contractions `accumulated` traces once a call (`_contraction`): JAX's own, whose trace states no
 derivative of its own (`_own_backward`) and depends on its operands' types and its arguments alone."""
 
-_JAX_CODE = (jax.lax.dot_general.__code__, jnp.einsum.__code__)
-"""The code of the contractions every other one calls through, as JAX defines it: a library that
-intercepts JAX's products in place (Qwix's `quantize_model` replaces `jax.lax.dot_general`'s and
-`jax.numpy.einsum`'s) changes it (`_quantized`)."""
-
 _REACHED = {jnp.einsum: ("einsum", "dot_general"), jnp.dot: ("dot", "dot_general")}
 """The ops of JAX's a contraction reaches, as Qwix names the ops it intercepts, where more than
 `dot_general` (which every other contraction calls through)."""
@@ -1142,13 +1138,10 @@ _RULED = ("dot_general", "einsum", "dot")
 
 def interception_token():
     """The providers of Qwix's whose interception this thread is within (`qwix.active_interception_token`:
-    one per provider entered, whatever rules they answer), None where none is; without asking Qwix where
-    JAX's products are JAX's own (`_JAX_CODE`)."""
-    if (jax.lax.dot_general.__code__, jnp.einsum.__code__) == _JAX_CODE:
-        return None
-    import qwix
-
-    return qwix.active_interception_token()
+    one per provider entered, whatever rules they answer, a provider intercepting Qwix's rule queries alone
+    among them), None where none is; none where no code imported Qwix, which no provider enters unimported."""
+    qwix = sys.modules.get("qwix")
+    return None if qwix is None else qwix.active_interception_token()
 
 
 @dataclasses.dataclass(frozen=True)
