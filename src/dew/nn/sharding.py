@@ -2344,12 +2344,13 @@ def scanned_run(path: Suffix, first: int) -> Iterator[None]:
     decoder_stack`) whose iterations each run the layers of one repeat of its period, its first repeat
     the stored layers from `first`: a parameter read under it is stored at that layer
     (`stored_path`). Bound by the decoder where it creates the run's scope, so no other module's name is
-    read as one. Its own answers of the run's facts (`within_scanned_run`, `stored_names`) are kept from the
-    recordings around it (`_facts.answering`): a trace held around the run (a server's step) reads the run
-    the block sets itself, never its caller's, so it is taken again under its caller's own, where recorded it
-    was traced again at every call."""
+    read as one. Its own answers of the run's facts (`within_scanned_run`, `stored_names`, `run_layers_at`)
+    are kept from the recordings around it (`_facts.answering`): a trace held around the run (a server's
+    step) reads the run the block sets itself, never its caller's, so it is taken again under its caller's
+    own, where recorded it was traced again at every call."""
     runs = (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first))
-    with _facts.answering(within_scanned_run, stored_names), _records.scoped(_SCANNED_RUNS, runs):
+    facts = (within_scanned_run, stored_names, run_layers_at)
+    with _facts.answering(*facts), _records.scoped(_SCANNED_RUNS, runs):
         yield
 
 
@@ -2376,26 +2377,50 @@ def stored_path(path) -> tuple:
 
 @_facts.traced_fact
 def stored_names(names: Suffix, at: Suffix) -> Suffix:
-    """`stored_path` by names: the stored path of the parameter at `names` (`parameter_path`'s, its
-    collection first) of a module applied apart at `at` (`stored_at`, which a trace may set itself: the
-    question's own, so a trace held around it holds where its caller takes it), read as a fact of the scanned
-    runs in context, its question and answer names alone, which a held program's record states for a restart
-    to ask again (`dew.nn.kernels.restarts.facts_told`)."""
-    from dew.nn.backbones.layer_names import LAYERS, group_layers
-
+    """`stored_path` by names: where the parameter at `names` (`parameter_path`'s, collection first) of a
+    module applied apart at `at` (`stored_at`, the question's own, so a trace held around it holds where its
+    caller takes it) is stored, a fact of the scanned runs in context (a run within another's layer first,
+    `_on_layers`) whose names a held program's record states for a restart to ask again."""
     tail = (*at, *names[1:])
-    for run, first in _SCANNED_RUNS.get():
+    for run, first in reversed(_SCANNED_RUNS.get()):
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
             # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
             continue
-        rest = tail[len(run):]
-        # A periodic body's scope includes its position even when it repeats a single layer. A flat
-        # scan has the same stride but its projections live directly under the run.
-        if (position := group_layers(rest[0])) is not None:
-            first, rest = first + position.start, rest[1:]
-        tail = (*run[:-1], f"{LAYERS}{first}", *rest)
-        break
+        tail = next(_on_layers(run, first, tail[len(run):]))
     return (names[0], *tail)
+
+
+def _on_layers(run: Suffix, first: int, rest: Suffix) -> Iterator[Suffix]:
+    """The scope `rest` below a scanned run at `run` (first stored layer `first`) at each stored layer it
+    runs as, lazily: a periodic body's position (`layers_1`) at its first repeat's, a flat scan's at each."""
+    from dew.nn.backbones.layer_names import LAYERS, group_layers
+
+    if rest and (position := group_layers(rest[0])) is not None:
+        first, rest, count = first + position.start, rest[1:], 1
+    else:
+        count = len(group_layers(run[-1]) or range(1))
+    return ((*run[:-1], f"{LAYERS}{layer}", *rest) for layer in range(first, first + count))
+
+
+def scanned_layers(path: Suffix) -> tuple[Suffix, ...] | None:
+    """The stored paths of the layers a module at scope `path` runs as within the scanned runs in context
+    (`_on_layers`), None outside one, relative to where it is stored apart, as an adapter keys them."""
+    return run_layers_at(tuple(path), _STORED_AT.get())
+
+
+@_facts.traced_fact
+def run_layers_at(path: Suffix, at: Suffix) -> tuple[Suffix, ...] | None:
+    """`scanned_layers` of the module at `path` applied apart at `at`, a fact of the scanned runs in context
+    as `stored_names` is: each run holding it read onto its layers from the innermost out, a run within a
+    layer of another's (a decoder a mixer runs) onto each layer of both."""
+    tails, start = [(*at, *path)], None
+    for run, first in reversed(_SCANNED_RUNS.get()):
+        if len(run) >= len(at) and any(tail[:len(run)] == run for tail in tails):
+            # A run at the root of where the module is stored names its layer as the path's first.
+            start = min(len(at) if start is None else start, len(run) - 1)
+            tails = [held for tail in tails for held in (
+                _on_layers(run, first, tail[len(run):]) if tail[:len(run)] == run else (tail,))]
+    return None if start is None else tuple(tail[start:] for tail in tails)
 
 
 def with_stacked_axes(tree, count: int):
