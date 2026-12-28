@@ -21,6 +21,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from dew._rime import composites, rows_dispatch
+from dew._rime.composites.common import _take_optional
 from dew.mesh import logical_spec
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.attention_masks import spans as key_spans
@@ -127,12 +128,11 @@ class _Form(NamedTuple):
 
 def _parts(form: _Form, held: tuple | list) -> tuple:
     """`_lanes`' operands, or each one's flag, by role: the queries, the shared keys or a cache's pool, its
-    tables, the rows' live counts and the slice's offset (each None where `form` gives none)."""
-    rest = list(held[1:])
-    keys = rest.pop(0)
-    table = None if form.pages is None else rest.pop(0)
-    live = rest.pop(0) if form.live else None
-    return held[0], keys, table, live, rest.pop(0) if form.offset else None
+    tables, the rows' live counts and the slice's offset (each None where `form` gives none,
+    `common._take_optional`)."""
+    (keys, table, live, offset), _ = _take_optional(held, 1, True, form.pages is not None, form.live,
+                                                    form.offset)
+    return held[0], keys, table, live, offset
 
 
 def _unpacked(form: _Form, arrays: tuple) -> tuple:

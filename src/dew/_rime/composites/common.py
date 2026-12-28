@@ -11,7 +11,7 @@ import json
 import logging
 import math
 import types
-from collections.abc import Callable, Hashable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
@@ -565,12 +565,11 @@ def _makes_nothing(decomposition: Callable, args: tuple, attrs: dict) -> bool:
     return not any(math.prod(leaf.shape) for leaf in jax.tree.leaves(made))
 
 
-def _take_optional(
-    operands: tuple[jax.Array, ...], start: int, *present: bool,
-) -> tuple[tuple[jax.Array | None, ...], int]:
-    """Pull optional positional operands in order starting at `start`."""
+def _take_optional[T](operands: Sequence[T], start: int, *present: bool) -> tuple[tuple[T | None, ...], int]:
+    """Pull optional positional operands (or anything laid as they are: their flags) in order starting at
+    `start`."""
     cursor = start
-    taken: list[jax.Array | None] = []
+    taken: list[T | None] = []
     for is_present in present:
         if is_present:
             taken.append(operands[cursor])
