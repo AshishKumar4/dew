@@ -702,15 +702,23 @@ def _dtype_tag(dtype: jnp.dtype) -> str:
     return tag
 
 
-def _formed(name: str, attrs: Mapping[str, AttrInput]) -> Mapping[str, AttrInput]:
-    """`attrs` with composite `name`'s forms stated where it takes them (`FORMED`): its emitter's `accurate`
-    where it states one, else the run's (`generation.numerics`), the one statement its launch, its plan and
-    its meaning read, so no emitter or caller states the run's forms of its own."""
-    if name not in FORMED or attrs.get("accurate") is not None:
-        return attrs
+def formed_accurate(accurate: bool | None) -> bool:
+    """The forms a launch takes: its emitter's `accurate` where it states one, else the run's
+    (`generation.numerics`)."""
+    if accurate is not None:
+        return accurate
     from dew.nn.kernels import generation
 
-    return {**attrs, "accurate": generation.numerics().accurate}
+    return generation.numerics().accurate
+
+
+def _formed(name: str, attrs: Mapping[str, AttrInput]) -> Mapping[str, AttrInput]:
+    """`attrs` with composite `name`'s forms stated where it takes them (`FORMED`, `formed_accurate`), the one
+    statement its launch, its plan and its meaning read, so no emitter or caller states the run's forms of its
+    own."""
+    if name not in FORMED or attrs.get("accurate") is not None:
+        return attrs
+    return {**attrs, "accurate": formed_accurate(None)}
 
 
 def _dtype_from_tag(tag: str) -> jnp.dtype:
