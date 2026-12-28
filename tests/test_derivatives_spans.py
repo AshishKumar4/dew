@@ -499,6 +499,42 @@ def test_a_linear_maps_rules_read_the_facts_its_call_stood_in(traces):
         assert traces() == traced, role
 
 
+def test_a_linear_maps_carried_tables_restore_where_it_runs_and_key_by_their_digests():
+    """A linear map whose functions read a bound table, called within a checkpointed body binding its own,
+    expands and transposes under the body's table, though JAX traces both past the body; and the context
+    its call carries (`_cache.captured`) keys each table by its digest alone (`sharding.Bound`), its key the
+    same size under a table of four thousand entries as under one of none, and apart from it."""
+    from dew import _cache, _keys
+    from dew.nn import sharding
+    from dew.nn.kernels import generation
+
+    bank = ("params", "layers_0", "moe", "wi")
+
+    def scaled(residuals, x):
+        del residuals
+        keys = tuple(jax.tree_util.DictKey(name) for name in bank)
+        return x * (2.0 if sharding.declared_dispatch(keys) == "exchange" else 3.0)
+
+    def body(x):
+        with sharding.boxed({}, {bank: "global"}):
+            return generation.linear_map(scaled, scaled, (), x, out_aval=jax.typeof(x))
+
+    x = jnp.ones((4,), jnp.float32)
+    with sharding.boxed({}, {bank: "exchange"}):
+        value, pulled = jax.vjp(jax.checkpoint(body), x)
+        (cotangent,) = pulled(jnp.ones_like(x))
+    np.testing.assert_array_equal(np.asarray(value), np.full((4,), 3.0, np.float32))
+    np.testing.assert_array_equal(np.asarray(cotangent), np.full((4,), 3.0, np.float32))
+
+    large = {("params", f"layers_{layer}", "mlp", "kernel"): ("embed", "mlp") for layer in range(4096)}
+    keyed = []
+    for table in ({}, large):
+        with sharding.boxed(table):
+            keyed.append(repr(_keys.parameter_key(_cache.captured().traced())))
+    assert keyed[0] != keyed[1]
+    assert len(keyed[0]) == len(keyed[1])
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(traces):
     """A marked span traced inside a decoder's scanned run (`sharding._SCANNED_RUNS`, read only as facts) keys

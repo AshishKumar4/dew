@@ -912,19 +912,17 @@ def read_as_fact[Variable: contextvars.ContextVar](variable: Variable) -> Variab
     return variable
 
 
-CAPTURED: dict[str, tuple[contextvars.ContextVar, bool]] = {}
+CAPTURED: dict[str, contextvars.ContextVar] = {}
 """The context variables a rule's call carries to its later trace (`captured`, `Carried.restored`) by name,
-each beside whether a trace keys on its value (`captured_value`): the tables a run's entry binds
-(`dew.nn.sharding.boxed`), which a rule's reads of them would otherwise take as they stand where JAX traces
-it, past the block its call stood in, and the digest of both, the one a trace keys on."""
+each holding a value a trace keys on (`captured_value`): the tables a run's entry binds
+(`dew.nn.sharding.boxed`, each a `dew.nn.sharding.Bound` keyed by its digest), which a rule's reads of them
+would otherwise take as they stand where JAX traces it, past the block its call stood in."""
 
 
-def captured_variable[Variable: contextvars.ContextVar](variable: Variable, *,
-                                                        keyed: bool = False) -> Variable:
+def captured_variable[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
     """`variable`, a context variable a trace reads only through facts (`read_as_fact`) and a rule's call
-    carries to its later trace (`CAPTURED`), registered; `keyed`, a plain value a trace around the call keys
-    on (`captured_value`), else one a keyed sibling's value states (a table its digest does)."""
-    CAPTURED[variable.name] = variable, keyed
+    carries to its later trace (`CAPTURED`), registered."""
+    CAPTURED[variable.name] = variable
     return read_as_fact(variable)
 
 
@@ -1116,7 +1114,7 @@ class Carried:
                 if (held := (state := _named_state(name)).value) is not value and held != value:
                     stack.enter_context(state(value))
             for name, value in self.variables:
-                if (variable := CAPTURED[name][0]).get() is not value:
+                if (variable := CAPTURED[name]).get() is not value:
                     stack.enter_context(scoped(variable, value))
             yield
 
@@ -1153,26 +1151,22 @@ def carried() -> Carried:
 
 @traced_fact
 def captured_value(name: str) -> Hashable:
-    """The value of the keyed captured variable `name` (`CAPTURED`): a fact a rule's call reads as it
-    captures it (`captured`)."""
-    return CAPTURED[name][0].get()
+    """The value of the captured variable `name` (`CAPTURED`): a fact a rule's call reads as it captures it
+    (`captured`)."""
+    return CAPTURED[name].get()
 
 
 def captured() -> Carried:
     """This thread's trace-affecting states (`carried`) and the context variables a rule's call carries
     (`CAPTURED`) as a rule traced later restores them (a declared derivative's, `dew.nn.derivatives._Calling`;
     a linear map's expansion and transposition, `dew.nn.kernels.generation.linear_map`), Dew's contexts read
-    only as facts among them and the keyed variables read through their facts (`context_value`,
-    `FACT_STATES`: a projection's role, a remat rung's residuals; `captured_value`: the bound tables'
+    only as facts among them and the carried variables read through their facts (`context_value`,
+    `FACT_STATES`: a projection's role, a remat rung's residuals; `captured_value`: a bound table, by its
     digest): a trace held around the capture holds where each answers as it did, and is traced again,
     capturing its own, where one answers otherwise."""
     for at in FACT_STATES:
         context_value(STATE_LABELS[at])
-    for name, (_, keyed) in CAPTURED.items():
-        if keyed:
-            captured_value(name)
-    return dataclasses.replace(carried(), variables=tuple(
-        (name, variable.get()) for name, (variable, _) in CAPTURED.items()))
+    return dataclasses.replace(carried(), variables=tuple((name, captured_value(name)) for name in CAPTURED))
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
