@@ -117,6 +117,7 @@ class AttentionCase:
     value_dim: int
     dtype: np.dtype
     key_dtype: np.dtype
+    value_dtype: np.dtype
     causal: bool
     window: int | None
     documents: str | None
@@ -279,7 +280,9 @@ CUDNN_SUPPORTS = (
     _ON_GPU,
     _Need('capability', lambda case: generation.cuda_at_least(*CUDNN_ATTENTION_LEAST),
                 "cuDNN takes bf16 and fp16 from sm80", row=INHERENT),
-    _Need('dtype', lambda case: cudnn_takes(case.dtype), lambda case: f"the query is {case.dtype}",
+    _Need('dtype', lambda case: cudnn_takes(case.dtype) and case.key_dtype == case.dtype == case.value_dtype,
+                lambda case: f"the query is {case.dtype}, the keys {case.key_dtype} and the values "
+                             f"{case.value_dtype}, where jax.nn's cuDNN attention takes one dtype",
                 row=INHERENT),
     _Need('head_dim', lambda case: case.head_dim % 8 == 0 and case.head_dim <= cudnn_max_head_dim(),
                 lambda case: f"the heads are {case.head_dim} wide, past the {cudnn_max_head_dim()} it "
@@ -413,9 +416,10 @@ XLA_SUPPORTS = (
                 row=INHERENT, kind='handoff'),
     _Need('dropout', lambda case: not case.dropout, "jax.nn's attention takes no probability dropout",
           row=INHERENT, kind='handoff'),
-    _Need('dtypes', lambda case: case.key_dtype == case.dtype,
-          lambda case: f"jax.nn's attention takes a query of its keys' dtype, not {case.dtype} over "
-                       f"{case.key_dtype} (`dot_product_attention`'s `_check_shape_and_dtype`)",
+    _Need('dtypes', lambda case: case.key_dtype == case.dtype == case.value_dtype,
+          lambda case: f"jax.nn's attention takes a query and values of its keys' dtype, not {case.dtype} "
+                       f"and {case.value_dtype} over {case.key_dtype} (`dot_product_attention`'s "
+                       "`_check_shape_and_dtype`)",
           row=INHERENT, kind='handoff'),
     _Need('wide_cpu', lambda case: not (wide_cpu_arithmetic() and generation.backend() == 'cpu'),
           "a CPU under Dew's wide arithmetic (`WIDE_CPU_ARITHMETIC`) sums fp32 products in float64 "
@@ -534,9 +538,11 @@ _RIME_OPERANDS = (
     _Need('quantized', lambda case: case.quantized in (None, 'rime'),
           "a quantized model's rule owns the call's products in a form Rime's quantized attention does not "
           "compute (`AttentionCase.quantized`)", row=INHERENT),
-    _Need('dtype', lambda case: case.dtype in RIME_DTYPES and case.key_dtype == case.dtype,
-          lambda case: f"the query is {case.dtype} and the keys are {case.key_dtype}, where Rime's attention "
-                       "takes one dtype of fp32, bf16 and fp16 on its operands", row=INHERENT),
+    _Need('dtype', lambda case: (case.dtype in RIME_DTYPES and case.key_dtype == case.dtype
+                                 and (case.quantized is not None or case.value_dtype == case.dtype)),
+          lambda case: f"the query is {case.dtype}, the keys {case.key_dtype} and the values "
+                       f"{case.value_dtype}, where Rime's attention takes one dtype of fp32, bf16 and fp16 "
+                       "on its operands (a quantized model's values its codes)", row=INHERENT),
     NATIVE_FLOAT16,
     _Need('mask', lambda case: not case.mask,
           "the call has an arbitrary mask, which Rime's attention reads as spans and never as a mask",

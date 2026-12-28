@@ -19,7 +19,7 @@ from .attention_masks import (
     visibility_mask,
     visibility_rows,
 )
-from .attention_parallel import four_dimensional, key_axes, on_attention_shards
+from .attention_parallel import four_dimensional, on_attention_shards, visibility_axes
 from .documents import CrossDocuments, document_ids
 from .precision import at_precision
 from .precision_values import asks_default_precision
@@ -67,7 +67,8 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
                           sinks=(sinks, ("activation_heads",) if sinks is None or sinks.ndim == 1
                                  else ("activation_batch", "activation_length", "activation_heads")),
                           segment_ids=(segment_ids.query if separate else segment_ids,
-                                       ("activation_batch", None)), key_ids=(ids, key_axes(ids)))
+                                       ("activation_batch", None)),
+                          key_ids=(ids, None if ids is None else visibility_axes("key_ids", ids)))
 
     if descriptor is None:
         # Mosaic multiplies 16-bit operands at the default precision only; Splash holds its precision inside
@@ -190,10 +191,12 @@ def splash_grid(heads: int, causal: bool, sliding_window: int | None, mask, segm
     rows = visibility_rows(segment_ids=segment_ids, key_valid=key_valid,
                            key_value_seq_lengths=key_value_seq_lengths,
                            key_value_seq_starts=key_value_seq_starts, **visibility)
-    # A dynamic row predicate combined with per-head key columns needs a mask per head.
-    if key_valid is not None and jnp.ndim(key_valid) == 3:
-        count = key_valid.shape[1]
-    return max(rows, math.prod(batch)), count
+    # The mask's rows and heads broadcast against the visibility's as the mask the call runs is
+    # (`visibility_mask`, `[B or 1, H or 1, Q, K]`): a per-head key validity's heads among them.
+    heads_of = (jnp.shape(key_valid)[1],) if key_valid is not None and jnp.ndim(key_valid) == 3 else ()
+    (count,) = np.broadcast_shapes((count,), heads_of)
+    (rows,) = np.broadcast_shapes((rows,), (math.prod(batch),))
+    return rows, count
 
 
 def splash_inputs(batch, q_len, kv_len, heads, causal, sliding_window, mask, segment_ids, *,
