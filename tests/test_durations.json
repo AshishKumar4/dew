@@ -16383,147 +16383,151 @@ null,
 "tests/test_distillation.py::test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_whatever_head_it_chooses": [
 1.154,
 1.939,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas[a NaN teacher row, gated]": [
 1.789,
 3.56,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas[an inf teacher row, tempered]": [
 0.842,
 2.181,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas[tempered, its full entropy]": [
 0.807,
 1.379,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_distillation_drawn_from_explicitly_empty_trees_draws_both_models_afresh": [
 4.198,
-4.198
+4.198,
+1622433792,
+"task"
 ],
 "tests/test_distillation.py::test_a_distillation_of_held_moe_trees_names_every_matrixs_axes_and_trains_under_muon": [
 12.35,
 24.945,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_trains_alike": [
 12.682,
 16.028,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_distillation_sharing_what_a_scanned_staged_store_holds_frozen_alike_shares_it_on_its_layers": [
 1.969,
-1.969
+1.969,
+1622433792,
+"task"
 ],
 "tests/test_distillation.py::test_a_distillation_sharing_what_its_student_holds_frozen_alike_shares_each_such_leaf_and_trains_alike": [
 7.487,
 7.989,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_distillation_trains_for_a_count_of_its_students_tokens": [
 6.576,
 19.088,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_distillations_record_tells_the_computation_it_trained": [
 0.016,
 null,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_distilling_head_split_over_two_devices_reads_as_one[its tables gathered a tile at a time]": [
 3.523,
 15.502,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_distilling_head_split_over_two_devices_reads_as_one[its vocabulary split]": [
 2.831,
 12.811,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_distilling_heads_cross_entropy_pulls_no_teacher_product_back": [
 0.756,
 0.956,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_gate_leaves_the_students_other_terms_whole": [
 4.879,
 6.961,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_gate_weighs_a_looped_students_combined_loss[expected over its exits]": [
 4.856,
 14.079,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_gate_weighs_a_looped_students_combined_loss[last pass]": [
 6.835,
 22.288,
-2591399936,
+1622433792,
 "task"
 ],
 "tests/test_distillation.py::test_a_gate_weighs_a_looped_students_combined_loss[mean of the passes]": [
 6.544,
 6.784,
-2591399936,
+1391046656,
 "task"
 ],
 "tests/test_distillation.py::test_a_head_tiled_by_columns_distills_as_its_whole_logits_do[entropy_full-tile3]": [
 2.936,
 5.387,
-2591399936,
+1391046656,
 "task"
 ],
 "tests/test_distillation.py::test_a_head_tiled_by_columns_distills_as_its_whole_logits_do[entropy_top20-tile2]": [
 3.135,
 4.907,
-2591399936,
+1391046656,
 "task"
 ],
 "tests/test_distillation.py::test_a_head_tiled_by_columns_distills_as_its_whole_logits_do[none-tile0]": [
 4.068,
 8.215,
-2591399936,
+1391046656,
 "task"
 ],
 "tests/test_distillation.py::test_a_head_tiled_by_columns_distills_as_its_whole_logits_do[probability-tile1]": [
 3.491,
 6.195,
-2591399936,
+1391046656,
 "task"
 ],
 "tests/test_distillation.py::test_a_model_whose_depth_is_not_its_pass_count_validates_at_none[a coda sharing the loop's keys]": [
 0.007,
 null,
-2591399936,
+1391046656,
 "task"
 ],
 "tests/test_distillation.py::test_a_model_whose_depth_is_not_its_pass_count_validates_at_none[a loop that exits by its gate]": [
 0.006,
 null,
-2591399936,
+1391046656,
 "task"
 ],
 "tests/test_distillation.py::test_a_model_whose_depth_is_not_its_pass_count_validates_at_none[adapted layers]": [
 0.007,
 null,
-2591399936,
+1391046656,
 "task"
 ],
 "tests/test_distillation.py::test_a_resume_hook_binds_each_state_to_its_own_record[its own]": [
@@ -16559,19 +16563,19 @@ null,
 "tests/test_distillation.py::test_a_resumed_loops_step_compiled_ahead_is_its_runs_at_each_phases_passes": [
 26.989,
 56.406,
-1745383424,
+2240204800,
 "task"
 ],
 "tests/test_distillation.py::test_a_step_recorded_before_a_setting_was_resumes_only_at_what_it_then_ran[a distillation's student's]": [
 15.482,
 22.228,
-1745383424,
+2240204800,
 "task"
 ],
 "tests/test_distillation.py::test_a_step_recorded_before_a_setting_was_resumes_only_at_what_it_then_ran[its own]": [
 7.88,
 13.406,
-1745383424,
+2240204800,
 "task"
 ],
 "tests/test_distillation.py::test_a_students_own_evaluate_keeps_its_scores_where_a_mixed_validation_asks_its_loss_beside_them[a depth more-a metric]": [
@@ -16583,7 +16587,7 @@ null,
 "tests/test_distillation.py::test_a_students_own_evaluate_keeps_its_scores_where_a_mixed_validation_asks_its_loss_beside_them[a depth more-no metric]": [
 5.902,
 null,
-1608601600,
+2240204800,
 "task"
 ],
 "tests/test_distillation.py::test_a_students_own_evaluate_keeps_its_scores_where_a_mixed_validation_asks_its_loss_beside_them[a depth one batch adds-a metric]": [
@@ -17643,26 +17647,26 @@ null,
 ],
 "tests/test_env_runs.py::test_a_pretraining_stage_from_its_record_learns_from_its_saved_teacher_as_composed_in_python": [
 35.701,
-53.16,
+36.798,
 2930278400,
 "task"
 ],
 "tests/test_env_runs.py::test_a_run_from_its_record_trains_as_the_run_composed_in_python[dreamer]": [
 65.831,
-117.458,
+94.217,
 2930278400,
 "task"
 ],
 "tests/test_env_runs.py::test_a_run_from_its_record_trains_as_the_run_composed_in_python[ppo]": [
 16.985,
-54.045,
-2930278400,
+28.913,
+2172334080,
 "task"
 ],
 "tests/test_env_runs.py::test_a_run_from_its_record_trains_as_the_run_composed_in_python[transdreamer_race]": [
 28.912,
-67.096,
-2930278400,
+52.196,
+2172334080,
 "task"
 ],
 "tests/test_episode_pool.py::test_inconsistent_cohort_settings_fail_before_creating_environments": [
@@ -26628,37 +26632,37 @@ null,
 "tests/test_inkling2_draft.py::test_a_block_drafter_of_no_loop_drafts_its_blocks_and_records_no_visits": [
 1.199,
 null,
-3713433600,
+1824083968,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_head_that_rounds_its_input_scores_each_correction_alone": [
 10.512,
 16.301,
-3713433600,
+1824083968,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_local_draft_layer_caches_its_window_alone[dense]": [
 0.079,
 0.072,
-3713433600,
+1824083968,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_local_draft_layer_caches_its_window_alone[paged]": [
 16.414,
 25.43,
-3713433600,
+1824083968,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_release_is_one_generation_whatever_file_its_save_fails_at": [
 0.075,
 null,
-3713433600,
+1824083968,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_release_writes_each_sidecars_tensors_to_its_own_file": [
 0.012,
 null,
-3713433600,
+1824083968,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_replayed_block_drafts_as_a_prefill_of_its_history": [
@@ -26669,19 +26673,19 @@ null,
 "tests/test_inkling2_draft.py::test_its_taps_and_draft_are_on_par_with_the_releases[draft-float32-context]": [
 16.603,
 26.706,
-3713433600,
+1824083968,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_its_taps_and_draft_are_on_par_with_the_releases[draft-float32-logits]": [
 13.06,
 20.828,
-3713433600,
+1824083968,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_its_taps_and_draft_are_on_par_with_the_releases[draft_bf16-bfloat16-context]": [
 18.804,
 20.208,
-3713433600,
+1824083968,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_its_taps_and_draft_are_on_par_with_the_releases[draft_bf16-bfloat16-logits]": [
@@ -30192,109 +30196,109 @@ null,
 ],
 "tests/test_linear_attention.py::test_a_bf16_layer_decodes_its_state_in_bf16_on_par_with_its_prefill": [
 19.352,
-42.292,
-1634459648,
+34.499,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_a_staged_calls_tokens_are_its_decode_steps[gated delta net-bfloat16]": [
 0.419,
-1.605,
-1634459648,
+1.035,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_a_staged_calls_tokens_are_its_decode_steps[gated delta net-float32]": [
 0.334,
-1.8,
-1634459648,
+1.286,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_a_staged_calls_tokens_are_its_decode_steps[kimi delta attention-bfloat16]": [
 0.176,
-0.948,
-1634459648,
+0.57,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_a_staged_calls_tokens_are_its_decode_steps[kimi delta attention-float32]": [
 0.265,
-1.263,
-1634459648,
+0.97,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_a_staged_calls_tokens_are_its_decode_steps[mamba2-bfloat16]": [
 0.676,
-2.148,
-1634459648,
+2.477,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_a_staged_calls_tokens_are_its_decode_steps[mamba2-float32]": [
 0.926,
-2.26,
-1634459648,
+1.196,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_chunked_rule_holds_with_aligned_keys[chunked]": [
 5.742,
-6.316,
-1634459648,
+5.727,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_chunked_rule_holds_with_aligned_keys[portable]": [
 1.118,
-1.694,
-1634459648,
+1.372,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_chunked_rule_runs_packed_documents_as_each_runs_alone[per head-drawn decay]": [
 3.798,
-10.63,
-1634459648,
+8.672,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_chunked_rule_runs_packed_documents_as_each_runs_alone[per head-strong decay]": [
 1.094,
-6.085,
-1634459648,
+3.631,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_chunked_rule_runs_packed_documents_as_each_runs_alone[per key dimension-drawn decay]": [
 4.036,
-13.022,
-1634459648,
+10.116,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_chunked_rule_runs_packed_documents_as_each_runs_alone[per key dimension-strong decay]": [
 1.301,
-8.603,
-706740224,
+4.896,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_fused_decode_step_computes_the_layers_token[bfloat16-bfloat16]": [
 2.076,
-6.021,
-706740224,
+6.007,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_fused_decode_step_computes_the_layers_token[float32-bfloat16]": [
 3.597,
-11.402,
-706740224,
+2.885,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_fused_decode_step_computes_the_layers_token[float32-float32]": [
 3.589,
-12.827,
-706740224,
+9.986,
+2685120512,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_layer_decodes_as_it_prefills[1]": [
 16.106,
-68.552,
+25.356,
 2606534656,
 "task"
 ],
 "tests/test_linear_attention.py::test_the_layer_decodes_as_it_prefills[2]": [
 6.363,
-24.802,
+17.143,
 2606534656,
 "task"
 ],
@@ -32706,11 +32710,15 @@ null,
 ],
 "tests/test_lowering.py::test_an_epilogues_intermediates_never_reach_global_memory[sm80]": [
 0.72,
-0.72
+0.72,
+1822638080,
+"task"
 ],
 "tests/test_lowering.py::test_an_epilogues_intermediates_never_reach_global_memory[sm90]": [
 0.432,
-0.432
+0.432,
+1822638080,
+"task"
 ],
 "tests/test_lowering.py::test_every_kernel_launch_takes_its_own_devices_rows_on_a_two_device_mesh[sm80-expert layer]": [
 1.162,
@@ -37464,56 +37472,56 @@ null,
 "task"
 ],
 "tests/test_native_diffusion.py::test_a_diffusion_export_shards_each_component_at_the_bound_it_is_given": [
-7.66,
+8.543,
 15.311,
 2447605760,
 "task"
 ],
 "tests/test_native_diffusion.py::test_a_saved_pipeline_walks_updates_and_round_trips_as_its_source[refiner]": [
-137.631,
+82.295,
 null,
 2447605760,
 "task"
 ],
 "tests/test_native_diffusion.py::test_a_saved_pipeline_walks_updates_and_round_trips_as_its_source[safety]": [
-134.223,
+120.668,
 null,
 2832080896,
 "task"
 ],
 "tests/test_native_diffusion.py::test_a_saved_pipeline_walks_updates_and_round_trips_as_its_source[sd-image]": [
-158.893,
+115.192,
 null,
 2310729728,
 "task"
 ],
 "tests/test_native_diffusion.py::test_a_saved_pipeline_walks_updates_and_round_trips_as_its_source[sd]": [
-194.069,
+95.572,
 null,
 3113881600,
 "task"
 ],
 "tests/test_native_diffusion.py::test_a_saved_pipeline_walks_updates_and_round_trips_as_its_source[xl-image]": [
-183.694,
+72.246,
 null,
-3171737600,
+2327973888,
 "task"
 ],
 "tests/test_native_diffusion.py::test_a_saved_pipeline_walks_updates_and_round_trips_as_its_source[xl]": [
-105.954,
+79.401,
 null,
 3171737600,
 "task"
 ],
 "tests/test_native_diffusion.py::test_an_objective_on_a_loaded_pipeline_samples_on_the_pipelines_own_grid[lms]": [
-39.657,
+31.878,
 61.707,
 2558304256,
 "task"
 ],
 "tests/test_native_diffusion.py::test_an_objective_on_a_loaded_pipeline_samples_on_the_pipelines_own_grid[shipped]": [
 36.441,
-83.354,
+48.078,
 2633510912,
 "task"
 ],
@@ -49477,7 +49485,7 @@ null,
 "tests/test_sandbox.py::test_parent_death_kills_the_worker": [
 4.837,
 null,
-818012160,
+443011072,
 "task"
 ],
 "tests/test_saved_models.py::test_a_dreamer_run_exports_its_world_model_and_agent_whole": [
@@ -56429,67 +56437,67 @@ null,
 "tests/test_torchax_fallback.py::test_a_frozen_torch_base_kept_whole_drops_fsdp_from_the_name_tables_placement": [
 11.034,
 13.79,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_looped_source_on_dews_attention_decodes_each_prefix_as_its_repeated_layers_run_it": [
 8.073,
 9.303,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_looped_tier_3_source_trains_at_a_count_each_microbatch_draws": [
 6.981,
 10.005,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_looped_tier_three_source_runs_its_block_as_a_decoder_repeating_its_layers[gemma3-sliding-and-full]": [
 1.341,
 1.646,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_looped_tier_three_source_runs_its_block_as_a_decoder_repeating_its_layers[llama-one-layer]": [
 0.55,
 0.762,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_recomputed_layer_that_drops_draws_its_forwards_draws": [
 2.587,
 11.379,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_release_of_a_looped_decoder_is_refused_by_transformers_forward[an unregistered type]": [
 14.929,
 null,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_release_of_a_looped_decoder_is_refused_by_transformers_forward[fallback='torchax']": [
 0.014,
 null,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_rotary_that_recomputes_its_tables_decodes_as_transformers_generates[dynamic]": [
 6.08,
 7.286,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_rotary_that_recomputes_its_tables_decodes_as_transformers_generates[longrope]": [
 5.602,
 6.807,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_run_removing_a_tier_3_sources_loop_runs_the_source_it_was_loaded_as": [
 2.418,
 3.001,
-1874214912,
+6852681728,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_slot_release_over_a_tier_3_backbone_scores_and_serves_by_transformers_states": [
@@ -57971,79 +57979,79 @@ null,
 "tests/test_wan_source.py::test_a_bfloat16_flow_is_as_exact_as_the_bfloat16_source[published]": [
 1.67,
 2.323,
-1437708288,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_a_bfloat16_flow_is_as_exact_as_the_bfloat16_source[variant]": [
 1.207,
 2.029,
-1437708288,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_a_text_free_walk_from_the_sources_own_encodings_matches_the_source": [
 22.474,
 25.099,
-1437708288,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_a_trained_wan_step_exports_and_reloads": [
 29.906,
 29.165,
-2148405248,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_a_wan_lora_starts_as_the_source_and_trains_its_factors_alone": [
 51.228,
 35.279,
-1841229824,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_every_published_tensor_maps_and_exports_bit_identical[published]": [
 0.059,
 null,
-1841229824,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_every_published_tensor_maps_and_exports_bit_identical[variant]": [
 0.013,
 null,
-1841229824,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_pipeline_walk_matches_the_source[pipeline]": [
 38.298,
 27.918,
-1127346176,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_pipeline_walk_matches_the_source[streamed]": [
 46.722,
 25.098,
-1945493504,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_the_flow_and_its_gradients_are_as_exact_as_the_source[published]": [
 3.353,
 6.993,
-1945493504,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_the_flow_and_its_gradients_are_as_exact_as_the_source[variant]": [
 3.57,
 7.266,
-1945493504,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_the_scheduler_steps_as_the_source_on_the_same_model_outputs[10]": [
 0.752,
 2.3,
-1945493504,
+2760765440,
 "task"
 ],
 "tests/test_wan_source.py::test_the_scheduler_steps_as_the_source_on_the_same_model_outputs[50]": [
 0.979,
 1.446,
-1945493504,
+2760765440,
 "task"
 ],
 "tests/test_wan_vae.py::test_the_autoencoder_walks_in_chunks_and_holds_one_chunk": [
