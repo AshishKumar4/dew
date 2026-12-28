@@ -8,8 +8,10 @@ reads, the updates an optimizer makes, the placement a harness loads into, and t
 trains in."""
 
 import collections
+import contextlib
 import dataclasses
 import functools
+import itertools
 import json
 from pathlib import Path
 
@@ -17,6 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.sharding import NamedSharding
 from model_support import attending
 from run_kinds import cli_settings, decision, lm, saved_record, trained, trained_record
 from test_block_sft import assert_tree_equal
@@ -27,6 +30,7 @@ from dew import registry
 from dew._cli.main import main
 from dew.checkpoints import Checkpoints
 from dew.config import RunConfig
+from dew.mesh import mesh_axes, spec_partitions
 from dew.nn.numerics import DTYPE_PRESETS, Numerics
 from dew.registry import ModelConfig
 from dew.training import Keep, Layout
@@ -127,13 +131,61 @@ def attention_forms(call) -> set[str]:
             for route in found if route.choice == "attention"}
 
 
+def steady_calls(root: Path, layout: Layout) -> list[tuple]:
+    """The program calls a live host run's second step makes, in order: each its program, the executable it
+    runs and copies of the arguments that takes, its static ones aside, seen as they run (`options.running`),
+    whatever a lowering collects. The run counts each step it took (`dew.training.interval`), so its counts
+    lie between its steps' calls."""
+    from dew.nn.kernels import options
+
+    calls: list[tuple] = []
+
+    @contextlib.contextmanager
+    def seen(program, executable, args, kwargs):
+        static = {number % len(args) for number in program.numbers}
+        calls.append((program, executable, *copied(
+            ([arg for at, arg in enumerate(args) if at not in static],
+             {name: arg for name, arg in kwargs.items() if name not in program.names}))))
+        yield
+
+    with options.running(seen):
+        trained(lm(root, drawn=False), root, "live", trainer={"layout": layout, "steps": 2})
+    _, second, *_ = (list(made) for counts, made in itertools.groupby(
+        calls, key=lambda call: call[0].called.startswith("dew.training.interval.")) if not counts)
+    return second
+
+
+def copied(tree):
+    """`tree` with each array a copy where it lies, as a call may take its arguments' buffers over."""
+    return jax.tree.map(lambda leaf: jax.device_put(leaf, may_alias=False) if isinstance(leaf, jax.Array)
+                        else leaf, tree)
+
+
+def laid(shape: tuple[int, ...], placed) -> tuple:
+    """A value of `shape` as a program takes or returns it: its shape and the mesh axes of more than one
+    device that split each of its dimensions where `placed` states them, None where nothing does."""
+    return shape, None if not isinstance(placed, NamedSharding) else tuple(
+        tuple(axis for axis in axes if placed.mesh.shape[axis] > 1)
+        for axes in map(mesh_axes, spec_partitions(placed.spec, len(shape))))
+
+
+def comparable(tree):
+    """`tree` with each random key as its data, which NumPy compares."""
+    return jax.tree.map(lambda leaf: jax.random.key_data(leaf) if jnp.issubdtype(
+        jnp.result_type(leaf), jax.dtypes.prng_key) else leaf, tree)
+
+
 @attending("reference")
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("host", [(), ("variables",)], ids=["device", "host"])
 def test_a_run_lowered_for_a_gpu_writes_its_step_as_its_pjrt_client_takes_it(tmp_path, host):
     """A run lowered for an H100 on this host (`LowerFor`) with a path writes its step's program as JAX hands
     it to its PJRT client, StableHLO bytecode (`Lowered.write`), which reads back as the very program its
-    lowering made: what an offline compiler compiles for the GPU (rime-pjrt's `steps`, row 20732)."""
+    lowering made: what an offline compiler compiles for the GPU (rime-pjrt's `steps`, row 20732). A host
+    step's bundle is its step whole: the programs a live run's step calls, in its order, each taking what
+    that step hands it or a program before it returns, and each of its CPU companion's computing on that
+    step's arguments what the step's own did (row 20847: the bundle was read by the list that wrote it, so a
+    companion left out went unseen)."""
     from jax._src.interpreters import mlir
     from jax._src.lib.mlir import ir
 
@@ -149,6 +201,33 @@ def test_a_run_lowered_for_a_gpu_writes_its_step_as_its_pjrt_client_takes_it(tmp
             again, seen[name] = seen[name], seen[name] + 1
             written = tmp_path / "programs" / (f"{name}-{again}.mlirbc" if again else f"{name}.mlirbc")
             assert str(ir.Module.parse(written.read_bytes())) == str(lowered.compiler_ir("stablehlo"))
+    if not host:
+        return
+    (tmp_path / "live").mkdir()
+    live = steady_calls(tmp_path / "live", Layout(min_shard=64, host=host))
+    assert [name for name, _ in raised.value.programs] == [program.called for program, *_ in live]
+    companions, returned = 0, collections.Counter()
+    for (name, lowered), (_, executable, args, kwargs) in zip(raised.value.programs, live, strict=True):
+        stated = lowered._lowering.compile_args
+        takes, gives = ([laid(aval.shape, placed) for aval, placed in zip(
+            stated[f"global_{way}_avals"], stated[f"{way}_shardings"], strict=True)] for way in ("in", "out"))
+        handed = [laid(np.shape(leaf), getattr(leaf, "sharding", None))
+                  for leaf in jax.tree.leaves((args, kwargs))]
+        if vars(lowered._lowering)["_platforms"] == ("cpu",):
+            companions += 1
+            assert [np.shape(leaf) for leaf in jax.tree.leaves(lowered.args_info)] == [
+                shape for shape, _ in handed], name
+            results = []
+            for each in (lowered.compile(), executable):
+                taken, named = copied((args, kwargs))
+                results.append(comparable(each(*taken, **named)))
+            assert_tree_equal(*results)
+        else:
+            # The accelerator's, which this host has no device to run, passes on what its own forward saves,
+            # each value where the program that returns it leaves it.
+            assert not collections.Counter(takes) - collections.Counter(handed) - returned, name
+        returned += collections.Counter(gives)
+    assert 0 < companions < len(live)
 
 
 def test_a_run_lowered_for_a_stores_location_is_refused_before_anything_is_written(tmp_path, monkeypatch):
