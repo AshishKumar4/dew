@@ -686,9 +686,11 @@ class Restart:
         # The first process doing this work writes it. The pool's coordinator may own no device here.
         if self.kept is None or jax.process_index() != self.together[0]:
             return
-        launches = sorted(_parts(question)[0][0] for name, question, _ in _asked(reads) if name == _REFUSALS)
         try:
-            record = {"facts": facts_told(reads, self.processes), "refused": [
+            told = facts_told(reads, self.processes)
+            launches = sorted(_parts(question)[0][0] for name, question, _ in _asked(reads)
+                              if name == _REFUSALS)
+            record = {"facts": told, "refused": [
                 [launch, tuning.encoded(frozenset((config, kernels) for of, config, kernels in refused
                                                   if of == launch))] for launch in launches],
                       "tree": tree(), "types": [*types], "took": [*took]}
