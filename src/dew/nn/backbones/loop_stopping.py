@@ -52,7 +52,6 @@ from ..sharding import (
     whole_along,
     with_partitions,
 )
-
 from .pass_published import PassPublished
 
 if TYPE_CHECKING:
