@@ -245,15 +245,21 @@ def _trained_sites() -> dict[str, tuple[CausalTransformer, str, CausalTransforme
 
 COLLAPSED = {NormSite.INPUT: "attn_hc", NormSite.POST_ATTENTION: "ffn_hc"}
 """The hyper-connection site whose read each of a layer's pre-norms collapses (`CollapsingNorm.collapsed`)."""
+PRELUDE = frozenset(f"layers_{index}" for index in range(LOOP.layers[0]))
+"""The layers before the loop: the first's streams are copies of one embedding, along every read."""
 
 
 @functools.cache
 def _read_cotangents(model: CausalTransformer):
-    """`model`'s training call's loss (its logits along a cotangent) by a probe beside each hyper-connection
-    read's streams (`CollapsingNorm.collapsed`), and that loss's gradient in the probes, compiled once:
-    each read's streams, its weights and its norm's epsilon beside it, by its layer, site and call."""
+    """`model`'s training call's loss (its logits along a cotangent) by a probe beside each prelude
+    hyper-connection read's streams (`CollapsingNorm.collapsed`), and that loss's gradient in the probes,
+    compiled once: each read's streams, its weights and its norm's epsilon beside it, by its layer, site and
+    call."""
     def site_of(context):
+        # The prelude's layers alone, whose calls lie in the model's own trace, outside the loop's programs.
         path = context.module.path
+        if path[0] not in PRELUDE:
+            return None
         if isinstance(context.module, HyperConnection) and context.method_name == "mapping":
             return path[:-1], path[-1]
         if context.method_name == "collapsed" and path[-1] in COLLAPSED:
@@ -277,22 +283,20 @@ def _read_cotangents(model: CausalTransformer):
             streams, *rest = args
             return next_fun(streams + probes.get(key, 0.0), *rest, **kwargs)
 
-        # Every pass of the loop's (`PASSES`, `LOOP.steps`), no switch on a traced count, so each read lies
-        # in the call's own trace, which the probes' gradient reads.
         with nn.intercept_methods(interceptor), generation.chosen(layer_scan="plain"):
-            logits = model.apply(variables, ids, train=True)
+            logits = model.apply(variables, ids, train=True, loop_passes=jnp.int32(PASSES))
         return jnp.vdot(logits, cotangent), read
 
     return loss, jax.jit(jax.grad(loss, has_aux=True))
 
 
 def _stream_terms(model: CausalTransformer, variables, ids, cotangent) -> dict:
-    """Each hyper-connection site's float64 terms of its pre-mixing rows' gradients, squared and summed over
-    its calls (a looped layer's passes), by its layer and site: `fn`'s first `hc` rows, `base`'s and `scale`'s
-    first entries. A pre weight's gradient sums its stream's products with the read's cotangent, which the
-    read's norm leaves orthogonal to the read, so where the streams lie along it (every stream at layer 0, a
-    copy of one embedding) those products cancel inside the gradient's sum over tokens: its terms are
-    theirs, carried through that sum as `float64_terms` carries a sum's terms."""
+    """Each prelude hyper-connection site's float64 terms of its pre-mixing rows' gradients, squared, by its
+    layer and site: `fn`'s first `hc` rows, `base`'s and `scale`'s first entries. A pre weight's gradient
+    sums its stream's products with the read's cotangent, which the read's norm leaves orthogonal to the
+    read, so where the streams lie along it (every stream at layer 0, a copy of one embedding) those
+    products cancel inside the gradient's sum over tokens: its terms are theirs, carried through that sum as
+    `float64_terms` carries a sum's terms."""
     loss, pulled_by = _read_cotangents(model)
     shapes = jax.eval_shape(loss, {}, variables, ids, cotangent)[1]
     probes = {key: jnp.zeros(streams.shape, streams.dtype) for key, (streams, _, _) in shapes.items()}
