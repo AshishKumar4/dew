@@ -146,7 +146,7 @@ def _indexer_scores_on_par(case: tuple[str, ...]) -> None:
             return sparse_selection.summed_agreements(query, keys, SCALE, live=live)
 
         with generation.assumed(combination["generation"]):
-            assert_as_exact(library_arm(jax.jit(ours), "__rime$kernel"),
+            assert_as_exact(library_arm(jax.jit(ours), "__rime$kernel", kernel="indexer"),
                             jax.jit(functools.partial(_written_scores, paged=paged)),
                             functools.partial(_scores_draw, dtype, paged),
                             f"indexer_scores {'-'.join(case)} {'paged' if paged else 'dense'}", seeds=SEEDS)
