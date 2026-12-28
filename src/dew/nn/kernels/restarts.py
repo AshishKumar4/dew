@@ -233,7 +233,9 @@ def _answered(name: str, answer: Hashable, processes: tuple[int, ...]) -> _recor
 def facts_told(reads: Facts, processes: tuple[int, ...]) -> list[_records.JSON]:
     """The facts a trace of a program over `processes` `reads`, as a record holds them for another process to
     ask again (`moved_fact`), but the configs its launches were refused. TypeError or `Unestablished` where
-    no record holds one."""
+    no record holds one, and where the trace read what no fact states (`_facts.reusable`)."""
+    if not _facts.reusable(reads):
+        raise Unestablished("its trace read what no fact states (a provider stating none of its dispatch)")
     return sorted(([name, tuning.encoded(question), _answered(name, answer, processes)]
                    for name, question, answer in _asked(reads) if name != _REFUSALS), key=json.dumps)
 
@@ -683,10 +685,6 @@ class Restart:
         program `written`, with what making it `took`, or their `types` alone."""
         # The first process doing this work writes it. The pool's coordinator may own no device here.
         if self.kept is None or jax.process_index() != self.together[0]:
-            return
-        if not _facts.reusable(reads):
-            _log.info("%s is traced again by each process: its trace read what no fact states",
-                      self.program.called)
             return
         launches = sorted(_parts(question)[0][0] for name, question, _ in _asked(reads) if name == _REFUSALS)
         try:
